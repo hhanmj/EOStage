@@ -56,30 +56,12 @@ const scopedSource = (url: string) =>
 
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (
-      specifier === "react-leaflet" ||
-      specifier === "@/components/map/leafletBindings" ||
-      specifier.includes("leafletBindings")
-    ) {
-      return {
-        url: new URL("../../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "leaflet") {
-      return {
-        url: new URL("../../../../tests/leafletBoundaryStub.ts", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (
       url.endsWith("/DesktopAgentWorkbench.tsx") ||
-      url.endsWith("/WorkbenchMap.tsx") ||
-      url.endsWith("/reactLeafletBoundaryStub.tsx") ||
-      url.endsWith("/leafletBoundaryStub.ts")
+      url.endsWith("/WorkbenchMap.tsx")
     ) {
       return {
         format: "module",
@@ -356,8 +338,6 @@ test("Agent UI 2026-11-19 全量 10 项修复与交互回归套件 (Items 7/9/11
 
       fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
       assert.ok(view.getByTestId("model-picker-models-pane"));
-      assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-      fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
       assert.ok(view.getByTestId("model-picker-channels-pane"));
 
       // 左侧展示 API 与 订阅 胶囊及底部「管理模型」
@@ -494,9 +474,8 @@ test("Agent UI 2026-11-19 全量 10 项修复与交互回归套件 (Items 7/9/11
           }) as DOMRect;
         fireEvent.click(trigger);
         const popover = await waitFor(() => splitView.getByTestId("agent-model-picker-popover"));
-        // Single-pane 260px fits cleanly inside [248..630]; expanding Box 2 (426px) clamps rightward
-        assert.equal(Number(popover.getAttribute("data-clamped-shift") || "0"), 0);
-        fireEvent.click(splitView.getByTestId("model-picker-active-channel-header"));
+        // The provider list opens with the picker, so the wide layout is
+        // clamped right away in the narrow split pane.
         await waitFor(() => assert.ok(splitView.getByTestId("model-picker-channels-pane")));
         const clampedShift = Number(popover.getAttribute("data-clamped-shift") || "0");
         assert.ok(clampedShift > 0, `expected positive right shift in narrow left split pane, got ${clampedShift}`);

@@ -156,6 +156,7 @@ export interface InsarMintpyResultPanelProps {
   onExportFormat: (fmt: "geotiff" | "gpkg" | "shp" | "csv" | "qc_brief") => void;
   lastExportInfo?: { format: string; output_path: string; size_bytes: number } | null;
   onPushToMap?: () => void;
+  onPreviewExportOnMap?: (filePath: string) => void | Promise<void>;
 }
 
 export function InsarMintpyResultPanel({
@@ -190,6 +191,7 @@ export function InsarMintpyResultPanel({
   onExportFormat,
   lastExportInfo,
   onPushToMap,
+  onPreviewExportOnMap,
 }: InsarMintpyResultPanelProps) {
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -1451,6 +1453,19 @@ export function InsarMintpyResultPanel({
               >
                 <Copy className="h-3 w-3" strokeWidth={1.75} />
               </button>
+              {onPreviewExportOnMap &&
+                /\.(tif|tiff|png|gpkg|shp)$/i.test(lastExportInfo.output_path) && (
+                  <button
+                    type="button"
+                    data-testid="insar-preview-export-on-map-btn"
+                    onClick={() => void onPreviewExportOnMap(lastExportInfo.output_path)}
+                    title={t("panels.hyp3.inversionPreviewExportOnMapBtn")}
+                    className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap"
+                  >
+                    <MapPin className="h-3 w-3 text-sp-accent" strokeWidth={1.75} />
+                    <span>{t("panels.hyp3.inversionPreviewExportOnMapBtn")}</span>
+                  </button>
+                )}
             </div>
           )}
         </div>

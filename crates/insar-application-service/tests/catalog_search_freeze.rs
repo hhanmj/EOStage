@@ -1275,7 +1275,7 @@ fn deterministic_sentinel_rectangle_and_inner_mongolia_multipolygon_n30_n250_mat
             .unwrap()
             .clone(),
             vec![97.0, 37.0, 126.0, 53.0],
-            "MULTIPOLYGON",
+            "POLYGON((97",
         ),
     ];
 
@@ -5156,10 +5156,10 @@ fn cdse_network_policy_keeps_the_live_catalogue_dispatcher_cancellable() {
     }
     assert!(catalogue.entered.load(Ordering::Acquire));
 
-    // Ordinary routes default to System since Wave 8; request Direct so the
-    // switch is not a no-op and the busy gate is exercised.
+    // Ordinary routes default to Direct; request System so the switch is not a
+    // no-op and the busy gate is exercised.
     let error = service
-        .set_cdse_network_policy(CdseNetworkMode::Direct)
+        .set_cdse_network_policy(CdseNetworkMode::System)
         .expect_err("network policy must not replace a dispatcher with a live catalogue lease");
     assert_eq!(error.code(), "CDSE_NETWORK_POLICY_BUSY");
     assert!(service.cancel_request("network-policy-catalogue").unwrap());
@@ -5170,9 +5170,9 @@ fn cdse_network_policy_keeps_the_live_catalogue_dispatcher_cancellable() {
     assert_eq!(error.code(), "CATALOGUE_REQUEST_CANCELLED");
 
     let status = service
-        .set_cdse_network_policy(CdseNetworkMode::Direct)
+        .set_cdse_network_policy(CdseNetworkMode::System)
         .expect("policy may change after the catalogue lease ends");
-    assert_eq!(status.network_mode, CdseNetworkMode::Direct);
+    assert_eq!(status.network_mode, CdseNetworkMode::System);
     service.shutdown().unwrap();
 }
 
@@ -5947,7 +5947,7 @@ fn catalog_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache(
         .insert("spacecraft".to_owned(), json!(["sentinel_2a"]));
     let zero_remote = Arc::new(AtomicBool::new(false));
     service
-        .catalog_search_and_freeze_with_progress_and_options(&narrow_1, false, |update| {
+        .catalog_search_and_freeze_with_progress_and_options(&narrow_1, false, true, |update| {
             if update.provider_request_count == Some(0) {
                 zero_remote.store(true, Ordering::Release);
             }
@@ -5982,7 +5982,7 @@ fn catalog_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache(
         .filters
         .insert("spacecraft".to_owned(), json!(["sentinel_2b"]));
     service
-        .catalog_search_and_freeze_with_progress_and_options(&narrow_2, false, |_| {})
+        .catalog_search_and_freeze_with_progress_and_options(&narrow_2, false, true, |_| {})
         .unwrap();
     assert_eq!(
         calls.load(Ordering::Relaxed),
@@ -6004,7 +6004,7 @@ fn catalog_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache(
     bypass_req.request_id = "cat-bypass".to_owned();
     bypass_req.batch_id = "cat-bypass-batch".to_owned();
     service
-        .catalog_search_and_freeze_with_progress_and_options(&bypass_req, true, |_| {})
+        .catalog_search_and_freeze_with_progress_and_options(&bypass_req, true, true, |_| {})
         .unwrap();
     assert_eq!(
         calls.load(Ordering::Relaxed),

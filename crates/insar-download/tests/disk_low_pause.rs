@@ -72,6 +72,10 @@ impl FreeSpaceProbe for FakeVolume {
             total_bytes: TOTAL,
         })
     }
+
+    fn freshness_ttl(&self) -> Duration {
+        Duration::from_secs(1)
+    }
 }
 
 /// Writes `file_bytes` in `chunk` steps (counted, not stored), reporting
@@ -519,6 +523,10 @@ impl FreeSpaceProbe for SlowVolume {
             total_bytes: TOTAL,
         })
     }
+
+    fn freshness_ttl(&self) -> Duration {
+        Duration::from_secs(1)
+    }
 }
 
 /// Both measuring points (before opening an item and while writing) run
@@ -687,5 +695,142 @@ fn volume_queries_always_end_with_a_separator() {
             volume_query_path(Path::new("/")),
             std::ffi::OsString::from("/")
         );
+    }
+}
+
+#[test]
+fn hung_probe_does_not_block_activation_or_bounded_shutdown() {
+    use std::sync::Condvar;
+
+    struct HungVolume {
+        probes: AtomicUsize,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl FreeSpaceProbe for HungVolume {
+        fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &*self.release;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cvar.wait(done).unwrap();
+            }
+            Some(VolumeSpace {
+                free_bytes: 10 * GIB,
+                total_bytes: TOTAL,
+            })
+        }
+    }
+
+    let dir = TempDir::new("hung-probe");
+    let mut store = TaskStore::open(dir.0.join("store.sqlite3")).unwrap();
+    seed(&mut store, &dir.0.join("out"));
+    let store = Arc::new(Mutex::new(store));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let volume = Arc::new(HungVolume {
+        probes: AtomicUsize::new(0),
+        release: Arc::clone(&release),
+    });
+    let worker = ChunkWorker::new(64 << 20, 16 << 20);
+    let started = Instant::now();
+    let scheduler = DownloadScheduler::start_with_store_free_space_probe_and_timeout(
+        Arc::clone(&store),
+        Arc::clone(&worker) as Arc<dyn DownloadWorker>,
+        Duration::from_millis(10),
+        Arc::clone(&volume) as Arc<dyn FreeSpaceProbe>,
+        Duration::from_millis(120),
+    );
+    scheduler.wake();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while store
+        .lock()
+        .unwrap()
+        .load_task(TASK)
+        .unwrap()
+        .unwrap()
+        .runtime
+        .status
+        != TaskLifecycleStatus::Completed
+    {
+        assert!(
+            Instant::now() < deadline,
+            "hung free-space probe prevented task activation and completion"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        volume.probes.load(Ordering::SeqCst),
+        1,
+        "only one background probe thread may run for a hung volume"
+    );
+    assert!(
+        scheduler.shutdown_with_timeout(Duration::from_millis(500)),
+        "coordinator should exit cleanly once worker finishes"
+    );
+
+    // Also prove bounded shutdown returns promptly when a worker is wedged.
+    struct WedgedWorker {
+        started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl DownloadWorker for WedgedWorker {
+        fn execute(
+            &self,
+            work: DownloadWork,
+            _control: WorkerControl,
+            _progress: &mut dyn FnMut(DownloadItemProgress),
+        ) -> DownloadItemResult {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let (lock, cvar) = &*self.release;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cvar.wait(done).unwrap();
+            }
+            DownloadItemResult {
+                task_id: work.task.task_id,
+                item_id: work.item.item_id,
+                outcome: DownloadOutcome::Interrupted,
+                destination: work.task.output_root,
+                bytes_written: 0,
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-10-26T00:05:00Z".to_owned(),
+            }
+        }
+    }
+
+    let wedged_dir = TempDir::new("wedged-shutdown");
+    let mut wedged_store = TaskStore::open(wedged_dir.0.join("store.sqlite3")).unwrap();
+    seed(&mut wedged_store, &wedged_dir.0.join("out"));
+    let wedged_store = Arc::new(Mutex::new(wedged_store));
+    let worker_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let wedged_worker = Arc::new(WedgedWorker {
+        started: Mutex::new(Some(started_tx)),
+        release: Arc::clone(&worker_release),
+    });
+    let wedged_scheduler = DownloadScheduler::start_with_store_and_free_space_probe(
+        wedged_store,
+        wedged_worker,
+        Duration::from_millis(10),
+        FakeVolume::new(10 * GIB),
+    );
+    wedged_scheduler.wake();
+    started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let shutdown_start = Instant::now();
+    assert!(
+        !wedged_scheduler.shutdown_with_timeout(Duration::from_millis(200)),
+        "bounded shutdown must return false and detach wedged worker"
+    );
+    assert!(shutdown_start.elapsed() < Duration::from_secs(1));
+
+    for gate in [release, worker_release] {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
     }
 }

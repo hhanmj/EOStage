@@ -29,12 +29,55 @@ import type {
   AgentQuestionAnswer,
   AgentQuestionStatus,
   AgentWorkspaceSyncAction,
+  AgentExportCard,
 } from "../../lib/generated/v3-contracts.ts";
 import { t } from "../../i18n/index.ts";
 import { normalizeCardApproval } from "./approvalLogic.ts";
 import { localMarkersToZh } from "./modelTextMarkers.ts";
 import { splitInlineThink } from "./agentThinkSplitLogic.ts";
 import { channelHasUsableModel } from "./channelModels.ts";
+
+export interface AgentVerifiedWebSource {
+  source_id: string;
+  url: string;
+  domain: string;
+  title: string;
+  snippet?: string;
+  provider: string;
+  fetched?: boolean;
+  cited?: boolean;
+}
+
+export type StreamToolRoundPayload = AgentToolRoundPayload & {
+  web_sources?: AgentVerifiedWebSource[];
+};
+
+function parseVerifiedWebSources(raw: unknown): AgentVerifiedWebSource[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed: AgentVerifiedWebSource[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const source_id = typeof rec.source_id === "string" ? rec.source_id.trim() : "";
+    const url = typeof rec.url === "string" ? rec.url.trim() : "";
+    if (!source_id || !/^https?:\/\//i.test(url)) continue;
+    const domain = typeof rec.domain === "string" && rec.domain.trim() ? rec.domain.trim() : url;
+    const title = typeof rec.title === "string" && rec.title.trim() ? rec.title.trim() : domain;
+    const snippet = typeof rec.snippet === "string" && rec.snippet.trim() ? rec.snippet.trim() : undefined;
+    const provider = typeof rec.provider === "string" && rec.provider.trim() ? rec.provider.trim() : "web";
+    parsed.push({
+      source_id,
+      url,
+      domain,
+      title,
+      ...(snippet ? { snippet } : {}),
+      provider,
+      fetched: rec.fetched === true,
+      cited: rec.cited === true,
+    });
+  }
+  return parsed.length > 0 ? parsed : undefined;
+}
 
 export type StreamMessageItem = {
   kind: "message";
@@ -52,7 +95,7 @@ export type StreamToolGroupItem = {
   seq: number;
   run_id: string;
   status: AgentToolRoundStatus;
-  rounds: AgentToolRoundPayload[];
+  rounds: StreamToolRoundPayload[];
 };
 
 export type StreamPlanCardItem = {
@@ -99,6 +142,7 @@ export type StreamConclusionItem = {
   reasoning_off_refused: boolean;
   thinking_text?: string | null;
   thinking_ms?: number | null;
+  web_sources?: AgentVerifiedWebSource[];
 };
 
 export type StreamErrorItem = {
@@ -232,10 +276,93 @@ export function formatBytes(bytes: number): string {
  * - 连续同 run 的 tool_round 归并为一组折叠组（同 call_id 更新最新状态，不同追加；包含 running 组为 running，否则任一 failed 为 failed，全部 done 为 done）
  * - plan_card / confirm_card / progress_card / conclusion / error 各自成卡
  */
-export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
+/** Append a poll page once by stream sequence, including duplicates within the page. */
+export function appendUniqueStreamEvents(
+  previous: AgentStreamEvent[],
+  incoming: AgentStreamEvent[],
+): AgentStreamEvent[] {
+  const seen = new Set(previous.map((event) => event.seq));
+  const fresh = incoming.filter((event) => {
+    if (seen.has(event.seq)) return false;
+    seen.add(event.seq);
+    return true;
+  });
+  return fresh.length > 0 ? [...previous, ...fresh] : previous;
+}
+
+export interface ClassifyStreamEventsOptions {
+  /** 外部已知离开 running 状态的 run_id 集合（如 runs_list 终态或前端已触发停止） */
+  settledRunIds?: ReadonlySet<string> | readonly string[];
+}
+
+function recomputeToolGroupStatus(group: StreamToolGroupItem) {
+  const hasRunning = group.rounds.some((r) => r.status === "running");
+  const hasFailed = group.rounds.some((r) => r.status === "failed");
+  const hasInterrupted = group.rounds.some((r) => r.status === "interrupted");
+  const hasCancelled = group.rounds.some((r) => r.status === "cancelled");
+  if (hasRunning) {
+    group.status = "running";
+  } else if (hasFailed) {
+    group.status = "failed";
+  } else if (hasInterrupted) {
+    group.status = "interrupted";
+  } else if (hasCancelled) {
+    group.status = "cancelled";
+  } else {
+    group.status = "done";
+  }
+}
+
+function clampOpenItemsForRun(
+  items: StreamItem[],
+  runId: string | null,
+  toolTerminalStatus: Exclude<AgentToolRoundStatus, "running">,
+  toolSummaryZh: string
+) {
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind === "thinking") {
+      if (item.status !== "done" && (runId === null || item.run_id === runId)) {
+        items[i] = {
+          ...item,
+          status: "done",
+        };
+      }
+    } else if (item.kind === "tool_group") {
+      if (runId !== null && item.run_id !== runId) continue;
+      let changed = false;
+      const nextRounds = item.rounds.map((round) => {
+        if (round.status !== "running") return round;
+        changed = true;
+        return {
+          ...round,
+          status: toolTerminalStatus,
+          summary_zh: round.summary_zh ?? toolSummaryZh,
+        };
+      });
+      if (changed || item.status === "running") {
+        const nextGroup: StreamToolGroupItem = {
+          ...item,
+          rounds: nextRounds,
+        };
+        recomputeToolGroupStatus(nextGroup);
+        items[i] = nextGroup;
+      }
+    }
+  }
+}
+
+export function classifyStreamEvents(
+  events: AgentStreamEvent[],
+  options?: ClassifyStreamEventsOptions
+): StreamItem[] {
   if (!Array.isArray(events)) return [];
 
   const items: StreamItem[] = [];
+  const terminalStatusByRun = new Map<
+    string,
+    { status: Exclude<AgentToolRoundStatus, "running">; summaryZh: string }
+  >();
 
   for (const event of events) {
     if (!event || typeof event !== "object") continue;
@@ -338,8 +465,18 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           payload.preview_display_name.trim().length > 0
             ? payload.preview_display_name.trim()
             : undefined;
+        const candidate = payload.export_card;
+        const export_card: AgentExportCard | null =
+          candidate &&
+          typeof candidate === "object" &&
+          typeof (candidate as Record<string, unknown>).path === "string" &&
+          typeof (candidate as Record<string, unknown>).filename === "string" &&
+          typeof (candidate as Record<string, unknown>).format === "string"
+            ? (candidate as AgentExportCard)
+            : null;
+        const web_sources = parseVerifiedWebSources(payload.web_sources);
 
-        const roundPayload: AgentToolRoundPayload = {
+        const roundPayload: StreamToolRoundPayload = {
           run_id: runId,
           call_id: callId,
           tool_id: toolId,
@@ -355,19 +492,11 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           ...(preview_admin_code !== undefined ? { preview_admin_code } : {}),
           ...(preview_provider !== undefined ? { preview_provider } : {}),
           ...(preview_display_name !== undefined ? { preview_display_name } : {}),
+          ...(export_card ? { export_card } : {}),
+          ...(web_sources ? { web_sources } : {}),
         };
 
-        const recomputeGroupStatus = (group: StreamToolGroupItem) => {
-          const hasRunning = group.rounds.some((r) => r.status === "running");
-          const hasFailed = group.rounds.some((r) => r.status === "failed");
-          if (hasRunning) {
-            group.status = "running";
-          } else if (hasFailed) {
-            group.status = "failed";
-          } else {
-            group.status = "done";
-          }
-        };
+        const recomputeGroupStatus = recomputeToolGroupStatus;
 
         const existingGroupForCall = callId
           ? items.find(
@@ -417,6 +546,7 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
               ...(roundPayload.preview_display_name === undefined && prevRound.preview_display_name
                 ? { preview_display_name: prevRound.preview_display_name }
                 : {}),
+              ...(roundPayload.export_card ? { export_card: roundPayload.export_card } : {}),
             };
           }
           recomputeGroupStatus(existingGroupForCall);
@@ -513,15 +643,25 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           payload.thinking_ms >= 0
             ? payload.thinking_ms
             : null;
+        const webSources = parseVerifiedWebSources(payload.web_sources);
+        const conclusionRunId = String(payload.run_id || "");
+        if (conclusionRunId) {
+          terminalStatusByRun.set(conclusionRunId, {
+            status: "done",
+            summaryZh: "工具执行已完成",
+          });
+          clampOpenItemsForRun(items, conclusionRunId, "done", "工具执行已完成");
+        }
         items.push({
           kind: "conclusion",
           seq,
-          run_id: String(payload.run_id || ""),
+          run_id: conclusionRunId,
           text: splitConclusion.answerMarkdown,
           claims: Array.isArray(payload.claims) ? payload.claims : [],
           reasoning_off_refused: payload.reasoning_off_refused === true,
           ...(mergedThinking !== null ? { thinking_text: mergedThinking } : {}),
           ...(thinkingMs !== null ? { thinking_ms: thinkingMs } : {}),
+          ...(webSources ? { web_sources: webSources } : {}),
         });
         break;
       }
@@ -711,12 +851,27 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           payload.approval !== undefined
             ? normalizeCardApproval(payload.approval)
             : undefined;
+        const errorRunId = String(payload.run_id || "");
+        const errorCode = String(payload.code || "");
+        const errorStatus = payload.status ? String(payload.status) : null;
+        const isCancelled = errorCode === "cancelled" || errorStatus === "cancelled";
+        const toolTerminalStatus: Exclude<AgentToolRoundStatus, "running"> = isCancelled
+          ? "cancelled"
+          : "interrupted";
+        const toolSummaryZh = isCancelled ? "工具执行已取消" : "工具执行已中断";
+        if (errorRunId) {
+          terminalStatusByRun.set(errorRunId, {
+            status: toolTerminalStatus,
+            summaryZh: toolSummaryZh,
+          });
+          clampOpenItemsForRun(items, errorRunId, toolTerminalStatus, toolSummaryZh);
+        }
         items.push({
           kind: "error",
           seq,
-          run_id: String(payload.run_id || ""),
-          code: String(payload.code || ""),
-          status: payload.status ? String(payload.status) : null,
+          run_id: errorRunId,
+          code: errorCode,
+          status: errorStatus,
           plan_id: payload.plan_id ? String(payload.plan_id) : null,
           approval,
           message_zh:
@@ -728,11 +883,23 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
       }
 
       case "stop_all": {
+        const cancelledRuns: string[] = Array.isArray(payload.cancelled_runs)
+          ? payload.cancelled_runs
+          : [];
+        for (const rid of cancelledRuns) {
+          if (typeof rid === "string" && rid) {
+            terminalStatusByRun.set(rid, {
+              status: "cancelled",
+              summaryZh: "工具执行已取消",
+            });
+          }
+        }
+        clampOpenItemsForRun(items, null, "cancelled", "工具执行已取消");
         items.push({
           kind: "stop_all",
           seq,
           payload: {
-            cancelled_runs: Array.isArray(payload.cancelled_runs) ? payload.cancelled_runs : [],
+            cancelled_runs: cancelledRuns,
             failed_runs: Array.isArray(payload.failed_runs) ? payload.failed_runs : [],
             cancelled_tasks: Array.isArray(payload.cancelled_tasks) ? payload.cancelled_tasks : [],
             failed_tasks: Array.isArray(payload.failed_tasks) ? payload.failed_tasks : [],
@@ -810,6 +977,22 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
         break;
       }
     }
+  }
+
+  // 对所有已终态的 run_id（包括事件流内终态事件与外部 settledRunIds）统一二次收口，
+  // 杜绝乱序到达或遗漏封口导致 thinking / tool_round 永久停留在活跃态。
+  const settledSet = new Set<string>(terminalStatusByRun.keys());
+  if (options?.settledRunIds) {
+    for (const rid of options.settledRunIds) {
+      if (typeof rid === "string" && rid) settledSet.add(rid);
+    }
+  }
+  for (const rid of settledSet) {
+    const term = terminalStatusByRun.get(rid) ?? {
+      status: "interrupted" as const,
+      summaryZh: "工具执行已结束",
+    };
+    clampOpenItemsForRun(items, rid, term.status, term.summaryZh);
   }
 
   return items;

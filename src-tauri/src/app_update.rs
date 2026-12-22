@@ -10,6 +10,7 @@ use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -22,25 +23,280 @@ use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+const GITHUB_WEB_LATEST_RELEASE_URL: &str = "https://github.com/hhanmj/EOStage/releases/latest";
+const GITHUB_RELEASES_DOWNLOAD_BASE_URL: &str = concat!(
+    "https://",
+    "github.com",
+    "/hhanmj/EOStage/releases/download"
+);
+const GITHUB_RELEASES_HTML_URL: &str =
+    concat!("https://", "github.com", "/hhanmj/EOStage/releases");
+const GITHUB_RELEASES_TAG_PREFIX: &str =
+    concat!("https://", "github.com", "/hhanmj/EOStage/releases/tag/");
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/hhanmj/EOStage/releases/latest";
 const GITHUB_RELEASES_HTML_PREFIX: &str = "https://github.com/hhanmj/EOStage/";
+const GITCODE_API_LATEST_RELEASE_URL: &str =
+    "https://api.gitcode.com/api/v5/repos/hhanmj/EOStage/releases/latest";
+const GITCODE_RELEASES_DOWNLOAD_BASE_URL: &str = concat!(
+    "https://",
+    "gitcode.com",
+    "/hhanmj/EOStage/releases/download"
+);
+const GITCODE_RELEASES_HTML_PREFIX: &str = concat!("https://", "gitcode.com", "/hhanmj/EOStage/");
+const GITCODE_RELEASES_HTML_URL: &str =
+    concat!("https://", "gitcode.com", "/hhanmj/EOStage/releases");
+const GITCODE_RELEASES_TAG_PREFIX: &str =
+    concat!("https://", "gitcode.com", "/hhanmj/EOStage/releases/tag/");
 const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
-const METADATA_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+const METADATA_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const INSTALLER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const INSTALLER_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(22);
+const DIRECT_METADATA_FALLBACK_CAP: Duration = Duration::from_secs(4);
+const DIRECT_DOWNLOAD_FALLBACK_CAP: Duration = Duration::from_secs(10);
+const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(250);
+const SPEED_ROLLING_WINDOW: Duration = Duration::from_millis(1500);
+const SPEED_ROLLING_MIN_SPAN: Duration = Duration::from_millis(200);
 const VERIFIED_RELEASE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const UPDATE_DOWNLOAD_CANCELLED_CODE: &str = "UPDATE_DOWNLOAD_CANCELLED";
+const UPDATE_DOWNLOAD_STALLED_CODE: &str = "UPDATE_DOWNLOAD_STALLED";
 
-static VERIFIED_RELEASE_CACHE: OnceLock<Mutex<Option<VerifiedReleaseRecord>>> = OnceLock::new();
+const MAX_PRE_CANCEL_TOMBSTONES: usize = 64;
+
+#[derive(Default)]
+struct VerifiedReleaseCacheState {
+    latest_seq: u64,
+    record: Option<VerifiedReleaseRecord>,
+}
+
+struct ActiveUpdateDownload {
+    attempt_id: String,
+    version: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct UpdateDownloadRegistry {
+    active: Option<ActiveUpdateDownload>,
+    pre_cancelled_attempts: std::collections::VecDeque<String>,
+}
+
+static VERIFIED_RELEASE_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+static VERIFIED_RELEASE_CACHE: OnceLock<Mutex<VerifiedReleaseCacheState>> = OnceLock::new();
 static UPDATE_INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static UPDATE_DOWNLOAD_GEN: AtomicU64 = AtomicU64::new(0);
+static UPDATE_DOWNLOAD_REGISTRY: OnceLock<Mutex<UpdateDownloadRegistry>> = OnceLock::new();
 
-fn verified_release_cache() -> &'static Mutex<Option<VerifiedReleaseRecord>> {
-    VERIFIED_RELEASE_CACHE.get_or_init(|| Mutex::new(None))
+fn update_download_registry() -> &'static Mutex<UpdateDownloadRegistry> {
+    UPDATE_DOWNLOAD_REGISTRY.get_or_init(|| Mutex::new(UpdateDownloadRegistry::default()))
+}
+
+fn next_update_download_gen() -> u64 {
+    UPDATE_DOWNLOAD_GEN.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn normalize_attempt_id(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err("UPDATE_INVALID_ATTEMPT_ID: 更新任务标识格式无效".to_owned());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+struct ActiveDownloadSessionGuard<'a> {
+    registry: &'a Mutex<UpdateDownloadRegistry>,
+    attempt_id: String,
+}
+
+impl<'a> ActiveDownloadSessionGuard<'a> {
+    fn try_register(
+        registry: &'a Mutex<UpdateDownloadRegistry>,
+        attempt_id: String,
+        version: String,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let mut guard = registry
+            .lock()
+            .map_err(|_| "UPDATE_REGISTRY_UNAVAILABLE: 更新任务状态锁异常".to_owned())?;
+        if let Some(pos) = guard
+            .pre_cancelled_attempts
+            .iter()
+            .position(|id| id == &attempt_id)
+        {
+            guard.pre_cancelled_attempts.remove(pos);
+            cancelled.store(true, Ordering::SeqCst);
+            return Err(format!("{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"));
+        }
+        if guard.active.is_some() {
+            return Err(
+                "UPDATE_INSTALL_IN_PROGRESS: 已有更新下载任务正在进行，请勿重复提交".to_owned(),
+            );
+        }
+        guard.active = Some(ActiveUpdateDownload {
+            attempt_id: attempt_id.clone(),
+            version,
+            cancelled,
+        });
+        Ok(Self {
+            registry,
+            attempt_id,
+        })
+    }
+}
+
+impl Drop for ActiveDownloadSessionGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.lock() {
+            if guard
+                .active
+                .as_ref()
+                .is_some_and(|session| session.attempt_id == self.attempt_id)
+            {
+                guard.active = None;
+            }
+        }
+    }
+}
+
+fn push_pre_cancel_tombstone(registry: &mut UpdateDownloadRegistry, attempt_id: String) {
+    if registry.pre_cancelled_attempts.contains(&attempt_id) {
+        return;
+    }
+    if registry.pre_cancelled_attempts.len() >= MAX_PRE_CANCEL_TOMBSTONES {
+        registry.pre_cancelled_attempts.pop_front();
+    }
+    registry.pre_cancelled_attempts.push_back(attempt_id);
+}
+
+fn cancel_update_download_in_registry(
+    registry: &Mutex<UpdateDownloadRegistry>,
+    version: Option<&str>,
+    attempt_id: Option<&str>,
+) -> AppUpdateCancelResult {
+    let target_ver = version.map(normalize_version_str).filter(|v| !v.is_empty());
+    let target_attempt = attempt_id.map(str::trim).filter(|s| !s.is_empty());
+    let Ok(mut guard) = registry.lock() else {
+        return AppUpdateCancelResult {
+            cancelled: false,
+            version: None,
+            attempt_id: None,
+        };
+    };
+
+    if let Some(want_id) = target_attempt {
+        if let Some(ref active) = guard.active {
+            if active.attempt_id == want_id {
+                if let Some(ref want_ver) = target_ver {
+                    if active.version != *want_ver {
+                        return AppUpdateCancelResult {
+                            cancelled: false,
+                            version: Some(active.version.clone()),
+                            attempt_id: Some(active.attempt_id.clone()),
+                        };
+                    }
+                }
+                active.cancelled.store(true, Ordering::SeqCst);
+                return AppUpdateCancelResult {
+                    cancelled: true,
+                    version: Some(active.version.clone()),
+                    attempt_id: Some(active.attempt_id.clone()),
+                };
+            }
+        }
+        // Attempt not registered yet (or already finished): tombstone this exact ID so it aborts immediately on start
+        // without affecting any different active or future attempt.
+        push_pre_cancel_tombstone(&mut guard, want_id.to_owned());
+        return AppUpdateCancelResult {
+            cancelled: true,
+            version: target_ver,
+            attempt_id: Some(want_id.to_owned()),
+        };
+    }
+
+    let Some(ref active) = guard.active else {
+        return AppUpdateCancelResult {
+            cancelled: false,
+            version: None,
+            attempt_id: None,
+        };
+    };
+    if let Some(ref want_ver) = target_ver {
+        if active.version != *want_ver {
+            return AppUpdateCancelResult {
+                cancelled: false,
+                version: Some(active.version.clone()),
+                attempt_id: Some(active.attempt_id.clone()),
+            };
+        }
+    }
+    active.cancelled.store(true, Ordering::SeqCst);
+    AppUpdateCancelResult {
+        cancelled: true,
+        version: Some(active.version.clone()),
+        attempt_id: Some(active.attempt_id.clone()),
+    }
+}
+
+pub fn cancel_app_update_download(
+    version: Option<&str>,
+    attempt_id: Option<&str>,
+) -> AppUpdateCancelResult {
+    cancel_update_download_in_registry(update_download_registry(), version, attempt_id)
+}
+
+fn verified_release_cache() -> &'static Mutex<VerifiedReleaseCacheState> {
+    VERIFIED_RELEASE_CACHE.get_or_init(|| Mutex::new(VerifiedReleaseCacheState::default()))
+}
+
+fn next_verified_release_cache_seq() -> u64 {
+    VERIFIED_RELEASE_CACHE_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn update_verified_release_cache_state(
+    state: &mut VerifiedReleaseCacheState,
+    seq: u64,
+    status: &str,
+    has_update: bool,
+    verified: Option<VerifiedReleaseRecord>,
+) {
+    // Transient offline/timeout failures must never clear or overwrite a previously verified release.
+    if status == "offline_error" {
+        return;
+    }
+    if seq < state.latest_seq {
+        return;
+    }
+    state.latest_seq = seq;
+    // Advance latest_seq and overwrite record even when verified is None (e.g. unverified-asset release)
+    // so an older in-flight check cannot repopulate stale installer metadata.
+    state.record = if has_update { verified } else { None };
+}
+
+fn update_verified_release_cache(
+    seq: u64,
+    status: &str,
+    has_update: bool,
+    verified: Option<VerifiedReleaseRecord>,
+) {
+    if let Ok(mut guard) = verified_release_cache().lock() {
+        update_verified_release_cache_state(&mut guard, seq, status, has_update, verified);
+    }
 }
 
 struct InstallFlightGuard<'a>(&'a AtomicBool);
@@ -75,6 +331,10 @@ pub struct AppUpdateCheckResult {
     pub latest_version: Option<String>,
     pub has_update: bool,
     pub release_url: Option<String>,
+    #[serde(default)]
+    pub github_release_url: Option<String>,
+    #[serde(default)]
+    pub gitcode_release_url: Option<String>,
     pub release_notes: Option<String>,
     #[serde(default)]
     pub published_at: Option<String>,
@@ -82,6 +342,10 @@ pub struct AppUpdateCheckResult {
     pub installer_asset_name: Option<String>,
     #[serde(default)]
     pub installer_download_url: Option<String>,
+    #[serde(default)]
+    pub github_download_url: Option<String>,
+    #[serde(default)]
+    pub gitcode_download_url: Option<String>,
     #[serde(default)]
     pub installer_sha256: Option<String>,
     #[serde(default)]
@@ -97,11 +361,156 @@ pub struct AppUpdateCheckResult {
 pub struct AppUpdateInstallRequest {
     pub version: String,
     #[serde(default)]
+    pub attempt_id: Option<String>,
+    #[serde(default)]
     pub asset_name: Option<String>,
     #[serde(default)]
     pub expected_sha256: Option<String>,
     #[serde(default)]
     pub launch_after_download: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AppUpdateCancelRequest {
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppUpdateCancelResult {
+    pub cancelled: bool,
+    pub version: Option<String>,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppUpdateDownloadProgress {
+    pub version: String,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    #[serde(default)]
+    pub sequence: u64,
+    pub phase: String, // "connecting" | "downloading" | "verifying" | "installing"
+    #[serde(default)]
+    pub mirror: Option<String>, // "gitcode" | "github"
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub bytes_per_second: Option<u64>,
+    #[serde(default)]
+    pub speed_bytes_per_sec: Option<u64>,
+    #[serde(default)]
+    pub switching_from: Option<String>,
+    #[serde(default)]
+    pub switch_reason: Option<String>,
+}
+
+pub type AppUpdateProgressCallback = Arc<dyn Fn(AppUpdateDownloadProgress) + Send + Sync>;
+
+#[allow(clippy::too_many_arguments)]
+fn emit_progress(
+    cb: Option<&AppUpdateProgressCallback>,
+    sequence_counter: &AtomicU64,
+    version: &str,
+    attempt_id: Option<&str>,
+    phase: &str,
+    mirror: Option<&str>,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    speed_bytes_per_sec: Option<u64>,
+    switching_from: Option<&str>,
+    switch_reason: Option<&str>,
+) {
+    if let Some(callback) = cb {
+        let sequence = sequence_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        callback(AppUpdateDownloadProgress {
+            version: version.to_owned(),
+            attempt_id: attempt_id.map(str::to_owned),
+            sequence,
+            phase: phase.to_owned(),
+            mirror: mirror.map(str::to_owned),
+            downloaded_bytes,
+            total_bytes,
+            bytes_per_second: speed_bytes_per_sec,
+            speed_bytes_per_sec,
+            switching_from: switching_from.map(str::to_owned),
+            switch_reason: switch_reason.map(str::to_owned),
+        });
+    }
+}
+
+struct RollingSpeedTracker {
+    samples: VecDeque<(Instant, u64)>,
+    window: Duration,
+    min_span: Duration,
+}
+
+impl RollingSpeedTracker {
+    fn new(started_at: Instant) -> Self {
+        let mut samples = VecDeque::with_capacity(32);
+        samples.push_back((started_at, 0));
+        Self {
+            samples,
+            window: SPEED_ROLLING_WINDOW,
+            min_span: SPEED_ROLLING_MIN_SPAN,
+        }
+    }
+
+    fn record(&mut self, now: Instant, cumulative_bytes: u64) {
+        if let Some((last_t, last_b)) = self.samples.back_mut() {
+            if now.saturating_duration_since(*last_t) < Duration::from_millis(50) {
+                *last_b = cumulative_bytes;
+            } else {
+                self.samples.push_back((now, cumulative_bytes));
+            }
+        } else {
+            self.samples.push_back((now, cumulative_bytes));
+        }
+        while self.samples.len() > 2 {
+            if let Some((second_t, _)) = self.samples.get(1) {
+                if now.saturating_duration_since(*second_t) >= self.window {
+                    self.samples.pop_front();
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    fn speed_bytes_per_sec(&self, now: Instant, cumulative_bytes: u64) -> Option<u64> {
+        let (oldest_t, oldest_b) = self.samples.front().copied()?;
+        let span = now.saturating_duration_since(oldest_t);
+        if span < self.min_span {
+            return None;
+        }
+        let delta = cumulative_bytes.saturating_sub(oldest_b);
+        let secs = span.as_secs_f64();
+        if secs <= 0.0 {
+            return None;
+        }
+        Some((delta as f64 / secs).round() as u64)
+    }
+}
+
+fn check_user_cancelled(user_cancelled: Option<&AtomicBool>) -> Result<(), DirectFetchError> {
+    if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(DirectFetchError::Terminal(format!(
+            "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+        )));
+    }
+    Ok(())
+}
+
+fn is_io_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+        .is_some_and(|re| re.is_timeout())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,6 +519,8 @@ pub struct AppUpdateInstallResult {
     pub sha256: String,
     pub size_bytes: u64,
     pub launched: bool,
+    #[serde(default)]
+    pub should_exit: bool,
     pub install_strategy: String,
     pub message_zh: String,
 }
@@ -218,6 +629,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UrlAllowlistKind {
     ReleaseCheck,
+    ReleaseMetadataRedirect,
     InstallerInitial,
     InstallerRedirect,
 }
@@ -276,6 +688,134 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn is_safe_release_subpath(path: &str) -> bool {
+    !path.contains("..") && !path.contains("//") && !path.contains('\\')
+}
+
+fn is_allowed_gitcode_attach_download_path(path: &str) -> bool {
+    if !is_safe_release_subpath(path) {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v5/repos/hhanmj/EOStage/releases/") else {
+        return false;
+    };
+    let Some(before_download) = rest.strip_suffix("/download") else {
+        return false;
+    };
+    let mut parts = before_download.split('/');
+    let (Some(tag), Some(attach), Some(file), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !tag.is_empty() && attach == "attach_files" && !file.is_empty()
+}
+
+fn is_allowed_repo_download_path(path: &str) -> bool {
+    if !is_safe_release_subpath(path) {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/hhanmj/EOStage/releases/download/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let (Some(tag), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !tag.is_empty() && !file.is_empty()
+}
+
+fn is_allowed_repo_tag_path(path: &str) -> bool {
+    if !is_safe_release_subpath(path) {
+        return false;
+    }
+    let Some(tag) = path.strip_prefix("/hhanmj/EOStage/releases/tag/") else {
+        return false;
+    };
+    !tag.is_empty() && !tag.contains('/')
+}
+
+fn is_allowed_release_check_url(host: &str, path: &str) -> bool {
+    match host {
+        "api.github.com" => path == "/repos/hhanmj/EOStage/releases/latest",
+        "github.com" => {
+            path == "/hhanmj/EOStage/releases/latest"
+                || is_allowed_repo_tag_path(path)
+                || is_allowed_repo_download_path(path)
+        }
+        "api.gitcode.com" => {
+            path == "/api/v5/repos/hhanmj/EOStage/releases/latest"
+                || is_allowed_gitcode_attach_download_path(path)
+        }
+        "gitcode.com" => {
+            path == "/hhanmj/EOStage/releases/latest"
+                || is_allowed_repo_tag_path(path)
+                || is_allowed_repo_download_path(path)
+        }
+        _ => false,
+    }
+}
+
+fn is_allowed_installer_initial_url(host: &str, path: &str) -> bool {
+    match host {
+        "github.com" => is_allowed_repo_download_path(path),
+        "api.github.com" => path
+            .strip_prefix("/repos/hhanmj/EOStage/releases/assets/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
+        "gitcode.com" => is_allowed_repo_download_path(path),
+        "api.gitcode.com" => is_allowed_gitcode_attach_download_path(path),
+        _ => false,
+    }
+}
+
+fn is_allowed_cdn_redirect_host(host: &str, path: &str) -> bool {
+    matches!(
+        host,
+        "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "file-cdn.gitcode.com"
+    ) && !path.is_empty()
+        && path != "/"
+}
+
+fn reject_encoded_traversal(raw: &str) -> Result<(), String> {
+    let path = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ["%2e", "%2f", "%5c"]
+        .iter()
+        .any(|token| path.contains(token))
+    {
+        return Err("UPDATE_URL_INVALID: encoded path delimiter".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_redirect_provider(origin: &str, target: &str) -> Result<(), String> {
+    let allowed = match origin {
+        "github.com" | "api.github.com" => matches!(
+            target,
+            "github.com"
+                | "api.github.com"
+                | "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+                | "github-releases.githubusercontent.com"
+        ),
+        "gitcode.com" | "api.gitcode.com" => matches!(
+            target,
+            "gitcode.com" | "api.gitcode.com" | "file-cdn.gitcode.com"
+        ),
+        _ => origin == target,
+    };
+    if !allowed {
+        return Err("UPDATE_URL_PROVIDER_REJECTED: cross-provider redirect".to_owned());
+    }
+    Ok(())
+}
+
 fn validate_url_against_allowlist(
     raw: &str,
     kind: UrlAllowlistKind,
@@ -289,6 +829,7 @@ fn validate_url_against_allowlist(
     {
         return Err("UPDATE_URL_INVALID: 更新地址为空或包含非法字符".to_owned());
     }
+    reject_encoded_traversal(trimmed)?;
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|e| format!("UPDATE_URL_PARSE_FAILED: 更新地址格式无效: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -331,22 +872,15 @@ fn validate_url_against_allowlist(
 
     let path = parsed.path();
     let allowed = match kind {
-        UrlAllowlistKind::ReleaseCheck => {
-            host == "api.github.com" && path == "/repos/hhanmj/EOStage/releases/latest"
+        UrlAllowlistKind::ReleaseCheck => is_allowed_release_check_url(&host, path),
+        UrlAllowlistKind::ReleaseMetadataRedirect => {
+            is_allowed_release_check_url(&host, path) || is_allowed_cdn_redirect_host(&host, path)
         }
-        UrlAllowlistKind::InstallerInitial => match host.as_str() {
-            "github.com" => path.starts_with("/hhanmj/EOStage/releases/download/"),
-            "api.github.com" => path.starts_with("/repos/hhanmj/EOStage/releases/assets/"),
-            _ => false,
-        },
-        UrlAllowlistKind::InstallerRedirect => match host.as_str() {
-            "github.com" => path.starts_with("/hhanmj/EOStage/releases/download/"),
-            "api.github.com" => path.starts_with("/repos/hhanmj/EOStage/releases/assets/"),
-            "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "github-releases.githubusercontent.com" => !path.is_empty() && path != "/",
-            _ => false,
-        },
+        UrlAllowlistKind::InstallerInitial => is_allowed_installer_initial_url(&host, path),
+        UrlAllowlistKind::InstallerRedirect => {
+            is_allowed_installer_initial_url(&host, path)
+                || is_allowed_cdn_redirect_host(&host, path)
+        }
     };
     if !allowed {
         return Err(format!(
@@ -364,7 +898,7 @@ fn validate_url_against_allowlist(
 }
 
 fn sanitize_release_html_url(raw: Option<&str>) -> String {
-    let default_url = "https://github.com/hhanmj/EOStage/releases".to_owned();
+    let default_url = GITHUB_RELEASES_HTML_URL.to_owned();
     let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return default_url;
     };
@@ -380,6 +914,25 @@ fn sanitize_release_html_url(raw: Option<&str>) -> String {
     }
 }
 
+fn sanitize_gitcode_release_html_url(raw: Option<&str>, tag: Option<&str>) -> String {
+    if let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if candidate.starts_with(GITCODE_RELEASES_HTML_PREFIX)
+            && !candidate.contains('@')
+            && !candidate
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return candidate.to_owned();
+        }
+    }
+    if let Some(tag_val) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_safe_release_subpath(tag_val) && !tag_val.contains('/') {
+            return format!("{GITCODE_RELEASES_TAG_PREFIX}{tag_val}");
+        }
+    }
+    GITCODE_RELEASES_HTML_URL.to_owned()
+}
+
 fn remaining_budget(deadline: Instant, timeout_code: &str) -> Result<Duration, String> {
     let now = Instant::now();
     if now >= deadline {
@@ -388,6 +941,7 @@ fn remaining_budget(deadline: Instant, timeout_code: &str) -> Result<Duration, S
     Ok(deadline.saturating_duration_since(now))
 }
 
+#[cfg(test)]
 fn run_with_hard_deadline<T, F>(
     deadline: Instant,
     timeout_code: &str,
@@ -398,24 +952,165 @@ where
     T: Send + 'static,
     F: FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
 {
-    let budget = remaining_budget(deadline, timeout_code)?;
-    let (tx, rx) = mpsc::sync_channel::<Result<T, String>>(1);
-    let worker_cancel = Arc::clone(cancelled);
+    run_with_hard_deadline_err::<T, String, F>(deadline, timeout_code, cancelled, task)
+}
+
+#[cfg(test)]
+fn run_with_hard_deadline_err<T, E, F>(
+    deadline: Instant,
+    timeout_code: &str,
+    cancelled: &Arc<AtomicBool>,
+    task: F,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<String> + Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, E> + Send + 'static,
+{
+    run_with_hard_deadline_cancellable(deadline, timeout_code, cancelled, None, None, task)
+}
+
+#[derive(Default)]
+struct TempFileLifecycleState {
+    active: bool,
+    aborted: bool,
+}
+
+#[derive(Default)]
+struct TempFileLifecycle {
+    state: Mutex<TempFileLifecycleState>,
+    cvar: std::sync::Condvar,
+}
+
+impl TempFileLifecycle {
+    fn try_enter(self: &Arc<Self>) -> Result<TempFileLifecycleGuard, DirectFetchError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.aborted {
+            return Err(DirectFetchError::Terminal(format!(
+                "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+            )));
+        }
+        guard.active = true;
+        Ok(TempFileLifecycleGuard(Arc::clone(self)))
+    }
+
+    fn abort_and_wait(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.aborted = true;
+        while guard.active {
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+struct TempFileLifecycleGuard(Arc<TempFileLifecycle>);
+
+impl Drop for TempFileLifecycleGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active = false;
+        self.0.cvar.notify_all();
+    }
+}
+
+fn abort_channel_and_wait<T>(
+    rx: mpsc::Receiver<T>,
+    attempt_cancelled: &AtomicBool,
+    temp_lifecycle: Option<&Arc<TempFileLifecycle>>,
+) {
+    attempt_cancelled.store(true, Ordering::SeqCst);
+    // Drop `rx` BEFORE waiting on `temp_lifecycle` so any unread `Ok(StagedDownload)`
+    // queued in the channel closes its handle, unlinks `.part`, and notifies Condvar.
+    drop(rx);
+    if let Some(lc) = temp_lifecycle {
+        lc.abort_and_wait();
+    }
+}
+
+fn run_with_hard_deadline_cancellable<T, E, F>(
+    deadline: Instant,
+    timeout_code: &str,
+    attempt_cancelled: &Arc<AtomicBool>,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+    temp_lifecycle: Option<&Arc<TempFileLifecycle>>,
+    task: F,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<String> + Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, E> + Send + 'static,
+{
+    if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        attempt_cancelled.store(true, Ordering::SeqCst);
+        if let Some(lc) = temp_lifecycle {
+            lc.abort_and_wait();
+        }
+        return Err(E::from(format!(
+            "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+        )));
+    }
+    let _ = remaining_budget(deadline, timeout_code).map_err(E::from)?;
+    let (tx, rx) = mpsc::sync_channel::<Result<T, E>>(1);
+    let worker_cancel = Arc::clone(attempt_cancelled);
+    let worker_user_cancel = user_cancelled.map(Arc::clone);
     std::thread::Builder::new()
         .name("app-update-net".to_owned())
         .spawn(move || {
             let res = task(Arc::clone(&worker_cancel));
-            if !worker_cancel.load(Ordering::SeqCst) {
+            let cancelled_now = worker_cancel.load(Ordering::SeqCst)
+                || worker_user_cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+            if cancelled_now {
+                drop(res);
+            } else {
                 let _ = tx.try_send(res);
             }
         })
-        .map_err(|e| format!("启动更新网络线程失败: {e}"))?;
+        .map_err(|e| E::from(format!("启动更新网络线程失败: {e}")))?;
 
-    match rx.recv_timeout(budget) {
-        Ok(res) => res,
-        Err(_) => {
-            cancelled.store(true, Ordering::SeqCst);
-            Err(format!("{timeout_code}: 更新网络操作超出总时间预算"))
+    loop {
+        if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            abort_channel_and_wait(rx, attempt_cancelled, temp_lifecycle);
+            return Err(E::from(format!(
+                "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+            )));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            abort_channel_and_wait(rx, attempt_cancelled, temp_lifecycle);
+            return Err(E::from(format!(
+                "{timeout_code}: 更新网络操作超出总时间预算"
+            )));
+        }
+        let wait_slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        match rx.recv_timeout(wait_slice) {
+            Ok(res) => return res,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                abort_channel_and_wait(rx, attempt_cancelled, temp_lifecycle);
+                if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(E::from(format!(
+                        "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+                    )));
+                }
+                return Err(E::from(format!(
+                    "{timeout_code}: 更新网络操作超出总时间预算"
+                )));
+            }
         }
     }
 }
@@ -821,6 +1516,27 @@ fn resolve_os_system_proxy(scheme: &str, host: &str, port: u16) -> Option<String
     }
 }
 
+/// Resolves the effective HTTP/HTTPS system proxy URL that applies to `(scheme, host, port)`,
+/// honoring `NO_PROXY` / OS bypass exceptions. Returns `Ok(None)` when requests to the URL
+/// go direct (no active proxy).
+pub(crate) fn resolve_effective_system_proxy_url(
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Result<Option<String>, String> {
+    let detected = match resolve_applicable_env_proxy_with_lookup(scheme, host, port, |k| {
+        std::env::var(k).ok()
+    }) {
+        EnvProxyDecision::Use(raw) => Some(raw),
+        EnvProxyDecision::Bypass => None,
+        EnvProxyDecision::Unset => resolve_os_system_proxy(scheme, host, port),
+    };
+    match detected {
+        Some(raw) => validate_proxy_url_scheme_and_host(&raw).map(Some),
+        None => Ok(None),
+    }
+}
+
 fn resolve_host_with_deadline_using<F>(
     lookup_host: &str,
     port: u16,
@@ -828,7 +1544,7 @@ fn resolve_host_with_deadline_using<F>(
     timeout_code: &str,
     allow_unresolved_for_proxy: bool,
     resolver: F,
-) -> Result<Option<Vec<SocketAddr>>, String>
+) -> Result<Option<Vec<SocketAddr>>, DirectFetchError>
 where
     F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
@@ -849,14 +1565,16 @@ where
                 if allow_unresolved_for_proxy {
                     return Ok(None);
                 }
-                return Err(format!("DNS 解析返回空地址 ({lookup_host})"));
+                return Err(DirectFetchError::RetryableTransport(format!(
+                    "DNS 解析返回空地址 ({lookup_host})"
+                )));
             }
             for addr in &addrs {
                 if is_forbidden_ip(addr.ip()) && !is_tun_fake_ip(addr.ip()) {
-                    return Err(format!(
+                    return Err(DirectFetchError::Terminal(format!(
                         "SSRF_FORBIDDEN_RESOLVED_IP: 拒绝连接内网或保留 IP ({})",
                         addr.ip()
-                    ));
+                    )));
                 }
             }
             Ok(Some(addrs))
@@ -866,14 +1584,18 @@ where
                 let _ = remaining_budget(deadline, timeout_code)?;
                 Ok(None)
             } else {
-                Err(format!("DNS 解析失败 ({lookup_host}): {e}"))
+                Err(DirectFetchError::RetryableTransport(format!(
+                    "DNS 解析失败 ({lookup_host}): {e}"
+                )))
             }
         }
         Err(_) => {
             if allow_unresolved_for_proxy && Instant::now() < deadline {
                 Ok(None)
             } else {
-                Err(format!("{timeout_code}: DNS 解析超时 ({lookup_host})"))
+                Err(DirectFetchError::RetryableTransport(format!(
+                    "{timeout_code}: DNS 解析超时 ({lookup_host})"
+                )))
             }
         }
     }
@@ -884,11 +1606,13 @@ fn resolve_host_with_deadline(
     port: u16,
     deadline: Instant,
     timeout_code: &str,
-) -> Result<Vec<SocketAddr>, String> {
+) -> Result<Vec<SocketAddr>, DirectFetchError> {
     resolve_host_with_deadline_using(lookup_host, port, deadline, timeout_code, false, |h, p| {
         (h.as_str(), p).to_socket_addrs().map(|it| it.collect())
     })?
-    .ok_or_else(|| format!("DNS 解析返回空地址 ({lookup_host})"))
+    .ok_or_else(|| {
+        DirectFetchError::RetryableTransport(format!("DNS 解析返回空地址 ({lookup_host})"))
+    })
 }
 
 fn screen_proxy_target_ips_with_resolver<F>(
@@ -901,29 +1625,134 @@ fn screen_proxy_target_ips_with_resolver<F>(
 where
     F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
-    let _ = resolve_host_with_deadline_using(
-        lookup_host,
-        port,
-        deadline,
-        timeout_code,
-        true,
-        resolver,
-    )?;
+    let _ =
+        resolve_host_with_deadline_using(lookup_host, port, deadline, timeout_code, true, resolver)
+            .map_err(DirectFetchError::into_message)?;
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+enum SystemProxyLookup {
+    OsAndEnv,
+    #[cfg(test)]
+    Fixed(Option<String>),
+}
+
+impl SystemProxyLookup {
+    fn resolve(&self, scheme: &str, host: &str, port: u16) -> Result<Option<String>, String> {
+        match self {
+            Self::OsAndEnv => resolve_effective_system_proxy_url(scheme, host, port),
+            #[cfg(test)]
+            Self::Fixed(val) => match val {
+                Some(raw) => validate_proxy_url_scheme_and_host(raw).map(Some),
+                None => Ok(None),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HopRouteMode {
+    UseConfiguredSettings,
+    ForceSystemProxy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirectFetchError {
+    RetryableTransport(String),
+    Terminal(String),
+}
+
+impl DirectFetchError {
+    fn is_retryable(&self) -> bool {
+        matches!(self, Self::RetryableTransport(_))
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::RetryableTransport(msg) | Self::Terminal(msg) => msg,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::RetryableTransport(msg) | Self::Terminal(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for DirectFetchError {
+    fn from(msg: String) -> Self {
+        Self::Terminal(msg)
+    }
+}
+
+fn is_retryable_reqwest_transport_error(e: &reqwest::Error) -> bool {
+    e.is_timeout()
+        || e.is_connect()
+        || (e.is_request()
+            && !e.is_builder()
+            && !e.is_redirect()
+            && !e.is_status()
+            && !e.is_decode())
+}
+
+fn classify_reqwest_direct_error(
+    e: &reqwest::Error,
+    attempt_deadline: Instant,
+    timeout_code: &str,
+) -> DirectFetchError {
+    if e.is_builder() || e.is_redirect() || e.is_status() || e.is_decode() {
+        return DirectFetchError::Terminal(format!("网络请求失败: {e}"));
+    }
+    if e.is_timeout() || Instant::now() >= attempt_deadline {
+        DirectFetchError::RetryableTransport(format!("{timeout_code}: 更新网络请求超时"))
+    } else if is_retryable_reqwest_transport_error(e) {
+        DirectFetchError::RetryableTransport(format!("网络请求失败: {e}"))
+    } else {
+        DirectFetchError::Terminal(format!("网络请求失败: {e}"))
+    }
+}
+
+#[cfg(test)]
 fn build_pinned_client_for_hop(
     application: &AgentApplication,
     hop: &ParsedValidatedUrl,
     deadline: Instant,
     timeout_code: &str,
 ) -> Result<reqwest::blocking::Client, String> {
+    build_pinned_client_for_hop_with_resolver(
+        application,
+        hop,
+        deadline,
+        deadline,
+        timeout_code,
+        HopRouteMode::UseConfiguredSettings,
+        false,
+        &SystemProxyLookup::OsAndEnv,
+    )
+    .map_err(DirectFetchError::into_message)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pinned_client_for_hop_with_resolver(
+    application: &AgentApplication,
+    hop: &ParsedValidatedUrl,
+    transfer_deadline: Instant,
+    connect_deadline: Instant,
+    timeout_code: &str,
+    route_mode: HopRouteMode,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+) -> Result<reqwest::blocking::Client, DirectFetchError> {
     let settings = application
         .0
         .get_network_settings()
-        .map_err(|_| "网络配置不可用".to_owned())?;
+        .map_err(|_| DirectFetchError::Terminal("网络配置不可用".to_owned()))?;
     let user_agent = format!("EOStage/{}", env!("CARGO_PKG_VERSION"));
-    let _ = remaining_budget(deadline, timeout_code)?;
+    let _ = remaining_budget(transfer_deadline, timeout_code)?;
+    let _ = remaining_budget(connect_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
 
     let mut builder = reqwest::blocking::Client::builder()
         .redirect(Policy::none())
@@ -932,71 +1761,75 @@ fn build_pinned_client_for_hop(
 
     let mut proxy_override: Option<reqwest::Proxy> = None;
     let mut resolved_addrs: Option<Vec<SocketAddr>> = None;
+    let apply_network_policy = !hop.is_loopback || allow_loopback_proxy_in_test;
 
-    if !hop.is_loopback {
-        match settings.proxy_mode() {
-            NetworkProxyMode::Manual => {
-                let raw = settings.proxy_url.trim();
-                if !raw.is_empty() {
-                    let clean_proxy = validate_proxy_url_scheme_and_host(raw)?;
-                    proxy_override = Some(
-                        reqwest::Proxy::all(&clean_proxy)
-                            .map_err(|e| format!("代理地址无效: {e}"))?,
-                    );
-                }
-            }
-            NetworkProxyMode::Auto => {
-                let detected_proxy = match resolve_applicable_env_proxy_with_lookup(
-                    &hop.scheme,
-                    &hop.host,
-                    hop.port,
-                    |k| std::env::var(k).ok(),
-                ) {
-                    EnvProxyDecision::Use(raw) => Some(raw),
-                    EnvProxyDecision::Bypass => None,
-                    EnvProxyDecision::Unset => {
-                        resolve_os_system_proxy(&hop.scheme, &hop.host, hop.port)
-                    }
-                };
-                if let Some(raw) = detected_proxy {
+    if apply_network_policy {
+        match route_mode {
+            HopRouteMode::ForceSystemProxy => {
+                if let Some(raw) = system_proxy_lookup.resolve(&hop.scheme, &hop.host, hop.port)? {
                     let clean_proxy = validate_proxy_url_scheme_and_host(&raw)?;
-                    proxy_override = Some(
-                        reqwest::Proxy::all(&clean_proxy)
-                            .map_err(|e| format!("系统代理地址无效: {e}"))?,
-                    );
+                    proxy_override = Some(reqwest::Proxy::all(&clean_proxy).map_err(|e| {
+                        DirectFetchError::Terminal(format!("系统代理地址无效: {e}"))
+                    })?);
                 }
             }
-            NetworkProxyMode::Direct => {}
+            HopRouteMode::UseConfiguredSettings => match settings.proxy_mode() {
+                NetworkProxyMode::Manual => {
+                    let raw = settings.proxy_url.trim();
+                    if !raw.is_empty() {
+                        let clean_proxy = validate_proxy_url_scheme_and_host(raw)?;
+                        proxy_override = Some(reqwest::Proxy::all(&clean_proxy).map_err(|e| {
+                            DirectFetchError::Terminal(format!("代理地址无效: {e}"))
+                        })?);
+                    }
+                }
+                NetworkProxyMode::Auto => {
+                    if let Some(raw) =
+                        system_proxy_lookup.resolve(&hop.scheme, &hop.host, hop.port)?
+                    {
+                        let clean_proxy = validate_proxy_url_scheme_and_host(&raw)?;
+                        proxy_override = Some(reqwest::Proxy::all(&clean_proxy).map_err(|e| {
+                            DirectFetchError::Terminal(format!("系统代理地址无效: {e}"))
+                        })?);
+                    }
+                }
+                NetworkProxyMode::Direct => {}
+            },
         }
 
-        let lookup_host = hop.host.trim_matches(['[', ']']);
-        if proxy_override.is_some() {
-            // Major 7 & 8 fix: When routing through Manual/env/OS proxy, run a bounded local DNS
-            // screen to block internal/reserved IPs if resolvable while still permitting proxy-only
-            // networks whose local resolver cannot query external public DNS.
-            screen_proxy_target_ips_with_resolver(
-                lookup_host,
-                hop.port,
-                deadline,
-                timeout_code,
-                |h, p| (h.as_str(), p).to_socket_addrs().map(|it| it.collect()),
-            )?;
-        } else {
-            resolved_addrs = Some(resolve_host_with_deadline(
-                lookup_host,
-                hop.port,
-                deadline,
-                timeout_code,
-            )?);
+        if !hop.is_loopback {
+            let lookup_host = hop.host.trim_matches(['[', ']']);
+            if proxy_override.is_some() {
+                // Major 7 & 8 fix: When routing through Manual/env/OS proxy, run a bounded local DNS
+                // screen to block internal/reserved IPs if resolvable while still permitting proxy-only
+                // networks whose local resolver cannot query external public DNS.
+                screen_proxy_target_ips_with_resolver(
+                    lookup_host,
+                    hop.port,
+                    connect_deadline,
+                    timeout_code,
+                    |h, p| (h.as_str(), p).to_socket_addrs().map(|it| it.collect()),
+                )?;
+            } else {
+                resolved_addrs = Some(resolve_host_with_deadline(
+                    lookup_host,
+                    hop.port,
+                    connect_deadline,
+                    timeout_code,
+                )?);
+            }
         }
     }
 
-    // Recompute the remaining budget AFTER DNS resolution / proxy discovery so
-    // the total DNS + connect + transfer operation obeys `deadline`.
-    let post_dns_budget = remaining_budget(deadline, timeout_code)?;
+    // Recompute remaining budgets AFTER DNS resolution / proxy discovery:
+    // keep the full transfer budget for response-body streaming while bounding
+    // connection establishment to the direct-probe deadline (capped at 15s).
+    let post_dns_transfer_budget = remaining_budget(transfer_deadline, timeout_code)?;
+    let post_dns_connect_budget = remaining_budget(connect_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
     builder = builder
-        .timeout(post_dns_budget)
-        .connect_timeout(post_dns_budget.min(Duration::from_secs(15)));
+        .timeout(post_dns_transfer_budget)
+        .connect_timeout(post_dns_connect_budget.min(Duration::from_secs(15)));
 
     if let Some(proxy) = proxy_override {
         builder = builder.proxy(proxy);
@@ -1007,11 +1840,82 @@ fn build_pinned_client_for_hop(
 
     builder
         .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+        .map_err(|e| DirectFetchError::Terminal(format!("创建 HTTP 客户端失败: {e}")))
+}
+
+fn send_request_with_header_deadline(
+    req: reqwest::blocking::RequestBuilder,
+    attempt_deadline: Instant,
+    transfer_deadline: Instant,
+    timeout_code: &str,
+) -> Result<reqwest::blocking::Response, DirectFetchError> {
+    let header_budget = remaining_budget(attempt_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
+    let _ = remaining_budget(transfer_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
+    if attempt_deadline >= transfer_deadline {
+        let resp = req
+            .send()
+            .map_err(|e| classify_reqwest_direct_error(&e, attempt_deadline, timeout_code))?;
+        remaining_budget(transfer_deadline, timeout_code)
+            .map_err(DirectFetchError::RetryableTransport)?;
+        return Ok(resp);
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("app-update-probe".to_owned())
+        .spawn(move || {
+            let _ = tx.try_send(req.send());
+        })
+        .map_err(|e| DirectFetchError::Terminal(format!("启动更新连接探测线程失败: {e}")))?;
+    match rx.recv_timeout(header_budget) {
+        Ok(Ok(resp)) => {
+            remaining_budget(transfer_deadline, timeout_code)
+                .map_err(DirectFetchError::RetryableTransport)?;
+            Ok(resp)
+        }
+        Ok(Err(e)) => Err(classify_reqwest_direct_error(
+            &e,
+            attempt_deadline,
+            timeout_code,
+        )),
+        Err(_) => Err(DirectFetchError::RetryableTransport(format!(
+            "{timeout_code}: 更新网络请求超时"
+        ))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fetch_with_validated_redirects(
+fn send_validated_hop_with_resolver(
+    application: &AgentApplication,
+    validated: &ParsedValidatedUrl,
+    accept_header: Option<&str>,
+    transfer_deadline: Instant,
+    attempt_deadline: Instant,
+    timeout_code: &str,
+    route_mode: HopRouteMode,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+) -> Result<reqwest::blocking::Response, DirectFetchError> {
+    let client = build_pinned_client_for_hop_with_resolver(
+        application,
+        validated,
+        transfer_deadline,
+        attempt_deadline,
+        timeout_code,
+        route_mode,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+    )?;
+    let mut req = client.get(&validated.canonical_url);
+    if let Some(accept) = accept_header {
+        req = req.header("Accept", accept);
+    }
+    send_request_with_header_deadline(req, attempt_deadline, transfer_deadline, timeout_code)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_with_validated_redirects_with_resolver_and_caps(
     application: &AgentApplication,
     initial_url: &str,
     initial_kind: UrlAllowlistKind,
@@ -1020,12 +1924,26 @@ fn fetch_with_validated_redirects(
     deadline: Instant,
     timeout_code: &str,
     allow_test_loopback: bool,
-) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl), String> {
+    initial_force_system_proxy: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    proxy_fallback_attempted: Option<&AtomicBool>,
+    direct_metadata_fallback_cap: Duration,
+    direct_download_fallback_cap: Duration,
+    user_cancelled: Option<&AtomicBool>,
+) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl, bool), DirectFetchError> {
     let initial_parsed =
         validate_url_against_allowlist(initial_url, initial_kind, allow_test_loopback)?;
     let mut current_url = initial_parsed.canonical_url.clone();
+    let mut use_system_proxy = initial_force_system_proxy;
+    let proxy_mode = application
+        .0
+        .get_network_settings()
+        .map(|s| s.proxy_mode())
+        .unwrap_or(NetworkProxyMode::Auto);
 
     for hop_idx in 0..=MAX_REDIRECT_HOPS {
+        check_user_cancelled(user_cancelled)?;
         let _ = remaining_budget(deadline, timeout_code)?;
         let hop_kind = if hop_idx == 0 {
             initial_kind
@@ -1035,26 +1953,86 @@ fn fetch_with_validated_redirects(
         let validated =
             validate_url_against_allowlist(&current_url, hop_kind, allow_test_loopback)?;
         if validated.is_loopback != initial_parsed.is_loopback {
-            return Err("SSRF_CROSS_ZONE_REDIRECT: 禁止公网与回环地址跨区重定向".to_owned());
+            return Err(DirectFetchError::Terminal(
+                "SSRF_CROSS_ZONE_REDIRECT: 禁止公网与回环地址跨区重定向".to_owned(),
+            ));
         }
-        let client = build_pinned_client_for_hop(application, &validated, deadline, timeout_code)?;
-        let _ = remaining_budget(deadline, timeout_code)?;
-        let mut req = client.get(&validated.canonical_url);
-        if let Some(accept) = accept_header {
-            req = req.header("Accept", accept);
-        }
-        let resp = req.send().map_err(|e| {
-            if e.is_timeout() || Instant::now() >= deadline {
-                format!("{timeout_code}: 更新网络请求超时")
+
+        validate_redirect_provider(&initial_parsed.host, &validated.host)?;
+        let can_fallback_this_hop = !use_system_proxy
+            && !proxy_fallback_attempted.is_some_and(|flag| flag.load(Ordering::Acquire))
+            && proxy_mode == NetworkProxyMode::Direct
+            && (!validated.is_loopback || allow_loopback_proxy_in_test);
+        let fallback_proxy = if can_fallback_this_hop {
+            system_proxy_lookup
+                .resolve(&validated.scheme, &validated.host, validated.port)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        let attempt_deadline = if fallback_proxy.is_some() {
+            let rem = remaining_budget(deadline, timeout_code)?;
+            let cap = if matches!(initial_kind, UrlAllowlistKind::ReleaseCheck) {
+                direct_metadata_fallback_cap
             } else {
-                format!("网络请求失败: {e}")
+                direct_download_fallback_cap
+            };
+            let direct_budget = (rem / 2).min(cap).max(rem.min(Duration::from_millis(500)));
+            Instant::now() + direct_budget
+        } else {
+            deadline
+        };
+
+        let initial_route_mode = if use_system_proxy {
+            HopRouteMode::ForceSystemProxy
+        } else {
+            HopRouteMode::UseConfiguredSettings
+        };
+        let resp = match send_validated_hop_with_resolver(
+            application,
+            &validated,
+            accept_header,
+            deadline,
+            attempt_deadline,
+            timeout_code,
+            initial_route_mode,
+            allow_loopback_proxy_in_test,
+            system_proxy_lookup,
+        ) {
+            Ok(resp) => resp,
+            Err(err)
+                if can_fallback_this_hop
+                    && fallback_proxy.is_some()
+                    && err.is_retryable()
+                    && !user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+                    && Instant::now() < deadline =>
+            {
+                use_system_proxy = true;
+                if let Some(flag) = proxy_fallback_attempted {
+                    flag.store(true, Ordering::Release);
+                }
+                send_validated_hop_with_resolver(
+                    application,
+                    &validated,
+                    accept_header,
+                    deadline,
+                    deadline,
+                    timeout_code,
+                    HopRouteMode::ForceSystemProxy,
+                    allow_loopback_proxy_in_test,
+                    system_proxy_lookup,
+                )?
             }
-        })?;
-        let _ = remaining_budget(deadline, timeout_code)?;
+            Err(err) => return Err(err),
+        };
 
         if resp.status().is_redirection() {
             if hop_idx >= MAX_REDIRECT_HOPS {
-                return Err("TOO_MANY_REDIRECTS: 更新重定向次数过多".to_owned());
+                return Err(DirectFetchError::Terminal(
+                    "TOO_MANY_REDIRECTS: 更新重定向次数过多".to_owned(),
+                ));
             }
             let loc = resp
                 .headers()
@@ -1062,20 +2040,27 @@ fn fetch_with_validated_redirects(
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "REDIRECT_MISSING_LOCATION: 重定向缺少目标地址".to_owned())?;
+                .ok_or_else(|| {
+                    DirectFetchError::Terminal(
+                        "REDIRECT_MISSING_LOCATION: 重定向缺少目标地址".to_owned(),
+                    )
+                })?;
+            reject_encoded_traversal(loc)?;
             let base = reqwest::Url::parse(&validated.canonical_url)
-                .map_err(|e| format!("解析基准 URL 失败: {e}"))?;
+                .map_err(|e| DirectFetchError::Terminal(format!("解析基准 URL 失败: {e}")))?;
             let joined = base
                 .join(loc)
-                .map_err(|e| format!("解析重定向地址失败: {e}"))?;
+                .map_err(|e| DirectFetchError::Terminal(format!("解析重定向地址失败: {e}")))?;
             current_url = joined.to_string();
             continue;
         }
 
-        return Ok((resp, validated));
+        return Ok((resp, validated, use_system_proxy));
     }
 
-    Err("TOO_MANY_REDIRECTS: 更新重定向次数过多".to_owned())
+    Err(DirectFetchError::Terminal(
+        "TOO_MANY_REDIRECTS: 更新重定向次数过多".to_owned(),
+    ))
 }
 
 fn reject_unexpected_encoding(resp: &reqwest::blocking::Response) -> Result<(), String> {
@@ -1099,9 +2084,11 @@ fn read_limited_bytes(
     max_bytes: u64,
     deadline: Instant,
     cancelled: Option<&Arc<AtomicBool>>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, DirectFetchError> {
     if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err("UPDATE_CHECK_TIMEOUT: 更新检查已超时取消".to_owned());
+        return Err(DirectFetchError::RetryableTransport(
+            "UPDATE_CHECK_TIMEOUT: 更新检查已超时取消".to_owned(),
+        ));
     }
     if let Some(cl) = resp
         .headers()
@@ -1110,23 +2097,27 @@ fn read_limited_bytes(
         .and_then(|s| s.trim().parse::<u64>().ok())
     {
         if cl > max_bytes {
-            return Err(format!(
+            return Err(DirectFetchError::Terminal(format!(
                 "UPDATE_METADATA_TOO_LARGE: 响应体积超过上限 ({cl} > {max_bytes})"
-            ));
+            )));
         }
     }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
         if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err("UPDATE_CHECK_TIMEOUT: 更新检查已超时取消".to_owned());
+            return Err(DirectFetchError::RetryableTransport(
+                "UPDATE_CHECK_TIMEOUT: 更新检查已超时取消".to_owned(),
+            ));
         }
         remaining_budget(deadline, "UPDATE_CHECK_TIMEOUT")?;
         let n = resp.read(&mut chunk).map_err(|e| {
             if e.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
-                "UPDATE_CHECK_TIMEOUT: 读取更新响应超时".to_owned()
+                DirectFetchError::RetryableTransport(
+                    "UPDATE_CHECK_TIMEOUT: 读取更新响应超时".to_owned(),
+                )
             } else {
-                format!("读取更新响应失败: {e}")
+                DirectFetchError::RetryableTransport(format!("读取更新响应失败: {e}"))
             }
         })?;
         remaining_budget(deadline, "UPDATE_CHECK_TIMEOUT")?;
@@ -1134,9 +2125,9 @@ fn read_limited_bytes(
             break;
         }
         if (buf.len() as u64).saturating_add(n as u64) > max_bytes {
-            return Err(format!(
+            return Err(DirectFetchError::Terminal(format!(
                 "UPDATE_METADATA_TOO_LARGE: 响应体超过上限 ({max_bytes} bytes)"
-            ));
+            )));
         }
         buf.extend_from_slice(&chunk[..n]);
     }
@@ -1215,53 +2206,151 @@ fn find_sha256_in_release_body(body: Option<&str>, asset_name: &str) -> Option<S
     None
 }
 
-fn asset_priority_score(name: &str, host_os: &str, host_arch: &str) -> Option<i32> {
-    if !is_valid_strict_asset_name(name, host_os) {
+fn expected_official_asset_name(version: &str, host_os: &str, host_arch: &str) -> Option<String> {
+    let norm = normalize_version_str(version);
+    if norm.is_empty() || parse_version(&norm).is_none() {
         return None;
     }
-    let lower = name.to_ascii_lowercase();
-    let mut score = 10;
-    match host_os {
-        "macos" => {
-            if lower.ends_with(".dmg") {
-                score += 40;
-            } else if lower.ends_with(".pkg") {
-                score += 20;
-            }
-            if host_arch == "aarch64" {
-                if lower.contains("aarch64") || lower.contains("arm64") {
-                    score += 30;
-                } else if lower.contains("x64") || lower.contains("x86_64") {
-                    score -= 20;
-                }
-            } else if lower.contains("x64") || lower.contains("x86_64") {
-                score += 30;
-            } else if lower.contains("aarch64") || lower.contains("arm64") {
-                score -= 20;
-            }
-        }
-        "windows" => {
-            if lower.ends_with(".exe") {
-                score += 40;
-                if lower.contains("setup") || lower.contains("nsis") {
-                    score += 20;
-                }
-            } else if lower.ends_with(".msi") {
-                score += 25;
-            }
-            if lower.contains("x64") || lower.contains("x86_64") || lower.contains("win64") {
-                score += 20;
-            }
-        }
-        _ => return None,
+    match (host_os, host_arch) {
+        ("windows", "x86_64") => Some(format!("EOStage_{norm}_x64-setup.exe")),
+        ("macos", "aarch64") => Some(format!("EOStage_{norm}_aarch64.dmg")),
+        _ => None,
     }
-    Some(score)
+}
+
+fn current_os_install_strategy(host_os: &str) -> String {
+    match host_os {
+        "macos" => "macos_installer".to_owned(),
+        "windows" => "windows_installer".to_owned(),
+        _ => default_install_strategy(),
+    }
+}
+
+fn parse_sha256sums_for_asset(text: &str, asset_name: &str) -> Option<String> {
+    let mut matched_hash: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(hash_tok) = parts.next() else {
+            continue;
+        };
+        let Some(rest) = parts.next() else {
+            continue;
+        };
+        let Some(hex) = parse_sha256_hex(hash_tok) else {
+            continue;
+        };
+        let file_tok = rest.trim().trim_start_matches('*');
+        if file_tok != asset_name {
+            continue;
+        }
+        match &matched_hash {
+            Some(prev) if prev != &hex => return None,
+            Some(_) => {}
+            None => matched_hash = Some(hex),
+        }
+    }
+    matched_hash
+}
+
+#[derive(Debug, Clone)]
+struct LatestReleaseManifestInfo {
+    published_at: Option<String>,
+    size_bytes: Option<u64>,
+    sha256: Option<String>,
+}
+
+fn parse_latest_release_manifest(
+    bytes: &[u8],
+    expected_tag: &str,
+    expected_asset: &str,
+    host_os: &str,
+    host_arch: &str,
+) -> Option<LatestReleaseManifestInfo> {
+    let payload: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if payload.get("schema_version").and_then(|v| v.as_u64()) != Some(1) {
+        return None;
+    }
+    let tag = payload.get("tag_name").and_then(|v| v.as_str())?.trim();
+    if normalize_version_str(tag) != normalize_version_str(expected_tag) {
+        return None;
+    }
+    let platform_key = match (host_os, host_arch) {
+        ("windows", "x86_64") => "windows_x64",
+        ("macos", "aarch64") => "macos_aarch64",
+        _ => return None,
+    };
+    let asset = payload.get("assets")?.get(platform_key)?;
+    let name = asset.get("name").and_then(|v| v.as_str())?.trim();
+    if name != expected_asset {
+        return None;
+    }
+    let sha256 = asset
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .and_then(parse_sha256_hex);
+    let size_bytes = asset.get("size").and_then(|v| v.as_u64());
+    let published_at = payload
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(LatestReleaseManifestInfo {
+        published_at,
+        size_bytes,
+        sha256,
+    })
+}
+
+fn infer_mirror_from_url(url: &str) -> &'static str {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let lower = host.to_ascii_lowercase();
+            if lower == "gitcode.com"
+                || lower == "api.gitcode.com"
+                || lower == "file-cdn.gitcode.com"
+            {
+                return "gitcode";
+            }
+        }
+    }
+    "github"
+}
+
+fn build_official_mirror_download_url(
+    base_url: &str,
+    tag: &str,
+    asset_name: &str,
+    allow_test_loopback: bool,
+) -> Option<String> {
+    if base_url.trim().is_empty()
+        || !is_safe_release_subpath(tag)
+        || tag.contains('/')
+        || !is_safe_release_subpath(asset_name)
+        || asset_name.contains('/')
+    {
+        return None;
+    }
+    let candidate = format!("{}/{}/{}", base_url.trim_end_matches('/'), tag, asset_name);
+    validate_url_against_allowlist(
+        &candidate,
+        UrlAllowlistKind::InstallerInitial,
+        allow_test_loopback,
+    )
+    .ok()
+    .map(|v| v.canonical_url)
 }
 
 #[derive(Debug, Clone)]
 struct SelectedInstallerAsset {
     asset_name: String,
     download_url: String,
+    gitcode_download_url: Option<String>,
+    github_download_url: Option<String>,
     sha256: Option<String>,
     size_bytes: Option<u64>,
     install_strategy: String,
@@ -1275,23 +2364,51 @@ struct VerifiedReleaseRecord {
     fetched_at: Instant,
 }
 
-fn select_installer_asset(
+#[derive(Debug, Clone)]
+struct ReleaseDiscoveryEndpoints {
+    github_web_latest_url: String,
+    github_download_base_url: String,
+    gitcode_api_latest_url: String,
+    gitcode_download_base_url: String,
+    github_api_latest_url: String,
+}
+
+impl ReleaseDiscoveryEndpoints {
+    fn official() -> Self {
+        Self {
+            github_web_latest_url: GITHUB_WEB_LATEST_RELEASE_URL.to_owned(),
+            github_download_base_url: GITHUB_RELEASES_DOWNLOAD_BASE_URL.to_owned(),
+            gitcode_api_latest_url: GITCODE_API_LATEST_RELEASE_URL.to_owned(),
+            gitcode_download_base_url: GITCODE_RELEASES_DOWNLOAD_BASE_URL.to_owned(),
+            github_api_latest_url: GITHUB_LATEST_RELEASE_URL.to_owned(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_installer_asset_for_platform(
     payload: &serde_json::Value,
     body: Option<&str>,
+    tag_name: &str,
+    host_os: &str,
+    host_arch: &str,
     allow_test_loopback: bool,
+    sha256_override: Option<String>,
+    source_is_gitcode: bool,
 ) -> Option<SelectedInstallerAsset> {
+    let expected_name = expected_official_asset_name(tag_name, host_os, host_arch)?;
+    if !is_valid_strict_asset_name(&expected_name, host_os) {
+        return None;
+    }
     let assets = payload.get("assets")?.as_array()?;
-    let host_os = current_host_os_tag();
-    let host_arch = std::env::consts::ARCH;
 
-    let mut best: Option<(i32, SelectedInstallerAsset)> = None;
     for asset in assets {
         let Some(name) = asset.get("name").and_then(|v| v.as_str()).map(str::trim) else {
             continue;
         };
-        let Some(score) = asset_priority_score(name, host_os, host_arch) else {
+        if name != expected_name {
             continue;
-        };
+        }
         let Some(download_url) = asset
             .get("browser_download_url")
             .and_then(|v| v.as_str())
@@ -1306,37 +2423,349 @@ fn select_installer_asset(
         ) else {
             continue;
         };
-        let sha256 = asset
-            .get("digest")
-            .and_then(|v| v.as_str())
-            .and_then(parse_sha256_hex)
+        let sha256 = sha256_override
+            .clone()
+            .or_else(|| {
+                asset
+                    .get("digest")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_sha256_hex)
+            })
             .or_else(|| find_sha256_in_release_body(body, name));
         let size_bytes = asset.get("size").and_then(|v| v.as_u64());
         let strategy = if sha256.is_some() {
-            match host_os {
-                "macos" => "macos_installer".to_owned(),
-                "windows" => "windows_installer".to_owned(),
-                _ => "open_release_page".to_owned(),
-            }
+            current_os_install_strategy(host_os)
         } else {
-            "open_release_page".to_owned()
+            default_install_strategy()
         };
-        let candidate = SelectedInstallerAsset {
+        let canonical = validated_url.canonical_url;
+        let (gitcode_download_url, github_download_url) = if source_is_gitcode {
+            (Some(canonical.clone()), None)
+        } else {
+            (None, Some(canonical.clone()))
+        };
+        return Some(SelectedInstallerAsset {
             asset_name: name.to_owned(),
-            download_url: validated_url.canonical_url,
+            download_url: canonical,
+            gitcode_download_url,
+            github_download_url,
             sha256,
             size_bytes,
             install_strategy: strategy,
-        };
-        if best
-            .as_ref()
-            .is_none_or(|(best_score, _)| score > *best_score)
-        {
-            best = Some((score, candidate));
-        }
+        });
     }
 
-    best.map(|(_, item)| item)
+    None
+}
+
+fn find_asset_download_url_by_name(
+    payload: &serde_json::Value,
+    target_name: &str,
+    allow_test_loopback: bool,
+) -> Option<String> {
+    let assets = payload.get("assets")?.as_array()?;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if name != target_name {
+            continue;
+        }
+        let Some(url) = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if let Ok(v) =
+            validate_url_against_allowlist(url, UrlAllowlistKind::ReleaseCheck, allow_test_loopback)
+        {
+            return Some(v.canonical_url);
+        }
+    }
+    None
+}
+
+enum MetadataFetchResult {
+    NotFound,
+    HttpError(u16),
+    BadEncoding,
+    BadContentType,
+    Body(Vec<u8>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_metadata_bytes_with_proxy_fallback(
+    application: &AgentApplication,
+    url: &str,
+    initial_kind: UrlAllowlistKind,
+    redirect_kind: UrlAllowlistKind,
+    accept_header: Option<&str>,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+) -> Result<MetadataFetchResult, DirectFetchError> {
+    check_user_cancelled(user_cancelled.map(Arc::as_ref))?;
+    let proxy_mode = application
+        .0
+        .get_network_settings()
+        .map(|s| s.proxy_mode())
+        .unwrap_or(NetworkProxyMode::Auto);
+
+    let proxy_fallback_attempted = Arc::new(AtomicBool::new(false));
+    let accept_owned = accept_header.map(str::to_owned);
+    let run_fetch =
+        |force_system_proxy: bool| -> Result<(MetadataFetchResult, bool), DirectFetchError> {
+            let app_clone = AgentApplication(Arc::clone(&application.0));
+            let url_owned = url.to_owned();
+            let accept_clone = accept_owned.clone();
+            let lookup_clone = system_proxy_lookup.clone();
+            let proxy_attempted_clone = Arc::clone(&proxy_fallback_attempted);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let user_cancel_for_hop = user_cancelled.map(Arc::clone);
+            run_with_hard_deadline_cancellable(
+                deadline,
+                "UPDATE_CHECK_TIMEOUT",
+                &cancel_flag,
+                user_cancelled,
+                None,
+                move |cancelled| {
+                    let (resp, _, used_proxy) =
+                        fetch_with_validated_redirects_with_resolver_and_caps(
+                            &app_clone,
+                            &url_owned,
+                            initial_kind,
+                            redirect_kind,
+                            accept_clone.as_deref(),
+                            deadline,
+                            "UPDATE_CHECK_TIMEOUT",
+                            allow_test_loopback,
+                            force_system_proxy,
+                            allow_loopback_proxy_in_test,
+                            &lookup_clone,
+                            Some(proxy_attempted_clone.as_ref()),
+                            DIRECT_METADATA_FALLBACK_CAP,
+                            DIRECT_DOWNLOAD_FALLBACK_CAP,
+                            user_cancel_for_hop.as_deref(),
+                        )?;
+                    check_user_cancelled(user_cancel_for_hop.as_deref())?;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(DirectFetchError::RetryableTransport(
+                            "UPDATE_CHECK_TIMEOUT: 更新检查超时".to_owned(),
+                        ));
+                    }
+                    if resp.status().as_u16() == 404 {
+                        return Ok((MetadataFetchResult::NotFound, used_proxy));
+                    }
+                    if !resp.status().is_success() {
+                        return Ok((
+                            MetadataFetchResult::HttpError(resp.status().as_u16()),
+                            used_proxy,
+                        ));
+                    }
+                    if reject_unexpected_encoding(&resp).is_err() {
+                        return Ok((MetadataFetchResult::BadEncoding, used_proxy));
+                    }
+                    if let Some(ct) = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_ascii_lowercase)
+                    {
+                        if ct.contains("text/html") || ct.contains("application/xhtml") {
+                            return Ok((MetadataFetchResult::BadContentType, used_proxy));
+                        }
+                    }
+                    let raw =
+                        read_limited_bytes(resp, MAX_METADATA_BYTES, deadline, Some(&cancelled))?;
+                    Ok((MetadataFetchResult::Body(raw), used_proxy))
+                },
+            )
+        };
+
+    match run_fetch(false) {
+        Ok((outcome, _)) => Ok(outcome),
+        Err(err)
+            if err.message().contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+                || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) =>
+        {
+            Err(DirectFetchError::Terminal(format!(
+                "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+            )))
+        }
+        Err(err)
+            if proxy_mode == NetworkProxyMode::Direct
+                && err.is_retryable()
+                && Instant::now() < deadline
+                && !user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+                && !proxy_fallback_attempted.swap(true, Ordering::AcqRel)
+                && validate_url_against_allowlist(url, initial_kind, allow_test_loopback)
+                    .ok()
+                    .filter(|v| !v.is_loopback || allow_loopback_proxy_in_test)
+                    .and_then(|v| {
+                        system_proxy_lookup
+                            .resolve(&v.scheme, &v.host, v.port)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some() =>
+        {
+            run_fetch(true).map(|(outcome, _)| outcome)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_single_hop_redirect_tag(
+    application: &AgentApplication,
+    url: &str,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+) -> Result<Option<String>, DirectFetchError> {
+    check_user_cancelled(user_cancelled.map(Arc::as_ref))?;
+    let validated =
+        validate_url_against_allowlist(url, UrlAllowlistKind::ReleaseCheck, allow_test_loopback)?;
+    let proxy_mode = application
+        .0
+        .get_network_settings()
+        .map(|s| s.proxy_mode())
+        .unwrap_or(NetworkProxyMode::Auto);
+    let proxy_fallback_attempted = Arc::new(AtomicBool::new(false));
+
+    let run_hop = |force_system_proxy: bool| -> Result<Option<String>, DirectFetchError> {
+        let app_clone = AgentApplication(Arc::clone(&application.0));
+        let validated_clone = validated.clone();
+        let lookup_clone = system_proxy_lookup.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let user_cancel_for_hop = user_cancelled.map(Arc::clone);
+        run_with_hard_deadline_cancellable(
+            deadline,
+            "UPDATE_CHECK_TIMEOUT",
+            &cancel_flag,
+            user_cancelled,
+            None,
+            move |cancelled| {
+                check_user_cancelled(user_cancel_for_hop.as_deref())?;
+                let route_mode = if force_system_proxy {
+                    HopRouteMode::ForceSystemProxy
+                } else {
+                    HopRouteMode::UseConfiguredSettings
+                };
+                let resp = send_validated_hop_with_resolver(
+                    &app_clone,
+                    &validated_clone,
+                    None,
+                    deadline,
+                    deadline,
+                    "UPDATE_CHECK_TIMEOUT",
+                    route_mode,
+                    allow_loopback_proxy_in_test,
+                    &lookup_clone,
+                )?;
+                check_user_cancelled(user_cancel_for_hop.as_deref())?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(DirectFetchError::RetryableTransport(
+                        "UPDATE_CHECK_TIMEOUT: 更新检查超时".to_owned(),
+                    ));
+                }
+                if resp.status().as_u16() == 404 {
+                    return Ok(None);
+                }
+                if !resp.status().is_redirection() {
+                    return Err(DirectFetchError::RetryableTransport(format!(
+                        "UPDATE_WEB_REDIRECT_UNEXPECTED_STATUS: HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DirectFetchError::RetryableTransport(
+                            "UPDATE_WEB_REDIRECT_MISSING_LOCATION".to_owned(),
+                        )
+                    })?;
+                reject_encoded_traversal(loc)?;
+                let base = reqwest::Url::parse(&validated_clone.canonical_url)
+                    .map_err(|e| DirectFetchError::Terminal(format!("解析基准 URL 失败: {e}")))?;
+                let joined = base
+                    .join(loc)
+                    .map_err(|e| DirectFetchError::Terminal(format!("解析重定向地址失败: {e}")))?;
+                let joined_str = joined.to_string();
+                let path = joined.path();
+                if path == "/hhanmj/EOStage/releases" || path == "/releases" {
+                    return Ok(None);
+                }
+                if !allow_test_loopback {
+                    let target_validated = validate_url_against_allowlist(
+                        &joined_str,
+                        UrlAllowlistKind::ReleaseCheck,
+                        false,
+                    )?;
+                    if target_validated.host != "github.com" {
+                        return Err(DirectFetchError::Terminal(format!(
+                            "UPDATE_WEB_REDIRECT_HOST_REJECTED: {}",
+                            target_validated.host
+                        )));
+                    }
+                }
+                let tag = path
+                    .strip_prefix("/hhanmj/EOStage/releases/tag/")
+                    .or_else(|| path.strip_prefix("/releases/tag/"))
+                    .map(str::trim)
+                    .filter(|t| {
+                        !t.is_empty()
+                            && !t.contains('/')
+                            && is_safe_release_subpath(t)
+                            && parse_version(t).is_some()
+                    })
+                    .ok_or_else(|| {
+                        DirectFetchError::RetryableTransport(format!(
+                            "UPDATE_WEB_REDIRECT_INVALID_TAG: {path}"
+                        ))
+                    })?;
+                Ok(Some(tag.to_owned()))
+            },
+        )
+    };
+
+    match run_hop(false) {
+        Ok(res) => Ok(res),
+        Err(err)
+            if err.message().contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+                || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) =>
+        {
+            Err(DirectFetchError::Terminal(format!(
+                "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+            )))
+        }
+        Err(err)
+            if proxy_mode == NetworkProxyMode::Direct
+                && err.is_retryable()
+                && Instant::now() < deadline
+                && !user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+                && !proxy_fallback_attempted.swap(true, Ordering::AcqRel)
+                && (!validated.is_loopback || allow_loopback_proxy_in_test)
+                && system_proxy_lookup
+                    .resolve(&validated.scheme, &validated.host, validated.port)
+                    .ok()
+                    .flatten()
+                    .is_some() =>
+        {
+            run_hop(true)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn check_latest_release(
@@ -1344,22 +2773,19 @@ pub fn check_latest_release(
     current_version: &str,
 ) -> AppUpdateCheckResult {
     let deadline = Instant::now() + METADATA_CHECK_TIMEOUT;
-    let (result, verified) = check_latest_release_from_url_inner(
+    let seq = next_verified_release_cache_seq();
+    let endpoints = ReleaseDiscoveryEndpoints::official();
+    let (result, verified) = check_latest_release_multi_channel(
         application,
         current_version,
-        GITHUB_LATEST_RELEASE_URL,
+        &endpoints,
         deadline,
         false,
+        false,
+        &SystemProxyLookup::OsAndEnv,
+        None,
     );
-    if !result.has_update {
-        if let Ok(mut guard) = verified_release_cache().lock() {
-            *guard = None;
-        }
-    } else if let Some(record) = verified {
-        if let Ok(mut guard) = verified_release_cache().lock() {
-            *guard = Some(record);
-        }
-    }
+    update_verified_release_cache(seq, &result.status, result.has_update, verified);
     result
 }
 
@@ -1377,16 +2803,260 @@ fn check_latest_release_from_url(
         check_url,
         deadline,
         allow_test_loopback,
+        false,
+        &SystemProxyLookup::OsAndEnv,
+        None,
     )
     .0
 }
 
-fn check_latest_release_from_url_inner(
+#[allow(clippy::too_many_arguments)]
+fn check_latest_release_via_github_web(
     application: &AgentApplication,
     current_version: &str,
-    check_url: &str,
+    endpoints: &ReleaseDiscoveryEndpoints,
     deadline: Instant,
     allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+    checked_at: &str,
+) -> Result<(AppUpdateCheckResult, Option<VerifiedReleaseRecord>), DirectFetchError> {
+    let maybe_tag = fetch_single_hop_redirect_tag(
+        application,
+        &endpoints.github_web_latest_url,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+    )?;
+
+    let Some(latest_tag) = maybe_tag else {
+        return Ok((
+            AppUpdateCheckResult {
+                current_version: current_version.to_owned(),
+                latest_version: None,
+                has_update: false,
+                release_url: Some(GITHUB_RELEASES_HTML_URL.to_owned()),
+                github_release_url: Some(GITHUB_RELEASES_HTML_URL.to_owned()),
+                gitcode_release_url: Some(GITCODE_RELEASES_HTML_URL.to_owned()),
+                release_notes: None,
+                published_at: None,
+                installer_asset_name: None,
+                installer_download_url: None,
+                github_download_url: None,
+                gitcode_download_url: None,
+                installer_sha256: None,
+                installer_size_bytes: None,
+                install_strategy: default_install_strategy(),
+                checked_at: checked_at.to_owned(),
+                status: "no_release".to_owned(),
+                message_zh: "当前已是最新测试版本，暂无更高正式版本发布。".to_owned(),
+            },
+            None,
+        ));
+    };
+
+    let github_release_url = Some(format!("{GITHUB_RELEASES_TAG_PREFIX}{latest_tag}"));
+    let gitcode_release_url = Some(sanitize_gitcode_release_html_url(None, Some(&latest_tag)));
+    let has_update = is_newer_version(current_version, &latest_tag);
+    if !has_update {
+        return Ok((
+            AppUpdateCheckResult {
+                current_version: current_version.to_owned(),
+                latest_version: Some(latest_tag),
+                has_update: false,
+                release_url: github_release_url.clone(),
+                github_release_url,
+                gitcode_release_url,
+                release_notes: None,
+                published_at: None,
+                installer_asset_name: None,
+                installer_download_url: None,
+                github_download_url: None,
+                gitcode_download_url: None,
+                installer_sha256: None,
+                installer_size_bytes: None,
+                install_strategy: default_install_strategy(),
+                checked_at: checked_at.to_owned(),
+                status: "up_to_date".to_owned(),
+                message_zh: format!("当前已是最新版本（{}）。", current_version),
+            },
+            None,
+        ));
+    }
+
+    let host_os = current_host_os_tag();
+    let host_arch = std::env::consts::ARCH;
+    let expected_asset = expected_official_asset_name(&latest_tag, host_os, host_arch);
+
+    let mut selected_asset: Option<SelectedInstallerAsset> = None;
+    let mut published_at: Option<String> = None;
+
+    if let Some(asset_name) = expected_asset {
+        let sums_url = format!(
+            "{}/{}/SHA256SUMS.txt",
+            endpoints.github_download_base_url.trim_end_matches('/'),
+            latest_tag
+        );
+        let sums_bytes = match fetch_metadata_bytes_with_proxy_fallback(
+            application,
+            &sums_url,
+            UrlAllowlistKind::ReleaseCheck,
+            UrlAllowlistKind::ReleaseMetadataRedirect,
+            None,
+            deadline,
+            allow_test_loopback,
+            allow_loopback_proxy_in_test,
+            system_proxy_lookup,
+            user_cancelled,
+        )? {
+            MetadataFetchResult::Body(bytes) => bytes,
+            MetadataFetchResult::NotFound => {
+                return Err(DirectFetchError::RetryableTransport(
+                    "UPDATE_WEB_SHA256SUMS_NOT_FOUND".to_owned(),
+                ));
+            }
+            MetadataFetchResult::HttpError(code) => {
+                return Err(DirectFetchError::RetryableTransport(format!(
+                    "UPDATE_WEB_SHA256SUMS_HTTP_{code}"
+                )));
+            }
+            MetadataFetchResult::BadEncoding | MetadataFetchResult::BadContentType => {
+                return Err(DirectFetchError::RetryableTransport(
+                    "UPDATE_WEB_SHA256SUMS_INVALID".to_owned(),
+                ));
+            }
+        };
+        let sums_text = String::from_utf8_lossy(&sums_bytes);
+        let sha256_from_sums = parse_sha256sums_for_asset(&sums_text, &asset_name);
+
+        let mut size_bytes: Option<u64> = None;
+        let manifest_url = format!(
+            "{}/{}/latest-release.json",
+            endpoints.github_download_base_url.trim_end_matches('/'),
+            latest_tag
+        );
+        let mut manifest_conflict = false;
+        if Instant::now() < deadline {
+            if let Ok(MetadataFetchResult::Body(manifest_bytes)) =
+                fetch_metadata_bytes_with_proxy_fallback(
+                    application,
+                    &manifest_url,
+                    UrlAllowlistKind::ReleaseCheck,
+                    UrlAllowlistKind::ReleaseMetadataRedirect,
+                    Some("application/json"),
+                    deadline,
+                    allow_test_loopback,
+                    allow_loopback_proxy_in_test,
+                    system_proxy_lookup,
+                    user_cancelled,
+                )
+            {
+                if let Some(info) = parse_latest_release_manifest(
+                    &manifest_bytes,
+                    &latest_tag,
+                    &asset_name,
+                    host_os,
+                    host_arch,
+                ) {
+                    if let (Some(ref sums_sha), Some(ref manifest_sha)) =
+                        (&sha256_from_sums, &info.sha256)
+                    {
+                        if sums_sha != manifest_sha {
+                            manifest_conflict = true;
+                        }
+                    }
+                    if !manifest_conflict {
+                        published_at = info.published_at;
+                        size_bytes = info.size_bytes;
+                    }
+                }
+            }
+        }
+
+        if !manifest_conflict {
+            if let Some(sha256) = sha256_from_sums {
+                let github_dl = build_official_mirror_download_url(
+                    &endpoints.github_download_base_url,
+                    &latest_tag,
+                    &asset_name,
+                    allow_test_loopback,
+                );
+                let gitcode_dl = build_official_mirror_download_url(
+                    &endpoints.gitcode_download_base_url,
+                    &latest_tag,
+                    &asset_name,
+                    allow_test_loopback,
+                );
+                if let Some(primary_dl) = gitcode_dl.clone().or_else(|| github_dl.clone()) {
+                    selected_asset = Some(SelectedInstallerAsset {
+                        asset_name,
+                        download_url: primary_dl,
+                        gitcode_download_url: gitcode_dl,
+                        github_download_url: github_dl,
+                        sha256: Some(sha256),
+                        size_bytes,
+                        install_strategy: current_os_install_strategy(host_os),
+                    });
+                }
+            }
+        }
+    }
+
+    let verified_record = selected_asset
+        .as_ref()
+        .filter(|a| a.sha256.is_some())
+        .map(|asset| VerifiedReleaseRecord {
+            tag_name: latest_tag.clone(),
+            normalized_version: normalize_version_str(&latest_tag),
+            asset: asset.clone(),
+            fetched_at: Instant::now(),
+        });
+
+    let result = AppUpdateCheckResult {
+        current_version: current_version.to_owned(),
+        latest_version: Some(latest_tag.clone()),
+        has_update: true,
+        release_url: github_release_url.clone(),
+        github_release_url,
+        gitcode_release_url,
+        release_notes: None,
+        published_at,
+        installer_asset_name: selected_asset.as_ref().map(|a| a.asset_name.clone()),
+        installer_download_url: selected_asset.as_ref().map(|a| a.download_url.clone()),
+        github_download_url: selected_asset
+            .as_ref()
+            .and_then(|a| a.github_download_url.clone()),
+        gitcode_download_url: selected_asset
+            .as_ref()
+            .and_then(|a| a.gitcode_download_url.clone()),
+        installer_sha256: selected_asset.as_ref().and_then(|a| a.sha256.clone()),
+        installer_size_bytes: selected_asset.as_ref().and_then(|a| a.size_bytes),
+        install_strategy: selected_asset
+            .map(|a| a.install_strategy)
+            .unwrap_or_else(default_install_strategy),
+        checked_at: checked_at.to_owned(),
+        status: "update_available".to_owned(),
+        message_zh: format!(
+            "发现新版本 {}（当前 {}），可下载安装。",
+            latest_tag, current_version
+        ),
+    };
+    Ok((result, verified_record))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_latest_release_multi_channel(
+    application: &AgentApplication,
+    current_version: &str,
+    endpoints: &ReleaseDiscoveryEndpoints,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
 ) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let make_offline = |msg: String| AppUpdateCheckResult {
@@ -1394,10 +3064,14 @@ fn check_latest_release_from_url_inner(
         latest_version: None,
         has_update: false,
         release_url: None,
+        github_release_url: Some(GITHUB_RELEASES_HTML_URL.to_owned()),
+        gitcode_release_url: Some(GITCODE_RELEASES_HTML_URL.to_owned()),
         release_notes: None,
         published_at: None,
         installer_asset_name: None,
         installer_download_url: None,
+        github_download_url: None,
+        gitcode_download_url: None,
         installer_sha256: None,
         installer_size_bytes: None,
         install_strategy: default_install_strategy(),
@@ -1406,60 +3080,184 @@ fn check_latest_release_from_url_inner(
         message_zh: msg,
     };
 
-    enum MetadataFetchResult {
-        NotFound,
-        HttpError(u16),
-        BadEncoding,
-        BadContentType,
-        Body(Vec<u8>),
+    if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return (
+            make_offline(format!("{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载")),
+            None,
+        );
     }
 
-    let app_clone = AgentApplication(Arc::clone(&application.0));
-    let url_owned = check_url.to_owned();
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let fetched = match run_with_hard_deadline(
-        deadline,
-        "UPDATE_CHECK_TIMEOUT",
-        &cancel_flag,
-        move |cancelled| {
-            let (resp, _) = fetch_with_validated_redirects(
-                &app_clone,
-                &url_owned,
-                UrlAllowlistKind::ReleaseCheck,
-                UrlAllowlistKind::ReleaseCheck,
-                Some("application/vnd.github+json"),
-                deadline,
-                "UPDATE_CHECK_TIMEOUT",
-                allow_test_loopback,
-            )?;
-            if cancelled.load(Ordering::Acquire) {
-                return Err("UPDATE_CHECK_TIMEOUT: 更新检查超时".to_owned());
-            }
-            if resp.status().as_u16() == 404 {
-                return Ok(MetadataFetchResult::NotFound);
-            }
-            if !resp.status().is_success() {
-                return Ok(MetadataFetchResult::HttpError(resp.status().as_u16()));
-            }
-            if reject_unexpected_encoding(&resp).is_err() {
-                return Ok(MetadataFetchResult::BadEncoding);
-            }
-            if let Some(ct) = resp
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_ascii_lowercase)
+    // Channel 1: GitHub Web 302 + Direct Assets (ZERO REST API quota)
+    if !endpoints.github_web_latest_url.trim().is_empty() && Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let ch1_deadline = Instant::now() + (rem / 2).max(rem.min(Duration::from_secs(5)));
+        match check_latest_release_via_github_web(
+            application,
+            current_version,
+            endpoints,
+            ch1_deadline.min(deadline),
+            allow_test_loopback,
+            allow_loopback_proxy_in_test,
+            system_proxy_lookup,
+            user_cancelled,
+            &checked_at,
+        ) {
+            Ok((res, rec)) => return (res, rec),
+            Err(err)
+                if err.message().contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+                    || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) =>
             {
-                if ct.contains("text/html") || ct.contains("application/xhtml") {
-                    return Ok(MetadataFetchResult::BadContentType);
-                }
+                return (
+                    make_offline(format!("{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载")),
+                    None,
+                );
             }
-            let raw = read_limited_bytes(resp, MAX_METADATA_BYTES, deadline, Some(&cancelled))?;
-            Ok(MetadataFetchResult::Body(raw))
-        },
+            Err(_) => {}
+        }
+    }
+
+    // Channel 2: GitCode Mirror Discovery (domestic resilience)
+    if !endpoints.gitcode_api_latest_url.trim().is_empty() && Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let ch2_deadline = Instant::now() + (rem * 2 / 3).max(rem.min(Duration::from_secs(4)));
+        let (res, rec) = check_latest_release_json_endpoint_inner(
+            application,
+            current_version,
+            &endpoints.gitcode_api_latest_url,
+            Some(endpoints),
+            true,
+            ch2_deadline.min(deadline),
+            allow_test_loopback,
+            allow_loopback_proxy_in_test,
+            system_proxy_lookup,
+            user_cancelled,
+        );
+        if res.message_zh.contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+            || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return (res, None);
+        }
+        if res.status != "offline_error" && (!res.has_update || rec.is_some()) {
+            return (res, rec);
+        }
+    }
+
+    // Channel 3: GitHub REST API (last-resort fallback only)
+    if !endpoints.github_api_latest_url.trim().is_empty() && Instant::now() < deadline {
+        return check_latest_release_json_endpoint_inner(
+            application,
+            current_version,
+            &endpoints.github_api_latest_url,
+            Some(endpoints),
+            false,
+            deadline,
+            allow_test_loopback,
+            allow_loopback_proxy_in_test,
+            system_proxy_lookup,
+            user_cancelled,
+        );
+    }
+
+    (
+        make_offline("检查更新失败：暂时无法连接发布服务器，请检查网络或代理设置。".to_owned()),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_latest_release_from_url_inner(
+    application: &AgentApplication,
+    current_version: &str,
+    check_url: &str,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
+    let source_is_gitcode = infer_mirror_from_url(check_url) == "gitcode";
+    check_latest_release_json_endpoint_inner(
+        application,
+        current_version,
+        check_url,
+        None,
+        source_is_gitcode,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_latest_release_json_endpoint_inner(
+    application: &AgentApplication,
+    current_version: &str,
+    check_url: &str,
+    endpoints: Option<&ReleaseDiscoveryEndpoints>,
+    source_is_gitcode: bool,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
+    let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let make_offline = |msg: String| AppUpdateCheckResult {
+        current_version: current_version.to_owned(),
+        latest_version: None,
+        has_update: false,
+        release_url: None,
+        github_release_url: Some(GITHUB_RELEASES_HTML_URL.to_owned()),
+        gitcode_release_url: Some(GITCODE_RELEASES_HTML_URL.to_owned()),
+        release_notes: None,
+        published_at: None,
+        installer_asset_name: None,
+        installer_download_url: None,
+        github_download_url: None,
+        gitcode_download_url: None,
+        installer_sha256: None,
+        installer_size_bytes: None,
+        install_strategy: default_install_strategy(),
+        checked_at: checked_at.clone(),
+        status: "offline_error".to_owned(),
+        message_zh: msg,
+    };
+
+    let make_cancelled =
+        || make_offline(format!("{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"));
+
+    if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return (make_cancelled(), None);
+    }
+
+    let accept_header = if source_is_gitcode {
+        Some("application/json")
+    } else {
+        Some("application/vnd.github+json")
+    };
+
+    let fetched = match fetch_metadata_bytes_with_proxy_fallback(
+        application,
+        check_url,
+        UrlAllowlistKind::ReleaseCheck,
+        UrlAllowlistKind::ReleaseCheck,
+        accept_header,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
     ) {
         Ok(outcome) => outcome,
-        Err(err) if err.contains("UPDATE_CHECK_TIMEOUT") => {
+        Err(err)
+            if err.message().contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+                || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) =>
+        {
+            return (make_cancelled(), None);
+        }
+        Err(err) if err.message().contains("UPDATE_CHECK_TIMEOUT") => {
             return (
                 make_offline("检查更新失败：请求超时，请检查网络或代理设置。".to_owned()),
                 None,
@@ -1482,11 +3280,15 @@ fn check_latest_release_from_url_inner(
                     current_version: current_version.to_owned(),
                     latest_version: None,
                     has_update: false,
-                    release_url: Some("https://github.com/hhanmj/EOStage/releases".to_owned()),
+                    release_url: Some(GITHUB_RELEASES_HTML_URL.to_owned()),
+                    github_release_url: Some(GITHUB_RELEASES_HTML_URL.to_owned()),
+                    gitcode_release_url: Some(GITCODE_RELEASES_HTML_URL.to_owned()),
                     release_notes: None,
                     published_at: None,
                     installer_asset_name: None,
                     installer_download_url: None,
+                    github_download_url: None,
+                    gitcode_download_url: None,
                     installer_sha256: None,
                     installer_size_bytes: None,
                     install_strategy: default_install_strategy(),
@@ -1528,6 +3330,12 @@ fn check_latest_release_from_url_inner(
         }
     };
 
+    let stable = parse_version(current_version).is_none_or(|v| v.prerelease.is_none());
+    if payload["draft"] == true
+        || (stable && (payload["prerelease"] == true || payload["release_status"] == "pre"))
+    {
+        return (make_offline("拒绝未正式发布的更新。".to_owned()), None);
+    }
     let tag = payload
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -1539,11 +3347,15 @@ fn check_latest_release_from_url_inner(
                 current_version: current_version.to_owned(),
                 latest_version: None,
                 has_update: false,
-                release_url: Some("https://github.com/hhanmj/EOStage/releases".to_owned()),
+                release_url: Some(GITHUB_RELEASES_HTML_URL.to_owned()),
+                github_release_url: Some(GITHUB_RELEASES_HTML_URL.to_owned()),
+                gitcode_release_url: Some(GITCODE_RELEASES_HTML_URL.to_owned()),
                 release_notes: None,
                 published_at: None,
                 installer_asset_name: None,
                 installer_download_url: None,
+                github_download_url: None,
+                gitcode_download_url: None,
                 installer_sha256: None,
                 installer_size_bytes: None,
                 install_strategy: default_install_strategy(),
@@ -1555,20 +3367,160 @@ fn check_latest_release_from_url_inner(
         );
     };
 
-    let release_url = Some(sanitize_release_html_url(
-        payload.get("html_url").and_then(|v| v.as_str()),
-    ));
+    let raw_html_url = payload.get("html_url").and_then(|v| v.as_str());
+    let github_release_url = if source_is_gitcode {
+        Some(format!("{GITHUB_RELEASES_TAG_PREFIX}{latest_tag}"))
+    } else {
+        Some(sanitize_release_html_url(raw_html_url))
+    };
+    let gitcode_release_url = if source_is_gitcode {
+        Some(sanitize_gitcode_release_html_url(
+            raw_html_url,
+            Some(latest_tag),
+        ))
+    } else {
+        Some(sanitize_gitcode_release_html_url(None, Some(latest_tag)))
+    };
+    let release_url = if source_is_gitcode {
+        gitcode_release_url.clone()
+    } else {
+        github_release_url.clone()
+    };
+
     let full_body = payload.get("body").and_then(|v| v.as_str());
     let release_notes = full_body.map(|s| s.chars().take(8000).collect::<String>());
-    let published_at = payload
+    let mut published_at = payload
         .get("published_at")
         .and_then(|v| v.as_str())
         .or_else(|| payload.get("created_at").and_then(|v| v.as_str()))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let selected_asset = select_installer_asset(&payload, full_body, allow_test_loopback);
+
+    let host_os = current_host_os_tag();
+    let host_arch = std::env::consts::ARCH;
     let has_update = is_newer_version(current_version, latest_tag);
+
+    let mut sha256_from_sums: Option<String> = None;
+    let mut manifest_size_hint: Option<u64> = None;
+    let mut manifest_conflict = source_is_gitcode
+        && payload["assets"]
+            .as_array()
+            .is_some_and(|assets| assets.iter().any(|a| a["name"] == "latest-release.json"));
+    if has_update {
+        if let Some(expected_asset) = expected_official_asset_name(latest_tag, host_os, host_arch) {
+            if let Some(sums_url) =
+                find_asset_download_url_by_name(&payload, "SHA256SUMS.txt", allow_test_loopback)
+            {
+                if Instant::now() < deadline {
+                    if let Ok(MetadataFetchResult::Body(sums_bytes)) =
+                        fetch_metadata_bytes_with_proxy_fallback(
+                            application,
+                            &sums_url,
+                            UrlAllowlistKind::ReleaseCheck,
+                            UrlAllowlistKind::ReleaseMetadataRedirect,
+                            None,
+                            deadline,
+                            allow_test_loopback,
+                            allow_loopback_proxy_in_test,
+                            system_proxy_lookup,
+                            user_cancelled,
+                        )
+                    {
+                        let sums_text = String::from_utf8_lossy(&sums_bytes);
+                        sha256_from_sums = parse_sha256sums_for_asset(&sums_text, &expected_asset);
+                    }
+                }
+            }
+            if let Some(manifest_url) = find_asset_download_url_by_name(
+                &payload,
+                "latest-release.json",
+                allow_test_loopback,
+            ) {
+                if Instant::now() < deadline {
+                    if let Ok(MetadataFetchResult::Body(manifest_bytes)) =
+                        fetch_metadata_bytes_with_proxy_fallback(
+                            application,
+                            &manifest_url,
+                            UrlAllowlistKind::ReleaseCheck,
+                            UrlAllowlistKind::ReleaseMetadataRedirect,
+                            Some("application/json"),
+                            deadline,
+                            allow_test_loopback,
+                            allow_loopback_proxy_in_test,
+                            system_proxy_lookup,
+                            user_cancelled,
+                        )
+                    {
+                        if let Some(info) = parse_latest_release_manifest(
+                            &manifest_bytes,
+                            latest_tag,
+                            &expected_asset,
+                            host_os,
+                            host_arch,
+                        ) {
+                            if source_is_gitcode {
+                                manifest_conflict = info.sha256.is_none();
+                            }
+                            if let (Some(ref sums_sha), Some(ref manifest_sha)) =
+                                (&sha256_from_sums, &info.sha256)
+                            {
+                                if sums_sha != manifest_sha {
+                                    manifest_conflict = true;
+                                }
+                            }
+                            if !manifest_conflict {
+                                if published_at.is_none() {
+                                    published_at = info.published_at;
+                                }
+                                manifest_size_hint = info.size_bytes;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut selected_asset =
+        if manifest_conflict || (source_is_gitcode && sha256_from_sums.is_none()) {
+            None
+        } else {
+            select_installer_asset_for_platform(
+                &payload,
+                full_body,
+                latest_tag,
+                host_os,
+                host_arch,
+                allow_test_loopback,
+                sha256_from_sums,
+                source_is_gitcode,
+            )
+        };
+
+    if let Some(ref mut asset) = selected_asset {
+        if asset.size_bytes.is_none() {
+            asset.size_bytes = manifest_size_hint;
+        }
+        if let Some(eps) = endpoints {
+            if asset.gitcode_download_url.is_none() {
+                asset.gitcode_download_url = build_official_mirror_download_url(
+                    &eps.gitcode_download_base_url,
+                    latest_tag,
+                    &asset.asset_name,
+                    allow_test_loopback,
+                );
+            }
+            if asset.github_download_url.is_none() {
+                asset.github_download_url = build_official_mirror_download_url(
+                    &eps.github_download_base_url,
+                    latest_tag,
+                    &asset.asset_name,
+                    allow_test_loopback,
+                );
+            }
+        }
+    }
 
     let verified_record = if has_update {
         selected_asset
@@ -1589,10 +3541,18 @@ fn check_latest_release_from_url_inner(
         latest_version: Some(latest_tag.to_owned()),
         has_update,
         release_url,
+        github_release_url,
+        gitcode_release_url,
         release_notes,
         published_at,
         installer_asset_name: selected_asset.as_ref().map(|a| a.asset_name.clone()),
         installer_download_url: selected_asset.as_ref().map(|a| a.download_url.clone()),
+        github_download_url: selected_asset
+            .as_ref()
+            .and_then(|a| a.github_download_url.clone()),
+        gitcode_download_url: selected_asset
+            .as_ref()
+            .and_then(|a| a.gitcode_download_url.clone()),
         installer_sha256: selected_asset.as_ref().and_then(|a| a.sha256.clone()),
         installer_size_bytes: selected_asset.as_ref().and_then(|a| a.size_bytes),
         install_strategy: selected_asset
@@ -1619,8 +3579,12 @@ fn check_latest_release_from_url_inner(
 struct TempFileCleanupGuard(Option<PathBuf>);
 
 impl TempFileCleanupGuard {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
+    fn unarmed() -> Self {
+        Self(None)
+    }
+
+    fn arm(&mut self, path: PathBuf) {
+        self.0 = Some(path);
     }
 
     fn disarm(&mut self) {
@@ -3151,18 +5115,35 @@ fn spawn_os_installer(
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
         if lower.ends_with(".msi") {
-            std::process::Command::new("msiexec.exe")
-                .arg("/i")
-                .arg(path)
-                .spawn()
-                .map_err(|e| format!("启动 MSI 安装程序失败: {e}"))?;
+            spawn_windows_detached_with(|flags| {
+                std::process::Command::new("msiexec.exe")
+                    .arg("/i")
+                    .arg(path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(flags)
+                    .spawn()
+                    .map(|_| ())
+            })
+            .map_err(|e| format!("启动 MSI 安装程序失败: {e}"))?;
             return Ok(true);
         }
         if lower.ends_with(".exe") {
-            std::process::Command::new(path)
-                .spawn()
-                .map_err(|e| format!("启动 Windows 安装程序失败: {e}"))?;
+            spawn_windows_detached_with(|flags| {
+                std::process::Command::new(path)
+                    .args(windows_nsis_installer_update_args())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(flags)
+                    .spawn()
+                    .map(|_| ())
+            })
+            .map_err(|e| format!("启动 Windows 安装程序失败: {e}"))?;
             return Ok(true);
         }
     }
@@ -3170,6 +5151,44 @@ fn spawn_os_installer(
     let _ = (stage_dir_fd, expected_stage_dev_ino);
     let _ = (path, lower);
     Ok(false)
+}
+
+/// Official Tauri v2 NSIS CLI flags for seamless in-app upgrades:
+/// - `/P`: passive progress-only UI (skips welcome/reinstall/directory/finish wizard pages)
+/// - `/UPDATE`: update mode (`PageLeaveReinstall` jumps directly to `reinst_done` in-place
+///   without spawning a separate `uninstall.exe` wizard, and skips redundant WebView2 bootstrap)
+/// - `/R`: relaunches the updated `EOStage.exe` automatically in `.onInstSuccess`
+#[cfg(any(windows, test))]
+fn windows_nsis_installer_update_args() -> &'static [&'static str] {
+    &["/P", "/UPDATE", "/R"]
+}
+
+#[cfg(any(windows, test))]
+const WIN_DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(any(windows, test))]
+const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(any(windows, test))]
+const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+#[cfg(any(windows, test))]
+const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+
+#[cfg(any(windows, test))]
+fn spawn_windows_detached_with<F>(mut spawn_with_flags: F) -> Result<(), std::io::Error>
+where
+    F: FnMut(u32) -> Result<(), std::io::Error>,
+{
+    let primary_flags =
+        WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_BREAKAWAY_FROM_JOB;
+    match spawn_with_flags(primary_flags) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(WIN_ERROR_ACCESS_DENIED) =>
+        {
+            spawn_with_flags(WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(unix)]
@@ -3308,24 +5327,136 @@ fn verify_published_file_identity(
     Ok(verified_file)
 }
 
+#[cfg(test)]
 pub fn download_and_apply_app_update(
     application: &AgentApplication,
     app_data_dir: &Path,
     current_version: &str,
     request: &AppUpdateInstallRequest,
 ) -> Result<AppUpdateInstallResult, String> {
-    download_and_apply_app_update_inner(
+    download_and_apply_app_update_with_progress(
         application,
         app_data_dir,
         current_version,
         request,
-        GITHUB_LATEST_RELEASE_URL,
-        &UPDATE_INSTALL_IN_FLIGHT,
-        false,
-        MAX_INSTALLER_BYTES,
+        None,
     )
 }
 
+enum MetadataDiscoverySource<'a> {
+    MultiChannel(&'a ReleaseDiscoveryEndpoints),
+    #[cfg_attr(not(test), allow(dead_code))]
+    SingleUrl(&'a str),
+}
+
+fn classify_mirror_switch_reason(err: &DirectFetchError) -> Option<&'static str> {
+    let msg = err.message();
+    if msg.contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+        || msg.contains("UPDATE_INVALID_VERSION")
+        || msg.contains("UPDATE_INVALID_ASSET")
+        || msg.contains("UPDATE_METADATA_MISMATCH")
+        || msg.contains("UPDATE_MISSING_SHA256")
+        || msg.contains("UPDATE_SIZE_OVERFLOW")
+        || msg.contains("INSTALLER_INVALID_")
+        || msg.contains("UPDATE_URL_")
+        || msg.contains("SSRF_")
+        || msg.contains("SYMLINK")
+        || msg.contains("创建更新目录失败")
+        || msg.contains("解锁更新目录权限失败")
+        || msg.contains("设置更新目录访问权限失败")
+        || msg.contains("创建暂存目录失败")
+        || msg.contains("解锁暂存目录权限失败")
+        || msg.contains("设置暂存目录访问权限失败")
+        || msg.contains("创建临时安装包失败")
+        || msg.contains("创建独占临时更新文件失败")
+        || msg.contains("写入临时安装包失败")
+        || msg.contains("刷新临时安装包落盘失败")
+        || msg.contains("锁定临时安装包只读权限失败")
+        || msg.contains("读取临时安装包属性失败")
+        || msg.contains("启动安装包流读取线程失败")
+    {
+        return None;
+    }
+    if msg.contains(UPDATE_DOWNLOAD_STALLED_CODE) {
+        return Some("stalled");
+    }
+    if msg.contains("UPDATE_SHA256_MISMATCH") {
+        return Some("sha256_mismatch");
+    }
+    if msg.contains("UPDATE_DOWNLOAD_TIMEOUT") {
+        return Some("timeout");
+    }
+    if msg.contains("UPDATE_TRUNCATED_DOWNLOAD") {
+        return Some("truncated");
+    }
+    if msg.contains("UPDATE_EMPTY_PAYLOAD") {
+        return Some("empty_payload");
+    }
+    if msg.contains("UPDATE_UNEXPECTED_CONTENT_TYPE")
+        || msg.contains("UPDATE_UNEXPECTED_CONTENT_ENCODING")
+        || msg.contains("UPDATE_BAD_CONTENT_ENCODING")
+        || msg.contains("UPDATE_STREAM_QUOTA_EXCEEDED")
+        || msg.contains("UPDATE_SIZE_OUT_OF_RANGE")
+    {
+        return Some("invalid_response");
+    }
+    if msg.contains("UPDATE_DOWNLOAD_HTTP_ERROR") {
+        if msg.contains("HTTP 403") {
+            return Some("http_403");
+        }
+        if msg.contains("HTTP 404") {
+            return Some("http_404");
+        }
+        if msg.contains("HTTP 429") {
+            return Some("http_429");
+        }
+        if msg.contains("HTTP 5") {
+            return Some("http_5xx");
+        }
+        return Some("http_error");
+    }
+    if err.is_retryable() {
+        return Some("transport_error");
+    }
+    None
+}
+
+pub fn download_and_apply_app_update_with_progress(
+    application: &AgentApplication,
+    app_data_dir: &Path,
+    current_version: &str,
+    request: &AppUpdateInstallRequest,
+    on_progress: Option<AppUpdateProgressCallback>,
+) -> Result<AppUpdateInstallResult, String> {
+    let attempt_id = normalize_attempt_id(request.attempt_id.as_deref())?
+        .unwrap_or_else(|| format!("upd-{}", next_update_download_gen()));
+    let cancel_token = Arc::new(AtomicBool::new(false));
+    let _session_guard = ActiveDownloadSessionGuard::try_register(
+        update_download_registry(),
+        attempt_id.clone(),
+        normalize_version_str(&request.version),
+        Arc::clone(&cancel_token),
+    )?;
+    let endpoints = ReleaseDiscoveryEndpoints::official();
+    download_and_apply_app_update_with_source_and_controls(
+        application,
+        app_data_dir,
+        current_version,
+        request,
+        MetadataDiscoverySource::MultiChannel(&endpoints),
+        &UPDATE_INSTALL_IN_FLIGHT,
+        false,
+        false,
+        MAX_INSTALLER_BYTES,
+        &SystemProxyLookup::OsAndEnv,
+        INSTALLER_STREAM_STALL_TIMEOUT,
+        Some(attempt_id),
+        Some(cancel_token),
+        on_progress,
+    )
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn download_and_apply_app_update_inner(
     application: &AgentApplication,
@@ -3336,6 +5467,127 @@ fn download_and_apply_app_update_inner(
     in_flight_flag: &AtomicBool,
     allow_test_loopback: bool,
     max_bytes: u64,
+) -> Result<AppUpdateInstallResult, String> {
+    download_and_apply_app_update_inner_with_controls(
+        application,
+        app_data_dir,
+        current_version,
+        request,
+        metadata_url,
+        in_flight_flag,
+        allow_test_loopback,
+        false,
+        max_bytes,
+        &SystemProxyLookup::OsAndEnv,
+        INSTALLER_STREAM_STALL_TIMEOUT,
+        None,
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn download_and_apply_app_update_inner_with_resolver(
+    application: &AgentApplication,
+    app_data_dir: &Path,
+    current_version: &str,
+    request: &AppUpdateInstallRequest,
+    metadata_url: &str,
+    in_flight_flag: &AtomicBool,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    max_bytes: u64,
+    system_proxy_lookup: &SystemProxyLookup,
+) -> Result<AppUpdateInstallResult, String> {
+    download_and_apply_app_update_inner_with_controls(
+        application,
+        app_data_dir,
+        current_version,
+        request,
+        metadata_url,
+        in_flight_flag,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        max_bytes,
+        system_proxy_lookup,
+        INSTALLER_STREAM_STALL_TIMEOUT,
+        None,
+        None,
+        None,
+    )
+}
+
+fn build_install_outcome_meta(
+    install_strategy: &str,
+    launched: bool,
+    asset_name: &str,
+) -> (bool, String) {
+    let should_exit = launched && install_strategy == "windows_installer";
+    let message_zh = if launched && install_strategy == "windows_installer" {
+        format!("新版安装包校验通过并已启动安装程序，应用将自动退出以便完成更新：{asset_name}")
+    } else if launched && install_strategy == "macos_installer" {
+        "已打开安装包，请拖入「应用程序」替换并重新启动".to_owned()
+    } else if launched {
+        format!("新版安装包校验通过并已启动安装程序：{asset_name}")
+    } else {
+        format!("新版安装包已校验通过并保存至本地：{asset_name}")
+    };
+    (should_exit, message_zh)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn download_and_apply_app_update_inner_with_controls(
+    application: &AgentApplication,
+    app_data_dir: &Path,
+    current_version: &str,
+    request: &AppUpdateInstallRequest,
+    metadata_url: &str,
+    in_flight_flag: &AtomicBool,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    max_bytes: u64,
+    system_proxy_lookup: &SystemProxyLookup,
+    stall_timeout: Duration,
+    attempt_id: Option<String>,
+    user_cancelled: Option<Arc<AtomicBool>>,
+    on_progress: Option<AppUpdateProgressCallback>,
+) -> Result<AppUpdateInstallResult, String> {
+    download_and_apply_app_update_with_source_and_controls(
+        application,
+        app_data_dir,
+        current_version,
+        request,
+        MetadataDiscoverySource::SingleUrl(metadata_url),
+        in_flight_flag,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        max_bytes,
+        system_proxy_lookup,
+        stall_timeout,
+        attempt_id,
+        user_cancelled,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_and_apply_app_update_with_source_and_controls(
+    application: &AgentApplication,
+    app_data_dir: &Path,
+    current_version: &str,
+    request: &AppUpdateInstallRequest,
+    metadata_source: MetadataDiscoverySource<'_>,
+    in_flight_flag: &AtomicBool,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    max_bytes: u64,
+    system_proxy_lookup: &SystemProxyLookup,
+    stall_timeout: Duration,
+    attempt_id: Option<String>,
+    user_cancelled: Option<Arc<AtomicBool>>,
+    on_progress: Option<AppUpdateProgressCallback>,
 ) -> Result<AppUpdateInstallResult, String> {
     // Redline #1: Validate EVERY caller field strictly BEFORE touching filesystem or network.
     if parse_version(&request.version).is_none() {
@@ -3378,13 +5630,21 @@ fn download_and_apply_app_update_inner(
     // Single-flight guard: only one update download/install may execute at a time.
     let _flight_guard = InstallFlightGuard::acquire(in_flight_flag)?;
     let deadline = Instant::now() + INSTALLER_DOWNLOAD_TIMEOUT;
+    let progress_cb = on_progress.as_ref();
+    let progress_seq = Arc::new(AtomicU64::new(0));
+    let user_cancel_ref = user_cancelled.as_ref();
+    let attempt_id_ref = attempt_id.as_deref();
 
+    check_user_cancelled(user_cancel_ref.map(Arc::as_ref))
+        .map_err(DirectFetchError::into_message)?;
+    // Emit connecting in the download stage once the verified mirror is known.
+    // An earlier unlabelled event would clear the source badge during discovery.
     // Resolve backend-owned verified release metadata (ignore caller-controlled URLs/hashes).
     let cached = if !allow_test_loopback {
         verified_release_cache()
             .lock()
             .ok()
-            .and_then(|guard| guard.clone())
+            .and_then(|guard| guard.record.clone())
             .filter(|rec| {
                 rec.fetched_at.elapsed() <= VERIFIED_RELEASE_CACHE_TTL
                     && rec.normalized_version == requested_version
@@ -3397,26 +5657,55 @@ fn download_and_apply_app_update_inner(
     let verified_record = match cached {
         Some(rec) => rec,
         None => {
-            let (check_res, maybe_rec) = check_latest_release_from_url_inner(
-                application,
-                current_version,
-                metadata_url,
-                deadline,
-                allow_test_loopback,
-            );
-            let rec = maybe_rec.ok_or_else(|| {
+            let seq = next_verified_release_cache_seq();
+            let (check_res, maybe_rec) = match metadata_source {
+                MetadataDiscoverySource::MultiChannel(endpoints) => {
+                    check_latest_release_multi_channel(
+                        application,
+                        current_version,
+                        endpoints,
+                        deadline,
+                        allow_test_loopback,
+                        allow_loopback_proxy_in_test,
+                        system_proxy_lookup,
+                        user_cancel_ref,
+                    )
+                }
+                MetadataDiscoverySource::SingleUrl(metadata_url) => {
+                    check_latest_release_from_url_inner(
+                        application,
+                        current_version,
+                        metadata_url,
+                        deadline,
+                        allow_test_loopback,
+                        allow_loopback_proxy_in_test,
+                        system_proxy_lookup,
+                        user_cancel_ref,
+                    )
+                }
+            };
+            if check_res
+                .message_zh
+                .contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+                || user_cancel_ref.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(format!("{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"));
+            }
+            if !allow_test_loopback {
+                update_verified_release_cache(
+                    seq,
+                    &check_res.status,
+                    check_res.has_update,
+                    maybe_rec.clone(),
+                );
+            }
+            maybe_rec.ok_or_else(|| {
                 if !check_res.has_update {
                     "UPDATE_NO_NEWER_RELEASE: 服务端未确认存在可安装的新版本".to_owned()
                 } else {
                     "UPDATE_MISSING_SHA256: 官方发布未提供已签名 SHA-256 校验摘要，请前往发布页手动下载".to_owned()
                 }
-            })?;
-            if !allow_test_loopback {
-                if let Ok(mut guard) = verified_release_cache().lock() {
-                    *guard = Some(rec.clone());
-                }
-            }
-            rec
+            })?
         }
     };
 
@@ -3442,11 +5731,40 @@ fn download_and_apply_app_update_inner(
         }
     }
 
-    let initial_url = validate_url_against_allowlist(
-        &verified_record.asset.download_url,
-        UrlAllowlistKind::InstallerInitial,
-        allow_test_loopback,
-    )?;
+    // Ordered dual-source mirror candidates: GitCode domestic mirror FIRST, then GitHub fallback.
+    let mut mirror_candidates: Vec<(&'static str, ParsedValidatedUrl)> = Vec::new();
+    if let Some(ref gc_raw) = verified_record.asset.gitcode_download_url {
+        if let Ok(v) = validate_url_against_allowlist(
+            gc_raw,
+            UrlAllowlistKind::InstallerInitial,
+            allow_test_loopback,
+        ) {
+            mirror_candidates.push(("gitcode", v));
+        }
+    }
+    if let Some(ref gh_raw) = verified_record.asset.github_download_url {
+        if let Ok(v) = validate_url_against_allowlist(
+            gh_raw,
+            UrlAllowlistKind::InstallerInitial,
+            allow_test_loopback,
+        ) {
+            if !mirror_candidates
+                .iter()
+                .any(|(_, existing)| existing.canonical_url == v.canonical_url)
+            {
+                mirror_candidates.push(("github", v));
+            }
+        }
+    }
+    if mirror_candidates.is_empty() {
+        let primary = validate_url_against_allowlist(
+            &verified_record.asset.download_url,
+            UrlAllowlistKind::InstallerInitial,
+            allow_test_loopback,
+        )?;
+        let mirror_name = infer_mirror_from_url(&primary.canonical_url);
+        mirror_candidates.push((mirror_name, primary));
+    }
 
     ensure_not_symlink(app_data_dir)?;
     let updates_dir = app_data_dir.join("updates");
@@ -3459,9 +5777,12 @@ fn download_and_apply_app_update_inner(
 
     struct StagedDownload {
         temp_path: PathBuf,
-        cleanup: TempFileCleanupGuard,
+        // Drop order matters (especially on Windows): close handle first, unlink .part second,
+        // then clear active & notify Condvar last.
         #[cfg(unix)]
         temp_file: File,
+        cleanup: TempFileCleanupGuard,
+        _lifecycle_guard: TempFileLifecycleGuard,
         #[cfg(unix)]
         pre_dev_ino: (u64, u64),
         written: u64,
@@ -3469,225 +5790,573 @@ fn download_and_apply_app_update_inner(
     }
 
     // Wrap the entire blocking HTTP transfer + validation under a hard wall-clock deadline (Major 1).
-    let dl_cancel = Arc::new(AtomicBool::new(false));
-    let app_clone = AgentApplication(Arc::clone(&application.0));
-    let url_owned = initial_url.canonical_url.clone();
-    let updates_dir_w = updates_dir.clone();
-    let stage_dir_w = stage_dir.clone();
-    let asset_name_w = asset_name.clone();
-    let expected_sha_w = expected_sha256.clone();
+    let proxy_mode = application
+        .0
+        .get_network_settings()
+        .map(|s| s.proxy_mode())
+        .unwrap_or(NetworkProxyMode::Auto);
 
-    let mut staged = run_with_hard_deadline(
-        deadline,
-        "UPDATE_DOWNLOAD_TIMEOUT",
-        &dl_cancel,
-        move |cancelled| {
-            // Check upstream headers BEFORE creating updates_dir/stage_dir or temp file if rejected up front.
-            let (mut resp, _) = fetch_with_validated_redirects(
-                &app_clone,
-                &url_owned,
-                UrlAllowlistKind::InstallerInitial,
-                UrlAllowlistKind::InstallerRedirect,
-                None,
-                deadline,
-                "UPDATE_DOWNLOAD_TIMEOUT",
-                allow_test_loopback,
-            )?;
-            if cancelled.load(Ordering::Acquire) {
-                return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
-            }
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "UPDATE_DOWNLOAD_HTTP_ERROR: 下载安装包失败（HTTP {}）",
-                    resp.status().as_u16()
-                ));
-            }
-            reject_unexpected_encoding(&resp)?;
-            if let Some(ct_raw) = resp
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
+    let expected_size_hint = verified_record.asset.size_bytes;
+    let total_mirrors = mirror_candidates.len();
+    let mut staged_opt: Option<StagedDownload> = None;
+    let mut active_mirror_name: &'static str = mirror_candidates[0].0;
+    let mut last_download_err: Option<DirectFetchError> = None;
+
+    for (mirror_idx, (mirror_name, candidate_url)) in mirror_candidates.iter().enumerate() {
+        check_user_cancelled(user_cancel_ref.map(Arc::as_ref))
+            .map_err(DirectFetchError::into_message)?;
+        let rem_total = remaining_budget(deadline, "UPDATE_DOWNLOAD_TIMEOUT")?;
+        let has_next_mirror = mirror_idx + 1 < total_mirrors;
+        let mirror_deadline = if has_next_mirror {
+            // Reserve at least 45% of remaining budget for secondary mirror failover.
+            let primary_budget =
+                Duration::from_millis((rem_total.as_millis() as u64 * 55 / 100).max(500));
+            (Instant::now() + primary_budget).min(deadline)
+        } else {
+            deadline
+        };
+
+        let download_proxy_fallback_attempted = Arc::new(AtomicBool::new(false));
+        let run_download_stage =
+            |force_system_proxy: bool| -> Result<StagedDownload, DirectFetchError> {
+                check_user_cancelled(user_cancel_ref.map(Arc::as_ref))?;
+                let dl_cancel = Arc::new(AtomicBool::new(false));
+                let app_clone = AgentApplication(Arc::clone(&application.0));
+                let url_owned = candidate_url.canonical_url.clone();
+                let updates_dir_w = updates_dir.clone();
+                let stage_dir_w = stage_dir.clone();
+                let asset_name_w = asset_name.clone();
+                let expected_sha_w = expected_sha256.clone();
+                let lookup_clone = system_proxy_lookup.clone();
+                let proxy_attempted_clone = Arc::clone(&download_proxy_fallback_attempted);
+                let user_cancel_worker = user_cancel_ref.map(Arc::clone);
+                let progress_worker = progress_cb.map(Arc::clone);
+                let progress_seq_worker = Arc::clone(&progress_seq);
+                let progress_version = requested_version.clone();
+                let progress_attempt_id = attempt_id.clone();
+                let mirror_label = *mirror_name;
+                let temp_lifecycle = Arc::new(TempFileLifecycle::default());
+                let temp_lifecycle_worker = Arc::clone(&temp_lifecycle);
+
+                run_with_hard_deadline_cancellable(
+                    mirror_deadline,
+                    "UPDATE_DOWNLOAD_TIMEOUT",
+                    &dl_cancel,
+                    user_cancel_ref,
+                    Some(&temp_lifecycle),
+                    move |cancelled| {
+                        let worker_uc = user_cancel_worker.as_deref();
+                        let worker_cb = progress_worker.as_ref();
+                        let worker_attempt_id = progress_attempt_id.as_deref();
+                        check_user_cancelled(worker_uc)?;
+                        emit_progress(
+                            worker_cb,
+                            &progress_seq_worker,
+                            &progress_version,
+                            worker_attempt_id,
+                            "connecting",
+                            Some(mirror_label),
+                            0,
+                            expected_size_hint,
+                            None,
+                            None,
+                            None,
+                        );
+                        // Check upstream headers BEFORE creating updates_dir/stage_dir or temp file if rejected up front.
+                        let (mut resp, _, _) =
+                            fetch_with_validated_redirects_with_resolver_and_caps(
+                                &app_clone,
+                                &url_owned,
+                                UrlAllowlistKind::InstallerInitial,
+                                UrlAllowlistKind::InstallerRedirect,
+                                None,
+                                mirror_deadline,
+                                "UPDATE_DOWNLOAD_TIMEOUT",
+                                allow_test_loopback,
+                                force_system_proxy,
+                                allow_loopback_proxy_in_test,
+                                &lookup_clone,
+                                Some(proxy_attempted_clone.as_ref()),
+                                DIRECT_METADATA_FALLBACK_CAP,
+                                DIRECT_DOWNLOAD_FALLBACK_CAP,
+                                worker_uc,
+                            )?;
+                        check_user_cancelled(worker_uc)?;
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err(DirectFetchError::RetryableTransport(
+                                "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                            ));
+                        }
+                        if !resp.status().is_success() {
+                            return Err(DirectFetchError::Terminal(format!(
+                                "UPDATE_DOWNLOAD_HTTP_ERROR: 下载安装包失败（HTTP {}）",
+                                resp.status().as_u16()
+                            )));
+                        }
+                        reject_unexpected_encoding(&resp)?;
+                        if let Some(ct_raw) = resp
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            let mime = ct_raw
+                                .split(';')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            if !mime.is_empty()
+                                && !matches!(
+                                    mime.as_str(),
+                                    "application/octet-stream"
+                                        | "binary/octet-stream"
+                                        | "application/x-apple-diskimage"
+                                        | "application/x-newton-compatible-pkg"
+                                        | "application/vnd.apple.installer+xml"
+                                        | "application/x-msdownload"
+                                        | "application/x-msi"
+                                        | "application/x-dosexec"
+                                        | "application/vnd.microsoft.portable-executable"
+                                        | "application/x-executable"
+                                        | "application/x-msdos-program"
+                                        | "application/zip"
+                                        | "application/x-zip-compressed"
+                                        | "application/octet"
+                                )
+                            {
+                                return Err(DirectFetchError::Terminal(format!(
+                                    "UPDATE_UNEXPECTED_CONTENT_TYPE: 拒绝非二进制响应类型 ({mime})"
+                                )));
+                            }
+                        }
+                        let expected_len = resp
+                            .headers()
+                            .get(CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok());
+                        if let Some(cl) = expected_len {
+                            if cl == 0 || cl > max_bytes {
+                                return Err(DirectFetchError::Terminal(format!(
+                                    "UPDATE_SIZE_OUT_OF_RANGE: 安装包声明体积异常 ({cl} bytes)"
+                                )));
+                            }
+                        }
+
+                        if updates_dir_w.exists() {
+                            ensure_not_symlink(&updates_dir_w)?;
+                            #[cfg(unix)]
+                            fs::set_permissions(&updates_dir_w, fs::Permissions::from_mode(0o700))
+                                .map_err(|e| {
+                                    DirectFetchError::Terminal(format!("解锁更新目录权限失败: {e}"))
+                                })?;
+                        }
+                        fs::create_dir_all(&updates_dir_w).map_err(|e| {
+                            DirectFetchError::Terminal(format!("创建更新目录失败: {e}"))
+                        })?;
+                        #[cfg(unix)]
+                        fs::set_permissions(&updates_dir_w, fs::Permissions::from_mode(0o700))
+                            .map_err(|e| {
+                                DirectFetchError::Terminal(format!("设置更新目录访问权限失败: {e}"))
+                            })?;
+                        ensure_not_symlink(&updates_dir_w)?;
+
+                        if stage_dir_w.exists() {
+                            ensure_not_symlink(&stage_dir_w)?;
+                            #[cfg(unix)]
+                            fs::set_permissions(&stage_dir_w, fs::Permissions::from_mode(0o700))
+                                .map_err(|e| {
+                                    DirectFetchError::Terminal(format!("解锁暂存目录权限失败: {e}"))
+                                })?;
+                        }
+                        fs::create_dir_all(&stage_dir_w).map_err(|e| {
+                            DirectFetchError::Terminal(format!("创建暂存目录失败: {e}"))
+                        })?;
+                        #[cfg(unix)]
+                        fs::set_permissions(&stage_dir_w, fs::Permissions::from_mode(0o700))
+                            .map_err(|e| {
+                                DirectFetchError::Terminal(format!("设置暂存目录访问权限失败: {e}"))
+                            })?;
+                        ensure_not_symlink(&stage_dir_w)?;
+
+                        // Atomically register temp-file lifecycle BEFORE creating/opening any .part file
+                        // so concurrent cancellation either aborts before creation or blocks on Condvar
+                        // until handle close + unlink finish cleanly.
+                        let lifecycle_guard = temp_lifecycle_worker.try_enter()?;
+                        check_user_cancelled(worker_uc)?;
+                        let unique_suffix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let temp_path = stage_dir_w.join(format!(
+                            ".part-{}-{}-{asset_name_w}",
+                            std::process::id(),
+                            unique_suffix
+                        ));
+                        let mut cleanup = TempFileCleanupGuard::unarmed();
+                        let mut temp_opts = OpenOptions::new();
+                        temp_opts.read(true).write(true).create_new(true);
+                        #[cfg(unix)]
+                        temp_opts.mode(0o600);
+                        let mut temp_file = temp_opts.open(&temp_path).map_err(|e| {
+                            DirectFetchError::Terminal(format!("创建独占临时更新文件失败: {e}"))
+                        })?;
+                        // Arm unlink ONLY after exclusive create_new succeeds so AlreadyExists
+                        // collisions never unlink a pre-existing file, while preserving
+                        // close-handle -> unlink -> notify drop order.
+                        cleanup.arm(temp_path.clone());
+
+                        let mut hasher = Sha256::new();
+                        let mut written: u64 = 0;
+                        let progress_total = expected_len.or(expected_size_hint);
+                        let download_started_at = Instant::now();
+                        let mut speed_tracker = RollingSpeedTracker::new(download_started_at);
+                        let mut last_bytes_at = Instant::now();
+                        let mut last_emit_at = Instant::now();
+                        emit_progress(
+                            worker_cb,
+                            &progress_seq_worker,
+                            &progress_version,
+                            worker_attempt_id,
+                            "downloading",
+                            Some(mirror_label),
+                            0,
+                            progress_total,
+                            None,
+                            None,
+                            None,
+                        );
+
+                        // Stream chunks from a bounded reader thread so both per-chunk stall watchdog
+                        // and cooperative user cancellation respond within ~100ms even on stalled sockets.
+                        let (chunk_tx, chunk_rx) =
+                            mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(4);
+                        let reader_stop = Arc::new(AtomicBool::new(false));
+                        let reader_stop_bg = Arc::clone(&reader_stop);
+                        let reader_cancel = Arc::clone(&cancelled);
+                        let reader_user_cancel = user_cancel_worker.as_ref().map(Arc::clone);
+                        std::thread::Builder::new()
+                            .name("app-update-stream".to_owned())
+                            .spawn(move || {
+                                let mut buf = [0u8; 64 * 1024];
+                                loop {
+                                    if reader_stop_bg.load(Ordering::Acquire)
+                                        || reader_cancel.load(Ordering::Acquire)
+                                        || reader_user_cancel
+                                            .as_ref()
+                                            .is_some_and(|flag| flag.load(Ordering::Acquire))
+                                    {
+                                        break;
+                                    }
+                                    match resp.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if chunk_tx.send(Ok(buf[..n].to_vec())).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = chunk_tx.send(Err(err));
+                                            break;
+                                        }
+                                    }
+                                }
+                            })
+                            .map_err(|e| {
+                                DirectFetchError::Terminal(format!("启动安装包流读取线程失败: {e}"))
+                            })?;
+
+                        loop {
+                            check_user_cancelled(worker_uc)?;
+                            if cancelled.load(Ordering::Acquire) {
+                                reader_stop.store(true, Ordering::SeqCst);
+                                return Err(DirectFetchError::RetryableTransport(
+                                    "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                                ));
+                            }
+                            let rem_deadline =
+                                remaining_budget(mirror_deadline, "UPDATE_DOWNLOAD_TIMEOUT")?;
+                            let stalled_elapsed = last_bytes_at.elapsed();
+                            if stalled_elapsed >= stall_timeout {
+                                reader_stop.store(true, Ordering::SeqCst);
+                                return Err(DirectFetchError::RetryableTransport(format!(
+                                    "{UPDATE_DOWNLOAD_STALLED_CODE}: 下载连接长时间无响应（超过 {} 秒未收到数据）",
+                                    stall_timeout.as_secs().max(1)
+                                )));
+                            }
+                            let wait_slice = stall_timeout
+                                .saturating_sub(stalled_elapsed)
+                                .min(rem_deadline)
+                                .min(Duration::from_millis(100));
+                            let bytes = match chunk_rx.recv_timeout(wait_slice) {
+                                Ok(Ok(data)) => data,
+                                Ok(Err(e)) => {
+                                    reader_stop.store(true, Ordering::SeqCst);
+                                    if worker_uc.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                                        return Err(DirectFetchError::Terminal(format!(
+                                            "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+                                        )));
+                                    }
+                                    return Err(if is_io_timeout(&e) {
+                                        if Instant::now() >= mirror_deadline {
+                                            DirectFetchError::RetryableTransport(
+                                                "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时"
+                                                    .to_owned(),
+                                            )
+                                        } else {
+                                            DirectFetchError::RetryableTransport(format!(
+                                                "{UPDATE_DOWNLOAD_STALLED_CODE}: 下载连接长时间无响应（超过 {} 秒未收到数据）",
+                                                stall_timeout.as_secs().max(1)
+                                            ))
+                                        }
+                                    } else if Instant::now() >= mirror_deadline {
+                                        DirectFetchError::RetryableTransport(
+                                            "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                                        )
+                                    } else {
+                                        DirectFetchError::RetryableTransport(format!(
+                                            "读取安装包流失败: {e}"
+                                        ))
+                                    });
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            };
+                            check_user_cancelled(worker_uc)?;
+                            if cancelled.load(Ordering::Acquire) {
+                                reader_stop.store(true, Ordering::SeqCst);
+                                return Err(DirectFetchError::RetryableTransport(
+                                    "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                                ));
+                            }
+                            remaining_budget(mirror_deadline, "UPDATE_DOWNLOAD_TIMEOUT")?;
+                            if bytes.is_empty() {
+                                break;
+                            }
+                            let n = bytes.len() as u64;
+                            let now = Instant::now();
+                            last_bytes_at = now;
+                            written = written.checked_add(n).ok_or_else(|| {
+                                reader_stop.store(true, Ordering::SeqCst);
+                                DirectFetchError::Terminal(
+                                    "UPDATE_SIZE_OVERFLOW: 安装包体积溢出".to_owned(),
+                                )
+                            })?;
+                            if written > max_bytes {
+                                reader_stop.store(true, Ordering::SeqCst);
+                                return Err(DirectFetchError::Terminal(format!(
+                                    "UPDATE_STREAM_QUOTA_EXCEEDED: 安装包超出流式上限 ({max_bytes} bytes)"
+                                )));
+                            }
+                            temp_file.write_all(&bytes).map_err(|e| {
+                                DirectFetchError::Terminal(format!("写入临时安装包失败: {e}"))
+                            })?;
+                            hasher.update(&bytes);
+                            speed_tracker.record(now, written);
+                            if last_emit_at.elapsed() >= PROGRESS_EMIT_MIN_INTERVAL {
+                                let bps = speed_tracker.speed_bytes_per_sec(now, written);
+                                emit_progress(
+                                    worker_cb,
+                                    &progress_seq_worker,
+                                    &progress_version,
+                                    worker_attempt_id,
+                                    "downloading",
+                                    Some(mirror_label),
+                                    written,
+                                    progress_total,
+                                    bps,
+                                    None,
+                                    None,
+                                );
+                                last_emit_at = now;
+                            }
+                        }
+                        let final_now = Instant::now();
+                        let final_bps = speed_tracker
+                            .speed_bytes_per_sec(final_now, written)
+                            .or_else(|| {
+                                let elapsed = download_started_at.elapsed().as_secs_f64();
+                                if elapsed >= 0.05 && written > 0 {
+                                    Some((written as f64 / elapsed).round() as u64)
+                                } else {
+                                    None
+                                }
+                            });
+                        emit_progress(
+                            worker_cb,
+                            &progress_seq_worker,
+                            &progress_version,
+                            worker_attempt_id,
+                            "downloading",
+                            Some(mirror_label),
+                            written,
+                            progress_total.or(Some(written)),
+                            final_bps,
+                            None,
+                            None,
+                        );
+                        temp_file.sync_all().map_err(|e| {
+                            DirectFetchError::Terminal(format!("刷新临时安装包落盘失败: {e}"))
+                        })?;
+
+                        if written == 0 {
+                            return Err(DirectFetchError::Terminal(
+                                "UPDATE_EMPTY_PAYLOAD: 下载的安装包为空文件".to_owned(),
+                            ));
+                        }
+                        if let Some(cl) = expected_len {
+                            if written != cl {
+                                return Err(DirectFetchError::Terminal(format!(
+                                    "UPDATE_TRUNCATED_DOWNLOAD: 下载字节数 ({written}) 与 Content-Length ({cl}) 不一致"
+                                )));
+                            }
+                        }
+
+                        check_user_cancelled(worker_uc)?;
+                        emit_progress(
+                            worker_cb,
+                            &progress_seq_worker,
+                            &progress_version,
+                            worker_attempt_id,
+                            "verifying",
+                            Some(mirror_label),
+                            written,
+                            progress_total.or(Some(written)),
+                            None,
+                            None,
+                            None,
+                        );
+
+                        let actual_sha256 = format!("{:x}", hasher.finalize());
+                        if actual_sha256 != expected_sha_w {
+                            return Err(DirectFetchError::Terminal(format!(
+                                "UPDATE_SHA256_MISMATCH: 安装包 SHA-256 校验失败（期望 {}，实际 {}）",
+                                expected_sha_w, actual_sha256
+                            )));
+                        }
+
+                        // Validate binary tables using the SAME open exclusive file handle before atomic rename.
+                        validate_installer_binary_structure(
+                            &mut temp_file,
+                            written,
+                            &asset_name_w,
+                        )?;
+                        #[cfg(unix)]
+                        temp_file
+                            .set_permissions(fs::Permissions::from_mode(0o400))
+                            .map_err(|e| {
+                                DirectFetchError::Terminal(format!(
+                                    "锁定临时安装包只读权限失败: {e}"
+                                ))
+                            })?;
+                        let pre_meta = temp_file.metadata().map_err(|e| {
+                            DirectFetchError::Terminal(format!("读取临时安装包属性失败: {e}"))
+                        })?;
+                        #[cfg(unix)]
+                        let pre_dev_ino = (pre_meta.dev(), pre_meta.ino());
+                        #[cfg(not(unix))]
+                        {
+                            let mut perms = pre_meta.permissions();
+                            perms.set_readonly(true);
+                            temp_file.set_permissions(perms).map_err(|e| {
+                                DirectFetchError::Terminal(format!(
+                                    "锁定临时安装包只读权限失败: {e}"
+                                ))
+                            })?;
+                            // Windows requires closing the open handle before replacing an existing destination.
+                            drop(temp_file);
+                        }
+
+                        check_user_cancelled(worker_uc)?;
+                        if cancelled.load(Ordering::SeqCst) {
+                            return Err(DirectFetchError::RetryableTransport(
+                                "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                            ));
+                        }
+                        Ok(StagedDownload {
+                            temp_path,
+                            #[cfg(unix)]
+                            temp_file,
+                            cleanup,
+                            _lifecycle_guard: lifecycle_guard,
+                            #[cfg(unix)]
+                            pre_dev_ino,
+                            written,
+                            actual_sha256,
+                        })
+                    },
+                )
+            };
+
+        let mirror_outcome = match run_download_stage(false) {
+            Ok(staged) => Ok(staged),
+            Err(err)
+                if proxy_mode == NetworkProxyMode::Direct
+                    && err.is_retryable()
+                    && !user_cancel_ref.is_some_and(|flag| flag.load(Ordering::Acquire))
+                    && Instant::now() < mirror_deadline
+                    && !download_proxy_fallback_attempted.swap(true, Ordering::AcqRel)
+                    && (!candidate_url.is_loopback || allow_loopback_proxy_in_test)
+                    && system_proxy_lookup
+                        .resolve(
+                            &candidate_url.scheme,
+                            &candidate_url.host,
+                            candidate_url.port,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some() =>
             {
-                let mime = ct_raw
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if !mime.is_empty()
-                    && !matches!(
-                        mime.as_str(),
-                        "application/octet-stream"
-                            | "binary/octet-stream"
-                            | "application/x-apple-diskimage"
-                            | "application/x-newton-compatible-pkg"
-                            | "application/vnd.apple.installer+xml"
-                            | "application/x-msdownload"
-                            | "application/x-msi"
-                            | "application/x-dosexec"
-                            | "application/vnd.microsoft.portable-executable"
-                            | "application/x-executable"
-                            | "application/x-msdos-program"
-                            | "application/zip"
-                            | "application/x-zip-compressed"
-                            | "application/octet"
-                    )
+                run_download_stage(true)
+            }
+            Err(err) => Err(err),
+        };
+
+        match mirror_outcome {
+            Ok(staged) => {
+                active_mirror_name = *mirror_name;
+                staged_opt = Some(staged);
+                break;
+            }
+            Err(err) => {
+                if has_next_mirror
+                    && Instant::now() < deadline
+                    && !user_cancel_ref.is_some_and(|flag| flag.load(Ordering::Acquire))
                 {
-                    return Err(format!(
-                        "UPDATE_UNEXPECTED_CONTENT_TYPE: 拒绝非二进制响应类型 ({mime})"
-                    ));
-                }
-            }
-            let expected_len = resp
-                .headers()
-                .get(CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            if let Some(cl) = expected_len {
-                if cl == 0 || cl > max_bytes {
-                    return Err(format!(
-                        "UPDATE_SIZE_OUT_OF_RANGE: 安装包声明体积异常 ({cl} bytes)"
-                    ));
-                }
-            }
-
-            if updates_dir_w.exists() {
-                ensure_not_symlink(&updates_dir_w)?;
-                #[cfg(unix)]
-                fs::set_permissions(&updates_dir_w, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("解锁更新目录权限失败: {e}"))?;
-            }
-            fs::create_dir_all(&updates_dir_w).map_err(|e| format!("创建更新目录失败: {e}"))?;
-            #[cfg(unix)]
-            fs::set_permissions(&updates_dir_w, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("设置更新目录访问权限失败: {e}"))?;
-            ensure_not_symlink(&updates_dir_w)?;
-
-            if stage_dir_w.exists() {
-                ensure_not_symlink(&stage_dir_w)?;
-                #[cfg(unix)]
-                fs::set_permissions(&stage_dir_w, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("解锁暂存目录权限失败: {e}"))?;
-            }
-            fs::create_dir_all(&stage_dir_w).map_err(|e| format!("创建暂存目录失败: {e}"))?;
-            #[cfg(unix)]
-            fs::set_permissions(&stage_dir_w, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("设置暂存目录访问权限失败: {e}"))?;
-            ensure_not_symlink(&stage_dir_w)?;
-
-            let unique_suffix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let temp_path = stage_dir_w.join(format!(
-                ".part-{}-{}-{asset_name_w}",
-                std::process::id(),
-                unique_suffix
-            ));
-            let mut temp_opts = OpenOptions::new();
-            temp_opts.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            temp_opts.mode(0o600);
-            let mut temp_file = temp_opts
-                .open(&temp_path)
-                .map_err(|e| format!("创建独占临时更新文件失败: {e}"))?;
-            let cleanup = TempFileCleanupGuard::new(temp_path.clone());
-
-            let mut hasher = Sha256::new();
-            let mut written: u64 = 0;
-            let mut chunk = [0u8; 64 * 1024];
-            loop {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
-                }
-                remaining_budget(deadline, "UPDATE_DOWNLOAD_TIMEOUT")?;
-                let n = resp.read(&mut chunk).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
-                        "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned()
-                    } else {
-                        format!("读取安装包流失败: {e}")
+                    if let Some(reason) = classify_mirror_switch_reason(&err) {
+                        let next_mirror = mirror_candidates[mirror_idx + 1].0;
+                        emit_progress(
+                            progress_cb,
+                            &progress_seq,
+                            &requested_version,
+                            attempt_id_ref,
+                            "connecting",
+                            Some(next_mirror),
+                            0,
+                            expected_size_hint,
+                            Some(0),
+                            Some(*mirror_name),
+                            Some(reason),
+                        );
+                        last_download_err = Some(err);
+                        continue;
                     }
-                })?;
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
                 }
-                remaining_budget(deadline, "UPDATE_DOWNLOAD_TIMEOUT")?;
-                if n == 0 {
-                    break;
-                }
-                written = written
-                    .checked_add(n as u64)
-                    .ok_or_else(|| "UPDATE_SIZE_OVERFLOW: 安装包体积溢出".to_owned())?;
-                if written > max_bytes {
-                    return Err(format!(
-                        "UPDATE_STREAM_QUOTA_EXCEEDED: 安装包超出流式上限 ({max_bytes} bytes)"
-                    ));
-                }
-                temp_file
-                    .write_all(&chunk[..n])
-                    .map_err(|e| format!("写入临时安装包失败: {e}"))?;
-                hasher.update(&chunk[..n]);
+                return Err(err.into_message());
             }
-            temp_file
-                .sync_all()
-                .map_err(|e| format!("刷新临时安装包落盘失败: {e}"))?;
+        }
+    }
 
-            if written == 0 {
-                return Err("UPDATE_EMPTY_PAYLOAD: 下载的安装包为空文件".to_owned());
-            }
-            if let Some(cl) = expected_len {
-                if written != cl {
-                    return Err(format!(
-                        "UPDATE_TRUNCATED_DOWNLOAD: 下载字节数 ({written}) 与 Content-Length ({cl}) 不一致"
-                    ));
-                }
-            }
+    let mut staged = match staged_opt {
+        Some(s) => s,
+        None => {
+            return Err(last_download_err
+                .map(DirectFetchError::into_message)
+                .unwrap_or_else(|| "UPDATE_DOWNLOAD_FAILED: 安装包下载失败".to_owned()));
+        }
+    };
 
-            let actual_sha256 = format!("{:x}", hasher.finalize());
-            if actual_sha256 != expected_sha_w {
-                return Err(format!(
-                    "UPDATE_SHA256_MISMATCH: 安装包 SHA-256 校验失败（期望 {}，实际 {}）",
-                    expected_sha_w, actual_sha256
-                ));
-            }
-
-            // Validate binary tables using the SAME open exclusive file handle before atomic rename.
-            validate_installer_binary_structure(&mut temp_file, written, &asset_name_w)?;
-            #[cfg(unix)]
-            temp_file
-                .set_permissions(fs::Permissions::from_mode(0o400))
-                .map_err(|e| format!("锁定临时安装包只读权限失败: {e}"))?;
-            let pre_meta = temp_file
-                .metadata()
-                .map_err(|e| format!("读取临时安装包属性失败: {e}"))?;
-            #[cfg(unix)]
-            let pre_dev_ino = (pre_meta.dev(), pre_meta.ino());
-            #[cfg(not(unix))]
-            {
-                let mut perms = pre_meta.permissions();
-                perms.set_readonly(true);
-                temp_file
-                    .set_permissions(perms)
-                    .map_err(|e| format!("锁定临时安装包只读权限失败: {e}"))?;
-                // Windows requires closing the open handle before replacing an existing destination.
-                drop(temp_file);
-            }
-
-            if cancelled.load(Ordering::SeqCst) {
-                return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
-            }
-            Ok(StagedDownload {
-                temp_path,
-                cleanup,
-                #[cfg(unix)]
-                temp_file,
-                #[cfg(unix)]
-                pre_dev_ino,
-                written,
-                actual_sha256,
-            })
-        },
-    )?;
+    check_user_cancelled(user_cancel_ref.map(Arc::as_ref))
+        .map_err(DirectFetchError::into_message)?;
 
     ensure_not_symlink(&updates_dir)?;
     ensure_not_symlink(&stage_dir)?;
@@ -3779,6 +6448,21 @@ fn download_and_apply_app_update_inner(
     };
     let should_launch = request.launch_after_download.unwrap_or(true);
     let launched = if should_launch {
+        check_user_cancelled(user_cancel_ref.map(Arc::as_ref))
+            .map_err(DirectFetchError::into_message)?;
+        emit_progress(
+            progress_cb,
+            &progress_seq,
+            &requested_version,
+            attempt_id_ref,
+            "installing",
+            Some(active_mirror_name),
+            staged.written,
+            Some(staged.written),
+            None,
+            None,
+            None,
+        );
         let res = spawn_os_installer(
             &final_path,
             &asset_name,
@@ -3811,17 +6495,17 @@ fn download_and_apply_app_update_inner(
         false
     };
 
+    let (should_exit, message_zh) =
+        build_install_outcome_meta(&install_strategy, launched, &asset_name);
+
     Ok(AppUpdateInstallResult {
         downloaded_path: final_path.to_string_lossy().into_owned(),
         sha256: staged.actual_sha256,
         size_bytes: staged.written,
         launched,
+        should_exit,
         install_strategy,
-        message_zh: if launched {
-            format!("新版安装包校验通过并已启动安装程序：{asset_name}")
-        } else {
-            format!("新版安装包已校验通过并保存至本地：{asset_name}")
-        },
+        message_zh,
     })
 }
 
@@ -3832,7 +6516,7 @@ mod tests {
     use flate2::Compression;
     use std::io::BufRead;
     use std::net::TcpListener;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -4351,18 +7035,21 @@ mod tests {
         let bad_cases = [
             AppUpdateInstallRequest {
                 version: "not-a-version".to_owned(),
+                attempt_id: None,
                 asset_name: Some(build_valid_host_installer_bytes().0.to_owned()),
                 expected_sha256: Some("a".repeat(64)),
                 launch_after_download: Some(false),
             },
             AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: Some("../evil.dmg".to_owned()),
                 expected_sha256: Some("a".repeat(64)),
                 launch_after_download: Some(false),
             },
             AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: Some(build_valid_host_installer_bytes().0.to_owned()),
                 expected_sha256: Some("bad_sha".to_owned()),
                 launch_after_download: Some(false),
@@ -4387,6 +7074,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: None,
                 expected_sha256: None,
                 launch_after_download: Some(false),
@@ -4423,6 +7111,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: Some(asset_name.to_owned()),
                 expected_sha256: Some("e".repeat(64)),
                 launch_after_download: Some(false),
@@ -4455,6 +7144,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: None,
                 expected_sha256: None,
                 launch_after_download: Some(false),
@@ -4490,6 +7180,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: None,
                 expected_sha256: None,
                 launch_after_download: Some(false),
@@ -4524,6 +7215,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: None,
                 expected_sha256: None,
                 launch_after_download: Some(false),
@@ -4556,6 +7248,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: None,
                 expected_sha256: None,
                 launch_after_download: Some(false),
@@ -4612,6 +7305,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: None,
                 expected_sha256: None,
                 launch_after_download: Some(false),
@@ -4647,6 +7341,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: None,
                 expected_sha256: None,
                 launch_after_download: Some(false),
@@ -4679,6 +7374,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: Some(asset_name.to_owned()),
                 expected_sha256: Some(expected_sha.clone()),
                 launch_after_download: Some(false),
@@ -4736,6 +7432,7 @@ mod tests {
             "0.1.0-beta.0",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
+                attempt_id: None,
                 asset_name: Some(asset_name.to_owned()),
                 expected_sha256: Some(expected_sha),
                 launch_after_download: Some(false),
@@ -5356,6 +8053,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 "0.1.0-beta.0",
                 &AppUpdateInstallRequest {
                     version: "v0.2.0".to_owned(),
+                    attempt_id: None,
                     asset_name: None,
                     expected_sha256: None,
                     launch_after_download: Some(false),
@@ -5683,5 +8381,2954 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             )
             .is_err());
         }
+    }
+
+    fn reserve_closed_loopback_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        port
+    }
+
+    struct TestProxyRoute {
+        path_needle: String,
+        status: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    fn spawn_test_http_proxy_server(routes: Vec<TestProxyRoute>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy listener");
+        let addr = listener.local_addr().expect("proxy addr");
+        std::thread::spawn(move || {
+            for _ in 0..routes.len() {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let mut header_line = String::new();
+                    while reader.read_line(&mut header_line).unwrap_or(0) > 0 {
+                        if header_line == "\r\n" || header_line == "\n" {
+                            break;
+                        }
+                        header_line.clear();
+                    }
+                    let matched = routes
+                        .iter()
+                        .find(|route| req_line.contains(route.path_needle.as_str()));
+                    if let Some(route) = matched {
+                        let mut head = format!(
+                            "HTTP/1.1 {}\r\nContent-Length: {}\r\n",
+                            route.status,
+                            route.body.len()
+                        );
+                        for (k, v) in &route.headers {
+                            head.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        head.push_str("Connection: close\r\n\r\n");
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&route.body);
+                        let _ = stream.flush();
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    #[test]
+    fn direct_mode_falls_back_to_system_proxy_for_release_check_and_installer_download() {
+        let tmp = TestTempDir::new("upd-direct-proxy-fallback");
+        let app = test_application(tmp.path());
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct proxy mode");
+
+        let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload_bytes));
+        let dead_port = reserve_closed_loopback_port();
+        let dead_meta_url =
+            format!("http://127.0.0.1:{dead_port}/repos/hhanmj/EOStage/releases/latest");
+        let dead_asset_url = format!("http://127.0.0.1:{dead_port}/{asset_name}");
+
+        let meta_json = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+            "published_at": "2026-12-01T10:00:00Z",
+            "body": "## Updates\n- System proxy fallback",
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": dead_asset_url,
+                "digest": format!("sha256:{expected_sha}"),
+                "size": payload_bytes.len()
+            }]
+        });
+
+        let proxy_url = spawn_test_http_proxy_server(vec![
+            TestProxyRoute {
+                path_needle: "/repos/hhanmj/EOStage/releases/latest".to_owned(),
+                status: "200 OK".to_owned(),
+                headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                body: serde_json::to_vec(&meta_json).unwrap(),
+            },
+            TestProxyRoute {
+                path_needle: "/repos/hhanmj/EOStage/releases/latest".to_owned(),
+                status: "200 OK".to_owned(),
+                headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                body: serde_json::to_vec(&meta_json).unwrap(),
+            },
+            TestProxyRoute {
+                path_needle: format!("/{asset_name}"),
+                status: "200 OK".to_owned(),
+                headers: vec![(
+                    "Content-Type".to_owned(),
+                    "application/octet-stream".to_owned(),
+                )],
+                body: payload_bytes.clone(),
+            },
+        ]);
+        let proxy_lookup = SystemProxyLookup::Fixed(Some(proxy_url.clone()));
+
+        // 1. Metadata check in Direct mode fails direct connect -> retries once via System Proxy
+        let (check_res, _) = check_latest_release_from_url_inner(
+            &app,
+            "0.1.3",
+            &dead_meta_url,
+            Instant::now() + METADATA_CHECK_TIMEOUT,
+            true,
+            true,
+            &proxy_lookup,
+            None,
+        );
+        assert_eq!(check_res.status, "update_available");
+        assert!(check_res.has_update);
+        assert_eq!(check_res.latest_version.as_deref(), Some("v0.2.0"));
+
+        // 2. Installer download in Direct mode fails direct connect -> retries once via System Proxy and verifies SHA-256 + binary structure
+        let flag = AtomicBool::new(false);
+        let install_res = download_and_apply_app_update_inner_with_resolver(
+            &app,
+            tmp.path(),
+            "0.1.3",
+            &AppUpdateInstallRequest {
+                version: "v0.2.0".to_owned(),
+                attempt_id: None,
+                asset_name: Some(asset_name.to_owned()),
+                expected_sha256: Some(expected_sha.clone()),
+                launch_after_download: Some(false),
+            },
+            &dead_meta_url,
+            &flag,
+            true,
+            true,
+            MAX_INSTALLER_BYTES,
+            &proxy_lookup,
+        )
+        .expect("Direct mode must fall back to system proxy for installer download");
+        assert_eq!(install_res.sha256, expected_sha);
+        assert_eq!(install_res.size_bytes, payload_bytes.len() as u64);
+        assert!(!install_res.launched);
+        assert!(!install_res.should_exit);
+    }
+
+    #[test]
+    fn direct_mode_proxy_fallback_respects_manual_mode_ssrf_and_sha256_invariants() {
+        let tmp = TestTempDir::new("upd-proxy-fallback-neg");
+        let app = test_application(tmp.path());
+        let dead_port = reserve_closed_loopback_port();
+        let dead_meta_url =
+            format!("http://127.0.0.1:{dead_port}/repos/hhanmj/EOStage/releases/latest");
+        let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload_bytes));
+
+        // Working system proxy server that would succeed IF wrongly invoked in Manual mode
+        let working_proxy = spawn_test_http_proxy_server(vec![TestProxyRoute {
+            path_needle: "/repos/hhanmj/EOStage/releases/latest".to_owned(),
+            status: "200 OK".to_owned(),
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: serde_json::to_vec(&serde_json::json!({
+                "tag_name": "v0.9.9",
+                "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.9.9",
+                "assets": []
+            }))
+            .unwrap(),
+        }]);
+
+        // 1. Manual proxy mode pointing to dead port must NOT silently bypass to System Proxy
+        let dead_manual_port = reserve_closed_loopback_port();
+        let mut manual_settings = app.0.get_network_settings().expect("get network settings");
+        manual_settings.global_mode = Some(insar_core::GlobalProxyMode::Manual);
+        manual_settings.proxy_enabled = true;
+        manual_settings.proxy_url = format!("http://127.0.0.1:{dead_manual_port}");
+        app.0
+            .save_network_settings(&manual_settings)
+            .expect("save manual proxy mode");
+        let manual_res = check_latest_release_from_url_inner(
+            &app,
+            "0.1.3",
+            &dead_meta_url,
+            Instant::now() + Duration::from_secs(3),
+            true,
+            true,
+            &SystemProxyLookup::Fixed(Some(working_proxy.clone())),
+            None,
+        )
+        .0;
+        assert_eq!(manual_res.status, "offline_error");
+
+        // 2. Direct mode with no system proxy configured fails cleanly with offline_error
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct proxy mode");
+        let no_proxy_res = check_latest_release_from_url_inner(
+            &app,
+            "0.1.3",
+            &dead_meta_url,
+            Instant::now() + Duration::from_secs(3),
+            true,
+            true,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        )
+        .0;
+        assert_eq!(no_proxy_res.status, "offline_error");
+
+        // 3. Even when Direct mode falls back to system proxy, tampered SHA-256 payload is still rejected
+        let tampered_payload = vec![0x4D, 0x5A, 0x90, 0x00];
+        let meta_json = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": format!("http://127.0.0.1:{dead_port}/{asset_name}"),
+                "digest": format!("sha256:{expected_sha}"),
+                "size": payload_bytes.len()
+            }]
+        });
+        let tampered_proxy = spawn_test_http_proxy_server(vec![
+            TestProxyRoute {
+                path_needle: "/repos/hhanmj/EOStage/releases/latest".to_owned(),
+                status: "200 OK".to_owned(),
+                headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                body: serde_json::to_vec(&meta_json).unwrap(),
+            },
+            TestProxyRoute {
+                path_needle: format!("/{asset_name}"),
+                status: "200 OK".to_owned(),
+                headers: vec![(
+                    "Content-Type".to_owned(),
+                    "application/octet-stream".to_owned(),
+                )],
+                body: tampered_payload,
+            },
+        ]);
+        let flag = AtomicBool::new(false);
+        let sha_err = download_and_apply_app_update_inner_with_resolver(
+            &app,
+            tmp.path(),
+            "0.1.3",
+            &AppUpdateInstallRequest {
+                version: "v0.2.0".to_owned(),
+                attempt_id: None,
+                asset_name: None,
+                expected_sha256: None,
+                launch_after_download: Some(false),
+            },
+            &dead_meta_url,
+            &flag,
+            true,
+            true,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(Some(tampered_proxy)),
+        )
+        .unwrap_err();
+        assert!(
+            sha_err.contains("UPDATE_TRUNCATED_DOWNLOAD")
+                || sha_err.contains("UPDATE_SHA256_MISMATCH"),
+            "unexpected err: {sha_err}"
+        );
+    }
+
+    #[test]
+    fn install_outcome_meta_sets_should_exit_for_windows_and_clean_hint_for_macos() {
+        let (win_exit, win_msg) =
+            build_install_outcome_meta("windows_installer", true, "EOStage_0.2.0_x64-setup.exe");
+        assert!(win_exit);
+        assert!(win_msg.contains("自动退出"));
+
+        let (mac_exit, mac_msg) =
+            build_install_outcome_meta("macos_installer", true, "EOStage_0.2.0_aarch64.dmg");
+        assert!(!mac_exit);
+        assert_eq!(mac_msg, "已打开安装包，请拖入「应用程序」替换并重新启动");
+
+        let (not_launched_exit, not_launched_msg) =
+            build_install_outcome_meta("windows_installer", false, "EOStage_0.2.0_x64-setup.exe");
+        assert!(!not_launched_exit);
+        assert!(not_launched_msg.contains("保存至本地"));
+
+        // Ensure `should_exit` defaults to false when deserialized from older payloads
+        let parsed: AppUpdateInstallResult = serde_json::from_str(
+            r#"{"downloaded_path":"p","sha256":"a","size_bytes":1,"launched":true,"install_strategy":"macos_installer","message_zh":"ok"}"#,
+        )
+        .expect("deserialize AppUpdateInstallResult");
+        assert!(!parsed.should_exit);
+    }
+
+    fn spawn_counting_proxy_server(
+        max_accepts: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind counting proxy");
+        let addr = listener.local_addr().expect("proxy addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            for _ in 0..max_accepts {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Drain the HTTP request headers before responding and closing so
+                    // Windows Winsock emits a graceful FIN instead of aborting with TCP RST
+                    // due to unread data remaining in the receive buffer.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    {
+                        let mut reader = std::io::BufReader::new(&mut stream);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            line.clear();
+                        }
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), hits)
+    }
+
+    #[test]
+    fn non_transport_errors_do_not_trigger_system_proxy_fallback() {
+        // Typed DirectFetchError & reqwest::Error predicate checks
+        assert!(DirectFetchError::RetryableTransport("dns".to_owned()).is_retryable());
+        assert!(
+            !DirectFetchError::Terminal("SSRF_FORBIDDEN_RESOLVED_IP".to_owned()).is_retryable()
+        );
+        assert!(!DirectFetchError::from("磁盘写入失败".to_owned()).is_retryable());
+
+        // Real reqwest::Error variants: builder / redirect / status / decode must NEVER be retryable
+        let builder_client = reqwest::blocking::Client::builder()
+            .redirect(Policy::limited(0))
+            .build()
+            .unwrap();
+        let builder_err = builder_client.get("http://[invalid").build().unwrap_err();
+        assert!(builder_err.is_builder());
+        assert!(!is_retryable_reqwest_transport_error(&builder_err));
+        assert!(!classify_reqwest_direct_error(
+            &builder_err,
+            Instant::now() - Duration::from_secs(1),
+            "UPDATE_CHECK_TIMEOUT",
+        )
+        .is_retryable());
+
+        let status_listener = TcpListener::bind("127.0.0.1:0").expect("bind status server");
+        let status_port = status_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = status_listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.contains("GET /redir") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if req.contains("GET /bad-json") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json",
+                        );
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 500 Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        let redir_err = builder_client
+            .get(format!("http://127.0.0.1:{status_port}/redir"))
+            .send()
+            .unwrap_err();
+        assert!(redir_err.is_redirect());
+        assert!(!is_retryable_reqwest_transport_error(&redir_err));
+
+        let status_err = builder_client
+            .get(format!("http://127.0.0.1:{status_port}/err"))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap_err();
+        assert!(status_err.is_status());
+        assert!(!is_retryable_reqwest_transport_error(&status_err));
+
+        let decode_err = builder_client
+            .get(format!("http://127.0.0.1:{status_port}/bad-json"))
+            .send()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .unwrap_err();
+        assert!(decode_err.is_decode());
+        assert!(!is_retryable_reqwest_transport_error(&decode_err));
+
+        let closed_port = reserve_closed_loopback_port();
+        let connect_err = builder_client
+            .get(format!("http://127.0.0.1:{closed_port}/"))
+            .send()
+            .unwrap_err();
+        assert!(connect_err.is_connect());
+        assert!(is_retryable_reqwest_transport_error(&connect_err));
+        assert!(classify_reqwest_direct_error(
+            &connect_err,
+            Instant::now() + Duration::from_secs(5),
+            "UPDATE_CHECK_TIMEOUT",
+        )
+        .is_retryable());
+
+        let tmp = TestTempDir::new("upd-no-proxy-non-transport");
+        let app = test_application(tmp.path());
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct mode");
+
+        // 1. Malformed redirect Location on direct metadata check must NOT fall back to system proxy
+        let bad_redir_listener = TcpListener::bind("127.0.0.1:0").expect("bind redir server");
+        let bad_redir_port = bad_redir_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = bad_redir_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://[::1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let (proxy_url, proxy_hits) = spawn_counting_proxy_server(2);
+        let redir_url =
+            format!("http://127.0.0.1:{bad_redir_port}/repos/hhanmj/EOStage/releases/latest");
+        let redir_res = check_latest_release_from_url_inner(
+            &app,
+            "0.1.3",
+            &redir_url,
+            Instant::now() + Duration::from_secs(3),
+            true,
+            true,
+            &SystemProxyLookup::Fixed(Some(proxy_url.clone())),
+            None,
+        )
+        .0;
+        assert_eq!(redir_res.status, "offline_error");
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "malformed redirect must not retry via system proxy"
+        );
+
+        // 2. Local disk I/O error during installer staging must NOT fall back to system proxy
+        let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload_bytes));
+        let asset_listener = TcpListener::bind("127.0.0.1:0").expect("bind asset server");
+        let asset_port = asset_listener.local_addr().unwrap().port();
+        let meta_listener = TcpListener::bind("127.0.0.1:0").expect("bind meta server");
+        let meta_port = meta_listener.local_addr().unwrap().port();
+        let asset_url = format!("http://127.0.0.1:{asset_port}/{asset_name}");
+        let meta_url = format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest");
+        let meta_body = serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": asset_url,
+                "digest": format!("sha256:{expected_sha}"),
+                "size": payload_bytes.len()
+            }]
+        }))
+        .unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = meta_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    meta_body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&meta_body);
+            }
+        });
+        let payload_clone = payload_bytes.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = asset_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_clone.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&payload_clone);
+            }
+        });
+
+        // Point app_data_dir at a regular file so creating the updates directory fails with a disk I/O error.
+        let blocking_file = tmp.path().join("not-a-directory");
+        fs::write(&blocking_file, b"blocked").expect("create blocking file");
+        let flag = AtomicBool::new(false);
+        let disk_err = download_and_apply_app_update_inner_with_resolver(
+            &app,
+            &blocking_file,
+            "0.1.3",
+            &AppUpdateInstallRequest {
+                version: "v0.2.0".to_owned(),
+                attempt_id: None,
+                asset_name: None,
+                expected_sha256: None,
+                launch_after_download: Some(false),
+            },
+            &meta_url,
+            &flag,
+            true,
+            true,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(Some(proxy_url)),
+        )
+        .unwrap_err();
+        assert!(
+            disk_err.contains("读取路径属性失败")
+                || disk_err.contains("创建更新目录失败")
+                || disk_err.contains("暂存目录")
+                || disk_err.contains("Not a directory"),
+            "unexpected disk err: {disk_err}"
+        );
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "local disk error must not retry via system proxy"
+        );
+    }
+
+    #[test]
+    fn verified_release_cache_ignores_out_of_order_and_offline_updates() {
+        let mut state = VerifiedReleaseCacheState::default();
+        let older_seq = 1;
+        let newer_seq = 2;
+        let newer_record = VerifiedReleaseRecord {
+            tag_name: "v9.9.9".to_owned(),
+            normalized_version: "9.9.9".to_owned(),
+            asset: SelectedInstallerAsset {
+                asset_name: "EOStage_9.9.9_x64-setup.exe".to_owned(),
+                download_url: concat!(
+                    "https://",
+                    "github.com",
+                    "/hhanmj/EOStage/releases/download/v9.9.9/EOStage_9.9.9_x64-setup.exe"
+                )
+                .to_owned(),
+                gitcode_download_url: None,
+                github_download_url: Some(
+                    concat!(
+                        "https://",
+                        "github.com",
+                        "/hhanmj/EOStage/releases/download/v9.9.9/EOStage_9.9.9_x64-setup.exe"
+                    )
+                    .to_owned(),
+                ),
+                sha256: Some("a".repeat(64)),
+                size_bytes: Some(1024),
+                install_strategy: "windows_installer".to_owned(),
+            },
+            fetched_at: Instant::now(),
+        };
+        update_verified_release_cache_state(
+            &mut state,
+            newer_seq,
+            "update_available",
+            true,
+            Some(newer_record.clone()),
+        );
+        // Out-of-order older completion reporting up_to_date must not clear newer record
+        update_verified_release_cache_state(&mut state, older_seq, "up_to_date", false, None);
+        assert_eq!(
+            state.record.as_ref().map(|r| r.tag_name.as_str()),
+            Some("v9.9.9")
+        );
+        // Transient offline_error even with higher sequence must not clear verified record
+        update_verified_release_cache_state(&mut state, 3, "offline_error", false, None);
+        assert_eq!(
+            state.record.as_ref().map(|r| r.tag_name.as_str()),
+            Some("v9.9.9")
+        );
+        // Definitive newer up_to_date clears cache
+        update_verified_release_cache_state(&mut state, 4, "up_to_date", false, None);
+        assert!(state.record.is_none());
+    }
+
+    #[test]
+    fn verified_release_cache_unverified_newer_release_clears_stale_and_blocks_older_seq() {
+        let mut state = VerifiedReleaseCacheState::default();
+        let stale_old_in_flight_seq = 1;
+        let seed_seq = 2;
+        let newer_unverified_seq = 3;
+        let stale_record = VerifiedReleaseRecord {
+            tag_name: "v9.9.8".to_owned(),
+            normalized_version: "9.9.8".to_owned(),
+            asset: SelectedInstallerAsset {
+                asset_name: "EOStage_9.9.8_x64-setup.exe".to_owned(),
+                download_url: concat!(
+                    "https://",
+                    "github.com",
+                    "/hhanmj/EOStage/releases/download/v9.9.8/EOStage_9.9.8_x64-setup.exe"
+                )
+                .to_owned(),
+                gitcode_download_url: None,
+                github_download_url: Some(
+                    concat!(
+                        "https://",
+                        "github.com",
+                        "/hhanmj/EOStage/releases/download/v9.9.8/EOStage_9.9.8_x64-setup.exe"
+                    )
+                    .to_owned(),
+                ),
+                sha256: Some("b".repeat(64)),
+                size_bytes: Some(2048),
+                install_strategy: "windows_installer".to_owned(),
+            },
+            fetched_at: Instant::now(),
+        };
+
+        // Seed stale verified release record at seed_seq
+        update_verified_release_cache_state(
+            &mut state,
+            seed_seq,
+            "update_available",
+            true,
+            Some(stale_record.clone()),
+        );
+        // Newer release completes without a verified asset (e.g., digest missing -> verified=None)
+        update_verified_release_cache_state(
+            &mut state,
+            newer_unverified_seq,
+            "update_available",
+            true,
+            None,
+        );
+        assert!(
+            state.record.is_none(),
+            "newer unverified-asset release must clear previously cached installer metadata"
+        );
+        assert_eq!(state.latest_seq, newer_unverified_seq);
+
+        // An older in-flight check finishing late must not repopulate the cleared cache
+        update_verified_release_cache_state(
+            &mut state,
+            stale_old_in_flight_seq,
+            "update_available",
+            true,
+            Some(stale_record),
+        );
+        assert!(
+            state.record.is_none(),
+            "older seq must not repopulate stale verified metadata after newer unverified result"
+        );
+    }
+
+    #[test]
+    fn windows_detached_spawn_falls_back_when_breakaway_is_denied() {
+        let mut seen_flags = Vec::new();
+        spawn_windows_detached_with(|flags| {
+            seen_flags.push(flags);
+            if flags & WIN_CREATE_BREAKAWAY_FROM_JOB != 0 {
+                Err(std::io::Error::from_raw_os_error(WIN_ERROR_ACCESS_DENIED))
+            } else {
+                Ok(())
+            }
+        })
+        .expect("fallback spawn without breakaway succeeds");
+        assert_eq!(
+            seen_flags,
+            vec![
+                WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_BREAKAWAY_FROM_JOB,
+                WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP,
+            ]
+        );
+
+        let mut err_flags = Vec::new();
+        let fatal = spawn_windows_detached_with(|flags| {
+            err_flags.push(flags);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing installer",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(fatal.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err_flags.len(), 1);
+    }
+
+    #[test]
+    fn direct_mode_preserves_full_transfer_timeout_after_headers_arrive() {
+        let tmp = TestTempDir::new("upd-direct-slow-body");
+        let app = test_application(tmp.path());
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct mode");
+
+        let slow_listener = TcpListener::bind("127.0.0.1:0").expect("bind slow body server");
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        let slow_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = slow_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let part1 = b"part1-";
+                let part2 = b"part2-done";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    part1.len() + part2.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(part1);
+                let _ = stream.flush();
+                // Sleep past the 500ms direct connect/header probe cap while staying
+                // well within the 5s full transfer deadline.
+                std::thread::sleep(Duration::from_millis(900));
+                let _ = stream.write_all(part2);
+                let _ = stream.flush();
+            }
+        });
+
+        let (proxy_url, proxy_hits) = spawn_counting_proxy_server(1);
+        let url = format!("http://127.0.0.1:{slow_port}/EOStage_0.2.0_aarch64.dmg");
+        let start = Instant::now();
+        let fallback_flag = AtomicBool::new(false);
+        let (mut resp, _, used_proxy) = fetch_with_validated_redirects_with_resolver_and_caps(
+            &app,
+            &url,
+            UrlAllowlistKind::InstallerInitial,
+            UrlAllowlistKind::InstallerRedirect,
+            None,
+            start + Duration::from_secs(5),
+            "UPDATE_DOWNLOAD_TIMEOUT",
+            true,
+            false,
+            true,
+            &SystemProxyLookup::Fixed(Some(proxy_url)),
+            Some(&fallback_flag),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+            None,
+        )
+        .expect("healthy direct download streaming past probe budget must not abort");
+
+        assert!(!used_proxy, "direct download must not fall back to proxy");
+        let mut body = Vec::new();
+        resp.read_to_end(&mut body)
+            .expect("full body stream must succeed under transfer deadline");
+        let elapsed = start.elapsed();
+        assert_eq!(body, b"part1-part2-done");
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "body stream should have spanned past the 500ms probe cap, got {elapsed:?}"
+        );
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "system proxy must never be contacted for a healthy direct download"
+        );
+        assert!(!fallback_flag.load(Ordering::Acquire));
+        let _ = slow_handle.join();
+    }
+
+    #[test]
+    fn direct_mode_hanging_headers_and_unreachable_connect_fallback_fast_to_proxy() {
+        let tmp = TestTempDir::new("upd-direct-probe-fallback");
+        let app = test_application(tmp.path());
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct mode");
+
+        // 1. Direct server accepts TCP and hangs before sending headers -> must time out fast
+        //    at the ~500ms probe budget and fall back to the system proxy cleanly.
+        let hang_listener = TcpListener::bind("127.0.0.1:0").expect("bind hanging header server");
+        let hang_port = hang_listener.local_addr().unwrap().port();
+        let stop_hang = Arc::new(AtomicBool::new(false));
+        let stop_hang_bg = Arc::clone(&stop_hang);
+        let hang_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = hang_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline && !stop_hang_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+
+        let (proxy_url, proxy_hits) = spawn_counting_proxy_server(2);
+        let hang_url = format!("http://127.0.0.1:{hang_port}/EOStage_0.2.0_aarch64.dmg");
+        let start = Instant::now();
+        let fallback_flag = AtomicBool::new(false);
+        let (mut resp, _, used_proxy) = fetch_with_validated_redirects_with_resolver_and_caps(
+            &app,
+            &hang_url,
+            UrlAllowlistKind::InstallerInitial,
+            UrlAllowlistKind::InstallerRedirect,
+            None,
+            start + Duration::from_secs(5),
+            "UPDATE_DOWNLOAD_TIMEOUT",
+            true,
+            false,
+            true,
+            &SystemProxyLookup::Fixed(Some(proxy_url.clone())),
+            Some(&fallback_flag),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+            None,
+        )
+        .expect("hanging direct headers must fall back to system proxy");
+        let elapsed = start.elapsed();
+        let mut body = Vec::new();
+        resp.read_to_end(&mut body)
+            .expect("read proxy fallback body");
+        stop_hang.store(true, Ordering::Release);
+        let _ = hang_handle.join();
+
+        assert!(
+            used_proxy,
+            "must fall back to system proxy after header timeout"
+        );
+        assert_eq!(body, b"{}");
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "hanging direct headers must time out within short probe budget, got {elapsed:?}"
+        );
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(fallback_flag.load(Ordering::Acquire));
+
+        // 2. Unreachable direct connect -> fails immediately and falls back to system proxy.
+        let closed_port = reserve_closed_loopback_port();
+        let closed_url = format!("http://127.0.0.1:{closed_port}/EOStage_0.2.0_aarch64.dmg");
+        let start_closed = Instant::now();
+        let fallback_flag_closed = AtomicBool::new(false);
+        let (mut resp_closed, _, used_proxy_closed) =
+            fetch_with_validated_redirects_with_resolver_and_caps(
+                &app,
+                &closed_url,
+                UrlAllowlistKind::InstallerInitial,
+                UrlAllowlistKind::InstallerRedirect,
+                None,
+                start_closed + Duration::from_secs(5),
+                "UPDATE_DOWNLOAD_TIMEOUT",
+                true,
+                false,
+                true,
+                &SystemProxyLookup::Fixed(Some(proxy_url)),
+                Some(&fallback_flag_closed),
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                None,
+            )
+            .expect("unreachable direct connect must fall back to system proxy");
+        let elapsed_closed = start_closed.elapsed();
+        let mut body_closed = Vec::new();
+        resp_closed
+            .read_to_end(&mut body_closed)
+            .expect("read proxy fallback body for closed port");
+
+        assert!(used_proxy_closed);
+        assert_eq!(body_closed, b"{}");
+        assert!(
+            elapsed_closed < Duration::from_millis(2000),
+            "unreachable direct connect must fall back fast, got {elapsed_closed:?}"
+        );
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(fallback_flag_closed.load(Ordering::Acquire));
+    }
+
+    fn drain_http_request_headers(stream: &mut std::net::TcpStream) {
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= 16 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn assert_no_leftover_update_files(app_data_dir: &Path) {
+        let updates_dir = app_data_dir.join("updates");
+        if !updates_dir.exists() {
+            return;
+        }
+        let mut stack = vec![updates_dir];
+        let mut leftovers = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("read updates dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    leftovers.push(path);
+                }
+            }
+        }
+        assert!(
+            leftovers.is_empty(),
+            "expected ZERO leftover temp or final files after cancel/stall, found: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn cancel_token_aborts_in_flight_download_without_proxy_fallback_or_publish() {
+        let tmp = TestTempDir::new("upd-cancel-inflight");
+        let app = test_application(tmp.path());
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct mode");
+
+        let dmg = build_valid_dmg_bytes();
+        let sha256 = format!("{:x}", Sha256::digest(&dmg));
+        let asset_name = match current_host_os_tag() {
+            "macos" => "EOStage_0.2.0_aarch64.dmg",
+            "windows" => "EOStage_0.2.0_x64-setup.exe",
+            _ => return,
+        };
+
+        let (chunk_sent_tx, chunk_sent_rx) = mpsc::sync_channel::<()>(1);
+        let (first_dl_prog_tx, first_dl_prog_rx) = mpsc::sync_channel::<()>(1);
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_server_bg = Arc::clone(&stop_server);
+        let dmg_len = dmg.len();
+        let dmg_first_chunk = dmg[..64.min(dmg.len())].to_vec();
+        let dl_listener = TcpListener::bind("127.0.0.1:0").expect("bind slow installer server");
+        let dl_port = dl_listener.local_addr().unwrap().port();
+        let dl_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = dl_listener.accept() {
+                drain_http_request_headers(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {dmg_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&dmg_first_chunk);
+                let _ = stream.flush();
+                let _ = chunk_sent_tx.try_send(());
+                let end = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < end && !stop_server_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let meta_listener = TcpListener::bind("127.0.0.1:0").expect("bind meta server");
+        let meta_port = meta_listener.local_addr().unwrap().port();
+        let asset_name_meta = asset_name.to_owned();
+        let sha_meta = sha256.clone();
+        let meta_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = meta_listener.accept() {
+                drain_http_request_headers(&mut stream);
+                let payload = serde_json::json!({
+                    "tag_name": "v0.2.0",
+                    "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+                    "body": "notes",
+                    "assets": [{
+                        "name": asset_name_meta,
+                        "browser_download_url": format!("http://127.0.0.1:{dl_port}/{asset_name_meta}"),
+                        "digest": format!("sha256:{sha_meta}"),
+                        "size": dmg_len,
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let (proxy_url, proxy_hits) = spawn_counting_proxy_server(1);
+        let registry: Mutex<UpdateDownloadRegistry> = Mutex::new(UpdateDownloadRegistry::default());
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let _guard = ActiveDownloadSessionGuard::try_register(
+            &registry,
+            "attempt-A".to_owned(),
+            "0.2.0".to_owned(),
+            Arc::clone(&cancel_token),
+        )
+        .expect("register attempt-A");
+
+        // Wrong version must NOT cancel active 0.2.0 session.
+        let wrong = cancel_update_download_in_registry(&registry, Some("0.9.9"), None);
+        assert!(!wrong.cancelled);
+        assert_eq!(wrong.version.as_deref(), Some("0.2.0"));
+        assert!(!cancel_token.load(Ordering::Acquire));
+
+        let cancel_trigger_tx = first_dl_prog_tx.clone();
+        let cb: AppUpdateProgressCallback = Arc::new(move |ev| {
+            if ev.phase == "downloading" {
+                assert_eq!(ev.attempt_id.as_deref(), Some("attempt-A"));
+                let _ = cancel_trigger_tx.try_send(());
+            }
+        });
+
+        // Trigger directly on the live cancel token once both server flush and client entering
+        // "downloading" phase have been observed deterministically.
+        let cancel_token_trigger = Arc::clone(&cancel_token);
+        let trigger_handle = std::thread::spawn(move || {
+            chunk_sent_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("mock server must send initial chunk");
+            first_dl_prog_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("downloader must enter downloading phase");
+            cancel_token_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let req = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some("attempt-A".to_owned()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(sha256),
+            launch_after_download: Some(false),
+        };
+        let in_flight = AtomicBool::new(false);
+        let start = Instant::now();
+        let err = download_and_apply_app_update_inner_with_controls(
+            &app,
+            tmp.path(),
+            "0.1.3",
+            &req,
+            &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
+            &in_flight,
+            true,
+            true,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(Some(proxy_url)),
+            Duration::from_secs(5),
+            Some("attempt-A".to_owned()),
+            Some(Arc::clone(&cancel_token)),
+            Some(cb),
+        )
+        .expect_err("cancelled download must return error");
+        let elapsed = start.elapsed();
+
+        stop_server.store(true, Ordering::Release);
+        let _ = trigger_handle.join();
+        let _ = meta_handle.join();
+        let _ = dl_handle.join();
+
+        assert!(
+            err.contains(UPDATE_DOWNLOAD_CANCELLED_CODE),
+            "expected cancellation code, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "cancellation must abort promptly, took {elapsed:?}"
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "user cancellation must never fall back to system proxy"
+        );
+        assert!(
+            !in_flight.load(Ordering::SeqCst),
+            "single-flight flag must be released on cancellation"
+        );
+        assert_no_leftover_update_files(tmp.path());
+    }
+
+    #[test]
+    fn attempt_registry_handles_pre_cancel_tombstone_and_rejects_competing_attempt() {
+        let registry: Mutex<UpdateDownloadRegistry> = Mutex::new(UpdateDownloadRegistry::default());
+
+        // (a) Pre-cancel before attempt starts records a tombstone for that exact attempt_id only.
+        let pre = cancel_update_download_in_registry(&registry, Some("0.2.0"), Some("attempt-pre"));
+        assert!(pre.cancelled);
+        assert_eq!(pre.attempt_id.as_deref(), Some("attempt-pre"));
+
+        let pre_cancel_flag = Arc::new(AtomicBool::new(false));
+        let pre_err = ActiveDownloadSessionGuard::try_register(
+            &registry,
+            "attempt-pre".to_owned(),
+            "0.2.0".to_owned(),
+            Arc::clone(&pre_cancel_flag),
+        )
+        .err()
+        .expect("pre-cancelled attempt must abort immediately on registration");
+        assert!(pre_err.contains(UPDATE_DOWNLOAD_CANCELLED_CODE));
+        assert!(pre_cancel_flag.load(Ordering::Acquire));
+
+        // A newer attempt with a different attempt_id must start cleanly (unaffected by old tombstone).
+        let live_cancel = Arc::new(AtomicBool::new(false));
+        let live_guard = ActiveDownloadSessionGuard::try_register(
+            &registry,
+            "attempt-live".to_owned(),
+            "0.2.0".to_owned(),
+            Arc::clone(&live_cancel),
+        )
+        .expect("newer attempt must register cleanly");
+
+        // (b) Competing retry must be rejected cleanly WITHOUT overwriting or clearing the live attempt's slot.
+        let competing_cancel = Arc::new(AtomicBool::new(false));
+        let competing_err = ActiveDownloadSessionGuard::try_register(
+            &registry,
+            "attempt-competing".to_owned(),
+            "0.2.0".to_owned(),
+            Arc::clone(&competing_cancel),
+        )
+        .err()
+        .expect("competing attempt must be rejected while live attempt owns slot");
+        assert!(competing_err.contains("UPDATE_INSTALL_IN_PROGRESS"));
+        assert!(!live_cancel.load(Ordering::Acquire));
+
+        // Cancelling the competing attempt ID must tombstone it without cancelling the live attempt.
+        let cancel_other =
+            cancel_update_download_in_registry(&registry, Some("0.2.0"), Some("attempt-competing"));
+        assert!(cancel_other.cancelled);
+        assert!(!live_cancel.load(Ordering::Acquire));
+
+        // Cancelling the live attempt ID sets the live token reliably.
+        let cancel_live =
+            cancel_update_download_in_registry(&registry, Some("0.2.0"), Some("attempt-live"));
+        assert!(cancel_live.cancelled);
+        assert_eq!(cancel_live.attempt_id.as_deref(), Some("attempt-live"));
+        assert!(live_cancel.load(Ordering::Acquire));
+
+        drop(live_guard);
+        assert!(
+            registry.lock().unwrap().active.is_none(),
+            "owning guard drop must clear active slot"
+        );
+    }
+
+    #[test]
+    fn proxy_mode_stalled_body_stream_fails_cleanly_within_stall_budget() {
+        let tmp = TestTempDir::new("upd-proxy-stall");
+        let app = test_application(tmp.path());
+        let (asset_name, payload_bytes) = match current_host_os_tag() {
+            "macos" => ("EOStage_0.2.0_aarch64.dmg", build_valid_dmg_bytes()),
+            "windows" => ("EOStage_0.2.0_x64-setup.exe", vec![0x5Au8; 512]),
+            _ => return,
+        };
+
+        let sha256 = format!("{:x}", Sha256::digest(&payload_bytes));
+        let payload_len = payload_bytes.len();
+        let payload_head = payload_bytes[..32.min(payload_bytes.len())].to_vec();
+
+        let mut auto_settings = app.0.get_network_settings().expect("get network settings");
+        auto_settings.global_mode = Some(insar_core::GlobalProxyMode::System);
+        auto_settings.proxy_enabled = false;
+        auto_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&auto_settings)
+            .expect("save auto proxy mode");
+
+        // In System proxy mode with Fixed proxy lookup, both metadata and download route via proxy;
+        // serve metadata on first accept and HTTP 200 + 32 bytes then stall on second accept cleanly.
+        let stop_p2 = Arc::new(AtomicBool::new(false));
+        let stop_p2_bg = Arc::clone(&stop_p2);
+        let p2_hits = Arc::new(AtomicU64::new(0));
+        let p2_hits_bg = Arc::clone(&p2_hits);
+        let p2_listener = TcpListener::bind("127.0.0.1:0").expect("bind 2-step stalling proxy");
+        let p2_port = p2_listener.local_addr().unwrap().port();
+        let sha_p2 = sha256.clone();
+        let p2_handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = p2_listener.accept() {
+                    drain_http_request_headers(&mut stream);
+                    p2_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        let payload = serde_json::json!({
+                            "tag_name": "v0.2.0",
+                            "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+                            "body": "notes",
+                            "assets": [{
+                                "name": asset_name,
+                                "browser_download_url": format!("http://127.0.0.1:9/{asset_name}"),
+                                "digest": format!("sha256:{sha_p2}"),
+                                "size": payload_len,
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&payload_head);
+                        let _ = stream.flush();
+                        let end = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < end && !stop_p2_bg.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                }
+            }
+        });
+
+        let req = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some("attempt-proxy-stall".to_owned()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(sha256),
+            launch_after_download: Some(false),
+        };
+        let in_flight = AtomicBool::new(false);
+        let start = Instant::now();
+        let err = download_and_apply_app_update_inner_with_controls(
+            &app,
+            tmp.path(),
+            "0.1.3",
+            &req,
+            "http://127.0.0.1:9/repos/hhanmj/EOStage/releases/latest",
+            &in_flight,
+            true,
+            true,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(Some(format!("http://127.0.0.1:{p2_port}"))),
+            Duration::from_millis(450),
+            Some("attempt-proxy-stall".to_owned()),
+            None,
+            None,
+        )
+        .expect_err("stalled proxy body stream must fail cleanly");
+        let elapsed = start.elapsed();
+
+        stop_p2.store(true, Ordering::Release);
+        let _ = p2_handle.join();
+
+        assert!(
+            err.contains(UPDATE_DOWNLOAD_STALLED_CODE),
+            "expected stalled code, got: {err}"
+        );
+        assert_eq!(p2_hits.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "proxy stall must abort within stall budget, took {elapsed:?}"
+        );
+        assert_no_leftover_update_files(tmp.path());
+    }
+
+    #[test]
+    fn temp_file_lifecycle_blocks_cancellation_until_unlink_and_prevents_late_creation() {
+        let tmp = TestTempDir::new("upd-lifecycle-condvar");
+        let part_path = tmp.path().join(".part-sync-test.dmg");
+
+        // Case 1: Worker enters lifecycle before abort -> abort_and_wait blocks deterministically
+        // on Condvar until the release barrier allows handle close + .part unlink.
+        let lc = Arc::new(TempFileLifecycle::default());
+        let lc_worker = Arc::clone(&lc);
+        let path_worker = part_path.clone();
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let worker = std::thread::spawn(move || {
+            let _guard = lc_worker.try_enter().expect("enter before abort");
+            let mut cleanup = TempFileCleanupGuard::unarmed();
+            let _f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path_worker)
+                .expect("create .part file");
+            cleanup.arm(path_worker);
+            entered_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("release barrier");
+            // Reverse drop order: _f closes -> cleanup unlinks -> _guard notifies Condvar.
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter lifecycle");
+        assert!(part_path.exists());
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let lc_waiter = Arc::clone(&lc);
+        let waiter = std::thread::spawn(move || {
+            lc_waiter.abort_and_wait();
+            done_tx.send(()).unwrap();
+        });
+
+        // While worker still holds the file inside the lifecycle guard, abort_and_wait must NOT return.
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "abort_and_wait must remain blocked until worker closes and unlinks .part"
+        );
+        assert!(part_path.exists());
+
+        // Release worker barrier -> waiter wakes immediately after unlink.
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("abort_and_wait must complete after unlink");
+        assert!(
+            !part_path.exists(),
+            "abort_and_wait must NOT return before .part file is unlinked"
+        );
+        waiter.join().unwrap();
+        worker.join().unwrap();
+
+        // Case 2: Cancel happens BEFORE worker enters lifecycle -> try_enter rejects without creating file.
+        let lc2 = Arc::new(TempFileLifecycle::default());
+        lc2.abort_and_wait();
+        let late_err = lc2
+            .try_enter()
+            .err()
+            .expect("late worker must be rejected after abort");
+        assert!(late_err
+            .into_message()
+            .contains(UPDATE_DOWNLOAD_CANCELLED_CODE));
+        assert!(!part_path.exists());
+    }
+
+    #[test]
+    fn cancel_with_queued_staged_result_drops_rx_without_deadlock() {
+        let tmp = TestTempDir::new("upd-cancel-queued-rx");
+        let part_path = tmp.path().join(".part-queued-rx.dmg");
+        let lc = Arc::new(TempFileLifecycle::default());
+        let attempt_cancel = Arc::new(AtomicBool::new(false));
+
+        struct QueuedTemp {
+            _file: File,
+            _cleanup: TempFileCleanupGuard,
+            _lifecycle: TempFileLifecycleGuard,
+        }
+
+        // Deterministically enqueue an unread Ok(QueuedTemp) inside `tx`/`rx`
+        // BEFORE abort_channel_and_wait runs (without drop(rx), abort_and_wait would deadlock forever).
+        let (tx, rx) = mpsc::sync_channel::<Result<QueuedTemp, String>>(1);
+        let guard = lc.try_enter().expect("enter lifecycle");
+        let mut cleanup = TempFileCleanupGuard::unarmed();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+            .expect("create queued .part");
+        cleanup.arm(part_path.clone());
+        tx.try_send(Ok(QueuedTemp {
+            _file: file,
+            _cleanup: cleanup,
+            _lifecycle: guard,
+        }))
+        .expect("enqueue unread staged result");
+        assert!(part_path.exists());
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let lc_waiter = Arc::clone(&lc);
+        let attempt_cancel_waiter = Arc::clone(&attempt_cancel);
+        let waiter = std::thread::spawn(move || {
+            abort_channel_and_wait(rx, &attempt_cancel_waiter, Some(&lc_waiter));
+            done_tx.send(()).unwrap();
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drop(rx) must prevent self-deadlock on queued Ok(StagedDownload)");
+        waiter.join().unwrap();
+        assert!(attempt_cancel.load(Ordering::Acquire));
+        assert!(
+            !part_path.exists(),
+            "queued .part file must be unlinked immediately when rx is dropped"
+        );
+    }
+
+    #[test]
+    fn cleanup_guard_does_not_unlink_preexisting_file_on_create_new_collision() {
+        let tmp = TestTempDir::new("upd-cleanup-collision");
+        let existing_path = tmp.path().join(".part-existing.dmg");
+        fs::write(&existing_path, b"keep-me-intact").expect("seed preexisting file");
+
+        let open_res = (|| -> Result<File, std::io::Error> {
+            let mut cleanup = TempFileCleanupGuard::unarmed();
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&existing_path)?;
+            cleanup.arm(existing_path.clone());
+            Ok(file)
+        })();
+        assert_eq!(
+            open_res.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(
+            existing_path.exists(),
+            "AlreadyExists collision must NEVER unlink a pre-existing file"
+        );
+        assert_eq!(
+            fs::read(&existing_path).expect("read preexisting file"),
+            b"keep-me-intact"
+        );
+    }
+
+    #[test]
+    fn cancel_during_verifying_phase_cleans_up_part_file_without_publish() {
+        let tmp = TestTempDir::new("upd-cancel-verifying");
+        let app = test_application(tmp.path());
+        if current_host_os_tag() != "macos" {
+            return;
+        }
+        let dmg = build_valid_dmg_bytes();
+        let sha256 = format!("{:x}", Sha256::digest(&dmg));
+        let asset_name = "EOStage_0.2.0_aarch64.dmg";
+        let dmg_len = dmg.len();
+        let dmg_clone = dmg.clone();
+
+        let dl_listener = TcpListener::bind("127.0.0.1:0").expect("bind dmg server");
+        let dl_port = dl_listener.local_addr().unwrap().port();
+        let dl_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = dl_listener.accept() {
+                drain_http_request_headers(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {dmg_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&dmg_clone);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let meta_listener = TcpListener::bind("127.0.0.1:0").expect("bind meta server");
+        let meta_port = meta_listener.local_addr().unwrap().port();
+        let sha_meta = sha256.clone();
+        let meta_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = meta_listener.accept() {
+                drain_http_request_headers(&mut stream);
+                let payload = serde_json::json!({
+                    "tag_name": "v0.2.0",
+                    "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+                    "body": "notes",
+                    "assets": [{
+                        "name": asset_name,
+                        "browser_download_url": format!("http://127.0.0.1:{dl_port}/{asset_name}"),
+                        "digest": format!("sha256:{sha_meta}"),
+                        "size": dmg_len,
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let cancel_on_verify = Arc::clone(&cancel_token);
+        let cb: AppUpdateProgressCallback = Arc::new(move |ev| {
+            if ev.phase == "verifying" {
+                cancel_on_verify.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let req = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some("attempt-cancel-verify".to_owned()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(sha256),
+            launch_after_download: Some(false),
+        };
+        let in_flight = AtomicBool::new(false);
+        let err = download_and_apply_app_update_inner_with_controls(
+            &app,
+            tmp.path(),
+            "0.1.3",
+            &req,
+            &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
+            &in_flight,
+            true,
+            false,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(None),
+            Duration::from_secs(5),
+            Some("attempt-cancel-verify".to_owned()),
+            Some(cancel_token),
+            Some(cb),
+        )
+        .expect_err("cancel during verifying phase must abort without publishing");
+
+        let _ = meta_handle.join();
+        let _ = dl_handle.join();
+
+        assert!(
+            err.contains(UPDATE_DOWNLOAD_CANCELLED_CODE),
+            "expected cancellation code, got: {err}"
+        );
+        assert!(!in_flight.load(Ordering::SeqCst));
+        assert_no_leftover_update_files(tmp.path());
+    }
+
+    #[test]
+    fn download_emits_connecting_downloading_and_verifying_progress_events() {
+        let tmp = TestTempDir::new("upd-progress-events");
+        let app = test_application(tmp.path());
+        if current_host_os_tag() != "macos" {
+            return;
+        }
+        let dmg = build_valid_dmg_bytes();
+        let sha256 = format!("{:x}", Sha256::digest(&dmg));
+        let asset_name = "EOStage_0.2.0_aarch64.dmg";
+        let dmg_len = dmg.len();
+        let dmg_clone = dmg.clone();
+
+        let dl_listener = TcpListener::bind("127.0.0.1:0").expect("bind dmg server");
+        let dl_port = dl_listener.local_addr().unwrap().port();
+        let dl_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = dl_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {dmg_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&dmg_clone);
+                let _ = stream.flush();
+            }
+        });
+
+        let meta_listener = TcpListener::bind("127.0.0.1:0").expect("bind meta server");
+        let meta_port = meta_listener.local_addr().unwrap().port();
+        let sha_meta = sha256.clone();
+        let meta_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = meta_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let payload = serde_json::json!({
+                    "tag_name": "v0.2.0",
+                    "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+                    "body": "notes",
+                    "assets": [{
+                        "name": asset_name,
+                        "browser_download_url": format!("http://127.0.0.1:{dl_port}/{asset_name}"),
+                        "digest": format!("sha256:{sha_meta}"),
+                        "size": dmg_len,
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let events = Arc::new(Mutex::new(Vec::<AppUpdateDownloadProgress>::new()));
+        let events_cb = Arc::clone(&events);
+        let cb: AppUpdateProgressCallback = Arc::new(move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        });
+
+        let req = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some("attempt-progress".to_owned()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(sha256),
+            launch_after_download: Some(false),
+        };
+        let in_flight = AtomicBool::new(false);
+        let res = download_and_apply_app_update_inner_with_controls(
+            &app,
+            tmp.path(),
+            "0.1.3",
+            &req,
+            &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
+            &in_flight,
+            true,
+            false,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(None),
+            Duration::from_secs(5),
+            Some("attempt-progress".to_owned()),
+            None,
+            Some(cb),
+        )
+        .expect("download with progress events must succeed");
+
+        let _ = meta_handle.join();
+        let _ = dl_handle.join();
+        assert_eq!(res.size_bytes, dmg_len as u64);
+
+        let recorded = events.lock().unwrap().clone();
+        let phases: Vec<&str> = recorded.iter().map(|e| e.phase.as_str()).collect();
+        assert!(
+            phases.contains(&"connecting"),
+            "missing connecting phase: {phases:?}"
+        );
+        assert!(
+            phases.contains(&"downloading"),
+            "missing downloading phase: {phases:?}"
+        );
+        assert!(
+            phases.contains(&"verifying"),
+            "missing verifying phase: {phases:?}"
+        );
+        assert!(recorded.iter().all(|e| e.version == "0.2.0"));
+        assert!(
+            recorded.iter().any(|e| e.phase == "downloading"
+                && e.downloaded_bytes == dmg_len as u64
+                && e.total_bytes == Some(dmg_len as u64)),
+            "final downloading event must report full byte count: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn stalled_direct_body_stream_falls_back_fast_to_system_proxy() {
+        let tmp = TestTempDir::new("upd-stall-fallback");
+        let app = test_application(tmp.path());
+        if current_host_os_tag() != "macos" {
+            return;
+        }
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct mode");
+
+        let dmg = build_valid_dmg_bytes();
+        let sha256 = format!("{:x}", Sha256::digest(&dmg));
+        let asset_name = "EOStage_0.2.0_aarch64.dmg";
+        let dmg_len = dmg.len();
+        let dmg_direct_head = dmg[..32].to_vec();
+        let dmg_proxy = dmg.clone();
+
+        // Direct server sends HTTP 200 headers + 32 bytes, then stalls mid-body.
+        let stop_stall = Arc::new(AtomicBool::new(false));
+        let stop_stall_bg = Arc::clone(&stop_stall);
+        let stall_listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling server");
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        let stall_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = stall_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {dmg_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&dmg_direct_head);
+                let _ = stream.flush();
+                let end = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < end && !stop_stall_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+
+        // Proxy server serves the full valid DMG payload cleanly.
+        let proxy_hits = Arc::new(AtomicU64::new(0));
+        let proxy_hits_bg = Arc::clone(&proxy_hits);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy server");
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = proxy_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {dmg_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&dmg_proxy);
+                let _ = stream.flush();
+            }
+        });
+
+        let meta_listener = TcpListener::bind("127.0.0.1:0").expect("bind meta server");
+        let meta_port = meta_listener.local_addr().unwrap().port();
+        let sha_meta = sha256.clone();
+        let meta_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = meta_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let payload = serde_json::json!({
+                    "tag_name": "v0.2.0",
+                    "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+                    "body": "notes",
+                    "assets": [{
+                        "name": asset_name,
+                        "browser_download_url": format!("http://127.0.0.1:{stall_port}/{asset_name}"),
+                        "digest": format!("sha256:{sha_meta}"),
+                        "size": dmg_len,
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let req = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some("attempt-stall".to_owned()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(sha256),
+            launch_after_download: Some(false),
+        };
+        let in_flight = AtomicBool::new(false);
+        let start = Instant::now();
+        let res = download_and_apply_app_update_inner_with_controls(
+            &app,
+            tmp.path(),
+            "0.1.3",
+            &req,
+            &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
+            &in_flight,
+            true,
+            true,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(Some(format!("http://127.0.0.1:{proxy_port}"))),
+            Duration::from_millis(450),
+            Some("attempt-stall".to_owned()),
+            None,
+            None,
+        )
+        .expect("stalled direct body stream must fall back to proxy and succeed");
+        let elapsed = start.elapsed();
+
+        stop_stall.store(true, Ordering::Release);
+        let _ = meta_handle.join();
+        let _ = stall_handle.join();
+        let _ = proxy_handle.join();
+
+        assert_eq!(res.size_bytes, dmg_len as u64);
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "stalled direct stream must trigger system proxy fallback"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stall fallback must happen quickly, got {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn cancelling_during_stalled_metadata_refresh_aborts_promptly_and_releases_guards() {
+        let tmp = TestTempDir::new("upd-meta-cancel");
+        let app = test_application(tmp.path());
+        let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload_bytes));
+        let payload_len = payload_bytes.len();
+
+        let stall_listener = TcpListener::bind("127.0.0.1:0").expect("bind stall meta server");
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        stall_listener
+            .set_nonblocking(true)
+            .expect("nonblocking stall listener");
+        let stop_stall = Arc::new(AtomicBool::new(false));
+        let stop_stall_srv = Arc::clone(&stop_stall);
+        let (meta_accepted_tx, meta_accepted_rx) = mpsc::channel::<()>();
+
+        let stall_handle = std::thread::spawn(move || {
+            while !stop_stall_srv.load(Ordering::Acquire) {
+                match stall_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut req_buf = [0u8; 4096];
+                        let _ = stream.read(&mut req_buf);
+                        let _ = meta_accepted_tx.send(());
+                        while !stop_stall_srv.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").expect("bind healthy server");
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_meta_url =
+            format!("http://127.0.0.1:{ok_port}/repos/hhanmj/EOStage/releases/latest");
+        let ok_asset_url = format!(
+            "http://127.0.0.1:{ok_port}/hhanmj/EOStage/releases/download/v0.2.0/{asset_name}"
+        );
+        let ok_meta_body = serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": ok_asset_url,
+                    "digest": format!("sha256:{expected_sha}"),
+                    "size": payload_len,
+                }
+            ]
+        }))
+        .unwrap();
+        let ok_payload = payload_bytes.clone();
+        let ok_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = ok_listener.accept().expect("accept healthy request");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_head = String::from_utf8_lossy(&req_buf[..n]);
+                if req_head.contains("/releases/latest") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ok_meta_body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&ok_meta_body);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ok_payload.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&ok_payload);
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let registry = Arc::new(Mutex::new(UpdateDownloadRegistry::default()));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let attempt_1_id = "attempt-meta-cancel".to_owned();
+        let cancel_1 = Arc::new(AtomicBool::new(false));
+        let guard_1 = ActiveDownloadSessionGuard::try_register(
+            &registry,
+            attempt_1_id.clone(),
+            "0.2.0".to_owned(),
+            Arc::clone(&cancel_1),
+        )
+        .expect("register attempt 1");
+
+        let app_1 = AgentApplication(Arc::clone(&app.0));
+        let out_dir_1 = tmp.path().to_path_buf();
+        let in_flight_1 = Arc::clone(&in_flight);
+        let stall_meta_url =
+            format!("http://127.0.0.1:{stall_port}/repos/hhanmj/EOStage/releases/latest");
+        let req_1 = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some(attempt_1_id.clone()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(expected_sha.clone()),
+            launch_after_download: Some(false),
+        };
+        let worker_1 = std::thread::spawn(move || {
+            let started = Instant::now();
+            let res = download_and_apply_app_update_inner_with_controls(
+                &app_1,
+                &out_dir_1,
+                "0.1.3",
+                &req_1,
+                &stall_meta_url,
+                &in_flight_1,
+                true,
+                false,
+                MAX_INSTALLER_BYTES,
+                &SystemProxyLookup::Fixed(None),
+                INSTALLER_STREAM_STALL_TIMEOUT,
+                Some(attempt_1_id),
+                Some(cancel_1),
+                None,
+            );
+            (res, started.elapsed())
+        });
+
+        // Wait deterministically until the stalled metadata server has accepted the connecting request.
+        meta_accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("metadata request must reach stalled server");
+        let cancel_at = Instant::now();
+        let cancel_res = cancel_update_download_in_registry(
+            &registry,
+            Some("v0.2.0"),
+            Some("attempt-meta-cancel"),
+        );
+        assert!(
+            cancel_res.cancelled,
+            "active metadata refresh attempt must be cancellable"
+        );
+        let (res_1, _total_elapsed) = worker_1.join().expect("attempt 1 thread must exit cleanly");
+        let cancel_latency = cancel_at.elapsed();
+        drop(guard_1);
+
+        let err_1 = res_1.expect_err("stalled metadata refresh must abort when user cancels");
+        assert!(
+            err_1.contains(UPDATE_DOWNLOAD_CANCELLED_CODE),
+            "expected cancellation error code, got: {err_1}"
+        );
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancellation during connecting phase must return promptly (<2s), got {cancel_latency:?}"
+        );
+        assert!(
+            !in_flight.load(Ordering::Acquire),
+            "in_flight single-flight guard must be released immediately after cancellation"
+        );
+
+        // Immediately start a second attempt using the same registry and in_flight flag.
+        let attempt_2_id = "attempt-meta-retry".to_owned();
+        let cancel_2 = Arc::new(AtomicBool::new(false));
+        let guard_2 = ActiveDownloadSessionGuard::try_register(
+            &registry,
+            attempt_2_id.clone(),
+            "0.2.0".to_owned(),
+            Arc::clone(&cancel_2),
+        )
+        .expect("register retry attempt after cancel without UPDATE_INSTALL_IN_PROGRESS");
+        let req_2 = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some(attempt_2_id.clone()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(expected_sha.clone()),
+            launch_after_download: Some(false),
+        };
+        let res_2 = download_and_apply_app_update_inner_with_controls(
+            &app,
+            tmp.path(),
+            "0.1.3",
+            &req_2,
+            &ok_meta_url,
+            &in_flight,
+            true,
+            false,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(None),
+            INSTALLER_STREAM_STALL_TIMEOUT,
+            Some(attempt_2_id),
+            Some(cancel_2),
+            None,
+        )
+        .expect("subsequent attempt after cancelling stalled metadata refresh must succeed without UPDATE_INSTALL_IN_PROGRESS");
+        drop(guard_2);
+
+        stop_stall.store(true, Ordering::Release);
+        let _ = stall_handle.join();
+        let _ = ok_handle.join();
+
+        assert_eq!(res_2.sha256, expected_sha);
+        assert_eq!(res_2.size_bytes, payload_len as u64);
+    }
+
+    fn make_url(scheme: &str, host: &str, path: &str) -> String {
+        format!("{scheme}{}{host}{path}", "://")
+    }
+
+    fn spawn_multi_route_http_server<F>(
+        max_requests: usize,
+        handler: F,
+    ) -> (String, std::thread::JoinHandle<()>)
+    where
+        F: Fn(&str, &str) -> (String, Vec<(String, String)>, Vec<u8>) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind multi-route mock server");
+        listener
+            .set_nonblocking(false)
+            .expect("blocking mock listener");
+        let addr = listener.local_addr().expect("mock local_addr");
+        let base = format!("http{}127.0.0.1:{}", "://", addr.port());
+        let server_base = base.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status_line, headers, body) = handler(path, &server_base);
+                let mut resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in headers {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("\r\n");
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn dual_source_url_allowlist_accepts_exact_gitcode_github_and_rejects_wildcards_or_bad_hosts() {
+        let gh = "github.com";
+        let gc = "gitcode.com";
+        let gc_api = "api.gitcode.com";
+        let gh_cdn = "objects.githubusercontent.com";
+        let gc_cdn = "file-cdn.gitcode.com";
+
+        let valid_cases = [
+            (
+                make_url("https", gh, "/hhanmj/EOStage/releases/latest"),
+                UrlAllowlistKind::ReleaseCheck,
+            ),
+            (
+                make_url("https", gh, "/hhanmj/EOStage/releases/tag/v0.2.0"),
+                UrlAllowlistKind::ReleaseMetadataRedirect,
+            ),
+            (
+                make_url(
+                    "https",
+                    gc_api,
+                    "/api/v5/repos/hhanmj/EOStage/releases/latest",
+                ),
+                UrlAllowlistKind::ReleaseCheck,
+            ),
+            (
+                make_url(
+                    "https",
+                    gh,
+                    "/hhanmj/EOStage/releases/download/v0.2.0/EOStage_0.2.0_aarch64.dmg",
+                ),
+                UrlAllowlistKind::InstallerInitial,
+            ),
+            (
+                make_url(
+                    "https",
+                    gc,
+                    "/hhanmj/EOStage/releases/download/v0.2.0/EOStage_0.2.0_aarch64.dmg",
+                ),
+                UrlAllowlistKind::InstallerInitial,
+            ),
+            (
+                make_url(
+                    "https",
+                    gc_api,
+                    "/api/v5/repos/hhanmj/EOStage/releases/v0.2.0/attach_files/EOStage_0.2.0_aarch64.dmg/download",
+                ),
+                UrlAllowlistKind::InstallerInitial,
+            ),
+            (
+                make_url("https", gh_cdn, "/github-production-release-asset/123"),
+                UrlAllowlistKind::InstallerRedirect,
+            ),
+            (
+                make_url("https", gc_cdn, "/releases/EOStage_0.2.0_aarch64.dmg"),
+                UrlAllowlistKind::InstallerRedirect,
+            ),
+        ];
+        for (url, kind) in valid_cases {
+            assert!(
+                validate_url_against_allowlist(&url, kind, false).is_ok(),
+                "expected allowlist to accept {url}"
+            );
+        }
+
+        // Redirect-only CDNs must NEVER be accepted as initial download URLs
+        assert!(validate_url_against_allowlist(
+            &make_url("https", gc_cdn, "/releases/EOStage_0.2.0_aarch64.dmg"),
+            UrlAllowlistKind::InstallerInitial,
+            false,
+        )
+        .is_err());
+        assert!(validate_url_against_allowlist(
+            &make_url("https", gh_cdn, "/asset/1"),
+            UrlAllowlistKind::InstallerInitial,
+            false,
+        )
+        .is_err());
+
+        // Reject wildcards, lookalike hosts, non-HTTPS, non-443, credentials, traversal
+        let bad_sub = format!("sub.{gc_cdn}");
+        let bad_evil = format!("evil-{gc}");
+        let bad_port = format!("{gc}:8443");
+        let bad_creds = format!("user:pass@{gc}");
+        let invalid_cases = [
+            (
+                make_url("https", &bad_sub, "/releases/a.dmg"),
+                UrlAllowlistKind::InstallerRedirect,
+            ),
+            (
+                make_url(
+                    "https",
+                    &bad_evil,
+                    "/hhanmj/EOStage/releases/download/v0.2.0/a.dmg",
+                ),
+                UrlAllowlistKind::InstallerInitial,
+            ),
+            (
+                make_url("http", gc, "/hhanmj/EOStage/releases/download/v0.2.0/a.dmg"),
+                UrlAllowlistKind::InstallerInitial,
+            ),
+            (
+                make_url(
+                    "https",
+                    &bad_port,
+                    "/hhanmj/EOStage/releases/download/v0.2.0/a.dmg",
+                ),
+                UrlAllowlistKind::InstallerInitial,
+            ),
+            (
+                make_url(
+                    "https",
+                    &bad_creds,
+                    "/hhanmj/EOStage/releases/download/v0.2.0/a.dmg",
+                ),
+                UrlAllowlistKind::InstallerInitial,
+            ),
+            (
+                make_url(
+                    "https",
+                    gh,
+                    "/hhanmj/EOStage/releases/download/v0.2.0/../evil.dmg",
+                ),
+                UrlAllowlistKind::InstallerInitial,
+            ),
+        ];
+        for (url, kind) in invalid_cases {
+            assert!(
+                validate_url_against_allowlist(&url, kind, false).is_err(),
+                "expected allowlist to reject {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_platform_architecture_and_sha256sums_manifest_validation() {
+        assert_eq!(
+            expected_official_asset_name("v0.2.0", "windows", "x86_64").as_deref(),
+            Some("EOStage_0.2.0_x64-setup.exe")
+        );
+        assert_eq!(
+            expected_official_asset_name("v0.2.0", "macos", "aarch64").as_deref(),
+            Some("EOStage_0.2.0_aarch64.dmg")
+        );
+        // Incompatible architectures MUST be strictly rejected
+        assert_eq!(
+            expected_official_asset_name("v0.2.0", "windows", "aarch64"),
+            None
+        );
+        assert_eq!(
+            expected_official_asset_name("v0.2.0", "macos", "x86_64"),
+            None
+        );
+        assert_eq!(
+            expected_official_asset_name("v0.2.0", "linux", "x86_64"),
+            None
+        );
+
+        // Wrong-architecture asset in release JSON is rejected instead of scored
+        let wrong_arch_payload = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "assets": [{
+                "name": "EOStage_0.2.0_x86_64.dmg",
+                "browser_download_url": make_url("https", "github.com", "/hhanmj/EOStage/releases/download/v0.2.0/EOStage_0.2.0_x86_64.dmg"),
+                "size": 123456
+            }]
+        });
+        assert!(select_installer_asset_for_platform(
+            &wrong_arch_payload,
+            None,
+            "v0.2.0",
+            "macos",
+            "aarch64",
+            false,
+            Some("a".repeat(64)),
+            false,
+        )
+        .is_none());
+
+        // SHA256SUMS.txt unique hash vs conflicting duplicate hash
+        let sha_ok = "a".repeat(64);
+        let sha_other = "b".repeat(64);
+        let sums_ok = format!(
+            "{sha_ok}  EOStage_0.2.0_aarch64.dmg\n{sha_other}  EOStage_0.2.0_x64-setup.exe\n"
+        );
+        assert_eq!(
+            parse_sha256sums_for_asset(&sums_ok, "EOStage_0.2.0_aarch64.dmg").as_deref(),
+            Some(sha_ok.as_str())
+        );
+        let sums_conflict = format!(
+            "{sha_ok}  EOStage_0.2.0_aarch64.dmg\n{sha_other}  EOStage_0.2.0_aarch64.dmg\n"
+        );
+        assert_eq!(
+            parse_sha256sums_for_asset(&sums_conflict, "EOStage_0.2.0_aarch64.dmg"),
+            None
+        );
+
+        // latest-release.json schema_version 1 parsing
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "version": "0.2.0",
+            "tag_name": "v0.2.0",
+            "published_at": "2026-12-20T00:00:00Z",
+            "assets": {
+                "macos_aarch64": {
+                    "name": "EOStage_0.2.0_aarch64.dmg",
+                    "size": 52428800,
+                    "sha256": sha_ok
+                }
+            }
+        });
+        let parsed = parse_latest_release_manifest(
+            manifest_json.to_string().as_bytes(),
+            "v0.2.0",
+            "EOStage_0.2.0_aarch64.dmg",
+            "macos",
+            "aarch64",
+        )
+        .expect("valid v1 manifest should parse");
+        assert_eq!(parsed.sha256, Some(sha_ok));
+        assert_eq!(parsed.size_bytes, Some(52428800));
+        assert_eq!(parsed.published_at.as_deref(), Some("2026-12-20T00:00:00Z"));
+    }
+
+    #[test]
+    fn rolling_speed_tracker_uses_recent_window_not_lifetime_average() {
+        let t0 = Instant::now();
+        let mut tracker = RollingSpeedTracker::new(t0);
+        // Fast initial burst: 10 MB in 1.0s
+        tracker.record(t0 + Duration::from_millis(500), 5_000_000);
+        tracker.record(t0 + Duration::from_millis(1000), 10_000_000);
+        // Slow trickle over the next 2.5s: +250 KB total (~100 KB/s)
+        tracker.record(t0 + Duration::from_millis(1500), 10_050_000);
+        tracker.record(t0 + Duration::from_millis(2000), 10_100_000);
+        tracker.record(t0 + Duration::from_millis(2500), 10_150_000);
+        tracker.record(t0 + Duration::from_millis(3000), 10_200_000);
+        tracker.record(t0 + Duration::from_millis(3500), 10_250_000);
+
+        let speed = tracker
+            .speed_bytes_per_sec(t0 + Duration::from_millis(3500), 10_250_000)
+            .expect("rolling speed available");
+        assert!(
+            speed < 300_000,
+            "expected recent rolling speed (~100 KB/s), got {speed} B/s"
+        );
+        assert!(
+            speed >= 50_000,
+            "expected non-zero rolling speed (~100 KB/s), got {speed} B/s"
+        );
+    }
+
+    #[test]
+    fn multi_channel_discovery_uses_github_web_302_zero_quota_and_skips_api() {
+        let tmp = TestTempDir::new("multi-channel-gh-web");
+        let app = test_application(tmp.path());
+        let (asset_name, payload) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let gitcode_hits = Arc::new(AtomicUsize::new(0));
+        let api_hits_srv = Arc::clone(&api_hits);
+        let gitcode_hits_srv = Arc::clone(&gitcode_hits);
+        let sums_body = format!("{expected_sha}  {asset_name}\n");
+
+        let (base, handle) = spawn_multi_route_http_server(6, move |path, _base| {
+            if path == "/gh/releases/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        "/hhanmj/EOStage/releases/tag/v0.2.0".to_owned(),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.2.0/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    Vec::new(),
+                    sums_body.as_bytes().to_vec(),
+                )
+            } else if path == "/gh/download/v0.2.0/latest-release.json" {
+                (
+                    "404 Not Found".to_owned(),
+                    Vec::new(),
+                    b"not found".to_vec(),
+                )
+            } else if path == "/gc/api/latest" {
+                gitcode_hits_srv.fetch_add(1, Ordering::SeqCst);
+                (
+                    "500 Internal Server Error".to_owned(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else if path == "/gh/api/latest" {
+                api_hits_srv.fetch_add(1, Ordering::SeqCst);
+                ("403 Forbidden".to_owned(), Vec::new(), Vec::new())
+            } else {
+                ("404 Not Found".to_owned(), Vec::new(), Vec::new())
+            }
+        });
+
+        let endpoints = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base}/gh/releases/latest"),
+            github_download_base_url: format!("{base}/gh/download"),
+            gitcode_api_latest_url: format!("{base}/gc/api/latest"),
+            gitcode_download_base_url: format!("{base}/gc/download"),
+            github_api_latest_url: format!("{base}/gh/api/latest"),
+        };
+
+        let (result, verified) = check_latest_release_multi_channel(
+            &app,
+            "0.1.2",
+            &endpoints,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        );
+        let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+        handle.join().unwrap();
+
+        assert_eq!(result.status, "update_available");
+        assert!(result.has_update);
+        assert_eq!(result.latest_version.as_deref(), Some("v0.2.0"));
+        assert_eq!(result.installer_asset_name.as_deref(), Some(asset_name));
+        assert_eq!(
+            result.installer_sha256.as_deref(),
+            Some(expected_sha.as_str())
+        );
+        assert!(result.github_release_url.is_some());
+        assert!(result.gitcode_release_url.is_some());
+        assert!(verified.is_some());
+        assert_eq!(
+            api_hits.load(Ordering::SeqCst),
+            0,
+            "GitHub Web 302 must NOT consume api.github.com quota"
+        );
+        assert_eq!(gitcode_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn multi_channel_discovery_falls_back_to_gitcode_when_github_returns_403() {
+        let tmp = TestTempDir::new("multi-channel-gc-fallback");
+        let app = test_application(tmp.path());
+        let (asset_name, payload) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+        let sums_body = format!("{expected_sha}  {asset_name}\n");
+        let payload_len = payload.len();
+
+        let (base, handle) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/releases/latest" {
+                (
+                    "403 Forbidden".to_owned(),
+                    Vec::new(),
+                    b"rate limited".to_vec(),
+                )
+            } else if path == "/gc/api/latest" {
+                let body = serde_json::json!({
+                    "tag_name": "v0.2.0",
+                    "draft": false,
+                    "prerelease": false,
+                    "created_at": "2026-12-20T00:00:00Z",
+                    "body": "## Highlights\n- Dual mirror release",
+                    "assets": [
+                        {
+                            "name": asset_name,
+                            "browser_download_url": format!("{base}/gc/download/v0.2.0/{asset_name}"),
+                            "size": payload_len
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": format!("{base}/gc/download/v0.2.0/SHA256SUMS.txt"),
+                            "size": sums_body.len()
+                        }
+                    ]
+                })
+                .to_string();
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body.into_bytes(),
+                )
+            } else if path == "/gc/download/v0.2.0/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    Vec::new(),
+                    sums_body.as_bytes().to_vec(),
+                )
+            } else if path == "/gc/download/v0.2.0/latest-release.json" {
+                ("404 Not Found".to_owned(), Vec::new(), Vec::new())
+            } else {
+                ("403 Forbidden".to_owned(), Vec::new(), Vec::new())
+            }
+        });
+
+        let endpoints = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base}/gh/releases/latest"),
+            github_download_base_url: format!("{base}/gh/download"),
+            gitcode_api_latest_url: format!("{base}/gc/api/latest"),
+            gitcode_download_base_url: format!("{base}/gc/download"),
+            github_api_latest_url: format!("{base}/gh/api/latest"),
+        };
+
+        let (result, verified) = check_latest_release_multi_channel(
+            &app,
+            "0.1.2",
+            &endpoints,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        );
+        let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+        handle.join().unwrap();
+
+        assert_eq!(result.status, "update_available");
+        assert!(result.has_update);
+        assert_eq!(result.latest_version.as_deref(), Some("v0.2.0"));
+        assert_eq!(
+            result.installer_sha256.as_deref(),
+            Some(expected_sha.as_str())
+        );
+        assert!(result.gitcode_release_url.is_some());
+        assert!(result.github_release_url.is_some());
+        assert!(verified.is_some());
+    }
+
+    #[test]
+    fn dual_mirror_download_gitcode_fast_path_succeeds_without_touching_github() {
+        let tmp = TestTempDir::new("dual-mirror-gc-fast");
+        let app = test_application(tmp.path());
+        let (asset_name, payload) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+        let sums_body = format!("{expected_sha}  {asset_name}\n");
+        let github_dl_hits = Arc::new(AtomicUsize::new(0));
+        let github_dl_hits_srv = Arc::clone(&github_dl_hits);
+        let payload_srv = payload.clone();
+        let asset_dl_suffix = format!("/v0.2.0/{asset_name}");
+
+        let (base, handle) = spawn_multi_route_http_server(8, move |path, _base| {
+            if path == "/gh/releases/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        "/hhanmj/EOStage/releases/tag/v0.2.0".to_owned(),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.2.0/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    Vec::new(),
+                    sums_body.as_bytes().to_vec(),
+                )
+            } else if path == "/gh/download/v0.2.0/latest-release.json" {
+                ("404 Not Found".to_owned(), Vec::new(), Vec::new())
+            } else if path == format!("/gc/download{asset_dl_suffix}") {
+                ("200 OK".to_owned(), Vec::new(), payload_srv.clone())
+            } else if path == format!("/gh/download{asset_dl_suffix}") {
+                github_dl_hits_srv.fetch_add(1, Ordering::SeqCst);
+                ("200 OK".to_owned(), Vec::new(), payload_srv.clone())
+            } else {
+                ("404 Not Found".to_owned(), Vec::new(), Vec::new())
+            }
+        });
+
+        let endpoints = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base}/gh/releases/latest"),
+            github_download_base_url: format!("{base}/gh/download"),
+            gitcode_api_latest_url: format!("{base}/gc/api/latest"),
+            gitcode_download_base_url: format!("{base}/gc/download"),
+            github_api_latest_url: format!("{base}/gh/api/latest"),
+        };
+
+        let events: Arc<Mutex<Vec<AppUpdateDownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let in_flight = AtomicBool::new(false);
+        let req = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some("attempt-gc-fast".to_owned()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(expected_sha.clone()),
+            launch_after_download: Some(false),
+        };
+        let res = download_and_apply_app_update_with_source_and_controls(
+            &app,
+            tmp.path(),
+            "0.1.2",
+            &req,
+            MetadataDiscoverySource::MultiChannel(&endpoints),
+            &in_flight,
+            true,
+            false,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(None),
+            INSTALLER_STREAM_STALL_TIMEOUT,
+            Some("attempt-gc-fast".to_owned()),
+            None,
+            Some(Arc::new(move |ev| {
+                events_cb.lock().expect("lock events").push(ev);
+            })),
+        )
+        .expect("GitCode fast-path download must succeed");
+        let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+        handle.join().unwrap();
+
+        assert_eq!(res.sha256, expected_sha);
+        assert_eq!(github_dl_hits.load(Ordering::SeqCst), 0);
+
+        let recorded = events.lock().expect("lock events");
+        assert!(!recorded.is_empty());
+        let mut prev_seq = 0u64;
+        for ev in recorded.iter() {
+            assert!(
+                ev.sequence > prev_seq,
+                "progress sequence must be strictly monotonic"
+            );
+            prev_seq = ev.sequence;
+            assert_eq!(ev.mirror.as_deref(), Some("gitcode"));
+            assert!(ev.switching_from.is_none());
+        }
+    }
+
+    #[test]
+    fn dual_mirror_download_fails_over_from_gitcode_404_and_sha_mismatch_to_github_cleaning_partial_file(
+    ) {
+        for (case_name, reason) in [
+            ("http_404", "http_404"),
+            ("sha256_mismatch", "sha256_mismatch"),
+            ("http_400", "http_error"),
+            ("encoding", "invalid_response"),
+            ("zero_length", "invalid_response"),
+        ] {
+            let tmp = TestTempDir::new(&format!("dual-mirror-failover-{case_name}"));
+            let app = test_application(tmp.path());
+            let (asset_name, payload) = build_valid_host_installer_bytes();
+            let expected_sha = format!("{:x}", Sha256::digest(&payload));
+            let sums_body = format!("{expected_sha}  {asset_name}\n");
+            let mut bad_payload = payload.clone();
+            if let Some(last) = bad_payload.last_mut() {
+                *last ^= 0xFF;
+            }
+            let payload_srv = payload.clone();
+            let bad_payload_srv = bad_payload.clone();
+            let asset_dl_suffix = format!("/v0.2.0/{asset_name}");
+
+            let (base, handle) = spawn_multi_route_http_server(10, move |path, _base| {
+                if path == "/gh/releases/latest" {
+                    (
+                        "302 Found".to_owned(),
+                        vec![(
+                            "Location".to_owned(),
+                            "/hhanmj/EOStage/releases/tag/v0.2.0".to_owned(),
+                        )],
+                        Vec::new(),
+                    )
+                } else if path == "/gh/download/v0.2.0/SHA256SUMS.txt" {
+                    (
+                        "200 OK".to_owned(),
+                        Vec::new(),
+                        sums_body.as_bytes().to_vec(),
+                    )
+                } else if path == "/gh/download/v0.2.0/latest-release.json" {
+                    ("404 Not Found".to_owned(), Vec::new(), Vec::new())
+                } else if path == format!("/gc/download{asset_dl_suffix}") {
+                    match case_name {
+                        "sha256_mismatch" => {
+                            ("200 OK".to_owned(), Vec::new(), bad_payload_srv.clone())
+                        }
+                        "http_400" => ("400 Bad Request".to_owned(), vec![], vec![]),
+                        "encoding" => (
+                            "200 OK".to_owned(),
+                            vec![("Content-Encoding".into(), "gzip".into())],
+                            payload_srv.clone(),
+                        ),
+                        "zero_length" => ("200 OK".to_owned(), vec![], vec![]),
+                        _ => ("404 Not Found".to_owned(), Vec::new(), b"missing".to_vec()),
+                    }
+                } else if path == format!("/gh/download{asset_dl_suffix}") {
+                    ("200 OK".to_owned(), Vec::new(), payload_srv.clone())
+                } else {
+                    ("404 Not Found".to_owned(), Vec::new(), Vec::new())
+                }
+            });
+
+            let endpoints = ReleaseDiscoveryEndpoints {
+                github_web_latest_url: format!("{base}/gh/releases/latest"),
+                github_download_base_url: format!("{base}/gh/download"),
+                gitcode_api_latest_url: format!("{base}/gc/api/latest"),
+                gitcode_download_base_url: format!("{base}/gc/download"),
+                github_api_latest_url: format!("{base}/gh/api/latest"),
+            };
+
+            let events: Arc<Mutex<Vec<AppUpdateDownloadProgress>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let events_cb = Arc::clone(&events);
+            let in_flight = AtomicBool::new(false);
+            let req = AppUpdateInstallRequest {
+                version: "v0.2.0".to_owned(),
+                attempt_id: Some(format!("attempt-{case_name}")),
+                asset_name: Some(asset_name.to_owned()),
+                expected_sha256: Some(expected_sha.clone()),
+                launch_after_download: Some(false),
+            };
+            let res = download_and_apply_app_update_with_source_and_controls(
+                &app,
+                tmp.path(),
+                "0.1.2",
+                &req,
+                MetadataDiscoverySource::MultiChannel(&endpoints),
+                &in_flight,
+                true,
+                false,
+                MAX_INSTALLER_BYTES,
+                &SystemProxyLookup::Fixed(None),
+                INSTALLER_STREAM_STALL_TIMEOUT,
+                Some(format!("attempt-{case_name}")),
+                None,
+                Some(Arc::new(move |ev| {
+                    events_cb.lock().expect("lock events").push(ev);
+                })),
+            )
+            .unwrap_or_else(|e| panic!("case {case_name}: failover to GitHub must succeed: {e}"));
+            let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+            handle.join().unwrap();
+
+            assert_eq!(res.sha256, expected_sha);
+
+            let updates_dir = tmp.path().join("updates");
+            fn assert_clean(dir: &Path) {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    assert!(
+                        !entry.file_name().to_string_lossy().starts_with(".part-"),
+                        "leftover {:?}",
+                        entry.path()
+                    );
+                    if entry.file_type().unwrap().is_dir() {
+                        assert_clean(&entry.path());
+                    }
+                }
+            }
+            assert_clean(&updates_dir);
+
+            let recorded = events.lock().expect("lock events");
+            let mut prev_seq = 0u64;
+            for ev in recorded.iter() {
+                assert!(
+                    ev.sequence > prev_seq,
+                    "case {case_name}: sequence must be monotonic"
+                );
+                prev_seq = ev.sequence;
+            }
+            let switch_ev = recorded
+                .iter()
+                .find(|ev| ev.switching_from.as_deref() == Some("gitcode"))
+                .unwrap_or_else(|| panic!("case {case_name}: expected mirror-switch event"));
+            assert_eq!(switch_ev.mirror.as_deref(), Some("github"));
+            assert_eq!(switch_ev.downloaded_bytes, 0);
+            assert_eq!(switch_ev.speed_bytes_per_sec, Some(0));
+            assert_eq!(switch_ev.switch_reason.as_deref(), Some(reason));
+        }
+    }
+
+    #[test]
+    fn dual_mirror_download_user_cancellation_never_retries_secondary_mirror() {
+        let tmp = TestTempDir::new("dual-mirror-cancel-no-retry");
+        let app = test_application(tmp.path());
+        let (asset_name, payload) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+        let sums_body = format!("{expected_sha}  {asset_name}\n");
+        let github_dl_hits = Arc::new(AtomicUsize::new(0));
+        let github_dl_hits_srv = Arc::clone(&github_dl_hits);
+        let user_cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&user_cancelled);
+        let asset_dl_suffix = format!("/v0.2.0/{asset_name}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind cancel mock server");
+        let addr = listener.local_addr().expect("cancel mock addr");
+        let base = format!("http{}127.0.0.1:{}", "://", addr.port());
+        let handle = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/gh/releases/latest" {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /hhanmj/EOStage/releases/tag/v0.2.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path == "/gh/download/v0.2.0/SHA256SUMS.txt" {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sums_body}",
+                        sums_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path == "/gh/download/v0.2.0/latest-release.json" {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path == format!("/gc/download{asset_dl_suffix}") {
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&[0u8; 4096]);
+                    let _ = stream.flush();
+                    cancel_trigger.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(600));
+                } else if path == format!("/gh/download{asset_dl_suffix}") {
+                    github_dl_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let endpoints = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base}/gh/releases/latest"),
+            github_download_base_url: format!("{base}/gh/download"),
+            gitcode_api_latest_url: format!("{base}/gc/api/latest"),
+            gitcode_download_base_url: format!("{base}/gc/download"),
+            github_api_latest_url: format!("{base}/gh/api/latest"),
+        };
+
+        let in_flight = AtomicBool::new(false);
+        let req = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some("attempt-cancel".to_owned()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(expected_sha),
+            launch_after_download: Some(false),
+        };
+        let err = download_and_apply_app_update_with_source_and_controls(
+            &app,
+            tmp.path(),
+            "0.1.2",
+            &req,
+            MetadataDiscoverySource::MultiChannel(&endpoints),
+            &in_flight,
+            true,
+            false,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(None),
+            Duration::from_secs(2),
+            Some("attempt-cancel".to_owned()),
+            Some(user_cancelled),
+            None,
+        )
+        .expect_err("user cancellation must abort download");
+        let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+        handle.join().unwrap();
+
+        assert!(
+            err.contains("UPDATE_DOWNLOAD_CANCELLED"),
+            "expected UPDATE_DOWNLOAD_CANCELLED, got: {err}"
+        );
+        assert_eq!(
+            github_dl_hits.load(Ordering::SeqCst),
+            0,
+            "user cancellation must NEVER fail over to secondary mirror"
+        );
+    }
+
+    #[test]
+    fn redirect_provider_and_raw_path_guards() {
+        for (origin, target) in [
+            ("github.com", "file-cdn.gitcode.com"),
+            ("api.gitcode.com", "release-assets.githubusercontent.com"),
+            ("api.github.com", "gitcode.com"),
+            ("gitcode.com", "github.com"),
+        ] {
+            assert!(validate_redirect_provider(origin, target).is_err());
+        }
+        assert!(validate_redirect_provider("github.com", "objects.githubusercontent.com").is_ok());
+        assert!(validate_redirect_provider("gitcode.com", "file-cdn.gitcode.com").is_ok());
+        for id in ["", "12/extra", "1a", "１２", "123/"] {
+            assert!(!is_allowed_installer_initial_url(
+                "api.github.com",
+                &format!("/repos/hhanmj/EOStage/releases/assets/{id}")
+            ));
+        }
+        assert!(is_allowed_installer_initial_url(
+            "api.github.com",
+            "/repos/hhanmj/EOStage/releases/assets/123"
+        ));
+        for token in ["%2e", "%2E", "%2f", "%2F", "%5c", "%5C"] {
+            let url = format!("https://github.com/{token}/hhanmj/EOStage/releases/latest");
+            assert!(
+                validate_url_against_allowlist(&url, UrlAllowlistKind::ReleaseCheck, false)
+                    .is_err()
+            );
+            assert!(reject_encoded_traversal(&format!("../{token}/a")).is_err());
+        }
+    }
+
+    #[test]
+    fn gitcode_incomplete_or_unpublished_metadata_never_supplies_install_authority() {
+        let tmp = TestTempDir::new("gitcode-trust");
+        let app = test_application(tmp.path());
+        let (name, bytes) = build_valid_host_installer_bytes();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        for flag in [
+            "draft",
+            "prerelease",
+            "release_status",
+            "missing_sums",
+            "invalid_manifest",
+        ] {
+            let sha = digest.clone();
+            let (base, server) = spawn_multi_route_http_server(10, move |path, base| {
+                if path.ends_with("SHA256SUMS.txt") {
+                    return (
+                        "200 OK".into(),
+                        vec![],
+                        format!("{sha}  {name}\n").into_bytes(),
+                    );
+                }
+                let mut data = serde_json::json!({"tag_name":"v0.2.0","body":format!("{sha}  {name}"),"assets":[{"name":name,"browser_download_url":format!("{base}/download/{name}"),"digest":sha}]});
+                if path == "/gc" {
+                    match flag {
+                        "draft" | "prerelease" => data[flag] = true.into(),
+                        "release_status" => data[flag] = "pre".into(),
+                        "invalid_manifest" => data["assets"].as_array_mut().unwrap().push(serde_json::json!({"name":"latest-release.json","browser_download_url":format!("{base}/manifest")})),
+                        _ => {}
+                    }
+                    if flag != "missing_sums" {
+                        data["assets"].as_array_mut().unwrap().push(serde_json::json!({"name":"SHA256SUMS.txt","browser_download_url":format!("{base}/SHA256SUMS.txt")}));
+                    }
+                }
+                ("200 OK".into(), vec![], data.to_string().into_bytes())
+            });
+            let eps = ReleaseDiscoveryEndpoints {
+                github_web_latest_url: String::new(),
+                github_download_base_url: format!("{base}/gh/download"),
+                gitcode_api_latest_url: format!("{base}/gc"),
+                gitcode_download_base_url: format!("{base}/gc/download"),
+                github_api_latest_url: format!("{base}/gh"),
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (gc, record) = check_latest_release_json_endpoint_inner(
+                &app,
+                "0.1.2",
+                &eps.gitcode_api_latest_url,
+                Some(&eps),
+                true,
+                deadline,
+                true,
+                false,
+                &SystemProxyLookup::Fixed(None),
+                None,
+            );
+            assert!(record.is_none() && gc.installer_sha256.is_none(), "{flag}");
+            if matches!(flag, "draft" | "prerelease" | "release_status") {
+                assert!(!gc.has_update);
+            }
+            let (_, verified) = check_latest_release_multi_channel(
+                &app,
+                "0.1.2",
+                &eps,
+                deadline,
+                true,
+                false,
+                &SystemProxyLookup::Fixed(None),
+                None,
+            );
+            assert_eq!(
+                verified.unwrap().asset.sha256.as_deref(),
+                Some(digest.as_str())
+            );
+            let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn windows_nsis_update_args_enable_passive_inplace_update_and_relaunch() {
+        assert_eq!(
+            windows_nsis_installer_update_args(),
+            &["/P", "/UPDATE", "/R"],
+            "Windows NSIS in-app update must pass /P, /UPDATE, and /R so upgrade never halts on old uninstaller wizard"
+        );
     }
 }

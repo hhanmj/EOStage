@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { formatBridgeErrorValue as formatBridgeError } from "./bridgeErrorFormat.ts";
+import { setCurrentLocale } from "../i18n/index.ts";
 
 test("Bhoonidhi catalogue shows a bounded HTTP status without leaking provider diagnostics", () => {
   assert.match(formatBridgeError({ code: "BHOONIDHI_HTTP_ERROR", context: "http_status:422", error: "application_service.unavailable" }), /HTTP 422.*查询参数/);
@@ -58,6 +59,27 @@ test("new task admission requests provider login instead of a generic failure", 
     const message = formatBridgeError({ code, error: "application_service.unavailable" });
     assert.match(message, new RegExp(`需要登录 ${provider} 后才能继续`));
     assert.doesNotMatch(message, /操作失败|application_service|https?:\/\/|fixture-secret/i);
+  }
+});
+
+test("missing Earthdata credentials keep the specific actionable reason in every locale", () => {
+  const error = {
+    code: "EARTHDATA_ACCOUNT_LOGIN_REQUIRED",
+    message_zh: "未配置 NASA Earthdata 账号凭据，请先在设置中登录或配置 Earthdata 账号后再重试",
+  };
+  try {
+    setCurrentLocale("zh-CN");
+    assert.equal(formatBridgeError(error), error.message_zh);
+    setCurrentLocale("en");
+    assert.match(formatBridgeError(error), /Sign in to Earthdata.*Configure your Earthdata account in Settings/);
+    setCurrentLocale("ja");
+    assert.match(formatBridgeError(error), /Earthdata へのログインが必要です.*設定で Earthdata アカウントを構成/);
+    for (const locale of ["zh-CN", "en", "ja"] as const) {
+      setCurrentLocale(locale);
+      assert.doesNotMatch(formatBridgeError(error), /建任务失败，请检查所选数据及输出路径/);
+    }
+  } finally {
+    setCurrentLocale("zh-CN");
   }
 });
 
@@ -224,11 +246,11 @@ test("Bhoonidhi query invalid surfaces bounded Chinese polygon guidance when pro
   const withDetail = formatBridgeError({
     code: "BHOONIDHI_QUERY_INVALID",
     error: "application_service.unavailable",
-    context: "研究区多边形边界顶点过多（超过 Bhoonidhi 接口上限），请改用矩形或简化多边形框选",
+    context: "研究区多边形范围无效，请重新框选研究区",
   });
   assert.equal(
     withDetail,
-    "研究区多边形边界顶点过多（超过 Bhoonidhi 接口上限），请改用矩形或简化多边形框选。",
+    "研究区多边形范围无效，请重新框选研究区。",
   );
 
   const generic = formatBridgeError({ code: "BHOONIDHI_QUERY_INVALID" });
@@ -412,6 +434,26 @@ test("an over-large DEM range is refused with the real numbers and no automatic 
     formatBridgeError({ code: "DEM_RANGE_LIMIT_EXCEEDED", context: "width=1;height=1;pixels=1;coarser=1;url=https://x" }),
     "所选范围的原分辨率 DEM 超出当前原生栅格处理上限；请缩小范围后重试，软件不会自动缩小范围或降低分辨率。",
   );
+});
+
+test("NISAR full-scene download failures preserve the actionable backend reason", () => {
+  const message = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    error: "Tauri application service operation failed",
+    context:
+      "EARTHDATA_SCIENCE_DOWNLOAD (NISAR_L1_RSLC_V1/NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743): PAYLOAD_TOO_LARGE (Content-Length 26800000000 bytes 超过上限 21474836480 bytes)",
+  });
+  assert.match(message, /PAYLOAD_TOO_LARGE/);
+  assert.match(message, /26800000000/);
+  assert.doesNotMatch(message, /Tauri application service operation failed|操作失败，请稍后重试/);
+
+  const authMessage = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    error: "Tauri application service operation failed",
+    context: "EARTHDATA_AUTH_REQUIRED: 下载 NASA NISAR 原始科学影像需先登录 NASA Earthdata 账号",
+  });
+  assert.match(authMessage, /EARTHDATA_AUTH_REQUIRED/);
+  assert.match(authMessage, /NASA Earthdata/);
 });
 
 test("V3_OPEN_GEODATA_QUERY_FAILED surfaces actionable GEE diagnostics while redacting URLs, tokens, and emails", () => {

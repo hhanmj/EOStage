@@ -798,3 +798,133 @@ fn segmented_unauthorized_external_and_userinfo_redirects_are_rejected_without_w
         assert!(!destination.exists());
     }
 }
+
+#[test]
+fn progress_making_transient_truncations_continue_resuming_beyond_flat_attempt_cap() {
+    let temp = TempDirectory::new();
+    let destination = temp.0.join("progress-resume.bin");
+    let server = LocalServer::new(vec![
+        response("200 OK", &[("Content-Length", "10")], b"ab"),
+        response(
+            "206 Partial Content",
+            &[("Content-Length", "8"), ("Content-Range", "bytes 2-9/10")],
+            b"cd",
+        ),
+        response(
+            "206 Partial Content",
+            &[("Content-Length", "6"), ("Content-Range", "bytes 4-9/10")],
+            b"ef",
+        ),
+        response(
+            "206 Partial Content",
+            &[("Content-Length", "4"), ("Content-Range", "bytes 6-9/10")],
+            b"gh",
+        ),
+        response(
+            "206 Partial Content",
+            &[("Content-Length", "2"), ("Content-Range", "bytes 8-9/10")],
+            b"ij",
+        ),
+    ]);
+    // max_attempts = 3, but each truncated response makes forward byte progress.
+    let result = transfer(3).download(
+        &request(&server.url, &destination, Some(10)),
+        &|| false,
+        &|| false,
+        &mut |_| {},
+    );
+    assert_eq!(result.outcome, DownloadOutcome::Completed);
+    assert_eq!(fs::read(&destination).unwrap(), b"abcdefghij");
+    assert_eq!(server.finish().len(), 5);
+
+    // Negative guard: zero-progress 503s still exhaust at max_attempts = 3.
+    let zero_progress_dest = temp.0.join("zero-progress.bin");
+    let failing_server = LocalServer::new(vec![
+        response("503 Service Unavailable", &[("Content-Length", "0")], b""),
+        response("503 Service Unavailable", &[("Content-Length", "0")], b""),
+        response("503 Service Unavailable", &[("Content-Length", "0")], b""),
+    ]);
+    let failed = transfer(3).download(
+        &request(&failing_server.url, &zero_progress_dest, Some(2)),
+        &|| false,
+        &|| false,
+        &mut |_| {},
+    );
+    assert_eq!(failed.outcome, DownloadOutcome::Failed);
+    assert_eq!(failed.attempt_count, 3);
+    assert_eq!(failing_server.finish().len(), 3);
+}
+
+#[test]
+fn finalization_cancellation_preserves_interrupted_outcome_and_part() {
+    use insar_download::{
+        AuthRefreshPolicyId, ResolvedAsset, ResolvedMethod, ResolvedTransferResult,
+    };
+
+    let temp = TempDirectory::new();
+    let payload = b"0123456789abcdef";
+
+    // 1. Direct download cancelled right as the body finishes before promotion hashing.
+    let destination = temp.0.join("cancelled-finalization.bin");
+    let server = LocalServer::new(vec![response(
+        "200 OK",
+        &[("Content-Length", "16")],
+        payload,
+    )]);
+    let cancelled = AtomicBool::new(false);
+    let result = transfer(2).download(
+        &request(&server.url, &destination, Some(payload.len() as u64)),
+        &|| cancelled.load(Ordering::Acquire),
+        &|| false,
+        &mut |update| {
+            if matches!(update, TransferUpdate::BodyStopped { .. }) {
+                cancelled.store(true, Ordering::Release);
+            }
+        },
+    );
+    assert_eq!(server.finish().len(), 1);
+    assert_eq!(result.outcome, DownloadOutcome::Interrupted);
+    assert_eq!(result.bytes_written, payload.len() as u64);
+    assert!(!destination.exists());
+    assert_eq!(fs::read(part_path(&destination)).unwrap(), payload);
+
+    // 2. Same cancellation behavior via resolved transfer (`download_resolved`).
+    let resolved_dest = temp.0.join("resolved-cancelled-finalization.bin");
+    let resolved_server = LocalServer::new(vec![response(
+        "200 OK",
+        &[("Content-Length", "16")],
+        payload,
+    )]);
+    let asset = ResolvedAsset::new(&resolved_server.url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(payload.len() as u64));
+    let req = request(
+        &resolved_server.url,
+        &resolved_dest,
+        Some(payload.len() as u64),
+    );
+    let client = transfer(2);
+    let mut session = client.resolved_session();
+    let resolved_cancelled = AtomicBool::new(false);
+    let resolved_outcome = client.download_resolved(
+        &req,
+        &asset,
+        AuthRefreshPolicyId::PublicAnonymousHttpsV1,
+        &mut session,
+        &|| resolved_cancelled.load(Ordering::Acquire),
+        &|| false,
+        &mut |update| {
+            if matches!(update, TransferUpdate::BodyStopped { .. }) {
+                resolved_cancelled.store(true, Ordering::Release);
+            }
+        },
+    );
+    assert_eq!(resolved_server.finish().len(), 1);
+    let ResolvedTransferResult::Finished(resolved_result) = resolved_outcome else {
+        panic!("expected Finished result");
+    };
+    assert_eq!(resolved_result.outcome, DownloadOutcome::Interrupted);
+    assert_eq!(resolved_result.bytes_written, payload.len() as u64);
+    assert!(!resolved_dest.exists());
+    assert_eq!(fs::read(part_path(&resolved_dest)).unwrap(), payload);
+}

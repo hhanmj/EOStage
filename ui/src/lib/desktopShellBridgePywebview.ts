@@ -95,6 +95,7 @@ export function createPywebviewDesktopShellBridge(
       taskHistoryPage: async () => unavailableApplicationError(),
       taskEventPage: async () => unavailableApplicationError(),
       openTaskOutput: async () => unavailableApplicationError(),
+      exportDownloadTaskManifestCsv: async () => unavailableApplicationError(),
       listTaskConflictFiles: async () => unavailableApplicationError(),
       deleteTaskConflictFiles: async () => unavailableApplicationError(),
       updateWorkbenchSelection: async () => unavailableApplicationError(),
@@ -158,6 +159,7 @@ export function createPywebviewDesktopShellBridge(
       prepareNisarSubsetBatchV2: async () => unavailableApplicationError(),
       confirmNisarSubsetTaskV2: async () => unavailableApplicationError(),
       confirmNisarSubsetBatchTaskV2: async () => unavailableApplicationError(),
+      createNisarSubsetTaskFromScenesV2: async () => unavailableApplicationError(),
       appendNisarSubsetBatchTaskV2: async () => unavailableApplicationError(),
       readNisarSubsetAppendContextV2: async () => unavailableApplicationError(),
       preflightNisarSubsetAppendV2: async () => unavailableApplicationError(),
@@ -217,7 +219,7 @@ export function createPywebviewDesktopShellBridge(
     dialog: {
       pickOpenFile: (title = "", filters = []) => api.pick_open_file(title, filters),
       pickOpenFiles: async () => ({ ok: false, path: "", paths: [], error: "Multiple file picking requires the Tauri desktop host", code: "GUI003" }),
-      pickDirectory: (title = "") => api.pick_directory(title),
+      pickDirectory: (title = "", _defaultPath?: string) => api.pick_directory(title),
     },
   };
 }

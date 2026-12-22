@@ -21,6 +21,7 @@ import { NetworkProxySettingsTab } from "@/shell/components/settings/NetworkProx
 import { ModelChannelsSettingsTab } from "@/shell/components/settings/ModelChannelsSettingsTab";
 import { PerformanceUsageSettingsTab } from "@/shell/components/settings/PerformanceUsageSettingsTab";
 import { WorkStepsSettingsTab } from "@/shell/components/settings/WorkStepsSettingsTab";
+import { AgentWebSearchSettingsTab } from "@/shell/components/settings/AgentWebSearchSettingsTab";
 import { UpdateSettingsSection } from "@/shell/components/settings/UpdateSettingsSection";
 import { DiagnosticsSettingsSection } from "@/shell/components/settings/DiagnosticsSettingsSection";
 import {
@@ -127,6 +128,7 @@ export type SettingsCategory =
   | "network"
   | "plugins_skills"
   | "runtime_tools"
+  | "web_search"
   | "usage_stats";
 
 export interface SettingsModalProps {
@@ -303,6 +305,7 @@ export function SettingsModal({
   const isWideCategory =
     activeCategory === "models" ||
     activeCategory === "runtime_tools" ||
+    activeCategory === "web_search" ||
     activeCategory === "usage_stats";
 
   return (
@@ -360,7 +363,7 @@ export function SettingsModal({
                         "flex h-[30px] w-full items-center gap-2 rounded-sp-sm px-3 text-[13px] transition-colors duration-fast ease-sp whitespace-nowrap cursor-pointer select-none",
                         isActive
                           ? "bg-sp-selected font-semibold text-sp-text"
-                          : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                          : "text-sp-text/90 hover:bg-sp-hover hover:text-sp-text"
                       )}
                     >
                       <Icon className="h-3.5 w-3.5 shrink-0" />
@@ -378,8 +381,8 @@ export function SettingsModal({
       <main
         className={
           isPage
-            ? "flex-1 overflow-y-scroll bg-sp-surface"
-            : "flex-1 overflow-y-scroll bg-sp-surface"
+            ? "flex-1 overflow-y-scroll sp-scroll-gutter bg-sp-surface"
+            : "flex-1 overflow-y-scroll sp-scroll-gutter bg-sp-surface"
         }
       >
         <div
@@ -426,7 +429,9 @@ export function SettingsModal({
                             className="eo-segmented-pill h-[26px] gap-1 px-3 cursor-pointer"
                           >
                             <Sun className="h-3.5 w-3.5" />
-                            <span>{t("settings.dialog.light")}</span>
+                            <span className="eo-bold-reserve" data-label={t("settings.dialog.light")}>
+                              <span>{t("settings.dialog.light")}</span>
+                            </span>
                           </button>
                           <button
                             type="button"
@@ -438,7 +443,9 @@ export function SettingsModal({
                             className="eo-segmented-pill h-[26px] gap-1 px-3 cursor-pointer"
                           >
                             <Moon className="h-3.5 w-3.5" />
-                            <span>{t("settings.dialog.dark")}</span>
+                            <span className="eo-bold-reserve" data-label={t("settings.dialog.dark")}>
+                              <span>{t("settings.dialog.dark")}</span>
+                            </span>
                           </button>
                         </div>
                       </div>
@@ -461,7 +468,9 @@ export function SettingsModal({
                               data-active={locale === language}
                               className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-3 cursor-pointer"
                             >
-                              {t(`common.locale.${language}`)}
+                              <span className="eo-bold-reserve" data-label={t(`common.locale.${language}`)}>
+                                <span>{t(`common.locale.${language}`)}</span>
+                              </span>
                             </button>
                           ))}
                         </div>
@@ -498,7 +507,9 @@ export function SettingsModal({
                                   onClick={() => commitFontSize(String(preset.px))}
                                   className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-2 text-[13px] cursor-pointer"
                                 >
-                                  <span>{t(preset.labelKey)}</span>
+                                  <span className="eo-bold-reserve" data-label={t(preset.labelKey)}>
+                                    <span>{t(preset.labelKey)}</span>
+                                  </span>
                                 </button>
                               );
                             })}
@@ -594,6 +605,8 @@ export function SettingsModal({
               </div>
             </div>
           )}
+
+          {activeCategory === "web_search" && <AgentWebSearchSettingsTab />}
 
           {activeCategory === "usage_stats" && (
             <div className="eo-settings-layout" data-testid="usage-stats-settings-tab">
@@ -863,8 +876,13 @@ function BusySendSettingsSection() {
         <div className="eo-settings-card-content">
           <div className="eo-settings-card-row">
             <div className="flex items-center justify-between gap-4">
-              <div className="min-w-0 flex-1 text-[12.5px] text-sp-text-secondary">
-                {t("settings.busySend.description")}
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <h4 className="text-[14px] font-normal text-sp-text">
+                  {t("settings.busySend.title")}
+                </h4>
+                <div className="text-[12.5px] text-sp-text-secondary">
+                  {t("settings.busySend.description")}
+                </div>
               </div>
 
               <div
@@ -880,7 +898,9 @@ function BusySendSettingsSection() {
                   onClick={() => handleSelect("queue")}
                   className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-3 cursor-pointer"
                 >
-                  {t("settings.busySend.queue")}
+                  <span className="eo-bold-reserve" data-label={t("settings.busySend.queue")}>
+                    <span>{t("settings.busySend.queue")}</span>
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -890,7 +910,9 @@ function BusySendSettingsSection() {
                   onClick={() => handleSelect("steer")}
                   className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-3 cursor-pointer"
                 >
-                  {t("settings.busySend.steer")}
+                  <span className="eo-bold-reserve" data-label={t("settings.busySend.steer")}>
+                    <span>{t("settings.busySend.steer")}</span>
+                  </span>
                 </button>
               </div>
             </div>

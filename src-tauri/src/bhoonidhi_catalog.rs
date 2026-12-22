@@ -32,8 +32,12 @@ struct LiveBhoonidhiSession {
 }
 
 impl LiveBhoonidhiSession {
-    fn authenticate() -> Result<Self, String> {
-        let guard = BhoonidhiSessionGuard::authenticate()?;
+    fn authenticate(app_data_dir: &Path) -> Result<Self, String> {
+        let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+        let policy =
+            insar_core::resolve_channel_proxy(&parsed, insar_core::NetworkSourceChannel::Bhoonidhi)
+                .to_provider_policy();
+        let guard = BhoonidhiSessionGuard::authenticate_with_policy(policy)?;
         Ok(Self { guard: Some(guard) })
     }
 }
@@ -795,6 +799,7 @@ fn validate_staged_bhoonidhi_archive(
 fn search_bhoonidhi_collections(
     app_data_dir: &Path,
     parsed: &ParsedBhoonidhiCatalogRequest,
+    exact_aoi: Option<&insar_provider::catalog::PreparedCatalogueAoi>,
     session: &dyn BhoonidhiSessionOps,
     search_url: &str,
     allow_debug_loopback: bool,
@@ -954,6 +959,19 @@ fn search_bhoonidhi_collections(
                                     }
                                 }
                             }
+                            if let Some(aoi) = exact_aoi {
+                                let Some(geom_obj) = feat
+                                    .get("geometry")
+                                    .and_then(super::closed_geojson_geometry_for_aoi_check)
+                                else {
+                                    continue;
+                                };
+                                if insar_core::validated_polygonal_geojson(&geom_obj).is_none()
+                                    || !aoi.intersects_footprint(&geom_obj)
+                                {
+                                    continue;
+                                }
+                            }
                             if seen_keys.insert((col.to_owned(), id.to_owned())) {
                                 let mut normalized = feat.clone();
                                 normalized["_resolved_collection"] = Value::String(col.to_owned());
@@ -1000,6 +1018,19 @@ fn search_bhoonidhi_collections(
     Ok((collected_features, false))
 }
 
+fn parse_feature_bbox_array(val: Option<&Value>) -> Option<[f64; 4]> {
+    let arr = val?.as_array()?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let w = arr[0].as_f64()?;
+    let s = arr[1].as_f64()?;
+    let e = arr[2].as_f64()?;
+    let n = arr[3].as_f64()?;
+    (w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite() && w < e && s < n)
+        .then_some([w, s, e, n])
+}
+
 fn map_bhoonidhi_feature_item(
     feat: &Value,
     parsed: &ParsedBhoonidhiCatalogRequest,
@@ -1015,11 +1046,12 @@ fn map_bhoonidhi_feature_item(
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     let props = &feat["properties"];
+    // Never substitute the query bbox when a feature lacks real geometry.
     let item_bbox = feat
         .get("geometry")
         .and_then(|g| insar_provider::bhoonidhi::derive_bbox_from_geojson(g).ok())
         .map(|b| [b.west, b.south, b.east, b.north])
-        .unwrap_or(parsed.bbox);
+        .or_else(|| parse_feature_bbox_array(feat.get("bbox")));
     let dl_url = reqwest::Url::parse_with_params(
         BHOONIDHI_DOWNLOAD_BASE_URL,
         &[("id", id), ("collection", col)],
@@ -1039,22 +1071,12 @@ fn map_bhoonidhi_feature_item(
         find_existing_valid_bhoonidhi_file(dir, col, id)
             .map(|(p, _)| p.to_string_lossy().to_string())
     });
+    // Never synthesize a fake footprint polygon from item/query bbox.
     let geometry = feat
         .get("geometry")
         .filter(|g| g.is_object())
         .cloned()
-        .unwrap_or_else(|| {
-            json!({
-                "type": "Polygon",
-                "coordinates": [[
-                    [item_bbox[0], item_bbox[1]],
-                    [item_bbox[2], item_bbox[1]],
-                    [item_bbox[2], item_bbox[3]],
-                    [item_bbox[0], item_bbox[3]],
-                    [item_bbox[0], item_bbox[1]]
-                ]]
-            })
-        });
+        .unwrap_or(Value::Null);
     let scene_identifier = props["Scene_Identifier"]
         .as_str()
         .or_else(|| props["scene_identifier"].as_str())
@@ -1091,7 +1113,8 @@ fn map_bhoonidhi_feature_item(
 
     Some(json!({
         "id": id,
-        "title": scene_identifier,
+        "title": id,
+        "scene_identifier": scene_identifier,
         "short_name": col,
         "collection": col,
         "dataset_alias": col,
@@ -1180,9 +1203,15 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
             let col = parsed.collections[0].clone();
             (Some((item_id, col)), None)
         } else {
+            let exact_aoi = req
+                .aoi_geojson
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(insar_provider::catalog::PreparedCatalogueAoi::from_geojson);
             let (features, truncated) = search_bhoonidhi_collections(
                 app_data_dir,
                 &parsed,
+                exact_aoi.as_ref(),
                 session.as_ref(),
                 search_url,
                 allow_debug_loopback,
@@ -1197,6 +1226,7 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
                     map_bhoonidhi_feature_item(feat, &parsed, parsed.resolved_out_dir.as_deref())
                 })
                 .collect();
+            super::filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
             let chosen = if parsed.is_download && !items.is_empty() {
                 if let Some(ref tid) = parsed.target_item_id {
                     let found = items
@@ -1412,7 +1442,7 @@ pub(crate) fn execute_bhoonidhi_catalog_query(
     req: &OpenGeodataQueryRequest,
 ) -> Result<Value, String> {
     let factory = || -> Result<Box<dyn BhoonidhiSessionOps>, String> {
-        Ok(Box::new(LiveBhoonidhiSession::authenticate()?))
+        Ok(Box::new(LiveBhoonidhiSession::authenticate(app_data_dir)?))
     };
     let download_url = format!(
         "{}{}",
@@ -2558,5 +2588,257 @@ mod tests {
             dl_bytes
         );
         let _ = fs::remove_file(&dl_path);
+    }
+
+    #[test]
+    fn bhoonidhi_catalog_20000_vertex_concave_polygon_filters_notch_locally() {
+        let tmp = TempDir::new().unwrap();
+        let app_dir = tmp.path().join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let state = MockSessionState::new("tok-20k");
+        let (base_url, recorded) = spawn_loopback_server(|req, _| {
+            if req.target == "/data/search" {
+                return LoopbackReply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: serde_json::to_vec(&json!({
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "id": "HIT_ARM",
+                                "collection": "ResourceSat-2A_LISS4-MX70_L2",
+                                "geometry": {"type": "Polygon", "coordinates": [[[76.05, 28.05], [76.25, 28.05], [76.25, 28.25], [76.05, 28.25], [76.05, 28.05]]]},
+                                "properties": {"datetime": "2024-05-01T05:30:00Z", "Online": "Y"}
+                            },
+                            {
+                                "id": "CORNER_MISS_IN_NOTCH",
+                                "collection": "ResourceSat-2A_LISS4-MX70_L2",
+                                "geometry": {"type": "Polygon", "coordinates": [[[76.60, 28.60], [76.95, 28.60], [76.95, 28.95], [76.60, 28.95], [76.60, 28.60]]]},
+                                "properties": {"datetime": "2024-05-02T05:30:00Z", "Online": "Y"}
+                            }
+                        ]
+                    }))
+                    .unwrap(),
+                };
+            }
+            LoopbackReply {
+                status: 404,
+                headers: vec![],
+                body: vec![],
+            }
+        });
+        let factory = {
+            let st = state.clone();
+            move || -> Result<Box<dyn BhoonidhiSessionOps>, String> {
+                Ok(Box::new(MockSessionHandle {
+                    state: st.clone(),
+                    logged_out: false,
+                }))
+            }
+        };
+        fs::write(
+            app_dir.join("network-settings.json"),
+            serde_json::to_vec(&json!({ "mpc_test_base_url": base_url })).unwrap(),
+        )
+        .unwrap();
+
+        // Build a 20,000+ vertex L-shaped polygon over [76, 28]..[77, 29] with NE notch [76.5, 28.5]..[77, 29].
+        let mut ring = Vec::with_capacity(20_005);
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([76.0 + t, 28.0]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([77.0, 28.0 + 0.5 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([77.0 - 0.5 * t, 28.5]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([76.5, 28.5 + 0.5 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([76.5 - 0.5 * t, 29.0]));
+        }
+        ring.push(json!([76.0, 29.0]));
+        ring.push(json!([76.0, 28.0]));
+        assert!(ring.len() > 20_000);
+
+        let aoi_geojson = json!({ "type": "Polygon", "coordinates": [ring] });
+        let normalized_req = crate::geodata_tools::normalize_open_geodata_req_bbox(
+            &OpenGeodataQueryRequest {
+                dataset: "bhoonidhi_resourcesat_liss4".into(),
+                tool_name: Some("search".into()),
+                bbox: None,
+                aoi_geojson: Some(aoi_geojson),
+                start_date: Some("2024-05-01".into()),
+                end_date: Some("2024-05-30".into()),
+                keyword: Some("2024-05-01..2024-05-30|ALL|search".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("20k-vertex polygon should derive conservative bbox without rejecting");
+        assert_eq!(normalized_req.bbox, Some([76.0, 28.0, 77.0, 29.0]));
+
+        let search_url = format!("{base_url}/data/search");
+        let dl_url = format!("{base_url}/download");
+        let res = execute_bhoonidhi_catalog_query_with_hooks(
+            &app_dir,
+            &normalized_req,
+            &factory,
+            &search_url,
+            &dl_url,
+            true,
+            Some(Duration::from_millis(1)),
+        )
+        .expect("search should succeed and filter locally against real AOI");
+        assert_eq!(res["count"], 1);
+        let items = res["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "HIT_ARM");
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bhoonidhi_filters_before_50_cap_and_rejects_missing_geometry_under_polygonal_aoi() {
+        let tmp = TempDir::new().unwrap();
+        let app_dir = tmp.path().join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let state = MockSessionState::new("tok-prefilter");
+
+        // Build >50 bbox-only notch false hits + missing-geometry items BEFORE the genuine hit.
+        let mut features = Vec::new();
+        for idx in 0..55 {
+            features.push(json!({
+                "id": format!("NOTCH_FALSE_{idx:03}"),
+                "collection": "ResourceSat-2A_LISS4-MX70_L2",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[76.60, 28.60], [76.95, 28.60], [76.95, 28.95], [76.60, 28.95], [76.60, 28.60]]]
+                },
+                "properties": {"datetime": "2024-05-01T05:30:00Z", "Online": "Y"}
+            }));
+        }
+        features.push(json!({
+            "id": "MISSING_GEOM_NO_BBOX",
+            "collection": "ResourceSat-2A_LISS4-MX70_L2",
+            "properties": {"datetime": "2024-05-01T05:31:00Z", "Online": "Y"}
+        }));
+        features.push(json!({
+            "id": "MISSING_GEOM_WITH_ARM_BBOX",
+            "collection": "ResourceSat-2A_LISS4-MX70_L2",
+            "bbox": [76.05, 28.05, 76.25, 28.25],
+            "properties": {"datetime": "2024-05-01T05:32:00Z", "Online": "Y"}
+        }));
+        features.push(json!({
+            "id": "GENUINE_ARM_HIT",
+            "collection": "ResourceSat-2A_LISS4-MX70_L2",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[76.05, 28.05], [76.25, 28.05], [76.25, 28.25], [76.05, 28.25], [76.05, 28.05]]]
+            },
+            "properties": {"datetime": "2024-05-02T05:30:00Z", "Online": "Y"}
+        }));
+
+        let (base_url, _recorded) = spawn_loopback_server({
+            let body = serde_json::to_vec(&json!({
+                "type": "FeatureCollection",
+                "features": features
+            }))
+            .unwrap();
+            move |req, _| {
+                if req.target == "/data/search" {
+                    return LoopbackReply {
+                        status: 200,
+                        headers: vec![("Content-Type".into(), "application/json".into())],
+                        body: body.clone(),
+                    };
+                }
+                LoopbackReply {
+                    status: 404,
+                    headers: vec![],
+                    body: vec![],
+                }
+            }
+        });
+        let factory = {
+            let st = state.clone();
+            move || -> Result<Box<dyn BhoonidhiSessionOps>, String> {
+                Ok(Box::new(MockSessionHandle {
+                    state: st.clone(),
+                    logged_out: false,
+                }))
+            }
+        };
+        fs::write(
+            app_dir.join("network-settings.json"),
+            serde_json::to_vec(&json!({ "mpc_test_base_url": base_url })).unwrap(),
+        )
+        .unwrap();
+
+        let concave_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [76.0, 28.0], [77.0, 28.0], [77.0, 28.5],
+                [76.5, 28.5], [76.5, 29.0], [76.0, 29.0], [76.0, 28.0]
+            ]]
+        });
+        let search_url = format!("{base_url}/data/search");
+        let dl_url = format!("{base_url}/download");
+
+        // Exact polygonal AOI: must filter BEFORE 50-item cap and reject missing-geometry items.
+        let poly_res = execute_bhoonidhi_catalog_query_with_hooks(
+            &app_dir,
+            &OpenGeodataQueryRequest {
+                dataset: "bhoonidhi_resourcesat_liss4".into(),
+                tool_name: Some("search".into()),
+                bbox: Some([76.0, 28.0, 77.0, 29.0]),
+                aoi_geojson: Some(concave_aoi),
+                start_date: Some("2024-05-01".into()),
+                end_date: Some("2024-05-30".into()),
+                keyword: Some("2024-05-01..2024-05-30|ALL|search".into()),
+                ..Default::default()
+            },
+            &factory,
+            &search_url,
+            &dl_url,
+            true,
+            Some(Duration::from_millis(1)),
+        )
+        .expect("polygonal search should succeed without starvation");
+        let poly_items = poly_res["items"].as_array().expect("items array");
+        assert_eq!(poly_items.len(), 1);
+        assert_eq!(poly_items[0]["id"], "GENUINE_ARM_HIT");
+
+        // Bbox-only mode: missing-geometry records must NOT have fake geometry/bbox synthesized from query bbox.
+        let parsed = validate_bhoonidhi_catalog_request_pre_side_effect(
+            &app_dir,
+            &OpenGeodataQueryRequest {
+                dataset: "bhoonidhi_resourcesat_liss4".into(),
+                tool_name: Some("search".into()),
+                bbox: Some([76.0, 28.0, 77.0, 29.0]),
+                start_date: Some("2024-05-01".into()),
+                end_date: Some("2024-05-30".into()),
+                ..Default::default()
+            },
+        )
+        .expect("valid bbox-only request");
+        let mapped = map_bhoonidhi_feature_item(
+            &json!({
+                "id": "NO_GEOM_FEATURE",
+                "_resolved_collection": "ResourceSat-2A_LISS4-MX70_L2",
+                "properties": {"datetime": "2024-05-01T05:30:00Z", "Online": "Y"}
+            }),
+            &parsed,
+            None,
+        )
+        .expect("feature maps without panicking");
+        assert!(mapped["geometry"].is_null());
+        assert!(mapped["bbox"].is_null());
     }
 }

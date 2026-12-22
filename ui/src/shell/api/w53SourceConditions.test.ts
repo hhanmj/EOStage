@@ -14,6 +14,28 @@ import { buildResultRowBadges, extractCloudCover } from "./rowProjection.ts";
 import { sortKeysFor, sortScenes } from "./resultListLogic.ts";
 import { groupOrbitTitle } from "./manualConditionsLogic.ts";
 import { sarFilterProfile } from "./sarFilterProfile.ts";
+import { SEARCH_FILTER_SCHEMA_CATALOG } from "../../lib/searchFilterSchema.ts";
+
+test("Every optical platform schema keeps empty/all unrestricted and emits explicit subsets only", () => {
+  const platformSchemas = SEARCH_FILTER_SCHEMA_CATALOG.schemas.flatMap((schema) =>
+    schema.filters
+      .filter((filter) => filter.control === "multi_enum" && filter.filter_id === "platform")
+      .map((filter) => ({ schema, filter })),
+  );
+  assert.equal(platformSchemas.length, 6);
+  for (const { schema, filter } of platformSchemas) {
+    const all = filter.options.map((option) => option.value);
+    const unrestricted = opticalFilters(schema.schema_id, {});
+    assert.equal(unrestricted.ok, true, schema.schema_id);
+    if (unrestricted.ok) assert.equal(filter.query_key in unrestricted.filters, false, schema.schema_id);
+    const allSelected = opticalFilters(schema.schema_id, { platform: all });
+    assert.equal(allSelected.ok, true, schema.schema_id);
+    if (allSelected.ok) assert.equal(filter.query_key in allSelected.filters, false, schema.schema_id);
+    const subset = opticalFilters(schema.schema_id, { platform: [all[1]] });
+    assert.equal(subset.ok, true, schema.schema_id);
+    if (subset.ok) assert.deepEqual(subset.filters[filter.query_key], [all[1]], schema.schema_id);
+  }
+});
 
 test("W5-3a-F2: Optical Sources, Schema Conditions & Result Row Suite", async (t) => {
   const sampleDescriptors: SourceDescriptor[] = [

@@ -1,3 +1,4 @@
+import { nextFocusSequence, type MapWorkspaceId } from "./mapLayerStore.ts";
 import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
 import { getCurrentLocale, t, translate } from "@/i18n";
 
@@ -606,6 +607,9 @@ export interface GeeMapLayerItem {
   title: string;
   datasetId: string;
   operation: string;
+  sourceKind?: "gee" | "local_raster" | "local_vector";
+  localPath?: string | null;
+  aoiGeometry?: Record<string, unknown> | null;
   bbox: [number, number, number, number];
   visible: boolean;
   opacity: number;
@@ -630,18 +634,32 @@ export interface GeeSwipeState {
 export interface GeeLayerStoreSnapshot {
   layers: GeeMapLayerItem[];
   swipe: GeeSwipeState;
-  zoomTarget: { bbox: [number, number, number, number]; nonce: number } | null;
+  zoomTarget: { bbox: [number, number, number, number]; nonce: number; sourceKind?: GeeMapLayerItem["sourceKind"] } | null;
 }
 
-let storeState: GeeLayerStoreSnapshot = {
+const EMPTY_SWIPE_STATE: GeeSwipeState = Object.freeze({
+  enabled: false,
+  positionPct: 50,
+  leftLayerId: null,
+  rightLayerId: null,
+});
+
+const EMPTY_GEE_WORKSPACE_SNAPSHOT: GeeLayerStoreSnapshot = Object.freeze({
   layers: [],
-  swipe: {
-    enabled: false,
-    positionPct: 50,
-    leftLayerId: null,
-    rightLayerId: null,
-  },
+  swipe: EMPTY_SWIPE_STATE,
   zoomTarget: null,
+});
+
+function createEmptyGeeWorkspaceSnapshot(): GeeLayerStoreSnapshot {
+  return {
+    layers: [],
+    swipe: { ...EMPTY_SWIPE_STATE },
+    zoomTarget: null,
+  };
+}
+
+let storeByWorkspace: Partial<Record<MapWorkspaceId, GeeLayerStoreSnapshot>> = {
+  manual: createEmptyGeeWorkspaceSnapshot(),
 };
 
 const listeners = new Set<() => void>();
@@ -652,8 +670,24 @@ function emitChange() {
   }
 }
 
-export function getGeeLayerStoreSnapshot(): GeeLayerStoreSnapshot {
-  return storeState;
+function readWorkspaceBucket(workspaceId: MapWorkspaceId): GeeLayerStoreSnapshot {
+  return storeByWorkspace[workspaceId] ?? EMPTY_GEE_WORKSPACE_SNAPSHOT;
+}
+
+function writeWorkspaceBucket(
+  workspaceId: MapWorkspaceId,
+  nextBucket: GeeLayerStoreSnapshot
+): void {
+  storeByWorkspace = {
+    ...storeByWorkspace,
+    [workspaceId]: nextBucket,
+  };
+}
+
+export function getGeeLayerStoreSnapshot(
+  workspaceId: MapWorkspaceId = "manual"
+): GeeLayerStoreSnapshot {
+  return readWorkspaceBucket(workspaceId);
 }
 
 export function subscribeGeeLayerStore(listener: () => void): () => void {
@@ -664,17 +698,75 @@ export function subscribeGeeLayerStore(listener: () => void): () => void {
 }
 
 export function resetGeeLayerStoreForTest(): void {
-  storeState = {
-    layers: [],
-    swipe: {
-      enabled: false,
-      positionPct: 50,
-      leftLayerId: null,
-      rightLayerId: null,
-    },
-    zoomTarget: null,
+  storeByWorkspace = {
+    manual: createEmptyGeeWorkspaceSnapshot(),
   };
   emitChange();
+}
+
+export function resetWorkspaceGeeLayers(workspaceId: MapWorkspaceId): void {
+  if (!storeByWorkspace[workspaceId]) return;
+  writeWorkspaceBucket(workspaceId, createEmptyGeeWorkspaceSnapshot());
+  emitChange();
+}
+
+export function migrateWorkspaceGeeLayers(
+  fromWorkspaceId: MapWorkspaceId,
+  toWorkspaceId: MapWorkspaceId
+): void {
+  if (fromWorkspaceId === toWorkspaceId) return;
+  const src = readWorkspaceBucket(fromWorkspaceId);
+  if (src.layers.length === 0) return;
+  const dst = readWorkspaceBucket(toWorkspaceId);
+  const srcIds = new Set(src.layers.map((l) => l.id));
+  const mergedLayers = [
+    ...src.layers.map((l) => ({
+      ...l,
+      bbox: [...l.bbox] as [number, number, number, number],
+      palette: [...l.palette],
+    })),
+    ...dst.layers.filter((l) => !srcIds.has(l.id)),
+  ];
+  writeWorkspaceBucket(toWorkspaceId, {
+    layers: mergedLayers,
+    swipe: src.swipe.enabled ? { ...src.swipe } : dst.swipe,
+    zoomTarget: src.zoomTarget ? { ...src.zoomTarget } : dst.zoomTarget,
+  });
+  writeWorkspaceBucket(fromWorkspaceId, createEmptyGeeWorkspaceSnapshot());
+  emitChange();
+}
+
+/**
+ * Explicit Copy-on-Handoff helper: copies GEE / GeoVector / local GIS layers
+ * (and active swipe pair if present) from an Agent session workspace into Manual Workbench
+ * ONLY when explicitly invoked by the user's sync-to-workbench action.
+ */
+export function copyWorkspaceGeeLayersToManual(sourceWorkspaceId: MapWorkspaceId): number {
+  if (sourceWorkspaceId === "manual") return 0;
+  const src = readWorkspaceBucket(sourceWorkspaceId);
+  if (src.layers.length === 0) return 0;
+  const dst = readWorkspaceBucket("manual");
+  const copiedIds = new Set(src.layers.map((l) => l.id));
+  const clonedLayers: GeeMapLayerItem[] = src.layers.map((l) => ({
+    ...l,
+    bbox: [...l.bbox] as [number, number, number, number],
+    palette: [...l.palette],
+  }));
+  const remainingDst = dst.layers.filter((l) => !copiedIds.has(l.id));
+  const nextSwipe = src.swipe.enabled ? { ...src.swipe } : dst.swipe;
+  writeWorkspaceBucket("manual", {
+    layers: [...clonedLayers, ...remainingDst],
+    swipe: nextSwipe,
+    zoomTarget: clonedLayers[0]
+      ? {
+          bbox: clonedLayers[0].bbox,
+          nonce: nextFocusSequence(),
+          sourceKind: clonedLayers[0].sourceKind,
+        }
+      : dst.zoomTarget,
+  });
+  emitChange();
+  return clonedLayers.length;
 }
 
 export function pushGeeMapLayer(
@@ -683,36 +775,43 @@ export function pushGeeMapLayer(
     opacity?: number;
     pinned?: boolean;
   },
-  autoZoom = true
+  autoZoomOrWorkspace: boolean | MapWorkspaceId = true,
+  workspaceIdArg: MapWorkspaceId = "manual"
 ): GeeMapLayerItem {
+  const autoZoom = typeof autoZoomOrWorkspace === "boolean" ? autoZoomOrWorkspace : true;
+  const workspaceId: MapWorkspaceId =
+    typeof autoZoomOrWorkspace === "string" ? autoZoomOrWorkspace : workspaceIdArg;
+  const cur = readWorkspaceBucket(workspaceId);
   const nextLayer: GeeMapLayerItem = {
     ...input,
     visible: input.visible ?? true,
     opacity: input.opacity ?? 0.88,
     pinned: input.pinned ?? false,
   };
-  const filtered = storeState.layers.filter((item) => item.id !== nextLayer.id);
+  const filtered = cur.layers.filter((item) => item.id !== nextLayer.id);
   const layers = [nextLayer, ...filtered];
-  storeState = {
-    ...storeState,
+  writeWorkspaceBucket(workspaceId, {
+    ...cur,
     layers,
     zoomTarget: autoZoom
-      ? { bbox: nextLayer.bbox, nonce: (storeState.zoomTarget?.nonce ?? 0) + 1 }
-      : storeState.zoomTarget,
-  };
+      ? { bbox: nextLayer.bbox, nonce: nextFocusSequence(), sourceKind: nextLayer.sourceKind }
+      : cur.zoomTarget,
+  });
   emitChange();
   return nextLayer;
 }
 
 export function pushGeeArtifactToMap(
   record: GeeArtifactRecord,
-  mode: "single" | "swipe" = "single"
+  mode: "single" | "swipe" = "single",
+  workspaceId: MapWorkspaceId = "manual"
 ): void {
   if (
     mode === "swipe" &&
     (record.before_tile_url_template || record.before_preview_data_url) &&
     (record.after_tile_url_template || record.after_preview_data_url)
   ) {
+    const cur = readWorkspaceBucket(workspaceId);
     const beforeId = `${record.artifact_id}-before`;
     const afterId = `${record.artifact_id}-after`;
     const beforeLayer: GeeMapLayerItem = {
@@ -747,8 +846,8 @@ export function pushGeeArtifactToMap(
       palette: ["#d73027", "#fee08b", "#1a9850"],
       unit: record.unit,
     };
-    const rest = storeState.layers.filter((l) => l.id !== beforeId && l.id !== afterId);
-    storeState = {
+    const rest = cur.layers.filter((l) => l.id !== beforeId && l.id !== afterId);
+    writeWorkspaceBucket(workspaceId, {
       layers: [afterLayer, beforeLayer, ...rest],
       swipe: {
         enabled: true,
@@ -756,8 +855,8 @@ export function pushGeeArtifactToMap(
         leftLayerId: beforeId,
         rightLayerId: afterId,
       },
-      zoomTarget: { bbox: record.bbox, nonce: (storeState.zoomTarget?.nonce ?? 0) + 1 },
-    };
+      zoomTarget: { bbox: record.bbox, nonce: nextFocusSequence() },
+    });
     emitChange();
     return;
   }
@@ -778,89 +877,105 @@ export function pushGeeArtifactToMap(
       stats: record.stats,
       pinned: false,
     },
-    true
+    true,
+    workspaceId
   );
 }
 
 export function updateGeeMapLayer(
   id: string,
-  patch: Partial<Pick<GeeMapLayerItem, "visible" | "opacity" | "pinned" | "title">>
+  patch: Partial<Pick<GeeMapLayerItem, "visible" | "opacity" | "pinned" | "title">>,
+  workspaceId: MapWorkspaceId = "manual"
 ): void {
-  storeState = {
-    ...storeState,
-    layers: storeState.layers.map((layer) => (layer.id === id ? { ...layer, ...patch } : layer)),
-  };
+  const cur = readWorkspaceBucket(workspaceId);
+  writeWorkspaceBucket(workspaceId, {
+    ...cur,
+    layers: cur.layers.map((layer) => (layer.id === id ? { ...layer, ...patch } : layer)),
+  });
   emitChange();
 }
 
-export function removeGeeMapLayer(id: string): void {
-  const nextLayers = storeState.layers.filter((layer) => layer.id !== id);
-  const nextLeft = storeState.swipe.leftLayerId === id ? null : storeState.swipe.leftLayerId;
-  const nextRight = storeState.swipe.rightLayerId === id ? null : storeState.swipe.rightLayerId;
-  storeState = {
-    ...storeState,
+export function removeGeeMapLayer(
+  id: string,
+  workspaceId: MapWorkspaceId = "manual"
+): void {
+  const cur = readWorkspaceBucket(workspaceId);
+  const nextLayers = cur.layers.filter((layer) => layer.id !== id);
+  const nextLeft = cur.swipe.leftLayerId === id ? null : cur.swipe.leftLayerId;
+  const nextRight = cur.swipe.rightLayerId === id ? null : cur.swipe.rightLayerId;
+  writeWorkspaceBucket(workspaceId, {
+    ...cur,
     layers: nextLayers,
     swipe: {
-      ...storeState.swipe,
+      ...cur.swipe,
       leftLayerId: nextLeft,
       rightLayerId: nextRight,
-      enabled: Boolean(storeState.swipe.enabled && nextLeft && nextRight),
+      enabled: Boolean(cur.swipe.enabled && nextLeft && nextRight),
     },
-  };
+  });
   emitChange();
 }
 
-export function clearUnpinnedGeeMapLayers(): void {
-  const kept = storeState.layers.filter((layer) => layer.pinned);
+export function clearUnpinnedGeeMapLayers(workspaceId: MapWorkspaceId = "manual"): void {
+  const cur = readWorkspaceBucket(workspaceId);
+  const kept = cur.layers.filter((layer) => layer.pinned);
   const keptIds = new Set(kept.map((l) => l.id));
   const nextLeft =
-    storeState.swipe.leftLayerId && keptIds.has(storeState.swipe.leftLayerId)
-      ? storeState.swipe.leftLayerId
+    cur.swipe.leftLayerId && keptIds.has(cur.swipe.leftLayerId)
+      ? cur.swipe.leftLayerId
       : null;
   const nextRight =
-    storeState.swipe.rightLayerId && keptIds.has(storeState.swipe.rightLayerId)
-      ? storeState.swipe.rightLayerId
+    cur.swipe.rightLayerId && keptIds.has(cur.swipe.rightLayerId)
+      ? cur.swipe.rightLayerId
       : null;
-  storeState = {
-    ...storeState,
+  writeWorkspaceBucket(workspaceId, {
+    ...cur,
     layers: kept,
     swipe: {
-      ...storeState.swipe,
+      ...cur.swipe,
       leftLayerId: nextLeft,
       rightLayerId: nextRight,
-      enabled: Boolean(storeState.swipe.enabled && nextLeft && nextRight),
+      enabled: Boolean(cur.swipe.enabled && nextLeft && nextRight),
     },
-  };
+  });
   emitChange();
 }
 
-export function setGeeSwipeState(patch: Partial<GeeSwipeState>): void {
+export function setGeeSwipeState(
+  patch: Partial<GeeSwipeState>,
+  workspaceId: MapWorkspaceId = "manual"
+): void {
+  const cur = readWorkspaceBucket(workspaceId);
   const merged: GeeSwipeState = {
-    ...storeState.swipe,
+    ...cur.swipe,
     ...patch,
     positionPct:
       typeof patch.positionPct === "number"
         ? Math.max(2, Math.min(98, patch.positionPct))
-        : storeState.swipe.positionPct,
+        : cur.swipe.positionPct,
   };
-  const swipeableLayers = storeState.layers.filter(
+  const swipeableLayers = cur.layers.filter(
     (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
   );
   if (merged.enabled && (!merged.leftLayerId || !merged.rightLayerId) && swipeableLayers.length >= 2) {
     merged.leftLayerId = merged.leftLayerId ?? swipeableLayers[1].id;
     merged.rightLayerId = merged.rightLayerId ?? swipeableLayers[0].id;
   }
-  storeState = {
-    ...storeState,
+  writeWorkspaceBucket(workspaceId, {
+    ...cur,
     swipe: merged,
-  };
+  });
   emitChange();
 }
 
-export function zoomToGeeBbox(bbox: [number, number, number, number]): void {
-  storeState = {
-    ...storeState,
-    zoomTarget: { bbox, nonce: (storeState.zoomTarget?.nonce ?? 0) + 1 },
-  };
+export function zoomToGeeBbox(
+  bbox: [number, number, number, number],
+  workspaceId: MapWorkspaceId = "manual"
+): void {
+  const cur = readWorkspaceBucket(workspaceId);
+  writeWorkspaceBucket(workspaceId, {
+    ...cur,
+    zoomTarget: { bbox, nonce: nextFocusSequence() },
+  });
   emitChange();
 }

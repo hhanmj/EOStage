@@ -12,6 +12,7 @@ mod error;
 mod event_target_guard;
 pub mod external_gis_bridge;
 mod external_url;
+pub mod gcj02_protocol;
 pub mod gee_cloud_suite;
 pub mod geodata_tools;
 mod hyp3;
@@ -19,6 +20,8 @@ mod hyp3_agent;
 mod ifg_manifest;
 mod insar_burst_safe;
 mod insar_mintpy;
+mod local_file_actions;
+mod local_gis_drop;
 pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
 mod macos_cdp_bridge;
@@ -28,6 +31,7 @@ pub mod pmtiles_writer;
 mod transfer_engine_commands;
 pub mod ui_smoke;
 pub(crate) mod vp8_keyframe;
+pub mod web_tools;
 
 use tauri::{Emitter, Manager};
 
@@ -1312,6 +1316,25 @@ pub fn s1_live_acceptance_payload() -> Result<serde_json::Value, String> {
     }))
 }
 
+/// Isolated subprocess probe entrypoint for validating a staged native GIS
+/// runtime bundle before atomically swapping it into live `runtime/gis`.
+/// Constructs no Store, Scheduler, Dispatcher, Provider, or window.
+pub fn probe_gis_runtime_payload(
+    runtime_root: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let identity = insar_gis::validate_gis_runtime_dir(runtime_root)
+        .map_err(|error| format!("NATIVE_GIS_PROBE_MANIFEST_INVALID: {error}"))?;
+    let require_extended = cfg!(target_os = "macos");
+    insar_gis::probe_runtime_capabilities(runtime_root, identity.manifest(), require_extended)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "runtime_id": identity.runtime_id(),
+        "gdal_version": identity.manifest().gdal_version,
+        "proj_version": identity.manifest().proj_version,
+        "extended_capabilities_verified": require_extended,
+    }))
+}
+
 /// Explicit, offline packaged smoke for the product-owned native GIS runtime.
 /// This path is a test hook only: it constructs no Store, Scheduler,
 /// Dispatcher, Provider, credentials, or compatibility Worker.
@@ -1355,12 +1378,24 @@ pub fn native_gis_smoke_payload() -> Result<serde_json::Value, String> {
     let egm2008_output = output_root.join("packaged_egm2008_ellipsoid.tif");
     let egm96_started = std::time::Instant::now();
     let egm96 = engine
-        .convert_dem(&input, &egm96_output, None, "EGM96")
+        .convert_dem(
+            &input,
+            Some(&egm96_output),
+            None,
+            "EGM96",
+            insar_gis::DemVerticalPolicy::GridTransform,
+        )
         .map_err(|error| format!("{}: {error}", error.code().as_str()))?;
     let egm96_ms = egm96_started.elapsed().as_secs_f64() * 1_000.0;
     let egm2008_started = std::time::Instant::now();
     let egm2008 = engine
-        .convert_dem(&input, &egm2008_output, None, "EGM2008")
+        .convert_dem(
+            &input,
+            Some(&egm2008_output),
+            None,
+            "EGM2008",
+            insar_gis::DemVerticalPolicy::GridTransform,
+        )
         .map_err(|error| format!("{}: {error}", error.code().as_str()))?;
     let egm2008_ms = egm2008_started.elapsed().as_secs_f64() * 1_000.0;
     // Exercise the user's second conversion action through the same packaged native engine.
@@ -1369,9 +1404,10 @@ pub fn native_gis_smoke_payload() -> Result<serde_json::Value, String> {
     let sarscape = engine
         .convert_dem(
             &egm96_output,
-            &copied_ellipsoid,
+            Some(&copied_ellipsoid),
             Some(&sarscape_output),
             "WGS84_ELLIPSOID",
+            insar_gis::DemVerticalPolicy::GridTransform,
         )
         .map_err(|error| format!("{}: {error}", error.code().as_str()))?;
     let sarscape_inspection = engine
@@ -1737,11 +1773,15 @@ pub fn smoke_test_payload() -> Result<serde_json::Value, String> {
 }
 
 pub fn run() -> tauri::Result<()> {
+    application::recover_interrupted_runtime_swaps(&insar_gis::default_user_runtime_root());
     let native_gis = insar_gis::LazyNativeGisEngine::discover_product();
     let capability_observations = application::native_gis_capability_observations(&native_gis);
     run_desktop_with_application_service(
         application::ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis(
-            insar_application_service::default_store_path(),
+            // Upgrading users keep their Store, credentials vault, settings,
+            // custom skills and connectors under a legacy brand folder;
+            // resolution must still find that data instead of starting empty.
+            insar_application_service::resolve_existing_store_path(),
             capability_observations,
             native_gis,
         ),
@@ -2104,6 +2144,7 @@ fn run_desktop_with_application_service(
     }
     let builder = builder
         .manage(ui_smoke_state)
+        .register_asynchronous_uri_scheme_protocol("gcj02", gcj02_protocol::handle_tauri_request)
         .setup(|app| {
             // L5 recheck 2026-10-19 (experiment C): the configured windows were
             // just created; without a live main window, end instead of running
@@ -2130,6 +2171,31 @@ fn run_desktop_with_application_service(
                 eprintln!("DESKTOP_EVENT_TARGET_GUARD_MISSING no tao event target window found");
             }
             let startup_service_state = app.state::<application::ApplicationServiceState>();
+            {
+                let cooldown_app = app.handle().clone();
+                insar_download::set_bhoonidhi_rate_limit_cooldown_listener(Some(
+                    std::sync::Arc::new(move |remaining_seconds: u64| {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        let payload = serde_json::json!({
+                            "provider_id": insar_provider::catalog::BHOONIDHI_PROVIDER_ID,
+                            "remaining_seconds": remaining_seconds,
+                            "cooldown_until_ms": if remaining_seconds > 0 {
+                                now_ms.saturating_add(remaining_seconds.saturating_mul(1000))
+                            } else {
+                                0
+                            },
+                        });
+                        emit_host_event(&cooldown_app, "download:rate-limit-cooldown", payload);
+                    }),
+                ));
+            }
+            crate::geodata_tools::install_nisar_rslc_concat_rearm_hook(
+                app.handle().clone(),
+                startup_service_state.agent_application().0,
+            );
             let startup_data_dir = application::resolve_app_data_dir(&startup_service_state);
             crate::diagnostics::install_panic_hook(
                 startup_data_dir.clone(),
@@ -2306,20 +2372,55 @@ fn run_desktop_with_application_service(
         })
         .on_window_event(|window, event| {
             match event {
-                tauri::WindowEvent::CloseRequested { .. } => {
-                    #[cfg(target_os = "macos")]
-                    macos_cdp_bridge::shutdown();
-                    if let Some(state) = window
-                        .app_handle()
-                        .try_state::<application::ApplicationServiceState>()
-                    {
-                        let _ = state.shutdown();
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    static CLOSING: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    api.prevent_close();
+                    if CLOSING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
                     }
-                    if let Some(worker) = window
-                        .app_handle()
-                        .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
-                    {
-                        let _ = worker.shutdown();
+                    let _ = window.hide();
+                    let app_handle = window.app_handle().clone();
+                    let spawn_result = std::thread::Builder::new()
+                        .name("eostage-shutdown".to_owned())
+                        .spawn(move || {
+                            #[cfg(target_os = "macos")]
+                            macos_cdp_bridge::shutdown();
+                            if let Some(state) =
+                                app_handle.try_state::<application::ApplicationServiceState>()
+                            {
+                                let _ = state
+                                    .shutdown_with_timeout(std::time::Duration::from_secs(3));
+                            }
+                            if let Some(worker) = app_handle
+                                .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
+                            {
+                                let _ = worker
+                                    .shutdown_with_timeout(std::time::Duration::from_secs(2));
+                            }
+                            app_handle.exit(0);
+                        });
+                    if spawn_result.is_err() {
+                        // Never leave an invisible zombie process if thread spawn fails
+                        // after `prevent_close()` and `window.hide()`.
+                        let fallback_handle = window.app_handle().clone();
+                        #[cfg(target_os = "macos")]
+                        macos_cdp_bridge::shutdown_with_timeout(
+                            std::time::Duration::from_millis(250),
+                        );
+                        if let Some(state) =
+                            fallback_handle.try_state::<application::ApplicationServiceState>()
+                        {
+                            let _ = state
+                                .shutdown_with_timeout(std::time::Duration::from_millis(500));
+                        }
+                        if let Some(worker) = fallback_handle
+                            .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
+                        {
+                            let _ = worker
+                                .shutdown_with_timeout(std::time::Duration::from_millis(500));
+                        }
+                        fallback_handle.exit(0);
                     }
                     if let Some(hyp3_state) = window
                         .app_handle()
@@ -2414,9 +2515,17 @@ fn run_desktop_with_application_service(
             commands::application_conda_install_geo_package,
             commands::application_lbs_coord_transform,
             commands::application_coordinate_convert,
+            commands::application_scan_local_directory,
+            commands::application_read_local_file_preview,
+            commands::application_open_local_file,
+            commands::application_reveal_local_file,
             commands::application_mapgis_inspect,
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,
+            commands::application_nisar_subset_submit_background,
+            commands::application_nisar_subset_submit_background_batch,
+            commands::application_nisar_write_multiframe_manifest,
+            commands::application_nisar_concat_rslc_subsets,
             commands::geodata_fetch_preview_data_url,
             commands::inspect_local_pmtiles,
             commands::read_local_pmtiles_tile,
@@ -2434,11 +2543,13 @@ fn run_desktop_with_application_service(
             commands::application_download_history_page,
             commands::application_download_task_event_page,
             commands::application_open_download_task_output,
+            commands::application_export_download_task_manifest_csv,
             commands::application_list_task_conflict_files,
             commands::application_delete_task_conflict_files,
             commands::application_open_external_url,
             commands::application_aoi_import,
             commands::application_aoi_normalize,
+            commands::application_inspect_local_gis_file,
             commands::application_admin_boundary_search,
             commands::application_admin_boundary_resolve,
             commands::application_admin_options,
@@ -2516,6 +2627,8 @@ fn run_desktop_with_application_service(
             commands::application_create_companion_orbit_task,
             commands::application_list_sources,
             commands::application_source_views,
+            commands::application_retire_source_view,
+            commands::application_record_source_view_batch,
             commands::application_provider_capabilities,
             commands::application_effective_capability,
             commands::application_search_start,
@@ -2567,6 +2680,7 @@ fn run_desktop_with_application_service(
             commands::application_preflight_nisar_subset_batch_v2,
             commands::application_prepare_nisar_subset_batch_v2,
             commands::application_confirm_nisar_subset_batch_task_v2,
+            commands::application_create_nisar_subset_task_from_scenes_v2,
             commands::application_append_nisar_subset_batch_task_v2,
             commands::application_read_nisar_subset_append_context_v2,
             commands::application_preflight_nisar_subset_append_v2,
@@ -2577,6 +2691,7 @@ fn run_desktop_with_application_service(
             commands::application_start_newly_confirmed_task,
             commands::application_update_search_workbench,
             commands::application_create_task,
+            commands::application_create_asf_full_scene_task,
             commands::application_preview_all_match_task,
             commands::application_create_all_match_task,
             commands::application_create_download_task,
@@ -2594,6 +2709,7 @@ fn run_desktop_with_application_service(
             commands::application_append_task_from_source_batch,
             commands::application_create_task_from_historical_source_batch,
             commands::application_create_burst_asset_task,
+            commands::application_plan_s1_burst_safe,
             commands::application_append_burst_asset_task,
             commands::application_create_historical_burst_asset_task,
             commands::application_task_action,
@@ -2639,6 +2755,9 @@ fn run_desktop_with_application_service(
             commands::agent_channels_get,
             commands::agent_disabled_items_get,
             commands::agent_disabled_items_set,
+            commands::agent_web_search_settings_get,
+            commands::agent_web_search_settings_save,
+            commands::agent_web_search_test,
             commands::agent_channels_save,
             commands::agent_channels_test,
             commands::agent_channels_models,
@@ -2710,6 +2829,8 @@ fn run_desktop_with_application_service(
             commands::ifg_manifest_open_dir,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
+            commands::desktop_last_download_dir_get,
+            commands::desktop_last_download_dir_set,
             commands::shell_diagnostics_get_state,
             commands::shell_diagnostics_set_enabled,
             commands::shell_diagnostics_record,
@@ -2717,6 +2838,7 @@ fn run_desktop_with_application_service(
             commands::shell_diagnostics_clear,
             commands::shell_diagnostics_upload,
             commands::shell_check_app_update,
+            commands::shell_cancel_app_update_download,
             commands::shell_download_and_apply_app_update,
             transfer_engine_commands::transfer_engine_get_prefs,
             transfer_engine_commands::transfer_engine_save_prefs,

@@ -20,6 +20,7 @@ pub mod optical_clip;
 pub mod process_tree;
 mod raster;
 mod runtime;
+pub mod runtime_roots;
 pub mod safe_preflight;
 pub mod stream_ops;
 mod vector;
@@ -59,11 +60,100 @@ pub use stream_ops::{
 pub use vector_ops::VectorProcessRequest;
 
 pub use runtime::{
-    apply_no_window, measure_directory_usage, NativeGisRuntimeIdentity, NativeGisRuntimeManifest,
-    RuntimeFileManifest, SubprocessScratchBudget, SubprocessScratchOutcome, SUPPORTED_GIS_DRIVERS,
+    apply_no_window, measure_directory_usage, probe_runtime_capabilities, NativeGisRuntimeIdentity,
+    NativeGisRuntimeManifest, RuntimeFileManifest, SubprocessScratchBudget,
+    SubprocessScratchOutcome, REQUIRED_EXTENDED_GIS_DRIVERS, SUPPORTED_GIS_DRIVERS,
 };
-pub use vector::import_vector;
+pub use runtime_roots::{
+    has_any_runtime_component, is_benign_os_metadata_file, is_empty_or_benign_grid_shell,
+    probe_gis_runtime_libraries, probe_gis_runtime_loadable, probe_gis_runtime_proj_library,
+    resolve_lossless, runtime_id_matches_host, validate_and_select_grid_root,
+    validate_gis_runtime_dir, validate_legacy_runtime_root, validate_vertical_grid_dir,
+    validate_vertical_grid_model, RuntimeRootInputs, LEGACY_APPDATA_RUNTIME_BRANDS,
+    LEGACY_HOME_RUNTIME_BRANDS,
+};
+pub use vector::{import_vector, normalize_geojson_polygon_rings};
 pub use vertical::{VerticalGridManifest, VerticalGridReadiness, VerticalGridRegistry};
+
+/// Open a regular local file read-only without following a final-component
+/// symlink or Windows reparse point.
+pub fn open_regular_file_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let sym_meta = std::fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink()
+            || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink or reparse point",
+            ));
+        }
+        if !sym_meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink or reparse point",
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink or non-regular file",
+            ));
+        }
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
 
 pub const NATIVE_GIS_CONTRACT_VERSION: &str = "native_gis_v1";
 
@@ -153,6 +243,23 @@ impl NativeGisError {
     }
 }
 
+/// Vertical policy of one native DEM conversion.
+///
+/// The two DEM exports are independent product decisions: converting to WGS84
+/// ellipsoid height needs the reviewed vertical grid of the source datum,
+/// while a SARscape export only needs the source raster's own pixels.  Keeping
+/// them apart lets a task produce the raw GeoTIFF plus exactly the outputs the
+/// user asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemVerticalPolicy {
+    /// Apply the reviewed vertical grid of the source model (EGM96/EGM2008)
+    /// to derive WGS84 ellipsoid heights.
+    GridTransform,
+    /// No vertical transformation: every output is derived from the source
+    /// pixels as-is (SARscape export of a raw EGM2008 GeoTIFF).
+    Identity,
+}
+
 /// Runtime-neutral native GIS facade.  The production constructor will bind
 /// only to the product-owned `runtime/gis` directory; it never searches PATH
 /// and never starts Python.
@@ -195,7 +302,15 @@ impl NativeGisEngine {
         let root = identity.root().to_path_buf();
         let native_runtime = runtime::NativeGisRuntime::load_identity(identity)?;
         raster::verify_runtime_capabilities(&native_runtime)?;
-        let vertical_grids = vertical::VerticalGridRegistry::load(vertical_grid_root)?;
+        let primary_grid_root = vertical_grid_root.as_ref().to_path_buf();
+        let bundled_grid_root = root.join("vertical-grids");
+        let mut grid_roots = vec![primary_grid_root.clone()];
+        if bundled_grid_root != primary_grid_root
+            && bundled_grid_root.join("manifest.json").is_file()
+        {
+            grid_roots.push(bundled_grid_root);
+        }
+        let vertical_grids = vertical::VerticalGridRegistry::load_overlaid(&grid_roots)?;
         Ok(Self {
             runtime_root: Some(root),
             runtime: Some(std::sync::Arc::new(native_runtime)),
@@ -218,11 +333,22 @@ impl NativeGisEngine {
     /// PATH/system Python/GDAL probing is permitted here; absence is represented
     /// by an unavailable engine so callers can return a stable typed error.
     pub fn discover_product() -> Self {
-        let Some((runtime_root, vertical_grid_root)) = discovered_product_roots() else {
-            return Self::unavailable();
+        Self::discover_product_with(&RuntimeRootInputs::from_process())
+    }
+
+    pub fn discover_product_with(inputs: &RuntimeRootInputs) -> Self {
+        Self::discover_product_result_with(inputs).unwrap_or_else(|_| Self::unavailable())
+    }
+
+    pub(crate) fn discover_product_result_with(
+        inputs: &RuntimeRootInputs,
+    ) -> Result<Self, NativeGisError> {
+        let Some((runtime_root, vertical_grid_root)) = inputs.discover_gis_product_roots() else {
+            return Err(NativeGisError::unavailable(
+                "product-owned native GIS runtime is unavailable",
+            ));
         };
         Self::from_product_roots(runtime_root, vertical_grid_root)
-            .unwrap_or_else(|_| Self::unavailable())
     }
 
     pub fn runtime_root(&self) -> Option<&Path> {
@@ -260,18 +386,29 @@ impl NativeGisEngine {
         raster::verify_dem_pixels(runtime, path.as_ref())
     }
 
+    /// Convert one DEM into its deliverables.
+    ///
+    /// `ellipsoid_output` is `None` when the caller only wants the SARscape
+    /// export derived from the source raster (raw EGM2008 GeoTIFF), and
+    /// `sarscape_output` is `None` when only the WGS84 ellipsoid GeoTIFF is
+    /// wanted.  `vertical_policy` states whether the reviewed vertical grid of
+    /// `source_model` is applied; `Identity` derives every output from the
+    /// source pixels as-is.
     pub fn convert_dem(
         &self,
         input: impl AsRef<Path>,
-        ellipsoid_output: impl AsRef<Path>,
+        ellipsoid_output: Option<&Path>,
         sarscape_output: Option<&Path>,
         source_model: &str,
+        vertical_policy: DemVerticalPolicy,
     ) -> Result<Value, NativeGisError> {
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
         let source_model = source_model.trim().to_ascii_uppercase();
-        let grid_path = if source_model == "WGS84_ELLIPSOID" {
+        let grid_path = if vertical_policy == DemVerticalPolicy::Identity
+            || source_model == "WGS84_ELLIPSOID"
+        {
             None
         } else {
             Some(self.vertical_grids.required_path(&source_model)?)
@@ -280,9 +417,10 @@ impl NativeGisEngine {
             runtime,
             grid_path.as_deref(),
             input.as_ref(),
-            ellipsoid_output.as_ref(),
+            ellipsoid_output,
             sarscape_output,
             &source_model,
+            vertical_policy,
         )
     }
 
@@ -372,6 +510,18 @@ impl NativeGisEngine {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
         stream_ops::inspect_raster_source(runtime, source)
+    }
+
+    pub fn inspect_raster_file_handle(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        max_mem_bytes: u64,
+    ) -> Result<Value, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::inspect_raster_file_handle(runtime, file, path, max_mem_bytes)
     }
 
     pub fn convert_coordinate(
@@ -915,14 +1065,42 @@ impl LazyNativeGisEngine {
     }
 
     pub fn discover_product_for_coordinate() -> Self {
-        let Some((runtime_root, _)) = discovered_product_roots() else {
+        Self::discover_product_for_coordinate_with(&RuntimeRootInputs::from_process())
+    }
+
+    pub fn discover_product_for_coordinate_with(inputs: &RuntimeRootInputs) -> Self {
+        Self::discover_product_for_coordinate_with_probe(inputs, probe_gis_runtime_proj_library)
+    }
+
+    pub fn discover_product_for_coordinate_with_probe<F>(
+        inputs: &RuntimeRootInputs,
+        load_probe: F,
+    ) -> Self
+    where
+        F: FnMut(&Path, &NativeGisRuntimeIdentity) -> Result<(), String>,
+    {
+        let Some((runtime_root, _)) = inputs.discover_gis_product_roots_with_probe(load_probe)
+        else {
             return Self::unavailable();
         };
         Self::from_product_root_for_coordinate(runtime_root).unwrap_or_else(|_| Self::unavailable())
     }
 
     pub fn discover_product() -> Self {
-        let Some((runtime_root, vertical_grid_root)) = discovered_product_roots() else {
+        Self::discover_product_with(&RuntimeRootInputs::from_process())
+    }
+
+    pub fn discover_product_with(inputs: &RuntimeRootInputs) -> Self {
+        Self::discover_product_with_probe(inputs, probe_gis_runtime_libraries)
+    }
+
+    pub fn discover_product_with_probe<F>(inputs: &RuntimeRootInputs, load_probe: F) -> Self
+    where
+        F: FnMut(&Path, &NativeGisRuntimeIdentity) -> Result<(), String>,
+    {
+        let Some((runtime_root, vertical_grid_root)) =
+            inputs.discover_gis_product_roots_with_probe(load_probe)
+        else {
             return Self::unavailable();
         };
         Self::from_product_roots(runtime_root, vertical_grid_root)
@@ -939,6 +1117,10 @@ impl LazyNativeGisEngine {
 
     pub fn runtime_identity(&self) -> Option<&NativeGisRuntimeIdentity> {
         self.identity.as_ref()
+    }
+
+    pub fn vertical_grid_root(&self) -> Option<&Path> {
+        self.vertical_grid_root.as_deref()
     }
 
     fn engine(&self) -> Result<&NativeGisEngine, NativeGisError> {
@@ -975,12 +1157,18 @@ impl LazyNativeGisEngine {
     pub fn convert_dem(
         &self,
         input: impl AsRef<Path>,
-        ellipsoid_output: impl AsRef<Path>,
+        ellipsoid_output: Option<&Path>,
         sarscape_output: Option<&Path>,
         source_model: &str,
+        vertical_policy: DemVerticalPolicy,
     ) -> Result<Value, NativeGisError> {
-        self.engine()?
-            .convert_dem(input, ellipsoid_output, sarscape_output, source_model)
+        self.engine()?.convert_dem(
+            input,
+            ellipsoid_output,
+            sarscape_output,
+            source_model,
+            vertical_policy,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1031,6 +1219,16 @@ impl LazyNativeGisEngine {
 
     pub fn inspect_raster_source(&self, source: &str) -> Result<Value, NativeGisError> {
         self.engine()?.inspect_raster_source(source)
+    }
+
+    pub fn inspect_raster_file_handle(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        max_mem_bytes: u64,
+    ) -> Result<Value, NativeGisError> {
+        self.engine()?
+            .inspect_raster_file_handle(file, path, max_mem_bytes)
     }
 
     pub fn convert_coordinate(
@@ -1488,128 +1686,20 @@ pub fn default_user_runtime_root() -> std::path::PathBuf {
     base.join("EOStage")
 }
 
-fn discovered_product_roots() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let env_override = std::env::var_os("INSAR_GIS_RUNTIME_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
-    let executable_path = std::env::current_exe().ok();
-    let user_data_root = default_user_runtime_root();
-    discovered_product_roots_with_candidates(
-        env_override.as_deref(),
-        executable_path.as_deref(),
-        Some(&user_data_root),
-    )
-}
-
-fn push_unique_path(list: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
-    if !list.iter().any(|existing| existing == &path) {
-        list.push(path);
-    }
-}
-
+#[cfg(test)]
 fn discovered_product_roots_with_candidates(
     env_override: Option<&Path>,
     executable_path: Option<&Path>,
     user_data_root: Option<&Path>,
 ) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let mut gis_candidates: Vec<std::path::PathBuf> = Vec::new();
-    let mut grid_candidates: Vec<std::path::PathBuf> = Vec::new();
-
-    if let Some(env_path) = env_override {
-        if env_path.file_name() == Some(std::ffi::OsStr::new("gis")) {
-            push_unique_path(&mut gis_candidates, env_path.to_path_buf());
-            if let Some(parent) = env_path.parent() {
-                push_unique_path(&mut grid_candidates, parent.join("vertical-grids"));
-            }
-            push_unique_path(&mut grid_candidates, env_path.join("vertical-grids"));
-        } else {
-            push_unique_path(&mut gis_candidates, env_path.join("runtime/gis"));
-            push_unique_path(&mut gis_candidates, env_path.to_path_buf());
-            push_unique_path(
-                &mut grid_candidates,
-                env_path.join("runtime/vertical-grids"),
-            );
-            push_unique_path(
-                &mut grid_candidates,
-                env_path.join("runtime/gis/vertical-grids"),
-            );
-            push_unique_path(&mut grid_candidates, env_path.join("vertical-grids"));
-        }
+    RuntimeRootInputs {
+        env_override: env_override.map(Path::to_path_buf),
+        executable: executable_path.map(Path::to_path_buf),
+        current_dir: None,
+        user_root: user_data_root.map(Path::to_path_buf).unwrap_or_default(),
+        legacy_roots: Vec::new(),
     }
-
-    if let Some(exe_path) = executable_path {
-        if let Some((exe_gis, exe_grids)) = discovered_product_roots_for_executable(exe_path) {
-            push_unique_path(&mut gis_candidates, exe_gis);
-            push_unique_path(&mut grid_candidates, exe_grids);
-        }
-        if let Some(product_root) = exe_path.parent() {
-            push_unique_path(
-                &mut grid_candidates,
-                product_root.join("runtime/vertical-grids"),
-            );
-            push_unique_path(
-                &mut grid_candidates,
-                product_root.join("runtime/gis/vertical-grids"),
-            );
-            if product_root.file_name() == Some(std::ffi::OsStr::new("MacOS")) {
-                if let Some(contents) = product_root.parent() {
-                    push_unique_path(&mut gis_candidates, contents.join("Resources/runtime/gis"));
-                    push_unique_path(
-                        &mut grid_candidates,
-                        contents.join("Resources/runtime/vertical-grids"),
-                    );
-                    push_unique_path(
-                        &mut grid_candidates,
-                        contents.join("Resources/runtime/gis/vertical-grids"),
-                    );
-                }
-            }
-        }
-    }
-
-    if let Some(user_root) = user_data_root {
-        push_unique_path(&mut gis_candidates, user_root.join("runtime/gis"));
-        push_unique_path(
-            &mut grid_candidates,
-            user_root.join("runtime/vertical-grids"),
-        );
-        push_unique_path(
-            &mut grid_candidates,
-            user_root.join("runtime/gis/vertical-grids"),
-        );
-    }
-
-    if gis_candidates.is_empty() {
-        return None;
-    }
-
-    let selected_gis_root = gis_candidates
-        .iter()
-        .find(|dir| dir.join("manifest.json").is_file())
-        .cloned()
-        .unwrap_or_else(|| gis_candidates[0].clone());
-
-    let sibling_grid = selected_gis_root
-        .parent()
-        .map(|parent| parent.join("vertical-grids"));
-    let child_grid = selected_gis_root.join("vertical-grids");
-    let selected_grid_root = sibling_grid
-        .filter(|dir| dir.join("manifest.json").is_file())
-        .or_else(|| {
-            if child_grid.join("manifest.json").is_file() {
-                Some(child_grid)
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            grid_candidates
-                .into_iter()
-                .find(|dir| dir.join("manifest.json").is_file())
-        })
-        .unwrap_or_else(|| vertical_grid_root_for_runtime(&selected_gis_root));
-
-    Some((selected_gis_root, selected_grid_root))
+    .discover_gis_product_roots_with_probe(|_, _| Ok(()))
 }
 
 fn discovered_product_roots_for_executable(
@@ -1650,7 +1740,9 @@ fn vertical_grid_root_for_runtime(runtime_root: &Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::raster;
-    use super::{import_vector, LazyNativeGisEngine, NativeGisEngine, NativeGisErrorCode};
+    use super::{
+        import_vector, DemVerticalPolicy, LazyNativeGisEngine, NativeGisEngine, NativeGisErrorCode,
+    };
     use serde_json::json;
     use std::fs;
 
@@ -1940,6 +2032,254 @@ mod tests {
     }
 
     #[test]
+    fn kml_multi_geometry_polygon_collapses_consecutive_duplicates_and_normalizes_zero() {
+        let kml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <Placemark>
+      <name>QGIS Multi</name>
+      <MultiGeometry>
+        <Polygon>
+          <outerBoundaryIs>
+            <LinearRing>
+              <coordinates>
+                -0.0,30.0,0 0.0,30.0,0 1.0,30.0,0 1.0,30.0,0 1.0,31.0,0 0.0,30.0,0
+              </coordinates>
+            </LinearRing>
+          </outerBoundaryIs>
+        </Polygon>
+      </MultiGeometry>
+    </Placemark>
+  </Document>
+</kml>"#;
+        let preview = import_vector("qgis_multi.kml", kml, &[])
+            .expect("KML MultiGeometry Polygon with consecutive duplicates must import cleanly");
+        assert_eq!(preview["total_features"], 1);
+        assert_eq!(preview["features"][0]["name"], "QGIS Multi");
+        let ring = preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("outer ring");
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring[0], json!([0.0, 30.0]));
+        assert_eq!(ring[1], json!([1.0, 30.0]));
+        assert_eq!(ring[2], json!([1.0, 31.0]));
+        assert_eq!(ring[3], json!([0.0, 30.0]));
+        assert!(!ring[0][0].as_f64().unwrap().is_sign_negative());
+        assert!(!ring[3][0].as_f64().unwrap().is_sign_negative());
+    }
+
+    #[test]
+    fn kml_unclosed_triangle_auto_closes_and_kmz_wrapper_deduplicates_vertices() {
+        let kml = br#"<kml><Placemark><name>Tri</name><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 101,30 101,31</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#;
+        let preview = import_vector("unclosed_tri.kml", kml, &[])
+            .expect("unclosed 3-point KML triangle should auto-close");
+        let ring = preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("outer ring");
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.first(), ring.last());
+
+        let dup_kml = br#"<kml><Placemark><name>DupKmz</name><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 100,30 101,30 101,31 100,30</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#;
+        let kmz = stored_zip(b"doc.kml", dup_kml);
+        let kmz_preview =
+            import_vector("dup.kmz", &kmz, &[]).expect("KMZ wrapper must deduplicate vertices");
+        let kmz_ring = kmz_preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("kmz outer ring");
+        assert_eq!(kmz_ring.len(), 4);
+        assert_eq!(kmz_ring.first(), kmz_ring.last());
+    }
+
+    #[test]
+    fn kml_degenerate_rings_fail_closed_with_aoi_geometry_invalid() {
+        let cases = [
+            ("all_identical", "100,30 100,30 100,30 100,30"),
+            ("collapsed_two_unique", "100,30 101,30 101,30 100,30"),
+            ("unclosed_two_unique", "100,30 101,30"),
+            ("empty", ""),
+            ("nan", "NaN,30 101,30 101,31 100,30"),
+            ("inf", "inf,30 101,30 101,31 100,30"),
+            ("neg_inf", "100,-inf 101,30 101,31 100,30"),
+            ("malformed", "100,30 101,not_a_num 101,31 100,30"),
+            ("missing_y", "100 101,30 101,31 100,30"),
+        ];
+        for (label, coords) in cases {
+            let kml = format!(
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>{coords}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#
+            );
+            let error = import_vector(&format!("{label}.kml"), kml.as_bytes(), &[])
+                .expect_err(&format!("KML case {label} must fail closed"));
+            assert_eq!(
+                error.code(),
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "case {label} returned unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn geojson_and_shapefile_polygons_collapse_consecutive_duplicates_and_fail_closed() {
+        let geojson = json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": { "name": "DupGJ" },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [-0.0, 30.0],
+                        [0.0, 30.0],
+                        [1.0, 30.0],
+                        [1.0, 30.0],
+                        [1.0, 31.0],
+                        [-0.0, 30.0]
+                    ]]
+                }
+            }]
+        });
+        let preview = import_vector("dup.geojson", geojson.to_string().as_bytes(), &[])
+            .expect("GeoJSON with consecutive duplicates must import cleanly");
+        let ring = preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("GeoJSON ring");
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring[0], json!([0.0, 30.0]));
+        assert_eq!(ring[3], json!([0.0, 30.0]));
+        assert!(!ring[0][0].as_f64().unwrap().is_sign_negative());
+
+        let degenerate_gj = json!({
+            "type": "Polygon",
+            "coordinates": [[[100.0, 30.0], [100.0, 30.0], [101.0, 30.0], [100.0, 30.0]]]
+        });
+        let err = import_vector("degen.geojson", degenerate_gj.to_string().as_bytes(), &[])
+            .expect_err("GeoJSON collapsing below 4 vertices must fail closed");
+        assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+
+        // Build a Shapefile Polygon with consecutive duplicate vertex + -0.0.
+        let build_shp = |points: &[(f64, f64)]| -> Vec<u8> {
+            let mut content = Vec::new();
+            content.extend_from_slice(&5i32.to_le_bytes());
+            for value in [0.0f64, 30.0, 1.0, 31.0] {
+                content.extend_from_slice(&value.to_le_bytes());
+            }
+            content.extend_from_slice(&1i32.to_le_bytes());
+            content.extend_from_slice(&(points.len() as i32).to_le_bytes());
+            content.extend_from_slice(&0i32.to_le_bytes());
+            for (x, y) in points {
+                content.extend_from_slice(&x.to_le_bytes());
+                content.extend_from_slice(&y.to_le_bytes());
+            }
+            let total_bytes = 100 + 8 + content.len();
+            let mut shp = vec![0u8; 100];
+            shp[0..4].copy_from_slice(&9994i32.to_be_bytes());
+            shp[24..28].copy_from_slice(&((total_bytes / 2) as i32).to_be_bytes());
+            shp[32..36].copy_from_slice(&5i32.to_le_bytes());
+            shp[36..44].copy_from_slice(&0.0f64.to_le_bytes());
+            shp[44..52].copy_from_slice(&30.0f64.to_le_bytes());
+            shp[52..60].copy_from_slice(&1.0f64.to_le_bytes());
+            shp[60..68].copy_from_slice(&31.0f64.to_le_bytes());
+            shp.extend_from_slice(&1i32.to_be_bytes());
+            shp.extend_from_slice(&((content.len() / 2) as i32).to_be_bytes());
+            shp.extend_from_slice(&content);
+            shp
+        };
+        let dup_shp = build_shp(&[
+            (-0.0, 30.0),
+            (0.0, 30.0),
+            (1.0, 30.0),
+            (1.0, 30.0),
+            (1.0, 31.0),
+            (0.0, 30.0),
+        ]);
+        let shp_preview = import_vector("dup.shp", &dup_shp, &[])
+            .expect("Shapefile with consecutive duplicates must import cleanly");
+        let shp_ring = shp_preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("Shapefile ring");
+        assert_eq!(shp_ring.len(), 4);
+        assert_eq!(shp_ring[0], json!([0.0, 30.0]));
+        assert!(!shp_ring[0][0].as_f64().unwrap().is_sign_negative());
+
+        let degen_shp = build_shp(&[(0.0, 30.0), (0.0, 30.0), (1.0, 30.0), (0.0, 30.0)]);
+        let shp_err = import_vector("degen.shp", &degen_shp, &[])
+            .expect_err("Shapefile collapsing below 4 vertices must fail closed");
+        assert_eq!(shp_err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+    }
+
+    #[test]
+    fn kml_and_geojson_reject_malformed_extra_ordinates_and_empty_kml_boundaries() {
+        let bad_kml_ordinates = [
+            ("alpha_z", "100,30,abc 101,30,0 101,31,0 100,30,0"),
+            ("nan_z", "100,30,NaN 101,30,0 101,31,0 100,30,0"),
+            ("inf_z", "100,30,inf 101,30,0 101,31,0 100,30,0"),
+            ("trailing_comma", "100,30, 101,30,0 101,31,0 100,30,0"),
+        ];
+        for (label, coords) in bad_kml_ordinates {
+            let kml = format!(
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>{coords}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#
+            );
+            let err = import_vector(&format!("{label}.kml"), kml.as_bytes(), &[])
+                .expect_err(&format!("KML {label} must reject invalid extra ordinate"));
+            assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+        }
+
+        let empty_boundary_kmls = [
+            (
+                "self_closing_outer_coords",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates/></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "self_closing_inner_coords",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 102,30 102,32 100,32 100,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing><coordinates/></LinearRing></innerBoundaryIs></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "empty_inner_ring",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 102,30 102,32 100,32 100,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing/></innerBoundaryIs></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "self_closing_inner_boundary",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 102,30 102,32 100,32 100,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs/></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "self_closing_outer_boundary",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs/></Polygon></Placemark></kml>"#,
+            ),
+        ];
+        for (label, kml) in empty_boundary_kmls {
+            let err = import_vector(&format!("{label}.kml"), kml.as_bytes(), &[])
+                .expect_err(&format!("KML {label} must fail closed on empty boundary"));
+            assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+        }
+
+        let bad_geojson_ordinates = [
+            json!({"type":"Polygon","coordinates":[[[100.0,30.0,"bad"],[101.0,30.0,0.0],[101.0,31.0,0.0],[100.0,30.0,0.0]]]}),
+            json!({"type":"Polygon","coordinates":[[[100.0,30.0,null],[101.0,30.0,0.0],[101.0,31.0,0.0],[100.0,30.0,0.0]]]}),
+            json!({"type":"Polygon","coordinates":[[[100.0,30.0,true],[101.0,30.0,0.0],[101.0,31.0,0.0],[100.0,30.0,0.0]]]}),
+        ];
+        for (idx, gj) in bad_geojson_ordinates.iter().enumerate() {
+            let err = import_vector(
+                &format!("bad_z_{idx}.geojson"),
+                gj.to_string().as_bytes(),
+                &[],
+            )
+            .expect_err("GeoJSON with malformed extra ordinate must fail closed");
+            assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+        }
+
+        let valid_3d_gj = json!({
+            "type": "Polygon",
+            "coordinates": [[[100.0, 30.0, -0.0], [101.0, 30.0, 12.5], [101.0, 31.0, 12.5], [100.0, 30.0, 0.0]]]
+        });
+        let preview = import_vector("valid_3d.geojson", valid_3d_gj.to_string().as_bytes(), &[])
+            .expect("valid finite 3D GeoJSON ordinates must pass");
+        let z0 = preview["geojson"]["features"][0]["geometry"]["coordinates"][0][0][2]
+            .as_f64()
+            .expect("z ordinate preserved");
+        assert_eq!(z0, 0.0);
+        assert!(!z0.is_sign_negative());
+    }
+
+    #[test]
     #[ignore = "requires optional native GIS runtime and INSAR_NATIVE_GIS_* fixture inputs"]
     fn configured_product_runtime_inspects_a_bounded_dem_without_system_search() {
         let root = std::env::var("INSAR_NATIVE_GIS_RUNTIME_ROOT")
@@ -1979,7 +2319,13 @@ mod tests {
         let ellipsoid = output_root.join("native_ellipsoid.tif");
         let sarscape = output_root.join("native_dem");
         let result = engine
-            .convert_dem(&dem, &ellipsoid, Some(&sarscape), "EGM96")
+            .convert_dem(
+                &dem,
+                Some(&ellipsoid),
+                Some(&sarscape),
+                "EGM96",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect("bounded native DEM conversion");
         assert_eq!(result["ok"], true);
         assert_eq!(result["executed"], true);
@@ -2009,7 +2355,13 @@ mod tests {
         std::fs::create_dir_all(&output_root).expect("native EGM2008 output directory");
         let ellipsoid = output_root.join("native_egm2008_ellipsoid.tif");
         let result = engine
-            .convert_dem(&dem, &ellipsoid, None, "EGM2008")
+            .convert_dem(
+                &dem,
+                Some(&ellipsoid),
+                None,
+                "EGM2008",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect("bounded native EGM2008 conversion");
         assert_eq!(result["ok"], true);
         assert_eq!(result["source_vertical_datum"], "EGM2008");
@@ -2047,7 +2399,13 @@ mod tests {
         let ellipsoid = output_root.join("point_ellipsoid.tif");
         let sarscape = output_root.join("point_dem");
         engine
-            .convert_dem(&dem, &ellipsoid, Some(&sarscape), "EGM2008")
+            .convert_dem(
+                &dem,
+                Some(&ellipsoid),
+                Some(&sarscape),
+                "EGM2008",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect("Point DEM EGM2008 conversion");
         let output_preview = engine
             .inspect_dem(&ellipsoid)
@@ -2086,7 +2444,13 @@ mod tests {
         std::fs::create_dir_all(&output_root).expect("native nodata output directory");
         let ellipsoid = output_root.join("native_nodata_ellipsoid.tif");
         engine
-            .convert_dem(&nodata_dem, &ellipsoid, None, "EGM96")
+            .convert_dem(
+                &nodata_dem,
+                Some(&ellipsoid),
+                None,
+                "EGM96",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect("native nodata conversion");
         let output_preview = engine
             .inspect_dem(&ellipsoid)
@@ -2168,7 +2532,13 @@ mod tests {
     #[test]
     fn unavailable_native_engine_fails_closed_without_a_worker_fallback() {
         let error = NativeGisEngine::unavailable()
-            .convert_dem("missing.tif", "out.tif", None, "EGM2008")
+            .convert_dem(
+                "missing.tif",
+                Some(std::path::Path::new("out.tif")),
+                None,
+                "EGM2008",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect_err("native DEM execution must not fall back to a Worker");
         assert_eq!(error.code(), NativeGisErrorCode::GisEngineUnavailable);
     }
@@ -2237,11 +2607,91 @@ mod tests {
 
     #[test]
     fn product_discovery_supports_user_root_fallback_and_cross_dir_vertical_grids() {
+        use sha2::{Digest, Sha256};
+
         let root = std::env::temp_dir().join(format!(
             "insar-studio-cross-dir-discovery-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
+
+        let write_valid_gis = |product: &std::path::Path| {
+            let gis = product.join("runtime/gis");
+            fs::create_dir_all(gis.join("bin")).unwrap();
+            fs::create_dir_all(gis.join("share/proj")).unwrap();
+            fs::create_dir_all(gis.join("share/gdal")).unwrap();
+            let gdal = b"TEST_GDAL_LIB";
+            let proj = b"TEST_PROJ_LIB";
+            let proj_db = b"SQLite format 3\0PROJ_DB";
+            let pcs = b"PCS_CSV";
+            fs::write(gis.join("bin/libgdal.bin"), gdal).unwrap();
+            fs::write(gis.join("bin/libproj.bin"), proj).unwrap();
+            fs::write(gis.join("share/proj/proj.db"), proj_db).unwrap();
+            fs::write(gis.join("share/gdal/pcs.csv"), pcs).unwrap();
+            let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+            let runtime_id = format!(
+                "insar-gis-runtime-1.0.0-{}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            fs::write(
+                gis.join("manifest.json"),
+                serde_json::to_vec(&json!({
+                    "schema_version": 1,
+                    "runtime_id": runtime_id,
+                    "gdal_version": "3.10.0",
+                    "proj_version": "9.5.0",
+                    "gdal_library": "bin/libgdal.bin",
+                    "proj_library": "bin/libproj.bin",
+                    "gdal_data_dir": "share/gdal",
+                    "proj_data_dir": "share/proj",
+                    "drivers": ["GTiff", "ENVI"],
+                    "proj_network": "disabled",
+                    "files": [
+                        { "relative_path": "bin/libgdal.bin", "bytes": gdal.len(), "sha256": sha(gdal) },
+                        { "relative_path": "bin/libproj.bin", "bytes": proj.len(), "sha256": sha(proj) },
+                        { "relative_path": "share/proj/proj.db", "bytes": proj_db.len(), "sha256": sha(proj_db) },
+                        { "relative_path": "share/gdal/pcs.csv", "bytes": pcs.len(), "sha256": sha(pcs) }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        let write_valid_grids = |product: &std::path::Path| {
+            let vg = product.join("runtime/vertical-grids");
+            fs::create_dir_all(vg.join("egm96")).unwrap();
+            let tif = b"II\x2a\x00\x08\x00\x00\x00EGM96_TEST_GRID";
+            fs::write(vg.join("egm96/us_nga_egm96_15.tif"), tif).unwrap();
+            let sha = format!("{:x}", Sha256::digest(tif));
+            fs::write(
+                vg.join("manifest.json"),
+                serde_json::to_vec(&json!([{
+                    "grid_id": "us_nga_egm96_15",
+                    "model": "EGM96",
+                    "vertical_crs": "EPSG:5773",
+                    "target_vertical_crs": "EPSG:5773",
+                    "source_horizontal_crs": "EPSG:4326",
+                    "source_vertical_crs": "EPSG:4979",
+                    "target_horizontal_crs": "EPSG:4326",
+                    "direction": "bidirectional",
+                    "filename": "egm96/us_nga_egm96_15.tif",
+                    "version": "1.0.0",
+                    "source": "test-fixture",
+                    "sha256": sha,
+                    "expected_bytes": tif.len() as u64,
+                    "coverage": "global",
+                    "resolution": "15m",
+                    "license": "Public Domain",
+                    "bundled": true,
+                    "production_admitted": true,
+                    "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM96"]
+                }]))
+                .unwrap(),
+            )
+            .unwrap();
+        };
 
         let exe_dir = root.join("readonly_app");
         let exe_path = exe_dir.join("EOStage.exe");
@@ -2249,14 +2699,8 @@ mod tests {
         let env_root = root.join("env_override");
         fs::create_dir_all(&exe_dir).unwrap();
         fs::write(&exe_path, b"").unwrap();
-        fs::create_dir_all(user_root.join("runtime/gis")).unwrap();
-        fs::write(user_root.join("runtime/gis/manifest.json"), b"{}").unwrap();
-        fs::create_dir_all(user_root.join("runtime/vertical-grids")).unwrap();
-        fs::write(
-            user_root.join("runtime/vertical-grids/manifest.json"),
-            b"[]",
-        )
-        .unwrap();
+        write_valid_gis(&user_root);
+        write_valid_grids(&user_root);
 
         // 1. Exe dir has no runtime/gis -> falls back cleanly to user_root/runtime/gis
         let (gis_1, grid_1) = super::discovered_product_roots_with_candidates(
@@ -2269,8 +2713,7 @@ mod tests {
         assert_eq!(grid_1, user_root.join("runtime/vertical-grids"));
 
         // 2. Exe dir has runtime/gis ONLY, user_root has vertical-grids ONLY -> resolves cross-directory!
-        fs::create_dir_all(exe_dir.join("runtime/gis")).unwrap();
-        fs::write(exe_dir.join("runtime/gis/manifest.json"), b"{}").unwrap();
+        write_valid_gis(&exe_dir);
         let (gis_2, grid_2) = super::discovered_product_roots_with_candidates(
             None,
             Some(&exe_path),
@@ -2281,10 +2724,8 @@ mod tests {
         assert_eq!(grid_2, user_root.join("runtime/vertical-grids"));
 
         // 3. INSAR_GIS_RUNTIME_ROOT override preserves highest priority when present
-        fs::create_dir_all(env_root.join("runtime/gis")).unwrap();
-        fs::write(env_root.join("runtime/gis/manifest.json"), b"{}").unwrap();
-        fs::create_dir_all(env_root.join("runtime/vertical-grids")).unwrap();
-        fs::write(env_root.join("runtime/vertical-grids/manifest.json"), b"[]").unwrap();
+        write_valid_gis(&env_root);
+        write_valid_grids(&env_root);
         let (gis_3, grid_3) = super::discovered_product_roots_with_candidates(
             Some(&env_root),
             Some(&exe_path),

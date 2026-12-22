@@ -40,24 +40,12 @@ export function companionStatusSummaryZh(companions: ApplicationTask[]): string 
   return t("downloads.artifacts.companionPending");
 }
 
-/** 分组只使用 S4 投影身份；筛选和队列/历史分区在调用前完成。 */
+/** Every task (including companion precise orbit tasks) renders as its own independent top-level card. */
 export function groupOrbitCompanionTasks(tasks: ApplicationTask[]): OrbitTaskGroup[] {
-  const rows: OrbitTaskGroup[] = [];
-  const byTaskId = new Map<string, OrbitTaskGroup>();
-  for (const task of tasks) {
-    if (task.auxiliary_kind === ORBIT_AUXILIARY_KIND && task.source_task_id) continue;
-    const row = { task, companions: [] };
-    rows.push(row);
-    byTaskId.set(task.task_id, row);
-  }
-  for (const task of tasks) {
-    if (task.auxiliary_kind !== ORBIT_AUXILIARY_KIND || !task.source_task_id) continue;
-    const source = byTaskId.get(task.source_task_id);
-    if (source) source.companions.push(task);
-    else rows.push({ task, companions: [] });
-  }
-  return rows;
+  return tasks.map((task) => ({ task, companions: [] }));
 }
+
+export { isOrbitTaskRecord } from "./orbitTask.ts";
 
 export function isOrbitCompanion(task: ApplicationTask): boolean {
   return task.auxiliary_kind === ORBIT_AUXILIARY_KIND && Boolean(task.source_task_id?.trim());
@@ -151,10 +139,14 @@ export function isOrbitPublicationLate(recheck: OrbitRecheckInfo | null | undefi
   return Number.isFinite(deadline) && now >= deadline - 35 * 24 * 60 * 60 * 1000;
 }
 
+export function orbitFileName(item: TaskSceneItem): string | null {
+  return extractEofFileName(item.destination) ?? extractEofFileName(item.orbit_recheck?.expected_file_name);
+}
+
 export function orbitFileInfoLines(item: TaskSceneItem): string[] {
   const recheck = isPoeorb(item) ? item.orbit_recheck : null;
-  const fileName = recheck?.expected_file_name?.trim() || extractEofFileName(item.destination);
-  const lines = fileName ? [fileName] : [item.scene_id, t("downloads.orbit.fileNameAfterRelease")];
+  const fileName = orbitFileName(item);
+  const lines = fileName ? [fileName] : [item.scene_id.split("::ASSET::")[0], t("downloads.orbit.fileNameAfterRelease")];
   if (recheck?.state === "exhausted") {
     lines.push(t("downloads.orbit.exhausted"));
   } else if (item.status === "failed" && item.failure) {

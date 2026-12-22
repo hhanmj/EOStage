@@ -25,6 +25,8 @@ import {
   saveAoiBookmark,
   removeAoiBookmark,
   clearAoiBookmarks,
+  areAoiGeometriesEquivalent,
+  buildMergeFeatureCollection,
   mergeAoiRegions,
 } from "../../lib/aoiBookmarksAndMerge.ts";
 import {
@@ -90,7 +92,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.ok(SETTINGS_CATEGORIES.some((c) => c.key === "usage_stats" && c.group === "data"));
   });
 
-  await suite.test("1.2 PerformanceOnlyPrefs 与 WorkStepsPrefs 支持互不干扰的独立读写与订阅", () => {
+  await suite.test("1.2 PerformanceOnlyPrefs 与 WorkStepsPrefs 支持互不干扰的独立读写与订阅（含历史 all 自动迁移为单树 final_only）", () => {
     setPerformanceOnlyPrefs({ hudMode: "minimal" });
     setWorkStepsPrefs({
       stepDetailMode: "concise",
@@ -102,7 +104,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.deepEqual(getWorkStepsPrefs(), {
       stepDetailMode: "concise",
       collapseTiming: "completion",
-      foldedReplies: "all",
+      foldedReplies: "final_only",
     });
 
     let workStepsNotifyCount = 0;
@@ -209,14 +211,14 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
         isWorkStepsCollapsed: true,
         hasLaterAssistantReplyInTurn: true,
       }),
-      false
+      true
     );
   });
 
   await suite.test(
-    "1.2c 中间过渡回复折入时间线策略 (shouldFoldIntermediateReplyToTrace)",
+    "1.2c 中间过渡回复折入单树策略 (shouldFoldIntermediateReplyToTrace)",
     () => {
-      // 默认「仅最终回答」(final_only)：非最终助手正文 + 存在工作步骤 → 折入时间线（不再孤立成气泡）
+      // 只要存在工作步骤 (hasProcessItem=true)，非最终助手正文一律严格折入 <TurnWorkProcessTree>
       assert.equal(
         shouldFoldIntermediateReplyToTrace({
           role: "assistant",
@@ -226,7 +228,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
         }),
         true
       );
-      // 用户显式选择「全部回复」(all)：不折入，仍逐条展示中间回复（设置真实生效）
+      // 即使历史遗留传入 "all"，也必须严格归入单树，禁止逃逸到外层平铺
       assert.equal(
         shouldFoldIntermediateReplyToTrace({
           role: "assistant",
@@ -234,7 +236,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
           hasProcessItem: true,
           foldedReplies: "all",
         }),
-        false
+        true
       );
       // 单步纯文本：无工作步骤，不折入
       assert.equal(
@@ -741,6 +743,55 @@ test("2. 行政区境内外权威源判定、范围收藏夹与多区域一键�
     });
     assert.equal(merged.geometry.type, "MultiPolygon");
     assert.equal((merged.geometry.coordinates as unknown[]).length, 2);
+
+    const fc = buildMergeFeatureCollection([
+      {
+        id: "p1",
+        label: "六安市",
+        bbox: { west: 116.0, south: 31.0, east: 117.0, north: 32.0 },
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[116.0, 31.0], [117.0, 31.0], [117.0, 32.0], [116.0, 32.0]]],
+        },
+      },
+      {
+        id: "p2",
+        label: "合肥市",
+        bbox: { west: 117.0, south: 31.0, east: 118.0, north: 32.0 },
+        geometry: {
+          type: "MultiPolygon",
+          coordinates: [[[[117.0, 31.0], [118.0, 31.0], [118.0, 32.0], [117.0, 32.0], [117.0, 31.0]]]],
+        },
+      },
+    ]);
+    assert.ok(fc);
+    assert.equal(fc.type, "FeatureCollection");
+    const features = fc.features as Array<{ type: string; geometry: { type: string; coordinates: number[][][] } }>;
+    assert.equal(features.length, 2);
+    assert.deepEqual(features[0].geometry.coordinates[0][0], features[0].geometry.coordinates[0][4]);
+
+    // areAoiGeometriesEquivalent distinguishes distinct polygons with identical bbox
+    const upperLeftTriangle = {
+      type: "Polygon",
+      coordinates: [[[0, 0], [0, 1], [1, 1], [0, 0]]],
+    };
+    const lowerRightTriangle = {
+      type: "Polygon",
+      coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]],
+    };
+    assert.equal(
+      areAoiGeometriesEquivalent(upperLeftTriangle, lowerRightTriangle),
+      false,
+    );
+    // Equivalent Polygon vs reversed-winding 1-polygon MultiPolygon returns true regardless of caller bbox metadata
+    const multiUpperLeftReversed = {
+      type: "MultiPolygon",
+      coordinates: [[[[0, 0], [1, 1], [0, 1], [0, 0]]]],
+    };
+    assert.equal(
+      areAoiGeometriesEquivalent(upperLeftTriangle, multiUpperLeftReversed),
+      true,
+    );
   });
 });
 
@@ -819,15 +870,15 @@ test("4. EOStage 四大核心能力：P1 工具上下文代理、P2 OAuth PKCE �
   await suite.test("4.1 P1: 500+ 工具防爆上下文与按需发现代理 (Fast/Full 模式 + 4 元工具 Broker)", () => {
     const fullTools = getToolsForContext(REGISTERED_AGENT_TOOLS, "full");
     const fastTools = getToolsForContext(REGISTERED_AGENT_TOOLS, "fast");
-    assert.equal(fullTools.length, 20);
-    assert.equal(fastTools.length, 15);
+    assert.equal(fullTools.length, 24);
+    assert.equal(fastTools.length, 16);
     assert.equal(
       fastTools.every((t) => t.effect === "read" && t.confirmation === "none"),
       true
     );
 
     const catalog = summarizeToolCatalog(REGISTERED_AGENT_TOOLS);
-    assert.equal(catalog.totalCount, 20);
+    assert.equal(catalog.totalCount, 24);
     assert.ok(catalog.catalogLines.every((line) => line.summary_line.length <= 160));
 
     const matched = searchRegisteredTools("create_task", { contextMode: "full" });
@@ -837,15 +888,16 @@ test("4. EOStage 四大核心能力：P1 工具上下文代理、P2 OAuth PKCE �
     assert.equal(getRegisteredToolInfo("working_aoi_set")?.target_command, "application_set_working_aoi");
     assert.equal(getRegisteredToolInfo("non_existent_tool"), null);
 
-    // Fast 模式下未超出 eagerLimit 时，仍相对全量 20 工具 Schema 节省 >20% Token
+    // Fast 模式下未超出 eagerLimit 时，仍相对全量 24 工具 Schema 节省 >20% Token
     const fastBroker = buildBrokeredAgentTools(REGISTERED_AGENT_TOOLS, {
       contextMode: "fast",
       eagerLimit: 15,
     });
-    assert.equal(fastBroker.brokerActive, false);
+    // 24 个注册工具超出 fast 模式 15 个的 eager 预算，Broker 按设计激活。
+    assert.equal(fastBroker.brokerActive, true);
     assert.ok(
       fastBroker.savedTokensPct >= 20,
-      `Fast 模式相对于全量 20 工具应反映真实节省比例 (>20%)，实际 ${fastBroker.savedTokensPct}%`
+      `Fast 模式相对于全量 24 工具应反映真实节省比例 (>20%)，实际 ${fastBroker.savedTokensPct}%`
     );
 
     // 500+ 扩展工具压测（simulatedExtensionToolCount 与真实 500 项数组双重验证）
@@ -856,7 +908,7 @@ test("4. EOStage 四大核心能力：P1 工具上下文代理、P2 OAuth PKCE �
       simulatedExtensionToolCount: 500,
     });
     assert.equal(broker500.brokerActive, true);
-    assert.equal(broker500.totalAvailableTools, 520);
+    assert.equal(broker500.totalAvailableTools, 524);
     assert.equal(broker500.metaTools.length, 4);
     assert.ok(broker500.eagerSchemaTools.some((t) => t.tool_id === "search_start"));
     assert.ok(broker500.savedTokensPct > 90, `预期节省 >90%，实际 ${broker500.savedTokensPct}%`);

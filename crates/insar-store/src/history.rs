@@ -64,6 +64,119 @@ fn transfer_active_millis(connection: &Connection, task_id: &str) -> Result<u64,
         .map_err(|_| StoreError::invalid("task transfer active milliseconds are negative"))
 }
 
+fn civil_epoch_seconds(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Option<i64> {
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+
+    // Howard Hinnant's civil-date conversion, with Euclidean division for year 0000.
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let epoch_days = era * 146_097 + day_of_era - 719_468;
+    epoch_days
+        .checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)
+}
+
+/// Parses an RFC 3339 timestamp with full nanosecond precision and UTC offset
+/// conversion (`Z`, `z`, `+HH:MM`, `-HH:MM`), failing closed on invalid forms.
+pub(crate) fn parse_rfc3339_utc_nanos(value: &str) -> Option<(i64, u32)> {
+    if value.len() < 20 || !value.is_ascii() {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't'))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let number = |start: usize, end: usize| value.get(start..end)?.parse::<i64>().ok();
+    let year = number(0, 4)?;
+    let month = number(5, 7)?;
+    let day = number(8, 10)?;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    let local_epoch_secs = civil_epoch_seconds(year, month, day, hour, minute, second)?;
+
+    let rest = value.get(19..)?;
+    let (fraction, offset_str) = if let Some(after_dot) = rest.strip_prefix('.') {
+        let digit_count = after_dot
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digit_count == 0 {
+            return None;
+        }
+        (&after_dot[..digit_count], &after_dot[digit_count..])
+    } else {
+        ("", rest)
+    };
+
+    let nanos = if fraction.is_empty() {
+        0
+    } else {
+        let mut nano_buf = fraction.chars().take(9).collect::<String>();
+        while nano_buf.len() < 9 {
+            nano_buf.push('0');
+        }
+        nano_buf.parse::<u32>().ok()?
+    };
+
+    let offset_secs: i64 = match offset_str {
+        "Z" | "z" => 0,
+        _ => {
+            if offset_str.len() != 6 {
+                return None;
+            }
+            let sign = match offset_str.as_bytes().first() {
+                Some(b'+') => 1i64,
+                Some(b'-') => -1i64,
+                _ => return None,
+            };
+            if offset_str.as_bytes().get(3) != Some(&b':') {
+                return None;
+            }
+            let off_hours = offset_str.get(1..3)?.parse::<i64>().ok()?;
+            let off_mins = offset_str.get(4..6)?.parse::<i64>().ok()?;
+            if !(0..=23).contains(&off_hours) || !(0..=59).contains(&off_mins) {
+                return None;
+            }
+            sign * (off_hours * 3_600 + off_mins * 60)
+        }
+    };
+
+    let utc_epoch_secs = local_epoch_secs.checked_sub(offset_secs)?;
+    Some((utc_epoch_secs, nanos))
+}
+
 pub(crate) fn canonical_archive_timestamp(value: &str) -> Option<(String, i64)> {
     if value.len() < 20 || value.len() > 30 || !value.is_ascii() || !value.ends_with('Z') {
         return None;
@@ -84,20 +197,7 @@ pub(crate) fn canonical_archive_timestamp(value: &str) -> Option<(String, i64)> 
     let hour = number(11, 13)?;
     let minute = number(14, 16)?;
     let second = number(17, 19)?;
-    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if day < 1 || day > max_day {
-        return None;
-    }
+    let epoch_secs = civil_epoch_seconds(year, month, day, hour, minute, second)?;
     let fractional = value.get(19..value.len() - 1)?;
     let milliseconds = if fractional.is_empty() {
         0
@@ -116,20 +216,7 @@ pub(crate) fn canonical_archive_timestamp(value: &str) -> Option<(String, i64)> 
         millis.parse::<i64>().ok()?
     };
 
-    // Howard Hinnant's civil-date conversion, with Euclidean division for year 0000.
-    let adjusted_year = year - i64::from(month <= 2);
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let adjusted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let epoch_days = era * 146_097 + day_of_era - 719_468;
-    let epoch_ms = epoch_days
-        .checked_mul(86_400_000)?
-        .checked_add(hour.checked_mul(3_600_000)?)?
-        .checked_add(minute.checked_mul(60_000)?)?
-        .checked_add(second.checked_mul(1_000)?)?
-        .checked_add(milliseconds)?;
+    let epoch_ms = epoch_secs.checked_mul(1_000)?.checked_add(milliseconds)?;
     let canonical = if milliseconds == 0 {
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
     } else {
@@ -319,11 +406,70 @@ fn insert_history_summary(
         [],
         |row| row.get(0),
     )?;
+    let has_card_summary_json: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_history_summary') WHERE name='card_summary_json')",
+        [],
+        |row| row.get(0),
+    )?;
     let has_dataset_id: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_history_summary') WHERE name='dataset_id')",
         [],
         |row| row.get(0),
     )?;
+    if has_card_summary_json && has_dataset_id {
+        let card_summary_json = summary
+            .card_summary
+            .as_ref()
+            .map(crate::serialize_card_summary_json)
+            .transpose()?;
+        connection.execute(
+            "INSERT INTO task_history_summary(
+                task_id, archived_at, archived_at_epoch_ms, batch_id, provider_id, created_at,
+                output_root, layout, status, revision, updated_at, selected_count, checked_count,
+                active_count, paused_count, queued_count, completed_count, failed_count,
+                skipped_count, cancelled_count, operation_id, operation_kind, operation_phase,
+                operation_region_id, approved_worker_operation, transfer_active_millis, dataset_id,
+                card_summary_json
+             ) VALUES (
+                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
+                ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28
+             )",
+            params![
+                summary.task_id,
+                prepared.archived_at,
+                prepared.archived_at_epoch_ms,
+                summary.batch_id,
+                summary.provider_id,
+                summary.created_at,
+                prepared.output_root,
+                layout_name(&summary.layout),
+                lifecycle_status_name(&summary.status),
+                i64::try_from(summary.revision)
+                    .map_err(|_| StoreError::invalid("task history revision overflow"))?,
+                summary.updated_at,
+                prepared.counts[0],
+                prepared.counts[1],
+                prepared.counts[2],
+                prepared.counts[3],
+                prepared.counts[4],
+                prepared.counts[5],
+                prepared.counts[6],
+                prepared.counts[7],
+                prepared.counts[8],
+                operation.map(|value| value.operation_id.as_str()),
+                operation.map(|value| value.kind.as_str()),
+                operation.map(|value| value.phase.as_str()),
+                operation.map(|value| value.region_id.as_str()),
+                operation.map(|value| value.approved_worker_operation.as_str()),
+                i64::try_from(summary.transfer_active_millis).map_err(|_| {
+                    StoreError::invalid("task history transfer active milliseconds overflow")
+                })?,
+                summary.dataset_id.as_deref(),
+                card_summary_json,
+            ],
+        )?;
+        return Ok(());
+    }
     if has_dataset_id {
         connection.execute(
             "INSERT INTO task_history_summary(
@@ -663,12 +809,22 @@ impl TaskStore {
              VALUES (?1, ?2, ?3, ?4)",
             params![request.task_id, canonical_archived_at, layout, record_json],
         )?;
+        if let Some(refreshed) = crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &request.task_id,
+            summary.dataset_id.as_deref(),
+            summary.task_type.as_deref(),
+        )? {
+            summary.card_summary = Some(refreshed);
+        }
         let prepared = prepare_history_summary(&summary, &canonical_archived_at)?;
         insert_history_summary(&transaction, &summary, &prepared)?;
         if let Some(authority) = prepare_dem_source_authority(&task)? {
             insert_dem_source_authority(&transaction, &request.task_id, &authority)?;
         }
+        clear_task_pin_in_transaction(&transaction, &request.task_id)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(StoredHistory {
             archived_at: canonical_archived_at,
             task,
@@ -689,6 +845,10 @@ impl TaskStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::gacos_submission::ensure_no_active_gacos_submission(&transaction, &request.task_id)?;
+        crate::repository::nisar_archived_recovery::ensure_no_active_nisar_archived_recovery_dependent(
+            &transaction,
+            &request.task_id,
+        )?;
         let existing_tombstone = transaction
             .query_row(
                 "SELECT deleted_at FROM task_tombstones WHERE task_id = ?1",
@@ -746,6 +906,7 @@ impl TaskStore {
             )?;
         }
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(())
     }
 
@@ -852,17 +1013,26 @@ impl TaskStore {
              ) STRICT;",
         )?;
         if pinned {
-            let exists: bool = transaction.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM task_snapshots s
+            let status: Option<String> = transaction
+                .query_row(
+                    "SELECT r.status
+                     FROM task_snapshots s
+                     JOIN task_runtime r ON r.task_id = s.task_id
                      LEFT JOIN task_tombstones d ON d.task_id = s.task_id
-                     WHERE s.task_id = ?1 AND d.task_id IS NULL
-                 )",
-                [task_id],
-                |row| row.get(0),
-            )?;
-            if !exists {
+                     LEFT JOIN task_history h ON h.task_id = s.task_id
+                     WHERE s.task_id = ?1 AND d.task_id IS NULL AND h.task_id IS NULL",
+                    [task_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(status) = status else {
                 return Err(StoreError::NotFound);
+            };
+            if !matches!(status.as_str(), "queued" | "running" | "paused") {
+                transaction.execute("DELETE FROM task_pins WHERE task_id = ?1", [task_id])?;
+                return Err(StoreError::invalid(
+                    "only active queued, running, or paused tasks can be pinned",
+                ));
             }
             transaction.execute(
                 "INSERT INTO task_pins(task_id, pinned_at) VALUES (?1, ?2)
@@ -936,6 +1106,33 @@ impl TaskStore {
     }
 }
 
+pub(crate) fn clear_task_pin_in_transaction(
+    connection: &Connection,
+    task_id: &str,
+) -> Result<(), StoreError> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'task_pins')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    connection.execute("DELETE FROM task_pins WHERE task_id = ?1", [task_id])?;
+    Ok(())
+}
+
+pub(crate) fn clear_task_pin_if_terminal_in_transaction(
+    connection: &Connection,
+    task_id: &str,
+    status: &TaskLifecycleStatus,
+) -> Result<(), StoreError> {
+    if is_terminal(status) {
+        clear_task_pin_in_transaction(connection, task_id)?;
+    }
+    Ok(())
+}
+
 fn list_pinned_ids_tx(connection: &Connection) -> Result<Vec<String>, StoreError> {
     let exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'task_pins')",
@@ -947,8 +1144,12 @@ fn list_pinned_ids_tx(connection: &Connection) -> Result<Vec<String>, StoreError
     }
     let mut statement = connection.prepare(
         "SELECT p.task_id FROM task_pins p
+         JOIN task_runtime r ON r.task_id = p.task_id
          LEFT JOIN task_tombstones d ON d.task_id = p.task_id
+         LEFT JOIN task_history h ON h.task_id = p.task_id
          WHERE d.task_id IS NULL
+           AND h.task_id IS NULL
+           AND r.status IN ('queued', 'running', 'paused')
          ORDER BY p.pinned_at DESC, p.task_id ASC",
     )?;
     let rows = statement
@@ -1006,5 +1207,44 @@ fn layout_name(layout: &DownloadLayout) -> &'static str {
         DownloadLayout::Sentinel1Slc => "sentinel1_slc",
         DownloadLayout::SentinelOrbitAuxPoeorb => "sentinel_orbit_aux_poeorb",
         DownloadLayout::SarDatasetProcessing => "sar_dataset_processing",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_rfc3339_utc_nanos;
+
+    #[test]
+    fn parse_rfc3339_utc_nanos_handles_subsec_offsets_and_rejects_malformed() {
+        let base = parse_rfc3339_utc_nanos("2026-12-18T08:00:00Z").unwrap();
+        let nano_0 = parse_rfc3339_utc_nanos("2026-12-18T08:00:00.000100000Z").unwrap();
+        let nano_1 = parse_rfc3339_utc_nanos("2026-12-18T08:00:00.000100001Z").unwrap();
+        assert_eq!(base.1, 0);
+        assert_eq!(nano_0.0, base.0);
+        assert_eq!(nano_0.1, 100_000);
+        assert_eq!(nano_1.1, 100_001);
+        assert!(nano_1 > nano_0);
+
+        let plus_eight = parse_rfc3339_utc_nanos("2026-12-18t16:00:00.000100001+08:00").unwrap();
+        assert_eq!(plus_eight, nano_1);
+
+        let minus_five = parse_rfc3339_utc_nanos("2026-12-18T03:00:00-05:00").unwrap();
+        assert_eq!(minus_five, base);
+
+        let over_nine_digits =
+            parse_rfc3339_utc_nanos("2026-12-18T08:00:00.123456789999z").unwrap();
+        assert_eq!(over_nine_digits, (base.0, 123_456_789));
+
+        for invalid in [
+            "",
+            "2026-12-18T08:00:00",
+            "2026-12-18T08:00:00.Z",
+            "2026-12-18T08:00:00+24:00",
+            "2026-12-18T08:00:00+08:60",
+            "2026-02-29T08:00:00Z",
+            "not-a-timestamp",
+        ] {
+            assert_eq!(parse_rfc3339_utc_nanos(invalid), None, "{invalid}");
+        }
     }
 }

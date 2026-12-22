@@ -19,7 +19,10 @@ import {
   CalendarDays,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { Checkbox } from "@/components/ui/checkbox";
+import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import { useI18n } from "@/i18n";
+import { StableButtonLabel } from "@/components/ui/button";
 import { TIANDITU_TOKEN_CONSOLE_URL } from "@/lib/mapRuntimeCredentials";
 import {
   detectMissingComponentsFromError,
@@ -40,6 +43,8 @@ import {
   buildEra5HourOptions,
   buildYearBoundOptions,
   getDataSourceFilterSpec,
+  selectedPlatforms,
+  togglePlatformSelection,
 } from "@/lib/dataSourceFilterContract";
 import { openExternalUrl, type AoiPreviewOk, type Bbox } from "@/lib/bridge";
 import type { GacosSentinel1ImportInfo } from "./GacosBatchPreviewPanel";
@@ -49,7 +54,6 @@ import {
   toggleGroup,
   sourceSummary,
   timeSummary,
-  lastSearchSummary,
   quickRange,
   validateConditions,
   groupOrbitTitle,
@@ -101,7 +105,11 @@ import {
   isAcceptedVectorFileName,
   vectorAoiDisplayName,
 } from "@/shell/api/agentComposerLogic";
+import { resolvePreferredDownloadDir } from "@/lib/lastDownloadDir";
 import {
+  advanceWorkingAoiMutationEpoch,
+  captureWorkingAoiMutationEpoch,
+  isCancelledWorkingAoiResult,
   setWorkingAoiGeojsonFeatures,
   pickDirectory,
   pickOpenFile,
@@ -114,7 +122,6 @@ import {
 import { explainActionError } from "@/shell/api/errorExplanations";
 import { bboxArrayToBbox } from "@/shell/api/vectorAoiImport";
 import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
-import { DEM_DATASET_OPTIONS } from "@/lib/demSources";
 import {
   sarFilterProfile,
   resolveEffectiveNumericBounds,
@@ -137,6 +144,7 @@ import { applyCatalogItemLocale, localizeGeeDatasetEntry, localizeGeeThemeLabel 
 import { parseGacosManualDatesList } from "@/lib/companionGacosFlow";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { GeeWorkbenchPanel, type GeeSyncedResultsPayload } from "./GeeCatalogAutocomplete";
+import { SatellitePlatformInfo } from "./SatellitePlatformInfo";
 
 export interface WorkbenchConvertSummary {
   ok: boolean;
@@ -158,7 +166,11 @@ export interface WorkbenchDemPlanSummary {
   tileCount: number;
   sourceDatum: string;
   targetDatum: string;
+  convertToWgs84Ellipsoid?: boolean;
+  exportSarscape?: boolean;
+  plannedOutputs?: Array<{ role: string; path: string }>;
   rawDemPath: string;
+  ellipsoidDemPath?: string;
   sarscapeDemPath: string;
   outputDir: string;
 }
@@ -725,6 +737,7 @@ export interface ManualConditionsPanelProps {
   onReplaceAoi: (geometry: Record<string, unknown> | null, label: string, bbox: [number, number, number, number] | null) => Promise<void>;
   onPreviewAdminGeometry: (geometry: Record<string, unknown> | null) => void;
   onImportVectorSuccess: (geometry: Record<string, unknown>, bbox: Bbox, aoiLabel: string) => void;
+  aoiErrorResetRevision?: number;
   startDate: string | null;
   endDate: string | null;
   onStartDateChange: (startDate: string) => void;
@@ -749,6 +762,8 @@ export interface ManualConditionsPanelProps {
   onDemSourceChange?: (source: string) => void;
   autoConvertEllipsoid?: boolean;
   onToggleAutoConvertEllipsoid?: () => void;
+  exportSarscape?: boolean;
+  onToggleExportSarscape?: () => void;
   orbitSourceType?: "current" | "local";
   onOrbitSourceTypeChange?: (type: "current" | "local") => void;
   tiandituToken?: string;
@@ -919,6 +934,7 @@ export function ManualConditionsPanel({
   onReplaceAoi,
   onPreviewAdminGeometry,
   onImportVectorSuccess,
+  aoiErrorResetRevision = 0,
   startDate,
   endDate,
   onStartDateChange,
@@ -938,9 +954,11 @@ export function ManualConditionsPanel({
   cancellingSearch = false,
   activeSourceView,
   demSource = "COP30",
-  onDemSourceChange,
+  onDemSourceChange: _onDemSourceChange,
   autoConvertEllipsoid = true,
   onToggleAutoConvertEllipsoid,
+  exportSarscape = true,
+  onToggleExportSarscape,
   orbitSourceType = "current",
   onOrbitSourceTypeChange,
   tiandituToken = "",
@@ -1034,6 +1052,27 @@ export function ManualConditionsPanel({
   const searchElapsedSeconds = searchElapsedMs / 1000;
   const showSearchElapsed = searching && searchElapsedSeconds >= 1;
   const [vectorError, setVectorError] = useState<string | null>(null);
+  const vectorImportVersionRef = useRef(0);
+  const vectorImportOwnerRef = useRef(0);
+  const latestAoiErrorResetRevisionRef = useRef(aoiErrorResetRevision);
+  latestAoiErrorResetRevisionRef.current = aoiErrorResetRevision;
+  const lastAoiErrorResetRef = useRef(aoiErrorResetRevision);
+  const clearVectorError = useCallback(() => {
+    vectorImportVersionRef.current += 1;
+    setVectorError(null);
+  }, []);
+  const cancelVectorImportAndError = useCallback(() => {
+    vectorImportVersionRef.current += 1;
+    vectorImportOwnerRef.current += 1;
+    setVectorError(null);
+    setVectorBusy(false);
+  }, []);
+  useEffect(() => {
+    if (aoiErrorResetRevision !== lastAoiErrorResetRef.current) {
+      lastAoiErrorResetRef.current = aoiErrorResetRevision;
+      cancelVectorImportAndError();
+    }
+  }, [aoiErrorResetRevision, cancelVectorImportAndError]);
   const [pendingVectorPreview, setPendingVectorPreview] = useState<AoiPreviewOk | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [vectorInputRevision, setVectorInputRevision] = useState(0);
@@ -1266,8 +1305,58 @@ export function ManualConditionsPanel({
     return lonSpan * latSpan;
   }, [workingAoi]);
 
-  const handlePreviewDemPlan = async () => {
-    if (!workingAoi || toolPreviewBusy) return;
+  const buildProjectedDemOutputs = (
+    rawDemPath: string,
+    outputDir: string,
+    dataset: string,
+    convertWgs84: boolean,
+    sarscape: boolean,
+  ): Array<{ role: string; path: string }> => {
+    const stem = rawDemPath
+      ? rawDemPath.replace(/\.[^./\\]+$/, "")
+      : `${outputDir ? `${outputDir.replace(/[/\\]+$/, "")}/` : ""}${dataset.toLowerCase()}`;
+    const rawPath = rawDemPath || `${stem}.tif`;
+    const outputs: Array<{ role: string; path: string }> = [{ role: "raw_dem", path: rawPath }];
+    if (convertWgs84) {
+      outputs.push({ role: "ellipsoid_dem", path: `${stem}_ellipsoid.tif` });
+    }
+    if (sarscape) {
+      outputs.push(
+        { role: "sarscape_dem", path: `${stem}_dem` },
+        { role: "sarscape_hdr", path: `${stem}_dem.hdr` },
+        { role: "sarscape_sml", path: `${stem}_dem.sml` },
+      );
+    }
+    return outputs;
+  };
+
+  const demPlanRequestGenRef = useRef(0);
+  const latestDemPreviewParamsRef = useRef({
+    demSource,
+    autoConvertEllipsoid,
+    exportSarscape,
+  });
+  latestDemPreviewParamsRef.current = {
+    demSource,
+    autoConvertEllipsoid,
+    exportSarscape,
+  };
+
+  const expectedSourceDatumForDem = (source: string): string => {
+    if (source.startsWith("COP") || source === "FABDEM") return "EGM2008";
+    if (source === "NISAR_DEM" || source.endsWith("_ELLIPSOIDAL")) return "WGS84_ELLIPSOID";
+    return "EGM96";
+  };
+
+  const handlePreviewDemPlan = async (overrides?: {
+    convertToWgs84Ellipsoid?: boolean;
+    exportSarscape?: boolean;
+  }) => {
+    if (!workingAoi) return;
+    const reqGen = ++demPlanRequestGenRef.current;
+    const reqDataset = demSource;
+    const nextWgs84 = overrides?.convertToWgs84Ellipsoid ?? autoConvertEllipsoid;
+    const nextSarscape = overrides?.exportSarscape ?? exportSarscape;
     setToolPreviewBusy(true);
     try {
       const targetOut = toolOptions.demOutputDir.trim();
@@ -1277,28 +1366,116 @@ export function ManualConditionsPanel({
         workingAoi.south,
         workingAoi.north,
         targetOut,
-        demSource
+        reqDataset,
+        "auto",
+        {
+          convertToWgs84Ellipsoid: nextWgs84,
+          exportSarscape: nextSarscape,
+        },
       );
+      if (
+        reqGen !== demPlanRequestGenRef.current ||
+        reqDataset !== latestDemPreviewParamsRef.current.demSource ||
+        nextWgs84 !== latestDemPreviewParamsRef.current.autoConvertEllipsoid ||
+        nextSarscape !== latestDemPreviewParamsRef.current.exportSarscape
+      ) {
+        return;
+      }
       if (plan && plan.ok) {
         const p = (plan.plan || {}) as Record<string, unknown>;
+        const resolvedSourceDatum = String(
+          p.source_vertical_datum || expectedSourceDatumForDem(reqDataset),
+        );
+        const resolvedTargetDatum =
+          typeof p.target_vertical_datum === "string" && p.target_vertical_datum.trim()
+            ? p.target_vertical_datum
+            : nextWgs84
+              ? "WGS84_ELLIPSOID"
+              : resolvedSourceDatum;
+        const resolvedRawPath = String(p.raw_dem_path || "");
+        const resolvedEllipsoidPath = nextWgs84 ? String(p.ellipsoid_dem_path || "") : "";
+        const resolvedSarscapePath = nextSarscape ? String(p.sarscape_ready_dem_path || "") : "";
+        const resolvedOutputs = Array.isArray(p.planned_outputs)
+          ? (p.planned_outputs as Array<{ role: string; path: string }>)
+          : buildProjectedDemOutputs(
+              resolvedRawPath,
+              targetOut,
+              String(p.dataset || reqDataset),
+              nextWgs84,
+              nextSarscape,
+            );
         updateWorkbenchToolOptions({
           lastDemPlanSummary: {
             ok: true,
-            dataset: String(p.dataset || demSource),
+            dataset: String(p.dataset || reqDataset),
             tileCount: typeof p.tile_count === "number" ? p.tile_count : estimatedDemTileCount,
-            sourceDatum: String(p.source_vertical_datum || (demSource.startsWith("COP") ? "EGM2008" : "EGM96")),
-            targetDatum: autoConvertEllipsoid ? "WGS84_ELLIPSOID" : String(p.source_vertical_datum || "EGM2008"),
-            rawDemPath: String(p.raw_dem_path || ""),
-            sarscapeDemPath: autoConvertEllipsoid ? String(p.sarscape_ready_dem_path || "") : "",
+            sourceDatum: resolvedSourceDatum,
+            targetDatum: resolvedTargetDatum,
+            convertToWgs84Ellipsoid: nextWgs84,
+            exportSarscape: nextSarscape,
+            plannedOutputs: resolvedOutputs,
+            rawDemPath: resolvedRawPath,
+            ellipsoidDemPath: resolvedEllipsoidPath,
+            sarscapeDemPath: resolvedSarscapePath,
             outputDir: targetOut,
           },
         });
       }
     } catch {
     } finally {
-      setToolPreviewBusy(false);
+      if (reqGen === demPlanRequestGenRef.current) {
+        setToolPreviewBusy(false);
+      }
     }
   };
+
+  useEffect(() => {
+    const summary = toolOptions.lastDemPlanSummary;
+    if (!summary || !summary.ok) return;
+    if (
+      summary.convertToWgs84Ellipsoid === autoConvertEllipsoid &&
+      summary.exportSarscape === exportSarscape &&
+      summary.dataset === demSource
+    ) {
+      return;
+    }
+    const datasetChanged = summary.dataset !== demSource;
+    const nextSourceDatum = datasetChanged
+      ? expectedSourceDatumForDem(demSource)
+      : summary.sourceDatum;
+    const nextRawPath = datasetChanged ? "" : summary.rawDemPath;
+    const nextTargetDatum = autoConvertEllipsoid ? "WGS84_ELLIPSOID" : nextSourceDatum;
+    const nextOutputs = buildProjectedDemOutputs(
+      nextRawPath,
+      summary.outputDir,
+      demSource,
+      autoConvertEllipsoid,
+      exportSarscape,
+    );
+    const rawEntry = nextOutputs.find((o) => o.role === "raw_dem");
+    const ellipsoidEntry = nextOutputs.find((o) => o.role === "ellipsoid_dem");
+    const sarscapeEntry = nextOutputs.find((o) => o.role === "sarscape_dem");
+    updateWorkbenchToolOptions({
+      lastDemPlanSummary: {
+        ...summary,
+        dataset: demSource,
+        sourceDatum: nextSourceDatum,
+        targetDatum: nextTargetDatum,
+        convertToWgs84Ellipsoid: autoConvertEllipsoid,
+        exportSarscape,
+        plannedOutputs: nextOutputs,
+        rawDemPath: rawEntry?.path ?? nextRawPath,
+        ellipsoidDemPath: ellipsoidEntry?.path ?? "",
+        sarscapeDemPath: sarscapeEntry?.path ?? "",
+      },
+    });
+    if (workingAoi && scientificMode === "dem") {
+      void handlePreviewDemPlan({
+        convertToWgs84Ellipsoid: autoConvertEllipsoid,
+        exportSarscape,
+      });
+    }
+  }, [autoConvertEllipsoid, exportSarscape, demSource]);
 
   const handlePreviewLocalDemConversion = async () => {
     const trimmed = (localDemPath || "").trim();
@@ -1452,9 +1629,28 @@ export function ManualConditionsPanel({
     locale,
   ]);
 
+  const [blurredFields, setBlurredFields] = useState<{
+    relativeOrbit: boolean;
+    path: boolean;
+    frame: boolean;
+  }>({ relativeOrbit: false, path: false, frame: false });
+
+  useEffect(() => {
+    setBlurredFields({ relativeOrbit: false, path: false, frame: false });
+  }, [activeResourceId]);
+
   const relativeOrbitError = validationErrors.find((e) => e.field === "relativeOrbit")?.message;
   const pathError = validationErrors.find((e) => e.field === "path")?.message;
   const frameError = validationErrors.find((e) => e.field === "frame")?.message;
+  const visibleRelativeOrbitError = blurredFields.relativeOrbit ? relativeOrbitError : undefined;
+  const visiblePathError = blurredFields.path ? pathError : undefined;
+  const visibleFrameError = blurredFields.frame ? frameError : undefined;
+
+  const revealAllValidationErrors = useCallback(() => {
+    if (validationErrors.length > 0) {
+      setBlurredFields({ relativeOrbit: true, path: true, frame: true });
+    }
+  }, [validationErrors.length]);
 
   const handleToggle = (group: ManualConditionsGroup) => {
     setGroupState((prev) => toggleGroup(prev, group));
@@ -1566,11 +1762,6 @@ export function ManualConditionsPanel({
     [workingAoi, toolOptions.gacosDatesText, toolOptions.gacosUtcHour, toolOptions.gacosUtcMinute]
   );
 
-  const lastSearchText = useMemo(() => {
-    if (!activeSourceView?.searched_at) return "";
-    return lastSearchSummary(activeSourceView.searched_at, activeSourceView.item_count, new Date());
-  }, [activeSourceView, locale]);
-
   const handleQuick = (kind: QuickRangeKind) => {
     const range = quickRange(kind, new Date());
     onStartDateChange(range.startDate);
@@ -1581,10 +1772,27 @@ export function ManualConditionsPanel({
     preview: AoiPreviewOk,
     featureIds: string[],
     displayField: string,
-    displayName: string
+    displayName: string,
+    existingVersion?: number,
+    existingOwner?: number,
+    existingEpoch?: number,
+    existingResetRevision?: number,
   ) => {
+    const reqVersion = existingVersion ?? ++vectorImportVersionRef.current;
+    const importOwner = existingOwner ?? ++vectorImportOwnerRef.current;
+    const importEpoch = existingEpoch ?? advanceWorkingAoiMutationEpoch();
+    const startResetRevision = existingResetRevision ?? latestAoiErrorResetRevisionRef.current;
+    const isCurrent = () =>
+      reqVersion === vectorImportVersionRef.current &&
+      startResetRevision === latestAoiErrorResetRevisionRef.current &&
+      importEpoch === captureWorkingAoiMutationEpoch();
     if (!preview.geojson) {
-      setVectorError(t("mapWorkbench.conditions.noGeometryFeatures"));
+      if (isCurrent()) {
+        setVectorError(t("mapWorkbench.conditions.noGeometryFeatures"));
+      }
+      if (importOwner === vectorImportOwnerRef.current) {
+        setVectorBusy(false);
+      }
       return;
     }
     setVectorBusy(true);
@@ -1595,8 +1803,10 @@ export function ManualConditionsPanel({
         featureIds,
         displayField,
         "merge",
-        displayName
+        displayName,
+        { shouldCommit: isCurrent },
       );
+      if (!isCurrent() || isCancelledWorkingAoiResult(result)) return;
       if (!result.ok) {
         setVectorError(result.error || t("mapWorkbench.conditions.vectorNormalizationFailed"));
         return;
@@ -1613,21 +1823,35 @@ export function ManualConditionsPanel({
         result.display_name || displayName
       );
     } catch (err) {
-      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      if (isCurrent()) {
+        setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      }
     } finally {
-      setVectorBusy(false);
+      if (importOwner === vectorImportOwnerRef.current) {
+        setVectorBusy(false);
+      }
     }
   };
 
   const processVectorFiles = async (files: readonly File[]) => {
+    const reqVersion = ++vectorImportVersionRef.current;
+    const importOwner = ++vectorImportOwnerRef.current;
+    const startResetRevision = latestAoiErrorResetRevisionRef.current;
     if (!files.some((file) => isAcceptedVectorFileName(file.name))) {
       setVectorError(t("mapWorkbench.conditions.unsupportedVector"));
+      setVectorBusy(false);
       return;
     }
+    const importEpoch = advanceWorkingAoiMutationEpoch();
+    const isCurrent = () =>
+      reqVersion === vectorImportVersionRef.current &&
+      startResetRevision === latestAoiErrorResetRevisionRef.current &&
+      importEpoch === captureWorkingAoiMutationEpoch();
     setVectorBusy(true);
     setVectorError(null);
     try {
       const parsed = await previewVectorFromHtml5Files(files);
+      if (!isCurrent()) return;
       if (!parsed.ok) {
         setVectorError(parsed.error);
         if (onRequireRuntimeComponents) {
@@ -1653,8 +1877,9 @@ export function ManualConditionsPanel({
           )
         : [];
       const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("mapWorkbench.conditions.vectorSelectionName");
-      await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName);
+      await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName, reqVersion, importOwner, importEpoch, startResetRevision);
     } catch (err) {
+      if (!isCurrent()) return;
       setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       if (onRequireRuntimeComponents) {
         const missing = detectMissingComponentsFromError(err);
@@ -1663,7 +1888,9 @@ export function ManualConditionsPanel({
         }
       }
     } finally {
-      setVectorBusy(false);
+      if (importOwner === vectorImportOwnerRef.current) {
+        setVectorBusy(false);
+      }
     }
   };
 
@@ -1677,10 +1904,19 @@ export function ManualConditionsPanel({
   };
 
   const importDroppedPaths = async (paths: readonly string[]) => {
+    const reqVersion = ++vectorImportVersionRef.current;
+    const importOwner = ++vectorImportOwnerRef.current;
+    const importEpoch = advanceWorkingAoiMutationEpoch();
+    const startResetRevision = latestAoiErrorResetRevisionRef.current;
+    const isCurrent = () =>
+      reqVersion === vectorImportVersionRef.current &&
+      startResetRevision === latestAoiErrorResetRevisionRef.current &&
+      importEpoch === captureWorkingAoiMutationEpoch();
     setVectorBusy(true);
     setVectorError(null);
     try {
       const parsed = await previewVectorFromNativePaths(paths);
+      if (!isCurrent()) return;
       if (!parsed.ok) {
         setVectorError(parsed.error);
         return;
@@ -1689,7 +1925,11 @@ export function ManualConditionsPanel({
         setPendingVectorPreview(parsed.preview);
         return;
       }
-      const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: true });
+      const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, {
+        persistWorkingAoi: true,
+        shouldCommit: isCurrent,
+      });
+      if (!isCurrent() || isCancelledWorkingAoiResult(imported)) return;
       if (!imported.ok) {
         setVectorError(imported.error);
         return;
@@ -1697,17 +1937,23 @@ export function ManualConditionsPanel({
       setPendingVectorPreview(null);
       onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
     } catch (err) {
-      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      if (isCurrent()) {
+        setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      }
     } finally {
-      setVectorBusy(false);
+      if (importOwner === vectorImportOwnerRef.current) {
+        setVectorBusy(false);
+      }
     }
   };
 
   // Native window drops must work even when the map pane is hidden. Map-level
   // targets keep higher priority so dropping on the map follows its own flow.
+  const panelContainerRef = useRef<HTMLElement | null>(null);
   useNativeVectorDropTarget({
     enabled: true,
     priority: 5,
+    containerRef: panelContainerRef,
     onHoverChange: () => {},
     onPathsDropped: (paths) => { void importDroppedPaths(paths); },
   });
@@ -1717,19 +1963,30 @@ export function ManualConditionsPanel({
       fileInputRef.current?.click();
       return;
     }
+    const reqVersion = ++vectorImportVersionRef.current;
+    const importOwner = ++vectorImportOwnerRef.current;
+    const startResetRevision = latestAoiErrorResetRevisionRef.current;
+    const isCurrent = () =>
+      reqVersion === vectorImportVersionRef.current &&
+      startResetRevision === latestAoiErrorResetRevisionRef.current;
     setVectorBusy(true);
     setVectorError(null);
     try {
       const picked = await pickOpenFiles(t("mapWorkbench.conditions.importVector"), [...VECTOR_FILE_DIALOG_FILTERS]);
+      if (!isCurrent()) return;
       if (!picked.ok) {
         setVectorError(vectorImportErrorMessage(picked, t("mapWorkbench.conditions.vectorImportFailed")));
         return;
       }
       if (picked.paths && picked.paths.length > 0) await importDroppedPaths(picked.paths);
     } catch (err) {
-      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      if (isCurrent()) {
+        setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      }
     } finally {
-      setVectorBusy(false);
+      if (importOwner === vectorImportOwnerRef.current) {
+        setVectorBusy(false);
+      }
     }
   };
 
@@ -1951,7 +2208,16 @@ export function ManualConditionsPanel({
             workingGeometry={workingGeometry}
             aoiLabel={aoiLabel}
             areaText={aoiAreaText}
-            onReplaceAoi={onReplaceAoi}
+            errorResetRevision={aoiErrorResetRevision}
+            onReplaceAoi={async (geometry, displayName, bboxTuple) => {
+              cancelVectorImportAndError();
+              const versionAfterStart = vectorImportVersionRef.current;
+              await onReplaceAoi(geometry, displayName, bboxTuple);
+              // Do not cancel or clear a newer vector import that started while this save was in flight.
+              if (vectorImportVersionRef.current === versionAfterStart) {
+                clearVectorError();
+              }
+            }}
             onPreviewGeometry={onPreviewAdminGeometry}
           />
           <button
@@ -1976,7 +2242,26 @@ export function ManualConditionsPanel({
           />
         </div>
       )}
-      {vectorError && <span className="mt-1 block text-xs text-sp-danger-text leading-tight">{vectorError}</span>}
+      {vectorError && (
+        <div
+          role="alert"
+          data-testid="aoi-vector-error-banner"
+          className="mx-3 mb-3 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+          <span className="min-w-0 flex-1 break-words leading-snug">{vectorError}</span>
+          <button
+            type="button"
+            data-testid="aoi-vector-error-dismiss"
+            aria-label={t("mapWorkbench.conditions.dismissAoiError")}
+            title={t("mapWorkbench.conditions.dismissAoiError")}
+            onClick={clearVectorError}
+            className="h-4 w-4 shrink-0 inline-flex items-center justify-center rounded-sp-sm text-sp-danger-text hover:bg-sp-hover cursor-pointer"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -2045,6 +2330,7 @@ export function ManualConditionsPanel({
 
   return (
     <section
+      ref={panelContainerRef}
       aria-label={t("mapWorkbench.conditions.search")}
       data-column="search"
       data-collapsed="false"
@@ -2070,7 +2356,10 @@ export function ManualConditionsPanel({
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={onResetParams}
+            onClick={() => {
+              cancelVectorImportAndError();
+              onResetParams();
+            }}
             className="inline-flex items-center gap-1 text-xs text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover rounded-sp-sm px-2 py-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5 shrink-0" />
@@ -2118,7 +2407,7 @@ export function ManualConditionsPanel({
       <div
         ref={conditionsScrollRef}
         data-conditions-scroll="true"
-        className="flex-1 overflow-y-auto px-2.5 pt-2 pb-6 flex flex-col gap-2 min-h-0"
+        className="flex-1 overflow-y-auto sp-scroll-gutter px-2.5 pt-2 pb-6 flex flex-col gap-2 min-h-0"
       >
         {/* ================= 模式 1: 影像检索 (SAR / 光学) ================= */}
         {scientificMode === "sar" && (
@@ -2291,8 +2580,11 @@ export function ManualConditionsPanel({
                   {kind === "sar" && (
                     <>
                       {profile?.platforms && profile.platforms.length > 1 && (
-                        <div className="flex flex-col gap-1">
-                          <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.satellitePlatform")}</span>
+                        <div className="flex flex-col gap-1" data-testid="sar-platform-filter">
+                          <div className="flex items-center gap-1">
+                            <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.satellitePlatform")}</span>
+                            <SatellitePlatformInfo platforms={profile.platforms} locale={locale} />
+                          </div>
                           <div
                             className={cn(
                               "pt-0.5",
@@ -2303,7 +2595,7 @@ export function ManualConditionsPanel({
                             )}
                           >
                             {profile.platforms.map((plat) => {
-                              const isSelected = (platforms || []).includes(plat);
+                              const isSelected = selectedPlatforms(platforms, profile.platforms).includes(plat);
                               const displayPlat = shortPlatformBadgeLabel(plat);
                               return (
                                 <button
@@ -2311,13 +2603,9 @@ export function ManualConditionsPanel({
                                   type="button"
                                   title={plat}
                                   aria-label={plat}
+                                  aria-pressed={isSelected}
                                   onClick={() => {
-                                    const cur = platforms || [];
-                                    if (isSelected) {
-                                      onPlatformsChange?.(cur.filter((p) => p !== plat));
-                                    } else {
-                                      onPlatformsChange?.([...cur, plat]);
-                                    }
+                                    onPlatformsChange?.(togglePlatformSelection(platforms, profile.platforms, plat));
                                   }}
                                   className={cn(
                                     "h-[26px] px-2 rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border whitespace-nowrap",
@@ -2331,14 +2619,14 @@ export function ManualConditionsPanel({
                               );
                             })}
                           </div>
-                          {(platforms || []).includes("Sentinel-1B") &&
-                            !(platforms || []).some((p) => p === "Sentinel-1A" || p === "Sentinel-1C" || p === "Sentinel-1D") && (
+                          {selectedPlatforms(platforms, profile.platforms).includes("Sentinel-1B") &&
+                            !selectedPlatforms(platforms, profile.platforms).some((p) => p === "Sentinel-1A" || p === "Sentinel-1C" || p === "Sentinel-1D") && (
                               <span className="text-xs text-sp-warning-text leading-snug">
                                 {WORKBENCH_LOCALE_TEXT[locale].sar.s1RetiredHint}
                               </span>
                             )}
-                          {(platforms || []).includes("Sentinel-1A") &&
-                            !(platforms || []).some((p) => p === "Sentinel-1C" || p === "Sentinel-1D") &&
+                          {selectedPlatforms(platforms, profile.platforms).includes("Sentinel-1A") &&
+                            !selectedPlatforms(platforms, profile.platforms).some((p) => p === "Sentinel-1C" || p === "Sentinel-1D") &&
                             (startDate || "") >= "2026-07-01" && (
                               <span className="text-xs text-sp-text-muted leading-snug">
                                 {WORKBENCH_LOCALE_TEXT[locale].sar.s1RecentSwitchHint}
@@ -2521,12 +2809,21 @@ export function ManualConditionsPanel({
                       {opticalFacets.map((facet) => {
                         if (facet.control === "multi_enum") {
                           const selected = draftSelection(opticalDraft ?? {}, facet.filter_id);
-                          const isPlatformFacet = facet.filter_id === "platform" && facet.options.length === 3;
+                          const isPlatformFacet = facet.filter_id === "platform" && facet.options.length > 1;
+                          const platformValues = facet.options.map((option) => option.value);
                           return (
-                            <div key={facet.filter_id} className="flex flex-col gap-1">
-                              <span className="text-xs text-sp-text-secondary">
-                                {localizeSearchFilterLabel(facet)}
-                              </span>
+                            <div key={facet.filter_id} className="flex flex-col gap-1" data-testid={isPlatformFacet ? "optical-platform-filter" : undefined}>
+                              <div className="flex items-center gap-1">
+                                <span className="text-xs text-sp-text-secondary">
+                                  {localizeSearchFilterLabel(facet)}
+                                </span>
+                                {isPlatformFacet && (
+                                  <SatellitePlatformInfo
+                                    platforms={platformValues.map((value) => facet.options.find((option) => option.value === value)?.label ?? value)}
+                                    locale={locale}
+                                  />
+                                )}
+                              </div>
                               <div
                                 className={cn(
                                   "pt-0.5 w-full",
@@ -2535,17 +2832,22 @@ export function ManualConditionsPanel({
                               >
                                 {facet.options.map((opt) => {
                                   const optLabel = localizeSearchFilterOptionLabel(opt);
-                                  const isSelected = selected.includes(opt.value);
+                                  const isSelected = isPlatformFacet
+                                    ? selectedPlatforms(selected, platformValues).includes(opt.value)
+                                    : selected.includes(opt.value);
                                   return (
                                     <button
                                       key={opt.value}
                                       type="button"
                                       title={optLabel}
                                       aria-label={optLabel}
+                                      aria-pressed={isSelected}
                                       onClick={() => {
-                                        const next = isSelected
-                                          ? selected.filter((v) => v !== opt.value)
-                                          : [...selected, opt.value];
+                                        const next = isPlatformFacet
+                                          ? togglePlatformSelection(selected, platformValues, opt.value)
+                                          : isSelected
+                                            ? selected.filter((v) => v !== opt.value)
+                                            : [...selected, opt.value];
                                         onOpticalDraftChange?.({
                                           ...(opticalDraft ?? {}),
                                           [facet.filter_id]: next,
@@ -3088,11 +3390,10 @@ export function ManualConditionsPanel({
                             {toolOptions.xyzTileExportFormat !== "mbtiles" &&
                               toolOptions.xyzTileExportFormat !== "pmtiles" && (
                               <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                                <input
-                                  type="checkbox"
+                                <Checkbox
                                   checked={toolOptions.xyzTileStitchMosaic}
                                   onChange={(e) => updateWorkbenchToolOptions({ xyzTileStitchMosaic: e.target.checked })}
-                                  className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                  className="mt-0.5"
                                 />
                                 <div className="flex flex-col gap-0.5">
                                   <span className="text-xs font-medium text-sp-text">{L.xyz.stitchToggleTitle}</span>
@@ -3104,12 +3405,11 @@ export function ManualConditionsPanel({
                             )}
 
                             <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                              <input
-                                type="checkbox"
+                              <Checkbox
                                 data-testid="xyz-clip-to-aoi-checkbox"
                                 checked={toolOptions.xyzTileClipToAoi}
                                 onChange={(e) => updateWorkbenchToolOptions({ xyzTileClipToAoi: e.target.checked })}
-                                className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                className="mt-0.5"
                               />
                               <div className="flex flex-col gap-0.5">
                                 <span className="text-xs font-medium text-sp-text">{L.xyz.clipToAoiTitle}</span>
@@ -3143,12 +3443,11 @@ export function ManualConditionsPanel({
                               {(toolOptions.xyzTileExportFormat === "pmtiles" ||
                               toolOptions.xyzTileExportFormat === "mbtiles") && (
                               <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                                <input
-                                  type="checkbox"
+                                <Checkbox
                                   data-testid="xyz-resume-checkbox"
                                   checked={toolOptions.xyzTileResume}
                                   onChange={(e) => updateWorkbenchToolOptions({ xyzTileResume: e.target.checked })}
-                                  className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                  className="mt-0.5"
                                 />
                                 <div className="flex flex-col gap-0.5">
                                   <span className="text-xs font-medium text-sp-text">{L.xyz.resumeTitle}</span>
@@ -4428,8 +4727,8 @@ export function ManualConditionsPanel({
                               }
                               options={[
                                 { value: "ALL", label: T.bhoonidhiAll },
-                                { value: "ASCENDING", label: "Ascending" },
-                                { value: "DESCENDING", label: "Descending" },
+                                { value: "ASCENDING", label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending" },
+                                { value: "DESCENDING", label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending" },
                               ]}
                               aria-label={T.bhoonidhiOrbitLabel}
                             />
@@ -4593,8 +4892,8 @@ export function ManualConditionsPanel({
                               <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                                 {[
                                   { label: T.operaRtcAll, val: "all" },
-                                  { label: "Ascending", val: "ascending" },
-                                  { label: "Descending", val: "descending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
                                 ].map((item) => (
                                   <button
                                     key={item.val}
@@ -4649,8 +4948,8 @@ export function ManualConditionsPanel({
                               <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                                 {[
                                   { label: T.mpcS1RtcAll, val: "all" },
-                                  { label: "Ascending", val: "ascending" },
-                                  { label: "Descending", val: "descending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
                                 ].map((item) => (
                                   <button
                                     key={item.val}
@@ -5107,8 +5406,8 @@ export function ManualConditionsPanel({
                       <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                         {[
                           { label: t("mapWorkbench.conditions.all"), val: "all" },
-                          { label: "Ascending", val: "ascending" },
-                          { label: "Descending", val: "descending" },
+                          { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
+                          { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
                         ].map((item) => (
                           <button
                             key={item.val}
@@ -5145,17 +5444,39 @@ export function ManualConditionsPanel({
                             type="text"
                             placeholder={t("mapWorkbench.conditions.optionalUnrestricted")}
                             value={relativeOrbit ?? ""}
-                            aria-invalid={Boolean(relativeOrbitError)}
-                            onChange={(e) => onRelativeOrbitChange(e.target.value)}
+                            aria-invalid={Boolean(visibleRelativeOrbitError)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  relativeOrbit: nextVal,
+                                  relativeOrbitProfile: effectiveRelativeOrbitProfile,
+                                }).some((err) => err.field === "relativeOrbit")
+                              ) {
+                                setBlurredFields((prev) => ({ ...prev, relativeOrbit: false }));
+                              }
+                              onRelativeOrbitChange(nextVal);
+                            }}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, relativeOrbit: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
-                              relativeOrbitError
+                              visibleRelativeOrbitError
                                 ? "border-sp-danger-text focus:ring-sp-danger-text"
                                 : "border-sp-line focus:ring-sp-accent"
                             )}
                           />
-                          {relativeOrbitError && (
-                            <span className="text-xs text-sp-danger-text leading-snug">{relativeOrbitError}</span>
+                          {visibleRelativeOrbitError && (
+                            <span className="text-xs text-sp-danger-text leading-snug">{visibleRelativeOrbitError}</span>
                           )}
                         </div>
                       ) : profile?.path ? (
@@ -5172,17 +5493,39 @@ export function ManualConditionsPanel({
                             type="text"
                             placeholder={t("mapWorkbench.conditions.optionalUnrestricted")}
                             value={path ?? ""}
-                            aria-invalid={Boolean(pathError)}
-                            onChange={(e) => onPathChange?.(e.target.value)}
+                            aria-invalid={Boolean(visiblePathError)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  path: nextVal,
+                                  pathProfile: effectivePathProfile,
+                                }).some((err) => err.field === "path")
+                              ) {
+                                setBlurredFields((prev) => ({ ...prev, path: false }));
+                              }
+                              onPathChange?.(nextVal);
+                            }}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, path: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
-                              pathError
+                              visiblePathError
                                 ? "border-sp-danger-text focus:ring-sp-danger-text"
                                 : "border-sp-line focus:ring-sp-accent"
                             )}
                           />
-                          {pathError && (
-                            <span className="text-xs text-sp-danger-text leading-snug">{pathError}</span>
+                          {visiblePathError && (
+                            <span className="text-xs text-sp-danger-text leading-snug">{visiblePathError}</span>
                           )}
                         </div>
                       ) : <div />}
@@ -5201,17 +5544,39 @@ export function ManualConditionsPanel({
                             type="text"
                             placeholder={profile.frame.exactWidth ? t("mapWorkbench.conditions.optionalDigits", { width: profile.frame.exactWidth }) : t("mapWorkbench.conditions.optionalUnrestricted")}
                             value={frame ?? ""}
-                            aria-invalid={Boolean(frameError)}
-                            onChange={(e) => onFrameChange(e.target.value)}
+                            aria-invalid={Boolean(visibleFrameError)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  frame: nextVal,
+                                  frameProfile: effectiveFrameProfile,
+                                }).some((err) => err.field === "frame")
+                              ) {
+                                setBlurredFields((prev) => ({ ...prev, frame: false }));
+                              }
+                              onFrameChange(nextVal);
+                            }}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, frame: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
-                              frameError
+                              visibleFrameError
                                 ? "border-sp-danger-text focus:ring-sp-danger-text"
                                 : "border-sp-line focus:ring-sp-accent"
                             )}
                           />
-                          {frameError && (
-                            <span className="text-xs text-sp-danger-text leading-snug">{frameError}</span>
+                          {visibleFrameError && (
+                            <span className="text-xs text-sp-danger-text leading-snug">{visibleFrameError}</span>
                           )}
                         </div>
                       ) : <div />}
@@ -5492,17 +5857,7 @@ export function ManualConditionsPanel({
                 </div>
                 <div className="p-3 pt-0 flex flex-col gap-3">
                   <div className="flex flex-col gap-1">
-                    <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.demSource")}</span>
-                    <SpSelect
-                      value={demSource}
-                      onChange={(val) => onDemSourceChange?.(val)}
-                      options={DEM_DATASET_OPTIONS.filter((opt) => opt.enabled).map((opt) => ({
-                        value: opt.value,
-                        label: opt.label,
-                      }))}
-                      aria-label={t("mapWorkbench.conditions.demSource")}
-                    />
-                    <div className="mt-1 grid grid-cols-2 gap-1.5 rounded-sp-sm bg-sp-surface-muted p-2 text-xs text-sp-text-secondary">
+                    <div className="grid grid-cols-2 gap-1.5 rounded-sp-sm bg-sp-surface-muted p-2 text-xs text-sp-text-secondary">
                       <div>
                         <span className="text-sp-text-muted">{D.sourceDatumLabel}</span>
                         <span className="font-medium text-sp-text">{spec.datum}</span>
@@ -5610,18 +5965,32 @@ export function ManualConditionsPanel({
                     })()}
                   </div>
 
-                  <div className="flex flex-col gap-1">
-                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                      <input
-                        type="checkbox"
+                  <div className="flex flex-col gap-1.5">
+                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
+                      <Checkbox
+                        data-testid="dem-toggle-wgs84-ellipsoid"
                         checked={autoConvertEllipsoid}
                         onChange={() => onToggleAutoConvertEllipsoid?.()}
-                        className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                        className="mt-0.5 shrink-0"
                       />
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.autoWgs84")}</span>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.convertToWgs84Ellipsoid")}</span>
                         <span className="text-xs text-sp-text-muted leading-snug">
-                          {D.autoConvertHint.replace("{geoid}", spec.geoid)}
+                          {t("mapWorkbench.conditions.convertToWgs84EllipsoidHint", { geoid: spec.geoid })}
+                        </span>
+                      </div>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
+                      <Checkbox
+                        data-testid="dem-toggle-export-sarscape"
+                        checked={exportSarscape}
+                        onChange={() => onToggleExportSarscape?.()}
+                        className="mt-0.5 shrink-0"
+                      />
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.exportSarscape")}</span>
+                        <span className="text-xs text-sp-text-muted leading-snug">
+                          {t("mapWorkbench.conditions.exportSarscapeHint")}
                         </span>
                       </div>
                     </label>
@@ -5650,23 +6019,62 @@ export function ManualConditionsPanel({
                         {D.boundsPrefix}{workingAoi.west.toFixed(3)}°E ~ {workingAoi.east.toFixed(3)}°E, {workingAoi.south.toFixed(3)}°N ~ {workingAoi.north.toFixed(3)}°N
                       </div>
                     )}
-                    {demSummary && demSummary.ok && (
-                      <div className="border-t border-sp-line pt-1.5 flex flex-col gap-1 text-xs text-sp-text-secondary">
-                        <div>
-                          {D.datumPlanPrefix}<span className="font-medium text-sp-text">{demSummary.sourceDatum} → {demSummary.targetDatum}</span>
+                    {demSummary && demSummary.ok && (() => {
+                      const formatDatum = (datum: string) =>
+                        datum === "WGS84_ELLIPSOID" ? D.datumWgs84Ellipsoid : datum;
+                      const roleLabel = (role: string) => {
+                        switch (role) {
+                          case "raw_dem":
+                            return t("downloads.detail.demRoleRaw");
+                          case "ellipsoid_dem":
+                            return t("downloads.detail.demRoleEllipsoid");
+                          case "sarscape_dem":
+                            return t("downloads.detail.demRoleSarscapeDem");
+                          case "sarscape_hdr":
+                            return t("downloads.detail.demRoleSarscapeHdr");
+                          case "sarscape_sml":
+                            return t("downloads.detail.demRoleSarscapeSml");
+                          default:
+                            return role;
+                        }
+                      };
+                      const outputs = demSummary.plannedOutputs && demSummary.plannedOutputs.length > 0
+                        ? demSummary.plannedOutputs
+                        : buildProjectedDemOutputs(
+                            demSummary.rawDemPath,
+                            demSummary.outputDir,
+                            demSummary.dataset,
+                            demSummary.convertToWgs84Ellipsoid ?? autoConvertEllipsoid,
+                            demSummary.exportSarscape ?? exportSarscape,
+                          );
+                      return (
+                        <div
+                          data-testid="dem-preview-plan-summary"
+                          className="border-t border-sp-line pt-1.5 flex flex-col gap-1 text-xs text-sp-text-secondary"
+                        >
+                          <div>
+                            {D.datumPlanPrefix}
+                            <span className="font-medium text-sp-text">
+                              {formatDatum(demSummary.sourceDatum)} → {formatDatum(demSummary.targetDatum)}
+                            </span>
+                          </div>
+                          <div className="text-sp-text-muted">{t("mapWorkbench.conditions.plannedOutputsLabel")}</div>
+                          <div className="flex flex-col gap-0.5 pl-1">
+                            {outputs.map((item) => (
+                              <div key={`${item.role}:${item.path}`} className="flex items-center justify-between gap-2 min-w-0">
+                                <span className="text-sp-text-muted shrink-0">{roleLabel(item.role)}</span>
+                                <MiddleTruncateText
+                                  text={item.path}
+                                  suffixLength={14}
+                                  className="min-w-0 flex-1 justify-end text-right font-mono text-sp-text"
+                                  title={item.path}
+                                />
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                        {demSummary.rawDemPath && (
-                          <div className="truncate" title={demSummary.rawDemPath}>
-                            {D.mosaicArtifactPrefix}<span className="font-mono text-sp-text">{demSummary.rawDemPath}</span>
-                          </div>
-                        )}
-                        {demSummary.sarscapeDemPath && (
-                          <div className="truncate" title={demSummary.sarscapeDemPath}>
-                            SARscape：<span className="font-mono text-sp-text">{demSummary.sarscapeDemPath}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
@@ -5898,7 +6306,10 @@ export function ManualConditionsPanel({
                       type="button"
                       onClick={async () => {
                         try {
-                          const picked = await pickDirectory(C.pickDirTitle);
+                          const picked = await pickDirectory(
+                            C.pickDirTitle,
+                            toolOptions.convertOutputDir.trim() || resolvePreferredDownloadDir({}) || undefined,
+                          );
                           if (picked && picked.ok && picked.path) {
                             updateWorkbenchToolOptions({ convertOutputDir: picked.path });
                           }
@@ -6064,9 +6475,7 @@ export function ManualConditionsPanel({
                     : ""
                   : scientificMode === "convert"
                     ? ""
-                    : lastSearchText && scientificMode === "sar"
-                      ? lastSearchText
-                      : filterSpec.timeMode !== "none" && filterSpec.timeMode !== "discrete_dates"
+                    : filterSpec.timeMode !== "none" && filterSpec.timeMode !== "discrete_dates"
                         ? timeInfo
                         : "";
           return (
@@ -6085,37 +6494,56 @@ export function ManualConditionsPanel({
             ) : null}
           </div>
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              data-testid="btn-start-search"
-              onClick={onTriggerSearch}
-              disabled={isSearchDisabled}
-              aria-busy={searching}
-              title={
-                searching
-                  ? t("mapWorkbench.conditions.processing")
-                  : validationErrors.length > 0
-                  ? validationErrors.map((e) => e.message).join("；")
-                  : undefined
-              }
-              className="eo-tactile-primary flex-1 min-w-0 h-8 rounded-[10px] bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            <span
+              className="flex flex-1 min-w-0"
+              onPointerDownCapture={revealAllValidationErrors}
             >
-              {showSearchSpinner ? (
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-              ) : (
-                <Search className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span>
-                {showSearchElapsed
-                  ? B.elapsedSeconds
-                      .replace("{label}", searchButtonLabel)
-                      .replace("{sec}", searchElapsedSeconds.toFixed(1))
-                  : searchButtonLabel}
-              </span>
-              {conditionsChanged && !searching && scientificMode === "sar" && (
-                <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
-              )}
-            </button>
+              <button
+                type="button"
+                data-testid="btn-start-search"
+                onClick={onTriggerSearch}
+                disabled={isSearchDisabled}
+                aria-busy={searching}
+                title={
+                  searching
+                    ? t("mapWorkbench.conditions.processing")
+                    : validationErrors.length > 0
+                    ? validationErrors.map((e) => e.message).join("；")
+                    : undefined
+                }
+                className="eo-tactile-primary flex-1 min-w-0 h-8 rounded-[10px] bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                {showSearchSpinner ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                ) : (
+                  <Search className="h-3.5 w-3.5 shrink-0" />
+                )}
+                {showSearchElapsed ? (() => {
+                  const secToken = "__SP_SEC__";
+                  const tpl = B.elapsedSeconds
+                    .replace("{label}", searchButtonLabel)
+                    .replace("{sec}", secToken);
+                  const parts = tpl.split(secToken);
+                  return (
+                    <span className="inline-flex items-center">
+                      {parts[0]}
+                      <span
+                        data-testid="search-elapsed-sec"
+                        className="tabular-nums inline-block min-w-[4.5ch] text-left"
+                      >
+                        {searchElapsedSeconds.toFixed(1)}
+                      </span>
+                      {parts[1] ?? ""}
+                    </span>
+                  );
+                })() : (
+                  <span>{searchButtonLabel}</span>
+                )}
+                {conditionsChanged && !searching && scientificMode === "sar" && (
+                  <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
+                )}
+              </button>
+            </span>
             {searching && onCancelSearch && (
               <button
                 type="button"
@@ -6125,7 +6553,11 @@ export function ManualConditionsPanel({
                 className="h-8 shrink-0 rounded-[10px] border border-sp-danger-text/30 bg-sp-danger-bg px-2.5 text-xs font-semibold text-sp-danger-text hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <Square className="h-3 w-3 shrink-0 fill-current" />
-                <span>{cancellingSearch ? B.cancelling : B.abort}</span>
+                <StableButtonLabel
+                  active={cancellingSearch}
+                  activeLabel={B.cancelling}
+                  idleLabel={B.abort}
+                />
               </button>
             )}
           </div>

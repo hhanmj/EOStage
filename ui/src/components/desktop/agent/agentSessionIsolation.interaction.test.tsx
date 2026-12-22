@@ -43,30 +43,12 @@ const scopedSource = (url: string) =>
 
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (
-      specifier === "react-leaflet" ||
-      specifier === "@/components/map/leafletBindings" ||
-      specifier.includes("leafletBindings")
-    ) {
-      return {
-        url: new URL("../../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "leaflet") {
-      return {
-        url: new URL("../../../../tests/leafletBoundaryStub.ts", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (
       url.endsWith("/DesktopAgentWorkbench.tsx") ||
-      url.endsWith("/WorkbenchMap.tsx") ||
-      url.endsWith("/reactLeafletBoundaryStub.tsx") ||
-      url.endsWith("/leafletBoundaryStub.ts")
+      url.endsWith("/WorkbenchMap.tsx")
     ) {
       return {
         format: "module",
@@ -540,12 +522,14 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
   );
 
   await suite.test(
-    "remount / + 新对话时持久化 modelSelection (eostage.agent.modelSelection) 同步到 sendContext.model_selection",
+    "remount / + 新对话时持久化 modelSelection (eostage.agent.sessionModelSelections.v1) 同步到 sendContext.model_selection",
     async () => {
       clearAgentSessionWorkspaceCache();
       window.localStorage.setItem(
-        "eostage.agent.modelSelection",
-        JSON.stringify({ channel_id: "responses", model_id: "egg-beta", reasoning_level: null })
+        "eostage.agent.sessionModelSelections.v1",
+        JSON.stringify({
+          __global__: { channel_id: "responses", model_id: "egg-beta", reasoning_level: null },
+        })
       );
       const { sendCalls } = installSessionIsolationBridge();
       const view = render(<IsolationHarness />);

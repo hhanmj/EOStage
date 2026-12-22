@@ -1883,3 +1883,103 @@ test("Core task summary accepts Sentinel-2 L1C multi-band batches and fails clos
     assert.equal(parseCoreTaskSummary({ ...s2L1c, ...invalid }), null, JSON.stringify(invalid));
   }
 });
+
+test("CoreRestore accepts Store task operation bbox (null and WGS84 4-tuple) alongside NISAR subset tasks", () => {
+  const demTaskWithNullBbox = {
+    ...taskSummaryPayload(),
+    task_id: "task-dem-null-bbox",
+    batch_id: "dem-batch-1",
+    provider_id: "copernicus.dem",
+    delivery_requested_count: 1,
+    delivery_rejected_count: 0,
+    operation: {
+      operation_id: "op-dem-1",
+      kind: "dem_prepare",
+      phase: "fetch",
+      region_id: "reg-1",
+      approved_worker_operation: "copernicus_dem",
+      source_provider: null,
+      input_path: null,
+      source_vertical_datum: null,
+      convert: null,
+      bbox: null,
+    },
+  };
+  const demTaskWithTupleBbox = {
+    ...taskSummaryPayload(),
+    task_id: "task-dem-tuple-bbox",
+    batch_id: "dem-batch-2",
+    provider_id: "copernicus.dem",
+    delivery_requested_count: 1,
+    delivery_rejected_count: 0,
+    operation: {
+      operation_id: "op-dem-2",
+      kind: "dem_prepare",
+      phase: "fetch",
+      region_id: "reg-2",
+      approved_worker_operation: "copernicus_dem",
+      source_provider: "copernicus.dem",
+      input_path: null,
+      source_vertical_datum: "EGM2008",
+      convert: false,
+      bbox: [117.1, 31.7, 117.3, 31.9],
+    },
+  };
+  const nisarSubsetTask = {
+    ...taskSummaryPayload(),
+    task_id: "nisar-v2-subset-task-1",
+    batch_id: "nisar-source-batch-1",
+    provider_id: "asf.nasa.earthdata",
+    selected_count: 2,
+    delivery_requested_count: 2,
+    delivery_rejected_count: 0,
+    output_root: "E:\\downloads",
+    operation: null,
+  };
+  const payload = corePayload() as unknown as Record<string, unknown>;
+  payload.tasks = [demTaskWithNullBbox, demTaskWithTupleBbox, nisarSubsetTask];
+  const parsed = parseCoreRestore(payload);
+  assert.ok(parsed);
+  assert.equal(parsed.tasks.length, 3);
+  assert.equal(parsed.tasks[0]!.operation?.bbox, undefined);
+  assert.deepEqual(parsed.tasks[1]!.operation?.bbox, [117.1, 31.7, 117.3, 31.9]);
+  assert.equal(parsed.tasks[2]!.task_id, "nisar-v2-subset-task-1");
+
+  for (const invalidBbox of [
+    [117.1, 31.7, 117.3],
+    [190, 31.7, 117.3, 31.9],
+    [117.1, -95, 117.3, 31.9],
+    [117.1, 31.7, "117.3", 31.9],
+    { west: 117.1 },
+  ]) {
+    const rejected = parseCoreTaskSummary({
+      ...demTaskWithNullBbox,
+      operation: {
+        ...demTaskWithNullBbox.operation,
+        bbox: invalidBbox,
+      },
+    });
+    assert.equal(rejected, null, `invalid bbox ${JSON.stringify(invalidBbox)} must be rejected`);
+  }
+});
+
+test("parseCoreRestore accepts 130+ supplementary Unicode code points in task card_summary without rejecting page", () => {
+  const single130 = "𐐷".repeat(130); // 130 Unicode code points (260 UTF-16 code units)
+  const val70 = "𐐷".repeat(70); // 70 code points (140 UTF-16 code units)
+  const payload = corePayload() as unknown as Record<string, unknown>;
+  payload.tasks = [
+    {
+      ...taskSummaryPayload(),
+      card_summary: {
+        schema_version: 1,
+        single_scene_name: single130,
+        sar_modes: { values: [val70], total_unique_count: 1 },
+      },
+    },
+  ];
+  const parsed = parseCoreRestore(payload);
+  assert.ok(parsed, "130 supplementary Unicode code points must not reject core_restore page");
+  assert.equal(parsed.tasks.length, 1);
+  assert.equal(parsed.tasks[0]?.card_summary?.single_scene_name, single130);
+  assert.deepEqual(parsed.tasks[0]?.card_summary?.sar_modes?.values, [val70]);
+});

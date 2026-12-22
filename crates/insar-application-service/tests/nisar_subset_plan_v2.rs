@@ -368,6 +368,7 @@ fn prepare_request() -> NisarPrepareSubsetIntentV2Request {
         expected_workbench_revision: 0,
         subset_draft_geometry: draft_geometry(),
         selected_frequency: "A".to_owned(),
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HV".to_owned(), "HH".to_owned()],
     }
 }
@@ -960,6 +961,7 @@ fn confirmation_rejects_relative_root_and_prepared_intent_tamper_or_mismatch() {
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry: expected.requested_geometry.canonical_geojson.clone(),
             selected_frequency: expected.selected_frequency.clone(),
+            selected_frequencies: expected.selected_frequencies.clone(),
             selected_polarizations: expected.selected_polarizations.clone(),
         },
     )
@@ -1024,6 +1026,7 @@ fn request_schema_separates_user_draft_from_exact_prepared_intent() {
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry: draft_geometry(),
             selected_frequency: insar_core::NisarSubsetFrequency::A,
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
         },
     )
@@ -1059,4 +1062,98 @@ fn request_schema_separates_user_draft_from_exact_prepared_intent() {
             "raw/late authority field {field} must be rejected during confirmation"
         );
     }
+}
+
+#[test]
+fn confirmation_accepts_js_roundtripped_integer_lat_lon_prepared_intent() {
+    fn strip_integral_floats(value: Value) -> Value {
+        match value {
+            Value::Number(number) => {
+                if let Some(float) = number.as_f64() {
+                    if float.is_finite() && float.fract() == 0.0 {
+                        if float == 0.0 {
+                            return json!(0);
+                        }
+                        if float > 0.0 && float <= (u64::MAX as f64) {
+                            return json!(float as u64);
+                        }
+                        if float < 0.0 && float >= (i64::MIN as f64) {
+                            return json!(float as i64);
+                        }
+                    }
+                }
+                Value::Number(number)
+            }
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(strip_integral_floats).collect())
+            }
+            Value::Object(object) => Value::Object(
+                object
+                    .into_iter()
+                    .map(|(key, value)| (key, strip_integral_floats(value)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    let database = TempStore::new("confirm-int-coords");
+    let mut item = source_item();
+    item.footprint_geojson = Some(
+        json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [96.0, 0.0], [96.0, 34.0], [0.0, 34.0], [0.0, 0.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    freeze_source(&database.0, true, item);
+    let service = fixture_service(
+        &database.0,
+        fixture_graph(),
+        Arc::new(CountingWorker::default()),
+    );
+    let mut prepare_req = prepare_request();
+    prepare_req.subset_draft_geometry = json!({
+        "type": "Polygon",
+        "coordinates": [[[32, 0], [94, 0], [94, 32], [32, 32], [32, 0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let prepared = service
+        .prepare_nisar_subset_intent_v2(&prepare_req)
+        .unwrap()
+        .intent;
+
+    // Simulate JS IPC round-trip stripping `.0` from integral coordinates on all 3 geometries.
+    let mut js_intent = serde_json::to_value(&prepared).unwrap();
+    for field in [
+        "source_footprint_geometry",
+        "requested_geometry",
+        "effective_geometry",
+    ] {
+        js_intent[field]["canonical_geojson"] =
+            strip_integral_floats(js_intent[field]["canonical_geojson"].take());
+    }
+    let roundtripped: insar_core::NisarSubsetPreparedIntentV2 =
+        serde_json::from_value(js_intent).unwrap();
+
+    let output_root = std::env::temp_dir().join("nisar-v2-int-coords-output");
+    let snapshot = service
+        .confirm_nisar_subset_task_v2(&NisarConfirmSubsetTaskV2Request {
+            source_batch_id: "nisar-source-batch".to_owned(),
+            source_item_id: ITEM_ID.to_owned(),
+            expected_workbench_revision: 0,
+            prepared_intent: roundtripped,
+            task_id: "nisar-v2-int-task".to_owned(),
+            output_root,
+            layout: DownloadLayout::Direct,
+            concurrency: 2,
+            created_at: "2026-08-29T00:00:00Z".to_owned(),
+        })
+        .expect("JS-roundtripped integer lat/lon PreparedIntent must confirm cleanly");
+    assert_eq!(snapshot.core.tasks.len(), 1);
+    service.shutdown().unwrap();
 }

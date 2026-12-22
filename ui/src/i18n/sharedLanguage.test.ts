@@ -146,8 +146,11 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
       projectErrorCard({ code: "cancelled", status: "cancelled" }).wording,
       "已取消",
     );
-    assert.equal(KNOWN_NETWORK_SOURCES[2].badge_zh, "默认例外");
-    assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "自动识别系统代理（默认推荐）");
+    assert.equal(KNOWN_NETWORK_SOURCES.length, 9);
+    assert.equal(KNOWN_NETWORK_SOURCES[0].default_override, "system");
+    assert.equal(KNOWN_NETWORK_SOURCES[1].default_override, "system");
+    assert.equal(KNOWN_NETWORK_SOURCES[8].id, "comet_licsar");
+    assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "直连（推荐）");
     assert.equal(SOURCE_OVERRIDE_OPTIONS[0].label_zh, "跟随全局");
     assert.equal(PROBE_ERROR_REASONS.timeout, "连接超时（12 秒内未响应）");
     assert.equal(validateProxyUrl("").error_zh, "代理地址不能为空");
@@ -169,8 +172,10 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
       autoCancelOutcomeText({ runCancelled: true, cancelledTaskIds: ["t1"] }),
       "Cancelled this run and 1 task",
     );
-    assert.equal(KNOWN_NETWORK_SOURCES[2].badge_zh, "Default Exception");
-    assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "Auto-detect System Proxy (Recommended Default)");
+    assert.equal(KNOWN_NETWORK_SOURCES[0].default_override, "system");
+    assert.equal(KNOWN_NETWORK_SOURCES[1].default_override, "system");
+    assert.equal(translate("en", "settings.network.channels.comet_licsar"), "COMET-LiCSAR Interferometry Portal");
+    assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "Direct Connection (Recommended)");
     assert.equal(SOURCE_OVERRIDE_OPTIONS[0].label_zh, "Follow Global");
     assert.equal(PROBE_ERROR_REASONS.timeout, "Connection timed out (no response within 12s)");
     assert.equal(validateProxyUrl("").error_zh, "Proxy address cannot be empty");
@@ -194,9 +199,10 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
 
     setCurrentLocale("ja");
     assert.equal(CARD_REASON_ZH.output_dir_unknown, "ダウンロード先が不明です。カード上で選択してください");
-    assert.equal(KNOWN_NETWORK_SOURCES[2].badge_zh, "デフォルト例外");
+    assert.equal(translate("ja", "settings.network.channels.comet_licsar"), "COMET-LiCSAR 干渉計ポータル");
+    assert.equal(SOURCE_OVERRIDE_OPTIONS[0].label_zh, "グローバルに従う");
     assert.equal(getStatusStateConfig("empty").title, "データなし");
-    assert.equal(ROUTE_METADATA.workbench.label, "地図ワークベンチ");
+    assert.equal(ROUTE_METADATA.workbench.label, "マップワークベンチ");
   } finally {
     setCurrentLocale("zh-CN");
   }

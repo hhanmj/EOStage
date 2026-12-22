@@ -798,7 +798,7 @@ test("AgentConfirmCard 交互测试套件", async (suite) => {
         auto_executed: false,
       };
 
-      const { getByRole, getByText, queryByText, unmount } = render(
+      const { getByRole, queryByText, unmount } = render(
         <AgentConfirmCard
           item={item}
           onApprove={(planId, _snapshot, outputDir, includePreciseOrbit) => {
@@ -817,7 +817,7 @@ test("AgentConfirmCard 交互测试套件", async (suite) => {
         name: "同时下载精密轨道（Orbit / POEORB）",
       }) as HTMLInputElement;
       assert.strictEqual(checkbox.checked, true);
-      assert.ok(getByText("已默认附带精密轨道"));
+      assert.ok(queryByText("已默认附带精密轨道") === null);
 
       // 点击取消勾选
       fireEvent.click(checkbox);
@@ -899,7 +899,7 @@ test("AgentConfirmCard 交互测试套件", async (suite) => {
         auto_executed: false,
       };
 
-      const { getByRole, getByText, queryByText, unmount } = render(
+      const { getByRole, queryByText, unmount } = render(
         <AgentConfirmCard
           item={item}
           onApprove={(_planId, _snapshot, _outputDir, includePreciseOrbit) => {
@@ -921,7 +921,7 @@ test("AgentConfirmCard 交互测试套件", async (suite) => {
       // 手动勾选
       fireEvent.click(checkbox);
       assert.strictEqual(checkbox.checked, true);
-      assert.ok(getByText("已默认附带精密轨道"));
+      assert.ok(queryByText("已默认附带精密轨道") === null);
       assert.deepStrictEqual(orbitChanges, [true]);
 
       // 验证本地偏好已持久化为 true

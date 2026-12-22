@@ -17,6 +17,7 @@ export interface DownloadCenterPageProps {
   ) => Promise<void>;
   onHistoricalMutationApplied?: () => void | Promise<void>;
   newTaskPolicy?: { concurrency: number; layout: DownloadLayout } | null;
+  defaultOutputRoot?: string | null;
   pendingPreparations?: readonly DesktopPendingDownloadPreparation[];
   onDismissPreparation?: (id: string) => void;
   onConfigureAccount?: (accountId?: AccountId) => void;
@@ -32,6 +33,7 @@ export function DownloadCenterPage({
   onTaskAction,
   onHistoricalMutationApplied,
   newTaskPolicy,
+  defaultOutputRoot,
   pendingPreparations,
   onDismissPreparation,
   onConfigureAccount,
@@ -47,6 +49,7 @@ export function DownloadCenterPage({
         onTaskAction={onTaskAction}
         onHistoricalMutationApplied={onHistoricalMutationApplied}
         newTaskPolicy={newTaskPolicy}
+        defaultOutputRoot={defaultOutputRoot}
         pendingPreparations={pendingPreparations}
         onDismissPreparation={onDismissPreparation}
         onConfigureAccount={onConfigureAccount}

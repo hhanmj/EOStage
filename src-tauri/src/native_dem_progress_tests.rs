@@ -30,6 +30,7 @@ fn product_owned_dem_reads_current_route_at_each_execution_start() {
             cache_limit_mb: 1024,
             tianditu_token: String::new(),
             asf_ssl_verify: true,
+            ..insar_application_service::ApplicationNetworkSettings::default()
         };
         std::fs::write(
             root.join("network-settings.json"),

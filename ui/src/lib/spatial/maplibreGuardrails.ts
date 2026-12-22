@@ -1,0 +1,286 @@
+import type { Bbox } from "../bridge.ts";
+import { resolveSceneFocusBbox } from "../nisarSubsetEstimate.ts";
+import { globePointerLonLat, type MapLibreProjectionType } from "./globeProtocol.ts";
+import { computeBboxSpanDeg, computeSphericalCentroid } from "./maplibreGeometry.ts";
+
+/** Auto-disable 3D Terrain below this zoom in globe mode to avoid low-zoom horizon artifacts. */
+export const GLOBE_TERRAIN_MIN_ZOOM = 9;
+/** Smoothly reset camera pitch to nadir below this zoom when viewing the 3D globe. */
+export const LOW_ZOOM_PITCH_RESET_THRESHOLD = 9;
+/** AOIs spanning more than this angle (deg) use spherical centroid `flyTo` instead of flat `fitBounds`. */
+export const SPHERICAL_FLYTO_SPAN_DEG = 90;
+
+export function shouldEnableTerrain(opts: {
+  projection: MapLibreProjectionType;
+  terrainRequested: boolean;
+  zoom: number;
+  minTerrainZoom?: number;
+}): boolean {
+  if (!opts.terrainRequested) return false;
+  if (opts.projection === "mercator") return false;
+  if (!Number.isFinite(opts.zoom)) return false;
+  const threshold = opts.minTerrainZoom ?? GLOBE_TERRAIN_MIN_ZOOM;
+  return opts.zoom >= threshold;
+}
+
+export function shouldResetPitchForLowZoomGlobe(opts: {
+  projection: MapLibreProjectionType;
+  zoom: number;
+  pitch: number;
+}): boolean {
+  if (opts.projection !== "globe") return false;
+  if (!Number.isFinite(opts.zoom) || !Number.isFinite(opts.pitch)) return false;
+  return opts.zoom < LOW_ZOOM_PITCH_RESET_THRESHOLD && opts.pitch > 1;
+}
+
+export type MapLibreGuardrailTarget = {
+  getZoom: () => number;
+  getPitch: () => number;
+  getBearing: () => number;
+  setProjection?: (projection: { type: MapLibreProjectionType }) => void;
+  setTerrain?: (terrain: { source: string; exaggeration: number } | null) => void;
+  easeTo?: (options: { pitch?: number; bearing?: number; duration?: number }) => void;
+  setLayoutProperty?: (layerId: string, name: "visibility", value: "visible" | "none") => unknown;
+  getLayer?: (layerId: string) => unknown;
+};
+
+/**
+ * Applies EOStage's MapLibre 2D/3D guardrails on a single map instance:
+ * - seamless `mercator` <-> `globe` switching via `setProjection`
+ * - auto-disable 3D terrain when `zoom < minTerrainZoom` in globe mode (or in mercator)
+ * - smooth pitch reset when entering low-zoom globe (always preserving `bearing`!)
+ */
+export function applyProjectionGuardrails(
+  map: MapLibreGuardrailTarget,
+  opts: {
+    projection: MapLibreProjectionType;
+    terrainRequested: boolean;
+    terrainSourceId: string;
+    hillshadeLayerId?: string;
+    switchProjection?: boolean;
+    reducedMotion?: boolean;
+    minTerrainZoom?: number;
+  },
+): { terrainActive: boolean; pitchReset: boolean } {
+  if (opts.switchProjection && typeof map.setProjection === "function") {
+    map.setProjection({ type: opts.projection });
+  }
+  const zoom = map.getZoom();
+  const pitch = map.getPitch();
+  const terrainActive = shouldEnableTerrain({
+    projection: opts.projection,
+    terrainRequested: opts.terrainRequested,
+    zoom,
+    minTerrainZoom: opts.minTerrainZoom,
+  });
+  if (typeof map.setTerrain === "function") {
+    map.setTerrain(
+      terrainActive ? { source: opts.terrainSourceId, exaggeration: 1.0 } : null,
+    );
+  }
+  if (opts.hillshadeLayerId && map.getLayer?.(opts.hillshadeLayerId)) {
+    map.setLayoutProperty?.(
+      opts.hillshadeLayerId,
+      "visibility",
+      terrainActive ? "visible" : "none",
+    );
+  }
+  const pitchReset =
+    shouldResetPitchForLowZoomGlobe({
+      projection: opts.projection,
+      zoom,
+      pitch,
+    })
+    || (opts.projection === "mercator" && Number.isFinite(pitch) && pitch > 1);
+  if (pitchReset && typeof map.easeTo === "function") {
+    map.easeTo({
+      pitch: 0,
+      bearing: map.getBearing(),
+      duration: opts.reducedMotion ? 0 : 280,
+    });
+  }
+  return { terrainActive, pitchReset };
+}
+
+export type UnprojectableMap = {
+  _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] };
+  unproject: (point: [number, number]) => { lng: number; lat: number } | null;
+};
+
+/**
+ * Globe-disk-safe pointer-to-WGS84 unprojection.
+ * Returns `null` for rays that miss the visible globe sphere so outer-space
+ * hover/clicks never report clamped horizon coordinates.
+ */
+export function safeMapPointerLonLat(opts: {
+  map: UnprojectableMap;
+  projection: MapLibreProjectionType;
+  point: { x: number; y: number };
+}): [number, number] | null {
+  const { map, projection, point } = opts;
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return null;
+  const camera = map._camera?.projectedCamera;
+  if (projection === "globe" && camera && (
+    camera.projection === "vertical-perspective"
+    || (camera.projection === "globe" && (camera.globeness ?? 0) > 0)
+  )) {
+    return globePointerLonLat(camera, point);
+  }
+  const raw = map.unproject([point.x, point.y]);
+  if (!raw || !Number.isFinite(raw.lng) || !Number.isFinite(raw.lat)) return null;
+  if (raw.lat < -90 || raw.lat > 90) return null;
+  let lon = raw.lng;
+  while (lon > 180) lon -= 360;
+  while (lon < -180) lon += 360;
+  return [lon, raw.lat];
+}
+
+export type MapLibrePadding =
+  | number
+  | { top: number; right: number; bottom: number; left: number };
+
+export type SceneFocusCommand =
+  | {
+      kind: "flyTo";
+      center: [number, number];
+      zoom: number;
+      bearing: number;
+      duration: number;
+    }
+  | {
+      kind: "fitBounds";
+      bounds: [[number, number], [number, number]];
+      padding: MapLibrePadding;
+      maxZoom: number;
+      bearing: number;
+      duration: number;
+    };
+
+function extractPositions(geojson: unknown): [number, number][] {
+  const out: [number, number][] = [];
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    const obj = node as Record<string, unknown>;
+    if (obj.type === "Feature") {
+      walk(obj.geometry);
+      return;
+    }
+    if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
+      for (const f of obj.features) walk(f);
+      return;
+    }
+    if (obj.type === "GeometryCollection" && Array.isArray(obj.geometries)) {
+      for (const g of obj.geometries) walk(g);
+      return;
+    }
+    if (obj.type === "Point" && Array.isArray(obj.coordinates)) {
+      out.push([Number(obj.coordinates[0]), Number(obj.coordinates[1])]);
+    } else if (obj.type === "LineString" && Array.isArray(obj.coordinates)) {
+      for (const p of obj.coordinates) {
+        if (Array.isArray(p)) out.push([Number(p[0]), Number(p[1])]);
+      }
+    } else if (obj.type === "Polygon" && Array.isArray(obj.coordinates)) {
+      for (const ring of obj.coordinates) {
+        if (Array.isArray(ring)) {
+          for (const p of ring) {
+            if (Array.isArray(p)) out.push([Number(p[0]), Number(p[1])]);
+          }
+        }
+      }
+    } else if (obj.type === "MultiPolygon" && Array.isArray(obj.coordinates)) {
+      for (const poly of obj.coordinates) {
+        if (Array.isArray(poly)) {
+          for (const ring of poly) {
+            if (Array.isArray(ring)) {
+              for (const p of ring) {
+                if (Array.isArray(p)) out.push([Number(p[0]), Number(p[1])]);
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+  walk(geojson);
+  return out;
+}
+
+/**
+ * Computes the camera focus command for an AOI or scene footprint, preserving
+ * EOStage's no-auto-north-reset (`bearing`), handling dateline wrap, and using
+ * spherical-centroid `flyTo` whenever the AOI spans `> 90°`.
+ */
+export function computeSceneFocusCamera(opts: {
+  bbox: Bbox;
+  geojson?: unknown;
+  currentBearing: number;
+  width: number;
+  maxZoom?: number;
+  padding?: MapLibrePadding;
+  reducedMotion?: boolean;
+}): SceneFocusCommand | null {
+  const { bbox, geojson, currentBearing, width, maxZoom = 13, padding = 40, reducedMotion = false } = opts;
+  const resolved = resolveSceneFocusBbox({ footprint_bbox: bbox, footprint_geojson: geojson }) ?? bbox;
+  if (![resolved.west, resolved.east, resolved.south, resolved.north].every(Number.isFinite)) {
+    return null;
+  }
+  if (resolved.south >= resolved.north) return null;
+
+  const span = computeBboxSpanDeg(resolved);
+  const duration = reducedMotion ? 0 : 300;
+  const bearing = Number.isFinite(currentBearing) ? currentBearing : 0;
+
+  // Opposite edges of a full world coincide on the sphere. Treating them
+  // as a narrow seam makes its centroid degenerate to the first corner.
+  if (resolved.east - resolved.west === 360) {
+    return {
+      kind: "fitBounds",
+      bounds: [[resolved.west, resolved.south], [resolved.east, resolved.north]],
+      padding, maxZoom, bearing, duration,
+    };
+  }
+
+  // Wide AOIs (>90° span) or antimeridian-crossing bboxes fly to their spherical centroid.
+  if (span.lonSpan > SPHERICAL_FLYTO_SPAN_DEG || span.latSpan > SPHERICAL_FLYTO_SPAN_DEG || span.crossesAntimeridian) {
+    const geomPts = geojson ? extractPositions(geojson) : [];
+    const fallbackPts: [number, number][] = span.crossesAntimeridian
+      ? [
+          [resolved.west, resolved.south],
+          [resolved.west, resolved.north],
+          [resolved.east, resolved.south],
+          [resolved.east, resolved.north],
+        ]
+      : [
+          [resolved.west, resolved.south],
+          [(resolved.west + resolved.east) / 2, resolved.south],
+          [resolved.east, resolved.south],
+          [resolved.east, resolved.north],
+          [(resolved.west + resolved.east) / 2, resolved.north],
+          [resolved.west, resolved.north],
+        ];
+    const center = computeSphericalCentroid(geomPts.length > 0 ? geomPts : fallbackPts) ?? [0, 0];
+    const dominantSpan = Math.max(span.lonSpan, span.latSpan * 1.4, 1);
+    const effectiveWidth = Math.max(256, width || 640);
+    const zoom = Math.max(0.5, Math.min(maxZoom, Math.log2((360 * effectiveWidth) / (256 * dominantSpan)) - 0.8));
+    return {
+      kind: "flyTo",
+      center,
+      zoom,
+      bearing,
+      duration,
+    };
+  }
+
+  if (resolved.west >= resolved.east) return null;
+  return {
+    kind: "fitBounds",
+    bounds: [
+      [resolved.west, resolved.south],
+      [resolved.east, resolved.north],
+    ],
+    padding,
+    maxZoom,
+    bearing,
+    duration,
+  };
+}

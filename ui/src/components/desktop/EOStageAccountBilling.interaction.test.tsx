@@ -409,9 +409,6 @@ test("4. AgentModelPicker always pins EOStage 官方 first above custom default 
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, "gpt-5.4");
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  await waitFor(() => view.getByTestId("model-picker-models-pane"));
-  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
   const pane = await waitFor(() => view.getByTestId("model-picker-channels-pane"));
   assert.equal(view.queryByTestId("model-picker-default-option"), null);
 
@@ -548,7 +545,8 @@ test("7. Collapsed sidebar opens unified spring Credits popover and BillingModal
   );
   fireEvent.click(railView.getByTestId("rail-account-btn"));
   const popover = await waitFor(() => railView.getByTestId("rail-account-popover"));
-  assert.ok(popover.className.includes("sp-spring-dropdown-surface"));
+  assert.ok(popover.className.includes("sp-intentional-menu"));
+  assert.equal(popover.getAttribute("data-intentional-menu-state"), "open");
   const navEl = railView.container.querySelector("nav");
   assert.ok(navEl?.className.includes("overflow-visible"), "collapsed rail must allow account popover overflow");
   assert.ok(popover.textContent?.includes("3,000 Credits"));
@@ -596,9 +594,6 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
     );
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    await waitFor(() => view.getByTestId("model-picker-models-pane"));
-    assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
     await waitFor(() => view.getByTestId("model-picker-channels-pane"));
 
     // Custom channel is initially selected -> sync button must NOT render

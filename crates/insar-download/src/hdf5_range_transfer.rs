@@ -30,10 +30,10 @@ use hdf5_sys::h5t::H5Tencode;
 use hdf5_sys::h5t::{H5Tclose, H5Topen2};
 use insar_core::{
     validate_request_against_snapshot_item, NisarSubsetByteRangeV1, NisarSubsetChecksumAlgorithm,
-    NisarSubsetFrequency, NisarSubsetRangeState, NisarSubsetRequestManifestV1,
-    NisarSubsetSourceIdentityV1, NisarSubsetSourceValidatorV1, NisarSubsetTransferManifestV1,
-    NisarSubsetTransferState, NisarSubsetValidatorKind, ProxyPolicy, SnapshotItem,
-    NISAR_SUBSET_MAX_TRANSFER_CANONICAL_JSON_BYTES,
+    NisarSubsetFrequency, NisarSubsetLogicalWindowV1, NisarSubsetRangeState,
+    NisarSubsetRequestManifestV1, NisarSubsetSourceIdentityV1, NisarSubsetSourceValidatorV1,
+    NisarSubsetTransferManifestV1, NisarSubsetTransferState, NisarSubsetValidatorKind, ProxyPolicy,
+    SnapshotItem, NISAR_SUBSET_MAX_TRANSFER_CANONICAL_JSON_BYTES,
 };
 use reqwest::header::{HeaderName, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG};
 use reqwest::StatusCode;
@@ -44,10 +44,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[cfg(feature = "nisar-subset-production")]
-use insar_provider::asf::nisar_subset::{plan_nisar_subset, supported_dataset_polarizations};
+use insar_provider::asf::nisar_subset::{
+    plan_nisar_subset, supported_dataset_polarizations, supported_ssar_dataset_polarizations,
+};
 
 use crate::http_transfer::ExactRangeSendOutcome;
-#[cfg(feature = "nisar-subset-production")]
 use crate::nisar_science_root::NisarScienceRoot;
 use crate::pinned_directory::PinnedDirectory;
 use crate::safe_promotion::{promote_verified_closed_artifact, VerifiedClosedArtifact};
@@ -784,17 +785,22 @@ pub fn build_live_nisar_subset_request(
     // prefix, builds real geolocation evidence, and delegates request planning
     // to the provider `plan_nisar_subset` so there is exactly one geometry
     // implementation and one manifest builder.
-    if swath != "LSAR_RSLC" || !supported_dataset_polarizations(&frequency).contains(&polarization)
-    {
+    let root = NisarScienceRoot::from_swath(swath).ok_or(Hdf5RangeTransferError::RangeInvalid)?;
+    let supported_pol = match root {
+        NisarScienceRoot::Lsar => {
+            supported_dataset_polarizations(&frequency).contains(&polarization)
+        }
+        NisarScienceRoot::Ssar => {
+            frequency == NisarSubsetFrequency::A
+                && supported_ssar_dataset_polarizations().contains(&polarization)
+        }
+    };
+    if !supported_pol {
         return Err(Hdf5RangeTransferError::RangeInvalid);
     }
     let file =
         crate::hdf5_file::open(sparse_path).map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
-    let science_path = format!(
-        "/science/LSAR/RSLC/swaths/frequency{}/{}",
-        frequency_label(&frequency),
-        polarization
-    );
+    let science_path = root.selected_science_path(frequency_label(&frequency), polarization);
     let science = file
         .dataset(&science_path)
         .map_err(|_| Hdf5RangeTransferError::WindowIdentityMismatch)?;
@@ -816,8 +822,9 @@ pub fn build_live_nisar_subset_request(
     // [height, line, sample]; node axes are the line/sample indices (sparse
     // node rows/columns are the full radar line/sample grid at the grid
     // spacing). We use the complete coordinate axes as the sparse grid nodes.
+    let geolocation_path = root.geolocation_path();
     let group = file
-        .group("/science/LSAR/RSLC/metadata/geolocationGrid")
+        .group(&geolocation_path)
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
     let height_values: Vec<f64> = group
         .dataset("heightAboveEllipsoid")
@@ -872,15 +879,13 @@ pub fn build_live_nisar_subset_request(
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?
         .read_raw()
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
+    let swath_zero_doppler_path = root.zero_doppler_time_path();
     let swath_zero_doppler_time: Vec<f64> = file
-        .dataset("/science/LSAR/RSLC/swaths/zeroDopplerTime")
+        .dataset(&swath_zero_doppler_path)
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?
         .read_raw()
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
-    let swath_slant_range_path = format!(
-        "/science/LSAR/RSLC/swaths/frequency{}/slantRange",
-        frequency_label(&frequency),
-    );
+    let swath_slant_range_path = root.slant_range_path(frequency_label(&frequency));
     let swath_slant_range: Vec<f64> = file
         .dataset(&swath_slant_range_path)
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?
@@ -955,10 +960,7 @@ fn estimate_live_nisar_remote_bytes(
     for window in &request.mapping.windows {
         let mut paths = vec![window.dataset_path.clone()];
         if window.validity_mask_required {
-            paths.push(format!(
-                "/science/LSAR/RSLC/swaths/frequency{}/inputDataExceptionMask",
-                frequency_label(&window.frequency)
-            ));
+            paths.push(validity_mask_dataset_path(window)?);
         }
         for path in paths {
             if !datasets.insert((window.component_id, path.clone())) {
@@ -1088,6 +1090,7 @@ pub(crate) struct Hdf5ChunkPhysicalRangeV1 {
 pub(crate) enum Hdf5ChunkDatatypeV1 {
     ComplexF32LittleEndianRi,
     UnsignedU8,
+    UnsignedU16,
 }
 
 impl Hdf5ChunkDatatypeV1 {
@@ -1095,6 +1098,7 @@ impl Hdf5ChunkDatatypeV1 {
         match self {
             Self::ComplexF32LittleEndianRi => 8,
             Self::UnsignedU8 => 1,
+            Self::UnsignedU16 => 2,
         }
     }
 }
@@ -2207,17 +2211,11 @@ pub fn live_nisar_range_plan_from_sparse_hdf5(
     let mut datasets = BTreeSet::<(u16, String)>::new();
     for window in &request.mapping.windows {
         let component_id = window.component_id;
-        let mut required = vec![(
-            window.dataset_path.clone(),
-            Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi,
-        )];
+        let mut required = vec![(window.dataset_path.clone(), true)];
         if window.validity_mask_required {
-            required.push((
-                validity_mask_dataset_path(&window.frequency),
-                Hdf5ChunkDatatypeV1::UnsignedU8,
-            ));
+            required.push((validity_mask_dataset_path(window)?, false));
         }
-        for (dataset_path, datatype) in required {
+        for (dataset_path, is_science) in required {
             if !datasets.insert((window.component_id, dataset_path.clone())) {
                 continue;
             }
@@ -2236,8 +2234,15 @@ pub fn live_nisar_range_plan_from_sparse_hdf5(
             }
             let dataset_shape = [shape[0] as u64, shape[1] as u64];
             let chunk_shape = [chunk_shape[0] as u64, chunk_shape[1] as u64];
-            let (datatype_sha256, fill_value_definition, fill_value_hex, filter_pipeline) =
-                qualify_source_dataset_identity(&dataset, datatype)?;
+            let (datatype, datatype_sha256, fill_value_definition, fill_value_hex, filter_pipeline) =
+                if is_science {
+                    let kind = Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi;
+                    let (sha, def, hex, pipeline) =
+                        qualify_source_dataset_identity(&dataset, kind)?;
+                    (kind, sha, def, hex, pipeline)
+                } else {
+                    qualify_mask_source_dataset_identity(&dataset)?
+                };
             if dataset_shape.contains(&0)
                 || chunk_shape.contains(&0)
                 || dataset_shape[0] < window.line_end_exclusive
@@ -2340,14 +2345,14 @@ pub(crate) struct NisarPlanningPhysicalRangeCatalogV2 {
 }
 
 #[cfg(feature = "nisar-subset-production")]
-fn selected_science_frequency_label_v2(
+fn selected_science_frequency_labels_v2(
     selected_science_paths: &[String],
     science_root: NisarScienceRoot,
-) -> Result<&'static str, Hdf5RangeTransferError> {
+) -> Result<Vec<&'static str>, Hdf5RangeTransferError> {
     let swaths_path = science_root.swaths_path();
     let frequency_a_prefix = format!("{swaths_path}/frequencyA/");
     let frequency_b_prefix = format!("{swaths_path}/frequencyB/");
-    let mut selected_frequency = None;
+    let mut labels = Vec::new();
     for path in selected_science_paths {
         let frequency = if path.starts_with(&frequency_a_prefix) {
             "A"
@@ -2356,13 +2361,15 @@ fn selected_science_frequency_label_v2(
         } else {
             return Err(Hdf5RangeTransferError::RangeInvalid);
         };
-        match selected_frequency {
-            None => selected_frequency = Some(frequency),
-            Some(existing) if existing == frequency => {}
-            Some(_) => return Err(Hdf5RangeTransferError::RangeInvalid),
+        if !labels.contains(&frequency) {
+            labels.push(frequency);
         }
     }
-    selected_frequency.ok_or(Hdf5RangeTransferError::RangeInvalid)
+    if labels.is_empty() {
+        return Err(Hdf5RangeTransferError::RangeInvalid);
+    }
+    labels.sort_unstable();
+    Ok(labels)
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -2372,8 +2379,8 @@ pub(crate) fn inspect_nisar_planning_physical_ranges_v2(
     science_root: NisarScienceRoot,
 ) -> Result<NisarPlanningPhysicalRangeCatalogV2, Hdf5RangeTransferError> {
     let geolocation_prefix = science_root.geolocation_path();
-    let selected_frequency =
-        selected_science_frequency_label_v2(selected_science_paths, science_root)?;
+    let selected_frequencies =
+        selected_science_frequency_labels_v2(selected_science_paths, science_root)?;
 
     let source_size = std::fs::metadata(source_path)
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?
@@ -2443,10 +2450,14 @@ pub(crate) fn inspect_nisar_planning_physical_ranges_v2(
         &mut geolocation_ranges,
         science_root,
     )?;
-    for path in [
-        science_root.zero_doppler_time_path(),
-        science_root.slant_range_path(selected_frequency),
-    ] {
+    for path in std::iter::once(science_root.zero_doppler_time_path())
+        .chain(
+            selected_frequencies
+                .iter()
+                .map(|frequency| science_root.slant_range_path(frequency)),
+        )
+        .collect::<Vec<_>>()
+    {
         let dataset = file
             .dataset(&path)
             .map_err(|_| Hdf5RangeTransferError::RangeInvalid)?;
@@ -2563,8 +2574,13 @@ pub(crate) fn discover_live_nisar_metadata_chunks_with_budget(
     let mut ranges = {
         let file = crate::hdf5_file::open(workspace.part_path())
             .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
+        let science_root = if file.group("/science/SSAR").is_ok() {
+            NisarScienceRoot::Ssar
+        } else {
+            NisarScienceRoot::Lsar
+        };
         let mut ranges = Vec::<(u64, u64)>::new();
-        collect_metadata_ranges(&file, "/", &mut ranges)?;
+        collect_metadata_ranges_for_science_root(&file, "/", &mut ranges, science_root)?;
         ranges
     };
     let (mut part, _identity) = open_part(&workspace.part_path(), full_product_bytes)?;
@@ -2709,15 +2725,6 @@ pub(crate) fn discover_live_nisar_metadata_chunks_with_budget(
 fn is_metadata_payload_path(path: &str, science_root: NisarScienceRoot) -> bool {
     path.starts_with(&format!("{}/", science_root.metadata_path()))
         || path.starts_with(&format!("{}/", science_root.identification_path()))
-}
-
-#[cfg(feature = "nisar-subset-production")]
-fn collect_metadata_ranges(
-    file: &hdf5::File,
-    prefix: &str,
-    ranges: &mut Vec<(u64, u64)>,
-) -> Result<(), Hdf5RangeTransferError> {
-    collect_metadata_ranges_for_science_root(file, prefix, ranges, NisarScienceRoot::Lsar)
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -2999,17 +3006,47 @@ fn validate_chunk_dataset_identity(
     {
         return Err(Hdf5RangeTransferError::RangeInvalid);
     }
-    let expected_kind = if request.mapping.windows.iter().any(|window| {
+    let is_science_dataset = request.mapping.windows.iter().any(|window| {
         window.component_id == chunk.component_id && window.dataset_path == chunk.dataset_path
-    }) {
-        Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi
+    });
+    let valid_kind = if is_science_dataset {
+        chunk.datatype == Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi
     } else {
-        Hdf5ChunkDatatypeV1::UnsignedU8
+        matches!(
+            chunk.datatype,
+            Hdf5ChunkDatatypeV1::UnsignedU8 | Hdf5ChunkDatatypeV1::UnsignedU16
+        )
     };
-    if chunk.datatype != expected_kind {
+    if !valid_kind {
         return Err(Hdf5RangeTransferError::RangeInvalid);
     }
     Ok(())
+}
+
+pub(crate) fn qualify_mask_source_dataset_identity(
+    dataset: &Dataset,
+) -> Result<
+    (
+        Hdf5ChunkDatatypeV1,
+        String,
+        Hdf5FillValueDefinitionV1,
+        Option<String>,
+        Hdf5ChunkFilterPipelineV1,
+    ),
+    Hdf5RangeTransferError,
+> {
+    let actual = dataset
+        .dtype()
+        .map_err(|_| Hdf5RangeTransferError::RangeInvalid)?;
+    let kind = if actual.is::<u8>() {
+        Hdf5ChunkDatatypeV1::UnsignedU8
+    } else if actual.is::<u16>() {
+        Hdf5ChunkDatatypeV1::UnsignedU16
+    } else {
+        return Err(Hdf5RangeTransferError::RangeInvalid);
+    };
+    let (sha, def, hex, pipeline) = qualify_source_dataset_identity(dataset, kind)?;
+    Ok((kind, sha, def, hex, pipeline))
 }
 
 pub(crate) fn qualify_source_dataset_identity(
@@ -3056,6 +3093,7 @@ pub(crate) fn qualify_source_dataset_identity(
             }))
         }
         Hdf5ChunkDatatypeV1::UnsignedU8 => Datatype::from_type::<u8>(),
+        Hdf5ChunkDatatypeV1::UnsignedU16 => Datatype::from_type::<u16>(),
     }
     .map_err(|_| Hdf5RangeTransferError::RangeInvalid)?;
     if actual != expected || actual.size() != expected_kind.element_size() {
@@ -3087,6 +3125,7 @@ pub(crate) fn supported_datatype_sha256(
             }))
         }
         Hdf5ChunkDatatypeV1::UnsignedU8 => Datatype::from_type::<u8>(),
+        Hdf5ChunkDatatypeV1::UnsignedU16 => Datatype::from_type::<u16>(),
     }
     .map_err(|_| Hdf5RangeTransferError::RangeInvalid)?;
     hdf5_datatype_sha256(&datatype)
@@ -3164,7 +3203,7 @@ fn chunk_maps_to_request(
         }
         let science = window.dataset_path == chunk.dataset_path;
         let mask = window.validity_mask_required
-            && validity_mask_dataset_path(&window.frequency) == chunk.dataset_path;
+            && validity_mask_dataset_path(window).is_ok_and(|path| path == chunk.dataset_path);
         if !science && !mask {
             return false;
         }
@@ -3200,12 +3239,22 @@ fn chunk_maps_to_request(
     })
 }
 
-fn validity_mask_dataset_path(frequency: &NisarSubsetFrequency) -> String {
-    let frequency = match frequency {
+fn validity_mask_dataset_path(
+    window: &NisarSubsetLogicalWindowV1,
+) -> Result<String, Hdf5RangeTransferError> {
+    let by_swath = NisarScienceRoot::from_swath(&window.swath);
+    let by_path = NisarScienceRoot::from_dataset_path(&window.dataset_path);
+    let root = match (by_swath, by_path) {
+        (Some(swath_root), Some(path_root)) if swath_root == path_root => swath_root,
+        (Some(swath_root), None) => swath_root,
+        (None, Some(path_root)) => path_root,
+        _ => return Err(Hdf5RangeTransferError::WindowIdentityMismatch),
+    };
+    let frequency = match window.frequency {
         NisarSubsetFrequency::A => "A",
         NisarSubsetFrequency::B => "B",
     };
-    format!("/science/LSAR/RSLC/swaths/frequency{frequency}/inputDataExceptionMask")
+    Ok(root.mask_path(frequency))
 }
 
 fn validate_science_chunk_coverage(
@@ -3225,18 +3274,18 @@ fn validate_science_chunk_coverage(
             window.chunk_shape,
         )?;
         if window.validity_mask_required {
-            let mask_path = validity_mask_dataset_path(&window.frequency);
+            let mask_path = validity_mask_dataset_path(window)?;
             let mask_layout = chunks
                 .iter()
                 .find(|chunk| {
                     chunk.component_id == window.component_id && chunk.dataset_path == mask_path
                 })
-                .map(|chunk| (chunk.dataset_shape, chunk.chunk_shape))
+                .map(|chunk| (chunk.dataset_shape, chunk.chunk_shape, chunk.datatype))
                 .ok_or(Hdf5RangeTransferError::WindowIdentityMismatch)?;
             if chunks.iter().any(|chunk| {
                 chunk.component_id == window.component_id
                     && chunk.dataset_path == mask_path
-                    && (chunk.dataset_shape, chunk.chunk_shape) != mask_layout
+                    && (chunk.dataset_shape, chunk.chunk_shape, chunk.datatype) != mask_layout
             }) {
                 return Err(Hdf5RangeTransferError::WindowIdentityMismatch);
             }
@@ -3438,6 +3487,40 @@ impl Hdf5RangeWorkspaceV1 {
         )
     }
 
+    /// Durable non-authoritative record of the last planning discovery failure
+    /// observed before `planning-workspace-v2.json` existed (no tokens/URLs).
+    #[cfg(feature = "nisar-subset-production")]
+    pub(crate) fn persist_planning_discovery_failure_v2(
+        &self,
+        canonical: &str,
+    ) -> Result<(), Hdf5RangeTransferError> {
+        let lock = self.acquire_lock()?;
+        self.verify_held_lock(&lock)?;
+        if canonical.is_empty() || canonical.len() > 64 * 1024 {
+            return Err(Hdf5RangeTransferError::Persistence);
+        }
+        persist_atomic_text(
+            self,
+            &self.fixed_child("planning-discovery-failure-v2.json.next"),
+            &self.fixed_child("planning-discovery-failure-v2.json"),
+            canonical,
+        )
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn load_planning_discovery_failure_v2(
+        &self,
+    ) -> Result<Option<String>, Hdf5RangeTransferError> {
+        self.root
+            .verify()
+            .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        read_guarded_checkpoint(
+            &self.fixed_child("planning-discovery-failure-v2.json"),
+            64 * 1024,
+        )
+    }
+
     pub(crate) fn load_archived_import_marker_v2(
         &self,
     ) -> Result<Option<String>, Hdf5RangeTransferError> {
@@ -3506,6 +3589,125 @@ impl Hdf5RangeWorkspaceV1 {
             Arc::try_unwrap(self.root).map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
         root.remove_after_verify()
             .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)
+    }
+
+    /// Safely remove a task/item-scoped NISAR Range recovery workspace
+    /// (`.nisar-subset-v2-recovery/<hash>` or `.insar-nisar-range/<task_id>`)
+    /// only when it exists, passes `PinnedDirectory` identity verification, and
+    /// is not locked by an active worker or recovery reader. Holds the
+    /// exclusive workspace lock throughout deletion so no concurrent worker can
+    /// re-acquire the lock mid-removal. Never touches finalized `.h5` files.
+    pub fn cleanup_if_unlocked(workspace_root: &Path) -> Result<bool, Hdf5RangeTransferError> {
+        let Some(parent) = workspace_root.parent() else {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        };
+        let allowed_parent = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, ".nisar-subset-v2-recovery" | ".insar-nisar-range"));
+        if !allowed_parent {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        let parent_is_real_dir = fs::symlink_metadata(parent)
+            .ok()
+            .is_some_and(|md| !md.file_type().is_symlink() && md.is_dir());
+        if !parent_is_real_dir {
+            if matches!(
+                fs::symlink_metadata(parent),
+                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                return Ok(false);
+            }
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        let metadata = match fs::symlink_metadata(workspace_root) {
+            Ok(md) => md,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if fs::read_dir(parent)
+                    .ok()
+                    .is_some_and(|mut entries| entries.next().is_none())
+                {
+                    let _ = fs::remove_dir(parent);
+                }
+                return Ok(false);
+            }
+            Err(_) => return Err(Hdf5RangeTransferError::WorkspaceInvalid),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        let workspace = Self::open_existing(workspace_root.to_path_buf())?;
+        let lock = workspace.acquire_lock_for_cleanup()?;
+        #[cfg(not(windows))]
+        {
+            // Keep `lock` live across `cleanup_after_success` so the exclusive
+            // flock remains held until the directory tree is removed.
+            workspace.cleanup_after_success()?;
+            drop(lock);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+            };
+
+            workspace.verify_held_lock(&lock)?;
+            let verified_dir = workspace.root.path().to_path_buf();
+            let entries = fs::read_dir(&verified_dir)
+                .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+            for entry in entries {
+                let entry = entry.map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+                if entry.file_name().to_string_lossy() == "range-workspace-v1.lock" {
+                    continue;
+                }
+                let entry_path = entry.path();
+                let md = fs::symlink_metadata(&entry_path)
+                    .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+                if md.is_dir() && !md.file_type().is_symlink() {
+                    fs::remove_dir_all(&entry_path)
+                        .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+                } else {
+                    fs::remove_file(&entry_path)
+                        .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+                }
+            }
+            let file = lock
+                .file
+                .as_ref()
+                .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            let marked = unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle() as _,
+                    FileDispositionInfo,
+                    (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                    u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
+                )
+            } != 0;
+            if !marked {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+            drop(lock);
+            let root = Arc::try_unwrap(workspace.root)
+                .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+            let removed = root
+                .remove_empty_after_verify()
+                .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+            if !removed {
+                return Ok(false);
+            }
+        }
+        if fs::symlink_metadata(parent)
+            .ok()
+            .is_some_and(|md| !md.file_type().is_symlink() && md.is_dir())
+            && fs::read_dir(parent)
+                .ok()
+                .is_some_and(|mut entries| entries.next().is_none())
+        {
+            let _ = fs::remove_dir(parent);
+        }
+        Ok(true)
     }
 
     pub fn part_path(&self) -> PathBuf {
@@ -3939,6 +4141,13 @@ impl Hdf5RangeWorkspaceV1 {
         acquire_hdf5_workspace_lock(&self.lock_path())
     }
 
+    fn acquire_lock_for_cleanup(&self) -> Result<Hdf5WorkspaceLockV1, Hdf5RangeTransferError> {
+        self.root
+            .verify()
+            .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        acquire_hdf5_workspace_lock_with_mode(&self.lock_path(), true)
+    }
+
     fn bind_plan(&self, plan: &Hdf5RangePlanV1) -> Result<(), Hdf5RangeTransferError> {
         self.root
             .verify()
@@ -4247,7 +4456,14 @@ impl Hdf5RangeWorkspaceV1 {
 pub(crate) fn acquire_hdf5_workspace_lock(
     path: &Path,
 ) -> Result<Hdf5WorkspaceLockV1, Hdf5RangeTransferError> {
-    let mut file = open_workspace_lock(path)?;
+    acquire_hdf5_workspace_lock_with_mode(path, false)
+}
+
+fn acquire_hdf5_workspace_lock_with_mode(
+    path: &Path,
+    for_cleanup: bool,
+) -> Result<Hdf5WorkspaceLockV1, Hdf5RangeTransferError> {
+    let mut file = open_workspace_lock_with_mode(path, for_cleanup)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -4354,21 +4570,50 @@ struct PartFileIdentityCheckpointV1 {
 
 #[cfg(windows)]
 fn open_workspace_lock(path: &Path) -> Result<File, Hdf5RangeTransferError> {
+    open_workspace_lock_with_mode(path, false)
+}
+
+#[cfg(windows)]
+fn open_workspace_lock_with_mode(
+    path: &Path,
+    for_cleanup: bool,
+) -> Result<File, Hdf5RangeTransferError> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        // Permit peers to open the stable lock inode and observe the OS lock,
-        // but deny delete/rename sharing while any owner is active.
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false);
+    if for_cleanup {
+        // Request GENERIC_READ | GENERIC_WRITE | DELETE so cleanup can apply
+        // FileDispositionInfo atomically on its held handle; if another active
+        // worker already holds the handle without FILE_SHARE_DELETE, Windows
+        // returns ERROR_SHARING_VIOLATION (32) which we fail closed as WorkspaceBusy.
+        opts.access_mode(0x8000_0000 | 0x4000_0000 | 0x0001_0000);
+    } else {
+        opts.read(true).write(true);
+    }
+    // Permit peers to open the stable lock inode and observe the OS lock,
+    // but deny delete/rename sharing while any owner is active.
+    let file = opts
         .share_mode(0x0000_0001 | 0x0000_0002)
         .custom_flags(0x0020_0000)
         .open(path)
-        .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        .map_err(|err| {
+            if err.raw_os_error() == Some(32) {
+                Hdf5RangeTransferError::WorkspaceBusy
+            } else {
+                Hdf5RangeTransferError::WorkspaceInvalid
+            }
+        })?;
     part_file_identity(&file)?;
     Ok(file)
+}
+
+#[cfg(not(windows))]
+fn open_workspace_lock_with_mode(
+    path: &Path,
+    _for_cleanup: bool,
+) -> Result<File, Hdf5RangeTransferError> {
+    open_workspace_lock(path)
 }
 
 // O_NOFOLLOW is an OS ABI constant and differs on Linux-family ARM targets.
@@ -6034,5 +6279,50 @@ mod coverage_tests {
     fn empty_or_absent_coverage_never_covers_an_interval() {
         assert!(!interval_is_fully_covered((0, 10), &[]));
         assert!(!interval_is_fully_covered((0, 0), &coverage(&[(0, 10)])));
+    }
+
+    #[test]
+    fn cleanup_if_unlocked_rejects_symlinks_and_preserves_busy_workspace() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-cleanup-unlocked-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let recovery_parent = root.join(".nisar-subset-v2-recovery");
+        let ws_dir = recovery_parent.join("item-hash-01");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("ranges.part"), b"partial-bytes").unwrap();
+
+        let ws = super::Hdf5RangeWorkspaceV1::open_existing(ws_dir.clone()).unwrap();
+        let lock = ws.acquire_lock().unwrap();
+        assert!(matches!(
+            super::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&ws_dir),
+            Err(super::Hdf5RangeTransferError::WorkspaceBusy)
+        ));
+        assert!(ws_dir.join("ranges.part").is_file());
+        drop(lock);
+        drop(ws);
+
+        assert!(super::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&ws_dir).unwrap());
+        assert!(!ws_dir.exists());
+        assert!(!recovery_parent.exists());
+
+        #[cfg(unix)]
+        {
+            let target_dir = root.join("symlink_target");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::fs::write(target_dir.join("keep.txt"), b"keep").unwrap();
+            std::os::unix::fs::symlink(&target_dir, &recovery_parent).unwrap();
+            assert!(matches!(
+                super::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&recovery_parent.join("child")),
+                Err(super::Hdf5RangeTransferError::WorkspaceInvalid)
+            ));
+            assert!(target_dir.join("keep.txt").is_file());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

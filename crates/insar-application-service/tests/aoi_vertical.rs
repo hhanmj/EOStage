@@ -388,13 +388,12 @@ fn working_administrative_aoi_reaches_asf_intersection_plan_and_frozen_batch() {
     assert_eq!(provider_request.query.aoi_geojson, Some(geometry.clone()));
     assert_eq!(provider_request.query.max_results, Some(20));
     let plan = plan_sar_query(&provider_request.query).expect("ASF query plans");
-    assert_eq!(plan.aoi_mode, AoiPlanMode::Exact);
+    assert_eq!(plan.aoi_mode, AoiPlanMode::Bbox);
     let intersects_with = plan
         .params
         .get("intersectsWith")
-        .expect("actual AOI becomes intersectsWith");
-    assert!(intersects_with.starts_with("POLYGON"));
-    assert!(intersects_with.contains("110.8 31.2"));
+        .expect("actual AOI projects to conservative bbox intersectsWith");
+    assert!(intersects_with.starts_with("POLYGON(("));
     assert!(!intersects_with.contains("107.8 28.5"));
     assert_eq!(plan.params.get("beamMode").map(String::as_str), Some("IW"));
     assert_eq!(
@@ -723,4 +722,166 @@ fn test_aoi_failure_boundaries() {
         .region_aoi
         .is_none());
     reopened.shutdown().unwrap();
+}
+
+#[test]
+fn kml_with_consecutive_duplicate_vertices_persists_working_aoi_across_restart() {
+    use insar_application_service::{ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest};
+
+    let temp = TempStore::new("kml-dedup-restart");
+    let service = ApplicationService::new(ApplicationServiceConfig::business_store(&temp.database));
+
+    let kml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Placemark>
+    <name>Dedup KML AOI</name>
+    <MultiGeometry>
+      <Polygon>
+        <outerBoundaryIs>
+          <LinearRing>
+            <coordinates>
+              117.1,31.7,0 117.1,31.7,0 117.5,31.7,0 117.5,32.0,0 117.5,32.0,0 117.1,32.0,0 117.1,31.7,0
+            </coordinates>
+          </LinearRing>
+        </outerBoundaryIs>
+      </Polygon>
+    </MultiGeometry>
+  </Placemark>
+</kml>"#;
+
+    let preview = service
+        .aoi_import(&ApplicationAoiImportRequest {
+            source: "text".to_owned(),
+            path: None,
+            file_name: Some("dedup_aoi.kml".to_owned()),
+            text: Some(kml.to_owned()),
+            base64_data: None,
+            files: None,
+        })
+        .expect("aoi_import must accept KML with consecutive duplicate vertices");
+    let geojson = preview["geojson"].clone();
+    let ring = geojson["features"][0]["geometry"]["coordinates"][0]
+        .as_array()
+        .expect("imported polygon ring");
+    assert_eq!(ring.len(), 5);
+    assert!(ring.windows(2).all(|edge| edge[0] != edge[1]));
+
+    let normalized = service
+        .aoi_normalize(&ApplicationAoiNormalizeRequest {
+            geojson,
+            feature_ids: vec!["0".to_owned()],
+            name_field: Some("name".to_owned()),
+            download_mode: Some("merge".to_owned()),
+        })
+        .expect("aoi_normalize must succeed on deduplicated KML polygon");
+    let geometry = normalized["geometry"]
+        .as_object()
+        .expect("normalized geometry object")
+        .clone();
+    let bbox_obj = normalized["bbox"]
+        .as_object()
+        .expect("normalized bbox object");
+    let bbox = vec![
+        bbox_obj["west"].as_f64().expect("west"),
+        bbox_obj["south"].as_f64().expect("south"),
+        bbox_obj["east"].as_f64().expect("east"),
+        bbox_obj["north"].as_f64().expect("north"),
+    ];
+    assert_eq!(bbox, vec![117.1, 31.7, 117.5, 32.0]);
+
+    let saved = service
+        .set_working_aoi(&ApplicationSetWorkingAoiRequest {
+            source_kind: "uploaded_geometry".to_owned(),
+            geometry: geometry.clone(),
+            bbox: bbox.clone(),
+            crs: "EPSG:4326".to_owned(),
+            display_name: "Dedup KML AOI".to_owned(),
+        })
+        .expect("set_working_aoi must persist normalized KML geometry");
+    assert_eq!(saved.display_name, "Dedup KML AOI");
+    assert_eq!(saved.bbox, bbox);
+    service.shutdown().unwrap();
+
+    let reopened =
+        ApplicationService::new(ApplicationServiceConfig::business_store(&temp.database));
+    let restored = reopened
+        .working_aoi()
+        .expect("working_aoi query after restart must succeed")
+        .expect("persisted KML working AOI must survive restart");
+    assert_eq!(restored.display_name, "Dedup KML AOI");
+    assert_eq!(restored.bbox, vec![117.1, 31.7, 117.5, 32.0]);
+    assert_eq!(restored.geometry, geometry);
+    reopened.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn aoi_import_rejects_symlinked_primary_and_shapefile_sidecar_files() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempStore::new("symlink-reject");
+    let service = ApplicationService::new(ApplicationServiceConfig::business_store(&temp.database));
+
+    // 1) Symlinked primary GeoJSON must be rejected by O_NOFOLLOW.
+    let real_geojson = temp.root.join("real.geojson");
+    fs::write(
+        &real_geojson,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[117.0,31.0],[117.5,31.0],[117.5,31.5],[117.0,31.5],[117.0,31.0]]]}}]}"#,
+    )
+    .expect("write real geojson");
+    let link_geojson = temp.root.join("link.geojson");
+    symlink(&real_geojson, &link_geojson).expect("create symlink");
+    let err = service
+        .aoi_import(&insar_application_service::ApplicationAoiImportRequest {
+            source: "path".to_owned(),
+            path: Some(link_geojson.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .expect_err("symlinked primary AOI file must be rejected");
+    let err_msg = format!("{err:?}");
+    assert!(
+        err_msg.contains("链接") || err_msg.contains("不可读"),
+        "unexpected error for symlinked primary file: {err_msg}"
+    );
+
+    // 2) Real primary .shp with symlinked .dbf/.prj sidecar must be rejected by O_NOFOLLOW.
+    let shp_path = temp.root.join("parcel.shp");
+    let real_dbf = temp.root.join("external_target.dbf");
+    let link_dbf = temp.root.join("parcel.dbf");
+    fs::write(&shp_path, vec![0u8; 100]).expect("write stub shp");
+    fs::write(&real_dbf, vec![0u8; 32]).expect("write target dbf");
+    symlink(&real_dbf, &link_dbf).expect("create sidecar symlink");
+    let sidecar_err = service
+        .aoi_import(&insar_application_service::ApplicationAoiImportRequest {
+            source: "path".to_owned(),
+            path: Some(shp_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .expect_err("symlinked shapefile sidecar must be rejected");
+    let sidecar_msg = format!("{sidecar_err:?}");
+    assert!(
+        sidecar_msg.contains("parcel.dbf") && sidecar_msg.contains("不安全链接"),
+        "unexpected error for symlinked sidecar: {sidecar_msg}"
+    );
+
+    // Also verify symlinked .prj sidecar is rejected.
+    fs::remove_file(&link_dbf).expect("remove dbf symlink");
+    let real_prj = temp.root.join("external_target.prj");
+    let link_prj = temp.root.join("parcel.prj");
+    fs::write(&real_prj, b"GEOGCS[\"WGS 84\"]").expect("write target prj");
+    symlink(&real_prj, &link_prj).expect("create prj symlink");
+    let prj_err = service
+        .aoi_import(&insar_application_service::ApplicationAoiImportRequest {
+            source: "path".to_owned(),
+            path: Some(shp_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .expect_err("symlinked .prj sidecar must be rejected");
+    let prj_msg = format!("{prj_err:?}");
+    assert!(
+        prj_msg.contains("parcel.prj") && prj_msg.contains("不安全链接"),
+        "unexpected error for symlinked .prj sidecar: {prj_msg}"
+    );
+
+    service.shutdown().unwrap();
 }

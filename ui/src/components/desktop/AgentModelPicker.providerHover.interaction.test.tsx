@@ -103,7 +103,6 @@ test("provider hover immediately previews models without closing or changing the
   );
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
   const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
   const customButton = view.getByTestId("model-picker-channel-custom-provider");
 
@@ -141,7 +140,6 @@ test("provider click, focus, arrow keys, and Enter preserve preview and explicit
   );
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
   const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
   const customButton = view.getByTestId("model-picker-channel-custom-provider");
 
@@ -183,7 +181,6 @@ test("closed-popover Ctrl+T ignores a dismissed provider hover preview", async (
   );
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
   const customButton = await waitFor(() => view.getByTestId("model-picker-channel-custom-provider"));
   fireEvent.mouseEnter(customButton);
   assert.ok(view.getByTestId("model-picker-model-custom-model"));
@@ -211,7 +208,6 @@ test("provider roving focus supports arrows, Home, End, and Tab directly into th
   );
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
   const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
   const customButton = view.getByTestId("model-picker-channel-custom-provider");
   const thirdButton = view.getByTestId("model-picker-channel-custom-provider-two");
@@ -263,7 +259,6 @@ test("clicking or refocusing the viewed provider preserves search and official s
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   await user.click(view.getByTestId("model-picker-sync-official-btn"));
   await waitFor(() => assert.ok(view.getByTestId("model-picker-sync-status")));
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
   const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
   const search = view.getByTestId("model-picker-search-input");
   fireEvent.change(search, { target: { value: "free" } });

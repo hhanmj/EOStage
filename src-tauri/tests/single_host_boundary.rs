@@ -75,6 +75,7 @@ fn catalogue_selection_and_task_store_commands_do_not_wait_on_the_window_thread(
         "application_load_task_source_batch_page",
         "application_download_history_page",
         "application_download_task_event_page",
+        "application_export_download_task_manifest_csv",
         "application_list_task_conflict_files",
         "application_delete_task_conflict_files",
         "application_update_workbench_selection",
@@ -297,9 +298,17 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_conda_install_geo_package",
         "application_lbs_coord_transform",
         "application_coordinate_convert",
+        "application_scan_local_directory",
+        "application_read_local_file_preview",
+        "application_open_local_file",
+        "application_reveal_local_file",
         "application_mapgis_inspect",
         "application_mapgis_convert",
         "application_open_geodata_query",
+        "application_nisar_subset_submit_background",
+        "application_nisar_subset_submit_background_batch",
+        "application_nisar_write_multiframe_manifest",
+        "application_nisar_concat_rslc_subsets",
         "geodata_fetch_preview_data_url",
         "inspect_local_pmtiles",
         "read_local_pmtiles_tile",
@@ -317,11 +326,13 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_download_history_page",
         "application_download_task_event_page",
         "application_open_download_task_output",
+        "application_export_download_task_manifest_csv",
         "application_list_task_conflict_files",
         "application_delete_task_conflict_files",
         "application_open_external_url",
         "application_aoi_import",
         "application_aoi_normalize",
+        "application_inspect_local_gis_file",
         "application_admin_boundary_search",
         "application_admin_boundary_resolve",
         "application_admin_options",
@@ -395,6 +406,8 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_create_companion_orbit_task",
         "application_list_sources",
         "application_source_views",
+        "application_retire_source_view",
+        "application_record_source_view_batch",
         "application_provider_capabilities",
         "application_effective_capability",
         "application_search_start",
@@ -446,6 +459,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_preflight_nisar_subset_batch_v2",
         "application_prepare_nisar_subset_batch_v2",
         "application_confirm_nisar_subset_batch_task_v2",
+        "application_create_nisar_subset_task_from_scenes_v2",
         "application_append_nisar_subset_batch_task_v2",
         "application_read_nisar_subset_append_context_v2",
         "application_preflight_nisar_subset_append_v2",
@@ -456,6 +470,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_start_newly_confirmed_task",
         "application_update_search_workbench",
         "application_create_task",
+        "application_create_asf_full_scene_task",
         "application_preview_all_match_task",
         "application_create_all_match_task",
         "application_create_download_task",
@@ -473,6 +488,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_append_task_from_source_batch",
         "application_create_task_from_historical_source_batch",
         "application_create_burst_asset_task",
+        "application_plan_s1_burst_safe",
         "application_append_burst_asset_task",
         "application_create_historical_burst_asset_task",
         "application_task_action",
@@ -518,6 +534,9 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "agent_channels_get",
         "agent_disabled_items_get",
         "agent_disabled_items_set",
+        "agent_web_search_settings_get",
+        "agent_web_search_settings_save",
+        "agent_web_search_test",
         "agent_channels_save",
         "agent_channels_test",
         "agent_channels_models",
@@ -589,6 +608,8 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "ifg_manifest_open_dir",
         "desktop_active_resource_get",
         "desktop_active_resource_set",
+        "desktop_last_download_dir_get",
+        "desktop_last_download_dir_set",
         "shell_diagnostics_get_state",
         "shell_diagnostics_set_enabled",
         "shell_diagnostics_record",
@@ -596,6 +617,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "shell_diagnostics_clear",
         "shell_diagnostics_upload",
         "shell_check_app_update",
+        "shell_cancel_app_update_download",
         "shell_download_and_apply_app_update",
         "ui_smoke_status",
         "ui_smoke_report",
@@ -673,13 +695,17 @@ fn bounded_restore_and_page_commands_are_thin_typed_adapters() {
         commands,
         "application_create_task_from_workbench"
     ));
-    assert!(commands.contains("pub fn application_append_task_from_workbench"));
+    assert!(contains_typed_command(
+        commands,
+        "application_append_task_from_workbench"
+    ));
     assert!(!commands.contains("pub fn application_download_snapshot"));
     assert!(!commands.contains("pub fn application_service_restore"));
 
     for command in [
         "application_aoi_import",
         "application_aoi_normalize",
+        "application_inspect_local_gis_file",
         "application_admin_boundary_search",
         "application_admin_boundary_resolve",
         "application_admin_options",
@@ -726,10 +752,7 @@ fn bounded_restore_and_page_commands_are_thin_typed_adapters() {
         "application_resume_nisar_subset_task",
         "application_start_newly_confirmed_task",
     ] {
-        let start = commands
-            .find(&format!("pub fn {command}"))
-            .expect("batch NISAR command adapter exists");
-        let body = &commands[start..commands[start..].find("\n}").unwrap() + start + 2];
+        let body = command_block(commands, command);
         assert!(body.contains("validate_application_window(&window)?"));
         assert!(body.contains("map_err(application_error)"));
         assert!(!body.contains("url"));
@@ -738,6 +761,7 @@ fn bounded_restore_and_page_commands_are_thin_typed_adapters() {
     assert!(application.contains("pub fn preflight_nisar_subset_batch_v2"));
     assert!(application.contains("pub fn prepare_nisar_subset_batch_v2"));
     assert!(application.contains("pub fn confirm_nisar_subset_batch_task_v2"));
+    assert!(application.contains("pub fn create_nisar_subset_task_from_scenes_v2"));
     assert!(application.contains("pub fn append_nisar_subset_batch_task_v2"));
     assert!(application.contains("pub fn read_nisar_subset_append_context_v2"));
     assert!(application.contains("pub fn preflight_nisar_subset_append_v2"));
@@ -751,11 +775,7 @@ fn dem_command_carries_exact_aoi_identity_and_derives_windows_in_application_ser
     let commands = include_str!("../src/commands.rs");
     let application = include_str!("../src/application.rs");
 
-    let command_start = commands
-        .find("pub fn application_create_standalone_dem_task")
-        .expect("standalone DEM command exists");
-    let command = &commands
-        [command_start..commands[command_start..].find("\n}").unwrap() + command_start + 2];
+    let command = command_block(commands, "application_create_standalone_dem_task");
     assert!(command.contains("StandaloneDemAoiTaskRequest"));
     assert!(!command.contains("StandaloneDemTaskRequest"));
     assert!(application.contains("self.service.create_standalone_dem_aoi_task(request)"));
@@ -849,8 +869,10 @@ fn window_shutdown_is_registered_once_on_the_single_managed_state() {
         .nth(1)
         .and_then(|section| section.split(".plugin").next())
         .expect("single close hook section");
-    assert_eq!(close_hook.matches("state.shutdown()").count(), 1);
-    assert_eq!(close_hook.matches("worker.shutdown()").count(), 1);
+    assert_eq!(close_hook.matches(".shutdown_with_timeout(").count(), 4);
+    assert!(close_hook.contains("if spawn_result.is_err()"));
+    assert!(!close_hook.contains("worker.shutdown()"));
+    assert!(close_hook.contains("fallback_handle.exit(0)"));
     assert_eq!(library.matches(".manage(state)").count(), 1);
     assert_eq!(library.matches(".manage(compat_worker)").count(), 1);
     assert_eq!(library.matches(".manage(ui_smoke_state)").count(), 1);
@@ -963,6 +985,8 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         "agent_channels_get",
         "agent_disabled_items_get",
         "agent_disabled_items_set",
+        "agent_web_search_settings_get",
+        "agent_web_search_test",
         "agent_channels_save",
         "agent_channels_test",
         "agent_channels_models",
@@ -993,6 +1017,7 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         assert!(body.contains("map_err(agent_error)"), "{command}");
     }
     for command in [
+        "agent_web_search_settings_save",
         "agent_sync_public_model_registry",
         "agent_oauth_device_start",
         "agent_oauth_device_poll",
@@ -1050,6 +1075,9 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         "ifg_manifest_open_dir",
         "desktop_active_resource_get",
         "desktop_active_resource_set",
+        "desktop_last_download_dir_get",
+        "desktop_last_download_dir_set",
+        "shell_cancel_app_update_download",
         "shell_download_and_apply_app_update",
     ] {
         let body = command_block(commands, command);
@@ -1111,4 +1139,61 @@ fn desktop_constructs_one_shared_hyp3_runtime_for_commands_and_agent() {
     );
     assert!(agent.contains("hyp3_runtime: crate::hyp3::Hyp3RuntimeState,"));
     assert!(agent.contains("hyp3_runtime: Some(self.hyp3_runtime.clone())"));
+}
+
+#[test]
+fn download_and_task_commands_stay_off_the_window_thread() {
+    let commands = include_str!("../src/commands.rs");
+    for command in [
+        "application_open_download_task_output",
+        "application_plan_dem_task",
+        "application_create_dem_task",
+        "application_handoff_dem_conversion",
+        "application_resolve_dem_conversion_source",
+        "application_set_dem_source_identity",
+        "application_create_standalone_dem_task",
+        "application_import_scenes",
+        "application_match_orbits_directory",
+        "application_create_companion_orbit_task",
+        "application_create_orbit_task",
+        "application_create_standalone_orbit_task",
+        "application_create_nisar_remote_subset_task",
+        "application_prepare_nisar_subset_intent_v2",
+        "application_confirm_nisar_subset_task_v2",
+        "application_preflight_nisar_subset_batch_v2",
+        "application_prepare_nisar_subset_batch_v2",
+        "application_confirm_nisar_subset_batch_task_v2",
+        "application_append_nisar_subset_batch_task_v2",
+        "application_read_nisar_subset_append_context_v2",
+        "application_preflight_nisar_subset_append_v2",
+        "application_create_nisar_subset_successor_task_v2",
+        "application_read_nisar_archived_recovery_context_v2",
+        "application_create_nisar_archived_recovery_v2",
+        "application_resume_nisar_subset_task",
+        "application_start_newly_confirmed_task",
+        "application_append_download_task",
+        "application_append_task_from_workbench",
+        "application_append_task_from_source_batch",
+        "application_create_task_from_historical_source_batch",
+        "application_create_burst_asset_task",
+        "application_plan_s1_burst_safe",
+        "application_append_burst_asset_task",
+        "application_create_historical_burst_asset_task",
+        "application_update_download_task_view",
+        "application_archive_download_task",
+    ] {
+        let body = command_block(commands, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must not block the main window thread"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate window authority"
+        );
+        assert!(
+            body.contains("tauri::async_runtime::spawn_blocking(move ||"),
+            "{command} must execute blocking store/fs/opener work on blocking pool"
+        );
+    }
 }

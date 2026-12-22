@@ -136,6 +136,7 @@ export interface InsarInversionTabProps {
   onOpenInsarHyp3?: () => void;
   onOpenGacosRequest?: () => void;
   onPushToMap?: (layer: InsarMapOverlayLayer) => void;
+  onPreviewExportOnMap?: (filePath: string) => void | Promise<void>;
   inspectExternalGisOverride?: () => Promise<ExternalGisInspectReport | null>;
 }
 
@@ -220,6 +221,7 @@ export function InsarInversionTab({
   onOpenInsarHyp3,
   onOpenGacosRequest,
   onPushToMap,
+  onPreviewExportOnMap,
   inspectExternalGisOverride,
 }: InsarInversionTabProps) {
   const { t } = useI18n();
@@ -2180,6 +2182,7 @@ export function InsarInversionTab({
               onCheckWeather={() => void handleCheckWeather()}
               onExportFormat={(fmt) => void handleExportFormat(fmt)}
               lastExportInfo={lastExportInfo}
+              onPreviewExportOnMap={onPreviewExportOnMap}
               onPushToMap={
                 onPushToMap
                   ? () => {

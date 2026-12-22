@@ -16,7 +16,8 @@ use hdf5_sys::h5::{hsize_t, H5_index_t::H5_INDEX_NAME, H5_iter_order_t::H5_ITER_
 use hdf5_sys::h5g::{H5G_info_t, H5Gget_info};
 use hdf5_sys::h5i::hid_t;
 use hdf5_sys::h5l::{
-    H5L_info_t, H5Lexists, H5Lget_info_by_idx2, H5Lget_name_by_idx, H5L_TYPE_HARD,
+    H5L_info_t, H5Lexists, H5Lget_info_by_idx2, H5Lget_name_by_idx, H5Lget_val, H5L_TYPE_HARD,
+    H5L_TYPE_SOFT,
 };
 use hdf5_sys::h5p::{
     H5Pget_chunk, H5Pget_external_count, H5Pget_filter2, H5Pget_nfilters, H5P_DEFAULT,
@@ -47,6 +48,11 @@ const MAX_VALUE_ELEMENTS: usize = 16;
 const MAX_METADATA_STRING_BYTES: usize = 64 * 1024;
 const MAX_METADATA_READ_BYTES: usize = 64 * 1024;
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(2);
+/// Derived V2 candidates can be multi-gigabyte HDF5 files with hundreds of
+/// objects stored on slow/external volumes (for example USB ExFAT). Use a
+/// realistic I/O budget for the security scan rather than the small-file 2 s
+/// default.
+const DERIVED_V2_SECURITY_DEADLINE: Duration = Duration::from_secs(60);
 
 const IDENTIFICATION_PATH: &str = "/science/LSAR/identification";
 const SWATHS_PATH: &str = "/science/LSAR/RSLC/swaths";
@@ -116,19 +122,38 @@ impl NisarHdf5Validator {
 pub(crate) fn validate_derived_hdf5_security(
     candidate_path: &Path,
 ) -> Result<(), ArtifactValidationError> {
+    validate_v2_derived_hdf5_security(candidate_path, &[])
+}
+
+pub(crate) fn validate_v2_derived_hdf5_security(
+    candidate_path: &Path,
+    allowed_soft_links: &[(&str, &str)],
+) -> Result<(), ArtifactValidationError> {
+    validate_v2_derived_hdf5_security_with_deadline(
+        candidate_path,
+        allowed_soft_links,
+        DERIVED_V2_SECURITY_DEADLINE,
+    )
+}
+
+pub(crate) fn validate_v2_derived_hdf5_security_with_deadline(
+    candidate_path: &Path,
+    allowed_soft_links: &[(&str, &str)],
+    deadline_duration: Duration,
+) -> Result<(), ArtifactValidationError> {
     if !crate::hdf5_plugin_loading_disabled() {
         return Err(ArtifactValidationError::unavailable(
             ArtifactValidationIssue::PluginIsolationUnavailable,
         ));
     }
-    let deadline = Deadline::new(DEFAULT_DEADLINE)?;
+    let deadline = Deadline::new(deadline_duration)?;
     check_signature(candidate_path)?;
     deadline.check()?;
     let file = crate::hdf5_file::open(candidate_path).map_err(|error| hdf5_open_error(&error))?;
     if !file.is_read_only() {
         return Err(invalid(ArtifactValidationIssue::Hdf5Open));
     }
-    traverse_and_validate_security(&file, &deadline)
+    traverse_and_validate_security_with(&file, &deadline, allowed_soft_links)
 }
 
 impl Default for NisarHdf5Validator {
@@ -257,6 +282,14 @@ fn traverse_and_validate_security(
     file: &File,
     deadline: &Deadline,
 ) -> Result<(), ArtifactValidationError> {
+    traverse_and_validate_security_with(file, deadline, &[])
+}
+
+fn traverse_and_validate_security_with(
+    file: &File,
+    deadline: &Deadline,
+    allowed_soft_links: &[(&str, &str)],
+) -> Result<(), ArtifactValidationError> {
     let root = file
         .group("/")
         .map_err(|_| invalid(ArtifactValidationIssue::Hdf5Open))?;
@@ -281,7 +314,13 @@ fn traverse_and_validate_security(
 
     while let Some(parent) = pending.pop() {
         deadline.check()?;
-        let members = bounded_hard_link_names(&parent.group, deadline, &mut state.link_name_bytes)?;
+        let members = bounded_link_names_with_allowed_soft(
+            &parent.group,
+            &parent.path,
+            deadline,
+            &mut state.link_name_bytes,
+            allowed_soft_links,
+        )?;
 
         state.links = state
             .links
@@ -340,10 +379,12 @@ fn traverse_and_validate_security(
     Ok(())
 }
 
-fn bounded_hard_link_names(
+fn bounded_link_names_with_allowed_soft(
     group: &Group,
+    parent_path: &str,
     deadline: &Deadline,
     link_name_bytes: &mut usize,
+    allowed_soft_links: &[(&str, &str)],
 ) -> Result<Vec<String>, ArtifactValidationError> {
     let mut group_info = H5G_info_t::default();
     let status = hdf5::sync::sync(|| unsafe { H5Gget_info(group.id(), &mut group_info) });
@@ -371,9 +412,6 @@ fn bounded_hard_link_names(
         });
         if status < 0 {
             return Err(invalid(ArtifactValidationIssue::TraversalLimit));
-        }
-        if link_info.type_ != H5L_TYPE_HARD {
-            return Err(invalid(ArtifactValidationIssue::LinkNotHard));
         }
 
         let name_len = hdf5::sync::sync(|| unsafe {
@@ -417,6 +455,48 @@ fn bounded_hard_link_names(
             .map_err(|_| invalid(ArtifactValidationIssue::LinkNameLimit))?;
         if name.as_bytes().contains(&0) {
             return Err(invalid(ArtifactValidationIssue::LinkNameLimit));
+        }
+        if link_info.type_ == H5L_TYPE_SOFT {
+            let child = child_path(parent_path, name);
+            let Some((_, expected_target)) = allowed_soft_links
+                .iter()
+                .find(|(allowed_path, _)| *allowed_path == child)
+            else {
+                return Err(invalid(ArtifactValidationIssue::LinkNotHard));
+            };
+            let val_size = unsafe { *link_info.u.val_size() };
+            if val_size == 0 || val_size > MAX_NAME_BYTES {
+                return Err(invalid(ArtifactValidationIssue::LinkNotHard));
+            }
+            let name_c =
+                CString::new(name).map_err(|_| invalid(ArtifactValidationIssue::LinkNameLimit))?;
+            let mut val_buf = vec![0_u8; val_size];
+            let rc = hdf5::sync::sync(|| unsafe {
+                H5Lget_val(
+                    group.id(),
+                    name_c.as_ptr(),
+                    val_buf.as_mut_ptr().cast(),
+                    val_buf.len(),
+                    H5P_DEFAULT,
+                )
+            });
+            if rc < 0 {
+                return Err(invalid(ArtifactValidationIssue::LinkNotHard));
+            }
+            let target_end = val_buf
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(val_buf.len());
+            let Ok(actual_target) = std::str::from_utf8(&val_buf[..target_end]) else {
+                return Err(invalid(ArtifactValidationIssue::LinkNotHard));
+            };
+            if actual_target != *expected_target {
+                return Err(invalid(ArtifactValidationIssue::LinkNotHard));
+            }
+            continue;
+        }
+        if link_info.type_ != H5L_TYPE_HARD {
+            return Err(invalid(ArtifactValidationIssue::LinkNotHard));
         }
         members.push(name.to_owned());
     }

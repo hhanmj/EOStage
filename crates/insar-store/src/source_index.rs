@@ -94,6 +94,15 @@ CREATE TABLE IF NOT EXISTS task_snapshot_heads (
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct StoreBatchRouteKey {
+    pub provider_id: String,
+    pub logical_dataset: Option<String>,
+    pub native_collection_id: Option<String>,
+    pub dataset: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoreBatchRouteHeader {
     pub batch_id: String,
     pub provider_id: String,
@@ -114,6 +123,16 @@ pub struct StoreSourceView {
     pub pending_request_id: Option<String>,
     pub last_error: Option<TypedError>,
     pub updated_at: String,
+}
+
+/// Explicit outcome of `TaskStore::save_source_view_batch`.
+/// `persisted` is `true` only when this call wrote the new batch and advanced
+/// `source_views`; `false` means a CAS, pending, cutoff, or retention guard
+/// declined the write and `view` reflects the retained row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveSourceViewBatchOutcome {
+    pub view: StoreSourceView,
+    pub persisted: bool,
 }
 
 fn query_text<'a>(query: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -390,6 +409,37 @@ fn valid_view_key(resource_id: &str, request_id: Option<&str>) -> Result<(), Sto
     Ok(())
 }
 
+fn valid_batch_id(batch_id: &str) -> bool {
+    !batch_id.trim().is_empty() && batch_id.len() <= 128 && !batch_id.chars().any(char::is_control)
+}
+
+fn timestamp_strictly_after(candidate_at: &str, reference_at: &str) -> bool {
+    match (
+        crate::history::parse_rfc3339_utc_nanos(candidate_at),
+        crate::history::parse_rfc3339_utc_nanos(reference_at),
+    ) {
+        (Some(cand), Some(reference)) => cand > reference,
+        _ => candidate_at > reference_at,
+    }
+}
+
+fn batch_timestamp_is_newer(
+    candidate_at: &str,
+    candidate_batch: &str,
+    existing_at: &str,
+    existing_batch: &str,
+) -> bool {
+    match (
+        crate::history::parse_rfc3339_utc_nanos(candidate_at),
+        crate::history::parse_rfc3339_utc_nanos(existing_at),
+    ) {
+        (Some((cand_sec, cand_ns)), Some((exist_sec, exist_ns))) => {
+            (cand_sec, cand_ns, candidate_batch) > (exist_sec, exist_ns, existing_batch)
+        }
+        _ => (candidate_at, candidate_batch) > (existing_at, existing_batch),
+    }
+}
+
 fn ensure_view_row(connection: &Connection, resource_id: &str, at: &str) -> Result<(), StoreError> {
     connection.execute(
         "INSERT OR IGNORE INTO source_views(resource_id, item_count, updated_at) VALUES (?1, 0, ?2)",
@@ -429,6 +479,23 @@ impl TaskStore {
                 native_collection_id: row.get(4)?,
                 dataset: row.get(5)?,
                 item_count: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_view_eligible_route_keys(&self) -> Result<Vec<StoreBatchRouteKey>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT provider_id, logical_dataset, native_collection_id, dataset
+             FROM search_batch_headers
+             WHERE view_eligible = 1",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(StoreBatchRouteKey {
+                provider_id: row.get(0)?,
+                logical_dataset: row.get(1)?,
+                native_collection_id: row.get(2)?,
+                dataset: row.get(3)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -479,7 +546,9 @@ impl TaskStore {
         at: &str,
     ) -> Result<(), StoreError> {
         valid_view_key(resource_id, request_id)?;
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let header: Option<(String, i64, bool)> = transaction
             .query_row(
                 "SELECT created_at, candidate_count, view_eligible
@@ -495,13 +564,27 @@ impl TaskStore {
             ));
         }
         ensure_view_row(&transaction, resource_id, at)?;
-        transaction.execute(
-            "UPDATE source_views
-             SET batch_id = ?2, searched_at = ?3, item_count = ?4, updated_at = ?5
-             WHERE resource_id = ?1
-               AND (batch_id IS NULL OR searched_at < ?3 OR (searched_at = ?3 AND batch_id < ?2))",
-            params![resource_id, batch_id, created_at, count, at],
-        )?;
+        let existing: Option<(Option<String>, Option<String>)> = transaction
+            .query_row(
+                "SELECT batch_id, searched_at FROM source_views WHERE resource_id = ?1",
+                [resource_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let should_advance = match existing {
+            Some((Some(ref old_batch), Some(ref old_searched_at))) => {
+                batch_timestamp_is_newer(&created_at, batch_id, old_searched_at, old_batch)
+            }
+            _ => true,
+        };
+        if should_advance {
+            transaction.execute(
+                "UPDATE source_views
+                 SET batch_id = ?2, searched_at = ?3, item_count = ?4, updated_at = ?5
+                 WHERE resource_id = ?1",
+                params![resource_id, batch_id, created_at, count, at],
+            )?;
+        }
         if let Some(request_id) = request_id {
             transaction.execute(
                 "UPDATE source_views
@@ -515,6 +598,181 @@ impl TaskStore {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Conditionally retire a stale unified batch pointer for `resource_id`
+    /// when a fresh non-batch live search (such as multi-tier NISAR or
+    /// open-geodata) supersedes it, without ever wiping an active pending
+    /// request or a newer/unexpected batch.
+    pub fn retire_source_view(
+        &mut self,
+        resource_id: &str,
+        expected_batch_id: Option<&str>,
+        route_keys: &[StoreBatchRouteKey],
+        cutoff_at: &str,
+        updated_at: &str,
+    ) -> Result<bool, StoreError> {
+        valid_view_key(resource_id, None)?;
+        if let Some(expected) = expected_batch_id {
+            if !valid_batch_id(expected) {
+                return Err(StoreError::invalid("invalid expected source view batch ID"));
+            }
+        }
+        if crate::history::parse_rfc3339_utc_nanos(cutoff_at).is_none()
+            || crate::history::parse_rfc3339_utc_nanos(updated_at).is_none()
+        {
+            return Err(StoreError::invalid("invalid source view retire timestamp"));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_view: Option<(Option<String>, Option<String>, Option<String>)> = transaction
+            .query_row(
+                "SELECT batch_id, searched_at, pending_request_id
+                 FROM source_views WHERE resource_id = ?1",
+                [resource_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let mut current_batch_id: Option<String> = None;
+        if let Some((view_batch_id, current_searched_at, pending_request_id)) = current_view {
+            if pending_request_id.is_some() {
+                return Ok(false);
+            }
+            if let Some(expected) = expected_batch_id {
+                if view_batch_id
+                    .as_deref()
+                    .is_some_and(|current| current != expected)
+                {
+                    return Ok(false);
+                }
+            }
+            if current_searched_at
+                .as_deref()
+                .is_some_and(|searched_at| timestamp_strictly_after(searched_at, cutoff_at))
+            {
+                return Ok(false);
+            }
+            current_batch_id = view_batch_id;
+        }
+
+        let expected_header: Option<(String, StoreBatchRouteKey)> = match expected_batch_id {
+            Some(expected) => transaction
+                .query_row(
+                    "SELECT created_at, provider_id, logical_dataset, native_collection_id, dataset
+                     FROM search_batch_headers WHERE batch_id = ?1",
+                    [expected],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            StoreBatchRouteKey {
+                                provider_id: row.get(1)?,
+                                logical_dataset: row.get(2)?,
+                                native_collection_id: row.get(3)?,
+                                dataset: row.get(4)?,
+                            },
+                        ))
+                    },
+                )
+                .optional()?,
+            None => None,
+        };
+        if let Some(expected) = expected_batch_id {
+            let matches_current_view = current_batch_id.as_deref() == Some(expected);
+            let matches_route = expected_header
+                .as_ref()
+                .is_some_and(|(_, route_key)| route_keys.contains(route_key));
+            if !matches_current_view && !matches_route {
+                return Ok(false);
+            }
+        }
+        let expected_created_at = expected_header.map(|(created_at, _)| created_at);
+        if expected_created_at
+            .as_deref()
+            .is_some_and(|created_at| timestamp_strictly_after(created_at, cutoff_at))
+        {
+            return Ok(false);
+        }
+
+        let mut retired_any_header = false;
+        let mut header_batches_to_retire = Vec::<String>::new();
+        if let Some(expected) = expected_batch_id {
+            if expected_created_at.is_some() {
+                header_batches_to_retire.push(expected.to_owned());
+            }
+        }
+        if !route_keys.is_empty() {
+            let mut query_stmt = transaction.prepare(
+                "SELECT batch_id, created_at
+                 FROM search_batch_headers
+                 WHERE view_eligible = 1
+                   AND provider_id = ?1
+                   AND logical_dataset IS ?2
+                   AND native_collection_id IS ?3
+                   AND dataset IS ?4",
+            )?;
+            for key in route_keys {
+                let rows = query_stmt.query_map(
+                    params![
+                        key.provider_id,
+                        key.logical_dataset,
+                        key.native_collection_id,
+                        key.dataset,
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?;
+                for row in rows {
+                    let (cand_batch_id, cand_created_at) = row?;
+                    if timestamp_strictly_after(&cand_created_at, cutoff_at) {
+                        continue;
+                    }
+                    if let (Some(expected), Some(exp_created_at)) =
+                        (expected_batch_id, expected_created_at.as_deref())
+                    {
+                        if cand_batch_id != expected
+                            && batch_timestamp_is_newer(
+                                &cand_created_at,
+                                &cand_batch_id,
+                                exp_created_at,
+                                expected,
+                            )
+                        {
+                            continue;
+                        }
+                    }
+                    header_batches_to_retire.push(cand_batch_id);
+                }
+            }
+        }
+        header_batches_to_retire.sort();
+        header_batches_to_retire.dedup();
+        if !header_batches_to_retire.is_empty() {
+            let mut update_header = transaction.prepare(
+                "UPDATE search_batch_headers SET view_eligible = 0
+                 WHERE batch_id = ?1 AND view_eligible = 1",
+            )?;
+            for batch_id in &header_batches_to_retire {
+                if update_header.execute([batch_id])? > 0 {
+                    retired_any_header = true;
+                }
+            }
+        }
+
+        let updated_view_rows = transaction.execute(
+            "UPDATE source_views
+             SET batch_id = NULL,
+                 searched_at = NULL,
+                 item_count = 0,
+                 last_error_json = NULL,
+                 updated_at = ?2
+             WHERE resource_id = ?1
+               AND pending_request_id IS NULL
+               AND (?3 IS NULL OR batch_id IS NULL OR batch_id = ?3)
+               AND (batch_id IS NOT NULL OR searched_at IS NOT NULL OR last_error_json IS NOT NULL)",
+            params![resource_id, updated_at, expected_batch_id],
+        )?;
+        transaction.commit()?;
+        Ok(retired_any_header || updated_view_rows > 0)
     }
 
     /// A failed search records only its typed error; the batch pointer stays.
@@ -556,6 +814,229 @@ impl TaskStore {
             params![resource_id, request_id, at],
         )?;
         Ok(())
+    }
+
+    /// Persist a view-eligible search batch and advance `source_views` for
+    /// `resource_id` in a single transaction, without overwriting the legacy
+    /// `workbench_state` slot. Used by dedicated multi-product searches (such
+    /// as NISAR L-Band `nisar_products` and S-Band `bhoonidhi_sband_products`)
+    /// so switching sources and restarting both restore the latest results.
+    ///
+    /// Enforces non-empty candidates, active-pending protection, optional
+    /// `expected_batch_id` / `cutoff_at` CAS guards, monotonic `(created_at,
+    /// batch_id)` ordering, and a bounded serialized payload cap *before*
+    /// inserting any `search_batches` row (zero side effects on rejection).
+    pub fn save_source_view_batch(
+        &mut self,
+        resource_id: &str,
+        batch: &FrozenSearchBatch,
+        at: &str,
+        expected_batch_id: Option<&str>,
+        cutoff_at: Option<&str>,
+    ) -> Result<SaveSourceViewBatchOutcome, StoreError> {
+        const MAX_SOURCE_VIEW_BATCH_JSON_BYTES: usize = 16 * 1024 * 1024;
+        valid_view_key(resource_id, None)?;
+        batch.validate().map_err(StoreError::invalid)?;
+        if batch.candidates.is_empty() {
+            return Err(StoreError::invalid(
+                "source view batch must contain at least one candidate",
+            ));
+        }
+        if let Some(expected) = expected_batch_id {
+            if !valid_batch_id(expected) {
+                return Err(StoreError::invalid("invalid expected source view batch ID"));
+            }
+        }
+        if let Some(cutoff) = cutoff_at {
+            if crate::history::parse_rfc3339_utc_nanos(cutoff).is_none() {
+                return Err(StoreError::invalid(
+                    "invalid source view batch cutoff timestamp",
+                ));
+            }
+        }
+        if crate::history::parse_rfc3339_utc_nanos(&batch.created_at).is_none()
+            || crate::history::parse_rfc3339_utc_nanos(at).is_none()
+        {
+            return Err(StoreError::invalid("invalid source view batch timestamp"));
+        }
+        let batch_json = serde_json::to_string(batch).map_err(StoreError::Corrupt)?;
+        if batch_json.len() > MAX_SOURCE_VIEW_BATCH_JSON_BYTES {
+            return Err(StoreError::invalid(
+                "source view batch serialized payload exceeds maximum size",
+            ));
+        }
+        let candidate_count = batch.candidates.len() as u64;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        struct CurrentSourceViewRow {
+            batch_id: Option<String>,
+            item_count: i64,
+            searched_at: Option<String>,
+            pending_request_id: Option<String>,
+            last_error_json: Option<String>,
+            updated_at: String,
+        }
+        let current_view = transaction
+            .query_row(
+                "SELECT batch_id, item_count, searched_at, pending_request_id, last_error_json, updated_at
+                 FROM source_views WHERE resource_id = ?1",
+                [resource_id],
+                |row| {
+                    Ok(CurrentSourceViewRow {
+                        batch_id: row.get(0)?,
+                        item_count: row.get(1)?,
+                        searched_at: row.get(2)?,
+                        pending_request_id: row.get(3)?,
+                        last_error_json: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(cur) = current_view {
+            let decline_reason = if cur.pending_request_id.is_some() {
+                true
+            } else if let Some(expected) = expected_batch_id {
+                // Never treat a retired/cleared `batch_id = NULL` as matching an
+                // older `expected_batch_id` from before retirement.
+                cur.batch_id.as_deref() != Some(expected)
+            } else {
+                false
+            };
+            // When `searched_at` was cleared by retirement, `updated_at` holds
+            // the retirement watermark so stale saves with an older `cutoff_at`
+            // cannot resurrect the retired view.
+            let watermark_at = cur
+                .searched_at
+                .as_deref()
+                .unwrap_or(cur.updated_at.as_str());
+            let newer_than_cutoff = cutoff_at.is_some_and(|cutoff| {
+                crate::history::parse_rfc3339_utc_nanos(watermark_at)
+                    .zip(crate::history::parse_rfc3339_utc_nanos(cutoff))
+                    .is_some_and(|(watermark_ns, cutoff_ns)| watermark_ns > cutoff_ns)
+            });
+            let not_newer_than_existing =
+                match (cur.batch_id.as_deref(), cur.searched_at.as_deref()) {
+                    (Some(old_batch), Some(old_searched_at)) => !batch_timestamp_is_newer(
+                        &batch.created_at,
+                        &batch.batch_id,
+                        old_searched_at,
+                        old_batch,
+                    ),
+                    (None, None) => crate::history::parse_rfc3339_utc_nanos(&batch.created_at)
+                        .zip(crate::history::parse_rfc3339_utc_nanos(&cur.updated_at))
+                        .is_some_and(|(batch_ns, updated_ns)| batch_ns <= updated_ns),
+                    _ => false,
+                };
+            if decline_reason || newer_than_cutoff || not_newer_than_existing {
+                let last_error = cur
+                    .last_error_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(StoreError::Corrupt)?;
+                return Ok(SaveSourceViewBatchOutcome {
+                    view: StoreSourceView {
+                        resource_id: resource_id.to_owned(),
+                        batch_id: cur.batch_id,
+                        item_count: u64::try_from(cur.item_count).unwrap_or(0),
+                        searched_at: cur.searched_at,
+                        pending_request_id: cur.pending_request_id,
+                        last_error,
+                        updated_at: cur.updated_at,
+                    },
+                    persisted: false,
+                });
+            }
+        }
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM search_batches WHERE batch_id = ?1)",
+            [&batch.batch_id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(StoreError::AlreadyExists);
+        }
+        transaction.execute(
+            "INSERT INTO search_batches(batch_id, provider_id, created_at, snapshot_json) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                batch.batch_id,
+                batch.provider_id,
+                batch.created_at,
+                batch_json
+            ],
+        )?;
+        insert_batch_header(&transaction, batch, true)?;
+        crate::batch_candidates::insert_batch_candidates(&transaction, batch)?;
+        ensure_view_row(&transaction, resource_id, at)?;
+        transaction.execute(
+            "UPDATE source_views
+             SET batch_id = ?2,
+                 searched_at = ?3,
+                 item_count = ?4,
+                 last_error_json = NULL,
+                 updated_at = ?5
+             WHERE resource_id = ?1",
+            params![
+                resource_id,
+                batch.batch_id,
+                batch.created_at,
+                i64::try_from(candidate_count)
+                    .map_err(|_| StoreError::invalid("candidate count exceeds SQLite range"))?,
+                at
+            ],
+        )?;
+        crate::cache_maintenance::prune_disposable_search_batches_in_tx(
+            &transaction,
+            Some(&batch.batch_id),
+            None,
+            crate::cache_maintenance::SEARCH_CACHE_DEFAULT_TTL_SECONDS,
+            crate::cache_maintenance::SEARCH_CACHE_MAX_ENTRIES,
+            crate::cache_maintenance::SEARCH_CACHE_MAX_BYTES,
+            false,
+        )?;
+        let (batch_id, item_count, searched_at, pending_request_id, last_error_json, updated_at): (
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = transaction.query_row(
+            "SELECT batch_id, item_count, searched_at, pending_request_id, last_error_json, updated_at
+             FROM source_views WHERE resource_id = ?1",
+            [resource_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
+        transaction.commit()?;
+        let last_error = last_error_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(StoreError::Corrupt)?;
+        Ok(SaveSourceViewBatchOutcome {
+            view: StoreSourceView {
+                resource_id: resource_id.to_owned(),
+                batch_id,
+                item_count: u64::try_from(item_count).unwrap_or(0),
+                searched_at,
+                pending_request_id,
+                last_error,
+                updated_at,
+            },
+            persisted: true,
+        })
     }
 }
 
@@ -601,6 +1082,11 @@ pub(crate) fn apply_task_item_rebinds(
     let rows = match rows {
         Ok(rows) => rows,
         Err(error) if missing_table(&error) => return Ok(task),
+        Err(error) if crate::repository::is_per_row_sqlite_error(&error) => {
+            return Err(StoreError::invalid(
+                "task item rebind row conversion failed",
+            ));
+        }
         Err(error) => return Err(error.into()),
     };
     for (item_id, item_json) in rows {
@@ -632,33 +1118,57 @@ pub(crate) fn apply_task_item_rebinds(
         .and_then(|mut statement| {
             statement
                 .query_map([&task.snapshot.task_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    match (row.get::<_, String>(0), row.get::<_, String>(1)) {
+                        (Ok(event_id), Ok(payload_json)) => Ok(Some((event_id, payload_json))),
+                        (Err(err), _) | (_, Err(err))
+                            if crate::repository::is_per_row_sqlite_error(&err) =>
+                        {
+                            Ok(None)
+                        }
+                        (Err(err), _) | (_, Err(err)) => Err(err),
+                    }
                 })?
                 .collect::<Result<Vec<_>, _>>()
         });
-    if let Ok(events) = orbit_events {
-        for (event_id, payload_json) in events {
-            if let Ok(req) =
-                serde_json::from_str::<insar_core::StoreUpdateTaskRequest>(&payload_json)
+    let events = match orbit_events {
+        Ok(events) => events,
+        Err(error) if missing_table(&error) => return Ok(task),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in events {
+        let Some((event_id, payload_json)) = entry else {
+            crate::repository::log_invalid_scheduler_row(
+                &task.snapshot.task_id,
+                "V3_STORE_ORBIT_EVENT_CONVERSION_ERROR",
+            );
+            continue;
+        };
+        let req = match serde_json::from_str::<insar_core::StoreUpdateTaskRequest>(&payload_json) {
+            Ok(req) => req,
+            Err(_) => {
+                crate::repository::log_invalid_scheduler_row(
+                    &task.snapshot.task_id,
+                    "V3_STORE_ORBIT_EVENT_INVALID_JSON",
+                );
+                continue;
+            }
+        };
+        let requested_type = if event_id.starts_with("orbit-resorb-") {
+            "RESORB"
+        } else {
+            "POEORB"
+        };
+        for candidate in &mut task.snapshot.candidates {
+            if req
+                .command
+                .item_ids
+                .iter()
+                .any(|id| id == &candidate.item_id)
             {
-                let requested_type = if event_id.starts_with("orbit-resorb-") {
-                    "RESORB"
-                } else {
-                    "POEORB"
-                };
-                for candidate in &mut task.snapshot.candidates {
-                    if req
-                        .command
-                        .item_ids
-                        .iter()
-                        .any(|id| id == &candidate.item_id)
-                    {
-                        candidate.payload.insert(
-                            "requested_orbit_type".to_owned(),
-                            Value::String(requested_type.to_owned()),
-                        );
-                    }
-                }
+                candidate.payload.insert(
+                    "requested_orbit_type".to_owned(),
+                    Value::String(requested_type.to_owned()),
+                );
             }
         }
     }

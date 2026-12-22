@@ -4,6 +4,8 @@ import { sceneProductKey } from "../sarProduct.ts";
 import { sceneFootprintRenderModel } from "../sceneFootprint.ts";
 import { isOpticalScene, MAP_GENERAL_FOOTPRINT_COLOR, sceneFootprintColor } from "../sceneFootprintColor.ts";
 
+import type { SwipeRasterSpec } from "./maplibreSwipeLayers.ts";
+
 export type GlobeRasterOverlay = {
   id: string;
   bbox: Bbox;
@@ -14,13 +16,60 @@ export type GlobeRasterOverlay = {
   opacity?: number;
 };
 
+export function rasterSourceId(image: Pick<GlobeRasterOverlay, "id" | "tileUrlTemplate" | "url">) {
+  return `globe-image-${image.id}-${image.tileUrlTemplate ?? image.url ?? ""}`;
+}
+
+export type GlobeGeeRasterLayer = {
+  id: string;
+  urlTemplate: string;
+  opacity: number;
+  maxZoom?: number;
+};
+
+export type GlobeExtraVectorLayer = {
+  id: string;
+  geojson: FeatureCollection;
+  strokeColor: string;
+  fillColor: string;
+  fillOpacity: number;
+  lineWidth?: number;
+  dashArray?: number[];
+  opacity?: number;
+};
+
+export type GlobeLocalPmTilesLayer = {
+  id: string;
+  archiveId: string;
+  path: string;
+  bounds: [number, number, number, number];
+  minZoom: number;
+  maxZoom: number;
+  opacity: number;
+  visible: boolean;
+};
+
+export type GlobeSwipeSpec = {
+  enabled: boolean;
+  leftLayer: SwipeRasterSpec | null;
+  rightLayer: SwipeRasterSpec | null;
+  positionPct: number;
+};
+
 export type GlobeLayers = {
   aoi: FeatureCollection;
   scenes: FeatureCollection;
   selectedScenes: FeatureCollection;
   images: GlobeRasterOverlay[];
-  /** Declarative external vector overlays (e.g. InSAR velocity polygons) rendered in 3D. */
+  /** Declarative external vector overlays (e.g. InSAR velocity polygons) rendered in 2D/3D. */
   externalVectors?: readonly { id: string; geojson: unknown; opacity: number }[];
+  geeRasterLayers?: readonly GlobeGeeRasterLayer[];
+  geeVectorLayers?: readonly { id: string; geojson: unknown; opacity: number }[];
+  extraVectorLayers?: readonly GlobeExtraVectorLayer[];
+  localPmTiles?: GlobeLocalPmTilesLayer | null;
+  swipe?: GlobeSwipeSpec | null;
+  aoiVisible?: boolean;
+  scenesVisible?: boolean;
   aoiOpacity?: number;
   scenesOpacity?: number;
 };
@@ -68,6 +117,11 @@ function collection(features: Feature[]): FeatureCollection {
 type Ring = Position[];
 
 const RING_EPSILON = 1e-12;
+const MAX_MERCATOR_LAT = 85.051129;
+
+function clampMercatorLatitude(lat: number): number {
+  return Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
+}
 
 function samePosition2D(a: Position, b: Position): boolean {
   return Math.abs(Number(a[0]) - Number(b[0])) <= RING_EPSILON
@@ -136,10 +190,12 @@ function closeRing(ring: Ring): Ring {
   return samePosition2D(first, last) ? ring : [...ring, [...first]];
 }
 
-function unwrapRing(ring: Ring, shouldClose = true): Ring {
+function unwrapRing(ring: Ring, shouldClose = true, clampPolarLatitude = false): Ring {
   const source = shouldClose ? openRing(ring) : ring;
   if (source.length === 0) return [];
-  const result: Ring = [[...source[0]!]];
+  const clampOpenLineLat = !shouldClose && clampPolarLatitude;
+  const startLat = clampOpenLineLat ? clampMercatorLatitude(Number(source[0]![1])) : Number(source[0]![1]);
+  const result: Ring = [[Number(source[0]![0]), startLat, ...source[0]!.slice(2)]];
   for (let index = 1; index < source.length; index += 1) {
     const previous = result[index - 1]!;
     const previousRaw = source[index - 1]!;
@@ -153,9 +209,43 @@ function unwrapRing(ring: Ring, shouldClose = true): Ring {
       while (longitude - Number(previous[0]) > 180) longitude -= 360;
       while (longitude - Number(previous[0]) < -180) longitude += 360;
     }
-    result.push([longitude, ...point.slice(1)]);
+    const latitude = clampOpenLineLat ? clampMercatorLatitude(Number(point[1])) : Number(point[1]);
+    result.push([longitude, latitude, ...point.slice(2)]);
   }
-  return shouldClose ? closeRing(result) : result;
+  if (!shouldClose) return result;
+  if (result.length >= 3) {
+    const first = result[0]!;
+    const last = result[result.length - 1]!;
+    const firstRaw = source[0]!;
+    const lastRaw = source[source.length - 1]!;
+    const closingRawDelta = Number(firstRaw[0]) - Number(lastRaw[0]);
+    let closingLon: number;
+    if (Math.abs(Math.abs(closingRawDelta) - 360) <= RING_EPSILON) {
+      closingLon = Number(last[0]) + closingRawDelta;
+    } else {
+      closingLon = Number(firstRaw[0]);
+      while (closingLon - Number(last[0]) > 180) closingLon -= 360;
+      while (closingLon - Number(last[0]) < -180) closingLon += 360;
+    }
+    // A closed ring whose unwrapped closing vertex winds by ±360° encircles a pole.
+    // Close it along the true pole (±90°) before any Mercator latitude-band clipping
+    // so vertices beyond ±MAX_MERCATOR_LAT never collapse onto and retrace the cap edge.
+    if (Math.abs(closingLon - Number(first[0])) > 180) {
+      const avgLat = result.reduce((sum, pt) => sum + Number(pt[1]), 0) / result.length;
+      const poleLat = avgLat < 0 ? -90 : 90;
+      const startLon = Number(first[0]);
+      result.push([closingLon, Number(first[1]), ...first.slice(2)]);
+      result.push([closingLon, poleLat]);
+      const span = startLon - closingLon;
+      const steps = Math.max(1, Math.ceil(Math.abs(span) / 60));
+      for (let s = 1; s < steps; s += 1) {
+        result.push([closingLon + (span * s) / steps, poleLat]);
+      }
+      result.push([startLon, poleLat]);
+      return closeRing(result);
+    }
+  }
+  return closeRing(result);
 }
 
 function shiftRingLongitude(ring: Ring, deltaLon: number, clampToWorld = false): Ring {
@@ -170,6 +260,14 @@ function shiftRingLongitude(ring: Ring, deltaLon: number, clampToWorld = false):
 
 function rotateRing180(ring: Ring): Ring {
   return ring.map((point) => [-Number(point[0]), -Number(point[1]), ...point.slice(2)]);
+}
+
+function rotateRing90CW(ring: Ring): Ring {
+  return ring.map((point) => [Number(point[1]), -Number(point[0]), ...point.slice(2)]);
+}
+
+function rotateRing90CCW(ring: Ring): Ring {
+  return ring.map((point) => [-Number(point[1]), Number(point[0]), ...point.slice(2)]);
 }
 
 function interpolateLongitudeBoundary(a: Position, b: Position, boundaryX: number): Position {
@@ -369,16 +467,56 @@ function clipPolygonsVerticalHalfPlane(
   return clipped.map((polygon) => polygon.map(rotateRing180));
 }
 
-function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | null {
+function densifyLongHorizontalEdges(open: Ring, maxLonStep = 60): Ring {
+  if (open.length < 3) return open;
+  const result: Ring = [];
+  for (let index = 0; index < open.length; index += 1) {
+    const curr = open[index]!;
+    const next = open[(index + 1) % open.length]!;
+    result.push(curr);
+    const dx = Number(next[0]) - Number(curr[0]);
+    const dy = Number(next[1]) - Number(curr[1]);
+    if (Math.abs(dy) <= RING_EPSILON && Math.abs(dx) > maxLonStep) {
+      const steps = Math.ceil(Math.abs(dx) / maxLonStep);
+      for (let step = 1; step < steps; step += 1) {
+        result.push([Number(curr[0]) + (dx * step) / steps, Number(curr[1])]);
+      }
+    }
+  }
+  return result;
+}
+
+function clipPolygonsHorizontalHalfPlane(
+  polygons: OpenPolygon[],
+  boundaryY: number,
+  keepSide: "lte" | "gte",
+): OpenPolygon[] {
+  if (keepSide === "lte") {
+    // 90-degree CW rotation (x, y) -> (y, -x) preserves ring orientation and maps y <= L to x' <= L.
+    const rotated = polygons.map((polygon) => polygon.map(rotateRing90CW));
+    const clipped = rotated.flatMap((polygon) => clipSinglePolygonLeft(polygon, boundaryY));
+    return clipped.map((polygon) => polygon.map((ring) => densifyLongHorizontalEdges(rotateRing90CCW(ring))));
+  }
+  // 90-degree CCW rotation (x, y) -> (-y, x) preserves ring orientation and maps y >= L to x' <= -L.
+  const rotated = polygons.map((polygon) => polygon.map(rotateRing90CCW));
+  const clipped = rotated.flatMap((polygon) => clipSinglePolygonLeft(polygon, -boundaryY));
+  return clipped.map((polygon) => polygon.map((ring) => densifyLongHorizontalEdges(rotateRing90CW(ring))));
+}
+
+function splitPolygonAtDateline(
+  coordinates: Position[][],
+  options?: { clampPolarLatitude?: boolean },
+): Position[][][] | null {
   if (!coordinates[0] || coordinates[0]!.length < 3) return null;
-  const outer = unwrapRing(coordinates[0]!);
+  const clampPolar = Boolean(options?.clampPolarLatitude);
+  const outer = unwrapRing(coordinates[0]!, true, false);
   if (outer.length < 4) return null;
   const outerLongitudes = outer.map((point) => Number(point[0]));
   const outerCenter = (Math.min(...outerLongitudes) + Math.max(...outerLongitudes)) / 2;
 
   const holes = coordinates.slice(1).flatMap((rawHole) => {
     if (rawHole.length < 3) return [];
-    const unwrappedHole = unwrapRing(rawHole);
+    const unwrappedHole = unwrapRing(rawHole, true, false);
     if (unwrappedHole.length < 4) return [];
     const holeLongitudes = unwrappedHole.map((point) => Number(point[0]));
     const holeCenter = (Math.min(...holeLongitudes) + Math.max(...holeLongitudes)) / 2;
@@ -387,22 +525,48 @@ function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | nul
   });
   const rings = [outer, ...holes];
   const longitudes = rings.flatMap((ring) => ring.map((point) => Number(point[0])));
+  const latitudes = rings.flatMap((ring) => ring.map((point) => Number(point[1])));
   const west = Math.min(...longitudes);
   const east = Math.max(...longitudes);
-  if (west >= -180 && east <= 180) return [rings];
+  const south = Math.min(...latitudes);
+  const north = Math.max(...latitudes);
+  const needsLatClip = clampPolar && (south < -MAX_MERCATOR_LAT - RING_EPSILON || north > MAX_MERCATOR_LAT + RING_EPSILON);
+  const needsPoleClip = !clampPolar && (south <= -90 + RING_EPSILON || north >= 90 - RING_EPSILON);
+  const needsDatelineSplit = west < -180 || east > 180;
+  if (!needsLatClip && !needsPoleClip && !needsDatelineSplit) return [rings];
 
   const basePolygon: OpenPolygon = [
     orientOpenRing(dedupeOpenRing(openRing(outer)), "ccw"),
     ...holes.map((hole) => orientOpenRing(dedupeOpenRing(openRing(hole)), "cw")),
   ];
 
+  let workingPolygons: OpenPolygon[] = [basePolygon];
+  if (needsLatClip) {
+    workingPolygons = clipPolygonsHorizontalHalfPlane(workingPolygons, MAX_MERCATOR_LAT, "lte");
+    if (workingPolygons.length === 0) return [];
+    workingPolygons = clipPolygonsHorizontalHalfPlane(workingPolygons, -MAX_MERCATOR_LAT, "gte");
+    if (workingPolygons.length === 0) return [];
+  } else if (needsPoleClip) {
+    workingPolygons = clipPolygonsHorizontalHalfPlane(workingPolygons, 90, "lte");
+    if (workingPolygons.length === 0) return [];
+    workingPolygons = clipPolygonsHorizontalHalfPlane(workingPolygons, -90, "gte");
+    if (workingPolygons.length === 0) return [];
+  }
+
+  const clippedLongitudes = workingPolygons.flatMap((poly) => poly.flatMap((ring) => ring.map((point) => Number(point[0]))));
+  const clippedWest = Math.min(...clippedLongitudes);
+  const clippedEast = Math.max(...clippedLongitudes);
+  if (clippedWest >= -180 && clippedEast <= 180) {
+    return workingPolygons.map((component) => component.map((ring) => closeRing(ring)));
+  }
+
   const polygons: Position[][][] = [];
-  const firstWindow = Math.floor((west + 180) / 360);
-  const lastWindow = Math.floor((east + 180) / 360);
+  const firstWindow = Math.floor((clippedWest + 180) / 360);
+  const lastWindow = Math.floor((clippedEast + 180) / 360);
   for (let windowIndex = firstWindow; windowIndex <= lastWindow; windowIndex += 1) {
     const windowWest = windowIndex * 360 - 180;
     const windowEast = windowWest + 360;
-    const afterWest = clipPolygonsVerticalHalfPlane([basePolygon], windowWest, "gte");
+    const afterWest = clipPolygonsVerticalHalfPlane(workingPolygons, windowWest, "gte");
     if (afterWest.length === 0) continue;
     const clipped = clipPolygonsVerticalHalfPlane(afterWest, windowEast, "lte");
     if (clipped.length === 0) continue;
@@ -412,27 +576,84 @@ function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | nul
       polygons.push(normalized);
     }
   }
-  return polygons.length > 0 ? polygons : null;
+  return polygons;
+}
+
+function ringNeedsPolarOrDatelineNormalization(ring: Ring): boolean {
+  const open = openRing(ring);
+  if (open.length < 3) return false;
+  let unwrappedLon = Number(open[0]![0]);
+  const startLon = unwrappedLon;
+  for (let index = 0; index < open.length; index += 1) {
+    const pt = open[index]!;
+    const lon = Number(pt[0]);
+    const lat = Number(pt[1]);
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+    if (Math.abs(lat) > MAX_MERCATOR_LAT + RING_EPSILON) return true;
+    if (index > 0) {
+      const prevLon = Number(open[index - 1]![0]);
+      const rawDelta = lon - prevLon;
+      if (Math.abs(rawDelta) > 180 && Math.abs(Math.abs(rawDelta) - 360) > RING_EPSILON) {
+        return true;
+      }
+      let nextUnwrapped = lon;
+      while (nextUnwrapped - unwrappedLon > 180) nextUnwrapped -= 360;
+      while (nextUnwrapped - unwrappedLon < -180) nextUnwrapped += 360;
+      unwrappedLon = nextUnwrapped;
+    }
+  }
+  const closingRawDelta = Number(open[0]![0]) - Number(open[open.length - 1]![0]);
+  if (Math.abs(closingRawDelta) > 180 && Math.abs(Math.abs(closingRawDelta) - 360) > RING_EPSILON) {
+    return true;
+  }
+  let closingLon = Number(open[0]![0]);
+  while (closingLon - unwrappedLon > 180) closingLon -= 360;
+  while (closingLon - unwrappedLon < -180) closingLon += 360;
+  if (Math.abs(closingLon - startLon) > 180) return true;
+  return false;
+}
+
+function geometryNeedsPolarOrDatelineNormalization(geometry: Geometry): boolean {
+  switch (geometry.type) {
+    case "Polygon":
+      return geometry.coordinates.some(ringNeedsPolarOrDatelineNormalization);
+    case "MultiPolygon":
+      return geometry.coordinates.some((poly) => poly.some(ringNeedsPolarOrDatelineNormalization));
+    case "GeometryCollection":
+      return geometry.geometries.some(geometryNeedsPolarOrDatelineNormalization);
+    default:
+      return false;
+  }
 }
 
 /** Splits ±180° polygons into world-local pieces before MapLibre sees them. */
-export function unwrapDatelineGeometry(geometry: Geometry): Geometry {
+export function unwrapDatelineGeometry(
+  geometry: Geometry,
+  options?: { clampPolarLatitude?: boolean },
+): Geometry {
+  const clampPolar = Boolean(options?.clampPolarLatitude);
   switch (geometry.type) {
     case "Polygon": {
-      const polygons = splitPolygonAtDateline(geometry.coordinates);
+      const polygons = splitPolygonAtDateline(geometry.coordinates, options);
       if (!polygons) return geometry;
       return polygons.length === 1 ? { type: "Polygon", coordinates: polygons[0]! } : { type: "MultiPolygon", coordinates: polygons };
     }
     case "MultiPolygon": {
-      const polygons = geometry.coordinates.flatMap((polygon) => splitPolygonAtDateline(polygon) ?? []);
+      const polygons = geometry.coordinates.flatMap((polygon) => splitPolygonAtDateline(polygon, options) ?? []);
       return { type: "MultiPolygon", coordinates: polygons };
     }
     case "GeometryCollection":
-      return { type: "GeometryCollection", geometries: geometry.geometries.map(unwrapDatelineGeometry) };
+      return {
+        type: "GeometryCollection",
+        geometries: geometry.geometries.map((child) => unwrapDatelineGeometry(child, options)),
+      };
     case "LineString":
-      return { type: "LineString", coordinates: unwrapRing(geometry.coordinates, false) };
+      return { type: "LineString", coordinates: unwrapRing(geometry.coordinates, false, clampPolar) };
     case "MultiLineString":
-      return { type: "MultiLineString", coordinates: geometry.coordinates.map((ring) => unwrapRing(ring, false)) };
+      return {
+        type: "MultiLineString",
+        coordinates: geometry.coordinates.map((ring) => unwrapRing(ring, false, clampPolar)),
+      };
     default:
       return geometry;
   }
@@ -446,6 +667,8 @@ function footprintFor(scene: SceneRow): Geometry | null {
 
 /** Canonical WGS84 layer projection shared by both map renderers. */
 export function buildGlobeLayers(input: {
+  /** Validated continuous WGS84 copies for the flat map, already placed in the AOI world. */
+  preserveWorldCopy?: boolean;
   aoiGeometry?: Json | null;
   aoiBbox?: Bbox | null;
   scenes: readonly SceneRow[];
@@ -453,13 +676,25 @@ export function buildGlobeLayers(input: {
   hoveredSceneId?: string | null;
   images?: readonly GlobeRasterOverlay[];
   externalVectors?: readonly { id: string; geojson: unknown; opacity: number }[];
+  geeRasterLayers?: readonly GlobeGeeRasterLayer[];
+  geeVectorLayers?: readonly { id: string; geojson: unknown; opacity: number }[];
+  extraVectorLayers?: readonly GlobeExtraVectorLayer[];
+  localPmTiles?: GlobeLocalPmTilesLayer | null;
+  swipe?: GlobeSwipeSpec | null;
+  aoiVisible?: boolean;
+  scenesVisible?: boolean;
   aoiOpacity?: number;
   scenesOpacity?: number;
 }): GlobeLayers {
   const aoiGeometry = geometryOf(input.aoiGeometry, input.aoiBbox);
-  const displayAoiGeometry = aoiGeometry ? unwrapDatelineGeometry(aoiGeometry) : null;
+  const displayAoiGeometry = aoiGeometry && !input.preserveWorldCopy ? unwrapDatelineGeometry(aoiGeometry) : aoiGeometry;
   const sceneFeatures = input.scenes.flatMap((scene) => {
-    const geometry = footprintFor(scene);
+    let geometry = input.preserveWorldCopy
+      ? geometryOf(scene.footprint_geojson, scene.footprint_bbox)
+      : footprintFor(scene);
+    if (geometry && input.preserveWorldCopy && geometryNeedsPolarOrDatelineNormalization(geometry)) {
+      geometry = unwrapDatelineGeometry(geometry, { clampPolarLatitude: true });
+    }
     if (!geometry) return [];
     const id = sceneProductKey(scene);
     const color = sceneFootprintColor(scene);
@@ -475,6 +710,9 @@ export function buildGlobeLayers(input: {
         hovered: id === input.hoveredSceneId,
         color,
         isGeneral,
+        bbox: validBbox(scene.footprint_bbox)
+          ? [scene.footprint_bbox.west, scene.footprint_bbox.south, scene.footprint_bbox.east, scene.footprint_bbox.north]
+          : null,
       },
     }];
   });
@@ -486,14 +724,23 @@ export function buildGlobeLayers(input: {
     selectedScenes: collection(sceneFeatures.filter((feature) => feature.properties.selected)),
     images: (input.images ?? []).filter((image) => validBbox(image.bbox) && Boolean(image.url || image.tileUrlTemplate)),
     externalVectors: input.externalVectors ?? [],
+    geeRasterLayers: input.geeRasterLayers ?? [],
+    geeVectorLayers: input.geeVectorLayers ?? [],
+    extraVectorLayers: input.extraVectorLayers ?? [],
+    localPmTiles: input.localPmTiles ?? null,
+    swipe: input.swipe ?? null,
+    aoiVisible: input.aoiVisible ?? true,
+    scenesVisible: input.scenesVisible ?? true,
     aoiOpacity: input.aoiOpacity,
     scenesOpacity: input.scenesOpacity,
   };
 }
 
 export function imageCoordinates(bbox: Bbox): Position[][] {
+  const north = clampMercatorLatitude(bbox.north);
+  const south = clampMercatorLatitude(bbox.south);
   return [[
-    [bbox.west, bbox.north], [bbox.east, bbox.north], [bbox.east, bbox.south],
-    [bbox.west, bbox.south],
+    [bbox.west, north], [bbox.east, north], [bbox.east, south],
+    [bbox.west, south],
   ]];
 }

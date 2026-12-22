@@ -296,7 +296,7 @@ test("W4 Slice 11 - Task Retry Fallback & Two-Step Confirmation Test Suite", asy
     const pinnedAfterSet = await client.taskSetPinned("task-1", true);
     const listedPins = await client.listPinnedTasks();
     const eligibility = await client.taskRetryFallbackEligibility(["t-cat", "t-non"]);
-    const duplicates = await client.checkExistingDownloadedScenes(
+    const precheck = await client.checkExistingDownloadedScenes(
       [{ scene_id: "S1A_001", file_name: "S1A_001.zip" }],
       "/downloads"
     );
@@ -304,8 +304,11 @@ test("W4 Slice 11 - Task Retry Fallback & Two-Step Confirmation Test Suite", asy
     assert.deepEqual(pinnedAfterSet, ["task-1"]);
     assert.deepEqual(listedPins, ["task-pinned-1"]);
     assert.deepEqual(eligibility, { "t-cat": true, "t-non": false });
-    assert.equal(duplicates.length, 1);
-    assert.equal(duplicates[0].scene_id, "S1A_001");
+    assert.equal(precheck.existing_count, 1);
+    assert.equal(precheck.existing_scenes.length, 1);
+    assert.equal(precheck.existing_scenes[0].scene_id, "S1A_001");
+    assert.equal(precheck.complete_existing.length, 1);
+    assert.equal(precheck.corrupted_or_incomplete.length, 0);
     assert.deepEqual(
       calls.map((c) => c.cmd),
       [
@@ -327,5 +330,108 @@ test("W4 Slice 11 - Task Retry Fallback & Two-Step Confirmation Test Suite", asy
       items: [{ scene_id: "S1A_001", file_name: "S1A_001.zip" }],
       targetDir: "/downloads",
     });
+  });
+
+  await t.test("checkExistingDownloadedScenes 透传 searchBatchId/selectedIds/allMatching 并解析结构化预检结果", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const client = new UnifiedClient({
+      invoke: async (cmd, args) => {
+        calls.push({ cmd, args });
+        return {
+          existing_count: 116,
+          existing_scenes: [
+            { scene_id: "S1A_001", path: "/downloads/S1A_001.zip", size_bytes: 4096 },
+          ],
+          complete_existing: [
+            {
+              scene_id: "S1A_001",
+              file_name: "S1A_001.zip",
+              path: "/downloads/S1A_001.zip",
+              actual_bytes: 4096,
+              expected_bytes: 4096,
+            },
+          ],
+          corrupted_or_incomplete: [
+            {
+              scene_id: "S1A_117",
+              file_name: "S1A_117.zip",
+              path: "/downloads/S1A_117.zip",
+              actual_bytes: 128,
+              expected_bytes: 4096,
+              reason_code: "truncated_zip",
+            },
+          ],
+        };
+      },
+    });
+
+    const selectedIds = Array.from({ length: 117 }, (_, i) => `S1A_${String(i + 1).padStart(3, "0")}`);
+    const result = await client.checkExistingDownloadedScenes(
+      [{ scene_id: "S1A_001", file_name: "S1A_001.zip", expected_bytes: 4096 }],
+      "/downloads",
+      {
+        searchBatchId: "batch-117",
+        selectedIds,
+        allMatching: true,
+      }
+    );
+
+    assert.equal(result.existing_count, 116);
+    assert.equal(result.complete_existing.length, 1);
+    assert.equal(result.corrupted_or_incomplete.length, 1);
+    assert.equal(result.corrupted_or_incomplete[0].reason_code, "truncated_zip");
+    assert.deepEqual(calls[0].args, {
+      items: [{ scene_id: "S1A_001", file_name: "S1A_001.zip", expected_bytes: 4096 }],
+      targetDir: "/downloads",
+      searchBatchId: "batch-117",
+      selectedIds,
+      allMatching: true,
+    });
+  });
+
+  await t.test("createTask 与 createAllMatchTask 在全部重新下载时透传 reacquire_requested: true", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const client = new UnifiedClient({
+      invoke: async (cmd, args) => {
+        calls.push({ cmd, args });
+        if (cmd === "application_create_task") {
+          return { task_id: "task-reacq-1", revision: 1, status: "queued", created: true };
+        }
+        return {
+          task_id: "task-reacq-all",
+          revision: 1,
+          status: "queued",
+          created: true,
+          matched_count: 116,
+          created_count: 116,
+          pending_count: 116,
+          skipped_count: 0,
+          rejected_count: 0,
+        };
+      },
+    });
+
+    await client.createTask("batch-1", 1, ["S1A_001"], {
+      output_root: "/downloads",
+      layout: "direct",
+      concurrency: 2,
+      reacquire_requested: true,
+    });
+
+    await client.createAllMatchTask({
+      batch_id: "batch-1",
+      expected_revision: 1,
+      predicate: { version: 1 },
+      excluded_item_ids: [],
+      expected_selection_digest: "digest-1",
+      expected_admissible_count: 116,
+      output_root: "/downloads",
+      layout: "direct",
+      concurrency: 2,
+      reacquire_requested: true,
+    });
+
+    assert.equal((calls[0].args?.options as Record<string, unknown>)?.reacquire_requested, true);
+    assert.equal((calls[1].args?.request as Record<string, unknown>)?.reacquire_requested, true);
   });
 });

@@ -65,6 +65,12 @@ import {
 } from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "./VectorFeaturePickerModal";
 import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
+import {
+  createComposerGisRefAttachment,
+  inspectLocalGisFile,
+  normalizeDroppedGisPaths,
+  pushLocalGisResultToMapLayer,
+} from "@/lib/localGisDrop";
 import { ChatTokenizedText } from "./agent/ChatTokenizedText";
 import {
   getBusySendPrefs,
@@ -98,10 +104,17 @@ import {
   type ManualWorkbenchHandoffAvailability,
   type WorkbenchHandoffSnapshot,
 } from "@/shell/api/workbenchAgentHandoff";
+import {
+  getGeeLayerStoreSnapshot,
+  subscribeGeeLayerStore,
+  type GeeLayerStoreSnapshot,
+} from "@/lib/geeCloudSuiteClient";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
   classifyStreamEvents,
+  appendUniqueStreamEvents,
   confirmSnapshotOf,
   buildSendContext,
   errorCancelledWording,
@@ -125,6 +138,7 @@ import {
   projectSearchCard,
   findTerminalProgressForPlan,
   progressStatusLineZh,
+  exportedFilesByFinalReply,
 } from "@/shell/api/agentConversationLogic";
 import { ORBIT_LEGEND_LABELS_EN } from "@/shell/api/orbitTerms";
 import {
@@ -168,6 +182,8 @@ import { AgentTaskCard } from "./AgentTaskCard";
 import { AgentErrorCard } from "./AgentErrorCard";
 import { AgentConclusionCard } from "./AgentConclusionCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
+import { AgentExportedFileResults } from "./ExportedFileCard";
+import { AgentStatusBadge } from "./agent/agentStatusPresentation";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import {
   AgentThinkingCard,
@@ -191,7 +207,6 @@ import {
   type QueuedComposerMessage,
 } from "./agent/AgentComposerEyebrow";
 import { AgentWorkPanel } from "./AgentWorkPanel";
-import { TaskArtifactsVerificationPanel } from "./TaskArtifactsVerificationPanel";
 import { countSessionActiveDownloads } from "./agent/sessionDownloadScope";
 import {
   MAX_COMPOSER_ATTACHMENTS,
@@ -209,20 +224,39 @@ import {
   resolvePanelOpen,
   resolvePanelMode,
   resolvePanelTab,
+  PANEL_BUTTON_TRANSITION_MS,
+  PANEL_DRAG_TRANSITION_MS,
+  PANEL_MIN_WIDTH,
   panelWidth,
   clampPanelWidth,
+  resolvePanelDragGesture,
+  type PanelTransitionSource,
   type PanelTab,
   type PanelOpenIntent,
 } from "@/shell/api/agentPanelLogic";
+import { prefersReducedMotion } from "@/lib/springDropdownMotion";
 import {
   vectorAoiDisplayName,
 } from "@/shell/api/agentComposerLogic";
 import { notifyChannelsChanged, subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
-import { resolveEffectiveModelSelection } from "@/shell/api/channelModels";
+import {
+  parseStoredModelSelection,
+  resolveEffectiveModelSelection,
+  resolveSelectionHealth,
+  filterEnabledChannelGroups,
+} from "@/shell/api/channelModels";
+import {
+  CHANNEL_PREFERENCES_CHANGED_EVENT,
+  loadDisabledChannelModels,
+  loadDisabledProviders,
+} from "@/lib/channelPreferences";
 import { setChannelHealth } from "@/shell/api/channelHealth";
 import { AgentComposer } from "./AgentComposer";
-import { getAgentModelSelection, setAgentModelSelection } from "./agentModelSelection";
+import {
+  readSessionModelSelection,
+  saveSessionModelSelection,
+} from "@/shell/api/agentModelSelectionMemory";
 import { AgentConfirmCard } from "./AgentConfirmCard";
 import { AgentPlanCard } from "./AgentPlanCard";
 import { useAgentActiveSession } from "./agentSessionHooks";
@@ -385,6 +419,7 @@ export interface DesktopAgentWorkbenchProps {
   onSyncWorkingAoi?: () => void | Promise<void>;
   pendingWorkbenchHandoff?: WorkbenchHandoffSnapshot | null;
   onDismissWorkbenchHandoff?: (expectedSnapshotId?: string) => void;
+  onCancelWorkbenchHandoff?: (expectedSnapshotId?: string) => void;
   onRestoreWorkbenchHandoff?: (snapshot: WorkbenchHandoffSnapshot) => void;
   onActivateWorkbenchHandoff?: (snapshot: WorkbenchHandoffSnapshot) => Promise<void>;
   manualWorkbenchHandoffAvailability?: ManualWorkbenchHandoffAvailability | null;
@@ -422,9 +457,11 @@ export interface DesktopAgentWorkbenchProps {
     | "message-dir-ref"
     | "plan-disclosure"
     | "conclusion"
+    | "exported-files"
     | "reasoning-refused"
     | "model-truncated"
     | "conversation-full"
+    | "harness-tool-states"
     | "no-channel"
     | null;
 }
@@ -599,11 +636,158 @@ function normalizeTerminalReplyText(text: string): string {
   return text.replace(/\r\n?/g, "\n");
 }
 
+interface TurnWorkProcessTreeProps {
+  turnKey: string;
+  isActive: boolean;
+  isPaused?: boolean;
+  isCancelling?: boolean;
+  pausedAccumMs?: number;
+  pauseStartedAtMs?: number | null;
+  frozenAtMs?: number | null;
+  isExpanded: boolean;
+  onToggle: () => void;
+  startedAtMs: number | null;
+  durationMs: number;
+  toolStepCount: number;
+  runningToolHint: string | null;
+  liveSummaryPreview: string | null;
+  children: React.ReactNode;
+}
+
+function TurnWorkProcessTree({
+  turnKey,
+  isActive,
+  isPaused,
+  isCancelling,
+  pausedAccumMs,
+  pauseStartedAtMs,
+  frozenAtMs,
+  isExpanded,
+  onToggle,
+  startedAtMs,
+  durationMs,
+  toolStepCount,
+  runningToolHint,
+  liveSummaryPreview,
+  children,
+}: TurnWorkProcessTreeProps) {
+  return (
+    <div
+      data-testid="agent-turn-process-block"
+      className="flex flex-col gap-1 w-full"
+    >
+      <UnifiedTurnProcessHeader
+        key={`turn-fold-${turnKey}`}
+        turnKey={turnKey}
+        isActive={isActive}
+        isPaused={isPaused}
+        isCancelling={isCancelling}
+        pausedAccumMs={pausedAccumMs}
+        pauseStartedAtMs={pauseStartedAtMs}
+        frozenAtMs={frozenAtMs}
+        isExpanded={isExpanded}
+        onToggle={onToggle}
+        startedAtMs={startedAtMs}
+        durationMs={durationMs}
+        toolStepCount={toolStepCount}
+        runningToolHint={runningToolHint}
+        liveSummaryPreview={liveSummaryPreview}
+      />
+      {isExpanded && (
+        <div
+          data-testid="agent-turn-process-tree-body"
+          className="ml-[7px] border-l border-sp-line pl-3 flex flex-col gap-1.5 pt-1 w-full"
+        >
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function terminalReplyText(item: StreamItem): string | null {
   return item.kind === "conclusion" ||
     (item.kind === "message" && item.role === "assistant")
     ? item.text
     : null;
+}
+
+export interface ParkedClockEntry {
+  pausedAccumMs: number;
+  pauseStartedAtMs: number | null;
+}
+
+/**
+ * 统一对账所有 run 的挂起暂停区间：
+ * 1. 凡是已离开 activeRunId（如取消变为 null、被新消息替换），或已在 runs 中落终态、
+ *    或已被点击停止冻结的 run，若仍有未闭合的 pauseStartedAtMs，必须按终态/冻结/切换时刻结算到
+ *    pausedAccumMs 并清零 pauseStartedAtMs，防止等待确认/问答的发呆时长在终止后被误算为工作时长。
+ * 2. 仅对当前仍处于活跃且未终态/未冻结的 activeRunId 打开或闭合挂起区间。
+ */
+export function reconcileParkedClockLedger(
+  prev: Record<string, ParkedClockEntry>,
+  params: {
+    activeRunId: string | null;
+    activeRunParked: boolean;
+    nowMs: number;
+    terminalEndMsByRun?: ReadonlyMap<string, number>;
+    frozenAtMsByRun?: Readonly<Record<string, number>>;
+  }
+): Record<string, ParkedClockEntry> {
+  const { activeRunId, activeRunParked, nowMs, terminalEndMsByRun, frozenAtMsByRun } = params;
+  let next: Record<string, ParkedClockEntry> | null = null;
+  const ensureNext = () => {
+    if (!next) next = { ...prev };
+    return next;
+  };
+
+  for (const rid of Object.keys(prev)) {
+    const entry = prev[rid];
+    if (!entry || entry.pauseStartedAtMs === null) continue;
+    const terminalEndMs = terminalEndMsByRun?.get(rid);
+    const hasTerminalEnd =
+      typeof terminalEndMs === "number" && Number.isFinite(terminalEndMs) && terminalEndMs > 0;
+    const frozenMs = frozenAtMsByRun?.[rid];
+    const hasFrozen =
+      typeof frozenMs === "number" && Number.isFinite(frozenMs) && frozenMs > 0;
+    if (rid === activeRunId && !hasTerminalEnd && !hasFrozen) continue;
+
+    const closeAtMs = hasTerminalEnd ? terminalEndMs : hasFrozen ? frozenMs : nowMs;
+    const delta = Math.max(0, closeAtMs - entry.pauseStartedAtMs);
+    ensureNext()[rid] = {
+      pausedAccumMs: entry.pausedAccumMs + delta,
+      pauseStartedAtMs: null,
+    };
+  }
+
+  if (activeRunId) {
+    const terminalEndMs = terminalEndMsByRun?.get(activeRunId);
+    const hasTerminalEnd =
+      typeof terminalEndMs === "number" && Number.isFinite(terminalEndMs) && terminalEndMs > 0;
+    const frozenMs = frozenAtMsByRun?.[activeRunId];
+    const hasFrozen =
+      typeof frozenMs === "number" && Number.isFinite(frozenMs) && frozenMs > 0;
+    if (!hasTerminalEnd && !hasFrozen) {
+      const base = next ?? prev;
+      const cur = base[activeRunId] ?? { pausedAccumMs: 0, pauseStartedAtMs: null };
+      if (activeRunParked) {
+        if (cur.pauseStartedAtMs === null) {
+          ensureNext()[activeRunId] = {
+            pausedAccumMs: cur.pausedAccumMs,
+            pauseStartedAtMs: nowMs,
+          };
+        }
+      } else if (cur.pauseStartedAtMs !== null) {
+        const delta = Math.max(0, nowMs - cur.pauseStartedAtMs);
+        ensureNext()[activeRunId] = {
+          pausedAccumMs: cur.pausedAccumMs + delta,
+          pauseStartedAtMs: null,
+        };
+      }
+    }
+  }
+
+  return next ?? prev;
 }
 
 export function DesktopAgentWorkbench({
@@ -662,6 +846,7 @@ export function DesktopAgentWorkbench({
   onSyncWorkingAoi,
   pendingWorkbenchHandoff = null,
   onDismissWorkbenchHandoff,
+  onCancelWorkbenchHandoff,
   onRestoreWorkbenchHandoff,
   onActivateWorkbenchHandoff,
   manualWorkbenchHandoffAvailability = null,
@@ -704,14 +889,39 @@ export function DesktopAgentWorkbench({
   const [panelRequested, setPanelRequested] = useState<boolean>(false);
   const [panelIntent, setPanelIntent] = useState<PanelOpenIntent>(null);
 
+  const [panelTransitionSource, setPanelTransitionSource] = useState<PanelTransitionSource>("button");
+  const [panelClosingAnim, setPanelClosingAnim] = useState(false);
+  const [dragPanelCollapsed, setDragPanelCollapsed] = useState(false);
+  const [dragSnapTransition, setDragSnapTransition] = useState(false);
+  const closePanelTimerRef = useRef<number | null>(null);
+  const dragSnapTimerRef = useRef<number | null>(null);
+  const dragCollapseStartedAtRef = useRef<number | null>(null);
+  const suppressNextExpandClickRef = useRef(false);
+
+  const cancelPendingPanelTimers = useCallback(() => {
+    if (closePanelTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(closePanelTimerRef.current);
+      closePanelTimerRef.current = null;
+    }
+    if (dragSnapTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(dragSnapTimerRef.current);
+      dragSnapTimerRef.current = null;
+    }
+    dragCollapseStartedAtRef.current = null;
+  }, []);
+
   useEffect(() => {
+    cancelPendingPanelTimers();
+    setPanelClosingAnim(false);
     if (panelOpen === false) {
+      setDragPanelCollapsed(false);
       setPanelRequested(false);
       setPanelIntent(null);
     } else if (panelOpen === true) {
+      setDragPanelCollapsed(false);
       setPanelRequested(true);
     }
-  }, [panelOpen]);
+  }, [panelOpen, cancelPendingPanelTimers]);
 
   const isPanelOpen = resolvePanelOpen({
     requested: panelOpen !== undefined ? panelOpen : panelRequested,
@@ -719,11 +929,43 @@ export function DesktopAgentWorkbench({
     openIntent: panelIntent,
   });
 
-  const handleClosePanel = useCallback(() => {
-    setPanelRequested(false);
-    setPanelIntent(null);
-    onPanelOpenChange?.(false);
-  }, [onPanelOpenChange]);
+  const handleClosePanel = useCallback((source: PanelTransitionSource = "button") => {
+    const inFlightDragElapsed =
+      source === "drag" && dragSnapTimerRef.current !== null && dragCollapseStartedAtRef.current !== null
+        ? Math.max(0, PANEL_DRAG_TRANSITION_MS - (Date.now() - dragCollapseStartedAtRef.current))
+        : 0;
+    cancelPendingPanelTimers();
+    setPanelTransitionSource(source);
+    const durationMs = source === "drag" ? inFlightDragElapsed : PANEL_BUTTON_TRANSITION_MS;
+    const isJsdom = typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent || "");
+    if (typeof window === "undefined" || isJsdom || prefersReducedMotion() || durationMs <= 0) {
+      setPanelClosingAnim(false);
+      setDragPanelCollapsed(false);
+      setPanelRequested(false);
+      setPanelIntent(null);
+      onPanelOpenChange?.(false);
+      return;
+    }
+    setPanelClosingAnim(true);
+    closePanelTimerRef.current = window.setTimeout(() => {
+      closePanelTimerRef.current = null;
+      setPanelClosingAnim(false);
+      setDragPanelCollapsed(false);
+      setPanelRequested(false);
+      setPanelIntent(null);
+      onPanelOpenChange?.(false);
+    }, durationMs);
+  }, [cancelPendingPanelTimers, onPanelOpenChange]);
+
+  const handleOpenPanel = useCallback((source: PanelTransitionSource = "button") => {
+    cancelPendingPanelTimers();
+    setPanelTransitionSource(source);
+    setPanelClosingAnim(false);
+    setDragPanelCollapsed(false);
+    setPanelRequested(true);
+    setPanelIntent("map-view");
+    onPanelOpenChange?.(true);
+  }, [cancelPendingPanelTimers, onPanelOpenChange]);
 
   const panelMode = resolvePanelMode(viewportWidth);
   const defaultPanelWidth = panelWidth(viewportWidth);
@@ -771,15 +1013,20 @@ export function DesktopAgentWorkbench({
   const cleanupDockSeparatorDragRef = useRef<(() => void) | null>(null);
 
   useEffect(() => () => {
+    cancelPendingPanelTimers();
     cleanupSeparatorDragRef.current?.();
     cleanupDockSeparatorDragRef.current?.();
-  }, []);
+  }, [cancelPendingPanelTimers]);
 
-  const handleSeparatorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const startUnifiedPanelDrag = (
+    e: React.PointerEvent<HTMLElement>,
+    opts: { startCollapsed: boolean }
+  ) => {
     if (e.button !== 0) return;
     e.preventDefault();
+    cancelPendingPanelTimers();
     cleanupSeparatorDragRef.current?.();
-    const handle = e.currentTarget;
+    const captureTarget = opts.startCollapsed ? (splitContainerRef.current ?? e.currentTarget) : e.currentTarget;
     const pointerId = e.pointerId;
     const prevBodyCursor = typeof document !== "undefined" ? document.body.style.cursor : "";
     const prevBodyUserSelect = typeof document !== "undefined" ? document.body.style.userSelect : "";
@@ -788,31 +1035,82 @@ export function DesktopAgentWorkbench({
       document.body.style.userSelect = "none";
     }
     try {
-      handle.setPointerCapture(pointerId);
+      captureTarget.setPointerCapture(pointerId);
     } catch {
       // ignore
     }
-    setIsDraggingSeparator(true);
 
     const startX = e.clientX;
-    const currentW = effectivePanelWidth ?? defaultPanelWidth ?? 538;
+    const restoredW = effectivePanelWidth ?? defaultPanelWidth ?? 538;
+    const initialW = opts.startCollapsed ? 0 : restoredW;
     const sidebar = splitContainerRef.current
       ? (window.innerWidth - splitContainerRef.current.clientWidth)
       : (typeof document !== "undefined" ? (document.querySelector(`nav[aria-label='${t("shell.nav.main")}']`)?.clientWidth || 0) : 0);
 
-    let latestDesired = currentW;
+    let movedEnough = !opts.startCollapsed;
+    let collapsedNow = opts.startCollapsed;
+    let latestClampedWidth = restoredW;
     let cleanedUp = false;
+
+    if (!opts.startCollapsed) {
+      setIsDraggingSeparator(true);
+      setPanelTransitionSource("drag");
+      setDragPanelCollapsed(false);
+      setDragSnapTransition(false);
+    }
+
+    const triggerSnapAnimation = () => {
+      setPanelTransitionSource("drag");
+      setDragSnapTransition(true);
+      if (dragSnapTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(dragSnapTimerRef.current);
+      }
+      if (typeof window !== "undefined") {
+        dragSnapTimerRef.current = window.setTimeout(() => {
+          dragSnapTimerRef.current = null;
+          setDragSnapTransition(false);
+        }, PANEL_DRAG_TRANSITION_MS);
+      }
+    };
 
     const onPointerMove = (ev: PointerEvent) => {
       const delta = startX - ev.clientX;
-      const desired = currentW + delta;
-      latestDesired = desired;
-      if (desired < 280) {
-        setUserPanelWidth(Math.max(0, desired));
-      } else {
-        const clamped = clampPanelWidth(desired, window.innerWidth, sidebar);
-        setUserPanelWidth(clamped);
-        writePersistedPanelWidth(clamped);
+      if (!movedEnough) {
+        if (Math.abs(delta) < 5) return;
+        movedEnough = true;
+        suppressNextExpandClickRef.current = true;
+        setIsDraggingSeparator(true);
+        setPanelTransitionSource("drag");
+        setPanelClosingAnim(false);
+        setDragPanelCollapsed(true);
+        setPanelRequested(true);
+        setPanelIntent("map-view");
+        onPanelOpenChange?.(true);
+      }
+
+      const rawDesired = initialW + delta;
+      const next = resolvePanelDragGesture({
+        rawDesired,
+        wasCollapsed: collapsedNow,
+        viewportWidth: window.innerWidth,
+        sidebarWidth: sidebar,
+      });
+
+      if (next.crossedThreshold) {
+        dragCollapseStartedAtRef.current = next.collapsed ? Date.now() : null;
+        triggerSnapAnimation();
+      } else if (!next.collapsed) {
+        dragCollapseStartedAtRef.current = null;
+      }
+      collapsedNow = next.collapsed;
+      setDragPanelCollapsed(next.collapsed);
+
+      if (!next.collapsed) {
+        latestClampedWidth = next.displayWidth;
+        setUserPanelWidth(next.displayWidth);
+        if (rawDesired >= PANEL_MIN_WIDTH) {
+          writePersistedPanelWidth(next.displayWidth);
+        }
       }
     };
 
@@ -826,29 +1124,37 @@ export function DesktopAgentWorkbench({
       window.removeEventListener("pointerup", onDragEnd);
       window.removeEventListener("pointercancel", onDragEnd);
       window.removeEventListener("blur", onDragEnd);
-      handle.removeEventListener("lostpointercapture", onDragEnd);
+      captureTarget.removeEventListener("lostpointercapture", onDragEnd);
       if (typeof document !== "undefined") {
         document.body.style.cursor = prevBodyCursor;
         document.body.style.userSelect = prevBodyUserSelect;
       }
       try {
-        if (typeof handle.hasPointerCapture !== "function" || handle.hasPointerCapture(pointerId)) {
-          handle.releasePointerCapture(pointerId);
+        if (typeof captureTarget.hasPointerCapture !== "function" || captureTarget.hasPointerCapture(pointerId)) {
+          captureTarget.releasePointerCapture(pointerId);
         }
       } catch {
         // ignore
       }
       if (!updateState) return;
       setIsDraggingSeparator(false);
-      if (latestDesired < 280) {
-        // 拖动窄于 280px，释放时吸附关闭面板，重新打开恢复上次有效宽度
-        setUserPanelWidth(currentW);
-        writePersistedPanelWidth(currentW);
-        handleClosePanel();
+      setDragSnapTransition(false);
+
+      // Collapsed handle tapped without dragging -> let click handler open with 260ms button motion
+      if (opts.startCollapsed && !movedEnough) {
+        suppressNextExpandClickRef.current = true;
+        handleOpenPanel("button");
+        return;
+      }
+
+      if (collapsedNow) {
+        setUserPanelWidth(restoredW);
+        writePersistedPanelWidth(restoredW);
+        handleClosePanel("drag");
       } else {
-        const clamped = clampPanelWidth(latestDesired, window.innerWidth, sidebar);
-        setUserPanelWidth(clamped);
-        writePersistedPanelWidth(clamped);
+        setDragPanelCollapsed(false);
+        setUserPanelWidth(latestClampedWidth);
+        writePersistedPanelWidth(latestClampedWidth);
       }
     };
 
@@ -860,7 +1166,16 @@ export function DesktopAgentWorkbench({
     window.addEventListener("pointerup", onDragEnd);
     window.addEventListener("pointercancel", onDragEnd);
     window.addEventListener("blur", onDragEnd);
-    handle.addEventListener("lostpointercapture", onDragEnd);
+    captureTarget.addEventListener("lostpointercapture", onDragEnd);
+  };
+
+  const handleSeparatorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    startUnifiedPanelDrag(e, { startCollapsed: false });
+  };
+
+  const handleExpandHandlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (panelMode !== "docked") return;
+    startUnifiedPanelDrag(e, { startCollapsed: true });
   };
 
   const handleSeparatorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -897,7 +1212,6 @@ export function DesktopAgentWorkbench({
     }
     return "map";
   });
-  const [taskPanelSubview, setTaskPanelSubview] = useState<"progress" | "artifacts">("progress");
 
   const [hydratedBatchScenes, setHydratedBatchScenes] = useState<SceneRow[]>([]);
   const [hydratedBatchTotalCount, setHydratedBatchTotalCount] = useState<number | null>(null);
@@ -1071,6 +1385,7 @@ export function DesktopAgentWorkbench({
           setDockMode("split");
         }
       }
+      setDragPanelCollapsed(false);
       setPanelIntent("map-view");
       setPanelRequested(true);
       onPanelOpenChange?.(true);
@@ -1490,6 +1805,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
     onAgentSessionBatchSettled,
   ]);
 
+  const agentMapWorkspaceId: MapWorkspaceId = activeSessionId
+    ? `agent:${activeSessionId}`
+    : "agent:draft";
+  const [agentGeeLayerSnap, setAgentGeeLayerSnap] = useState<GeeLayerStoreSnapshot>(() =>
+    getGeeLayerStoreSnapshot(agentMapWorkspaceId)
+  );
+  useEffect(() => {
+    setAgentGeeLayerSnap(getGeeLayerStoreSnapshot(agentMapWorkspaceId));
+    return subscribeGeeLayerStore(() => {
+      setAgentGeeLayerSnap(getGeeLayerStoreSnapshot(agentMapWorkspaceId));
+    });
+  }, [agentMapWorkspaceId]);
+  const hasAgentGeeLayers = agentGeeLayerSnap.layers.length > 0;
+
   const fitScenesOrAoiBounds = useCallback(
     (poolScenes: readonly SceneRow[]) => {
       const bboxPool = poolScenes
@@ -1511,11 +1840,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
         triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
         return;
       }
+      const topGeeBbox = getGeeLayerStoreSnapshot(agentMapWorkspaceId).layers[0]?.bbox;
+      if (topGeeBbox && topGeeBbox.every(Number.isFinite)) {
+        triggerFocusBounds({
+          west: topGeeBbox[0],
+          south: topGeeBbox[1],
+          east: topGeeBbox[2],
+          north: topGeeBbox[3],
+          crs: "EPSG:4326",
+        });
+        return;
+      }
       if (workbenchAoi) {
         triggerFocusBounds(workbenchAoi);
       }
     },
-    [triggerFocusBounds, workbenchAoi]
+    [agentMapWorkspaceId, triggerFocusBounds, workbenchAoi]
   );
 
   const handleSelectDatasetFilter = useCallback(
@@ -1554,8 +1894,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
   }, [activeSessionId, workingGeometry, workbenchAoi]);
 
   const handleFocusScenesOnMap = useCallback(
-    async (opts?: { itemIds?: string[]; batchId?: string | null; bbox?: Bbox | null }) => {
+    async (opts?: {
+      itemIds?: string[];
+      batchId?: string | null;
+      bbox?: Bbox | null;
+      preferGeeLayerZoom?: boolean;
+    }) => {
       openSplitPanel("map");
+      if (opts?.preferGeeLayerZoom) {
+        const geeSnap = getGeeLayerStoreSnapshot(agentMapWorkspaceId);
+        const targetBbox = geeSnap.zoomTarget?.bbox ?? geeSnap.layers[0]?.bbox;
+        if (targetBbox && targetBbox.every(Number.isFinite)) {
+          triggerFocusBounds({
+            west: targetBbox[0],
+            south: targetBbox[1],
+            east: targetBbox[2],
+            north: targetBbox[3],
+            crs: "EPSG:4326",
+          });
+          return;
+        }
+        if (opts.bbox) {
+          triggerFocusBounds(opts.bbox);
+          return;
+        }
+        if (workbenchAoi) {
+          triggerFocusBounds(workbenchAoi);
+        }
+        return;
+      }
       const targetIds = Array.isArray(opts?.itemIds)
         ? opts!.itemIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
         : [];
@@ -1674,6 +2041,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     },
     [
       activeSessionId,
+      agentMapWorkspaceId,
       effectiveActiveBatchId,
       effectiveActiveResourceId,
       effectiveBatchCollection.batches,
@@ -1788,6 +2156,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 5. 运行记录列表（Runs）与活动 Run
   const [runs, setRuns] = useState<AgentRunSummary[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  // 用户点击「停止」后前端立即冻结该 run 的双层计时器，不等待后端 RPC 往返
+  const [cancellingRunFrozenAt, setCancellingRunFrozenAt] = useState<Record<string, number>>({});
+  // 挂起等待确认/问答的累计暂停时长账本（暂停外层读秒并从工作总时长中扣除发呆等待）
+  const [parkedClockByRun, setParkedClockByRun] = useState<
+    Record<string, ParkedClockEntry>
+  >({});
   const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null);
   const [revertTarget, setRevertTarget] = useState<{
     beforeSeq: number;
@@ -2202,6 +2576,77 @@ function saveStoredSessionDraft(key: string, value: string): void {
     },
     [activeDraftKey]
   );
+  const modelSelectionRef = useRef<AgentModelSelection | null>(readSessionModelSelection(null));
+  const [modelSelectionVersion, setModelSelectionVersion] = useState(0);
+  const [modelStale, setModelStale] = useState(false);
+  // Preference revision keeps composer health and the send boundary in sync with
+  // the picker's enabled projection when models are disabled in settings.
+  const [modelEnabledRevision, setModelEnabledRevision] = useState(0);
+  useEffect(() => {
+    const onPreferencesChanged = () => setModelEnabledRevision((v) => v + 1);
+    window.addEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, onPreferencesChanged);
+    return () => window.removeEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, onPreferencesChanged);
+  }, []);
+  // The same enabled channel/model projection the picker uses: disabled
+  // providers/models must make a remembered choice stale here too.
+  const enabledModelChannels = useMemo(() => {
+    const disabledProviders = loadDisabledProviders();
+    const disabledModelsByChannel: Record<string, Record<string, boolean>> = {};
+    for (const ch of channels) {
+      disabledModelsByChannel[ch.id] = loadDisabledChannelModels(ch.id);
+    }
+    return filterEnabledChannelGroups(channels, disabledProviders, disabledModelsByChannel).map((group) => ({
+      ...group.channel,
+      model: group.models.some((m) => m.id === group.channel.model)
+        ? group.channel.model
+        : group.models[0].id,
+      models: group.models,
+    }));
+  }, [channels, modelEnabledRevision]);
+  const hasImageAttachments = sessionHasImages || composerAttachments.some(
+    (attachment) => attachment.kind === "image",
+  );
+  const handleModelSelectionChange = useCallback(
+    (selection: AgentModelSelection | null) => {
+      modelSelectionRef.current = selection;
+      // Restoring a conversation's own persisted choice is not an explicit
+      // choice: storage (and the global default) stays untouched.
+      const remembered = readSessionModelSelection(activeSessionId);
+      const isRestored =
+        remembered?.channel_id === selection?.channel_id &&
+        remembered?.model_id === selection?.model_id &&
+        (remembered?.reasoning_level ?? null) === (selection?.reasoning_level ?? null);
+      if (isRestored) {
+        setModelSelectionVersion((v) => v + 1);
+        return;
+      }
+      // A conversation with no own entry receiving its resolved backend default
+      // (picker "none" hydration) is a restore, not an explicit choice: keep
+      // storage — and the global default — untouched.
+      if (!remembered && selection) {
+        const resolvedDefault = resolveEffectiveModelSelection(enabledModelChannels, null, {
+          preferVision: hasImageAttachments,
+        });
+        if (
+          resolvedDefault &&
+          selection.channel_id === resolvedDefault.channel_id &&
+          selection.model_id === resolvedDefault.model_id
+        ) {
+          setModelSelectionVersion((v) => v + 1);
+          return;
+        }
+      }
+      saveSessionModelSelection(activeSessionId, selection);
+      setModelSelectionVersion((v) => v + 1);
+    },
+    [activeSessionId]
+  );
+  useEffect(() => {
+    const health = resolveSelectionHealth(enabledModelChannels, modelSelectionRef.current, {
+      preferVision: hasImageAttachments,
+    });
+    setModelStale(health.status === "stale");
+  }, [enabledModelChannels, modelSelectionVersion, activeSessionId, hasImageAttachments]);
   const [loadedAttachmentsByKey, setLoadedAttachmentsByKey] = useState<
     Record<string, string | "failed">
   >({});
@@ -2293,6 +2738,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
       : loadStoredSessionDraft(nextDraftKey);
     sessionDraftsRef.current[nextDraftKey] = rememberedDraft;
     setInputTextState(rememberedDraft);
+    const sessionKey = activeSessionId || "__global__";
+    modelSelectionRef.current = readSessionModelSelection(activeSessionId);
+    // The ref now holds the CURRENT session's initialized selection; recompute
+    // composer health immediately so a stale previous session cannot leak a
+    // send lock into a healthy default/no-entry conversation (and vice versa).
+    setModelSelectionVersion((v) => v + 1);
   }, [activeSessionId]);
 
   // 10. 滚动跟随与跳至最新 (基线 4b-2)
@@ -2366,23 +2817,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const refreshSessions = useCallback(
     async (selectId?: string) => {
       const targetSelectId = selectId || openSessionId || null;
-      if (!bridge?.agent) {
-        if (isFixtureMode && fixtureSessionsFactory) {
-          const fixtureSessions = fixtureSessionsFactory();
-          setSessions(fixtureSessions);
-          if (targetSelectId) {
-            setActiveSessionId(targetSelectId);
-          } else if (forcedSubscene) {
-            setActiveSessionId(fixtureSessions[0]?.session_id || "");
-          } else {
-            setActiveSessionId((prev) => (openSessionId || prev ? (openSessionId || prev) : ""));
-          }
-          setLoadingSessions(false);
+      if (isFixtureMode && fixtureSessionsFactory) {
+        const fixtureSessions = fixtureSessionsFactory();
+        setSessions(fixtureSessions);
+        if (targetSelectId) {
+          setActiveSessionId(targetSelectId);
+        } else if (forcedSubscene) {
+          setActiveSessionId(fixtureSessions[0]?.session_id || "");
         } else {
-          setSessions([]);
           setActiveSessionId((prev) => (openSessionId || prev ? (openSessionId || prev) : ""));
-          setLoadingSessions(false);
         }
+        setLoadingSessions(false);
+        return;
+      }
+      if (!bridge?.agent) {
+        setSessions([]);
+        setActiveSessionId((prev) => (openSessionId || prev ? (openSessionId || prev) : ""));
+        setLoadingSessions(false);
         return;
       }
       const token = sessionGuard.capture();
@@ -2523,11 +2974,112 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
   }, [isCurrentVectorImport, onUpdateWorkbenchAoi]);
 
+  const agentDropContainerRef = useRef<HTMLDivElement | null>(null);
+  const [agentNativeDragOver, setAgentNativeDragOver] = useState(false);
+
+  const loadGisToMapGenRef = useRef(0);
+  const agentDropContextGenRef = useRef(0);
+  const activeGisDropContextRef = useRef(`${activeSessionId ?? ""}:${newChatNonce ?? 0}`);
+  activeGisDropContextRef.current = `${activeSessionId ?? ""}:${newChatNonce ?? 0}`;
+
+  useEffect(() => {
+    loadGisToMapGenRef.current += 1;
+    agentDropContextGenRef.current += 1;
+    return () => {
+      loadGisToMapGenRef.current += 1;
+      agentDropContextGenRef.current += 1;
+    };
+  }, [activeSessionId, newChatNonce]);
+
+  const handleLoadGisAttachmentToMap = useCallback(
+    async (att: ComposerAttachment) => {
+      if (!att.localPath) return;
+      const myGen = (loadGisToMapGenRef.current += 1);
+      const myContextKey = activeGisDropContextRef.current;
+      const isCurrent = () =>
+        loadGisToMapGenRef.current === myGen &&
+        activeGisDropContextRef.current === myContextKey;
+      setAttachmentError(null);
+      try {
+        const inspected = await inspectLocalGisFile(att.localPath, { renderPreview: true });
+        if (!isCurrent()) return;
+        const pushed = pushLocalGisResultToMapLayer(inspected, agentMapWorkspaceId);
+        if (!pushed.ok) {
+          setAttachmentError(pushed.error);
+          return;
+        }
+        openSplitPanel("map");
+        const [west, south, east, north] = pushed.layer.bbox;
+        triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
+      } catch (err) {
+        if (!isCurrent()) return;
+        setAttachmentError(
+          vectorImportErrorMessage(err, t("errors.bridgeText.localGisReadFailed"))
+        );
+      }
+    },
+    [agentMapWorkspaceId, openSplitPanel, triggerFocusBounds, t]
+  );
+
+  const handleAgentNativeDroppedPaths = useCallback(
+    async (paths: readonly string[]) => {
+      const myContextGen = agentDropContextGenRef.current;
+      const myContextKey = activeGisDropContextRef.current;
+      const isCurrentContext = () =>
+        agentDropContextGenRef.current === myContextGen &&
+        activeGisDropContextRef.current === myContextKey;
+      const gisPaths = normalizeDroppedGisPaths(paths);
+      const hasInspectBridge =
+        typeof getDesktopShellBridge().application.inspectLocalGisFile === "function";
+      if (gisPaths.length > 0 && hasInspectBridge) {
+        setAttachmentError(null);
+        const currentCount = composerAttachmentsRef.current.length;
+        const remainingSlots = Math.max(0, MAX_COMPOSER_ATTACHMENTS - currentCount);
+        if (remainingSlots <= 0) {
+          setAttachmentError(
+            t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS })
+          );
+          return;
+        }
+        let firstError: string | null =
+          gisPaths.length > remainingSlots
+            ? t("agent.composer.maxAttachmentsTruncatedError", {
+                max: MAX_COMPOSER_ATTACHMENTS,
+                count: remainingSlots,
+              })
+            : null;
+        const added: ComposerAttachment[] = [];
+        for (const targetPath of gisPaths.slice(0, remainingSlots)) {
+          const inspected = await inspectLocalGisFile(targetPath, { renderPreview: false });
+          if (!isCurrentContext()) return;
+          if (inspected.ok) {
+            added.push(createComposerGisRefAttachment(inspected));
+          } else if (!firstError) {
+            firstError = inspected.error;
+          }
+        }
+        if (!isCurrentContext()) return;
+        if (added.length > 0) {
+          setComposerAttachments((prev) =>
+            mergeUniqueComposerAttachments(prev, added, MAX_COMPOSER_ATTACHMENTS)
+          );
+        }
+        if (firstError) {
+          setAttachmentError(firstError);
+        }
+        return;
+      }
+      await handleVectorPaths(paths);
+    },
+    [handleVectorPaths, t]
+  );
+
   useNativeVectorDropTarget({
     enabled: true,
-    priority: 5,
-    onHoverChange: () => {},
-    onPathsDropped: (paths) => { void handleVectorPaths(paths); },
+    priority: 12,
+    containerRef: agentDropContainerRef,
+    onHoverChange: setAgentNativeDragOver,
+    onPathsDropped: (paths) => { void handleAgentNativeDroppedPaths(paths); },
   });
 
   const handlePickVectorFiles = useCallback(async () => {
@@ -2886,11 +3438,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => {
-            const existingSeqs = new Set(prev.map((e) => e.seq));
-            const newOnes = page.events.filter((e) => !existingSeqs.has(e.seq));
-            return [...prev, ...newOnes];
-          });
+          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
 
           // 若本批事件已固化 message 或 conclusion，清空对应的临时增量缓冲
           if (
@@ -2914,7 +3462,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           if (terminalEvent) {
             const currentSel = resolveEffectiveModelSelection(
               channels,
-              getAgentModelSelection(activeSessionId) ?? null,
+              readSessionModelSelection(activeSessionId) ?? modelSelectionRef.current
             );
             const fallbackDefaultCh =
               channels.find((c) => c.is_default && c.key_ready) ??
@@ -3078,10 +3626,28 @@ function saveStoredSessionDraft(key: string, value: string): void {
     };
   }, [activeRunId, activeSessionId, isFixtureMode]);
 
-  // 分类事件流项
+  const settledRunIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of runs) {
+      if (r.run_id && r.status !== "running") {
+        set.add(r.run_id);
+      }
+    }
+    for (const rid of Object.keys(cancellingRunFrozenAt)) {
+      if (rid) set.add(rid);
+    }
+    return set;
+  }, [cancellingRunFrozenAt, runs]);
+
+  // 分类事件流项（传入已终态与取消中 run_id，强制收敛任何未闭合 thinking / tool_round）
   const classifiedItems: StreamItem[] = useMemo(() => {
-    return classifyStreamEvents(events);
-  }, [events]);
+    return classifyStreamEvents(events, { settledRunIds });
+  }, [events, settledRunIds]);
+
+  const exportedFilesByReplyIndex = useMemo(
+    () => exportedFilesByFinalReply(classifiedItems),
+    [classifiedItems],
+  );
 
   // 记录所有已被 confirm_card 或 plan_card 消费的 plan_id，防止 progress_card 产生冗余「状态：执行中/已完成」行
   const allConfirmPlanIds = useMemo(() => {
@@ -3283,9 +3849,59 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const activeRunParkedForQuestion = Boolean(
     pendingQuestionInfo && activeRunId && pendingQuestionInfo.item.run_id === activeRunId
   );
+  const activeRunParked = Boolean(
+    activeRunId && (activeRunParkedForConfirm || activeRunParkedForQuestion)
+  );
+  const activeRunCancelling = Boolean(
+    activeRunId && cancellingRunFrozenAt[activeRunId] !== undefined
+  );
+
+  // 记录每个运行在确认/问答挂起期间的暂停区间，确保外层计时器在挂起时立刻暂停且不计入发呆时间；
+  // 并在 run 终止、取消或被新消息替换时立即结算旧 run 的未闭合暂停区间
+  useEffect(() => {
+    const nowMs = Date.now();
+    const terminalEndMsByRun = new Map<string, number>();
+    for (const r of runs) {
+      if (r.status === "running" && !r.ended_at) continue;
+      const parsedEnd = r.ended_at ? Date.parse(r.ended_at) : NaN;
+      terminalEndMsByRun.set(
+        r.run_id,
+        Number.isFinite(parsedEnd) && parsedEnd > 0 ? parsedEnd : nowMs
+      );
+    }
+    setParkedClockByRun((prev) =>
+      reconcileParkedClockLedger(prev, {
+        activeRunId,
+        activeRunParked,
+        nowMs,
+        terminalEndMsByRun,
+        frozenAtMsByRun: cancellingRunFrozenAt,
+      })
+    );
+  }, [activeRunId, activeRunParked, cancellingRunFrozenAt, runs]);
+
+  // 当后端 runs 确认某 run 已离开 running 后清理取消冻结标记
+  useEffect(() => {
+    setCancellingRunFrozenAt((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const rid of keys) {
+        const runRow = runs.find((r) => r.run_id === rid);
+        const stillActive = rid === activeRunId || runRow?.status === "running";
+        if (stillActive) {
+          next[rid] = prev[rid];
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [activeRunId, runs]);
 
   const composerActivelyBusy =
-    Boolean(activeRunId) && !activeRunParkedForConfirm && !activeRunParkedForQuestion;
+    Boolean(activeRunId) && !activeRunParked && !activeRunCancelling;
 
   // 当部分模型（如内建思考不外吐 <think> 的模型）未写入 thinking_ms 时，按本轮运行耗时减去工具等待耗时回退展示顶部思考耗时
   const turnDurationMsByRun = useMemo(() => {
@@ -3304,13 +3920,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const map = new Map<string, number>();
     for (const run of runs) {
       if (!run.started_at || !run.ended_at) continue;
-      const elapsed = Date.parse(run.ended_at) - Date.parse(run.started_at);
+      const endMs = Date.parse(run.ended_at);
+      const elapsed = endMs - Date.parse(run.started_at);
       if (!Number.isFinite(elapsed) || elapsed <= 0) continue;
       const toolMs = toolMsByRun.get(run.run_id) ?? 0;
-      map.set(run.run_id, Math.max(100, elapsed - toolMs));
+      const p = parkedClockByRun[run.run_id];
+      const openPauseMs =
+        p && p.pauseStartedAtMs !== null && Number.isFinite(endMs)
+          ? Math.max(0, endMs - p.pauseStartedAtMs)
+          : 0;
+      const pausedMs = (p?.pausedAccumMs ?? 0) + openPauseMs;
+      map.set(run.run_id, Math.max(100, elapsed - toolMs - pausedMs));
     }
     return map;
-  }, [classifiedItems, runs]);
+  }, [classifiedItems, parkedClockByRun, runs]);
 
   // 整轮端到端总工作时长（严格保留运行真实壁钟 elapsed，不被较短的单个 thinking_ms 倒退覆盖）
   const wallClockTurnMsByRun = useMemo(() => {
@@ -3359,14 +3982,53 @@ function saveStoredSessionDraft(key: string, value: string): void {
       {
         turnKey: string;
         isActive: boolean;
+        isPaused: boolean;
+        isCancelling: boolean;
+        pausedAccumMs: number;
+        pauseStartedAtMs: number | null;
+        frozenAtMs: number | null;
         isExpanded: boolean;
         isFirst: boolean;
         startedAtMs: number | null;
         durationMs: number;
         toolStepCount: number;
         runningToolHint: string | null;
-        inlineConclusionThinkingText: string | null;
-        inlineConclusionThinkingMs: number | null;
+      }
+    >();
+    const processGroupByFirstIdx = new Map<
+      number,
+      {
+        turnKey: string;
+        isActive: boolean;
+        isPaused: boolean;
+        isCancelling: boolean;
+        pausedAccumMs: number;
+        pauseStartedAtMs: number | null;
+        frozenAtMs: number | null;
+        isExpanded: boolean;
+        startedAtMs: number | null;
+        durationMs: number;
+        toolStepCount: number;
+        runningToolHint: string | null;
+        itemIndices: number[];
+        leadingInlineThinking: { text: string; durationMs: number | null } | null;
+        trailingInlineThinking: { text: string; durationMs: number | null } | null;
+        ownsActiveLiveDelta: boolean;
+      }
+    >();
+    const nonFirstCollapsibleSet = new Set<number>();
+    const turnHasProcessBlockByItemIdx = new Set<number>();
+    const byRunId = new Map<
+      string,
+      {
+        isActive: boolean;
+        isPaused: boolean;
+        isCancelling: boolean;
+        pausedAccumMs: number;
+        pauseStartedAtMs: number | null;
+        frozenAtMs: number | null;
+        startedAtMs: number | null;
+        durationMs: number;
       }
     >();
     const suppressedConclusionIndices = new Set<number>();
@@ -3378,6 +4040,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (forcedSubscene || classifiedItems.length === 0) {
       return {
         byItemIdx,
+        processGroupByFirstIdx,
+        nonFirstCollapsibleSet,
+        turnHasProcessBlockByItemIdx,
+        byRunId,
         suppressedConclusionIndices,
         suppressedDuplicateTerminalIndices,
         finalReplyIdxByItemIdx,
@@ -3407,15 +4073,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const isTurnActive =
         (activeRunId !== null && turnRunIds.has(activeRunId)) ||
         runs.some((r) => r.status === "running" && turnRunIds.has(r.run_id));
-      const hasTerminalFailure = classifiedItems
-        .slice(range.start, range.end + 1)
-        .some((item) => item.kind === "error" || item.kind === "stop_all");
+      const hasTerminalFailure =
+        classifiedItems
+          .slice(range.start, range.end + 1)
+          .some((item) => item.kind === "error" || item.kind === "stop_all") ||
+        runs.some(
+          (r) =>
+            turnRunIds.has(r.run_id) &&
+            (r.status === "failed" || r.status === "cancelled")
+        );
 
       // 完成态按事件顺序选择最后一条终态：混合 message/conclusion 终态可能分别到达。
-      // 若固定优先 conclusion，后到正文会被误当作中间回复，导致终稿顺序颠倒、
-      // 全部回复模式下重复显示/重复结束控件。同文终态则保留结论表示，避免丢失 claims、
-      // 引用核验与关联任务等结构化元数据。运行中仍只把已到达的 conclusion 视作终态，
-      // 避免流式 assistant message 被提前当作最终回答而脱离工作过程。
+      // 同文终态保留结论表示以保留 claims 与引用核验元数据；运行中只把已到达的 conclusion 视作终态。
       const terminalReplyIndices: number[] = [];
       let activeConclusionIdx = -1;
       for (let i = range.start; i <= range.end; i++) {
@@ -3446,6 +4115,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
               break;
             }
           }
+        }
+      }
+      // 异常/取消回合保护：若候选终稿是在工具调用或后续思考之前发出的中间口播 message，
+      // 严禁将其误判为最终回答脱离工作过程树，必须一并收纳进 <TurnWorkProcessTree>。
+      if (
+        !isTurnActive &&
+        hasTerminalFailure &&
+        finalReplyIdx >= 0 &&
+        classifiedItems[finalReplyIdx].kind === "message"
+      ) {
+        let hasSubsequentProcessAfterCandidate = false;
+        for (let j = finalReplyIdx + 1; j <= range.end; j++) {
+          const afterIt = classifiedItems[j];
+          if (
+            afterIt.kind === "thinking" ||
+            afterIt.kind === "tool_group" ||
+            afterIt.kind === "plan_card"
+          ) {
+            hasSubsequentProcessAfterCandidate = true;
+            break;
+          }
+        }
+        if (hasSubsequentProcessAfterCandidate) {
+          finalReplyIdx = -1;
         }
       }
       const finalReplyText =
@@ -3594,6 +4287,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
             !collapsibleIndices.includes(replyIdx)
           ) {
             collapsibleIndices.push(replyIdx);
+            if (
+              typeof replyItem.thinking_ms === "number" &&
+              replyItem.thinking_ms > 0 &&
+              (!replyItem.thinking_text ||
+                !standaloneThinkingTextsByRunId
+                  .get(replyItem.run_id)
+                  ?.has(normalizeInlineReasoning(replyItem.thinking_text)))
+            ) {
+              sumThinkingMs += replyItem.thinking_ms;
+            }
           }
         }
         collapsibleIndices.sort((a, b) => a - b);
@@ -3629,9 +4332,53 @@ function saveStoredSessionDraft(key: string, value: string): void {
         startedAtMs = activeRunStartedAtMs;
       }
 
+      let pausedAccumMs = 0;
+      let pauseStartedAtMs: number | null = null;
+      let frozenAtMs: number | null = null;
+      for (const rid of turnRunIds) {
+        const p = parkedClockByRun[rid];
+        if (p) {
+          pausedAccumMs += p.pausedAccumMs;
+          if (p.pauseStartedAtMs !== null) {
+            const runRow = runs.find((r) => r.run_id === rid);
+            const runEndMs = runRow?.ended_at ? Date.parse(runRow.ended_at) : NaN;
+            const isRunTerminal =
+              !isTurnActive ||
+              (runRow !== undefined && (runRow.status !== "running" || Boolean(runRow.ended_at))) ||
+              rid !== activeRunId;
+            if (isRunTerminal) {
+              const closeAtMs =
+                Number.isFinite(runEndMs) && runEndMs > 0
+                  ? runEndMs
+                  : runMaxEndMs !== null
+                    ? runMaxEndMs
+                    : cancellingRunFrozenAt[rid] ?? Date.now();
+              pausedAccumMs += Math.max(0, closeAtMs - p.pauseStartedAtMs);
+            } else {
+              pauseStartedAtMs =
+                pauseStartedAtMs === null
+                  ? p.pauseStartedAtMs
+                  : Math.min(pauseStartedAtMs, p.pauseStartedAtMs);
+            }
+          }
+        }
+        const f = cancellingRunFrozenAt[rid];
+        if (typeof f === "number" && f > 0) {
+          frozenAtMs = frozenAtMs === null ? f : Math.min(frozenAtMs, f);
+        }
+      }
+      const isTurnCancelling = frozenAtMs !== null;
+      const isTurnParked =
+        isTurnActive &&
+        !isTurnCancelling &&
+        activeRunId !== null &&
+        turnRunIds.has(activeRunId) &&
+        (activeRunParkedForConfirm || activeRunParkedForQuestion);
+      const effectiveTurnActive = isTurnActive && !isTurnParked && !isTurnCancelling;
+
       let durationMs = 0;
       if (runMinStartMs !== null && runMaxEndMs !== null && runMaxEndMs > runMinStartMs) {
-        durationMs = Math.max(100, runMaxEndMs - runMinStartMs);
+        durationMs = Math.max(100, runMaxEndMs - runMinStartMs - pausedAccumMs);
       } else {
         let sumRunWallMs = 0;
         for (const rid of turnRunIds) {
@@ -3641,7 +4388,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         }
         if (sumRunWallMs > 0) {
-          durationMs = sumRunWallMs;
+          durationMs = Math.max(100, sumRunWallMs - pausedAccumMs);
         }
       }
       const componentDurationMs = sumThinkingMs + sumToolMs;
@@ -3657,22 +4404,39 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
 
-      let inlineConclusionThinkingText: string | null = null;
-      let inlineConclusionThinkingMs: number | null = null;
+      let leadingInlineThinking: { text: string; durationMs: number | null } | null = null;
+      let trailingInlineThinking: { text: string; durationMs: number | null } | null = null;
       if (finalReplyIdx >= 0) {
         const finalIt = classifiedItems[finalReplyIdx];
         if (finalIt.kind === "conclusion") {
           suppressedConclusionIndices.add(finalReplyIdx);
-          if (
-            !hasStandaloneThinking &&
-            typeof finalIt.thinking_text === "string" &&
-            finalIt.thinking_text.trim().length > 0
-          ) {
-            inlineConclusionThinkingText = finalIt.thinking_text;
-            inlineConclusionThinkingMs =
-              typeof finalIt.thinking_ms === "number" ? finalIt.thinking_ms : null;
+        }
+        if (finalIt.kind === "conclusion" || finalIt.kind === "message") {
+          const rawFinalThinking =
+            typeof finalIt.thinking_text === "string" ? finalIt.thinking_text.trim() : "";
+          const isDuplicateStandalone =
+            rawFinalThinking.length > 0 &&
+            Boolean(
+              standaloneThinkingTextsByRunId
+                .get(finalIt.run_id)
+                ?.has(normalizeInlineReasoning(rawFinalThinking))
+            );
+          if (rawFinalThinking.length > 0 && !isDuplicateStandalone) {
+            const node = {
+              text: finalIt.thinking_text as string,
+              durationMs: typeof finalIt.thinking_ms === "number" ? finalIt.thinking_ms : null,
+            };
+            if (!hasStandaloneThinking && intermediateAssistantReplyIndices.length === 0) {
+              leadingInlineThinking = node;
+            } else {
+              trailingInlineThinking = node;
+            }
           }
         }
+      }
+
+      for (let i = range.start; i <= range.end; i++) {
+        turnHasProcessBlockByItemIdx.add(i);
       }
 
       const hasSubsequentUserInput = range.end < classifiedItems.length - 1;
@@ -3688,6 +4452,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 ? true
                 : false;
       const firstIdx = collapsibleIndices[0];
+      const ownsActiveLiveDelta = Boolean(
+        isTurnActive && activeRunId !== null && turnRunIds.has(activeRunId)
+      );
 
       if (isTurnActive) {
         for (const rid of turnRunIds) {
@@ -3698,24 +4465,65 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
 
+      processGroupByFirstIdx.set(firstIdx, {
+        turnKey,
+        isActive: effectiveTurnActive,
+        isPaused: isTurnParked,
+        isCancelling: isTurnCancelling,
+        pausedAccumMs,
+        pauseStartedAtMs,
+        frozenAtMs,
+        isExpanded,
+        startedAtMs,
+        durationMs,
+        toolStepCount,
+        runningToolHint,
+        itemIndices: [...collapsibleIndices],
+        leadingInlineThinking,
+        trailingInlineThinking,
+        ownsActiveLiveDelta,
+      });
+      for (const rid of turnRunIds) {
+        byRunId.set(rid, {
+          isActive: effectiveTurnActive,
+          isPaused: isTurnParked,
+          isCancelling: isTurnCancelling,
+          pausedAccumMs,
+          pauseStartedAtMs,
+          frozenAtMs,
+          startedAtMs,
+          durationMs,
+        });
+      }
+
       for (const cIdx of collapsibleIndices) {
+        if (cIdx !== firstIdx) {
+          nonFirstCollapsibleSet.add(cIdx);
+        }
         byItemIdx.set(cIdx, {
           turnKey,
-          isActive: isTurnActive,
+          isActive: effectiveTurnActive,
+          isPaused: isTurnParked,
+          isCancelling: isTurnCancelling,
+          pausedAccumMs,
+          pauseStartedAtMs,
+          frozenAtMs,
           isExpanded,
           isFirst: cIdx === firstIdx,
           startedAtMs,
           durationMs,
           toolStepCount,
           runningToolHint,
-          inlineConclusionThinkingText: cIdx === firstIdx ? inlineConclusionThinkingText : null,
-          inlineConclusionThinkingMs: cIdx === firstIdx ? inlineConclusionThinkingMs : null,
         });
       }
     }
 
     return {
       byItemIdx,
+      processGroupByFirstIdx,
+      nonFirstCollapsibleSet,
+      turnHasProcessBlockByItemIdx,
+      byRunId,
       suppressedConclusionIndices,
       suppressedDuplicateTerminalIndices,
       finalReplyIdxByItemIdx,
@@ -3725,14 +4533,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
     };
   }, [
     activeRunId,
+    activeRunStartedAtMs,
+    activeRunParkedForConfirm,
+    activeRunParkedForQuestion,
     allConfirmPlanIds,
     allPlanCardIds,
+    cancellingRunFrozenAt,
     classifiedItems,
     collapseTiming,
     expandedTurns,
     foldedReplies,
     forcedSubscene,
+    parkedClockByRun,
     runs,
+    standaloneThinkingTextsByRunId,
     stepDetailMode,
     turnDurationMsByRun,
     wallClockTurnMsByRun,
@@ -3926,17 +4740,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
         createdHere = true;
         createdSessionPendingSendRef.current = created.session_id;
         lastProcessedWorkspaceSeqRef.current = 0;
-        const requestedDraftSelection = getAgentModelSelection(null) ?? null;
         const draftSelection = resolveEffectiveModelSelection(
-          channels,
-          requestedDraftSelection,
-          { preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image") }
+          enabledModelChannels,
+          readSessionModelSelection(null) ?? modelSelectionRef.current,
+          { preferVision: hasImageAttachments || wireAttachments.some((attachment) => attachment.kind === "image") }
         );
-        setAgentModelSelection(
-          created.session_id,
-          draftSelection ?? requestedDraftSelection,
-          { updateGlobal: false },
-        );
+        saveSessionModelSelection(created.session_id, draftSelection);
+        modelSelectionRef.current = draftSelection;
         if (onSessionCreatedSnapshot) {
           await onSessionCreatedSnapshot(created.session_id);
           if (!isSendStillCurrent()) return;
@@ -4012,22 +4822,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 ],
               }
             : null;
+      const activeSessionKey = targetSessionId || "__global__";
+      const rememberedSelection = readSessionModelSelection(targetSessionId);
       const activeModelSelection =
         options && "modelSelectionOverride" in options && options.modelSelectionOverride !== undefined
           ? options.modelSelectionOverride
-          : getAgentModelSelection(targetSessionId) ?? null;
-      const resolvedActiveModelSelection = resolveEffectiveModelSelection(
-        channels,
-        activeModelSelection,
-        {
-          preferVision:
-            sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image"),
-        }
-      );
-      if (resolvedActiveModelSelection !== null || activeModelSelection === null) {
-        setAgentModelSelection(targetSessionId, resolvedActiveModelSelection, {
-          updateGlobal: false,
-        });
+          : rememberedSelection ?? modelSelectionRef.current;
+      const selectionHealth = resolveSelectionHealth(enabledModelChannels, activeModelSelection, {
+        preferVision: hasImageAttachments || wireAttachments.some((attachment) => attachment.kind === "image"),
+      });
+      if (selectionHealth.status === "stale") {
+        // Never send with a remembered model that is no longer available;
+        // ask the user to switch models first.
+        setActionError(t("agent.modelStaleRecoveryBlocked"));
+        return;
       }
       const baseSendContext = buildSendContext(
         resolvedGeometry
@@ -4038,7 +4846,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           : null,
         null,
         null,
-        resolvedActiveModelSelection
+        selectionHealth.selection ?? null,
       );
       const sendContext =
         wireAttachments.length > 0
@@ -4097,11 +4905,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (!isSendStillCurrent()) return;
       if (page.events.length > 0) {
         cursorRef.current = page.cursor;
-        setEvents((prev) => {
-          const existingSeqs = new Set(prev.map((e) => e.seq));
-          const newOnes = page.events.filter((e) => !existingSeqs.has(e.seq));
-          return [...prev, ...newOnes];
-        });
+        setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
       }
 
       const updatedRuns = await agent.runsList(targetSessionId);
@@ -4634,17 +5438,33 @@ function saveStoredSessionDraft(key: string, value: string): void {
     [activeSessionId, agentTasks, events, sessionWork]
   );
 
-  // 取消当前 Run
+  // 取消当前 Run（点击瞬间立即冻结前后端双层计时器，仅中止 Agent 推理与阻塞工具，不影响下载中心传输）
   const handleCancelRun = async () => {
     if (!activeRunId || !bridge?.agent) return;
     if (isFixtureMode) {
       setDemoNotice(t("agent.workbench.demoCancelUnavailable"));
       return;
     }
+    const targetRunId = activeRunId;
+    const frozenNow = Date.now();
+    setCancellingRunFrozenAt((prev) =>
+      prev[targetRunId] !== undefined ? prev : { ...prev, [targetRunId]: frozenNow }
+    );
+    setLiveDelta((prev) =>
+      prev && prev.runId === targetRunId
+        ? { ...prev, thinkingStatus: prev.thinkingStatus === "thinking" ? "done" : prev.thinkingStatus }
+        : prev
+    );
     try {
       // 底层对应 agent_run_cancel
-      await bridge.agent.runCancel(activeRunId);
+      await bridge.agent.runCancel(targetRunId);
     } catch {
+      setCancellingRunFrozenAt((prev) => {
+        if (prev[targetRunId] === undefined) return prev;
+        const next = { ...prev };
+        delete next[targetRunId];
+        return next;
+      });
       setActionError(t("agent.workbench.cancelRunFailed"));
     }
   };
@@ -4689,7 +5509,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => [...prev, ...page.events]);
+          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
         }
       }
     } catch (err: any) {
@@ -4712,7 +5532,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => [...prev, ...page.events]);
+          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
         }
       }
     } catch (err: any) {
@@ -4829,24 +5649,37 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   const renderSidePanel = () => {
     if (!isPanelOpen) return null;
+    const isVisuallyCollapsed = panelMode === "docked" && (dragPanelCollapsed || panelClosingAnim);
+    const panelMotionMode =
+      panelMode !== "docked"
+        ? "button"
+        : isDraggingSeparator
+          ? (dragSnapTransition ? "drag" : "live")
+          : panelTransitionSource;
+    const renderedWidth =
+      panelMode === "docked" && effectivePanelWidth !== null
+        ? (isVisuallyCollapsed ? 0 : effectivePanelWidth)
+        : null;
     return (
       <aside
+        data-panel-motion={panelMotionMode}
+        data-panel-collapsed={isVisuallyCollapsed ? "true" : "false"}
         className={cn(
-          "side-panel flex flex-col min-w-0 min-h-0 bg-sp-surface z-30",
+          "side-panel sp-side-panel-shell flex flex-col min-w-0 min-h-0 bg-sp-surface z-30 overflow-hidden",
           panelMode === "overlay"
             ? viewportWidth < 1000
               ? "absolute inset-0 z-30 w-full h-full bg-sp-surface"
               : "fixed right-0 top-12 bottom-0 w-[420px] max-w-full shadow-modal border-l border-sp-line"
-            : "relative h-full border-l border-sp-line",
+            : cn("relative h-full border-l", isVisuallyCollapsed ? "border-transparent" : "border-sp-line"),
           isDraggingSeparator && "pointer-events-none select-none"
         )}
-        style={panelMode === "docked" && effectivePanelWidth !== null ? { width: `${effectivePanelWidth}px` } : undefined}
+        style={renderedWidth !== null ? { width: `${renderedWidth}px` } : undefined}
         aria-label={t("agent.workbench.sidePanel")}
       >
         {/* 面板头部：单层半透明磨砂悬浮胶囊（无双层白底嵌套，100% 高度让渡给地图） */}
         <div
           data-testid="agent-split-panel-header"
-          className="panel-head absolute top-3 left-1/2 -translate-x-1/2 z-[760] flex h-8 w-max max-w-[calc(100%-8.5rem)] items-center gap-0.5 rounded-full border border-black/10 dark:border-white/15 bg-white/75 dark:bg-zinc-900/72 px-1 shadow-sm backdrop-blur-md select-none"
+          className="panel-head sp-side-panel-content absolute top-3 left-1/2 -translate-x-1/2 z-[760] flex h-8 w-max max-w-[calc(100%-8.5rem)] items-center gap-0.5 rounded-full border border-black/10 dark:border-white/15 bg-white/75 dark:bg-zinc-900/72 px-1 shadow-sm backdrop-blur-md select-none"
         >
           <AdaptivePanelPillNavbar
             panelTab={panelTab === "map" && dockMode === "full" ? "results" : panelTab}
@@ -4878,7 +5711,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               data-testid="btn-collapse-split-panel"
               aria-label={t("agent.workbench.collapsePanel")}
               title={t("agent.workbench.collapsePanel")}
-              onClick={handleClosePanel}
+              onClick={() => handleClosePanel("button")}
               className="flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:bg-black/[0.06] dark:hover:bg-white/10 hover:text-sp-text cursor-pointer transition-colors shrink-0"
             >
               <ChevronRight className="w-3.5 h-3.5" />
@@ -4888,7 +5721,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               type="button"
               aria-label={t("agent.workbench.closePanel")}
               title={t("agent.workbench.closePanel")}
-              onClick={handleClosePanel}
+              onClick={() => handleClosePanel("button")}
               className="flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:text-sp-text hover:bg-black/[0.06] dark:hover:bg-white/10 cursor-pointer transition-colors shrink-0"
             >
               <X className="w-3.5 h-3.5" />
@@ -4900,7 +5733,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         <div
           data-testid="eo-session-pane-well"
           className={cn(
-            "flex-1 min-h-0 flex flex-col overflow-hidden",
+            "sp-side-panel-content flex-1 min-h-0 flex flex-col overflow-hidden",
             panelTab !== "map" && "mx-2 mb-2 mt-14 eo-inset-well"
           )}
         >
@@ -4916,10 +5749,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 )}
               >
                 <WorkbenchMap
-                  key={`agent-map:${activeSessionId || "draft"}:${newChatNonce}`}
+                  key="agent-map-unified"
+                  mapWorkspaceId={agentMapWorkspaceId}
+                  sessionResetKey={`${activeSessionId ?? "draft"}:${newChatNonce ?? 0}`}
+                  isVisible={Boolean(isPanelOpen && !isVisuallyCollapsed && panelTab === "map" && dockMode !== "full")}
                   declutter
                   chrome="panel"
-                  resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator}
+                  resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator || dockMode === "full"}
                   disableSceneHoverCard
                   verticalTopRightControls
                   topOverlayOffsetClass="top-3"
@@ -4999,7 +5835,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onClearSwipe={clearSwipe}
                   topControls={
                     <>
-                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi)) && (
+                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
                         <span
                           data-testid="agent-map-provenance-badge"
                           className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text inline-flex items-center gap-1.5 shadow-overlay select-none"
@@ -5008,11 +5844,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           <span>
                             {effectiveScenes.length > 0
                               ? `来自当前对话 · ${effectiveBatchTotalCount ?? effectiveScenes.length} 景`
-                              : "当前对话研究区"}
+                              : hasAgentGeeLayers
+                                ? `来自当前对话 · ${agentGeeLayerSnap.layers.length} 个云端/矢量图层`
+                                : "当前对话研究区"}
                           </span>
                         </span>
                       )}
-                      {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi)) && (
+                      {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
                         <button
                           type="button"
                           data-testid="btn-sync-agent-to-workbench"
@@ -5029,7 +5867,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           <span>同步到地图工作台</span>
                         </button>
                       )}
-                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi)) && (
+                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
                         <button
                           type="button"
                           data-testid="btn-agent-fit-bounds"
@@ -5456,58 +6294,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   </div>
                 </div>
               )}
-              <div className="shrink-0 border-b border-sp-divider px-3 py-2">
-                <div
-                  role="tablist"
-                  aria-label={t("agent.workbench.taskSubviewAria")}
-                  className="inline-flex items-center gap-0.5 rounded-sp-md bg-sp-hover p-0.5"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={taskPanelSubview === "progress"}
-                    data-testid="agent-task-subview-progress"
-                    onClick={() => setTaskPanelSubview("progress")}
-                    className={cn(
-                      "flex h-7 items-center rounded-sp-sm px-2.5 text-xs outline-none transition-colors duration-fast ease-sp cursor-pointer",
-                      taskPanelSubview === "progress"
-                        ? "bg-sp-surface font-medium text-sp-text shadow-card dark:bg-sp-card"
-                        : "text-sp-text-secondary hover:text-sp-text"
-                    )}
-                  >
-                    {t("downloads.drawer.tabProgress")}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={taskPanelSubview === "artifacts"}
-                    data-testid="agent-task-subview-artifacts"
-                    onClick={() => setTaskPanelSubview("artifacts")}
-                    className={cn(
-                      "flex h-7 items-center rounded-sp-sm px-2.5 text-xs outline-none transition-colors duration-fast ease-sp cursor-pointer",
-                      taskPanelSubview === "artifacts"
-                        ? "bg-sp-surface font-medium text-sp-text shadow-card dark:bg-sp-card"
-                        : "text-sp-text-secondary hover:text-sp-text"
-                    )}
-                  >
-                    {t("downloads.drawer.tabArtifacts")}
-                  </button>
-                </div>
-              </div>
-              {taskPanelSubview === "artifacts" ? (
-                <TaskArtifactsVerificationPanel
-                  tasks={agentTasks}
-                  onOpenFolder={openOutputDirectory}
-                  onOpenTask={onOpenDownloadCenter ? (taskId) => onOpenDownloadCenter(taskId) : undefined}
-                  compact
-                />
-              ) : (
-                <AgentWorkPanel
-                  work={sessionWork}
-                  tasks={agentTasks}
-                  onOpenTask={onOpenDownloadCenter ? (taskId) => onOpenDownloadCenter(taskId) : undefined}
-                />
-              )}
+              <AgentWorkPanel
+                work={sessionWork}
+                tasks={agentTasks}
+                onOpenTask={onOpenDownloadCenter ? (taskId) => onOpenDownloadCenter(taskId) : undefined}
+              />
             </div>
           )}
         </div>
@@ -5577,7 +6368,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             isPanelOpen && panelMode === "docked" && effectivePanelWidth !== null
               ? {
                   display: "grid",
-                  gridTemplateColumns: `minmax(0, 1fr) auto ${effectivePanelWidth}px`,
+                  gridTemplateColumns: "minmax(0, 1fr) auto auto",
                   gridTemplateRows: "minmax(0, 1fr)",
                 }
               : {
@@ -5588,7 +6379,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         >
           {!activeSessionId ? (
-            <div className="agent-empty relative flex h-full w-full items-center justify-center p-6 overflow-auto bg-sp-surface bg-white dark:bg-[#18181b]">
+            <div
+              ref={agentDropContainerRef}
+              className="agent-empty relative flex h-full w-full items-center justify-center p-6 overflow-auto bg-sp-surface"
+            >
               <div className="hero flex w-full max-w-[660px] flex-col gap-3.5 -mt-4">
                 {/* EOStage Hero Row: EOStage Wordmark on left, Real Map-Split Segmented Pill on right */}
                 <div className="flex min-h-7 items-center justify-between gap-2 pl-1.5 pr-1">
@@ -5647,7 +6441,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             label: workbenchHandoffLabel,
                             onDismiss: () => {
                               setAttachmentError(null);
-                              onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                              if (onCancelWorkbenchHandoff) {
+                                onCancelWorkbenchHandoff(pendingWorkbenchHandoff.id);
+                              } else {
+                                onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                              }
                             },
                             onOpenMap: () => openSplitPanel("map"),
                           }}
@@ -5711,6 +6509,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     sessionHasImages={sessionHasImages}
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
+                    onLoadGisAttachmentToMap={handleLoadGisAttachmentToMap}
+                    nativeDragOver={agentNativeDragOver}
                     attachmentError={attachmentError}
                     hasWorkbenchHandoff={Boolean(pendingWorkbenchHandoff)}
                     manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}
@@ -5718,6 +6518,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     channelReadiness={channelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
+                    modelStale={modelStale}
+                    onModelChange={handleModelSelectionChange}
                     onChannelGoSettings={() => onOpenSettings?.("models")}
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}
                     contextRuns={calibratedContextRuns}
@@ -5848,7 +6650,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   )}
             </div>
           ) : (
-            <section className="chat flex flex-1 flex-col h-full bg-sp-surface min-w-0 border-r border-sp-line overflow-hidden select-text">
+            <section
+              ref={agentDropContainerRef}
+              className="chat flex flex-1 flex-col h-full bg-sp-surface min-w-0 border-r border-sp-line overflow-hidden select-text"
+            >
               {/* 消息区域包装容器 (flex-1 min-h-0 relative) */}
               <div className="relative flex-1 min-h-0">
                 <AgentTaskProgressCard
@@ -5861,7 +6666,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <div
                   ref={scrollContainerRef}
                   onScroll={handleScroll}
-                  className="cds-scroll-fade-y h-full overflow-y-auto"
+                  className="cds-scroll-fade-y h-full overflow-y-auto sp-scroll-gutter"
                 >
                 <div className="w-full max-w-[760px] mx-auto px-6 pt-6 pb-12 flex flex-col gap-4">
                   {!isRealDesktop && !isFixtureMode ? (
@@ -5914,52 +6719,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     )
                   ) : (
                     <>
-                      {turnProcessMeta.renderItemIndices.map((idx) => {
+                      {(() => {
+                      const renderStreamItemNode = (idx: number): React.ReactNode => {
                       const item = classifiedItems[idx];
-                      if (turnProcessMeta.suppressedDuplicateTerminalIndices.has(idx)) return null;
-                      const foldMeta = turnProcessMeta.byItemIdx.get(idx);
-                      const foldToggle =
-                        foldMeta && foldMeta.isFirst ? (
-                          <UnifiedTurnProcessHeader
-                            key={`turn-fold-${foldMeta.turnKey}`}
-                            turnKey={foldMeta.turnKey}
-                            isActive={foldMeta.isActive}
-                            isExpanded={foldMeta.isExpanded}
-                            onToggle={() => toggleTurnExpand(foldMeta.turnKey, foldMeta.isExpanded)}
-                            startedAtMs={foldMeta.startedAtMs}
-                            durationMs={foldMeta.durationMs}
-                            toolStepCount={foldMeta.toolStepCount}
-                            runningToolHint={foldMeta.runningToolHint}
-                            liveSummaryPreview={
-                              foldMeta.isActive &&
-                              !foldMeta.isExpanded &&
-                              liveDelta &&
-                              liveDelta.thinkingText.trim().length > 0
-                                ? liveDelta.thinkingText
-                                    .trim()
-                                    .split(/\r?\n/)
-                                    .map((l) => l.trim())
-                                    .filter(Boolean)
-                                    .slice(-1)[0]
-                                : null
-                            }
-                          />
-                        ) : null;
-
-                      if (foldMeta && !foldMeta.isExpanded) {
-                        if (!foldToggle) return null;
-                        return (
-                          <div
-                            key={`turn-fold-wrap-${foldMeta.turnKey}`}
-                            data-testid="agent-turn-process-block"
-                            className="flex flex-col gap-1 w-full"
-                          >
-                            {foldToggle}
-                          </div>
-                        );
+                      if (!item || turnProcessMeta.suppressedDuplicateTerminalIndices.has(idx)) {
+                        return null;
                       }
-
-                      const renderedItem = (() => {
+                      const foldMeta = turnProcessMeta.byItemIdx.get(idx);
                       switch (item.kind) {
                         case "message": {
                           const isUser = item.role === "user";
@@ -6164,6 +6930,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                     status="done"
                                     thinkingText={item.thinking_text}
                                     durationMs={item.thinking_ms ?? null}
+                                    outerActive={foldMeta.isActive}
+                                    maxDurationMs={
+                                      !foldMeta.isActive && foldMeta.durationMs > 0
+                                        ? foldMeta.durationMs
+                                        : undefined
+                                    }
+                                    outerWorkClock={
+                                      foldMeta.startedAtMs &&
+                                      (foldMeta.isActive ||
+                                        foldMeta.isPaused ||
+                                        foldMeta.isCancelling)
+                                        ? {
+                                            startedAtMs: foldMeta.startedAtMs,
+                                            pausedAccumMs: foldMeta.pausedAccumMs,
+                                            pauseStartedAtMs: foldMeta.pauseStartedAtMs,
+                                            frozenAtMs: foldMeta.frozenAtMs,
+                                          }
+                                        : undefined
+                                    }
                                     stepDetailMode={stepDetailMode}
                                     embeddedInTurn
                                   />
@@ -6180,21 +6965,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 data-testid="agent-assistant-message"
                                 className="flex-1 min-w-0 flex flex-col gap-2 text-sm leading-[1.65] text-sp-text break-words select-text"
                               >
-                                <AgentThinkingCard
-                                  status="done"
-                                  thinkingText={item.thinking_text}
-                                  durationMs={
-                                    item.thinking_ms ??
-                                    (lastTerminalIdxByRunId.get(item.run_id) === idx
-                                      ? (turnDurationMsByRun.get(item.run_id) ?? null)
-                                      : null)
-                                  }
-                                  showElapsedWithoutText={
-                                    lastTerminalIdxByRunId.get(item.run_id) === idx &&
-                                    !runsWithStandaloneThinkingCard.has(item.run_id)
-                                  }
-                                />
+                                {!turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx) && (
+                                  <AgentThinkingCard
+                                    status="done"
+                                    thinkingText={item.thinking_text}
+                                    durationMs={
+                                      item.thinking_ms ??
+                                      (lastTerminalIdxByRunId.get(item.run_id) === idx
+                                        ? (turnDurationMsByRun.get(item.run_id) ?? null)
+                                        : null)
+                                    }
+                                    showElapsedWithoutText={
+                                      lastTerminalIdxByRunId.get(item.run_id) === idx &&
+                                      !runsWithStandaloneThinkingCard.has(item.run_id)
+                                    }
+                                  />
+                                )}
                                 <AgentMarkdownRenderer content={item.text} />
+                                <AgentExportedFileResults files={exportedFilesByReplyIndex.get(idx) ?? []} />
                                 {isFinalReply && (
                                   <AgentMessageActionBar
                                     role="assistant"
@@ -6273,19 +7061,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                       {t("agent.workbench.search")}
                                     </span>
                                     {searchCard.status === "done" && (
-                                      <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-sp-success-bg text-sp-success-text">
-                                        {t("agent.workbench.done")}
-                                      </span>
+                                      <AgentStatusBadge
+                                        status="completed"
+                                        label={t("agent.workbench.done")}
+                                        testId="agent-search-status-badge"
+                                      />
                                     )}
                                     {searchCard.status === "failed" && (
-                                      <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-sp-danger-bg text-sp-danger-text">
-                                        {t("agent.workbench.failed")}
-                                      </span>
+                                      <AgentStatusBadge
+                                        status="failed"
+                                        label={t("agent.workbench.failed")}
+                                        testId="agent-search-status-badge"
+                                      />
                                     )}
                                     {searchCard.status === "running" && (
-                                      <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-sp-hover text-sp-accent-strong">
-                                        {t("agent.workbench.running")}
-                                      </span>
+                                      <AgentStatusBadge
+                                        status="running"
+                                        label={t("agent.workbench.running")}
+                                        testId="agent-search-status-badge"
+                                      />
                                     )}
                                   </div>
 
@@ -6420,6 +7214,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full flex flex-col gap-2 select-text">
                               <AgentConclusionCard
                                 item={item}
+                                exportedFiles={exportedFilesByReplyIndex.get(idx) ?? []}
                                 agentTasks={agentTasks}
                                 isEvidenceExpanded={expandedEvidences[item.run_id] || false}
                                 onToggleEvidenceExpand={toggleEvidenceExpand}
@@ -6433,8 +7228,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 fallbackDurationMs={turnDurationMsByRun.get(item.run_id) ?? null}
                                 suppressThinkingHeader={
                                   runsWithStandaloneThinkingCard.has(item.run_id) ||
-                                  turnProcessMeta.suppressedConclusionIndices.has(idx)
+                                  turnProcessMeta.suppressedConclusionIndices.has(idx) ||
+                                  (!foldMeta && turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx))
                                 }
+                                embeddedInTurn={Boolean(foldMeta)}
                                 usageTotal={
                                   isLastTerminalForRun || isSelectedFinalReply
                                     ? (usageTotalByRun.get(item.run_id) ?? null)
@@ -6484,6 +7281,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         }
 
                         case "thinking": {
+                          const outerActive =
+                            foldMeta !== undefined
+                              ? foldMeta.isActive
+                              : Boolean(
+                                  item.run_id &&
+                                    item.run_id === activeRunId &&
+                                    !activeRunParked &&
+                                    !activeRunCancelling
+                                );
+                          const outerMaxDurationMs =
+                            foldMeta && !foldMeta.isActive && foldMeta.durationMs > 0
+                              ? foldMeta.durationMs
+                              : undefined;
+                          const outerWorkClock =
+                            foldMeta &&
+                            foldMeta.startedAtMs &&
+                            (foldMeta.isActive || foldMeta.isPaused || foldMeta.isCancelling)
+                              ? {
+                                  startedAtMs: foldMeta.startedAtMs,
+                                  pausedAccumMs: foldMeta.pausedAccumMs,
+                                  pauseStartedAtMs: foldMeta.pauseStartedAtMs,
+                                  frozenAtMs: foldMeta.frozenAtMs,
+                                }
+                              : undefined;
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full select-text">
                               <AgentThinkingCard
@@ -6496,6 +7317,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                     : undefined)
                                 }
                                 durationMs={item.thinking_ms}
+                                outerActive={outerActive}
+                                maxDurationMs={outerMaxDurationMs}
+                                outerWorkClock={outerWorkClock}
                                 embeddedInTurn={Boolean(foldMeta)}
                                 stepDetailMode={stepDetailMode}
                               />
@@ -6594,7 +7418,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   key={`${activeSessionId || "local"}:${item.run_id}:${item.call_id}:${item.seq}`}
                                   toolId={item.tool_id}
                                   summary={item.summary}
-                                  onViewOnMap={() => void handleFocusScenesOnMap()}
+                                  mapWorkspaceId={agentMapWorkspaceId}
+                                  onViewOnMap={() =>
+                                    void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
+                                  }
                                 />
                               </div>
                             );
@@ -6607,7 +7434,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 toolArgs={item.tool_args}
                                 summary={item.summary}
                                 scriptPreview={item.script_preview}
-                                onViewOnMap={() => void handleFocusScenesOnMap()}
+                                mapWorkspaceId={agentMapWorkspaceId}
+                                onViewOnMap={() =>
+                                  void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
+                                }
                               />
                             </div>
                           );
@@ -6620,51 +7450,162 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         default:
                           return null;
                       }
-                      })();
+                      };
 
-                      if (foldMeta) {
-                        const prevHasFold =
-                          idx > 0 &&
-                          turnProcessMeta.byItemIdx.get(idx - 1)?.turnKey === foldMeta.turnKey;
-                        const inlineConclusionThinkingNode =
-                          foldMeta.inlineConclusionThinkingText ? (
-                            <AgentThinkingCard
-                              status="done"
-                              thinkingText={foldMeta.inlineConclusionThinkingText}
-                              durationMs={foldMeta.inlineConclusionThinkingMs}
-                              stepDetailMode={stepDetailMode}
-                              embeddedInTurn
-                            />
-                          ) : null;
-                        if (foldToggle) {
+                      const hasLiveDeltaContent = Boolean(
+                        activeRunId &&
+                          liveDelta &&
+                          liveDelta.runId === activeRunId &&
+                          (liveDelta.thinkingStatus === "thinking" ||
+                            liveDelta.thinkingText.trim().length > 0 ||
+                            liveDelta.assistantText.trim().length > 0)
+                      );
+
+                      return turnProcessMeta.renderItemIndices.map((idx) => {
+                        if (turnProcessMeta.suppressedDuplicateTerminalIndices.has(idx)) {
+                          return null;
+                        }
+                        if (turnProcessMeta.nonFirstCollapsibleSet.has(idx)) {
+                          return null;
+                        }
+                        const processGroup = turnProcessMeta.processGroupByFirstIdx.get(idx);
+                        if (processGroup) {
+                          const liveSummaryPreview =
+                            processGroup.isActive &&
+                            !processGroup.isExpanded &&
+                            liveDelta &&
+                            liveDelta.thinkingText.trim().length > 0
+                              ? liveDelta.thinkingText
+                                  .trim()
+                                  .split(/\r?\n/)
+                                  .map((l) => l.trim())
+                                  .filter(Boolean)
+                                  .slice(-1)[0] ?? null
+                              : null;
+                          const showEmbeddedLiveDelta =
+                            processGroup.ownsActiveLiveDelta &&
+                            processGroup.isExpanded &&
+                            hasLiveDeltaContent &&
+                            liveDelta !== null;
+                          const processGroupOuterWorkClock =
+                            processGroup.startedAtMs &&
+                            (processGroup.isActive ||
+                              processGroup.isPaused ||
+                              processGroup.isCancelling)
+                              ? {
+                                  startedAtMs: processGroup.startedAtMs,
+                                  pausedAccumMs: processGroup.pausedAccumMs,
+                                  pauseStartedAtMs: processGroup.pauseStartedAtMs,
+                                  frozenAtMs: processGroup.frozenAtMs,
+                                }
+                              : undefined;
+                          const processGroupMaxDurationMs =
+                            !processGroup.isActive && processGroup.durationMs > 0
+                              ? processGroup.durationMs
+                              : undefined;
                           return (
-                            <div
-                              key={`turn-fold-wrap-${foldMeta.turnKey}`}
-                              data-testid="agent-turn-process-block"
-                              className="flex flex-col gap-1 w-full"
+                            <TurnWorkProcessTree
+                              key={`turn-fold-wrap-${processGroup.turnKey}`}
+                              turnKey={processGroup.turnKey}
+                              isActive={processGroup.isActive}
+                              isPaused={processGroup.isPaused}
+                              isCancelling={processGroup.isCancelling}
+                              pausedAccumMs={processGroup.pausedAccumMs}
+                              pauseStartedAtMs={processGroup.pauseStartedAtMs}
+                              frozenAtMs={processGroup.frozenAtMs}
+                              isExpanded={processGroup.isExpanded}
+                              onToggle={() =>
+                                toggleTurnExpand(processGroup.turnKey, processGroup.isExpanded)
+                              }
+                              startedAtMs={processGroup.startedAtMs}
+                              durationMs={processGroup.durationMs}
+                              toolStepCount={processGroup.toolStepCount}
+                              runningToolHint={processGroup.runningToolHint}
+                              liveSummaryPreview={liveSummaryPreview}
                             >
-                              {foldToggle}
-                              <div className="ml-[7px] border-l border-sp-line pl-2.5 flex flex-col gap-1 w-full">
-                                {inlineConclusionThinkingNode}
-                                {renderedItem}
-                              </div>
-                            </div>
+                              {processGroup.leadingInlineThinking && (
+                                <AgentThinkingCard
+                                  status="done"
+                                  thinkingText={processGroup.leadingInlineThinking.text}
+                                  durationMs={processGroup.leadingInlineThinking.durationMs}
+                                  outerActive={processGroup.isActive}
+                                  maxDurationMs={processGroupMaxDurationMs}
+                                  outerWorkClock={processGroupOuterWorkClock}
+                                  stepDetailMode={stepDetailMode}
+                                  embeddedInTurn
+                                />
+                              )}
+                              {processGroup.itemIndices.map((childIdx) =>
+                                renderStreamItemNode(childIdx)
+                              )}
+                              {processGroup.trailingInlineThinking && (
+                                <AgentThinkingCard
+                                  status="done"
+                                  thinkingText={processGroup.trailingInlineThinking.text}
+                                  durationMs={processGroup.trailingInlineThinking.durationMs}
+                                  outerActive={processGroup.isActive}
+                                  maxDurationMs={processGroupMaxDurationMs}
+                                  outerWorkClock={processGroupOuterWorkClock}
+                                  stepDetailMode={stepDetailMode}
+                                  embeddedInTurn
+                                />
+                              )}
+                              {showEmbeddedLiveDelta && liveDelta && (
+                                <div
+                                  data-testid="agent-live-delta-preview"
+                                  style={{
+                                    minHeight:
+                                      liveThinkingExpanded && liveDeltaMinHeight > 0
+                                        ? `${liveDeltaMinHeight}px`
+                                        : undefined,
+                                  }}
+                                  className="flex flex-col w-full select-text"
+                                >
+                                  <div
+                                    ref={liveDeltaInnerRef}
+                                    className="flex-1 min-w-0 flex flex-col gap-1.5 select-text"
+                                  >
+                                    {!classifiedItems.some(
+                                      (it) =>
+                                        it.kind === "thinking" &&
+                                        it.run_id === liveDelta.runId &&
+                                        it.step_index === liveDelta.stepIndex
+                                    ) && (
+                                      <AgentThinkingCard
+                                        status={liveDelta.thinkingStatus}
+                                        thinkingText={liveDelta.thinkingText}
+                                        startedAtMs={
+                                          liveDelta.startedAtMs ?? activeRunStartedAtMs
+                                        }
+                                        durationMs={liveDelta.durationMs}
+                                        outerActive={processGroup.isActive}
+                                        maxDurationMs={processGroupMaxDurationMs}
+                                        outerWorkClock={processGroupOuterWorkClock}
+                                        onExpandedChange={(exp) => {
+                                          setLiveThinkingExpanded(exp);
+                                          if (!exp) setLiveDeltaMinHeight(0);
+                                        }}
+                                        embeddedInTurn
+                                        stepDetailMode={stepDetailMode}
+                                      />
+                                    )}
+                                    {liveDelta.assistantText.trim().length > 0 && (
+                                      <div className="px-1.5 py-0.5 text-xs leading-[1.65] text-sp-text-secondary break-words select-text">
+                                        <AgentMarkdownRenderer
+                                          content={liveDelta.assistantText}
+                                          streaming
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </TurnWorkProcessTree>
                           );
                         }
-                        return (
-                          <div
-                            key={idx}
-                            className={cn(
-                              "ml-[7px] border-l border-sp-line pl-2.5 w-full",
-                              prevHasFold && "-mt-4 pt-1"
-                            )}
-                          >
-                            {renderedItem}
-                          </div>
-                        );
-                      }
-                      return renderedItem;
-                    })}
+                        return renderStreamItemNode(idx);
+                      });
+                      })()}
                     {runs
                       .filter(
                         (r) =>
@@ -6707,52 +7648,81 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     </>
                   )}
 
-                  {/* 实时流式思考与正文增量预览（尚未落盘为最终事件前；若所在轮次已由用户手动折叠且尚无正文，则保持折叠态不重新顶开） */}
+                  {/* 首个工作过程树落盘前的实时流式预览（一旦该轮已有 <TurnWorkProcessTree>，所有未确认的流式思考与工具前过渡正文一律收编入树内，折叠态绝不外泄） */}
                   {activeRunId &&
                     liveDelta &&
                     liveDelta.runId === activeRunId &&
                     (liveDelta.thinkingStatus === "thinking" ||
                       liveDelta.thinkingText.trim().length > 0 ||
                       liveDelta.assistantText.trim().length > 0) &&
-                    !(
-                      turnProcessMeta.collapsedActiveRunIds.has(liveDelta.runId) &&
-                      liveDelta.assistantText.trim().length === 0
-                    ) && (
+                    !turnProcessMeta.activeRunIdsWithHeader.has(liveDelta.runId) && (
                       <div
                         data-testid="agent-live-delta-preview"
                         style={{
                           minHeight:
-                            liveThinkingExpanded &&
-                            !turnProcessMeta.collapsedActiveRunIds.has(liveDelta.runId) &&
-                            liveDeltaMinHeight > 0
+                            liveThinkingExpanded && liveDeltaMinHeight > 0
                               ? `${liveDeltaMinHeight}px`
                               : undefined,
                         }}
                         className="flex flex-col w-full select-text"
                       >
                         <div ref={liveDeltaInnerRef} className="flex-1 min-w-0 flex flex-col gap-2 select-text">
-                          {!turnProcessMeta.collapsedActiveRunIds.has(liveDelta.runId) &&
-                            !classifiedItems.some(
-                              (it) =>
-                                it.kind === "thinking" &&
-                                it.run_id === liveDelta.runId &&
-                                it.step_index === liveDelta.stepIndex
-                            ) && (
-                              <AgentThinkingCard
-                                status={liveDelta.thinkingStatus}
-                                thinkingText={liveDelta.thinkingText}
-                                startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
-                                durationMs={liveDelta.durationMs}
-                                onExpandedChange={(exp) => {
-                                  setLiveThinkingExpanded(exp);
-                                  if (!exp) setLiveDeltaMinHeight(0);
-                                }}
-                                embeddedInTurn={turnProcessMeta.activeRunIdsWithHeader.has(
-                                  liveDelta.runId
-                                )}
-                                stepDetailMode={stepDetailMode}
-                              />
-                            )}
+                          {!classifiedItems.some(
+                            (it) =>
+                              it.kind === "thinking" &&
+                              it.run_id === liveDelta.runId &&
+                              it.step_index === liveDelta.stepIndex
+                          ) &&
+                            (() => {
+                              const liveRunMeta = turnProcessMeta.byRunId.get(liveDelta.runId);
+                              const liveOuterActive = liveRunMeta
+                                ? liveRunMeta.isActive
+                                : Boolean(
+                                    liveDelta.runId === activeRunId &&
+                                      !activeRunParked &&
+                                      !activeRunCancelling
+                                  );
+                              const liveOuterClock =
+                                liveRunMeta && liveRunMeta.startedAtMs
+                                  ? {
+                                      startedAtMs: liveRunMeta.startedAtMs,
+                                      pausedAccumMs: liveRunMeta.pausedAccumMs,
+                                      pauseStartedAtMs: liveRunMeta.pauseStartedAtMs,
+                                      frozenAtMs: liveRunMeta.frozenAtMs,
+                                    }
+                                  : activeRunStartedAtMs
+                                    ? {
+                                        startedAtMs: activeRunStartedAtMs,
+                                        pausedAccumMs:
+                                          parkedClockByRun[liveDelta.runId]?.pausedAccumMs ?? 0,
+                                        pauseStartedAtMs:
+                                          parkedClockByRun[liveDelta.runId]?.pauseStartedAtMs ??
+                                          null,
+                                        frozenAtMs: cancellingRunFrozenAt[liveDelta.runId] ?? null,
+                                      }
+                                    : undefined;
+                              return (
+                                <AgentThinkingCard
+                                  status={liveDelta.thinkingStatus}
+                                  thinkingText={liveDelta.thinkingText}
+                                  startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
+                                  durationMs={liveDelta.durationMs}
+                                  outerActive={liveOuterActive}
+                                  maxDurationMs={
+                                    liveRunMeta && !liveRunMeta.isActive && liveRunMeta.durationMs > 0
+                                      ? liveRunMeta.durationMs
+                                      : undefined
+                                  }
+                                  outerWorkClock={liveOuterClock}
+                                  onExpandedChange={(exp) => {
+                                    setLiveThinkingExpanded(exp);
+                                    if (!exp) setLiveDeltaMinHeight(0);
+                                  }}
+                                  embeddedInTurn={false}
+                                  stepDetailMode={stepDetailMode}
+                                />
+                              );
+                            })()}
                           {liveDelta.assistantText.trim().length > 0 && (
                             <AgentMarkdownRenderer content={liveDelta.assistantText} streaming />
                           )}
@@ -6762,6 +7732,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
                   {/* 首个思考/过程事件到达前的单行思考等待态（无 EO 头像块，唯一停止入口为输入框变形停止键） */}
                   {activeRunId &&
+                    !activeRunParked &&
+                    !activeRunCancelling &&
                     !turnProcessMeta.activeRunIdsWithHeader.has(activeRunId) &&
                     !(
                       liveDelta &&
@@ -6775,6 +7747,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           status="thinking"
                           startedAtMs={liveDelta?.startedAtMs ?? activeRunStartedAtMs}
                           durationMs={null}
+                          outerActive={!activeRunParked && !activeRunCancelling}
                         />
                       </div>
                     )}
@@ -6948,7 +7921,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 label: workbenchHandoffLabel,
                                 onDismiss: () => {
                                   setAttachmentError(null);
-                                  onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                                  if (onCancelWorkbenchHandoff) {
+                                    onCancelWorkbenchHandoff(pendingWorkbenchHandoff.id);
+                                  } else {
+                                    onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                                  }
                                 },
                                 onOpenMap: () => openSplitPanel("map"),
                               }
@@ -6967,6 +7944,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     sessionHasImages={sessionHasImages}
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
+                    onLoadGisAttachmentToMap={handleLoadGisAttachmentToMap}
+                    nativeDragOver={agentNativeDragOver}
                     attachmentError={attachmentError}
                     hasWorkbenchHandoff={Boolean(pendingWorkbenchHandoff)}
                     manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}
@@ -6981,6 +7960,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     channelReadiness={channelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
+                    modelStale={modelStale}
+                    onModelChange={handleModelSelectionChange}
                     onChannelGoSettings={() => onOpenSettings?.("models")}
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}
                     contextRuns={calibratedContextRuns}
@@ -7022,7 +8003,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
               onPointerDown={handleSeparatorPointerDown}
               onKeyDown={handleSeparatorKeyDown}
               onDoubleClick={handleResetPanelWidth}
-              className="group relative z-20 flex h-full w-2 shrink-0 cursor-col-resize items-center justify-center outline-none select-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+              className={cn(
+                "group relative z-20 flex h-full shrink-0 cursor-col-resize items-center justify-center outline-none select-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                dragPanelCollapsed || panelClosingAnim ? "w-0 overflow-hidden" : "w-2"
+              )}
             >
               <div
                 className={cn(
@@ -7051,14 +8035,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
             <button
               type="button"
               data-testid="agent-expand-map-handle"
+              onPointerDown={handleExpandHandlePointerDown}
               onClick={() => {
-                setPanelRequested(true);
-                setPanelIntent("map-view");
-                onPanelOpenChange?.(true);
+                if (suppressNextExpandClickRef.current) {
+                  suppressNextExpandClickRef.current = false;
+                  return;
+                }
+                handleOpenPanel("button");
               }}
               aria-label={t("shell.titlebar.expandMap")}
               title={t("shell.titlebar.expandMap")}
-              className="sp-magnetic-peek-left absolute right-0 top-1/2 -translate-y-1/2 z-[1001] w-5 h-16 rounded-l-sp-md bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shadow-md border-y border-l border-sp-line flex flex-col items-center justify-center cursor-pointer transition-colors group"
+              className="sp-magnetic-peek-left absolute right-0 top-1/2 -translate-y-1/2 z-[1001] w-5 h-16 rounded-l-sp-md bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shadow-md border-y border-l border-sp-line flex flex-col items-center justify-center cursor-ew-resize transition-colors group"
             >
               <ChevronLeft className="w-3.5 h-3.5 sp-peek-arrow" />
             </button>

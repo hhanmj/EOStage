@@ -1174,14 +1174,17 @@ impl NisarLiveAcceptanceEvidenceSink {
                 .iter()
                 .all(|polarization| safe_polarization(polarization))
             && manifest.output_authority() == NISAR_SUBSET_OUTPUT_AUTHORITY
-            && manifest.quality_status() == "PROVISIONAL"
+            && matches!(manifest.quality_status(), "PROVISIONAL" | "VALIDATED")
             && selection_matches
             && manifest.artifact_size_bytes() > 0
             && is_sha256(manifest.artifact_sha256());
         self.update(|evidence| {
             evidence.output_authority = safe_atom(manifest.output_authority());
             evidence.output_class = if passed {
-                "client_derived_provisional_nisar_rslc_aoi_subset".to_owned()
+                match manifest.quality_status() {
+                    "VALIDATED" => "client_derived_validated_nisar_rslc_aoi_subset".to_owned(),
+                    _ => "client_derived_provisional_nisar_rslc_aoi_subset".to_owned(),
+                }
             } else {
                 "not_promoted".to_owned()
             };

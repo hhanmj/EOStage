@@ -156,17 +156,18 @@ SAR、光学、高程、60 年历史影像与 Google Earth Engine 目录全部�
 - [x] **统一地图与研究区**：行政区检索、手绘框选、矢量导入与历史批次冻结
 - [x] **60+ 地球观测数据源**：覆盖 Sentinel-1、NISAR、Landsat、Sentinel-2、多源 DEM、精密轨道、地震目录与 GNSS
 - [x] **60 年历史影像回溯**：内置 Esri Wayback 时间轴与 USGS 锁眼（KeyHole CORONA / KH-7 / KH-9）解密档案
-- [x] **按需裁剪与离线导出**：NISAR 远端空间子集、光学/瓦片多边形裁剪，支持 GeoTIFF 与流式离线 PMTiles（单文件最高 200 万瓦片）
-- [x] **可恢复下载引擎**：多任务并发、暂停续传、完整性校验落盘与伴随轨道/DEM 协同
+- [x] **按需裁剪与离线导出**：支持 NISAR L/S 波段全 16/16 官方产品类型（`RSLC`、`GSLC`、`GCOV`、`GUNW`、`GOFF`、`RIFG`、`RUNW`、`ROFF`）远端空间子集，保留 `_SUBSET.h5` 规范命名与标准 HDF5/元数据布局（在各工具支持的 NISAR 产品与波段边界内验证兼容 `isce3`、`GMTSAR`、`GDAL`、`MintPy` L 波段 `GUNW` 与 `GAMMA`），以及光学/瓦片多边形裁剪、GeoTIFF 与流式离线 PMTiles（单文件最高 200 万瓦片）
+- [x] **可恢复下载引擎**：多任务并发、暂停续传、完整性校验落盘、统一 NISAR 分类与伴随轨道/DEM 协同
 - [x] **高程基准转换**：搭配按需原生 GDAL/PROJ 组件，支持 EGM96 / EGM2008 转 WGS84 椭球高
-- [x] **GeoAgent 与扩展中心**：自然语言检索与本地空间分析上地图，支持技能包、MCP 连接器与 `.zip` 插件
+- [x] **GeoAgent 与扩展中心**：自然语言检索、受控网页搜索抓取（直连与用户提供 URL 实施预解析 DNS IP 钉扎 SSRF 防护，支持 `SourceLedger` 引用溯源）及本地空间分析上地图，支持技能包、MCP 连接器与 `.zip` 插件
 - [x] **隐私与多语言**：默认零遥测、凭据纯本地存储，支持简体中文、英文与日文（Windows & macOS）
 - [ ] **云端 InSAR 处理与形变查看**：接入 ASF HyP3 按需干涉处理与 MintPy 形变速率/单点时序上地图（推进中）
-- [ ] **三维地球与卫星过境态势台**：卫星轨道追踪、晨昏线与历史足迹联动视图（推进中）
-- [ ] **更多前沿观测数据源接入**：SWOT、ICESat-2 / GEDI、UAVSAR、OPERA RTC-S1、活动断层参考层与 ALOS-4 / ESA Biomass
+- [ ] **三维地球与卫星过境态势台**：卫星轨道追踪、晨昏线与历史足迹联动视图（推进中；已交付 2D/3D 底图切换、免费地形与平滑解耦 3D 缩放/自由方位角）
+- [x] **应用内自动更新**：下载包 SHA-256 校验与安装容器结构校验
+- [x] **新数据源：** OPERA RTC-S1、MPC S1 RTC、GEM 活动断层与 Bhoonidhi
+- [ ] **其余前沿观测数据源：** SWOT、ICESat-2 / GEDI、UAVSAR 与 ALOS-4 / ESA Biomass
 - [ ] **本地数据资产库与复现包导出**：按研究区管理已落盘数据，导出带血缘清单的可复现数据包（STAC / RO-Crate）
 - [ ] **Linux 桌面端适配与安装包**
-- [ ] **应用内自动更新与签名校验**
 
 ## 快速开始
 
@@ -236,14 +237,22 @@ npm --prefix ui run tauri:dev
 @software{han2026eostage,
   author  = {Han, Mengjia},
   title   = {EOStage},
-  version = {0.1.0-beta.1},
+  version = {0.1.3},
   year    = {2026},
   url     = {https://github.com/hhanmj/EOStage},
   license = {GPL-3.0-or-later}
 }
 ```
 
-## 参与贡献与许可证
+## 参与贡献、贡献者与许可证
 
-- **参与贡献：** 提交 PR 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，外部贡献遵循 DCO 1.1（需附 `Signed-off-by`）。
+欢迎随时提交 [Bug 反馈](https://github.com/hhanmj/EOStage/issues/new?template=bug_report.yml)、[功能建议](https://github.com/hhanmj/EOStage/issues/new?template=feature_request.yml)、[新数据源提案](https://github.com/hhanmj/EOStage/issues/new?template=research_proposal.yml) 以及 Pull Request！
+
+- **参与贡献：** 提交 PR 前请先阅读 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)（[English](CONTRIBUTING.md)），外部贡献遵循 DCO 1.1（需附 `Signed-off-by`）。
+- **贡献者署名：** 结构清晰、具有实际价值并合入 `main` 的 PR 会保留 Git 作者署名，符合 GitHub 统计规则的贡献者将展示在 [GitHub Contributors](https://github.com/hhanmj/EOStage/graphs/contributors) 与下方贡献者墙中。
+
+<a href="https://github.com/hhanmj/EOStage/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=hhanmj/EOStage" alt="EOStage Contributors" />
+</a>
+
 - **开源协议：** 本项目采用 **GPL-3.0-or-later** 发布，详见 [LICENSE](LICENSE) 与 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

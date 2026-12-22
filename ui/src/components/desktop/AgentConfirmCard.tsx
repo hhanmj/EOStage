@@ -5,7 +5,8 @@
  */
 
 import React, { useState, useId, useMemo } from "react";
-import { ShieldCheck, MapPin, Download, ChevronRight } from "lucide-react";
+import { MapPin, Download, ChevronRight } from "lucide-react";
+import { AgentStatusBadge, AgentStatusIcon, resolveAgentStatusPresentation } from "./agent/agentStatusPresentation";
 import { cn } from "@/lib/utils";
 import type {
   StreamConfirmCardItem,
@@ -31,6 +32,7 @@ import { mappedSourceName } from "../../shell/api/sourceDisplayName";
 import { formatByteSize } from "@/lib/formatByteSize";
 import { MAP_ASC_COLOR, MAP_DESC_COLOR } from "../WorkbenchMap";
 import { useI18n } from "@/i18n";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   isSentinel1OrbitApplicable,
   getPreciseOrbitPreference,
@@ -362,6 +364,12 @@ export function AgentConfirmCard({
       : [];
 
   const isPendingManual = proj.state === "pending" && !isAuto;
+  const confirmStatus = isAuto
+    ? "auto_by_mode"
+    : proj.state === "pending"
+    ? "approval_pending"
+    : proj.state;
+  const confirmStatusLabel = t(resolveAgentStatusPresentation(confirmStatus).labelKey);
 
   return (
     <div
@@ -376,7 +384,7 @@ export function AgentConfirmCard({
     >
       {/* 同心圆外框眉栏（EOStage ChatArtifactCardEyebrow 风格 + MCP 决策顶栏） */}
       <div className="cds-decision-header flex items-center gap-2 px-3 py-1.5">
-        <ShieldCheck className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+        <AgentStatusIcon status={confirmStatus} label={confirmStatusLabel} />
         <span className="text-xs font-semibold text-sp-text flex-1 tracking-tight">
           {proj.hyp3 ? t("agent.confirm.hyp3Title") : t("agent.confirm.title")}
         </span>
@@ -395,28 +403,27 @@ export function AgentConfirmCard({
           </>
         ) : (
           <>
+            {proj.state === "pending" && (
+              <AgentStatusBadge
+                status="approval_pending"
+                label={t("agent.confirm.pending")}
+                testId="agent-confirm-pending-badge"
+              />
+            )}
             {proj.state === "approved" && (
-              <span className="rounded-full bg-sp-success-bg text-sp-success-text px-2 py-0.5 text-xs font-semibold">
-                {t("agent.confirm.approved")}
-              </span>
+              <AgentStatusBadge status="approved" testId="agent-confirm-approved-badge" />
             )}
             {proj.state === "rejected" && (
-              <span className="rounded-full bg-sp-danger-bg text-sp-danger-text px-2 py-0.5 text-xs font-semibold">
-                {t("agent.confirm.rejected")}
-              </span>
+              <AgentStatusBadge status="rejected" testId="agent-confirm-rejected-badge" />
             )}
             {proj.state === "expired" && (
-              <span className="rounded-full bg-sp-warning-bg text-sp-warning-text px-2 py-0.5 text-xs font-semibold">
-                {t("agent.confirm.expired")}
-              </span>
+              <AgentStatusBadge status="expired" testId="agent-confirm-expired-badge" />
             )}
             {proj.state === "superseded" && (
-              <span
-                data-testid="agent-confirm-superseded-badge"
-                className="rounded-full bg-sp-surface text-sp-text-muted border border-sp-line px-2 py-0.5 text-xs font-medium"
-              >
-                {t("agent.confirm.superseded")}
-              </span>
+              <AgentStatusBadge
+                status="superseded"
+                testId="agent-confirm-superseded-badge"
+              />
             )}
           </>
         )}
@@ -520,13 +527,11 @@ export function AgentConfirmCard({
             <dt className="text-sp-text-muted whitespace-nowrap">NISAR 裁剪</dt>
             <dd className="m-0 text-sp-text flex flex-col gap-1">
               <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
+                <Checkbox
                   data-testid="agent-confirm-nisar-subset"
                   checked={includeNisarSubset}
                   disabled={proj.state !== "pending" || isAuto}
                   onChange={(e) => setIncludeNisarSubset(e.target.checked)}
-                  className="rounded border-sp-line"
                 />
                 <span>按 AOI 范围裁剪 (HDF5 HTTP Range)</span>
               </label>
@@ -600,21 +605,14 @@ export function AgentConfirmCard({
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.preciseOrbit")}</dt>
             <dd className="m-0 text-sp-text flex flex-col gap-1">
               <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
+                <Checkbox
                   aria-label={t("agent.confirm.preciseOrbitOption")}
                   checked={includePreciseOrbit}
                   disabled={proj.state !== "pending" || isAuto}
                   onChange={(e) => handlePreciseOrbitToggle(e.target.checked)}
-                  className="rounded border-sp-line"
                 />
                 <span>{t("agent.confirm.companionOrbit")}</span>
               </label>
-              {includePreciseOrbit && (
-                <span className="text-xs text-sp-accent font-medium">
-                  {t("agent.confirm.defaultPreciseOrbitNotice")}
-                </span>
-              )}
             </dd>
           </>
         )}

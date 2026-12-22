@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Cloud,
   Coins,
+  FlaskConical,
   FolderOpen,
   Info,
   PanelLeftClose,
@@ -127,6 +128,7 @@ export interface InsarProcessingPageProps {
   onOpenFullAgent?: (sessionId?: string | null) => void;
   onOpenGacosRequest?: () => void;
   onPushToMap?: (layer: InsarMapOverlayLayer) => void;
+  onPreviewExportOnMap?: (filePath: string) => void | Promise<void>;
   onSubmitted?: () => void;
   onDownloadCompleted?: () => void;
   inspectExternalGisOverride?: () => Promise<ExternalGisInspectReport | null>;
@@ -168,6 +170,7 @@ export function InsarProcessingPage({
   onOpenFullAgent,
   onOpenGacosRequest,
   onPushToMap,
+  onPreviewExportOnMap,
   onSubmitted,
   onDownloadCompleted,
   inspectExternalGisOverride,
@@ -359,6 +362,7 @@ export function InsarProcessingPage({
   const [insarWaterMask, setInsarWaterMask] = useState<boolean>(false);
   const [composeRightPaneOpen, setComposeRightPaneOpen] = useState<boolean>(true);
   const [workflowSidebarOpen, setWorkflowSidebarOpen] = useState<boolean>(true);
+  const [betaBannerDismissed, setBetaBannerDismissed] = useState<boolean>(false);
 
   // INSAR_ISCE_BURST & INSAR_ISCE_MULTI_BURST parameters
   const [burstLooks, setBurstLooks] = useState<"20x4" | "10x2" | "5x1">("20x4");
@@ -1661,6 +1665,12 @@ export function InsarProcessingPage({
             <h1 className="text-[12.5px] font-semibold text-sp-text truncate">
               {stepHeaderTitle}
             </h1>
+            <span
+              data-testid="insar-header-beta-badge"
+              className="shrink-0 rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-1.5 py-0.5 text-xs font-semibold uppercase tracking-wide leading-none text-sp-accent"
+            >
+              {t("panels.hyp3.betaBadge")}
+            </span>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1753,6 +1763,30 @@ export function InsarProcessingPage({
 
           </div>
         </header>
+        {!betaBannerDismissed && (
+          <div
+            data-testid="insar-beta-banner"
+            role="status"
+            className="shrink-0 border-b border-sp-line bg-sp-surface-muted/80 px-3 py-1.5 flex items-center justify-between gap-2 text-xs text-sp-text-secondary"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <FlaskConical className="h-3.5 w-3.5 text-sp-accent shrink-0" strokeWidth={1.75} />
+              <span className="truncate" title={t("panels.hyp3.betaBannerNotice")}>
+                {t("panels.hyp3.betaBannerNotice")}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="insar-beta-banner-dismiss-btn"
+              onClick={() => setBetaBannerDismissed(true)}
+              aria-label={t("panels.hyp3.betaBannerDismiss")}
+              title={t("panels.hyp3.betaBannerDismiss")}
+              className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+            >
+              <X className="h-3 w-3" strokeWidth={1.75} />
+            </button>
+          </div>
+        )}
 
         {activeTab === "inversion" ? (
           <InsarInversionTab
@@ -1771,6 +1805,7 @@ export function InsarProcessingPage({
             onOpenInsarHyp3={() => setActiveModule("01")}
             onOpenGacosRequest={onOpenGacosRequest}
             onPushToMap={onPushToMap}
+            onPreviewExportOnMap={onPreviewExportOnMap}
             inspectExternalGisOverride={inspectExternalGisOverride}
           />
         ) : composeView === "jobs" ? (

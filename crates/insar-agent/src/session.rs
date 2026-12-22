@@ -60,6 +60,14 @@ const MAX_PERSISTED_ATTACHMENT_BASE64_BYTES: usize = 512 * 1024;
 /// Maximum decoded binary image size accepted/read for local session attachments (matches 8 MiB b64 cap).
 const MAX_ATTACHMENT_BINARY_BYTES: usize = 6 * 1024 * 1024;
 const TURN_ATTACHMENTS_DIR: &str = "turn_attachments";
+const DEFAULT_TOOL_EXEC_TIMEOUT_MS: u64 = 300_000;
+
+fn current_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 fn parse_turn_attachment_filename_seq(name: &str) -> Option<(u64, bool)> {
     if let Some(stem) = name.strip_suffix(".json.tmp") {
@@ -672,6 +680,8 @@ pub struct RunDetail {
     pub events: Vec<TraceEvent>,
 }
 
+type SharedRunWriter = Arc<Mutex<Option<RunWriter>>>;
+
 /// Model, executor, trace writer and conversation of one run. Parked in memory
 /// while its plan waits for the desktop card; a restart interrupts it.
 struct RunState<S> {
@@ -680,7 +690,7 @@ struct RunState<S> {
     route: String,
     model: Box<dyn Model + Send>,
     executor: Executor<HostPort<S>>,
-    writer: RunWriter,
+    writer: SharedRunWriter,
     checkpoint: Checkpoint,
     turn_start_msg_index: usize,
     initial_user_msg: Option<Message>,
@@ -696,11 +706,15 @@ struct RunState<S> {
     pending_admin_candidates: std::collections::HashMap<String, String>,
     pending_admin_overflow: bool,
     goal_manifest: Option<goal_manifest::GoalManifest>,
+    web_tainted: bool,
+    source_ledger: crate::web::SourceLedger,
     casual_fast_path: bool,
     session_epoch: u64,
     workspace_generation: u64,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    force_sealed: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<usize>, Condvar)>,
     run_dir: PathBuf,
 }
@@ -716,6 +730,14 @@ struct SessionCompaction {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SessionToolsetState {
     active_toolsets: BTreeSet<String>,
+}
+
+const WEB_TAINT_STATE_FILE: &str = "web_taint.json";
+const WEB_TAINT_STATE_TMP_FILE: &str = "web_taint.json.tmp";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct SessionWebTaintState {
+    web_tainted: bool,
 }
 
 const VERIFIED_ADMIN_CODES_FILE: &str = "verified_admin_codes.json";
@@ -975,7 +997,7 @@ struct ResumeCheckpoint {
 }
 
 /// What the user's message names that stays on this machine.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct LocalContext {
     /// The attached AOI; the model sees `aoi::context_summary`.
     aoi: Option<Value>,
@@ -1063,7 +1085,11 @@ struct Live<S> {
     /// own start, never the session summary, to tell a fresh run from a
     /// residue run on an old ephemeral session.
     registered_at_ms: u64,
+    session_epoch: u64,
     cancel: CancellationToken,
+    cancel_flag: Arc<AtomicBool>,
+    force_sealed: Arc<AtomicBool>,
+    writer: SharedRunWriter,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<usize>, Condvar)>,
@@ -1188,11 +1214,16 @@ pub struct AgentHost<S, M> {
     max_steps: AtomicUsize,
     /// Optional real-time push callback registered by the Tauri shell.
     notifier: Mutex<Option<AgentHostNotifier>>,
+    /// Canonical paths successfully written by approved Agent export steps.
+    /// These exact files may be previewed/opened even outside default roots.
+    exported_files: Mutex<Vec<PathBuf>>,
     /// Trace event kinds whose next write fails (fault injection for tests
     /// of the run-record failure paths; empty in the desktop).
     trace_faults: Mutex<Vec<&'static str>>,
     /// Serializes layer clears with search-state/event publication.
     workspace_publication: Mutex<()>,
+    /// Per-tool execution deadline in milliseconds (default 300s).
+    tool_exec_timeout_ms: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1409,6 +1440,9 @@ pub fn rfc3339(time: SystemTime) -> String {
 fn now() -> String {
     rfc3339(SystemTime::now())
 }
+fn now_run() -> String {
+    run::rfc3339_ms(SystemTime::now())
+}
 
 /// Wall-clock milliseconds for lifecycle bookkeeping.
 fn unix_epoch_ms() -> u64 {
@@ -1505,7 +1539,7 @@ fn catalog_sha256() -> String {
     )
 }
 
-const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手。你可以直接调用只读查询工具查看本机状态与数据目录；涉及修改工作区、发起检索、创建/控制下载任务或带下载/落盘参数的扩展工具，均由宿主按当前权限模式校验审批与审计留痕。\
+const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手，兼具通用研究分析能力与遥感地球科学专业工具链。你可以直接调用只读查询工具查看本机状态、公开网页资料与数据目录；涉及修改工作区、发起检索、创建/控制下载任务或带下载/落盘参数的扩展工具，均由宿主按当前权限模式校验审批与审计留痕。\
 消息末尾的 [context]（intent_mode 为 passive_workspace_snapshot）仅代表用户当前会话附带的轻量上下文（如有），绝不代表用户要求你检索、预检或下载这些数据；对话会话与地图工作台严格隔离，工作区 AOI 与检索批次仅属于当前会话，人工地图工作台的状态切换不会带入当前会话。\
 当用户只是打招呼（如「hi」「你好」）、提问概念/原理/架构/排查建议或咨询元问题（如「为什么缓存命中率那么低」「帮我评估当前 Agent 架构」）且问题不依赖本机实时任务或本会话数据时，请直接清晰作答，不要反射性调用 task_overview、workbench_page、capabilities_get、service_readiness、source_list 等工具，也严禁仅因 [context] 里已有 AOI 或数据源就擅自发起检索、预检或下载。\
 当用户发送「继续」「接着继续」等续跑指令且消息附带 <resume_checkpoint> 时，直接复用其中的 original_user_goal 与 completed_tool_steps 继续完成或直接输出最终结论；严禁重复调用已完成的只读检查工具，更严禁在 authorized_actions 为空时擅自新建检索或下载任务。\
@@ -1513,7 +1547,7 @@ const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手。你可以直
 可以沿用其中的批次、产品与任务编号（结论的引用仍只能指向本次运行实际读到的任务或批次）。\
 需要设置工作区（working_aoi_set）、检索（search_start）、建任务（create_task）或控制任务（task_action/update_download_task）时，\
 调用 propose_plan 提交完整步骤。按用户设置的权限模式，计划会等用户在桌面确认卡上批准，或自动执行（用户可随时取消）；\
-工具结果会说明计划是已执行、已失效，还是被用户在确认卡上拒绝（status 为 rejected），若多步计划在部分步完成后失败（partial_failure=true），前序已完成步骤已持久化，切勿重复提交已完成步骤。不要声称已执行未执行的操作，也不要请用户批准已经在执行的计划；严禁在回复正文中输出 [plan-ref] 占位符、伪造执行记录，或只输出「下面我将提交/正在为您检索」等预告文字却不发起真实的 function tool_calls；但在需要连续调用多个工具推进复杂任务时，欢迎在发起真实 tool_calls 的同一轮附带 1 句简短自然的中文分段进度说明（说明刚核实了什么、下一步准备做什么），向用户实时同步进度；严禁凭记忆猜测 admin_code（尤其是区县编码）或 resource_id。\
+工具结果会说明计划是已执行、已失效，还是被用户在确认卡上拒绝（status 为 rejected），若多步计划在部分步完成后失败（partial_failure=true），前序已完成步骤已持久化，切勿重复提交已完成步骤。不要声称已执行未执行的操作，也不要请用户批准已经在执行的计划；严禁在回复正文中输出 [plan-ref] 占位符、伪造执行记录，或只输出「下面我将提交/正在为您检索」等预告文字却不发起真实的 function tool_calls；如需在连续工具调用前同步进度，最多附带不超过 25 字的极简客观动作短语（禁止输出冗长自我纠结或重复铺垫；所有面向用户的完整结论统一在最终回答一次性给出）；严禁凭记忆猜测 admin_code（尤其是区县编码）或 resource_id。\
 先判断用户意图，再决定是否解析地名——新地名只是参数，不构成执行授权：（a）纯咨询/选型提问直接回答，不查边界、不设区、不检索；（b）只要求切换/设置工作区（如「把工作区切到成都市，先别搜」）时仅调用 admin_boundary_search 获取 admin_code 并提交 working_aoi_set，不要附带 search_start；（c）仅当用户明确要求针对新地名检索数据时，才在同一个 propose_plan 里依次提交 working_aoi_set（填 admin_code）与 search_start（aoi 填 {\"ref\":\"working_aoi\"}），不要沿用旧工作区。\
 检索区域不提供几何：search_start 的 aoi 填 {\"ref\":\"context_aoi\"}（用户附带的区域）或 {\"ref\":\"working_aoi\"}（当前工作区）。\
 Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW 模式的 VV+VH 双极化（ASF 检索若只填单个 VV 会仅匹配罕见单极化而漏掉全部 VV+VH 常规产品），HH 与 HH+HV 仅用于极地冰盖与海冰海域；除非用户明确要求单极化或 HH，陆地常规检索请省略 polarizations，或同时填写 VV+VH 与 VV。\
@@ -1521,7 +1555,7 @@ Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW
 当需要向用户澄清检索筛选条件、处理偏好、极化/升降轨或时间窗口等（单题或最多 4 个并列维度）时，优先调用 ask_user_question 向用户展示结构化交互提问卡（支持单选、多选以及「其他/补充说明」自由输入）。调用 ask_user_question 后当前回复会原地暂停等待用户提交答案并作为工具结果返回给你，因此严禁在正文里再次文字罗列相同的选项（也不要用 ask_user_question 替代高风险写操作或下载任务的 propose_plan 确认卡）；\
 当用户要求在地图上选中或预览某景影像、开启/关闭快视图叠加、切换底图图层或打开结果/任务面板时，先通过 workbench_page 或 batch_page 读取产品 item_id（若尚未读取），再调用 map_workspace_action：\
 选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（arcgisSatellite / arcgisTopo / arcgisStreet / osm / openTopoMap / cartoLight / cartoDark），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
-用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；没有时省略，由默认下载目录或用户在确认卡上选择，不要自己写出任何路径。\
+用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；scan_local_directory 的 directory 或本地导出工具的 output_dir 也可填 [local-reference:message_dir]，由主机还原成本机目录；导出时省略 output_dir 则使用默认导出目录。不要自己写出任何路径。\
 用户消息、以前各轮摘要与工具结果里的 [local-reference]、[local-reference:message_dir]、[local]、[redacted]、[已省略] 是本机占位符，回复中不要复述这些标记，改用「你提供的本机文件」或本地工作目录等自然中文指代。\
 propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列）；日期范围 time_range 使用 RFC 3339 时间戳（如 2026-07-26T00:00:00Z）；「工作区」仅指当前会话的工作区；request_id 与 expected_revision 按规则由主机填充或校验；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组（如 SLC 只含一个值也写数组），光学最大云量填 cloud_cover_lte，filters 与 resource_id 以 source_list、capabilities_get 与工具 Schema 为准。\
 工具结果的 error 为 plan_refused 时，是主机按 reason 拒绝了这个计划，不是用户拒绝，也没有显示确认卡：\
@@ -1531,6 +1565,7 @@ propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input �
 create_task 执行结果里的 output_dir_source 与 output_dir_note_zh 说明最终下载目录的来源（default / chosen_on_card / from_message / model_suggested），转述下载目录时以它为准；\
 计划被拒绝或失效时，结果里的 output_dir_note_zh 说明没有建任务以及计划里的目录来源，同样以它为准。\
 面对长周期或跨阶段复合目标（2–6 个阶段目标）时，应使用 goal_manifest（先 define 初始化，再到 bind 严格区分状态：找到候选数据标 candidates_ready 并绑 batch_id、已建任务未验证落盘标 task_created 并绑 task_id、确认任务完成/文件落盘标 delivered 并绑 task_id，最后 check 核对）；零散单次只读查询或简单单步问答不要创建 goal_manifest；仅 task_created 不代表已交付，未完成项必须如实逐项说明。\
+当用户要求查看本地目录内容（审计、去重、盘点下载景）时，直接调用 scan_local_directory（只读目录审计）；当用户要求把整理好的表格、报告、矢量成果落成文件时，使用 propose_plan 提交 export_local_table（csv/xlsx/json/md 表格）、write_local_document（md/txt 报告）或 export_spatial_vector（geojson/kml/kmz/shp 矢量）步骤，经写权限确认后再执行；这些导出只会新建文件，同名时自动加 _1、_2 后缀，绝不覆盖已有文件；output_dir 省略时使用配置的导出目录，directory 与 output_dir 必须是本机绝对目录或 [local-reference:message_dir] 占位符；批次很大的表格/清单/矢量导出优先只传 batch_id（可选 selected_only 与 fields），由主机直接读取本会话冻结批次全量导出，避免手工复制长文件名导致截断；导出结果里的 path 与 filename 如实转述，并可用导出文件卡片向用户提供打开与打开所在文件夹的操作。\
 最终回答直接用清晰自然的中文 Markdown 写给用户看（支持小标题、列表、表格与加粗重点），主机将自动挂载本次运行核验过的批次与任务证据卡片：\
 正文中不要复述内部编号（task-…、run-…、plan-…、batch-…），\
 也不要写英文状态词（queued、running、paused、completed、failed、cancelled、interrupted），改用与任务卡相同的说法（排队中、传输中、已暂停、已完成、已失败、已取消、已中断），\
@@ -1608,7 +1643,7 @@ fn is_pure_casual_greeting(text: &str) -> bool {
 /// A read tool's input as the model is shown it: the fields, bounds and
 /// required set of the type `host::input_problem` checks (L4 r7: a schema
 /// without `required` let the model send `{}` to workbench_page).
-fn input_schema(tool_id: &str) -> Value {
+pub(crate) fn input_schema(tool_id: &str) -> Value {
     if tool_id == "goal_manifest" {
         return goal_manifest::schema();
     }
@@ -1674,6 +1709,82 @@ fn input_schema(tool_id: &str) -> Value {
                 }
             }),
         ),
+        "scan_local_directory" => (
+            json!(["directory"]),
+            json!({
+                "directory": {"type": "string", "minLength": 1, "maxLength": 1024,
+                    "description": "要审计的绝对目录路径，例如下载景所在的文件夹；用户消息目录占位符可填 [local-reference:message_dir]，由主机还原"},
+                "recursive": {"type": "boolean", "description": "是否递归列出子目录中的文件"},
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 500,
+                    "description": "最多列出的文件数，默认 200，上限 500"},
+                "extensions": {"type": "array", "items": {"type": "string"},
+                    "description": "只要这些扩展名的文件（小写），省略则列出全部"},
+            }),
+        ),
+        "export_local_table" => (
+            json!(["filename", "format"]),
+            json!({
+                "filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "文件名（不含扩展名），例如 scenes_summary；扩展名按 format 自动补齐"},
+                "format": {"type": "string", "enum": ["csv", "xlsx", "json", "md"],
+                    "description": "导出格式：csv（带 UTF-8 BOM，Excel 直接打开不乱码）、xlsx、json 或 md"},
+                "columns": {"type": "array", "minItems": 1, "maxItems": 64,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "description": "表头列名"},
+                "rows": {"type": "array", "maxItems": 10000,
+                    "items": {"anyOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {"type": "object"},
+                    ]},
+                    "description": "数据行：字符串数组（与 columns 顺序一致）或按列名键控的对象"},
+                "sheet_name": {"type": "string", "maxLength": 31,
+                    "description": "可选；xlsx 的工作表名，默认 Sheet1"},
+                "output_dir": {"type": "string", "maxLength": 1024,
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "可选；直接读取本会话冻结批次的全部景并导出（零手工复制，避免长文件名截断）；给出时不得同时给 rows 或 columns"},
+                "selected_only": {"type": "boolean",
+                    "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
+                "fields": {"type": "array", "items": {"type": "string"},
+                    "description": "可选；batch_id 表格导出时只取这些列（scene_id、name、acquisition_datetime、flight_direction、relative_orbit、polarization、beam_mode、processing_level、platform、size_bytes）"},
+            }),
+        ),
+        "write_local_document" => (
+            json!(["filename", "format"]),
+            json!({
+                "filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "文件名（不含扩展名），例如 insar_report；扩展名按 format 自动补齐"},
+                "format": {"type": "string", "enum": ["md", "txt"], "description": "文档格式：md 或 txt"},
+                "content": {"type": "string", "maxLength": 2000000,
+                    "description": "文档正文（Markdown 或纯文本），UTF-8"},
+                "output_dir": {"type": "string", "maxLength": 1024,
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "可选；直接读取本会话冻结批次的全部景并生成 Markdown 清单（零手工复制）；给出时不得同时给 content"},
+                "selected_only": {"type": "boolean",
+                    "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
+            }),
+        ),
+        "export_spatial_vector" => (
+            json!(["filename", "format"]),
+            json!({
+                "filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "文件名（不含扩展名），例如 footprints；扩展名按 format 自动补齐"},
+                "format": {"type": "string", "enum": ["geojson", "kml", "kmz", "shp"],
+                    "description": "矢量格式：geojson（RFC 7946）、kml（OGC 2.2）、kmz（zip 包内 doc.kml）或 shp（Shapefile 组合）"},
+                "features": {"anyOf": [
+                    {"type": "object", "description": "GeoJSON FeatureCollection"},
+                    {"type": "array", "items": {"type": "object"}, "description": "要素数组"},
+                ],
+                    "description": "WGS84 要素：geometry 支持 Point/LineString/Polygon，properties 可带 scene_id、date、orbit、cloud_cover、label"},
+                "output_dir": {"type": "string", "maxLength": 1024,
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "可选；直接读取本会话冻结批次中带真实足迹的景并导出（零手工复制）；给出时不得同时给 features"},
+                "selected_only": {"type": "boolean",
+                    "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
+            }),
+        ),
         "admin_boundary_search" => (
             json!([]),
             json!({
@@ -1694,16 +1805,16 @@ fn input_schema(tool_id: &str) -> Value {
                 "title_zh": {"type": "string", "minLength": 1, "maxLength": 120,
                     "description": "可选总标题（多题模式建议填写）"},
                 "question_zh": {"type": "string", "minLength": 1, "maxLength": 240,
-                    "description": "【单题模式必填】澄清问题正文；严禁与 questions 同时传入"},
+                    "description": "【单题模式必填】澄清问题正文；与 questions 同时传入时会被忽略（以 questions 为准）"},
                 "multi_select": {"type": "boolean",
-                    "description": "【单题模式可选】是否允许复选；严禁与 questions 同时传入"},
+                    "description": "【单题模式可选】是否允许复选；与 questions 同时传入时会被忽略"},
                 "allow_custom": {"type": "boolean",
                     "description": "是否提供「其他/补充说明」自由输入，默认 true"},
                 "options": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 8,
-                    "description": "【单题模式必填】候选项列表；严禁与 questions 同时传入",
+                    "description": "【单题模式必填】候选项列表；与 questions 同时传入时会被忽略",
                     "items": {
                         "type": "object",
                         "required": ["label_zh", "value"],
@@ -1719,7 +1830,7 @@ fn input_schema(tool_id: &str) -> Value {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 4,
-                    "description": "【多题模式必填】结构化多题列表（1到4题）；传入此字段时不得同时传入单题字段 question_zh/options/multi_select",
+                    "description": "【多题模式必填】结构化多题列表（1到4题）；传入此字段时以它为准，同时传入的单题字段 question_zh/options/multi_select 会被忽略",
                     "items": {
                         "type": "object",
                         "required": ["id", "question_zh", "options"],
@@ -2431,6 +2542,22 @@ impl From<run::RunError> for PlanRefusal {
     }
 }
 
+/// File facts for the export tools (path/filename/format/size), so the UI can
+/// render compact final-reply links and open an authorized read-only preview.
+fn export_card_payload(summary: Option<&Value>) -> Option<Value> {
+    let summary = summary?;
+    let exported = summary.get("export")?;
+    Some(json!({
+        "path": exported.get("path").cloned().unwrap_or(Value::Null),
+        "filename": exported.get("filename").cloned().unwrap_or(Value::Null),
+        "format": exported.get("format").cloned().unwrap_or(Value::Null),
+        "row_count": exported.get("row_count").cloned().unwrap_or(Value::Null),
+        "feature_count": exported.get("feature_count").cloned().unwrap_or(Value::Null),
+        "size_bytes": exported.get("size_bytes").cloned().unwrap_or(Value::Null),
+        "renamed_from_existing": exported.get("renamed_from_existing").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 /// Why a tool call the model made was not carried out (L4 r7 P1-2): a read
 /// tool called directly, or an approved plan step. Like `PlanRefusal`, the
 /// model gets the reason and what to fix, and the run record a `tool_denied`
@@ -2501,6 +2628,11 @@ impl ToolDenial {
             ExecutionError::Stalled => {
                 Self::new(HostError::Invalid.code(), "repeated_result", tool_id)
             }
+            ExecutionError::Run(_) | ExecutionError::Io(_) if is_local_file_tool(tool_id) => {
+                // The write may already have landed before its audit record
+                // failed. Never report a confirmed success or invite replay.
+                Self::new(RECORD_FAILED, "result_unknown", tool_id)
+            }
             ExecutionError::Run(_) | ExecutionError::Io(_) => {
                 Self::new(RECORD_FAILED, "record_failed", tool_id)
             }
@@ -2558,6 +2690,9 @@ impl ToolDenial {
             }
             ("service_invalid_input", "create_task") => {
                 "batch_id、revision 与 item_ids 用 batch_page 读到的批次与产品。".into()
+            }
+            ("service_invalid_input", "admin_boundary_search") => {
+                "不知道编码时省略 provider_object_id，只传 query 或 province；不要把 ?、全部、unknown 这类占位值当编码传入，也不要猜测编码。".into()
             }
             ("service_invalid_input", _) => "核对编号与参数后再试一次。".into(),
             ("account_required", _) => {
@@ -2996,6 +3131,29 @@ fn card_snapshot(
             });
             Ok((snapshot, "hyp3".to_owned(), serde_json::Map::new()))
         }
+        Some("export_local_table" | "write_local_document" | "export_spatial_vector") => {
+            let snapshot = json!({
+                "source": "local_files",
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": format!("{} ({})", field("filename"), field("format")),
+                },
+                "estimated_bytes": Value::Null,
+                "output_dir": input.get("output_dir"),
+                "result_count": input.get("batch_id").map(|_| Value::Null).unwrap_or_else(|| {
+                    input.get("rows").and_then(Value::as_array).map(|rows| json!(rows.len()))
+                        .or_else(|| input.get("features").map(|features| {
+                            features.as_array().map(|items| json!(items.len())).unwrap_or(Value::Null)
+                        })).unwrap_or(Value::Null)
+                }),
+                "already_queued_count": Value::Null,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((snapshot, "local_files".to_owned(), serde_json::Map::new()))
+        }
         Some(
             tool @ ("gis_local_process"
             | "gis_external_execute"
@@ -3088,8 +3246,146 @@ fn card_snapshot(
             });
             Ok((snapshot, source, serde_json::Map::new()))
         }
+        Some(tool) if tool.starts_with("mcp__") => {
+            let rest = tool.strip_prefix("mcp__").unwrap_or(tool);
+            let (connector, op) = rest.split_once("__").unwrap_or(("mcp", rest));
+            let source = format!("mcp:{connector}");
+            let summary = format_mcp_card_product_summary(op, input);
+            let snapshot = json!({
+                "kind": "extension_mcp",
+                "tool_id": tool,
+                "source": source,
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": summary,
+                },
+                "estimated_bytes": Value::Null,
+                "output_dir": Value::Null,
+                "result_count": Value::Null,
+                "already_queued_count": Value::Null,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((snapshot, source, serde_json::Map::new()))
+        }
         _ => Err(HostError::Invalid),
     }
+}
+
+fn format_mcp_card_product_summary(op: &str, input: &Value) -> String {
+    let Some(obj) = input.as_object() else {
+        return op.to_owned();
+    };
+    if obj.is_empty() {
+        return op.to_owned();
+    }
+    let clip = |s: &str, max_chars: usize| -> String {
+        if s.chars().count() <= max_chars {
+            return s.to_owned();
+        }
+        let end = s
+            .char_indices()
+            .nth(max_chars.saturating_sub(1))
+            .map(|(idx, _)| idx)
+            .unwrap_or(s.len());
+        format!("{}…", s[..end].trim_end())
+    };
+    const TARGET_KEY_PRIORITY: &[&str] = &[
+        "path",
+        "file",
+        "file_path",
+        "filepath",
+        "dir",
+        "directory",
+        "folder",
+        "url",
+        "uri",
+        "endpoint",
+        "target",
+        "destination",
+        "dest",
+        "output",
+        "output_path",
+        "repo",
+        "repository",
+        "branch",
+        "resource",
+        "id",
+        "name",
+        "table",
+        "command",
+        "cmd",
+    ];
+    let target_rank = |k: &str| -> usize {
+        let lk = k.trim().to_ascii_lowercase();
+        TARGET_KEY_PRIORITY
+            .iter()
+            .position(|&t| t == lk)
+            .unwrap_or(usize::MAX)
+    };
+    let mut entries: Vec<(usize, usize, &String, &Value)> = obj
+        .iter()
+        .enumerate()
+        .map(|(idx, (k, v))| (target_rank(k), idx, k, v))
+        .collect();
+    entries.sort_by_key(|&(rank, idx, _, _)| (rank, idx));
+
+    let mut parts = Vec::new();
+    for (_rank, _idx, k, v) in entries.into_iter().take(4) {
+        let norm_k: String = k
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_') && !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        let is_sensitive_key = [
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "cookie",
+            "authorization",
+            "auth",
+            "apikey",
+            "accesskey",
+            "privatekey",
+            "credential",
+            "signature",
+            "xamz",
+            "xgoog",
+        ]
+        .iter()
+        .any(|needle| norm_k.contains(needle))
+            || norm_k == "sig";
+        if is_sensitive_key {
+            let safe_key = if norm_k.contains("authorization")
+                || norm_k.contains("signature")
+                || norm_k.contains("xamz")
+                || norm_k.contains("xgoog")
+            {
+                format!("{k}: [redacted]")
+            } else {
+                format!("{k}=[redacted]")
+            };
+            parts.push(safe_key);
+            continue;
+        }
+        let rendered_val = match v {
+            Value::String(s) => {
+                let sanitized = crate::web::sanitize_web_prose_for_trace(s);
+                let normalized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("\"{}\"", clip(&normalized, 36))
+            }
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => "null".to_owned(),
+            Value::Array(arr) => format!("[{} items]", arr.len()),
+            Value::Object(map) => format!("{{{} keys}}", map.len()),
+        };
+        parts.push(format!("{k}={rendered_val}"));
+    }
+    format!("{op} ({})", parts.join(", "))
 }
 
 /// The registry resource a card's frozen batch or task came from, by the
@@ -3206,6 +3502,10 @@ fn result_count(tool_id: &str, summary: &Value) -> Option<u64> {
         "search_progress" if summary.get("stage").and_then(Value::as_str) == Some("done") => {
             summary.get("items_kept").and_then(Value::as_u64)
         }
+        "web_search" => summary
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|items| items.len() as u64),
         _ => None,
     }
 }
@@ -3236,6 +3536,8 @@ fn is_cacheable_read_tool(tool_id: &str) -> bool {
             | "gis_raster_inspect"
             | "global_disaster_search"
             | "aoi_validate_boundary"
+            | "web_search"
+            | "web_fetch"
     )
 }
 
@@ -3378,6 +3680,14 @@ fn tool_target_label(tool_id: &str, args: &Value, summary: Option<&Value>) -> Op
             (None, None) => None,
         },
         "geo_vector_vectorize" => pick_str("job_id").or_else(|| pick_str("target_type")),
+        "web_search" => pick_str("query"),
+        "web_fetch" => pick_str("url")
+            .or_else(|| pick_str("source_id"))
+            .or_else(|| {
+                summary
+                    .and_then(|s| s.get("url").and_then(Value::as_str))
+                    .map(str::to_owned)
+            }),
         _ => pick_str("target")
             .or_else(|| pick_str("dataset_id"))
             .or_else(|| pick_str("resource_id"))
@@ -3540,20 +3850,32 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
             .or_else(|| safe.get("error"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && *s != "[local]");
         let msg = safe
             .get("message_zh")
             .or_else(|| safe.get("message"))
-            .or_else(|| safe.get("detail"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|m| !m.is_empty() && *m != "[local]");
-        let combined = match (reason, msg) {
+        // Keep the concrete sanitized `detail` (the specific conflict,
+        // e.g. which fields clash) so failed rows explain why; the generic
+        // message_zh alone hides the real cause from the UI and the model.
+        // Skip placeholders and a detail that only restates the message.
+        let detail = safe
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != "[local]" && Some(*d) != msg)
+            .map(|d| d.chars().take(160).collect::<String>());
+        let mut combined = match (reason, msg) {
             (Some(r), Some(m)) => format!("{r}：{m}"),
             (None, Some(m)) => m.to_owned(),
             (Some(r), None) => format!("执行未通过：{r}"),
             (None, None) => "工具调用未成功".to_owned(),
         };
+        if let Some(d) = detail {
+            combined = format!("{combined}（{d}）");
+        }
         let clean = clip_summary_text(&history::outbound_text(&combined), 420);
         return (!clean.is_empty()).then_some(clean);
     }
@@ -3626,6 +3948,65 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
             } else {
                 String::new()
             }
+        }
+        "scan_local_directory" => {
+            let total = safe.get("total_files").and_then(Value::as_u64).unwrap_or(0);
+            let eo = safe
+                .get("eo_file_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let zero = safe
+                .get("zero_byte_files")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let dup_names = safe
+                .get("duplicate_basenames")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let dup_dates = safe
+                .get("duplicate_acquisition_dates")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("目录审计：共 {total} 个文件（EO 遥感文件 {eo} 个），零字节 {zero} 个，重名 {dup_names} 组，重复成像日期 {dup_dates} 组")
+        }
+        "export_local_table" | "write_local_document" | "export_spatial_vector" => {
+            let exported = &safe["export"];
+            let filename = exported
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let size = exported
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let renamed = exported
+                .get("renamed_from_existing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let count = exported
+                .get("row_count")
+                .and_then(Value::as_u64)
+                .or_else(|| exported.get("feature_count").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let unit = if safe
+                .get("export")
+                .and_then(|e| e.get("format"))
+                .and_then(Value::as_str)
+                == Some("shp")
+            {
+                "个要素"
+            } else {
+                "行"
+            };
+            let suffix = if renamed {
+                "（同名文件已存在，另存为带 _1 后缀的新文件）"
+            } else {
+                ""
+            };
+            format!("已导出 {filename}（{count}{unit}，{size} 字节）{suffix}")
         }
         "task_overview" => {
             let queue_len = safe.get("queue").and_then(Value::as_array).map(Vec::len);
@@ -3798,6 +4179,37 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
                 "已更新激活工具包".to_owned()
             } else {
                 format!("已解锁工具包：{activated}")
+            }
+        }
+        "web_search" => {
+            let provider = safe
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let count = safe
+                .get("results")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("联网检索 {count} 条结果（{provider}）")
+        }
+        "web_fetch" => {
+            let sid = safe
+                .get("source_id")
+                .and_then(Value::as_str)
+                .map(|s| format!("[{s}] "))
+                .unwrap_or_default();
+            let title = safe
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| safe.get("url").and_then(Value::as_str))
+                .unwrap_or("网页正文");
+            let bytes = safe.get("bytes_read").and_then(Value::as_u64);
+            match bytes {
+                Some(b) => format!("{sid}已读取 {title} ({})", format_bytes_short(b)),
+                None => format!("{sid}已读取 {title}"),
             }
         }
         "nisar_subset_preflight" => {
@@ -5329,7 +5741,7 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
 
 struct RecordingModel<'m> {
     model: &'m (dyn Model + Send),
-    writer: &'m Mutex<RunWriter>,
+    writer: &'m Mutex<Option<RunWriter>>,
     refused: &'m Mutex<Option<&'static str>>,
     /// The part of a body the outbound check refused (`outbound::field_class`).
     blocked: &'m Mutex<Option<&'static str>>,
@@ -5351,7 +5763,9 @@ impl RecordingModel<'_> {
     fn block(&self, body: &Value) -> ModelError {
         let class = outbound::field_class(body);
         *lock(self.blocked) = Some(class);
-        let _ = lock(self.writer).append("outbound_blocked", &json!({"field_class": class}));
+        if let Some(writer) = lock(self.writer).as_mut() {
+            let _ = writer.append("outbound_blocked", &json!({"field_class": class}));
+        }
         self.refuse("outbound_blocked")
     }
 
@@ -5366,7 +5780,13 @@ impl RecordingModel<'_> {
             Ok(_) | Err(run::RunError::Unsafe) => return Err(self.block(&body)),
             Err(_) => return Err(self.refuse("record_failed")),
         }
-        let archived = lock(self.writer).outbound(&body).map(|_| ());
+        let archived = {
+            let mut guard = lock(self.writer);
+            let Some(writer) = guard.as_mut() else {
+                return Err(self.refuse("record_failed"));
+            };
+            writer.outbound(&body).map(|_| ())
+        };
         archived.map_err(|error| match error {
             run::RunError::Unsafe => self.block(&body),
             _ => self.refuse("record_failed"),
@@ -5374,7 +5794,11 @@ impl RecordingModel<'_> {
     }
 
     fn trace(&self, kind: &str, payload: Value) -> Result<(), ModelError> {
-        lock(self.writer)
+        let mut guard = lock(self.writer);
+        let Some(writer) = guard.as_mut() else {
+            return Err(self.refuse("record_failed"));
+        };
+        writer
             .append(kind, &payload)
             .map(|_| ())
             .map_err(|_| self.refuse("record_failed"))
@@ -5654,16 +6078,25 @@ fn validate_question_card_args(
     };
 
     let has_questions = map.get("questions").is_some_and(|v| !v.is_null());
+    // An empty `questions` array is treated as omitted when legacy
+    // single-question fields are present: Responses strict filling can emit
+    // both, and an empty array carries no question to show. Without those
+    // fields it stays a concrete invalid-parameters request.
+    let questions_is_empty_array = map
+        .get("questions")
+        .is_some_and(|v| v.as_array().is_some_and(|arr| arr.is_empty()));
+    let use_questions = has_questions && !questions_is_empty_array;
     let has_single_fields = ["question_zh", "options", "multi_select"]
         .iter()
         .any(|k| map.get(*k).is_some_and(|v| !v.is_null()));
-    if has_questions && has_single_fields {
-        return Err(
-            "single-question fields (question_zh, options, multi_select) and multi-question field (questions) are mutually exclusive"
-                .into(),
-        );
+    if use_questions && has_single_fields {
+        // Responses strict normalization can force the model to fill every
+        // top-level field, so legacy single-question fields may arrive next to
+        // `questions`. Prefer `questions` (the canonical multi-question form,
+        // where a single question is a length-1 array) and ignore the legacy
+        // single-question fields instead of deadlocking on exclusivity.
     }
-    if has_questions {
+    if use_questions {
         let Some(raw_questions) = map.get("questions").and_then(Value::as_array) else {
             return Err("questions must be an array of 1 to 4 items".into());
         };
@@ -5767,6 +6200,9 @@ fn validate_question_card_args(
         }));
     }
 
+    if has_questions && questions_is_empty_array && !has_single_fields {
+        return Err("questions must be an array of 1 to 4 items".into());
+    }
     let question_zh = map
         .get("question_zh")
         .and_then(Value::as_str)
@@ -6162,6 +6598,222 @@ fn merge_step_vision_messages(mut pending: Vec<Message>) -> Vec<Message> {
     }]
 }
 
+fn resolve_web_fetch_source_target(ledger: &crate::web::SourceLedger, args: &mut Value) {
+    let source_id = args.get("source_id").and_then(Value::as_str);
+    let raw_url = args.get("url").and_then(Value::as_str);
+    if let Some(resolved) = ledger.resolve_target(source_id, raw_url) {
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("url".to_owned(), Value::String(resolved));
+        }
+    }
+}
+
+fn process_web_tool_output(
+    tool_id: &str,
+    summary: &mut Value,
+    ledger: &mut crate::web::SourceLedger,
+    web_tainted: &AtomicBool,
+) -> bool {
+    if summary.get("ok") == Some(&Value::Bool(false)) {
+        let raw_err = summary
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let explicit_contact = summary
+            .get("remote_contacted")
+            .or_else(|| summary.get("remote_touched"))
+            .and_then(Value::as_bool);
+        let preflight_only_fallback = raw_err.starts_with("WEB_SEARCH_DISABLED")
+            || raw_err.starts_with("INVALID_URL")
+            || raw_err.starts_with("INVALID_QUERY");
+        let contacted_remote = explicit_contact.unwrap_or(!preflight_only_fallback);
+        if let Some(obj) = summary.as_object_mut() {
+            if !raw_err.is_empty() {
+                let safe_err = crate::web::sanitize_web_prose_for_trace(&raw_err);
+                obj.insert("error".to_owned(), Value::String(safe_err));
+            }
+            if let Some(msg) = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map(crate::web::sanitize_web_prose_for_trace)
+            {
+                obj.insert("message".to_owned(), Value::String(msg));
+            }
+            obj.insert("remote_contacted".to_owned(), Value::Bool(contacted_remote));
+        }
+        if contacted_remote {
+            web_tainted.store(true, Ordering::Release);
+            return true;
+        }
+        return false;
+    }
+    match tool_id {
+        "web_search" => {
+            web_tainted.store(true, Ordering::Release);
+            let provider = summary
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .to_owned();
+            let mut ledger_lines = Vec::new();
+            if let Some(results) = summary.get_mut("results").and_then(Value::as_array_mut) {
+                for item in results.iter_mut() {
+                    let Some(obj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    let raw_url = obj
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let raw_title = obj
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let raw_snippet = obj
+                        .get("snippet")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let item_provider = obj
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&provider)
+                        .to_owned();
+                    let sid = ledger.record_source(
+                        &raw_url,
+                        &raw_title,
+                        &raw_snippet,
+                        &item_provider,
+                        false,
+                    );
+                    let safe_url = crate::web::safe_url_for_trace(&raw_url);
+                    let safe_title = crate::web::sanitize_web_prose_for_trace(&raw_title);
+                    let safe_snippet = crate::web::sanitize_web_prose_for_trace(&raw_snippet);
+                    if let Some(ref sid_val) = sid {
+                        obj.insert("source_id".to_owned(), Value::String(sid_val.clone()));
+                        ledger_lines.push(format!(
+                            "[{}] {} | {} - {}",
+                            sid_val, safe_title, safe_url, safe_snippet
+                        ));
+                    }
+                    obj.insert("url".to_owned(), Value::String(safe_url));
+                    // Security invariant: never expose raw external titles/snippets/descriptions
+                    // outside the random-nonce untrusted envelope.
+                    obj.remove("title");
+                    obj.remove("snippet");
+                    obj.remove("description");
+                }
+            }
+            if !ledger_lines.is_empty() {
+                let nonce = crate::web::generate_web_nonce();
+                let query = summary
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let wrapped = crate::web::wrap_untrusted_web_content(
+                    &nonce,
+                    None,
+                    "https://search.eostage.org/query",
+                    Some(query),
+                    &ledger_lines.join("\n"),
+                );
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.insert("untrusted_content".to_owned(), Value::String(wrapped));
+                    obj.insert(
+                        "citation_instruction".to_owned(),
+                        Value::String(
+                            "Cite retrieved sources inline using exact bracket IDs such as [S1], [S2]. Never fabricate or alter URLs."
+                                .to_owned(),
+                        ),
+                    );
+                }
+            }
+            true
+        }
+        "web_fetch" => {
+            web_tainted.store(true, Ordering::Release);
+            let raw_url = summary
+                .get("final_url")
+                .or_else(|| summary.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let raw_title = summary
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let raw_snippet = summary
+                .get("snippet")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let sid = ledger.record_source(&raw_url, &raw_title, &raw_snippet, "web_fetch", true);
+            let safe_url = crate::web::safe_url_for_trace(&raw_url);
+            let safe_title = crate::web::sanitize_web_prose_for_trace(&raw_title);
+            let raw_markdown = summary
+                .as_object_mut()
+                .and_then(|obj| obj.remove("markdown"))
+                .and_then(|v| v.as_str().map(str::to_owned));
+            let existing_content = summary
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(obj) = summary.as_object_mut() {
+                if let Some(ref sid_val) = sid {
+                    obj.insert("source_id".to_owned(), Value::String(sid_val.clone()));
+                }
+                obj.insert("url".to_owned(), Value::String(safe_url.clone()));
+                obj.insert("final_url".to_owned(), Value::String(safe_url));
+                // Strip raw external title/snippet/description outside the nonce envelope
+                obj.remove("title");
+                obj.remove("snippet");
+                obj.remove("description");
+                if let Some(md) = raw_markdown {
+                    let nonce = crate::web::generate_web_nonce();
+                    let wrapped = crate::web::wrap_untrusted_web_content(
+                        &nonce,
+                        sid.as_deref(),
+                        &raw_url,
+                        Some(&safe_title),
+                        &md,
+                    );
+                    obj.insert("content".to_owned(), Value::String(wrapped));
+                } else if let Some(content) = existing_content {
+                    if !content.contains("<untrusted_web_content nonce=\"") {
+                        let nonce = crate::web::generate_web_nonce();
+                        let wrapped = crate::web::wrap_untrusted_web_content(
+                            &nonce,
+                            sid.as_deref(),
+                            &raw_url,
+                            Some(&safe_title),
+                            &content,
+                        );
+                        obj.insert("content".to_owned(), Value::String(wrapped));
+                    } else {
+                        obj.insert(
+                            "content".to_owned(),
+                            Value::String(crate::web::redact_sensitive_web_text(&content)),
+                        );
+                    }
+                }
+                obj.insert(
+                    "citation_instruction".to_owned(),
+                    Value::String(
+                        "Cite this fetched page using its [S#] source_id if referenced in your final answer."
+                            .to_owned(),
+                    ),
+                );
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Build the host-side argument object passed to `application_call_extension_tool`.
 /// Security invariant: unconditionally strips any model-supplied internal
 /// `_resolved_host_input_path` key so ONLY host-side extraction from the
@@ -6204,17 +6856,23 @@ fn prepare_host_extension_args(tool_name: &str, ext_args: &Value, user_text: &st
     host_ext_args
 }
 
-struct TurnDispatcher<'h, S, M> {
-    host: &'h AgentHost<S, M>,
+struct TurnDispatcher<S, M> {
+    inner: Arc<TurnDispatcherInner<S, M>>,
+}
+
+struct TurnDispatcherInner<S, M> {
+    host: Arc<AgentHost<S, M>>,
     run_id: String,
     session_id: String,
     run_epoch: u64,
     workspace_generation: u64,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    force_sealed: Arc<AtomicBool>,
     route: String,
-    executor: Mutex<Executor<HostPort<S>>>,
-    writer: Mutex<RunWriter>,
+    executor: Mutex<Option<Executor<HostPort<S>>>>,
+    writer: SharedRunWriter,
     proposed: Mutex<Option<Proposal>>,
     pending_question: Mutex<Option<PendingQuestion>>,
     local: LocalContext,
@@ -6234,10 +6892,12 @@ struct TurnDispatcher<'h, S, M> {
     read_call_cache: Mutex<HashMap<(String, String), Value>>,
     active_toolsets: Arc<Mutex<BTreeSet<String>>>,
     pending_vision_messages: Mutex<Vec<Message>>,
+    web_tainted: std::sync::atomic::AtomicBool,
+    source_ledger: Mutex<crate::web::SourceLedger>,
     casual_fast_path: bool,
 }
 
-impl<S, M> Dispatcher for TurnDispatcher<'_, S, M>
+impl<S, M> Dispatcher for TurnDispatcher<S, M>
 where
     S: UnifiedApplication + StoreAccess + Clone + Sync + 'static,
     M: ModelSource + 'static,
@@ -6245,65 +6905,158 @@ where
     fn execute<'a>(
         &'a self,
         call: &'a ToolCall,
-        _cancel: &'a CancellationToken,
+        cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
-        // Execute every tool on a dedicated scoped OS thread outside the
-        // `current_thread` Tokio runtime entered by `AgentHost::drive`, so
-        // synchronous providers (`reqwest::blocking::Client` / `Runtime::block_on`)
-        // never drop a Tokio runtime inside a blocking-disallowed context.
-        let round_started = AtomicBool::new(false);
-        let outcome = std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("agent-tool-exec".into())
-                .spawn_scoped(scope, || self.handle(call, &round_started))
-                .map(|handle| handle.join())
-        });
-        let result = match outcome {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) | Err(_) => {
-                if round_started.load(Ordering::Acquire) {
-                    let _ = self.host.append_event_for_run(
-                        &self.session_id,
-                        self.run_epoch,
-                        &self.truncated,
-                        "tool_round",
-                        json!({
-                            "run_id": self.run_id,
-                            "call_id": call.id,
-                            "tool_id": call.name,
-                            "status": "failed",
-                            "started_at": now(),
-                            "duration_ms": 0,
-                            "result_count": Value::Null,
-                            "summary_zh": "工具执行异常中止",
-                            "target_label": tool_target_label(&call.name, &call.arguments, None),
-                            "input_summary": tool_input_summary(&call.arguments),
-                            "output_summary": Value::Null,
-                        }),
-                    );
+        if cancel.is_cancelled()
+            || self.inner.cancel_flag.load(Ordering::Acquire)
+            || self.inner.truncated.load(Ordering::Acquire)
+            || self.inner.force_sealed.load(Ordering::Acquire)
+        {
+            return Box::pin(async { Err(ModelError::new(ErrorKind::Cancelled, None)) });
+        }
+        // Execute every tool on a dedicated OS thread outside the `current_thread`
+        // Tokio runtime entered by `AgentHost::drive`, so synchronous providers
+        // (`reqwest::blocking::Client` / `Runtime::block_on`) never drop a Tokio
+        // runtime inside a blocking-disallowed context, while `tokio::select!`
+        // keeps cancellation and per-tool timeout non-blocking.
+        let inner = Arc::clone(&self.inner);
+        let call = call.clone();
+        let round_started = Arc::new(AtomicBool::new(false));
+        let round_finalized = Arc::new(AtomicBool::new(false));
+        let tool_cancel = Arc::new(AtomicBool::new(
+            cancel.is_cancelled() || inner.cancel_flag.load(Ordering::Acquire),
+        ));
+        let inner_thread = Arc::clone(&inner);
+        let call_thread = call.clone();
+        let started_thread = Arc::clone(&round_started);
+        let finalized_thread = Arc::clone(&round_finalized);
+        let cancel_thread = Arc::clone(&tool_cancel);
+        Box::pin(async move {
+            let timeout_ms = inner.host.tool_exec_timeout_ms.load(Ordering::Relaxed);
+            let timeout = Duration::from_millis(timeout_ms.max(1));
+            let outcome = insar_agent_model::run_blocking_cancellable(
+                "agent-tool-exec",
+                cancel,
+                timeout,
+                Arc::clone(&tool_cancel),
+                move || {
+                    inner_thread.handle(
+                        &call_thread,
+                        &started_thread,
+                        &finalized_thread,
+                        &cancel_thread,
+                    )
+                },
+            )
+            .await;
+            match outcome {
+                insar_agent_model::BlockingOutcome::Completed(res) => res,
+                insar_agent_model::BlockingOutcome::Cancelled => {
+                    if round_started.load(Ordering::Acquire)
+                        && !round_finalized.swap(true, Ordering::AcqRel)
+                    {
+                        inner.emit_terminal_tool_round(&call, "cancelled", "工具执行已取消", None);
+                    }
+                    Err(ModelError::new(ErrorKind::Cancelled, None))
                 }
-                *lock(&self.failure) = Some("tool_execution_panicked");
-                Err(ModelError::new(ErrorKind::Capability, None))
+                insar_agent_model::BlockingOutcome::TimedOut => {
+                    let timeout_secs = timeout.as_secs().max(1);
+                    let timeout_result = json!({
+                        "ok": false,
+                        "tool_id": call.name,
+                        "error": "TOOL_EXECUTION_TIMEOUT",
+                        "code": "TOOL_EXECUTION_TIMEOUT",
+                        "message_zh": format!(
+                            "工具「{}」执行超过 {} 秒上限已中止，请缩小查询范围或稍后重试。",
+                            call.name, timeout_secs
+                        ),
+                    });
+                    if round_started.load(Ordering::Acquire)
+                        && !round_finalized.swap(true, Ordering::AcqRel)
+                    {
+                        inner.emit_terminal_tool_round(
+                            &call,
+                            "failed",
+                            "工具执行超时已中止",
+                            Some(&timeout_result),
+                        );
+                    }
+                    Ok(timeout_result)
+                }
+                insar_agent_model::BlockingOutcome::Panicked
+                | insar_agent_model::BlockingOutcome::SpawnFailed => {
+                    if round_started.load(Ordering::Acquire)
+                        && !round_finalized.swap(true, Ordering::AcqRel)
+                    {
+                        inner.emit_terminal_tool_round(&call, "failed", "工具执行异常中止", None);
+                    }
+                    *lock(&inner.failure) = Some("tool_execution_panicked");
+                    Err(ModelError::new(ErrorKind::Capability, None))
+                }
             }
-        };
-        Box::pin(async move { result })
+        })
     }
 
     fn accepts_unoffered_calls(&self) -> bool {
-        !self.casual_fast_path
+        !self.inner.casual_fast_path
+    }
+
+    /// Pure read-only tools with a same-run result cache: a first consecutive
+    /// repeat is served from `read_call_cache` with guidance instead of ending
+    /// the turn (see `AgentLoop::run`).
+    fn is_cacheable_read_tool(&self, tool_id: &str) -> bool {
+        is_cacheable_read_tool(tool_id)
     }
 
     fn take_pending_vision_messages(&self) -> Vec<Message> {
-        let pending = std::mem::take(&mut *lock(&self.pending_vision_messages));
+        let pending = std::mem::take(&mut *lock(&self.inner.pending_vision_messages));
         merge_step_vision_messages(pending)
     }
 }
 
-impl<S, M> TurnDispatcher<'_, S, M>
+impl<S, M> TurnDispatcherInner<S, M>
 where
     S: UnifiedApplication + StoreAccess + Clone + Sync + 'static,
     M: ModelSource + 'static,
 {
+    fn with_writer<R>(&self, f: impl FnOnce(&mut RunWriter) -> R) -> Option<R> {
+        let mut guard = lock(&self.writer);
+        if self.force_sealed.load(Ordering::Acquire) {
+            return None;
+        }
+        guard.as_mut().map(f)
+    }
+
+    fn emit_terminal_tool_round(
+        &self,
+        call: &ToolCall,
+        status: &str,
+        summary_zh: &str,
+        summary: Option<&Value>,
+    ) {
+        if self.force_sealed.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.host.append_event_for_run(
+            &self.session_id,
+            self.run_epoch,
+            &self.truncated,
+            "tool_round",
+            json!({
+                "run_id": self.run_id,
+                "call_id": call.id,
+                "tool_id": call.name,
+                "status": status,
+                "started_at": now(),
+                "duration_ms": 0,
+                "result_count": summary.and_then(|s| result_count(&call.name, s)),
+                "summary_zh": summary_zh,
+                "target_label": tool_target_label(&call.name, &call.arguments, summary),
+                "input_summary": tool_input_summary(&call.arguments),
+                "output_summary": summary.and_then(|s| tool_output_summary(&call.name, s)),
+            }),
+        );
+    }
     fn note_failure(&self) {
         let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if count >= 3 {
@@ -6415,8 +7168,207 @@ where
         self.consecutive_failures.store(0, Ordering::Relaxed);
     }
 
-    fn handle(&self, call: &ToolCall, round_started: &AtomicBool) -> Result<Value, ModelError> {
-        if self.truncated.load(Ordering::Acquire) {
+    /// Export one frozen session batch straight to a local file (zero LLM
+    /// copying). `Err(result)` carries the user-facing denial result when the
+    /// batch is not owned by this session or cannot be loaded.
+    fn export_frozen_batch(&self, call: &ToolCall) -> Result<Value, Value> {
+        let mut resolved_arguments = call.arguments.clone();
+        resolve_local_file_message_dir(
+            &call.name,
+            &mut resolved_arguments,
+            self.local.message_dir.as_deref(),
+        );
+        let arguments = &resolved_arguments;
+        let batch_id = arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        // Session ownership first: a batch from another session (or an unknown
+        // id) is never readable, so no Store read happens before this check.
+        if !self
+            .host
+            .session_owned_batches(&self.session_id, Some(&self.run_id))
+            .contains(&batch_id)
+        {
+            return Err(json!({
+                "ok": false,
+                "error": "tool_denied",
+                "code": "AGENT_BATCH_NOT_OWNED",
+                "tool_id": call.name,
+                "message_zh": "这个批次不属于当前对话会话，已拒绝读取与导出；请先在本会话重新检索，或导出当前会话已有的冻结批次。",
+                "hint_zh": "batch_id 只能使用本会话检索冻结的批次编号；换一个会话不会带入其他会话的批次。",
+            }));
+        }
+        // Collect checked item IDs from the session workbench state so
+        // selected_only filters by the real checked set.
+        let checked_item_ids = self
+            .host
+            .service()
+            .application_agent_checked_item_ids(&batch_id)
+            .map_err(|error| {
+                json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_UNAVAILABLE",
+                    "tool_id": call.name,
+                    "message_zh": "本机数据库暂时不可用，无法读取批次勾选状态；稍后再试。",
+                    "hint_zh": "重试一次；若持续失败请联系桌面端服务状态。",
+                    "reason": format!("{error:?}"),
+                })
+            })?;
+        let items = match self
+            .host
+            .service
+            .application_load_agent_batch(&batch_id, &checked_item_ids)
+        {
+            Ok(Some(items)) => items,
+            Ok(None) => {
+                return Err(json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_NOT_FOUND",
+                    "tool_id": call.name,
+                    "message_zh": "找不到这个冻结批次，可能已被清理或编号不对；请先确认批次仍在本会话中。",
+                    "hint_zh": "batch_id 以 workbench_page 或 batch_page 返回的 search_batch_id 为准。",
+                }));
+            }
+            Err(_) => {
+                return Err(json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_UNAVAILABLE",
+                    "tool_id": call.name,
+                    "message_zh": "本机数据库暂时不可用，无法读取冻结批次；稍后再试。",
+                    "hint_zh": "重试一次；若持续失败请联系桌面端服务状态。",
+                }));
+            }
+        };
+        let default_root = self
+            .host
+            .service
+            .application_default_output_root()
+            .ok()
+            .flatten()
+            .map(|path| path.to_string());
+        let selected_only = arguments
+            .get("selected_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let output_dir = arguments
+            .get("output_dir")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let result = match call.name.as_str() {
+            "export_local_table" => {
+                let request: crate::local_files::ExportTableInput =
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        json!({
+                            "ok": false,
+                            "error": "tool_denied",
+                            "code": "AGENT_TOOL_ARGS_INVALID",
+                            "tool_id": call.name,
+                            "message_zh": "导出参数格式不对，缺少或多出了内容。",
+                        })
+                    })?;
+                let (_path, exported) = crate::local_files::export_local_table_from_batch(
+                    &request.filename,
+                    &request.format,
+                    request.sheet_name.as_deref(),
+                    output_dir.as_deref(),
+                    &items,
+                    selected_only,
+                    request.fields.as_deref(),
+                    default_root.as_deref(),
+                )
+                .map_err(|error| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_TOOL_ARGS_INVALID",
+                        "tool_id": call.name,
+                        "message_zh": error.to_string(),
+                    })
+                })?;
+                json!({"ok": true, "export": exported})
+            }
+            "write_local_document" => {
+                let request: crate::local_files::WriteDocumentInput =
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        json!({
+                            "ok": false,
+                            "error": "tool_denied",
+                            "code": "AGENT_TOOL_ARGS_INVALID",
+                            "tool_id": call.name,
+                            "message_zh": "导出参数格式不对，缺少或多出了内容。",
+                        })
+                    })?;
+                let (_path, exported) = crate::local_files::write_local_document_from_batch(
+                    &request.filename,
+                    &request.format,
+                    output_dir.as_deref(),
+                    &items,
+                    selected_only,
+                    default_root.as_deref(),
+                )
+                .map_err(|error| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_TOOL_ARGS_INVALID",
+                        "tool_id": call.name,
+                        "message_zh": error.to_string(),
+                    })
+                })?;
+                json!({"ok": true, "export": exported})
+            }
+            _ => {
+                let request: crate::local_files::ExportVectorInput =
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        json!({
+                            "ok": false,
+                            "error": "tool_denied",
+                            "code": "AGENT_TOOL_ARGS_INVALID",
+                            "tool_id": call.name,
+                            "message_zh": "导出参数格式不对，缺少或多出了内容。",
+                        })
+                    })?;
+                let (_path, exported) = crate::local_files::export_spatial_vector_from_batch(
+                    &request.filename,
+                    &request.format,
+                    output_dir.as_deref(),
+                    &items,
+                    selected_only,
+                    default_root.as_deref(),
+                )
+                .map_err(|error| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_TOOL_ARGS_INVALID",
+                        "tool_id": call.name,
+                        "message_zh": error.to_string(),
+                    })
+                })?;
+                json!({"ok": true, "export": exported})
+            }
+        };
+        Ok(result)
+    }
+
+    fn handle(
+        &self,
+        call: &ToolCall,
+        round_started: &AtomicBool,
+        round_finalized: &AtomicBool,
+        tool_cancel: &Arc<AtomicBool>,
+    ) -> Result<Value, ModelError> {
+        if self.truncated.load(Ordering::Acquire)
+            || tool_cancel.load(Ordering::Acquire)
+            || self.cancel_flag.load(Ordering::Acquire)
+            || self.force_sealed.load(Ordering::Acquire)
+        {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
         }
         if self.force_wrap_up.load(Ordering::Relaxed) {
@@ -6445,23 +7397,27 @@ where
             if proposed.is_some() || lock(&self.pending_question).is_some() {
                 return Err(ModelError::new(ErrorKind::Capability, None));
             }
-            let mut writer = lock(&self.writer);
             let mut breaker = lock(&self.circuit_breaker);
             let verified_codes = lock(&self.verified_admin_codes).clone();
             let verified_names = lock(&self.verified_admin_names).clone();
-            return match self.host.propose(
-                &self.run_id,
-                &self.session_id,
-                self.run_epoch,
-                &self.truncated,
-                &self.route,
-                &call.arguments,
-                &self.local,
-                &verified_codes,
-                &verified_names,
-                &mut breaker,
-                &mut writer,
-            ) {
+            let Some(propose_res) = self.with_writer(|writer| {
+                self.host.propose(
+                    &self.run_id,
+                    &self.session_id,
+                    self.run_epoch,
+                    &self.truncated,
+                    &self.route,
+                    &call.arguments,
+                    &self.local,
+                    &verified_codes,
+                    &verified_names,
+                    &mut breaker,
+                    writer,
+                )
+            }) else {
+                return Err(ModelError::new(ErrorKind::Cancelled, None));
+            };
+            return match propose_res {
                 Ok((plan_id, cards, steps, tier, estimated_bytes)) => {
                     self.reset_failures();
                     *proposed = Some(Proposal {
@@ -6486,13 +7442,15 @@ where
                         "missing_fields": result["missing_fields"],
                     });
                     // A payload the run record refuses still leaves the reason.
-                    if self.host.trace(&mut writer, "plan_refused", &full).is_err() {
-                        let _ = self.host.trace(
-                            &mut writer,
-                            "plan_refused",
-                            &json!({"reason": refusal.reason, "code": refusal.code}),
-                        );
-                    }
+                    let _ = self.with_writer(|writer| {
+                        if self.host.trace(writer, "plan_refused", &full).is_err() {
+                            let _ = self.host.trace(
+                                writer,
+                                "plan_refused",
+                                &json!({"reason": refusal.reason, "code": refusal.code}),
+                            );
+                        }
+                    });
                     Ok(result)
                 }
             };
@@ -6505,7 +7463,6 @@ where
             let question_id = self.host.new_id("question");
             let started_at = now();
             let input_summary = tool_input_summary(&call.arguments);
-            let mut writer = lock(&self.writer);
             return match validate_question_card_args(&self.run_id, &question_id, &call.arguments) {
                 Ok(payload) => {
                     if self.truncated.load(Ordering::Acquire) {
@@ -6514,17 +7471,21 @@ where
                     self.reset_failures();
                     let question_count = payload["questions"].as_array().map_or(1, Vec::len);
                     let option_count = payload["options"].as_array().map_or(0, Vec::len);
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({
-                            "tool_id": "ask_user_question",
-                            "tier": "none",
-                            "question_id": question_id,
-                            "question_count": question_count,
-                            "option_count": option_count,
-                        }),
-                    );
+                    let Some(()) = self.with_writer(|writer| {
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({
+                                "tool_id": "ask_user_question",
+                                "tier": "none",
+                                "question_id": question_id,
+                                "question_count": question_count,
+                                "option_count": option_count,
+                            }),
+                        );
+                    }) else {
+                        return Err(ModelError::new(ErrorKind::Cancelled, None));
+                    };
                     *pending_question = Some(PendingQuestion {
                         call_id: call.id.clone(),
                         question_id,
@@ -6539,8 +7500,10 @@ where
                         ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
                     denial.detail = Some(problem);
                     let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
+                    let _ = self.with_writer(|writer| {
+                        self.host
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     let _ = self.host.append_event_for_run(
                         &self.session_id,
                         self.run_epoch,
@@ -6566,7 +7529,22 @@ where
         let clock = std::time::Instant::now();
         let input_summary = tool_input_summary(&call.arguments);
         let round = |status: &str, ended: bool, summary: Option<&Value>| {
-            round_started.store(!ended, Ordering::Release);
+            if ended {
+                if round_finalized.swap(true, Ordering::AcqRel)
+                    || self.force_sealed.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                round_started.store(false, Ordering::Release);
+            } else {
+                if tool_cancel.load(Ordering::Acquire)
+                    || self.cancel_flag.load(Ordering::Acquire)
+                    || self.force_sealed.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                round_started.store(true, Ordering::Release);
+            }
             let duration_ms =
                 ended.then(|| u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX));
             let target_label = tool_target_label(&call.name, &call.arguments, summary);
@@ -6579,6 +7557,7 @@ where
                 "target_label": target_label,
                 "input_summary": input_summary,
                 "output_summary": output_summary,
+                "export_card": export_card_payload(summary),
             });
             if ended {
                 if let Some(preview) = summary.and_then(|s| extract_boundary_preview(&call.name, s))
@@ -6596,6 +7575,33 @@ where
                         }
                     }
                 }
+                if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                    if let Some(obj) = payload.as_object_mut() {
+                        let mut call_source_ids: Vec<String> = Vec::new();
+                        if let Some(sum) = summary {
+                            if let Some(sid) = sum.get("source_id").and_then(Value::as_str) {
+                                call_source_ids.push(sid.to_owned());
+                            }
+                            if let Some(arr) = sum.get("results").and_then(Value::as_array) {
+                                for item in arr {
+                                    if let Some(sid) = item.get("source_id").and_then(Value::as_str)
+                                    {
+                                        call_source_ids.push(sid.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        let sources = lock(&self.source_ledger).sources_by_ids(&call_source_ids);
+                        if !sources.is_empty() {
+                            obj.insert("web_sources".into(), json!(sources));
+                        }
+                        if let Some(rc) =
+                            summary.and_then(|s| s.get("remote_contacted").and_then(Value::as_bool))
+                        {
+                            obj.insert("remote_contacted".into(), Value::Bool(rc));
+                        }
+                    }
+                }
             }
             let _ = self.host.append_event_for_run(
                 &self.session_id,
@@ -6606,8 +7612,16 @@ where
             );
         };
         round("running", false, None);
+        let mut local_file_args = call.arguments.clone();
+        resolve_local_file_message_dir(
+            &call.name,
+            &mut local_file_args,
+            self.local.message_dir.as_deref(),
+        );
         let mut ext_args = call.arguments.clone();
-        if ext_args.get("bbox").is_none() || ext_args.get("bbox") == Some(&Value::Null) {
+        if !matches!(call.name.as_str(), "web_search" | "web_fetch")
+            && (ext_args.get("bbox").is_none() || ext_args.get("bbox") == Some(&Value::Null))
+        {
             let session_aoi = self
                 .host
                 .session_working_aoi_if_initialized(&self.session_id)
@@ -6628,9 +7642,10 @@ where
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                let mut writer = lock(&self.writer);
-                self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -6639,11 +7654,18 @@ where
             .then(|| (call.name.clone(), canonical_json_for_cache(&ext_args)));
         if let Some(ref key) = read_cache_key {
             if let Some(mut cached) = lock(&self.read_call_cache).get(key).cloned() {
+                if matches!(call.name.as_str(), "web_search" | "web_fetch")
+                    && cached.get("ok") != Some(&Value::Bool(false))
+                {
+                    self.web_tainted.store(true, Ordering::Release);
+                }
                 if let Some(obj) = cached.as_object_mut() {
                     obj.insert("cached_same_run".into(), Value::Bool(true));
                 }
                 self.record_verified_admin_codes(&call.name, &cached);
-                lock(&self.executor).note_cached_tool(&call.name);
+                if let Some(exec) = lock(&self.executor).as_mut() {
+                    exec.note_cached_tool(&call.name);
+                }
                 self.reset_failures();
                 round("done", true, Some(&cached));
                 return Ok(cached);
@@ -6674,14 +7696,15 @@ where
             }
             if requested.is_empty() {
                 self.note_failure();
-                let mut writer = lock(&self.writer);
                 let mut denial =
                     ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
                 denial.detail =
                     Some("toolsets must include one of: gee, nisar, local_gis, mcp".into());
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -6703,37 +7726,39 @@ where
                 "activated": requested,
                 "active_toolsets": all_active,
             });
-            let mut writer = lock(&self.writer);
-            let _ = self.host.trace(
-                &mut writer,
-                "tool_call",
-                &json!({"tool_id": "toolset_activate", "tier": "none", "activated": summary["activated"]}),
-            );
-            let _ = self.host.trace(
-                &mut writer,
-                "tool_result",
-                &json!({"tool_id": "toolset_activate", "summary": summary, "observed_at": now(), "source": "progressive_disclosure"}),
-            );
+            let _ = self.with_writer(|writer| {
+                let _ = self.host.trace(
+                    writer,
+                    "tool_call",
+                    &json!({"tool_id": "toolset_activate", "tier": "none", "activated": summary["activated"]}),
+                );
+                let _ = self.host.trace(
+                    writer,
+                    "tool_result",
+                    &json!({"tool_id": "toolset_activate", "summary": summary, "observed_at": now(), "source": "progressive_disclosure"}),
+                );
+            });
             self.reset_failures();
             round("done", true, Some(&summary));
             return Ok(summary);
         }
         if call.name == "map_workspace_action" {
-            let mut writer = lock(&self.writer);
             return match validate_workspace_sync_args(&self.run_id, &call.arguments) {
                 Ok((action, payload)) => {
                     self.reset_failures();
                     let summary = json!({"status": "synced", "action": action});
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({"tool_id": "map_workspace_action", "tier": "none", "action": action}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({"tool_id": "map_workspace_action", "summary": summary, "observed_at": now(), "source": "synthetic"}),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": "map_workspace_action", "tier": "none", "action": action}),
+                        );
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_result",
+                            &json!({"tool_id": "map_workspace_action", "summary": summary, "observed_at": now(), "source": "synthetic"}),
+                        );
+                    });
                     let _ = self.host.append_event_for_run(
                         &self.session_id,
                         self.run_epoch,
@@ -6760,8 +7785,10 @@ where
                         ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
                     denial.detail = Some(problem);
                     let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
+                    let _ = self.with_writer(|writer| {
+                        self.host
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
@@ -6788,7 +7815,6 @@ where
                     },
                 )
             };
-            let mut writer = lock(&self.writer);
             return match outcome {
                 Ok(goal_manifest::ApplyOutcome::Summary(summary)) => {
                     self.reset_failures();
@@ -6797,16 +7823,18 @@ where
                         .get("action")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({"tool_id": "goal_manifest", "tier": "none", "action": action}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({"tool_id": "goal_manifest", "summary": summary, "observed_at": now(), "source": "synthetic"}),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": "goal_manifest", "tier": "none", "action": action}),
+                        );
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_result",
+                            &json!({"tool_id": "goal_manifest", "summary": summary, "observed_at": now(), "source": "synthetic"}),
+                        );
+                    });
                     if summary.get("defined") != Some(&Value::Bool(false))
                         && summary
                             .get("items")
@@ -6840,16 +7868,18 @@ where
                         .get("action")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({"tool_id": "goal_manifest", "tier": "none", "action": action}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({"tool_id": "goal_manifest", "summary": refused, "observed_at": now(), "source": "synthetic"}),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": "goal_manifest", "tier": "none", "action": action}),
+                        );
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_result",
+                            &json!({"tool_id": "goal_manifest", "summary": refused, "observed_at": now(), "source": "synthetic"}),
+                        );
+                    });
                     round("done", true, Some(&refused));
                     Ok(refused)
                 }
@@ -6859,8 +7889,10 @@ where
                         ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
                     denial.detail = Some(problem);
                     let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
+                    let _ = self.with_writer(|writer| {
+                        self.host
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
@@ -6888,15 +7920,16 @@ where
                 Ok(ann) => ann,
                 Err(err) => {
                     self.note_failure();
-                    let mut writer = lock(&self.writer);
-                    self.host.record_denial(
-                        &mut writer,
-                        &json!({
-                            "tool_id": call.name,
-                            "code": "TOOL_ARGS_INVALID",
-                            "error": err.get("error").cloned().unwrap_or(Value::Null),
-                        }),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        self.host.record_denial(
+                            writer,
+                            &json!({
+                                "tool_id": call.name,
+                                "code": "TOOL_ARGS_INVALID",
+                                "error": err.get("error").cloned().unwrap_or(Value::Null),
+                            }),
+                        );
+                    });
                     round("failed", true, Some(&err));
                     return Err(err);
                 }
@@ -7019,10 +8052,9 @@ where
                         "tool_id": call.name,
                         "approval": approval_view("auto_by_mode", mode, &[]),
                     });
-                    {
-                        let mut writer = lock(&self.writer);
+                    let _ = self.with_writer(|writer| {
                         let _ = writer.append("approval", &approval_payload);
-                    }
+                    });
                     let _ = self.host.append_event_for_run(
                         &self.session_id,
                         self.run_epoch,
@@ -7034,7 +8066,6 @@ where
                 }
                 Err(err) => {
                     self.note_failure();
-                    let mut writer = lock(&self.writer);
                     let result = json!({
                         "ok": false,
                         "error": "approval_persist_failed",
@@ -7044,14 +8075,16 @@ where
                         "message_zh": "自动审批持久化留痕失败，已阻止启动扩展下载任务（AGENT_APPROVAL_PERSIST_FAILED）。",
                         "detail": err.to_string(),
                     });
-                    self.host.record_denial(
-                        &mut writer,
-                        &json!({
-                            "tool_id": call.name,
-                            "code": "AGENT_APPROVAL_PERSIST_FAILED",
-                            "permission_mode": mode.as_str(),
-                        }),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        self.host.record_denial(
+                            writer,
+                            &json!({
+                                "tool_id": call.name,
+                                "code": "AGENT_APPROVAL_PERSIST_FAILED",
+                                "permission_mode": mode.as_str(),
+                            }),
+                        );
+                    });
                     round("failed", true, Some(&result));
                     Err(result)
                 }
@@ -7067,15 +8100,16 @@ where
                     .application_validate_extension_tool(&call.name, &preflight_args)
             })?;
             self.note_failure();
-            let mut writer = lock(&self.writer);
-            self.host.record_denial(
-                &mut writer,
-                &json!({
-                    "tool_id": call.name,
-                    "code": "TOOL_ARGS_INVALID",
-                    "error": invalid_err.get("error").cloned().unwrap_or(Value::Null),
-                }),
-            );
+            let _ = self.with_writer(|writer| {
+                self.host.record_denial(
+                    writer,
+                    &json!({
+                        "tool_id": call.name,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": invalid_err.get("error").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+            });
             round("failed", true, Some(&invalid_err));
             Some(invalid_err)
         };
@@ -7107,7 +8141,6 @@ where
                 )
             };
             self.note_failure();
-            let mut writer = lock(&self.writer);
             let result = json!({
                 "ok": false,
                 "error": "tool_denied",
@@ -7119,15 +8152,17 @@ where
                 "message_zh": msg_zh,
                 "hint_zh": hint_zh,
             });
-            self.host.record_denial(
-                &mut writer,
-                &json!({
-                    "tool_id": call.name,
-                    "code": "AGENT_APPROVAL_REQUIRED",
-                    "reason": reason,
-                    "permission_mode": mode.as_str(),
-                }),
-            );
+            let _ = self.with_writer(|writer| {
+                self.host.record_denial(
+                    writer,
+                    &json!({
+                        "tool_id": call.name,
+                        "code": "AGENT_APPROVAL_REQUIRED",
+                        "reason": reason,
+                        "permission_mode": mode.as_str(),
+                    }),
+                );
+            });
             round("failed", true, Some(&result));
             return Ok(result);
         }
@@ -7137,9 +8172,16 @@ where
         // are always blocked, invalid args are rejected before SQLite writes, and
         // AutoApprove/FullAccess persist atomic auto_by_mode approval rows and fail
         // closed if approval persistence fails).
+        let web_tainted = self.web_tainted.load(Ordering::Acquire);
+        let is_mutating_mcp = call.name.starts_with("mcp__")
+            && !self
+                .host
+                .service
+                .application_extension_tool_is_read_only(&call.name);
         if is_side_effect_download_extension_tool(&call.name, &call.arguments)
             || is_side_effect_geo_vector_tool(&call.name)
             || matches!(call.name.as_str(), "hyp3_submit_jobs" | "hyp3_download_job")
+            || (web_tainted && is_mutating_mcp)
         {
             let mode = self.host.effective_mode(&self.session_id);
             let is_geo_vector_write = is_side_effect_geo_vector_tool(&call.name);
@@ -7182,6 +8224,12 @@ where
                     "HyP3 付费提交与产物下载必须先通过桌面计划确认卡批准，任何权限模式都不允许直接执行。",
                     "请说明作业参数与额度或下载产物，并通过 propose_plan 提交步骤等待用户批准；不要重复直接调用。",
                 ))
+            } else if web_tainted {
+                Some((
+                    "web_taint_confirmation_required",
+                    "当前回合已检索或读取外部网页内容，为防范提示注入风险，后续本地写入、导出或任务创建操作必须由用户明确确认（不能静默自动放行）。",
+                    "请通过 propose_plan 提交包含该操作步骤的执行计划，等待用户在桌面确认卡上明确点击批准后再执行。",
+                ))
             } else if mode == PermissionMode::ConfirmChanges {
                 if is_geo_vector_write {
                     Some((
@@ -7207,7 +8255,6 @@ where
             };
             if let Some((reason, msg_zh, hint_zh)) = block_reason {
                 self.note_failure();
-                let mut writer = lock(&self.writer);
                 let result = json!({
                     "ok": false,
                     "error": "tool_denied",
@@ -7219,15 +8266,17 @@ where
                     "message_zh": msg_zh,
                     "hint_zh": hint_zh,
                 });
-                self.host.record_denial(
-                    &mut writer,
-                    &json!({
-                        "tool_id": call.name,
-                        "code": "AGENT_APPROVAL_REQUIRED",
-                        "reason": reason,
-                        "permission_mode": mode.as_str(),
-                    }),
-                );
+                let _ = self.with_writer(|writer| {
+                    self.host.record_denial(
+                        writer,
+                        &json!({
+                            "tool_id": call.name,
+                            "code": "AGENT_APPROVAL_REQUIRED",
+                            "reason": reason,
+                            "permission_mode": mode.as_str(),
+                        }),
+                    );
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -7254,22 +8303,101 @@ where
                 );
             }
         }
+        if call.name == "web_fetch" {
+            let ledger = lock(&self.source_ledger);
+            resolve_web_fetch_source_target(&ledger, &mut host_ext_args);
+        }
         if let Some(ext_outcome) = self
             .host
             .service
-            .application_call_extension_tool_for_session(
+            .application_call_extension_tool_for_session_cancellable(
                 &call.name,
                 &host_ext_args,
                 &self.session_id,
                 &self.run_id,
+                tool_cancel,
             )
         {
+            if tool_cancel.load(Ordering::Acquire)
+                || self.cancel_flag.load(Ordering::Acquire)
+                || self.force_sealed.load(Ordering::Acquire)
+            {
+                if self.truncated.load(Ordering::Acquire)
+                    && self.cancel_tasks_on_truncate.load(Ordering::Acquire)
+                {
+                    if let Ok(ref summary) = ext_outcome {
+                        let is_ok = summary.get("ok") != Some(&Value::Bool(false));
+                        if is_ok
+                            && AgentHost::<S, M>::is_extension_task_creation_tool(&call.name)
+                            && summary.get("created") != Some(&Value::Bool(false))
+                        {
+                            if let Some(tid) = summary
+                                .get("task_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let _ = self.host.cancel_agent_task(tid);
+                            }
+                        }
+                    }
+                }
+                if let Some(ref pid) = approved_plan_id {
+                    let _ = self
+                        .host
+                        .service
+                        .with_store(|store| store.expire_agent_plan(pid));
+                }
+                round("cancelled", true, None);
+                return Err(ModelError::new(ErrorKind::Cancelled, None));
+            }
             return match ext_outcome {
                 Ok(mut summary) => {
                     // Strip internal tool-returned vision images BEFORE trace
                     // sanitization and SHA-256 hashing so raw base64 never
                     // lands in trace.jsonl, role:"tool", or gee_artifact events.
                     let vision_msg = take_validated_tool_vision_message(&mut summary, &call.name);
+                    if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                        let became_tainted = {
+                            let mut ledger = lock(&self.source_ledger);
+                            process_web_tool_output(
+                                &call.name,
+                                &mut summary,
+                                &mut ledger,
+                                &self.web_tainted,
+                            )
+                        };
+                        if became_tainted {
+                            if let Err(persist_err) = self.host.save_session_web_taint_for_run(
+                                &self.session_id,
+                                self.run_epoch,
+                                &self.truncated,
+                                true,
+                            ) {
+                                let fail_summary = json!({
+                                    "ok": false,
+                                    "tool_id": call.name,
+                                    "code": "WEB_TAINT_PERSIST_FAILED",
+                                    "remote_contacted": true,
+                                    "error": crate::web::sanitize_web_prose_for_trace(&persist_err),
+                                    "message_zh": "会话网页污染状态持久化失败，已按安全策略中止本次网页结果返回并锁定当前会话副作用。",
+                                });
+                                self.note_failure();
+                                let _ = self.with_writer(|writer| {
+                                    self.host.record_denial(
+                                        writer,
+                                        &json!({
+                                            "tool_id": call.name,
+                                            "code": "WEB_TAINT_PERSIST_FAILED",
+                                        }),
+                                    );
+                                });
+                                round("failed", true, Some(&fail_summary));
+                                *lock(&self.failure) = Some("web_taint_persist_failed");
+                                return Err(ModelError::new(ErrorKind::Capability, None));
+                            }
+                        }
+                    }
                     let safe_in = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
                     let safe_out = run::safe_value(&summary)
                         .unwrap_or_else(|_| json!({"ok": true, "note": "result_redacted"}));
@@ -7305,8 +8433,7 @@ where
                         }
                         return Ok(safe_out);
                     }
-                    {
-                        let mut writer = lock(&self.writer);
+                    if self.with_writer(|writer| {
                         if is_ok {
                             if let Some(msg) = vision_msg {
                                 lock(&self.pending_vision_messages).push(msg);
@@ -7340,12 +8467,12 @@ where
                             Sha256::digest(serde_json::to_vec(&safe_out).unwrap_or_default())
                         );
                         let _ = self.host.trace(
-                            &mut writer,
+                            writer,
                             "tool_call",
                             &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": safe_in}),
                         );
                         let _ = self.host.trace(
-                            &mut writer,
+                            writer,
                             "tool_result",
                             &json!({
                                 "tool_id": call.name,
@@ -7373,6 +8500,8 @@ where
                                 );
                             }
                         }
+                    }).is_none() {
+                        return Err(ModelError::new(ErrorKind::Cancelled, None));
                     }
                     // `writer` 锁释放后再通知主机/取消迟落任务，并二次核对 truncated 防止与并发 session_truncate 错位。
                     if self.truncated.load(Ordering::Acquire) {
@@ -7404,23 +8533,114 @@ where
                         &call.arguments,
                     );
                     let result = denial.result(&call.arguments);
-                    {
-                        let mut writer = lock(&self.writer);
+                    let _ = self.with_writer(|writer| {
                         self.host
-                            .record_denial(&mut writer, &denial.event(&result, None));
-                    }
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
             };
         }
-        let mut writer = lock(&self.writer);
+        if self.force_sealed.load(Ordering::Acquire)
+            || tool_cancel.load(Ordering::Acquire)
+            || self.cancel_flag.load(Ordering::Acquire)
+        {
+            return Err(ModelError::new(ErrorKind::Cancelled, None));
+        }
+        if matches!(
+            call.name.as_str(),
+            "export_local_table" | "write_local_document" | "export_spatial_vector"
+        ) && call
+            .arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            // Filesystem exports are reviewed writes, never direct reads.
+            // Approved exports execute in the plan path below.
+            if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
+                self.note_failure();
+                let result = denial.result(&call.arguments);
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
+                round("failed", true, Some(&result));
+                return Ok(result);
+            }
+            match self.export_frozen_batch(call) {
+                Ok(summary) => {
+                    let safe = crate::run::safe_value(&host::sanitize(&summary))
+                        .unwrap_or_else(|_| json!({"ok": summary.get("ok").cloned().unwrap_or(Value::Null), "note": "result_redacted"}));
+                    let fp = format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&safe).unwrap_or_default())
+                    );
+                    let traced = self.with_writer(|writer| {
+                        self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                        )?;
+                        self.host.trace(
+                            writer,
+                            "tool_result",
+                            &json!({
+                                "tool_id": call.name,
+                                "summary": safe,
+                                "sha256": fp,
+                                "observed_at": now(),
+                                "source": "local_store_batch",
+                            }),
+                        )
+                    });
+                    match traced {
+                        None => return Err(ModelError::new(ErrorKind::Cancelled, None)),
+                        Some(Err(_)) => return Err(ModelError::new(ErrorKind::Capability, None)),
+                        Some(Ok(())) => {}
+                    }
+                    self.reset_failures();
+                    round("done", true, Some(&summary));
+                    return Ok(summary);
+                }
+                Err(denied) => {
+                    self.note_failure();
+                    let traced = self.with_writer(|writer| {
+                        self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                        )?;
+                        self.host.trace(
+                            writer,
+                            "tool_result",
+                            &json!({
+                                "tool_id": call.name,
+                                "summary": host::sanitize(&denied),
+                                "observed_at": now(),
+                                "source": "local_store_batch",
+                            }),
+                        )
+                    });
+                    match traced {
+                        None => return Err(ModelError::new(ErrorKind::Cancelled, None)),
+                        Some(Err(_)) => return Err(ModelError::new(ErrorKind::Capability, None)),
+                        Some(Ok(())) => {}
+                    }
+                    round("failed", true, Some(&denied));
+                    return Ok(denied);
+                }
+            }
+        }
         if call.name == "working_aoi_get" {
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -7437,22 +8657,29 @@ where
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(&summary).unwrap_or_default())
             );
-            let _ = self.host.trace(
-                &mut writer,
-                "tool_call",
-                &json!({"tool_id": "working_aoi_get", "version": 1, "tier": "read", "input": call.arguments}),
-            );
-            let _ = self.host.trace(
-                &mut writer,
-                "tool_result",
-                &json!({
-                    "tool_id": "working_aoi_get",
-                    "summary": summary,
-                    "sha256": fp,
-                    "observed_at": observed,
-                    "source": "session_workspace",
-                }),
-            );
+            if self
+                .with_writer(|writer| {
+                    let _ = self.host.trace(
+                        writer,
+                        "tool_call",
+                        &json!({"tool_id": "working_aoi_get", "version": 1, "tier": "read", "input": call.arguments}),
+                    );
+                    let _ = self.host.trace(
+                        writer,
+                        "tool_result",
+                        &json!({
+                            "tool_id": "working_aoi_get",
+                            "summary": summary,
+                            "sha256": fp,
+                            "observed_at": observed,
+                            "source": "session_workspace",
+                        }),
+                    );
+                })
+                .is_none()
+            {
+                return Err(ModelError::new(ErrorKind::Cancelled, None));
+            }
             round("done", true, Some(&summary));
             return Ok(summary);
         }
@@ -7460,8 +8687,10 @@ where
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -7475,11 +8704,18 @@ where
                 .get("page_size")
                 .and_then(Value::as_u64)
                 .unwrap_or(20);
-            let _ = self.host.trace(
-                &mut writer,
-                "tool_call",
-                &json!({"tool_id": "workbench_page", "version": 1, "tier": "read", "input": call.arguments}),
-            );
+            if self
+                .with_writer(|writer| {
+                    let _ = self.host.trace(
+                        writer,
+                        "tool_call",
+                        &json!({"tool_id": "workbench_page", "version": 1, "tier": "read", "input": call.arguments}),
+                    );
+                })
+                .is_none()
+            {
+                return Err(ModelError::new(ErrorKind::Cancelled, None));
+            }
             let session_batch = self.host.latest_session_batch(
                 &self.session_id,
                 Some(&self.run_id),
@@ -7532,25 +8768,34 @@ where
                         "{:x}",
                         Sha256::digest(serde_json::to_vec(&summary).unwrap_or_default())
                     );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({
-                            "tool_id": "workbench_page",
-                            "summary": summary,
-                            "sha256": fp,
-                            "observed_at": observed,
-                            "source": "session_workspace",
-                        }),
-                    );
+                    if self
+                        .with_writer(|writer| {
+                            let _ = self.host.trace(
+                                writer,
+                                "tool_result",
+                                &json!({
+                                    "tool_id": "workbench_page",
+                                    "summary": summary,
+                                    "sha256": fp,
+                                    "observed_at": observed,
+                                    "source": "session_workspace",
+                                }),
+                            );
+                        })
+                        .is_none()
+                    {
+                        return Err(ModelError::new(ErrorKind::Cancelled, None));
+                    }
                     round("done", true, Some(&summary));
                     Ok(summary)
                 }
                 Err(denial) => {
                     self.note_failure();
                     let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
+                    let _ = self.with_writer(|writer| {
+                        self.host
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
@@ -7560,8 +8805,10 @@ where
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -7582,25 +8829,46 @@ where
                     "该批次不属于当前对话会话（地图工作台或其他会话的结果不会自动带入当前对话）；如需使用请在本会话重新检索。".to_owned(),
                 );
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
         }
-        let outcome = match ToolDenial::before_read(&call.name, &call.arguments) {
+        let read_args = if is_local_file_tool(&call.name) {
+            &local_file_args
+        } else {
+            &call.arguments
+        };
+        let outcome = match ToolDenial::before_read(&call.name, read_args) {
             Some(denial) => Err(denial),
             None => {
                 let read_context = crate::executor::ReadContext {
                     message_file: self.local.message_file.clone(),
                 };
-                match lock(&self.executor).call_read_with_context(
+                let mut exec_guard = lock(&self.executor);
+                let Some(exec) = exec_guard.as_mut() else {
+                    return Err(ModelError::new(ErrorKind::Cancelled, None));
+                };
+                // Keep blocking built-in read calls outside the SharedRunWriter mutex
+                // so run_cancel timeout takeover stays strictly bounded.
+                match exec.call_read_outcome_with_context_and_tracer(
                     &call.name,
-                    &call.arguments,
-                    &mut writer,
+                    read_args,
                     &read_context,
+                    |kind, payload| {
+                        self.with_writer(|writer| self.host.trace(writer, kind, payload))
+                            .unwrap_or_else(|| {
+                                Err(run::RunError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::BrokenPipe,
+                                    "run writer already sealed",
+                                )))
+                            })
+                    },
                 ) {
-                    Ok(summary) => Ok(summary),
+                    Ok(outcome) => Ok(outcome),
                     Err(ExecutionError::Stalled) => {
                         let stall_summary = json!({
                             "ok": false,
@@ -7611,31 +8879,46 @@ where
                         *lock(&self.failure) = Some("tool_repeated_result");
                         return Err(ModelError::new(ErrorKind::Capability, None));
                     }
-                    Err(error) => Err(ToolDenial::of_execution(
-                        &error,
-                        &call.name,
-                        &call.arguments,
-                    )),
+                    Err(error) => {
+                        if self.truncated.load(Ordering::Acquire)
+                            || tool_cancel.load(Ordering::Acquire)
+                            || self.cancel_flag.load(Ordering::Acquire)
+                            || self.force_sealed.load(Ordering::Acquire)
+                        {
+                            return Err(ModelError::new(ErrorKind::Cancelled, None));
+                        }
+                        Err(ToolDenial::of_execution(
+                            &error,
+                            &call.name,
+                            &call.arguments,
+                        ))
+                    }
                 }
             }
         };
         match outcome {
-            Ok(mut summary) => {
-                if self.truncated.load(Ordering::Acquire) {
+            Ok(mut outcome) => {
+                if self.truncated.load(Ordering::Acquire)
+                    || tool_cancel.load(Ordering::Acquire)
+                    || self.cancel_flag.load(Ordering::Acquire)
+                    || self.force_sealed.load(Ordering::Acquire)
+                {
                     return Err(ModelError::new(ErrorKind::Cancelled, None));
                 }
                 self.reset_failures();
+                let summary = &mut outcome.summary;
                 if let Some(key) = read_cache_key {
                     lock(&self.read_call_cache).insert(key, summary.clone());
                 }
-                self.record_verified_admin_codes(&call.name, &summary);
+                self.record_verified_admin_codes(&call.name, summary);
                 if call.name == "search_progress" {
                     self.host.record_search_batch(
                         &self.session_id,
                         &self.run_id,
                         (self.run_epoch, &self.truncated, self.workspace_generation),
-                        &summary,
-                        &mut writer,
+                        summary,
+                        &self.writer,
+                        &self.force_sealed,
                     );
                     let observed_req_id = summary
                         .get("request_id")
@@ -7643,20 +8926,62 @@ where
                         .or_else(|| call.arguments.get("request_id").and_then(Value::as_str))
                         .map(str::to_owned);
                     if let Some(req_id) = observed_req_id {
-                        lock(&self.circuit_breaker).observe_search_progress(&req_id, &mut summary);
+                        lock(&self.circuit_breaker).observe_search_progress(&req_id, summary);
                     }
                 }
-                round("done", true, Some(&summary));
-                Ok(summary)
+                let card_summary = outcome.local_summary.as_ref().unwrap_or(summary);
+                round("done", true, Some(card_summary));
+                Ok(outcome.summary)
             }
             Err(denial) => {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 Ok(result)
             }
+        }
+    }
+}
+
+fn is_local_file_tool(tool_id: &str) -> bool {
+    matches!(
+        tool_id,
+        "scan_local_directory"
+            | "export_local_table"
+            | "write_local_document"
+            | "export_spatial_vector"
+    )
+}
+
+/// The model sees local paths as placeholders. Resolve only the host-owned
+/// message-directory reference for local file tools; arbitrary placeholder
+/// text remains invalid and is rejected by the normal path sandbox.
+fn resolve_local_file_message_dir(tool_id: &str, args: &mut Value, message_dir: Option<&str>) {
+    if !is_local_file_tool(tool_id) {
+        return;
+    }
+    let Some(message_dir) = message_dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    let Some(object) = args.as_object_mut() else {
+        return;
+    };
+    for field in ["directory", "output_dir"] {
+        let is_reference = object
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| {
+                matches!(
+                    value.trim(),
+                    "[local-reference:message_dir]" | "[local-reference]" | "[local]"
+                )
+            });
+        if is_reference {
+            object.insert(field.to_owned(), Value::String(message_dir.to_owned()));
         }
     }
 }
@@ -8019,8 +9344,9 @@ where
     /// `agent/sessions`, run records under `agent/runs` (W3a layout).
     pub fn open(root: PathBuf, service: S, models: M) -> Result<Arc<Self>, HostError> {
         fs::create_dir_all(root.join("agent").join("sessions"))?;
-        // A run left `running` by a previous process cannot resume: seal it.
-        service.with_store(|store| run::mark_interrupted(&root, store, &now()))??;
+        // A run left `running` by a previous process cannot resume: seal it
+        // and reconcile any open stream events in its session log.
+        service.with_store(|store| run::mark_interrupted(&root, store, &now_run()))??;
         let host = Arc::new(Self {
             root,
             service,
@@ -8033,10 +9359,49 @@ where
             activity: Mutex::new(None),
             max_steps: AtomicUsize::new(8),
             notifier: Mutex::new(None),
+            exported_files: Mutex::new(Vec::new()),
             trace_faults: Mutex::new(Vec::new()),
             workspace_publication: Mutex::new(()),
+            tool_exec_timeout_ms: AtomicU64::new(DEFAULT_TOOL_EXEC_TIMEOUT_MS),
         });
         Ok(host)
+    }
+
+    pub fn set_tool_exec_timeout(&self, timeout: Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.tool_exec_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn service(&self) -> &S {
+        &self.service
+    }
+
+    pub(crate) fn note_exported_file(&self, path: &str) {
+        let Ok(path) = std::fs::canonicalize(path) else {
+            return;
+        };
+        let mut files = lock(&self.exported_files);
+        if !files.contains(&path) {
+            files.push(path);
+        }
+        const MAX_EXPORTED_FILES: usize = 512;
+        if files.len() > MAX_EXPORTED_FILES {
+            files.remove(0);
+        }
+    }
+
+    /// `path` must already be canonical; only exact successful export targets
+    /// are admitted, never their parent directories or arbitrary aliases.
+    pub fn is_exported_file(&self, path: &Path) -> bool {
+        self.exported_files()
+            .iter()
+            .any(|candidate| candidate == path)
+    }
+
+    pub fn exported_files(&self) -> Vec<PathBuf> {
+        lock(&self.exported_files).clone()
     }
 
     pub fn max_steps(&self) -> usize {
@@ -8625,6 +9990,7 @@ where
             for id in ids {
                 if let Some(run) = live.remove(&id) {
                     run.truncated.store(true, Ordering::Release);
+                    run.cancel_flag.store(true, Ordering::Release);
                     run.cancel.cancel();
                     if let Some(p) = run.parked {
                         parked_list.push(p);
@@ -8944,6 +10310,7 @@ where
                         run.cancel_tasks_on_truncate.store(true, Ordering::Release);
                     }
                     run.truncated.store(true, Ordering::Release);
+                    run.cancel_flag.store(true, Ordering::Release);
                     run.cancel.cancel();
                     if let Some(p) = run.parked {
                         parked_list.push(p);
@@ -9128,6 +10495,17 @@ where
             let _ = fs::remove_file(dir.join("resume_checkpoint.json.tmp"));
             let _ = fs::remove_file(dir.join("toolset_state.json"));
             let _ = fs::remove_file(dir.join("toolset_state.json.tmp"));
+            let kept_has_web_activity = kept.iter().any(|event| {
+                event.kind == "tool_round"
+                    && matches!(
+                        event.payload.get("tool_id").and_then(Value::as_str),
+                        Some("web_search" | "web_fetch")
+                    )
+            });
+            if !kept_has_web_activity {
+                let _ = fs::remove_file(dir.join(WEB_TAINT_STATE_FILE));
+                let _ = fs::remove_file(dir.join(WEB_TAINT_STATE_TMP_FILE));
+            }
             let _ = fs::remove_file(dir.join(VERIFIED_ADMIN_CODES_FILE));
             let _ = fs::remove_file(dir.join(VERIFIED_ADMIN_CODES_TMP_FILE));
             let comp_path = dir.join("compaction.json");
@@ -9507,6 +10885,56 @@ where
             .flatten()
             .filter(|state| state.initialized)
             .map(|state| state.working_aoi)
+    }
+
+    /// Load frozen rows only after the current session/run ownership fence.
+    /// The returned values are host-only and are passed to an already-approved
+    /// exporter; they are never accepted from model arguments.
+    fn load_frozen_batch_items(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        arguments: &Value,
+    ) -> Result<Vec<Value>, ExecutionError> {
+        let batch_id = arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !self
+            .session_owned_batches(session_id, Some(run_id))
+            .contains(batch_id)
+        {
+            return Err(ExecutionError::Service(executor::ErrorClass::Permission));
+        }
+        let selected = self.session_batch_selected_item_ids(session_id, batch_id);
+        let checked_item_ids = match selected {
+            Some(item_ids) => item_ids,
+            None => self
+                .service
+                .application_agent_checked_item_ids(batch_id)
+                .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?,
+        };
+        self.service
+            .application_load_agent_batch(batch_id, &checked_item_ids)
+            .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?
+            .ok_or_else(|| ExecutionError::Service(executor::ErrorClass::Business))
+    }
+
+    fn session_batch_selected_item_ids(
+        &self,
+        session_id: &str,
+        batch_id: &str,
+    ) -> Option<Vec<String>> {
+        let _files = lock(&self.files);
+        let state = self
+            .read_workspace_state_unlocked(session_id)
+            .ok()
+            .flatten()?;
+        if state.selected_item_batch_id.as_deref() != Some(batch_id) {
+            return None;
+        }
+        Some(state.selected_item_ids)
     }
 
     fn session_selected_item_ids(&self, session_id: &str) -> Vec<String> {
@@ -10081,6 +11509,80 @@ where
         self.append_event_inner(session_id, Some((run_epoch, truncated)), kind, payload)
     }
 
+    fn seal_open_stream_events_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        run_id: &str,
+        tool_terminal_status: &str,
+        tool_summary_zh: &str,
+    ) {
+        if truncated.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(dir) = self.session_dir(session_id) else {
+            return;
+        };
+        let emitted = {
+            let mut files = lock(&self.files);
+            if truncated.load(Ordering::Acquire)
+                || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+            {
+                return;
+            }
+            let path = dir.join("events.jsonl");
+            let Ok((max_seq, closures)) = run::collect_dangling_stream_closures(
+                &path,
+                run_id,
+                tool_terminal_status,
+                tool_summary_zh,
+                current_now_ms(),
+            ) else {
+                return;
+            };
+            if closures.is_empty() {
+                return;
+            }
+            let prev = files.get(session_id).copied();
+            let (mut seq, epoch) = match prev {
+                Some(state) => (state.last_seq.max(max_seq), state.truncate_epoch),
+                None => (max_seq, 0),
+            };
+            let Ok(mut file) = OpenOptions::new().append(true).open(&path) else {
+                return;
+            };
+            let mut events = Vec::with_capacity(closures.len());
+            for (kind, payload) in closures {
+                seq += 1;
+                let event = StreamEvent { seq, kind, payload };
+                if serde_json::to_writer(&mut file, &event).is_err()
+                    || file.write_all(b"\n").is_err()
+                {
+                    break;
+                }
+                events.push(event);
+            }
+            files.insert(
+                session_id.to_owned(),
+                SessionFileState {
+                    last_seq: seq,
+                    truncate_epoch: epoch,
+                },
+            );
+            events
+        };
+        if self.is_run_stale(session_id, run_epoch, truncated) {
+            return;
+        }
+        for event in emitted {
+            self.notify(AgentHostNotification::StreamEvent {
+                session_id: session_id.to_owned(),
+                event,
+            });
+        }
+    }
+
     /// Events with `seq > cursor`, oldest first, at most one page.
     pub fn read_session_attachment(
         &self,
@@ -10277,11 +11779,15 @@ where
         let mut summary = self.load_session(session_id)?;
         let run_id = self.new_id("run");
         let cancel = CancellationToken::new();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let force_sealed = Arc::new(AtomicBool::new(false));
+        let shared_writer: SharedRunWriter = Arc::new(Mutex::new(None));
         let truncated = Arc::new(AtomicBool::new(false));
         let cancel_tasks_on_truncate = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::new((Mutex::new(0usize), Condvar::new()));
         let run_dir = self.root.join("agent").join("runs").join(&run_id);
         let send_guard = WorkerDoneGuard::acquire(&worker_done, &truncated, &run_dir);
+        let run_epoch = self.current_session_epoch(session_id);
         // Busy check and registration are one critical section, so two
         // concurrent sends cannot both pass the check while a model opens.
         // If the session only has a run parked on an unapproved card, supersede
@@ -10304,7 +11810,11 @@ where
                 Live {
                     session_id: session_id.to_owned(),
                     registered_at_ms: unix_epoch_ms(),
+                    session_epoch: run_epoch,
                     cancel: cancel.clone(),
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    force_sealed: Arc::clone(&force_sealed),
+                    writer: Arc::clone(&shared_writer),
                     truncated: Arc::clone(&truncated),
                     cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
                     worker_done: Arc::clone(&worker_done),
@@ -10314,7 +11824,6 @@ where
             );
             popped
         };
-        let run_epoch = self.current_session_epoch(session_id);
         for parked in superseded {
             self.finalize_superseded_parked(parked, "plan_superseded_by_new_turn");
         }
@@ -10328,6 +11837,10 @@ where
             run_epoch,
             truncated,
             cancel_tasks_on_truncate,
+            cancel_flag,
+            force_sealed,
+            shared_writer,
+            &cancel,
             worker_done,
         ) {
             Ok(state) => {
@@ -10520,6 +12033,122 @@ where
         if fs::write(&tmp, bytes).is_ok() {
             let _ = fs::rename(tmp, dir.join("toolset_state.json"));
         }
+    }
+
+    fn session_dir_has_web_activity_fail_closed(dir: &Path) -> bool {
+        use std::io::BufRead;
+        let path = dir.join("events.jsonl");
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true, // fail closed if retained stream cannot be read
+        };
+        let mut pending_web_calls = std::collections::HashSet::<(String, String)>::new();
+        for line in std::io::BufReader::new(file).lines() {
+            let Ok(line) = line else {
+                return true;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<StreamEvent>(trimmed) else {
+                return true; // fail closed on unreadable/corrupted event record
+            };
+            if event.kind != "tool_round" {
+                continue;
+            }
+            let tool_id = event
+                .payload
+                .get("tool_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !matches!(tool_id, "web_search" | "web_fetch") {
+                continue;
+            }
+            let run_id = event
+                .payload
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let call_id = event
+                .payload
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let status = event
+                .payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let explicit_no_contact = event
+                .payload
+                .get("remote_contacted")
+                .and_then(Value::as_bool)
+                == Some(false);
+            if status == "running" {
+                pending_web_calls.insert((run_id, call_id));
+            } else if status == "failed" && explicit_no_contact {
+                pending_web_calls.remove(&(run_id, call_id));
+            } else {
+                // Any completed or contacted web exposure is strictly irreversible.
+                return true;
+            }
+        }
+        !pending_web_calls.is_empty()
+    }
+
+    fn load_session_web_taint(&self, session_id: &str) -> bool {
+        let Ok(dir) = self.session_dir(session_id) else {
+            return true;
+        };
+        let _files = lock(&self.files);
+        let path = dir.join(WEB_TAINT_STATE_FILE);
+        match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<SessionWebTaintState>(&bytes) {
+                Ok(state) if state.web_tainted => true,
+                Ok(_) => Self::session_dir_has_web_activity_fail_closed(&dir),
+                Err(_) => true, // corrupted taint file -> fail closed
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Self::session_dir_has_web_activity_fail_closed(&dir)
+            }
+            Err(_) => true, // unreadable taint file -> fail closed
+        }
+    }
+
+    fn save_session_web_taint_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        tainted: bool,
+    ) -> Result<(), String> {
+        if truncated.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let dir = self
+            .session_dir(session_id)
+            .map_err(|_| "WEB_TAINT_PERSIST_FAILED: session directory unavailable".to_owned())?;
+        let state = SessionWebTaintState {
+            web_tainted: tainted,
+        };
+        let bytes = serde_json::to_vec(&state)
+            .map_err(|e| format!("WEB_TAINT_PERSIST_FAILED: serialize error: {e}"))?;
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+        {
+            return Ok(());
+        }
+        let tmp = dir.join(WEB_TAINT_STATE_TMP_FILE);
+        fs::write(&tmp, bytes)
+            .map_err(|e| format!("WEB_TAINT_PERSIST_FAILED: write failed: {e}"))?;
+        fs::rename(&tmp, dir.join(WEB_TAINT_STATE_FILE))
+            .map_err(|e| format!("WEB_TAINT_PERSIST_FAILED: rename failed: {e}"))?;
+        Ok(())
     }
 
     fn load_session_verified_admin_codes(&self, session_id: &str) -> LoadedAdminVerification {
@@ -10917,10 +12546,14 @@ where
         run_epoch: u64,
         truncated: Arc<AtomicBool>,
         cancel_tasks_on_truncate: Arc<AtomicBool>,
+        cancel_flag: Arc<AtomicBool>,
+        force_sealed: Arc<AtomicBool>,
+        shared_writer: SharedRunWriter,
+        cancel: &CancellationToken,
         worker_done: Arc<(Mutex<usize>, Condvar)>,
     ) -> Result<RunState<S>, HostError> {
         let session_id = summary.session_id.clone();
-        if self.is_run_stale(&session_id, run_epoch, &truncated) {
+        if self.is_run_stale(&session_id, run_epoch, &truncated) || cancel.is_cancelled() {
             return Err(HostError::NotFound);
         }
         let run_dir = self.root.join("agent").join("runs").join(run_id);
@@ -10968,7 +12601,10 @@ where
             casual_fast_path,
             has_images,
         )?;
-        if self.is_run_stale(&session_id, run_epoch, &truncated) {
+        if self.is_run_stale(&session_id, run_epoch, &truncated)
+            || cancel.is_cancelled()
+            || cancel_flag.load(Ordering::Acquire)
+        {
             return Err(HostError::NotFound);
         }
         let active_toolsets = if casual_fast_path {
@@ -10994,7 +12630,7 @@ where
             session_id: session_id.clone(),
             origin: "in_app".into(),
             client_label: None,
-            started_at: now(),
+            started_at: now_run(),
             ended_at: None,
             status: "running".into(),
             model_route: Some(opened.route.clone()),
@@ -11045,7 +12681,7 @@ where
             }
             ctx_aoi.clone()
         });
-        let mut writer = self.service.with_store(|store| {
+        let run_writer = self.service.with_store(|store| {
             if self.session_gone(&session_id)
                 || self.is_run_stale(&session_id, run_epoch, &truncated)
             {
@@ -11053,6 +12689,13 @@ where
             }
             Ok(RunWriter::start(&self.root, store, &row)?)
         })??;
+        {
+            let mut guard = lock(&shared_writer);
+            if force_sealed.load(Ordering::Acquire) {
+                return Err(HostError::NotFound);
+            }
+            *guard = Some(run_writer);
+        }
         let prepared = (|| -> Result<(Checkpoint, usize, Option<Message>), HostError> {
             // The trace keeps sizes, not user prose that may embed local paths;
             // a directory taken from the message is named by its salted hash.
@@ -11078,7 +12721,10 @@ where
                 request["fast_path"] = json!("casual_greeting");
                 request["tool_count"] = json!(0);
             }
-            writer.append("request", &request)?;
+            Self::with_shared_writer(&shared_writer, &force_sealed, |w| {
+                w.append("request", &request)
+            })
+            .ok_or(HostError::NotFound)??;
             // Re-read under the files lock: a mode set while the model opened
             // must not be overwritten by the summary loaded before.
             {
@@ -11420,14 +13066,21 @@ where
                         .service
                         .with_store(|store| store.delete_agent_run(run_id));
                 } else {
-                    let _ = self
-                        .service
-                        .with_store(|store| writer.finish(store, run_id, "failed", &now(), 0));
+                    let mut guard = lock(&shared_writer);
+                    if !force_sealed.load(Ordering::Acquire) {
+                        if let Some(writer) = guard.take() {
+                            force_sealed.store(true, Ordering::Release);
+                            let _ = self.service.with_store(|store| {
+                                writer.finish(store, run_id, "failed", &now_run(), 0)
+                            });
+                        }
+                    }
                 }
                 return Err(error);
             }
         };
         let admin_verification = self.load_session_verified_admin_codes(&session_id);
+        let web_tainted = self.load_session_web_taint(&session_id);
         let workspace_generation = self.session_workspace_generation(&session_id);
         Ok(RunState {
             run_id: run_id.to_owned(),
@@ -11435,7 +13088,7 @@ where
             route: opened.route,
             model: opened.model,
             executor: Executor::new(HostPort::new_isolated(self.service.clone())),
-            writer,
+            writer: shared_writer,
             checkpoint,
             turn_start_msg_index,
             initial_user_msg,
@@ -11455,11 +13108,15 @@ where
             pending_admin_candidates: admin_verification.pending,
             pending_admin_overflow: admin_verification.pending_overflow,
             goal_manifest: None,
+            web_tainted,
+            source_ledger: crate::web::SourceLedger::new(),
             casual_fast_path,
             session_epoch: run_epoch,
             workspace_generation,
             truncated,
             cancel_tasks_on_truncate,
+            cancel_flag,
+            force_sealed,
             worker_done,
             run_dir,
         })
@@ -11475,6 +13132,91 @@ where
             thinking_ms: Option<u64>,
             thinking_started: bool,
             thinking_ended: bool,
+        }
+
+        struct RunFinalizeGuard<S, M>
+        where
+            S: UnifiedApplication + StoreAccess + Clone + Sync + 'static,
+            M: ModelSource + 'static,
+        {
+            host: Arc<AgentHost<S, M>>,
+            session_id: String,
+            run_id: String,
+            session_epoch: u64,
+            truncated: Arc<AtomicBool>,
+            buffer: Arc<Mutex<StepStreamBuf>>,
+            current_step: Arc<AtomicU64>,
+            cancel: CancellationToken,
+            cancel_flag: Arc<AtomicBool>,
+            force_sealed: Arc<AtomicBool>,
+            finalized: Arc<AtomicBool>,
+        }
+
+        impl<S, M> Drop for RunFinalizeGuard<S, M>
+        where
+            S: UnifiedApplication + StoreAccess + Clone + Sync + 'static,
+            M: ModelSource + 'static,
+        {
+            fn drop(&mut self) {
+                if self.truncated.load(Ordering::Acquire)
+                    || self.force_sealed.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                {
+                    let mut buf = lock(&self.buffer);
+                    if buf.thinking_started && !buf.thinking_ended {
+                        let step_idx = buf
+                            .step
+                            .unwrap_or_else(|| self.current_step.load(Ordering::Relaxed));
+                        let clean = history::outbound_text(&buf.thinking);
+                        let thinking_ms = buf
+                            .thinking_ms
+                            .or_else(|| {
+                                buf.started_at_ms
+                                    .map(|s| current_now_ms().saturating_sub(s))
+                            })
+                            .or(Some(0));
+                        let _ = self.host.append_event_for_run(
+                            &self.session_id,
+                            self.session_epoch,
+                            &self.truncated,
+                            "thinking",
+                            json!({
+                                "run_id": self.run_id,
+                                "step_index": step_idx,
+                                "status": "done",
+                                "text": clean,
+                                "started_at_ms": buf.started_at_ms,
+                                "thinking_ms": thinking_ms,
+                            }),
+                        );
+                        buf.thinking_ended = true;
+                    }
+                }
+                if !self.finalized.swap(true, Ordering::AcqRel) {
+                    let cancelled =
+                        self.cancel.is_cancelled() || self.cancel_flag.load(Ordering::Acquire);
+                    let tool_status = if cancelled {
+                        "cancelled"
+                    } else {
+                        "interrupted"
+                    };
+                    let tool_summary = if cancelled {
+                        "工具执行已取消"
+                    } else {
+                        "工具执行已中断"
+                    };
+                    self.host.seal_open_stream_events_for_run(
+                        &self.session_id,
+                        self.session_epoch,
+                        &self.truncated,
+                        &self.run_id,
+                        tool_status,
+                        tool_summary,
+                    );
+                }
+            }
         }
 
         let RunState {
@@ -11497,58 +13239,90 @@ where
             pending_admin_candidates,
             pending_admin_overflow,
             goal_manifest,
+            web_tainted,
+            source_ledger,
             casual_fast_path,
             session_epoch,
             workspace_generation,
             truncated,
             cancel_tasks_on_truncate,
+            cancel_flag,
+            force_sealed,
             worker_done,
             run_dir,
         } = state;
         let _drive_guard = WorkerDoneGuard::acquire(&worker_done, &truncated, &run_dir);
+        let current_step = Arc::new(AtomicU64::new(checkpoint.steps as u64));
+        let buffer = Arc::new(Mutex::new(StepStreamBuf::default()));
+        let finalize_finalized = Arc::new(AtomicBool::new(false));
+        let _finalize_guard = RunFinalizeGuard {
+            host: Arc::clone(self),
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            session_epoch,
+            truncated: Arc::clone(&truncated),
+            buffer: Arc::clone(&buffer),
+            current_step: Arc::clone(&current_step),
+            cancel: cancel.clone(),
+            cancel_flag: Arc::clone(&cancel_flag),
+            force_sealed: Arc::clone(&force_sealed),
+            finalized: Arc::clone(&finalize_finalized),
+        };
         if self.is_run_stale(&session_id, session_epoch, &truncated) {
+            finalize_finalized.store(true, Ordering::Release);
             return;
         }
         let max_steps = self.max_steps();
         let initial_steps = checkpoint.steps as u64;
         let active_toolsets = Arc::new(Mutex::new(active_toolsets));
         let step_calls = AtomicU64::new(initial_steps);
-        let current_step = Arc::new(AtomicU64::new(initial_steps));
         let dispatcher = TurnDispatcher {
-            host: &**self,
-            run_id: run_id.clone(),
-            session_id: session_id.clone(),
-            run_epoch: session_epoch,
-            workspace_generation,
-            truncated: Arc::clone(&truncated),
-            cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
-            route: route.clone(),
-            executor: Mutex::new(executor),
-            writer: Mutex::new(writer),
-            proposed: Mutex::new(None),
-            pending_question: Mutex::new(None),
-            local,
-            failure: Mutex::new(None),
-            circuit_breaker: Mutex::new(circuit_breaker),
-            consecutive_failures: AtomicU64::new(u64::from(consecutive_failures)),
-            force_wrap_up: std::sync::atomic::AtomicBool::new(consecutive_failures >= 3),
-            wrap_up_violations: AtomicU64::new(0),
-            current_step: Arc::clone(&current_step),
-            max_steps,
-            verified_admin_codes: Mutex::new(verified_admin_codes),
-            verified_admin_names: Mutex::new(verified_admin_names),
-            pending_admin_candidates: Mutex::new(pending_admin_candidates),
-            pending_admin_overflow: Mutex::new(pending_admin_overflow),
-            goal_manifest: Mutex::new(goal_manifest),
-            read_call_cache: Mutex::new(HashMap::new()),
-            active_toolsets: Arc::clone(&active_toolsets),
-            pending_vision_messages: Mutex::new(Vec::new()),
-            casual_fast_path,
+            inner: Arc::new(TurnDispatcherInner {
+                host: Arc::clone(self),
+                run_id: run_id.clone(),
+                session_id: session_id.clone(),
+                run_epoch: session_epoch,
+                workspace_generation,
+                truncated: Arc::clone(&truncated),
+                cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
+                cancel_flag: Arc::clone(&cancel_flag),
+                force_sealed: Arc::clone(&force_sealed),
+                route: route.clone(),
+                executor: Mutex::new(Some(executor)),
+                writer: Arc::clone(&writer),
+                proposed: Mutex::new(None),
+                pending_question: Mutex::new(None),
+                local,
+                failure: Mutex::new(None),
+                circuit_breaker: Mutex::new(circuit_breaker),
+                consecutive_failures: AtomicU64::new(u64::from(consecutive_failures)),
+                force_wrap_up: std::sync::atomic::AtomicBool::new(consecutive_failures >= 3),
+                wrap_up_violations: AtomicU64::new(0),
+                current_step: Arc::clone(&current_step),
+                max_steps,
+                verified_admin_codes: Mutex::new(verified_admin_codes),
+                verified_admin_names: Mutex::new(verified_admin_names),
+                pending_admin_candidates: Mutex::new(pending_admin_candidates),
+                pending_admin_overflow: Mutex::new(pending_admin_overflow),
+                goal_manifest: Mutex::new(goal_manifest),
+                read_call_cache: Mutex::new(HashMap::new()),
+                active_toolsets: Arc::clone(&active_toolsets),
+                pending_vision_messages: Mutex::new(Vec::new()),
+                web_tainted: std::sync::atomic::AtomicBool::new(web_tainted),
+                source_ledger: Mutex::new(source_ledger),
+                casual_fast_path,
+            }),
         };
-        let buffer = Mutex::new(StepStreamBuf::default());
         let close_open_thinking = |buf: &mut StepStreamBuf, step_idx: u64| {
             if buf.thinking_started && !buf.thinking_ended {
                 let clean = history::outbound_text(&buf.thinking);
+                let thinking_ms = buf
+                    .thinking_ms
+                    .or_else(|| {
+                        buf.started_at_ms
+                            .map(|s| current_now_ms().saturating_sub(s))
+                    })
+                    .or(Some(0));
                 let _ = self.append_event_for_run(
                     &session_id,
                     session_epoch,
@@ -11560,7 +13334,7 @@ where
                         "status": "done",
                         "text": clean,
                         "started_at_ms": buf.started_at_ms,
-                        "thinking_ms": buf.thinking_ms,
+                        "thinking_ms": thinking_ms,
                     }),
                 );
                 buf.thinking_ended = true;
@@ -11591,12 +13365,19 @@ where
             buf.text.clear();
         };
         let flush = |buffer: &Mutex<StepStreamBuf>| {
-            if self.is_run_stale(&session_id, session_epoch, &truncated) {
+            if self.is_run_stale(&session_id, session_epoch, &truncated)
+                || force_sealed.load(Ordering::Acquire)
+            {
                 return;
             }
             let mut buf = std::mem::take(&mut *lock(buffer));
-            let step_idx = current_step.load(Ordering::Relaxed);
-            if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
+            let step_idx = buf
+                .step
+                .unwrap_or_else(|| current_step.load(Ordering::Relaxed));
+            if let Some(prev_step) = buf
+                .step
+                .filter(|&s| s != current_step.load(Ordering::Relaxed))
+            {
                 close_open_thinking(&mut buf, prev_step);
                 buf.text.clear();
                 return;
@@ -11618,13 +13399,13 @@ where
         let outcome = block_on(AgentLoop { max_steps }.run(
             &RecordingModel {
                 model: &*model,
-                writer: &dispatcher.writer,
+                writer: &dispatcher.inner.writer,
                 refused: &refused,
                 blocked: &blocked,
                 step_calls: &step_calls,
                 current_step: &current_step,
                 max_steps,
-                force_wrap_up: &dispatcher.force_wrap_up,
+                force_wrap_up: &dispatcher.inner.force_wrap_up,
                 active_toolsets: &active_toolsets,
             },
             &dispatcher,
@@ -11632,7 +13413,7 @@ where
             checkpoint,
             &cancel,
             |event| {
-                if truncated.load(Ordering::Acquire) {
+                if truncated.load(Ordering::Acquire) || force_sealed.load(Ordering::Acquire) {
                     return;
                 }
                 let step_idx = current_step.load(Ordering::Relaxed);
@@ -11712,12 +13493,17 @@ where
                         );
                     }
                     ModelEvent::ThinkingEnd { duration_ms } => {
-                        let (clean, started_at_ms) = {
+                        let (clean, started_at_ms, pinned_step) = {
                             let mut buf = lock(&buffer);
-                            buf.step = Some(step_idx);
+                            let pinned = buf.step.unwrap_or(step_idx);
+                            buf.step = Some(pinned);
                             buf.thinking_ms = Some(duration_ms);
                             buf.thinking_ended = true;
-                            (history::outbound_text(&buf.thinking), buf.started_at_ms)
+                            (
+                                history::outbound_text(&buf.thinking),
+                                buf.started_at_ms,
+                                pinned,
+                            )
                         };
                         let _ = self.append_event_for_run(
                             &session_id,
@@ -11726,7 +13512,7 @@ where
                             "thinking",
                             json!({
                                 "run_id": run_id,
-                                "step_index": step_idx,
+                                "step_index": pinned_step,
                                 "status": "done",
                                 "text": clean,
                                 "started_at_ms": started_at_ms,
@@ -11740,7 +13526,7 @@ where
                             AgentHostNotification::LiveDelta {
                                 session_id: session_id.clone(),
                                 run_id: run_id.clone(),
-                                step_index: step_idx,
+                                step_index: pinned_step,
                                 kind: "thinking_end".into(),
                                 delta: String::new(),
                                 started_at_ms,
@@ -11782,51 +13568,32 @@ where
                 }
             },
         ));
-        let TurnDispatcher {
-            executor,
-            writer,
-            proposed,
-            pending_question,
-            local,
-            failure,
-            circuit_breaker,
-            consecutive_failures,
-            verified_admin_codes,
-            verified_admin_names,
-            pending_admin_candidates,
-            pending_admin_overflow,
-            goal_manifest,
-            ..
-        } = dispatcher;
-        let executor = executor.into_inner().unwrap_or_else(|e| e.into_inner());
-        let writer = writer.into_inner().unwrap_or_else(|e| e.into_inner());
-        let proposed = proposed.into_inner().unwrap_or_else(|e| e.into_inner());
-        let pending_question = pending_question
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let circuit_breaker = circuit_breaker
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let verified_admin_codes = verified_admin_codes
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let verified_admin_names = verified_admin_names
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let pending_admin_candidates = pending_admin_candidates
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let pending_admin_overflow = pending_admin_overflow
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let goal_manifest = goal_manifest
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
+        let inner = &dispatcher.inner;
+        let executor = lock(&inner.executor).take();
+        let proposed = lock(&inner.proposed).take();
+        let pending_question = lock(&inner.pending_question).take();
+        let local = inner.local.clone();
+        let failure = lock(&inner.failure).take();
+        let circuit_breaker = std::mem::take(&mut *lock(&inner.circuit_breaker));
+        let verified_admin_codes = std::mem::take(&mut *lock(&inner.verified_admin_codes));
+        let verified_admin_names = std::mem::take(&mut *lock(&inner.verified_admin_names));
+        let pending_admin_candidates = std::mem::take(&mut *lock(&inner.pending_admin_candidates));
+        let pending_admin_overflow = *lock(&inner.pending_admin_overflow);
+        let goal_manifest = lock(&inner.goal_manifest).take();
+        let web_tainted = inner.web_tainted.load(Ordering::Acquire);
+        let source_ledger = std::mem::take(&mut *lock(&inner.source_ledger));
         let consecutive_failures =
-            u8::try_from(consecutive_failures.load(Ordering::Relaxed)).unwrap_or(u8::MAX);
+            u8::try_from(inner.consecutive_failures.load(Ordering::Relaxed)).unwrap_or(u8::MAX);
         let resume_user_text = local.user_text.clone();
         let resume_prev = local.resumed_from.clone();
         let persisted_toolsets = lock(&active_toolsets).clone();
+        if force_sealed.load(Ordering::Acquire) {
+            finalize_finalized.store(true, Ordering::Release);
+            return;
+        }
+        let Some(executor) = executor else {
+            return;
+        };
         let rebuild = |checkpoint: Checkpoint, executor, writer| RunState {
             run_id: run_id.clone(),
             session_id: session_id.clone(),
@@ -11847,23 +13614,40 @@ where
             pending_admin_candidates,
             pending_admin_overflow,
             goal_manifest,
+            web_tainted,
+            source_ledger,
             casual_fast_path,
             session_epoch,
             workspace_generation,
             truncated: Arc::clone(&truncated),
             cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
+            cancel_flag: Arc::clone(&cancel_flag),
+            force_sealed: Arc::clone(&force_sealed),
             worker_done: Arc::clone(&worker_done),
             run_dir: run_dir.clone(),
         };
         match outcome {
             Ok(result) => {
                 if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                    finalize_finalized.store(true, Ordering::Release);
                     return;
                 }
                 {
                     let mut buf = lock(&buffer);
-                    close_open_thinking(&mut buf, current_step.load(Ordering::Relaxed));
+                    let pinned = buf
+                        .step
+                        .unwrap_or_else(|| current_step.load(Ordering::Relaxed));
+                    close_open_thinking(&mut buf, pinned);
                 }
+                self.seal_open_stream_events_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    &run_id,
+                    "done",
+                    "工具执行已完成",
+                );
+                finalize_finalized.store(true, Ordering::Release);
                 let state = rebuild(result.checkpoint, executor, writer);
                 if let Err(error) = self.conclude(
                     state,
@@ -11887,6 +13671,7 @@ where
             }
             Err(error) => {
                 if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                    finalize_finalized.store(true, Ordering::Release);
                     if let Some(Proposal { plan_id, .. }) = proposed {
                         let _ = self
                             .service
@@ -11898,13 +13683,19 @@ where
                 let diagnostic_summary = error.sanitized_summary_zh();
                 match (proposed, pending_question, error.checkpoint) {
                     (Some(proposal), _, Some(checkpoint))
-                        if !cancel.is_cancelled() && !truncated.load(Ordering::Acquire) =>
+                        if !cancel.is_cancelled()
+                            && !cancel_flag.load(Ordering::Acquire)
+                            && !truncated.load(Ordering::Acquire) =>
                     {
+                        finalize_finalized.store(true, Ordering::Release);
                         self.gate(rebuild(*checkpoint, executor, writer), proposal);
                     }
                     (_, Some(pq), Some(checkpoint))
-                        if !cancel.is_cancelled() && !truncated.load(Ordering::Acquire) =>
+                        if !cancel.is_cancelled()
+                            && !cancel_flag.load(Ordering::Acquire)
+                            && !truncated.load(Ordering::Acquire) =>
                     {
+                        finalize_finalized.store(true, Ordering::Release);
                         self.park_question(rebuild(*checkpoint, executor, writer), pq);
                     }
                     (proposed, _pending_question, checkpoint) => {
@@ -11914,9 +13705,23 @@ where
                                 .with_store(|store| store.expire_agent_plan(&plan_id));
                         }
                         if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                            finalize_finalized.store(true, Ordering::Release);
                             return;
                         }
-                        let cancelled = cancel.is_cancelled() || error.kind == ErrorKind::Cancelled;
+                        let cancelled = cancel.is_cancelled()
+                            || cancel_flag.load(Ordering::Acquire)
+                            || error.kind == ErrorKind::Cancelled;
+                        let tool_status = if cancelled {
+                            "cancelled"
+                        } else {
+                            "interrupted"
+                        };
+                        let tool_summary = if cancelled {
+                            "工具执行已取消"
+                        } else {
+                            "工具执行已中断"
+                        };
+                        finalize_finalized.store(true, Ordering::Release);
                         let completed_steps_list = checkpoint
                             .as_ref()
                             .and_then(|cp| cp.messages.get(turn_start_msg_index..))
@@ -11927,7 +13732,6 @@ where
                             .map_or(0, |cp| cp.tool_results.len())
                             .max(completed_steps_list.len());
                         let refused = refused.into_inner().unwrap_or_else(|e| e.into_inner());
-                        let failure = failure.into_inner().unwrap_or_else(|e| e.into_inner());
                         let code = if cancelled {
                             "cancelled".to_owned()
                         } else if let Some(code) = refused.or(failure) {
@@ -12012,8 +13816,21 @@ where
                         } else {
                             format!("[上一轮未完成] 错误 {code}")
                         };
-                        let _ =
-                            self.seal(state, status, Some(&closing), code != "outbound_blocked");
+                        let sealed_by_us = matches!(
+                            self.seal(state, status, Some(&closing), code != "outbound_blocked"),
+                            Ok(true)
+                        );
+                        if !sealed_by_us {
+                            return;
+                        }
+                        self.seal_open_stream_events_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            &run_id,
+                            tool_status,
+                            tool_summary,
+                        );
                         let mut payload =
                             json!({"run_id":run_id,"code":code,"status":status,"plan_id":null});
                         let message = if let Some(host_msg) = host_error_zh(&code) {
@@ -12052,15 +13869,27 @@ where
         }
     }
 
+    fn with_shared_writer<R>(
+        writer: &SharedRunWriter,
+        force_sealed: &AtomicBool,
+        f: impl FnOnce(&mut RunWriter) -> R,
+    ) -> Option<R> {
+        let mut guard = lock(writer);
+        if force_sealed.load(Ordering::Acquire) {
+            return None;
+        }
+        guard.as_mut().map(f)
+    }
+
     fn seal(
         &self,
         state: RunState<S>,
         status: &str,
         closing_assistant: Option<&str>,
         persist_transcript: bool,
-    ) -> Result<(), HostError> {
+    ) -> Result<bool, HostError> {
         if self.is_run_stale(&state.session_id, state.session_epoch, &state.truncated) {
-            return Ok(());
+            return Ok(false);
         }
         self.seal_untruncated(state, status, closing_assistant, persist_transcript)
     }
@@ -12071,9 +13900,18 @@ where
         status: &str,
         closing_assistant: Option<&str>,
         persist_transcript: bool,
-    ) -> Result<(), HostError> {
+    ) -> Result<bool, HostError> {
         let run_id = state.run_id.clone();
         let session_id = state.session_id.clone();
+        let mut writer_guard = lock(&state.writer);
+        if state.force_sealed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Some(run_writer) = writer_guard.take() else {
+            return Ok(false);
+        };
+        state.force_sealed.store(true, Ordering::Release);
+        lock(&self.live).remove(&run_id);
         if persist_transcript {
             self.persist_turn_messages(
                 &run_id,
@@ -12083,13 +13921,13 @@ where
                 closing_assistant,
             );
         }
-        lock(&self.live).remove(&run_id);
         let sealed = self
             .service
-            .with_store(|store| state.writer.finish(store, &run_id, status, &now(), 0));
+            .with_store(|store| run_writer.finish(store, &run_id, status, &now_run(), 0));
+        drop(writer_guard);
         self.announce_activity(&[session_id.as_str()]);
         sealed??;
-        Ok(())
+        Ok(true)
     }
 
     fn spawn_guarded_worker<F>(
@@ -12123,19 +13961,41 @@ where
         session_epoch: u64,
         truncated: &Arc<AtomicBool>,
     ) {
-        lock(&self.live).remove(run_id);
+        let live_handles = lock(&self.live)
+            .get(run_id)
+            .map(|entry| (Arc::clone(&entry.force_sealed), Arc::clone(&entry.writer)));
+        if let Some((force_sealed, writer)) = live_handles {
+            let mut writer_guard = lock(&writer);
+            if force_sealed.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = writer_guard.take();
+            force_sealed.store(true, Ordering::Release);
+            lock(&self.live).remove(run_id);
+            drop(writer_guard);
+        } else if lock(&self.live).remove(run_id).is_none() {
+            return;
+        }
         let zero_sha = "0".repeat(64);
         let _ = self.service.with_store(|store| {
             store.finish_agent_run(
                 run_id,
                 "failed",
-                &now(),
+                &now_run(),
                 0,
                 &zero_sha,
                 AgentRunFlags::default(),
             )
         });
         if !self.is_run_stale(session_id, session_epoch, truncated) {
+            self.seal_open_stream_events_for_run(
+                session_id,
+                session_epoch,
+                truncated,
+                run_id,
+                "failed",
+                "工具执行异常中止",
+            );
             let msg = host_error_zh("tool_execution_panicked")
                 .unwrap_or("工具执行过程中出现内部异常，本次运行已安全停止，请重试。");
             let _ = self.append_event_for_run(
@@ -12219,10 +14079,20 @@ where
             let refuse = |reason| PlanRefusal::new(HostError::Invalid, reason).at(index, tool_id);
             let is_ext_gis = permission::is_plannable_extension_side_effect_tool(tool_id);
             let (tool_confirmation, tool_description) = if is_ext_gis {
+                if tool_id.starts_with("mcp__")
+                    && !self
+                        .service
+                        .application_extension_tools()
+                        .iter()
+                        .any(|t| t.name == tool_id)
+                {
+                    return Err(refuse("tool_forbidden"));
+                }
                 let desc = match tool_id {
                     "gis_external_execute" => "受控外部 GIS 工具链执行",
                     "geo_vector_prepare" => "影像语义矢量准备与切片预览",
                     "geo_vector_vectorize" => "影像标注矢量化与成图导出",
+                    _ if tool_id.starts_with("mcp__") => "外部 MCP 工具执行",
                     _ => "本地 GIS 栅格/矢量处理",
                 };
                 ("plan_confirm".to_owned(), desc.to_owned())
@@ -12414,8 +14284,9 @@ where
             let mut step_input_sha256: Option<String> = None;
             let mut step_host_annotations: Option<serde_json::Map<String, Value>> = None;
             if is_ext_gis {
-                if local_execution_has_unverified_output_override(&input)
-                    || geo_vector_has_unverified_dir_override(tool_id, &input)
+                if !tool_id.starts_with("mcp__")
+                    && (local_execution_has_unverified_output_override(&input)
+                        || geo_vector_has_unverified_dir_override(tool_id, &input))
                 {
                     return Err(refuse("input_invalid")
                         .detail("unverified local output override keys are forbidden"));
@@ -12470,7 +14341,19 @@ where
                     .map_err(|_| refuse("input_invalid").detail("extension input digest error"))?;
                 step_input_sha256 = Some(sha);
             } else if tool_id != "search_start" && tool_id != "working_aoi_set" {
-                if let Some(problem) = host::input_problem(tool_id, &input) {
+                let mut validation_input = input.clone();
+                if is_local_file_tool(tool_id) {
+                    resolve_local_file_message_dir(
+                        tool_id,
+                        &mut input,
+                        local.message_dir.as_deref(),
+                    );
+                    validation_input = input.clone();
+                    if let Some(object) = validation_input.as_object_mut() {
+                        object.remove("event_id");
+                    }
+                }
+                if let Some(problem) = host::input_problem(tool_id, &validation_input) {
                     return Err(refuse("input_invalid").detail(problem));
                 }
             }
@@ -12885,9 +14768,12 @@ where
         run_id: &str,
         (run_epoch, truncated, expected_generation): (u64, &AtomicBool, u64),
         summary: &Value,
-        writer: &mut RunWriter,
+        writer: &SharedRunWriter,
+        force_sealed: &AtomicBool,
     ) {
-        if self.is_run_stale(session_id, run_epoch, truncated) {
+        if self.is_run_stale(session_id, run_epoch, truncated)
+            || force_sealed.load(Ordering::Acquire)
+        {
             return;
         }
         let finished = summary.get("stage").and_then(Value::as_str) == Some("done");
@@ -12908,7 +14794,9 @@ where
             return;
         }
         if let Ok(Some(batch)) = self.service.application_search_batch(request) {
-            if self.is_run_stale(session_id, run_epoch, truncated) {
+            if self.is_run_stale(session_id, run_epoch, truncated)
+                || force_sealed.load(Ordering::Acquire)
+            {
                 return;
             }
             let header = self
@@ -12953,11 +14841,17 @@ where
                 ) else {
                     return;
                 };
-                let _ = self.trace(
-                    writer,
-                    "search_batch",
-                    &json!({"request_id": request, "batch_id": batch}),
-                );
+                if Self::with_shared_writer(writer, force_sealed, |w| {
+                    let _ = self.trace(
+                        w,
+                        "search_batch",
+                        &json!({"request_id": request, "batch_id": batch}),
+                    );
+                })
+                .is_none()
+                {
+                    return;
+                }
                 let _ = self.append_event_for_run(
                     session_id,
                     run_epoch,
@@ -13034,7 +14928,7 @@ where
     /// moment decides whether the plan waits for the desktop card or is
     /// approved by the mode. Tier 0 never reaches here; the forbidden tier is
     /// refused when the plan is proposed.
-    fn gate(self: &Arc<Self>, mut state: RunState<S>, proposal: Proposal) {
+    fn gate(self: &Arc<Self>, state: RunState<S>, proposal: Proposal) {
         let session_id = state.session_id.clone();
         let run_id = state.run_id.clone();
         let session_epoch = state.session_epoch;
@@ -13046,11 +14940,12 @@ where
             return;
         }
         let mode = self.effective_mode(&session_id);
-        let verdict = permission::decide_with_cap(
+        let verdict = permission::decide_with_cap_and_taint(
             mode,
             proposal.tier,
             &proposal.steps,
             proposal.estimated_bytes,
+            state.web_tainted,
         );
         let reasons = match &verdict {
             Verdict::Card { reasons } => reasons.clone(),
@@ -13059,14 +14954,15 @@ where
         let auto = verdict == Verdict::Auto && state.origin == "in_app";
         // An approval by mode the run record cannot show is not given: the
         // plan waits for the card instead.
-        let recorded = self
-            .trace(
-                &mut state.writer,
+        let recorded = Self::with_shared_writer(&state.writer, &state.force_sealed, |writer| {
+            self.trace(
+                writer,
                 "permission",
                 &json!({"plan_id": proposal.plan_id, "mode": mode,
                     "verdict": if auto { "auto_by_mode" } else { "card" }, "card_reasons": reasons}),
             )
-            .is_ok();
+        })
+        .is_some_and(|res| res.is_ok());
         let auto = auto && recorded;
         let parked = Parked {
             state,
@@ -13091,14 +14987,49 @@ where
             }
             return;
         }
-        let shown = match lock(&self.live).get_mut(&run_id) {
-            Some(entry)
-                if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
-            {
-                entry.parked = Some(parked);
-                true
+        let shown = {
+            let mut parked_slot = Some(parked);
+            let ok = match lock(&self.live).get_mut(&run_id) {
+                Some(entry)
+                    if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
+                {
+                    entry.parked = parked_slot.take();
+                    true
+                }
+                _ => false,
+            };
+            if let Some(unparked) = parked_slot {
+                let plan_id = match &unparked.kind {
+                    ParkedKind::Plan { plan_id } => Some(plan_id.clone()),
+                    ParkedKind::Question { .. } => None,
+                };
+                if let Some(ref pid) = plan_id {
+                    let _ = self
+                        .service
+                        .with_store(|store| store.expire_agent_plan(pid));
+                }
+                if matches!(
+                    self.seal(unparked.state, "cancelled", Some("[上一轮已取消]"), true),
+                    Ok(true)
+                ) {
+                    self.seal_open_stream_events_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        &run_id,
+                        "cancelled",
+                        "工具执行已取消",
+                    );
+                    let _ = self.append_event_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        "error",
+                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
+                    );
+                }
             }
-            _ => false,
+            ok
         };
         if shown {
             let approval = approval_view("manual", mode, &reasons);
@@ -13126,21 +15057,47 @@ where
             question_id,
             payload,
         } = pending;
-        let shown = match lock(&self.live).get_mut(&run_id) {
-            Some(entry)
-                if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
-            {
-                entry.parked = Some(Parked {
-                    state,
-                    call_id,
-                    kind: ParkedKind::Question {
-                        question_id,
-                        payload: payload.clone(),
-                    },
-                });
-                true
+        let shown = {
+            let mut parked_slot = Some(Parked {
+                state,
+                call_id,
+                kind: ParkedKind::Question {
+                    question_id,
+                    payload: payload.clone(),
+                },
+            });
+            let ok = match lock(&self.live).get_mut(&run_id) {
+                Some(entry)
+                    if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
+                {
+                    entry.parked = parked_slot.take();
+                    true
+                }
+                _ => false,
+            };
+            if let Some(unparked) = parked_slot {
+                if matches!(
+                    self.seal(unparked.state, "cancelled", Some("[上一轮已取消]"), true),
+                    Ok(true)
+                ) {
+                    self.seal_open_stream_events_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        &run_id,
+                        "cancelled",
+                        "工具执行已取消",
+                    );
+                    let _ = self.append_event_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        "error",
+                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
+                    );
+                }
             }
-            _ => false,
+            ok
         };
         if shown {
             let _ = self.append_event_for_run(
@@ -13233,6 +15190,14 @@ where
                 let (run_id, session_id) = (state.run_id.clone(), state.session_id.clone());
                 let session_epoch = state.session_epoch;
                 let truncated = Arc::clone(&state.truncated);
+                self.seal_open_stream_events_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    &run_id,
+                    "cancelled",
+                    "工具执行已取消",
+                );
                 match kind {
                     ParkedKind::Plan { plan_id } => {
                         let _ = self
@@ -13275,12 +15240,18 @@ where
     /// settled `question_card`, never a red `error` card) when a parked card
     /// is superseded by a newer user message or working-AOI change.
     fn finalize_superseded_parked(&self, parked: Parked<S>, code: &'static str) {
-        let Parked {
-            mut state, kind, ..
-        } = parked;
+        let Parked { state, kind, .. } = parked;
         let (run_id, session_id) = (state.run_id.clone(), state.session_id.clone());
         let session_epoch = state.session_epoch;
         let truncated = Arc::clone(&state.truncated);
+        self.seal_open_stream_events_for_run(
+            &session_id,
+            session_epoch,
+            &truncated,
+            &run_id,
+            "cancelled",
+            "已由新消息取代",
+        );
         match kind {
             ParkedKind::Plan { plan_id } => {
                 let _ = self
@@ -13311,16 +15282,18 @@ where
                 question_id,
                 mut payload,
             } => {
-                let _ = self.trace(
-                    &mut state.writer,
-                    "tool_result",
-                    &json!({
-                        "tool_id": "ask_user_question",
-                        "question_id": question_id,
-                        "status": "superseded",
-                        "code": code,
-                    }),
-                );
+                let _ = Self::with_shared_writer(&state.writer, &state.force_sealed, |writer| {
+                    self.trace(
+                        writer,
+                        "tool_result",
+                        &json!({
+                            "tool_id": "ask_user_question",
+                            "question_id": question_id,
+                            "status": "superseded",
+                            "code": code,
+                        }),
+                    )
+                });
                 payload["status"] = json!("superseded");
                 let _ = self.append_event_for_run(
                     &session_id,
@@ -13351,6 +15324,7 @@ where
         let mut popped = Vec::with_capacity(parked_ids.len());
         for id in parked_ids {
             if let Some(mut entry) = live.remove(&id) {
+                entry.cancel_flag.store(true, Ordering::Release);
                 entry.cancel.cancel();
                 if let Some(parked) = entry.parked.take() {
                     popped.push(parked);
@@ -13431,7 +15405,7 @@ where
     /// run waits for the desktop card instead.
     fn decide_parked(
         self: &Arc<Self>,
-        mut parked: Parked<S>,
+        parked: Parked<S>,
         decision: Decision,
         mode: PermissionMode,
         approver: Approver,
@@ -13489,6 +15463,22 @@ where
                         return Err(HostError::Invalid)
                     }
                     _ => None,
+                };
+                // Honor the confirm card's NISAR subset choice: bake it into
+                // the plan so execution routes NISAR RSLC batches to the
+                // subset task path instead of a silent full-scene download.
+                // Compose with the output-dir rewrite (when the card also
+                // chose a directory) so options.output_root and
+                // card_snapshot.output_dir survive both rewrites.
+                let rewritten = if approved {
+                    let base = rewritten.as_ref().unwrap_or(&intent);
+                    match plan::rewrite_nisar_subset(base, &snapshot) {
+                        Ok(Some(rewritten)) => Some(rewritten),
+                        Ok(None) => rewritten,
+                        Err(_) => return Err(HostError::Invalid),
+                    }
+                } else {
+                    rewritten
                 };
                 let approval = AgentApprovalRow {
                     approval_id: format!("approval-{plan_id}"),
@@ -13565,27 +15555,38 @@ where
             _ => None,
         };
         let run_id = parked.state.run_id.clone();
-        let recorded = self
-            .trace(
-                &mut parked.state.writer,
-                "approval",
-                &json!({"plan_id": plan_id, "decision": status, "via": via, "mode": mode,
-                    "rewritten_from_plan_hash": rewritten_to.as_ref().and(rewrite.as_ref()).map(|r| &r.from_plan_hash)}),
-            )
-            .and_then(|()| match (&rewrite, &rewritten_to, &decision.output_dir) {
-                // Run records never hold local paths: the directories are
-                // named by their SHA-256.
-                (Some(from), Some(to_hash), Some(dir)) => self.trace(
-                    &mut parked.state.writer,
-                    "plan_rewritten",
-                    &json!({"plan_id": plan_id, "field": "output_dir",
-                        "from": {"source": from.from_source,
-                            "sha256": from.from_dir.as_deref().map(|dir| path_digest(&run_id, dir))},
-                        "to": {"source": "chosen_on_card", "sha256": path_digest(&run_id, dir)},
-                        "from_plan_hash": from.from_plan_hash, "to_plan_hash": to_hash}),
-                ),
-                _ => Ok(()),
-            });
+        let recorded = Self::with_shared_writer(
+            &parked.state.writer,
+            &parked.state.force_sealed,
+            |writer| {
+                self.trace(
+                    writer,
+                    "approval",
+                    &json!({"plan_id": plan_id, "decision": status, "via": via, "mode": mode,
+                        "rewritten_from_plan_hash": rewritten_to.as_ref().and(rewrite.as_ref()).map(|r| &r.from_plan_hash)}),
+                )
+                .and_then(|()| match (&rewrite, &rewritten_to, &decision.output_dir) {
+                    // Run records never hold local paths: the directories are
+                    // named by their SHA-256.
+                    (Some(from), Some(to_hash), Some(dir)) => self.trace(
+                        writer,
+                        "plan_rewritten",
+                        &json!({"plan_id": plan_id, "field": "output_dir",
+                            "from": {"source": from.from_source,
+                                "sha256": from.from_dir.as_deref().map(|dir| path_digest(&run_id, dir))},
+                            "to": {"source": "chosen_on_card", "sha256": path_digest(&run_id, dir)},
+                            "from_plan_hash": from.from_plan_hash, "to_plan_hash": to_hash}),
+                    ),
+                    _ => Ok(()),
+                })
+            },
+        )
+        .unwrap_or_else(|| {
+            Err(run::RunError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "run writer already sealed",
+            )))
+        });
         if let Err(error) = recorded {
             // The decision is in the Store but the run record cannot follow
             // it: the run stops, and the session says so.
@@ -13693,6 +15694,8 @@ where
         let session_epoch = parked.state.session_epoch;
         let truncated = Arc::clone(&parked.state.truncated);
         let cancel_tasks_on_truncate = Arc::clone(&parked.state.cancel_tasks_on_truncate);
+        let cancel_flag = Arc::clone(&parked.state.cancel_flag);
+        let force_sealed = Arc::clone(&parked.state.force_sealed);
         let intent: Value = serde_json::from_str(&row.plan_json).unwrap_or(Value::Null);
         let steps = intent
             .get("steps")
@@ -13715,7 +15718,11 @@ where
         for (index, step) in steps.iter().enumerate() {
             let tool_id = step.get("tool_id").and_then(Value::as_str).unwrap_or("");
             let input = step.get("input").cloned().unwrap_or(Value::Null);
-            if cancel.is_cancelled() || self.is_run_stale(&session_id, session_epoch, &truncated) {
+            if cancel.is_cancelled()
+                || cancel_flag.load(Ordering::Acquire)
+                || force_sealed.load(Ordering::Acquire)
+                || self.is_run_stale(&session_id, session_epoch, &truncated)
+            {
                 status = "cancelled";
                 break;
             }
@@ -13764,22 +15771,49 @@ where
                                 Value::String(plan_id.clone()),
                             );
                         }
-                        match self.service.application_call_extension_tool_for_session(
-                            tool_id,
-                            &exec_input,
-                            &session_id,
-                            &run_id,
-                        ) {
+                        if tool_id.starts_with("mcp__") {
+                            if let Some(obj) = exec_input.as_object_mut() {
+                                obj.remove("_eostage_approval_plan_id");
+                            }
+                        }
+                        match self
+                            .service
+                            .application_call_extension_tool_for_session_cancellable(
+                                tool_id,
+                                &exec_input,
+                                &session_id,
+                                &run_id,
+                                &cancel_flag,
+                            ) {
                             Some(Ok(mut val)) => {
+                                if cancel.is_cancelled()
+                                    || cancel_flag.load(Ordering::Acquire)
+                                    || force_sealed.load(Ordering::Acquire)
+                                {
+                                    let _ = self
+                                        .service
+                                        .with_store(|store| store.expire_agent_plan(&plan_id));
+                                    progress(index, tool_id, "failed", vec![]);
+                                    status = "cancelled";
+                                    break;
+                                }
                                 let vision_msg =
                                     take_validated_tool_vision_message(&mut val, tool_id);
-                                let rec = parked.state.executor.record_extension_execution(
-                                    tool_id,
-                                    &event_id,
-                                    &val,
-                                    &mut parked.state.writer,
-                                    &at,
-                                );
+                                let rec = match Self::with_shared_writer(
+                                    &parked.state.writer,
+                                    &parked.state.force_sealed,
+                                    |writer| {
+                                        parked.state.executor.record_extension_execution(
+                                            tool_id, &event_id, &val, writer, &at,
+                                        )
+                                    },
+                                ) {
+                                    Some(res) => res,
+                                    None => {
+                                        status = "cancelled";
+                                        break;
+                                    }
+                                };
                                 match rec {
                                     Ok(_)
                                         if val.get("ok").and_then(Value::as_bool)
@@ -13841,12 +15875,52 @@ where
                     executor::authorize_step(store, &plan_id, current, &at, tool_id, &input)
                 });
                 match authorized {
-                    Ok(Ok(tool)) => parked.state.executor.dispatch_authorized(
-                        &tool,
-                        &input,
-                        &mut parked.state.writer,
-                        &at,
-                    ),
+                    Ok(Ok(tool)) => {
+                        let batch_items = if is_local_file_tool(tool_id)
+                            && input
+                                .get("batch_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| !id.trim().is_empty())
+                        {
+                            self.load_frozen_batch_items(&session_id, &run_id, &input)
+                                .map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        match batch_items {
+                            Ok(batch_items) => {
+                                let Parked { state, .. } = &mut parked;
+                                let RunState {
+                                    executor: executor_state,
+                                    writer,
+                                    force_sealed: state_force_sealed,
+                                    ..
+                                } = state;
+                                executor_state.dispatch_authorized_with_context_and_tracer(
+                                    &tool,
+                                    &input,
+                                    &at,
+                                    &executor::SubmitContext {
+                                        batch_items: batch_items.as_deref(),
+                                    },
+                                    |kind, payload| {
+                                        Self::with_shared_writer(writer, state_force_sealed, |w| {
+                                            self.trace(w, kind, payload)
+                                        })
+                                        .unwrap_or_else(
+                                            || {
+                                                Err(run::RunError::Io(std::io::Error::new(
+                                                    std::io::ErrorKind::BrokenPipe,
+                                                    "run writer already sealed",
+                                                )))
+                                            },
+                                        )
+                                    },
+                                )
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                     Ok(Err(error)) => Err(error),
                     Err(_) => Err(ExecutionError::ToolDenied),
                 }
@@ -13896,6 +15970,8 @@ where
             };
             match outcome {
                 Ok(mut summary) => {
+                    let local_summary = parked.state.executor.take_local_summary();
+                    let progress_summary = local_summary.as_ref().unwrap_or(&summary);
                     let created = if tool_id == "create_task"
                         && summary.get("created") == Some(&json!(true))
                     {
@@ -13908,6 +15984,29 @@ where
                         vec![]
                     };
                     progress(index, tool_id, "done", created);
+                    if is_local_file_tool(tool_id) {
+                        if let Some(path) =
+                            export_card_payload(Some(progress_summary)).and_then(|card| {
+                                card.get("path").and_then(Value::as_str).map(str::to_owned)
+                            })
+                        {
+                            self.note_exported_file(&path);
+                        }
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "tool_round",
+                            json!({
+                                "run_id": run_id,
+                                "call_id": format!("{plan_id}-{index}"),
+                                "tool_id": tool_id,
+                                "status": "done",
+                                "summary_zh": summary_zh(tool_id, &summary),
+                                "export_card": export_card_payload(Some(progress_summary)),
+                            }),
+                        );
+                    }
                     if tool_id == "working_aoi_set"
                         && !self.is_run_stale(&session_id, session_epoch, &truncated)
                     {
@@ -13958,7 +16057,8 @@ where
                             &run_id,
                             (session_epoch, &truncated, workspace_generation),
                             &summary,
-                            &mut parked.state.writer,
+                            &parked.state.writer,
+                            &parked.state.force_sealed,
                         );
                         if let Some(req_id) = summary
                             .get("request_id")
@@ -14009,9 +16109,15 @@ where
                     // result now says why, and the run record keeps it.
                     let denial = ToolDenial::of_execution(&error, tool_id, &input);
                     let mut result = denial.result(&input);
-                    self.record_denial(
-                        &mut parked.state.writer,
-                        &denial.event(&result, Some((&plan_id, index))),
+                    let _ = Self::with_shared_writer(
+                        &parked.state.writer,
+                        &parked.state.force_sealed,
+                        |writer| {
+                            self.record_denial(
+                                writer,
+                                &denial.event(&result, Some((&plan_id, index))),
+                            );
+                        },
                     );
                     result["tool_id"] = json!(tool_id);
                     result["status"] = json!("failed");
@@ -14021,12 +16127,26 @@ where
                 }
             }
         }
-        if status == "cancelled" || cancel.is_cancelled() || truncated.load(Ordering::Acquire) {
+        if status == "cancelled"
+            || cancel.is_cancelled()
+            || cancel_flag.load(Ordering::Acquire)
+            || truncated.load(Ordering::Acquire)
+        {
             let _ = self
                 .service
                 .with_store(|store| store.expire_agent_plan(&plan_id));
-            if !self.is_run_stale(&session_id, session_epoch, &truncated) {
-                let _ = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
+            if matches!(
+                self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true),
+                Ok(true)
+            ) {
+                self.seal_open_stream_events_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    &run_id,
+                    "cancelled",
+                    "工具执行已取消",
+                );
                 let _ = self.append_event_for_run(
                     &session_id,
                     session_epoch,
@@ -14035,6 +16155,9 @@ where
                     json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
                 );
             }
+            return;
+        }
+        if force_sealed.load(Ordering::Acquire) {
             return;
         }
         let completed_step_count = results
@@ -14375,16 +16498,19 @@ where
             parked_payload["answer_summary_zh"] = json!(summary_zh);
             payload = parked_payload.clone();
         }
-        let _ = self.trace(
-            &mut parked.state.writer,
-            "tool_result",
-            &json!({
-                "tool_id": "ask_user_question",
-                "question_id": question_id,
-                "status": status_str,
-                "answer_count": normalized_answers.len(),
-            }),
-        );
+        let _ =
+            Self::with_shared_writer(&parked.state.writer, &parked.state.force_sealed, |writer| {
+                self.trace(
+                    writer,
+                    "tool_result",
+                    &json!({
+                        "tool_id": "ask_user_question",
+                        "question_id": question_id,
+                        "status": status_str,
+                        "answer_count": normalized_answers.len(),
+                    }),
+                )
+            });
         let _ = self.append_event_for_run(
             &session_id,
             session_epoch,
@@ -14642,11 +16768,17 @@ where
                 );
             }
         }
-        if broken_json {
-            state.writer.append(
-                "conclusion_unparsed",
-                &json!({"chars": answer.text.chars().count()}),
-            )?;
+        if broken_json
+            && Self::with_shared_writer(&state.writer, &state.force_sealed, |writer| {
+                writer.append(
+                    "conclusion_unparsed",
+                    &json!({"chars": answer.text.chars().count()}),
+                )
+            })
+            .transpose()?
+            .is_none()
+        {
+            return Ok(());
         }
         let clean_thinking = history::outbound_text(reasoning_text.trim());
         let mut answer_trace = json!({"claims": checked.claims.len(), "verified": verified});
@@ -14661,11 +16793,21 @@ where
         if self.is_run_stale(&state.session_id, session_epoch, &truncated) {
             return Ok(());
         }
-        state.writer.append("answer", &answer_trace)?;
+        let source_ledger = std::mem::take(&mut state.source_ledger);
+        if Self::with_shared_writer(&state.writer, &state.force_sealed, |writer| {
+            writer.append("answer", &answer_trace)
+        })
+        .transpose()?
+        .is_none()
+        {
+            return Ok(());
+        }
         let session_id = state.session_id.clone();
         let run_id = state.run_id.clone();
         let closing_text = answer.text.clone();
-        self.seal(state, "completed", Some(&closing_text), true)?;
+        if !self.seal(state, "completed", Some(&closing_text), true)? {
+            return Ok(());
+        }
         if self.is_run_stale(&session_id, session_epoch, &truncated) {
             return Ok(());
         }
@@ -14696,6 +16838,10 @@ where
             "claims": claims,
             "reasoning_off_refused": reasoning_off_refused,
         });
+        if !source_ledger.is_empty() {
+            conclusion_payload["web_sources"] =
+                json!(source_ledger.project_for_answer(&answer.text));
+        }
         if !clean_thinking.is_empty() {
             conclusion_payload["thinking_text"] = json!(clean_thinking);
             conclusion_payload["thinking_ms"] = json!(thinking_ms);
@@ -14718,18 +16864,40 @@ where
         if !valid_id(run_id) {
             return Err(HostError::Invalid);
         }
-        let parked = {
+        let (parked, wait_ctx) = {
             let mut live = lock(&self.live);
             let Some(run) = live.get_mut(run_id) else {
                 return Ok(false);
             };
+            run.cancel_flag.store(true, Ordering::Release);
             run.cancel.cancel();
-            run.parked.take()
+            let parked = run.parked.take();
+            let wait_ctx = if parked.is_none() {
+                Some((
+                    Arc::clone(&run.worker_done),
+                    run.session_id.clone(),
+                    run.session_epoch,
+                    Arc::clone(&run.truncated),
+                    Arc::clone(&run.force_sealed),
+                    Arc::clone(&run.writer),
+                ))
+            } else {
+                None
+            };
+            (parked, wait_ctx)
         };
         if let Some(parked) = parked {
             let session_id = parked.state.session_id.clone();
             let session_epoch = parked.state.session_epoch;
             let truncated = Arc::clone(&parked.state.truncated);
+            self.seal_open_stream_events_for_run(
+                &session_id,
+                session_epoch,
+                &truncated,
+                run_id,
+                "cancelled",
+                "工具执行已取消",
+            );
             match parked.kind {
                 ParkedKind::Plan { plan_id } => {
                     // Seal even when the plan cannot be marked expired (as a cancel
@@ -14740,13 +16908,15 @@ where
                         .service
                         .with_store(|store| store.expire_agent_plan(&plan_id));
                     let sealed = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
-                    self.append_event_for_run(
-                        &session_id,
-                        session_epoch,
-                        &truncated,
-                        "error",
-                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
-                    )?;
+                    if !matches!(sealed, Ok(false)) {
+                        self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "error",
+                            json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
+                        )?;
+                    }
                     sealed?;
                 }
                 ParkedKind::Question { mut payload, .. } => {
@@ -14759,14 +16929,75 @@ where
                         payload,
                     );
                     let sealed = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
-                    self.append_event_for_run(
-                        &session_id,
-                        session_epoch,
-                        &truncated,
-                        "error",
-                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
-                    )?;
+                    if !matches!(sealed, Ok(false)) {
+                        self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "error",
+                            json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
+                        )?;
+                    }
                     sealed?;
+                }
+            }
+            return Ok(true);
+        }
+        if let Some((worker_done, session_id, session_epoch, truncated, force_sealed, writer)) =
+            wait_ctx
+        {
+            let (count, cvar) = &*worker_done;
+            let active = lock(count);
+            if *active > 0 {
+                let _ = cvar.wait_timeout_while(active, Duration::from_millis(150), |c| *c > 0);
+            }
+            // Serialize timeout takeover against every trace writer and seal_untruncated
+            // using the shared per-run writer mutex (lock order: writer -> live).
+            let mut writer_guard = lock(&writer);
+            if !force_sealed.load(Ordering::Acquire) {
+                let still_live = lock(&self.live).remove(run_id);
+                if let Some(live_entry) = still_live {
+                    let taken_writer = writer_guard.take();
+                    let sealed_ok = matches!(
+                        self.service.with_store(|store| {
+                            run::seal_run_dir_from_trace(
+                                &self.root,
+                                store,
+                                run_id,
+                                "cancelled",
+                                &now_run(),
+                                0,
+                            )
+                        }),
+                        Ok(Ok(_))
+                    );
+                    if sealed_ok {
+                        force_sealed.store(true, Ordering::Release);
+                        drop(writer_guard);
+                        if !self.is_run_stale(&session_id, session_epoch, &truncated) {
+                            self.seal_open_stream_events_for_run(
+                                &session_id,
+                                session_epoch,
+                                &truncated,
+                                run_id,
+                                "cancelled",
+                                "工具执行已取消",
+                            );
+                            let _ = self.append_event_for_run(
+                                &session_id,
+                                session_epoch,
+                                &truncated,
+                                "error",
+                                json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
+                            );
+                        }
+                        self.announce_activity(&[session_id.as_str()]);
+                    } else {
+                        // Store is temporarily unavailable; restore the writer and live entry
+                        // under the same mutex so the owning worker can seal once Store recovers.
+                        *writer_guard = taken_writer;
+                        lock(&self.live).insert(run_id.to_owned(), live_entry);
+                    }
                 }
             }
         }
@@ -16215,6 +18446,30 @@ mod tests {
                 "invalid gem_active_faults call must fail pre-approval: {bad_gem}"
             );
         }
+    }
+
+    #[test]
+    fn local_file_message_dir_references_resolve_only_for_local_tools() {
+        for placeholder in [
+            "[local-reference:message_dir]",
+            "[local-reference]",
+            "[local]",
+        ] {
+            let mut args = json!({"directory": placeholder, "output_dir": placeholder});
+            resolve_local_file_message_dir(
+                "scan_local_directory",
+                &mut args,
+                Some("/tmp/home/Downloads"),
+            );
+            assert_eq!(args["directory"], "/tmp/home/Downloads");
+            assert_eq!(args["output_dir"], "/tmp/home/Downloads");
+        }
+        let mut args = json!({"directory": "[local-reference:message_dir]"});
+        resolve_local_file_message_dir("scan_local_directory", &mut args, None);
+        assert_eq!(args["directory"], "[local-reference:message_dir]");
+        let mut args = json!({"output_dir": "[local-reference:message_dir]"});
+        resolve_local_file_message_dir("create_task", &mut args, Some("/tmp/home/Downloads"));
+        assert_eq!(args["output_dir"], "[local-reference:message_dir]");
     }
 }
 

@@ -61,7 +61,9 @@ export function PerformanceUsageSettingsTab() {
                   onClick={() => handleSelectHudMode("minimal")}
                   className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-3 cursor-pointer"
                 >
-                  {t("settings.performance.compact")}
+                  <span className="eo-bold-reserve" data-label={t("settings.performance.compact")}>
+                    <span>{t("settings.performance.compact")}</span>
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -71,7 +73,9 @@ export function PerformanceUsageSettingsTab() {
                   onClick={() => handleSelectHudMode("pro")}
                   className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-3 cursor-pointer"
                 >
-                  {t("settings.performance.detailed")}
+                  <span className="eo-bold-reserve" data-label={t("settings.performance.detailed")}>
+                    <span>{t("settings.performance.detailed")}</span>
+                  </span>
                 </button>
               </div>
             </div>

@@ -156,6 +156,7 @@ fn draft(
         source_footprint,
         requested_geometry,
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HV".to_owned(), "HH".to_owned(), "HH".to_owned()],
         source_dependency_graph: dependency_graph(),
         source_estimate: Some(NisarSubsetByteEstimateV2 {
@@ -187,7 +188,40 @@ fn prepared_intent(
         source_footprint,
         requested_geometry,
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HV".to_owned(), "HH".to_owned(), "HH".to_owned()],
+    })
+    .unwrap()
+}
+
+fn validated_product_identity() -> NisarSubsetSourceProductIdentityV2 {
+    NisarSubsetSourceProductIdentityV2 {
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        collection_id: "C3622236985-ASF".to_owned(),
+        collection_profile_id: "asf.nisar.l.rslc.validated.v1".to_owned(),
+        provider_product_id: "G4417671784-ASF".to_owned(),
+        provider_product_key:
+            "PROVIDER::asf.nasa.earthdata::COLLECTION::C3622236985-ASF::ITEM::G4417671784-ASF"
+                .to_owned(),
+        product_specification_version: "1.6.0".to_owned(),
+        crid: "P05036".to_owned(),
+        quality_status: NisarSubsetQualityStatusV2::Validated,
+    }
+}
+
+fn validated_prepared_intent(
+    source_footprint: Map<String, Value>,
+    requested_geometry: Map<String, Value>,
+) -> NisarSubsetPreparedIntentV2 {
+    NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+        source_product_identity: validated_product_identity(),
+        source_asset_identity: asset_identity(),
+        source_capability: source_capability(),
+        source_footprint,
+        requested_geometry,
+        selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
+        selected_polarizations: vec!["HH".to_owned()],
     })
     .unwrap()
 }
@@ -559,6 +593,7 @@ fn circular_sband_polarizations_are_canonical_subset_values() {
         source_footprint: rectangle(0.0, 0.0, 10.0, 10.0),
         requested_geometry: rectangle(2.0, 2.0, 8.0, 8.0),
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["RV".to_owned(), "RH".to_owned()],
     })
     .expect("circular S-band polarization vocabulary is valid");
@@ -1204,6 +1239,7 @@ fn prepared_intent_digest_binds_source_geometry_frequency_and_polarizations() {
         source_footprint: rectangle(0.0, 0.0, 10.0, 10.0),
         requested_geometry: rectangle(2.0, 2.0, 8.0, 8.0),
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
     };
     source_change
@@ -1241,6 +1277,7 @@ fn prepared_intent_digest_binds_source_geometry_frequency_and_polarizations() {
         source_footprint: rectangle(0.0, 0.0, 10.0, 10.0),
         requested_geometry: rectangle(2.0, 2.0, 8.0, 8.0),
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HH".to_owned()],
     };
     frequency_a_input
@@ -1282,12 +1319,44 @@ fn prepared_intent_antimeridian_fails_closed() {
             source_footprint: rectangle(-10.0, -10.0, 10.0, 10.0),
             requested_geometry: crossing,
             selected_frequency: NisarSubsetFrequency::A,
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HH".to_owned()],
         }),
         Err(NisarSubsetPlanV2Error::AntimeridianUnsupported {
             geometry: NisarSubsetGeometryRoleV2::Requested,
         })
     );
+}
+
+#[test]
+fn validated_rslc_prepared_intent_builds_lsar_plan_without_relabeling() {
+    let intent = validated_prepared_intent(
+        rectangle(0.0, 0.0, 10.0, 10.0),
+        rectangle(2.0, 2.0, 8.0, 8.0),
+    );
+    let plan = NisarSubsetPlanV2::build_from_prepared_intent(
+        intent,
+        dependency_graph(),
+        metadata_evidence(vec!["VALIDATED source product".to_owned()]),
+    )
+    .expect("Validated RSLC must use the reviewed LSAR science root");
+    assert_eq!(
+        plan.source_product_identity.collection_id,
+        "C3622236985-ASF"
+    );
+    assert_eq!(plan.source_product_identity.crid, "P05036");
+    assert_eq!(
+        plan.source_product_identity.product_specification_version,
+        "1.6.0"
+    );
+    assert_eq!(
+        plan.source_product_identity.quality_status,
+        NisarSubsetQualityStatusV2::Validated
+    );
+    assert!(plan.required_dependencies.items.iter().any(|item| {
+        item.kind == NisarSubsetDependencyKindV2::SelectedScienceDataset
+            && item.source_path == "/science/LSAR/RSLC/swaths/frequencyA/HH"
+    }));
 }
 
 #[test]
@@ -1325,4 +1394,474 @@ fn final_plan_is_exactly_bound_to_prepared_intent_while_warnings_are_not_intent_
         tampered.validate(),
         Err(NisarSubsetPlanV2Error::IdentityMismatch(_))
     ));
+}
+
+#[test]
+fn legacy_single_frequency_json_remains_valid_and_dual_frequency_is_bound() {
+    let legacy = prepared_intent(
+        rectangle(0.0, 0.0, 10.0, 10.0),
+        rectangle(2.0, 2.0, 8.0, 8.0),
+    );
+    assert!(legacy.selected_frequencies.is_empty());
+    let legacy_json = legacy.canonical_json().unwrap();
+    assert!(!legacy_json.contains("selected_frequencies"));
+    let restored: NisarSubsetPreparedIntentV2 = serde_json::from_str(&legacy_json).unwrap();
+    restored.validate().unwrap();
+    assert_eq!(restored.canonical_json().unwrap(), legacy_json);
+
+    let mut input = NisarSubsetPreparedIntentBuildInputV2 {
+        source_product_identity: product_identity(),
+        source_asset_identity: asset_identity(),
+        source_capability: source_capability(),
+        source_footprint: rectangle(0.0, 0.0, 10.0, 10.0),
+        requested_geometry: rectangle(2.0, 2.0, 8.0, 8.0),
+        selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
+        selected_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
+    };
+    let single = NisarSubsetPreparedIntentV2::build(input.clone()).unwrap();
+    input.selected_frequencies = vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B];
+    let dual = NisarSubsetPreparedIntentV2::build(input).unwrap();
+    dual.validate().unwrap();
+    assert_ne!(dual.canonical_intent_sha256, single.canonical_intent_sha256);
+    let restored: NisarSubsetPreparedIntentV2 =
+        serde_json::from_str(&dual.canonical_json().unwrap()).unwrap();
+    assert_eq!(restored, dual);
+}
+
+fn strip_trailing_dot_zero_in_json(value: Value) -> Value {
+    match value {
+        Value::Number(number) => {
+            if let Some(float) = number.as_f64() {
+                if float.is_finite() && float.fract() == 0.0 {
+                    if float == 0.0 {
+                        return Value::Number(serde_json::Number::from(0_u64));
+                    }
+                    if float > 0.0 && float <= (u64::MAX as f64) {
+                        return Value::Number(serde_json::Number::from(float as u64));
+                    }
+                    if float < 0.0 && float >= (i64::MIN as f64) {
+                        return Value::Number(serde_json::Number::from(float as i64));
+                    }
+                }
+            }
+            Value::Number(number)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(strip_trailing_dot_zero_in_json)
+                .collect(),
+        ),
+        Value::Object(object) => Value::Object(
+            object
+                .into_iter()
+                .map(|(key, value)| (key, strip_trailing_dot_zero_in_json(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+#[test]
+fn js_roundtrip_integer_lat_lon_coordinates_preserve_intent_and_plan_validity_and_digests() {
+    for (footprint, requested) in [
+        // Positive integers (e.g. 32, 94) + zero (0, -0.0) across all three geometries
+        (
+            rectangle(0.0, -0.0, 96.0, 34.0),
+            rectangle(32.0, 0.0, 94.0, 32.0),
+        ),
+        // Negative + zero + positive integers intersecting across all three geometries
+        (
+            rectangle(-120.0, 0.0, -10.0, 32.0),
+            rectangle(-122.0, -2.0, -110.0, 30.0),
+        ),
+        // Mixed sign longitudes/latitudes crossing zero with fractional + integral edges
+        (
+            rectangle(-10.0, -5.0, 32.0, 15.0),
+            rectangle(-12.0, 0.0, 10.0, 16.0),
+        ),
+    ] {
+        let intent = prepared_intent(footprint.clone(), requested.clone());
+        let plan = NisarSubsetPlanV2::build(draft(footprint, requested)).unwrap();
+
+        // Simulate JS JSON.parse / JSON.stringify stripping `.0` from integral coordinates
+        // inside source_footprint_geometry, requested_geometry, and effective_geometry.
+        let mut js_intent_value = serde_json::to_value(&intent).unwrap();
+        for field in [
+            "source_footprint_geometry",
+            "requested_geometry",
+            "effective_geometry",
+        ] {
+            js_intent_value[field]["canonical_geojson"] =
+                strip_trailing_dot_zero_in_json(js_intent_value[field]["canonical_geojson"].take());
+        }
+        let js_intent_json = serde_json::to_string(&js_intent_value).unwrap();
+        assert!(
+            !js_intent_json.contains(".0,"),
+            "simulated JS JSON should strip .0: {js_intent_json}"
+        );
+
+        let roundtrip_intent: NisarSubsetPreparedIntentV2 =
+            serde_json::from_str(&js_intent_json).unwrap();
+        roundtrip_intent.validate().unwrap();
+        assert_eq!(roundtrip_intent, intent);
+        assert_eq!(
+            roundtrip_intent.canonical_geometry_digest,
+            intent.canonical_geometry_digest
+        );
+        assert_eq!(
+            roundtrip_intent.source_footprint_sha256,
+            intent.source_footprint_sha256
+        );
+        assert_eq!(
+            roundtrip_intent.canonical_intent_sha256,
+            intent.canonical_intent_sha256
+        );
+        assert_eq!(
+            roundtrip_intent.canonical_json().unwrap(),
+            intent.canonical_json().unwrap()
+        );
+
+        let mut js_plan_value = serde_json::to_value(&plan).unwrap();
+        for field in [
+            "source_footprint_geometry",
+            "requested_geometry",
+            "effective_geometry",
+        ] {
+            js_plan_value[field]["canonical_geojson"] =
+                strip_trailing_dot_zero_in_json(js_plan_value[field]["canonical_geojson"].take());
+        }
+        let js_plan_json = serde_json::to_string(&js_plan_value).unwrap();
+        let roundtrip_plan: NisarSubsetPlanV2 = serde_json::from_str(&js_plan_json).unwrap();
+        roundtrip_plan.validate().unwrap();
+        assert_eq!(roundtrip_plan, plan);
+        assert_eq!(
+            roundtrip_plan.canonical_geometry_digest,
+            plan.canonical_geometry_digest
+        );
+        assert_eq!(
+            roundtrip_plan.source_footprint_sha256,
+            plan.source_footprint_sha256
+        );
+        assert_eq!(
+            roundtrip_plan.canonical_semantic_plan_digest,
+            plan.canonical_semantic_plan_digest
+        );
+        assert_eq!(
+            roundtrip_plan.canonical_json().unwrap(),
+            plan.canonical_json().unwrap()
+        );
+
+        // In-memory geometry mutation with integer JSON numbers also normalizes consistently.
+        let mut in_memory_intent = intent.clone();
+        in_memory_intent.requested_geometry.canonical_geojson = strip_trailing_dot_zero_in_json(
+            Value::Object(in_memory_intent.requested_geometry.canonical_geojson),
+        )
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(in_memory_intent, intent);
+        in_memory_intent.validate().unwrap();
+        assert_eq!(
+            in_memory_intent.canonical_json().unwrap(),
+            intent.canonical_json().unwrap()
+        );
+    }
+
+    // Tampering a coordinate after JS round-trip must still fail closed.
+    let intent = prepared_intent(
+        rectangle(0.0, 0.0, 96.0, 34.0),
+        rectangle(32.0, 0.0, 94.0, 32.0),
+    );
+    let mut tampered = serde_json::to_value(&intent).unwrap();
+    tampered["requested_geometry"]["canonical_geojson"] =
+        strip_trailing_dot_zero_in_json(tampered["requested_geometry"]["canonical_geojson"].take());
+    tampered["requested_geometry"]["canonical_geojson"]["coordinates"][0][2][1] = json!(33);
+    let tampered_intent: NisarSubsetPreparedIntentV2 = serde_json::from_value(tampered).unwrap();
+    assert!(matches!(
+        tampered_intent.validate(),
+        Err(NisarSubsetPlanV2Error::IdentityMismatch(_))
+    ));
+}
+
+#[test]
+fn real_diagonal_nisar_footprints_with_nyingchi_aoi_validate_after_plan_build() {
+    let scene1_footprint = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [93.64106, 30.16086],
+            [92.98793, 28.03302],
+            [95.47107, 27.41496],
+            [96.21365, 29.51744],
+            [93.64106, 30.16086]
+        ]]
+    }));
+    let scene2_footprint = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [93.70879, 30.17986],
+            [93.03285, 28.05746],
+            [95.4835, 27.44703],
+            [96.22441, 29.55],
+            [93.70879, 30.17986]
+        ]]
+    }));
+    let nyingchi_aoi = rectangle(94.7793, 29.4192, 95.2082, 29.8398);
+
+    for (label, footprint) in [
+        ("scene1-4005-dhdh", scene1_footprint.clone()),
+        ("scene2-2005-qpdh", scene2_footprint),
+    ] {
+        let intent = NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+            source_product_identity: validated_product_identity(),
+            source_asset_identity: asset_identity(),
+            source_capability: source_capability(),
+            source_footprint: footprint.clone(),
+            requested_geometry: nyingchi_aoi.clone(),
+            selected_frequency: NisarSubsetFrequency::A,
+            selected_frequencies: vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B],
+            selected_polarizations: vec!["HH".to_owned()],
+        })
+        .unwrap();
+        intent.validate().unwrap();
+        let intent_roundtrip: NisarSubsetPreparedIntentV2 =
+            serde_json::from_str(&intent.canonical_json().unwrap()).unwrap();
+        intent_roundtrip
+            .validate()
+            .unwrap_or_else(|err| panic!("{label} intent roundtrip validate failed: {err}"));
+        assert_eq!(intent_roundtrip, intent);
+        let plan = NisarSubsetPlanV2::build_from_prepared_intent(
+            intent,
+            dependency_graph(),
+            metadata_evidence(vec![
+                "Physical subset byte estimates are deferred.".to_owned()
+            ]),
+        )
+        .unwrap_or_else(|err| panic!("{label} plan build failed: {err}"));
+        plan.validate()
+            .unwrap_or_else(|err| panic!("{label} plan validate failed: {err}"));
+        let json_str = plan.canonical_json().unwrap();
+        let roundtrip: NisarSubsetPlanV2 = serde_json::from_str(&json_str).unwrap();
+        roundtrip
+            .validate()
+            .unwrap_or_else(|err| panic!("{label} roundtrip validate failed: {err}"));
+        assert_eq!(roundtrip, plan);
+    }
+
+    // Rotated diagonal AOI and concave L-shaped AOI crossing a diagonal swath edge.
+    let diagonal_aoi = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [94.7, 29.4],
+            [95.3, 29.6],
+            [95.1, 30.0],
+            [94.5, 29.8],
+            [94.7, 29.4]
+        ]]
+    }));
+    let concave_aoi = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [94.5, 29.2],
+            [95.5, 29.2],
+            [95.5, 29.9],
+            [95.1, 29.9],
+            [95.1, 29.5],
+            [94.8, 29.5],
+            [94.8, 29.9],
+            [94.5, 29.9],
+            [94.5, 29.2]
+        ]]
+    }));
+    for (label, aoi) in [("diagonal-aoi", diagonal_aoi), ("concave-aoi", concave_aoi)] {
+        let mut plan_draft = draft(scene1_footprint.clone(), aoi);
+        plan_draft.selected_frequencies = vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B];
+        plan_draft.selected_polarizations = vec!["HH".to_owned()];
+        let plan = NisarSubsetPlanV2::build(plan_draft)
+            .unwrap_or_else(|err| panic!("{label} build failed: {err}"));
+        plan.validate()
+            .unwrap_or_else(|err| panic!("{label} validate failed: {err}"));
+    }
+}
+
+#[test]
+fn tampered_effective_geometry_beyond_quantization_tolerance_and_concave_bridge_fail_closed() {
+    let footprint = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [93.64106, 30.16086],
+            [92.98793, 28.03302],
+            [95.47107, 27.41496],
+            [96.21365, 29.51744],
+            [93.64106, 30.16086]
+        ]]
+    }));
+    let nyingchi_aoi = rectangle(94.7793, 29.4192, 95.2082, 29.8398);
+    let mut outside_source =
+        NisarSubsetPlanV2::build(draft(footprint.clone(), nyingchi_aoi)).unwrap();
+    // Perturb an intersection vertex outward from source_footprint by 1e-4 deg (~11 m).
+    let mut coords = outside_source.effective_geometry.canonical_geojson["coordinates"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let ring = coords[0].as_array_mut().unwrap();
+    for pt in ring.iter_mut() {
+        let pair = pt.as_array_mut().unwrap();
+        let x = pair[0].as_f64().unwrap();
+        let y = pair[1].as_f64().unwrap();
+        if (x - 95.2082).abs() < 1e-6 && y > 29.6 {
+            pair[1] = json!(y + 1e-4);
+        }
+    }
+    let last_pt = ring[0].clone();
+    let last_idx = ring.len() - 1;
+    ring[last_idx] = last_pt;
+    outside_source
+        .effective_geometry
+        .canonical_geojson
+        .insert("coordinates".to_owned(), Value::Array(coords));
+    outside_source.effective_geometry = canonicalize_nisar_subset_geojson_v2(
+        &outside_source.effective_geometry.canonical_geojson,
+        NisarSubsetGeometryRoleV2::Effective,
+    )
+    .unwrap();
+    assert_eq!(
+        outside_source.validate(),
+        Err(NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the frozen source footprint".to_owned(),
+        ))
+    );
+
+    // Extending beyond requested_geometry by 1e-4 deg must also fail closed.
+    let mut outside_request = NisarSubsetPlanV2::build(draft(
+        rectangle(93.0, 27.0, 97.0, 31.0),
+        rectangle(94.7793, 29.4192, 95.2082, 29.8398),
+    ))
+    .unwrap();
+    outside_request.effective_geometry = canonicalize_nisar_subset_geojson_v2(
+        &rectangle(94.7793, 29.4192, 95.2083, 29.8398),
+        NisarSubsetGeometryRoleV2::Effective,
+    )
+    .unwrap();
+    assert_eq!(
+        outside_request.validate(),
+        Err(NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the requested geometry".to_owned(),
+        ))
+    );
+
+    // Bridging across a concave notch where all vertices lie on the requested boundary must fail.
+    let u_shaped_aoi = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [94.0, 28.0],
+            [95.0, 28.0],
+            [95.0, 29.0],
+            [94.7, 29.0],
+            [94.7, 28.3],
+            [94.3, 28.3],
+            [94.3, 29.0],
+            [94.0, 29.0],
+            [94.0, 28.0]
+        ]]
+    }));
+    let mut bridged = NisarSubsetPlanV2::build(draft(footprint, u_shaped_aoi)).unwrap();
+    bridged.effective_geometry = canonicalize_nisar_subset_geojson_v2(
+        &rectangle(94.0, 28.0, 95.0, 29.0),
+        NisarSubsetGeometryRoleV2::Effective,
+    )
+    .unwrap();
+    assert_eq!(
+        bridged.validate(),
+        Err(NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the requested geometry".to_owned(),
+        ))
+    );
+}
+
+#[test]
+fn diagnostic_code_returns_static_labels_without_leaking_untrusted_node_names() {
+    let mut graph = dependency_graph();
+    graph.nodes.push(NisarSubsetSourceDependencyNodeV2 {
+        source_path: "/group/Bearer abc123".to_owned(),
+        kind: NisarSubsetSourceDependencyNodeKindV2::Unknown,
+        attribute_name: None,
+    });
+    let err = NisarSubsetPlanV2::build_from_prepared_intent(
+        NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+            source_product_identity: validated_product_identity(),
+            source_asset_identity: asset_identity(),
+            source_capability: source_capability(),
+            source_footprint: rectangle(120.0, 20.0, 122.0, 22.0),
+            requested_geometry: rectangle(120.2, 20.2, 121.2, 21.2),
+            selected_frequency: NisarSubsetFrequency::A,
+            selected_frequencies: vec![NisarSubsetFrequency::A],
+            selected_polarizations: vec!["HH".to_owned()],
+        })
+        .unwrap(),
+        graph,
+        metadata_evidence(vec![]),
+    )
+    .unwrap_err();
+    let code = err.diagnostic_code();
+    assert_eq!(code, "unknown_dependency_node");
+    assert!(!code.contains("Bearer") && !code.contains("abc123") && !code.contains("/group"));
+    assert_eq!(
+        NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the frozen source footprint".to_owned()
+        )
+        .diagnostic_code(),
+        "effective_outside_source_footprint"
+    );
+    assert_eq!(
+        NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the requested geometry".to_owned()
+        )
+        .diagnostic_code(),
+        "effective_outside_requested_geometry"
+    );
+    assert_eq!(
+        NisarSubsetPlanV2Error::IdentityMismatch("/group/Bearer abc123".to_owned())
+            .diagnostic_code(),
+        "identity_mismatch"
+    );
+}
+
+#[test]
+fn rslc_concat_mode_changes_core_v2_intent_digest_and_validates() {
+    let base = prepared_intent(
+        rectangle(0.0, 0.0, 10.0, 10.0),
+        rectangle(2.0, 2.0, 8.0, 8.0),
+    );
+    assert!(!base.concat_adjacent_rslc_frames);
+    let base_json = serde_json::to_string(&base).unwrap();
+    assert!(
+        !base_json.contains("concat_adjacent_rslc_frames"),
+        "false concat mode must remain omitted for backwards compatibility"
+    );
+
+    let concat_on = base.clone().with_rslc_concat_mode(true).unwrap();
+    assert!(concat_on.concat_adjacent_rslc_frames);
+    assert_ne!(
+        base.canonical_intent_sha256, concat_on.canonical_intent_sha256,
+        "toggling concat_adjacent_rslc_frames MUST change core V2 intent digest"
+    );
+    let concat_json = serde_json::to_string(&concat_on).unwrap();
+    assert!(concat_json.contains("\"concat_adjacent_rslc_frames\":true"));
+    let roundtrip: NisarSubsetPreparedIntentV2 = serde_json::from_str(&concat_json).unwrap();
+    roundtrip.validate().unwrap();
+    assert_eq!(roundtrip, concat_on);
+
+    // Tampering with concat flag without recomputing digest must fail validation
+    let mut tampered = base.clone();
+    tampered.concat_adjacent_rslc_frames = true;
+    assert!(tampered.validate().is_err());
+
+    // Toggling back to false restores exact original digest
+    let back_off = concat_on.with_rslc_concat_mode(false).unwrap();
+    assert_eq!(
+        back_off.canonical_intent_sha256,
+        base.canonical_intent_sha256
+    );
 }

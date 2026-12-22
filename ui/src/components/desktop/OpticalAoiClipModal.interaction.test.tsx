@@ -457,5 +457,5 @@ test("Item 4: OpticalAoiClipModal map disables legacy Leaflet attribution, place
   assert.ok(attrBtn.className.includes("rounded-full"));
   fireEvent.click(attrBtn);
   const popover = view.getByTestId("aoi-draw-map-attribution-popover");
-  assert.ok(popover.textContent?.includes("Leaflet"));
+  assert.ok(popover.textContent?.includes("MapLibre"));
 });

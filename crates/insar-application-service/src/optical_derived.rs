@@ -120,27 +120,49 @@ pub struct OpticalDerivedTaskCreatedResult {
     pub snapshot: CoreServiceSnapshot,
 }
 
+pub fn provider_network_policy_for_channel_from_settings(
+    settings: &ApplicationNetworkSettings,
+    channel: insar_core::NetworkSourceChannel,
+) -> ProviderNetworkPolicy {
+    network_routes::policy_for_channel(channel, settings)
+}
+
 pub fn provider_network_policy_from_settings(
     settings: &ApplicationNetworkSettings,
 ) -> ProviderNetworkPolicy {
-    network_routes::policy_for_settings(network_routes::ServiceRoute::Ordinary, settings)
+    provider_network_policy_for_channel_from_settings(
+        settings,
+        insar_core::NetworkSourceChannel::Mpc,
+    )
 }
 
-pub fn read_network_policy_for_store_path(store_path: &Path) -> ProviderNetworkPolicy {
+pub fn read_channel_proxy_policy_for_store_path(
+    store_path: &Path,
+    channel: insar_core::NetworkSourceChannel,
+) -> ProviderNetworkPolicy {
     let settings_path = store_path.with_file_name("network-settings.json");
     let bytes = match std::fs::read(&settings_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return provider_network_policy_from_settings(&ApplicationNetworkSettings::default());
+            return provider_network_policy_for_channel_from_settings(
+                &ApplicationNetworkSettings::default(),
+                channel,
+            );
         }
         Err(_) => {
             eprintln!("[optical_derived] network settings read failed; using default policy");
-            return provider_network_policy_from_settings(&ApplicationNetworkSettings::default());
+            return provider_network_policy_for_channel_from_settings(
+                &ApplicationNetworkSettings::default(),
+                channel,
+            );
         }
     };
     if bytes.len() > 64 * 1024 {
         eprintln!("[optical_derived] network settings exceeded size limit; using default policy");
-        return provider_network_policy_from_settings(&ApplicationNetworkSettings::default());
+        return provider_network_policy_for_channel_from_settings(
+            &ApplicationNetworkSettings::default(),
+            channel,
+        );
     }
     match serde_json::from_slice::<ApplicationNetworkSettings>(&bytes) {
         Ok(settings) => {
@@ -149,17 +171,25 @@ pub fn read_network_policy_for_store_path(store_path: &Path) -> ProviderNetworkP
                     "[optical_derived] network settings validation failed; using default policy: code={}",
                     err.code()
                 );
-                return provider_network_policy_from_settings(
+                return provider_network_policy_for_channel_from_settings(
                     &ApplicationNetworkSettings::default(),
+                    channel,
                 );
             }
-            provider_network_policy_from_settings(&settings)
+            provider_network_policy_for_channel_from_settings(&settings, channel)
         }
         Err(_) => {
             eprintln!("[optical_derived] network settings JSON invalid; using default policy");
-            provider_network_policy_from_settings(&ApplicationNetworkSettings::default())
+            provider_network_policy_for_channel_from_settings(
+                &ApplicationNetworkSettings::default(),
+                channel,
+            )
         }
     }
+}
+
+pub fn read_network_policy_for_store_path(store_path: &Path) -> ProviderNetworkPolicy {
+    read_channel_proxy_policy_for_store_path(store_path, insar_core::NetworkSourceChannel::Mpc)
 }
 
 pub fn sign_mpc_optical_request_in_memory(
@@ -215,7 +245,9 @@ fn sign_single_asset_in_memory(
         asset.resolved_href = None;
         return Ok(());
     };
-    if parsed.scheme() == "file" {
+    // A Windows drive path such as `D:\scenes\B04.tif` also parses as a URL
+    // whose scheme is the drive letter, so it is a local file as well.
+    if parsed.scheme() == "file" || parsed.scheme().len() == 1 {
         asset.resolved_href = None;
         return Ok(());
     }
@@ -415,7 +447,7 @@ impl ApplicationService {
                 invalid_request("OPTICAL_DERIVED_REQUEST_DUPLICATE: duplicate request_id")
             })?;
 
-        let network_policy = self.network_policy(network_routes::ServiceRoute::Ordinary);
+        let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
         let result = (|| {
             let mut scenes = Vec::with_capacity(selected_items.len());
             for item in &selected_items {
@@ -2011,7 +2043,7 @@ pub(crate) fn execute_optical_derived_item(
     transfer_activity: &insar_download::TaskTransferActivityRegistry,
     cdse_session: Option<&(
         std::sync::Arc<insar_download::CdseOAuthSession>,
-        ProviderNetworkPolicy,
+        std::sync::RwLock<ProviderNetworkPolicy>,
     )>,
     work: insar_download::DownloadWork,
     control: insar_download::WorkerControl,
@@ -2166,7 +2198,7 @@ pub(crate) fn execute_optical_derived_item(
             };
         };
         let client = match crate::sentinel2_band_delivery::build_optical_http_client(
-            *network_policy,
+            *network_policy.read().unwrap_or_else(|e| e.into_inner()),
             "EOStage/OpticalDerivedCdseStage",
             Duration::from_secs(300),
         ) {
@@ -2509,6 +2541,57 @@ mod risk_audit_tests {
             "StageDirGuard must remove stage directory on drop"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_drive_letter_band_href_is_a_local_file_and_needs_no_signing() {
+        let mut request = insar_gis::OpticalDerivedRequest {
+            mode: insar_gis::OpticalDerivedMode::SingleSceneClip,
+            aoi_bbox_wgs84: [117.0, 31.0, 117.1, 31.1],
+            aoi_rings_wgs84: None,
+            band_order: vec!["B04".to_owned()],
+            target_crs: None,
+            target_resolution_m: None,
+            resampling: insar_gis::OpticalResampling::Nearest,
+            cloud_mask: insar_gis::OpticalCloudMaskPolicy::None,
+            mosaic_strategy: insar_gis::OpticalMosaicStrategy::QualityFirst,
+            max_temporal_span_days: None,
+            overwrite: false,
+            scenes: vec![insar_gis::OpticalSceneInput {
+                scene_id: "s1".to_owned(),
+                source_kind: insar_gis::OpticalSourceKind::Sentinel2L2a,
+                collection: "sentinel-2-l2a".to_owned(),
+                acquired_at: Some("2026-11-28T00:00:00Z".to_owned()),
+                cloud_cover_pct: Some(1.0),
+                footprint_bbox_wgs84: None,
+                footprint_rings_wgs84: None,
+                native_epsg: None,
+                band_assets: vec![insar_gis::OpticalBandAssetInput {
+                    band_id: "B04".to_owned(),
+                    stable_href: r"D:\scenes\S2A\B04.tif".to_owned(),
+                    resolved_href: Some(
+                        "https://stale.blob.core.windows.net/container/B04.tif".to_owned(),
+                    ),
+                    band_resolution_m: Some(10.0),
+                    role: None,
+                }],
+                qa_asset: None,
+                secondary_qa_asset: None,
+                stac_metadata: None,
+            }],
+            output_tif_path: std::path::PathBuf::from(r"D:\out\clip.tif"),
+            write_lineage_sidecar: false,
+            write_provenance_sidecars: false,
+        };
+
+        super::sign_mpc_optical_request_in_memory(
+            &mut request,
+            insar_core::ProviderNetworkPolicy::direct(),
+            &|| false,
+        )
+        .expect("a drive-letter path is a local file and needs no signing");
+
+        assert_eq!(request.scenes[0].band_assets[0].resolved_href, None);
     }
 
     #[test]

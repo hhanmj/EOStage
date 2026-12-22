@@ -5,7 +5,8 @@ import type {
   DesktopWorkbenchPageSnapshot,
 } from "./desktopShellBridge.ts";
 import type { Bbox } from "./bridge.ts";
-import type { OrbitRecheckInfo } from "./generated/v3-contracts.ts";
+import type { OrbitRecheckInfo, TaskCardSummaryV1 } from "./generated/v3-contracts.ts";
+import { parseTaskCardSummaryV1 } from "./taskCardSummaryParser.ts";
 import type { WrappedAoiEnvelope } from "./antimeridian.ts";
 import { canonicalDemIdentityTimestamp } from "./demIdentityTimestamp.ts";
 import { parseCanonicalGeometry, parseRenderGeometry } from "./geojsonGeometry.ts";
@@ -97,6 +98,7 @@ export type CoreTaskOperationProjection = {
   input_path?: string | null;
   source_vertical_datum?: string | null;
   convert?: boolean | null;
+  bbox?: [number, number, number, number] | null;
 };
 
 export type CoreTaskActiveItemProjection = {
@@ -169,6 +171,7 @@ export type CoreTaskSummaryProjection = {
   operation: CoreTaskOperationProjection | null;
   source_task_id?: string | null;
   auxiliary_kind?: string | null;
+  card_summary?: TaskCardSummaryV1 | null;
   actionable: boolean;
 };
 
@@ -321,6 +324,7 @@ export type TaskPageItemProjection = WorkbenchPageItemProjection & {
     reason_zh: string;
     retryable: boolean;
   } | null;
+  started_at?: string | null;
   finished_at: string | null;
   retryable: boolean;
   orbit_recheck: OrbitRecheckInfo | null;
@@ -396,6 +400,24 @@ function enumValue<T extends readonly string[]>(value: unknown, values: T): T[nu
     : null;
 }
 
+function parseTaskOperationBbox(value: unknown): [number, number, number, number] | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.length !== 4) return undefined;
+  const numbers = value.map((item) => (typeof item === "number" && Number.isFinite(item) ? item : null));
+  if (numbers.some((item) => item === null)) return undefined;
+  const [west, south, east, north] = numbers as [number, number, number, number];
+  if (
+    west < -180 || west > 180 ||
+    east < -180 || east > 180 ||
+    south < -90 || south > 90 ||
+    north < -90 || north > 90 ||
+    west >= east || south >= north
+  ) {
+    return undefined;
+  }
+  return [west, south, east, north];
+}
+
 function parseTaskOperation(value: unknown): CoreTaskOperationProjection | null | undefined {
   if (value === null) return null;
   const source = record(value);
@@ -403,7 +425,7 @@ function parseTaskOperation(value: unknown): CoreTaskOperationProjection | null 
     !source ||
     !exactKeys(source, [
       "operation_id", "kind", "phase", "region_id", "approved_worker_operation", "source_provider",
-      "input_path", "source_vertical_datum", "convert",
+      "input_path", "source_vertical_datum", "convert", "bbox",
     ])
   ) return undefined;
   const operationId = string(source.operation_id);
@@ -423,11 +445,13 @@ function parseTaskOperation(value: unknown): CoreTaskOperationProjection | null 
   const convert = source.convert === undefined || source.convert === null
     ? null
     : boolean(source.convert);
+  const bbox = parseTaskOperationBbox(source.bbox);
   if (!operationId || !kind || !phase || !regionId || !approvedWorkerOperation
       || (source.source_provider !== undefined && source.source_provider !== null && !sourceProvider)
       || (source.input_path !== undefined && source.input_path !== null && !inputPath)
       || (source.source_vertical_datum !== undefined && source.source_vertical_datum !== null && !sourceVerticalDatum)
-      || (source.convert !== undefined && source.convert !== null && convert === null)) return undefined;
+      || (source.convert !== undefined && source.convert !== null && convert === null)
+      || bbox === undefined) return undefined;
   return {
     operation_id: operationId,
     kind,
@@ -438,6 +462,7 @@ function parseTaskOperation(value: unknown): CoreTaskOperationProjection | null 
     ...(inputPath ? { input_path: inputPath } : {}),
     ...(sourceVerticalDatum ? { source_vertical_datum: sourceVerticalDatum } : {}),
     ...(convert !== null ? { convert } : {}),
+    ...(bbox !== null ? { bbox } : {}),
   };
 }
 
@@ -776,7 +801,7 @@ export function parseCoreTaskSummary(value: unknown): CoreTaskSummaryProjection 
       "task_id", "batch_id", "provider_id", "dataset_id", "concurrency", "task_type", "created_at", "status", "revision", "updated_at",
       "selected_count", "delivery_requested_count", "delivery_rejected_count", "checked_count", "active_count", "paused_count", "queued_count",
       "completed_count", "failed_count", "skipped_count", "cancelled_count", "output_root",
-      "terminal_bytes", "active_bytes", "other_bytes", "transferred_bytes", "total_bytes", "source_total_bytes", "bytes_per_second", "transfer_active_millis", "network_bytes_received", "reusable_verified_bytes", "reused_verified_bytes", "active_item", "active_progress", "failure_codes", "local_scan", "layout", "operation", "source_task_id", "auxiliary_kind", "actionable",
+      "terminal_bytes", "active_bytes", "other_bytes", "transferred_bytes", "total_bytes", "source_total_bytes", "bytes_per_second", "transfer_active_millis", "network_bytes_received", "reusable_verified_bytes", "reused_verified_bytes", "active_item", "active_progress", "failure_codes", "local_scan", "layout", "operation", "source_task_id", "auxiliary_kind", "card_summary", "actionable",
     ])
   ) return null;
 
@@ -804,6 +829,7 @@ export function parseCoreTaskSummary(value: unknown): CoreTaskSummaryProjection 
   const operation = parseTaskOperation(source.operation);
   const sourceTaskId = source.source_task_id == null ? null : string(source.source_task_id);
   const auxiliaryKind = source.auxiliary_kind == null ? null : string(source.auxiliary_kind);
+  const cardSummary = source.card_summary === undefined ? null : parseTaskCardSummaryV1(source.card_summary);
   const terminalBytes = safeInteger(source.terminal_bytes);
   const activeBytes = safeInteger(source.active_bytes);
   const otherBytes = safeInteger(source.other_bytes);
@@ -854,6 +880,7 @@ export function parseCoreTaskSummary(value: unknown): CoreTaskSummaryProjection 
     !outputRoot || !layout || actionable === null || operation === undefined ||
     source.source_task_id != null && sourceTaskId === null ||
     source.auxiliary_kind != null && auxiliaryKind === null ||
+    source.card_summary !== undefined && cardSummary === undefined ||
     terminalBytes === null ||
     activeBytes === null || otherBytes === null || transferredBytes === null || expectedTransferred === null ||
     !Number.isSafeInteger(expectedTransferred) || transferredBytes !== expectedTransferred ||
@@ -928,6 +955,7 @@ export function parseCoreTaskSummary(value: unknown): CoreTaskSummaryProjection 
     operation,
     ...(source.source_task_id !== undefined ? { source_task_id: sourceTaskId } : {}),
     ...(source.auxiliary_kind !== undefined ? { auxiliary_kind: auxiliaryKind } : {}),
+    ...(source.card_summary !== undefined ? { card_summary: cardSummary } : {}),
     actionable,
   };
 }
@@ -1256,6 +1284,7 @@ function parseTaskPageItem(value: unknown): TaskPageItemProjection | null {
           retryable: failureValue.retryable as boolean,
         }
       : undefined;
+  const startedAt = source?.started_at === undefined ? null : optionalString(source.started_at);
   const finishedAt = optionalString(source?.finished_at);
   const retryable = boolean(source?.retryable);
   const orbitRecheck = parseOrbitRecheck(source?.orbit_recheck);
@@ -1264,10 +1293,10 @@ function parseTaskPageItem(value: unknown): TaskPageItemProjection | null {
     !source ||
     !exactKeys(source, [
       "ordinal", "item", "checked", "status", "bytes_completed", "total_bytes", "bytes_per_second",
-      "attempt", "destination", "failure", "finished_at", "retryable", "source_total_bytes", "local_reuse", "orbit_recheck",
+      "attempt", "destination", "failure", "started_at", "finished_at", "retryable", "source_total_bytes", "local_reuse", "orbit_recheck",
     ]) ||
     !pageItem || status === null || bytesCompleted === null || totalBytes === undefined || bytesPerSecond === null ||
-    attempt === null || destination === undefined || failure === undefined || finishedAt === undefined || retryable === null ||
+    attempt === null || destination === undefined || failure === undefined || startedAt === undefined || finishedAt === undefined || retryable === null ||
     source.source_total_bytes != null && sourceTotalBytes === null ||
     localReuse === undefined || orbitRecheck === undefined
   ) return null;
@@ -1281,6 +1310,7 @@ function parseTaskPageItem(value: unknown): TaskPageItemProjection | null {
     attempt,
     destination,
     failure,
+    started_at: startedAt,
     finished_at: finishedAt,
     retryable,
     orbit_recheck: orbitRecheck,

@@ -469,7 +469,7 @@ test("Browser Fixture is deterministic, cancellable, and shell-only", async () =
   assert.equal(await bridge.ready(), true);
   assert.deepEqual(await bridge.app.getInfo(), {
     name: "EOStage",
-    version: "0.1.0-beta.1",
+    version: "0.1.3",
     offline: true,
   });
   assert.deepEqual(await bridge.dialog.pickOpenFile("Open", ["Any (*.*)"]), {
@@ -2603,6 +2603,34 @@ test("Tauri batch bridge uses exact prepare, confirm, append, resume, and start 
   assert.equal(resumed.ok, true);
   const started = await bridge.application.startNewlyConfirmedTask(confirmRequest.task_id);
   assert.equal(started.ok, true);
+  const preparedWithFrequencies = await bridge.application.prepareNisarSubsetBatchV2({
+    ...prepareRequest,
+    selected_frequencies: ["A"],
+  });
+  assert.deepEqual(preparedWithFrequencies, { ok: true, prepared: preparedBatch });
+  const invalidFrequencies = await bridge.application.prepareNisarSubsetBatchV2({
+    ...prepareRequest,
+    selected_frequencies: [],
+  });
+  assert.equal(invalidFrequencies.ok, false);
+  assert.equal(invalidFrequencies.code, "NISAR_SUBSET_V2_REQUEST_INVALID");
+  const preparedWithConcat = await bridge.application.prepareNisarSubsetBatchV2({
+    ...prepareRequest,
+    concat_adjacent_rslc_frames: true,
+  });
+  assert.deepEqual(preparedWithConcat, { ok: true, prepared: preparedBatch });
+  const confirmedWithConcat = await bridge.application.confirmNisarSubsetBatchTaskV2({
+    ...confirmRequest,
+    concat_adjacent_rslc_frames: true,
+  });
+  assert.equal(confirmedWithConcat.ok, true);
+  const invalidConcat = await bridge.application.prepareNisarSubsetBatchV2({
+    ...prepareRequest,
+    concat_adjacent_rslc_frames: "yes" as unknown as boolean,
+  });
+  assert.equal(invalidConcat.ok, false);
+  assert.equal(invalidConcat.code, "NISAR_SUBSET_V2_REQUEST_INVALID");
+
   assert.deepEqual(calls, [
     ["application_preflight_nisar_subset_batch_v2", { request: preflightRequest }],
     ["application_prepare_nisar_subset_batch_v2", { request: prepareRequest }],
@@ -2610,6 +2638,9 @@ test("Tauri batch bridge uses exact prepare, confirm, append, resume, and start 
     ["application_append_nisar_subset_batch_task_v2", { request: appendRequest }],
     ["application_resume_nisar_subset_task", { taskId: confirmRequest.task_id }],
     ["application_start_newly_confirmed_task", { taskId: confirmRequest.task_id }],
+    ["application_prepare_nisar_subset_batch_v2", { request: { ...prepareRequest, selected_frequencies: ["A"] } }],
+    ["application_prepare_nisar_subset_batch_v2", { request: { ...prepareRequest, concat_adjacent_rslc_frames: true } }],
+    ["application_confirm_nisar_subset_batch_task_v2", { request: { ...confirmRequest, concat_adjacent_rslc_frames: true } }],
   ]);
   assert.doesNotMatch(JSON.stringify(calls), /(?:url|secret|token|authorization|password)/i);
 });
@@ -2923,6 +2954,77 @@ test("Issue #51: Tauri bridge creates standalone orbit tasks and preserves forma
     assert.equal(demErr.context, "formal_dem_download");
     assert.match(demErr.error, /Native GIS Engine/);
   }
+});
+
+test("Tauri local file preview uses the authorized native command and validates its payload", async () => {
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  let payload: unknown = {
+    ok: true,
+    path: "/Users/me/Downloads/scenes.csv",
+    content: "id\n1\n",
+    truncated: false,
+    size_bytes: 6,
+  };
+  const dependencies: TauriBridgeDependencies = {
+    invoke: async (command, args) => {
+      calls.push([command, args]);
+      return payload;
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  };
+  const bridge = createTauriDesktopShellBridge(dependencies, "tauri://localhost/", false);
+
+  const result = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
+  assert.deepEqual(result, {
+    ok: true,
+    path: "/Users/me/Downloads/scenes.csv",
+    content: "id\n1\n",
+    truncated: false,
+    size_bytes: 6,
+  });
+  assert.deepEqual(calls, [[
+    "application_read_local_file_preview",
+    { path: "/Users/me/Downloads/scenes.csv" },
+  ]]);
+
+  payload = { ok: true, path: "/Users/me/Downloads/scenes.csv" };
+  const malformed = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
+  assert.equal(malformed.ok, false);
+});
+
+test("Tauri Open and Reveal accept the host-validated canonical identity", async () => {
+  const dependencies: TauriBridgeDependencies = {
+    invoke: async (command) => ({
+      ok: true,
+      path: command === "application_open_local_file"
+        ? "/private/tmp/authorized/scenes.csv"
+        : "/private/tmp/authorized/features.kml",
+    }),
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  };
+  const bridge = createTauriDesktopShellBridge(dependencies, "tauri://localhost/", false);
+  assert.deepEqual(await bridge.application.openLocalFile!("/tmp/authorized/scenes.csv"), {
+    ok: true,
+    path: "/private/tmp/authorized/scenes.csv",
+  });
+  assert.deepEqual(await bridge.application.revealLocalFile!("/tmp/authorized/features.kml"), {
+    ok: true,
+    path: "/private/tmp/authorized/features.kml",
+  });
 });
 
 test("Tauri raster probe availability uses the named native command", async () => {

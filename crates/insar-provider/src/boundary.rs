@@ -4,7 +4,8 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use insar_core::{
-    canonicalized_authoritative_polygonal_geojson, ContractError, ProviderResult, ProxyPolicy,
+    canonicalized_authoritative_polygonal_geojson, validated_already_canonical_polygonal_geojson,
+    ContractError, ProviderResult, ProxyPolicy,
 };
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
@@ -28,7 +29,7 @@ pub const TIANDITU_ATTRIBUTION: &str = "国家地理信息公共服务平台（�
 pub const TIANDITU_ADMIN_URL: &str = "https://api.tianditu.gov.cn/v2/administrative";
 /// OSMF and the other boundary sources ask that automated clients identify the
 /// application and a contact. Keep the version equal to `src-tauri/tauri.conf.json`.
-pub const EOSTAGE_USER_AGENT: &str = "EOStage/0.1.0-beta.1 (+https://github.com/hhanmj/EOStage)";
+pub const EOSTAGE_USER_AGENT: &str = "EOStage/0.1.3 (+https://github.com/hhanmj/EOStage)";
 pub const NOMINATIM_USER_AGENT: &str = EOSTAGE_USER_AGENT;
 
 const MAX_RESULT_LIMIT: usize = 20;
@@ -220,6 +221,14 @@ pub trait ChinaBoundaryProvider: Send + Sync {
         ))
     }
 
+    fn resolve_adcode_with_fallback(
+        &self,
+        adcode: &str,
+        _parent_adcode: Option<&str>,
+    ) -> ProviderResult<ProviderBoundaryFeature> {
+        self.resolve_exact_adcode(adcode)
+    }
+
     fn search(
         &self,
         province: &str,
@@ -298,6 +307,7 @@ impl NominatimQuery {
 pub struct NominatimBoundaryProvider {
     client: Client,
     endpoint: Url,
+    route: ProxyPolicy,
 }
 
 impl NominatimBoundaryProvider {
@@ -314,6 +324,10 @@ impl NominatimBoundaryProvider {
             )
         })?;
         Self::build(endpoint, route)
+    }
+
+    pub fn proxy_policy(&self) -> ProxyPolicy {
+        self.route
     }
 
     #[doc(hidden)]
@@ -367,7 +381,11 @@ impl NominatimBoundaryProvider {
                     "client_build",
                 )
             })?;
-        Ok(Self { client, endpoint })
+        Ok(Self {
+            client,
+            endpoint,
+            route,
+        })
     }
 
     fn get_json(&self, endpoint: Url, params: &BTreeMap<String, String>) -> ProviderResult<Value> {
@@ -470,11 +488,12 @@ impl NominatimBoundaryProvider {
 pub struct DataVBoundaryProvider {
     client: Client,
     root: Url,
+    route: ProxyPolicy,
 }
 
 impl DataVBoundaryProvider {
     pub fn production() -> ProviderResult<Self> {
-        Self::production_with_route(ProxyPolicy::System)
+        Self::production_with_route(ProxyPolicy::Direct)
     }
 
     pub fn production_with_route(route: ProxyPolicy) -> ProviderResult<Self> {
@@ -486,6 +505,10 @@ impl DataVBoundaryProvider {
             )
         })?;
         Self::build(root, route)
+    }
+
+    pub fn proxy_policy(&self) -> ProxyPolicy {
+        self.route
     }
 
     #[doc(hidden)]
@@ -525,7 +548,11 @@ impl DataVBoundaryProvider {
                         "client_build",
                     )
                 })?;
-        Ok(Self { client, root })
+        Ok(Self {
+            client,
+            root,
+            route: ProxyPolicy::Direct,
+        })
     }
 
     fn build(root: Url, route: ProxyPolicy) -> ProviderResult<Self> {
@@ -544,7 +571,11 @@ impl DataVBoundaryProvider {
                     "client_build",
                 )
             })?;
-        Ok(Self { client, root })
+        Ok(Self {
+            client,
+            root,
+            route,
+        })
     }
 
     fn get_json(&self, path: &str) -> ProviderResult<Value> {
@@ -642,6 +673,66 @@ impl DataVBoundaryProvider {
             source: "DataV areas_v3".to_owned(),
             attribution: Some(DATAV_ATTRIBUTION.to_owned()),
         })
+    }
+
+    /// Resolve one DataV geometry by an already-authoritative six-digit adcode,
+    /// falling back to `{parent}_full.json` or `{adcode}_full.json` only when
+    /// `{adcode}.json` returns HTTP 404.
+    pub fn resolve_adcode_with_full_fallback(
+        &self,
+        adcode: &str,
+        parent_adcode: Option<&str>,
+    ) -> ProviderResult<ProviderBoundaryFeature> {
+        match self.resolve_exact_adcode(adcode) {
+            Ok(feature) => Ok(feature),
+            Err(err)
+                if err.code == "BOUNDARY_PROVIDER_HTTP_ERROR"
+                    && err.debug_context.get("http_status").and_then(Value::as_u64)
+                        == Some(404) =>
+            {
+                if let Some(parent) = parent_adcode.filter(|parent| {
+                    parent.len() == 6 && parent.bytes().all(|byte| byte.is_ascii_digit())
+                }) {
+                    if let Ok(mut batch) = self.resolve_adcode_geometry_batch(parent) {
+                        if let Some(mut feature) = batch.features.remove(adcode) {
+                            feature.source = "DataV areas_v3".to_owned();
+                            return Ok(feature);
+                        }
+                    }
+                }
+                if adcode.ends_with("00") {
+                    if let Ok(value) = self.get_json_exact(&format!("{adcode}_full.json")) {
+                        let geometry = normalize_datav_geometry(value)?;
+                        let name = DATAV_PROVINCES
+                            .iter()
+                            .find(|(code, _)| *code == adcode)
+                            .map(|(_, name)| (*name).to_owned())
+                            .unwrap_or_else(|| adcode.to_owned());
+                        let admin_level = if adcode == "100000" {
+                            "country"
+                        } else if adcode.ends_with("0000") {
+                            "province"
+                        } else {
+                            "city"
+                        };
+                        return Ok(ProviderBoundaryFeature {
+                            provider_object_id: adcode.to_owned(),
+                            name: name.clone(),
+                            display_name: name,
+                            country_code: Some("CN".to_owned()),
+                            admin_level: Some(admin_level.to_owned()),
+                            geometry: geometry.geometry,
+                            geometry_kind: geometry.geometry_kind,
+                            bbox: geometry.bbox,
+                            source: "DataV areas_v3".to_owned(),
+                            attribution: Some(DATAV_ATTRIBUTION.to_owned()),
+                        });
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Retrieve a DataV `_full.json` document strictly as batch geometry
@@ -966,6 +1057,14 @@ impl ChinaBoundaryProvider for DataVBoundaryProvider {
 
     fn resolve_exact_adcode(&self, adcode: &str) -> ProviderResult<ProviderBoundaryFeature> {
         DataVBoundaryProvider::resolve_exact_adcode(self, adcode)
+    }
+
+    fn resolve_adcode_with_fallback(
+        &self,
+        adcode: &str,
+        parent_adcode: Option<&str>,
+    ) -> ProviderResult<ProviderBoundaryFeature> {
+        DataVBoundaryProvider::resolve_adcode_with_full_fallback(self, adcode, parent_adcode)
     }
 
     fn search(
@@ -1490,6 +1589,30 @@ pub fn normalize_polygonal_geometry(value: Value) -> Result<NormalizedGeometry, 
     })
 }
 
+/// Fast fail-closed validation for an already-canonicalized authoritative
+/// Polygon/MultiPolygon (skipping redundant Boolean unions on large geometries).
+pub fn validate_authoritative_polygonal_geometry(
+    value: Value,
+) -> Result<NormalizedGeometry, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "polygon geometry is not an object".to_owned())?;
+    let validated = validated_already_canonical_polygonal_geojson(object).ok_or_else(|| {
+        "polygon geometry is not a valid authoritative Polygon/MultiPolygon".to_owned()
+    })?;
+    let geometry_kind = validated
+        .geojson
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "canonical geometry type is missing".to_owned())?
+        .to_ascii_lowercase();
+    Ok(NormalizedGeometry {
+        geometry: Value::Object(validated.geojson),
+        geometry_kind,
+        bbox: validated.bbox,
+    })
+}
+
 fn normalize_datav_geometry(mut value: Value) -> ProviderResult<NormalizedGeometry> {
     let mut geometry = extract_datav_geometry(value.take()).map_err(|reason| {
         boundary_error(
@@ -1505,12 +1628,14 @@ fn normalize_datav_geometry(mut value: Value) -> ProviderResult<NormalizedGeomet
             &reason,
         )
     })?;
-    // Normalize shared provider boundaries before applying the nonlinear
+    // Normalize shared provider boundaries once before applying the nonlinear
     // GCJ-02 -> WGS84 coordinate transform. Transforming adjacent source
     // components independently can create microscopic sliver overlaps even
     // when the original authoritative boundary is a clean union.
     transform_datav_coordinates(&mut geometry);
-    normalize_polygonal_geometry(geometry).map_err(|reason| {
+    // Validate transformed coordinates and derive WGS84 bbox without repeating
+    // the full Boolean union.
+    validate_authoritative_polygonal_geometry(geometry).map_err(|reason| {
         boundary_error(
             "BOUNDARY_GEOMETRY_UNAVAILABLE",
             "DataV 行政区结果没有可用的真实面几何",

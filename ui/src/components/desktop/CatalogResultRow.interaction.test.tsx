@@ -35,7 +35,7 @@ test("full product name inserts break opportunities after underscores without tr
   assert.equal(view.container.querySelectorAll("wbr").length, scene.file_name!.split("_").length - 1);
 });
 
-test("dot-delimited HLS product name inserts break opportunities after dots and wraps safely", () => {
+test("dot-delimited HLS and long product names use middle-ellipsis truncation preserving start and suffix", () => {
   const hlsId = "HLS.S30.T51SUA.2025165T024529.v2.0";
   const view = render(<ProductName value={hlsId} />);
   assert.equal(view.container.textContent, hlsId);
@@ -52,8 +52,29 @@ test("dot-delimited HLS product name inserts break opportunities after dots and 
   const rowView = render(<CatalogResultRow scene={hlsScene} family="optical" />);
   const nameEl = rowView.getByTestId("product-name");
   assert.equal(nameEl.textContent, hlsId);
+  assert.equal(nameEl.getAttribute("title"), hlsId);
+  assert.equal(nameEl.className.includes("min-w-0 flex-1"), true);
   assert.equal(nameEl.className.includes("truncate"), false);
-  assert.equal(nameEl.className.includes("[overflow-wrap:anywhere]"), true);
+  const tailSpan = nameEl.querySelector("span.shrink-0");
+  assert.ok(tailSpan, "MiddleTruncateText must pin a shrink-0 tail span");
+  assert.ok(tailSpan.textContent?.endsWith(".v2.0"), `expected suffix .v2.0, got ${tailSpan.textContent}`);
+  cleanup();
+
+  for (const ext of [".zip", ".tif", ".h5"]) {
+    const longFile = `NISAR_L1_PR_RSLC_012_045_A_008_20250101T000000_20250101T000030_D00400_N_F_J_001${ext}`;
+    const extRow = render(
+      <CatalogResultRow
+        scene={{ ...scene, scene_id: longFile, file_name: longFile }}
+        family="sar"
+      />,
+    );
+    const extNameEl = extRow.getByTestId("product-name");
+    assert.equal(extNameEl.textContent, longFile);
+    assert.equal(extNameEl.getAttribute("title"), longFile);
+    const extTail = extNameEl.querySelector("span.shrink-0");
+    assert.ok(extTail?.textContent?.endsWith(ext), `expected suffix ${ext}, got ${extTail?.textContent}`);
+    cleanup();
+  }
 });
 
 test("row hover calls the map highlight callback and preserves the download action", () => {
@@ -173,7 +194,7 @@ test("optical eligible row renders AOI clip button and forwards scene_id", () =>
     />,
   );
   const nameEl = view.getByTestId("product-name");
-  assert.equal(nameEl.className.includes("min-w-[180px]"), true);
+  assert.equal(nameEl.className.includes("min-w-0"), true);
   assert.equal(nameEl.className.includes("truncate"), false);
   const clipBtn = view.getByTestId("btn-optical-aoi-clip-row");
   fireEvent.click(clipBtn);
@@ -651,4 +672,37 @@ test("USGS Declassified KeyHole rows distinguish free digitized scenes from Eart
   assert.equal(checkboxBtn.disabled, true);
   fireEvent.click(checkboxBtn);
   assert.equal(checkedOrderRow, false);
+});
+
+test("Fix 2: single-click highlights scene without zooming while double-click focuses footprint on map (ignoring interactive controls)", () => {
+  cleanup();
+  const selectedIds: string[] = [];
+  const focusedScenes: SceneRow[] = [];
+  const view = render(
+    <CatalogResultRow
+      scene={scene}
+      family="sar"
+      onSelectScene={(id) => selectedIds.push(id)}
+      onFocusScene={(sc) => focusedScenes.push(sc)}
+      onToggleCheckScene={() => {}}
+    />,
+  );
+  const rowEl = view.container.querySelector(`[data-scene-id="${scene.scene_id}"]`) as HTMLElement;
+  assert.ok(rowEl !== null);
+
+  // Single click selects/highlights only — NEVER triggers map zoom.
+  fireEvent.click(rowEl);
+  assert.deepEqual(selectedIds, [scene.scene_id]);
+  assert.equal(focusedScenes.length, 0);
+
+  // Double-click on the checkbox button must NOT zoom the map.
+  const checkbox = view.container.querySelector("button") as HTMLButtonElement;
+  assert.ok(checkbox !== null);
+  fireEvent.doubleClick(checkbox);
+  assert.equal(focusedScenes.length, 0);
+
+  // Double-click on the row body triggers map zoom/fit to the scene footprint.
+  fireEvent.doubleClick(rowEl);
+  assert.equal(focusedScenes.length, 1);
+  assert.equal(focusedScenes[0].scene_id, scene.scene_id);
 });

@@ -442,6 +442,28 @@ pub fn validate_segment_response(
         return malformed(MalformedEvidenceReason::ExpectedRangeOutsidePlan);
     }
 
+    validate_expected_range_response(plan, expected, evidence)
+}
+
+pub fn validate_probe_response(
+    plan: &SegmentPlan,
+    expected_probe: &SegmentRange,
+    evidence: &SegmentResponseEvidence,
+) -> SegmentResponseDecision {
+    let within_plan_bounds =
+        expected_probe.start < expected_probe.end && expected_probe.end <= plan.total_length();
+    if !within_plan_bounds {
+        return malformed(MalformedEvidenceReason::ExpectedRangeOutsidePlan);
+    }
+
+    validate_expected_range_response(plan, expected_probe, evidence)
+}
+
+fn validate_expected_range_response(
+    plan: &SegmentPlan,
+    expected: &SegmentRange,
+    evidence: &SegmentResponseEvidence,
+) -> SegmentResponseDecision {
     match evidence.status {
         SegmentResponseStatus::RetryableFailure => {
             return SegmentResponseDecision::RetrySameSegment;
@@ -587,4 +609,201 @@ pub fn accept_ranges_supports_bytes(header: Option<&str>) -> bool {
     };
     raw.split(',')
         .any(|token| token.trim().eq_ignore_ascii_case("bytes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn multisegment_plan_with_etag(total_length: u64, etag: &str) -> SegmentPlan {
+        let decision = plan_segments(&SegmentPlanningInput {
+            remote_length: RemoteLength::Known(total_length),
+            range_capability: RangeCapability::Proven,
+            etag: EntityTag::Strong(etag.to_owned()),
+            last_modified: None,
+            frozen_checksum: None,
+            context: SegmentPlanContext::Fresh,
+            requested_level: SegmentLevel::Four,
+            minimum_segment_bytes: 2 * 1024 * 1024,
+            maximum_segment_policy: MaximumSegmentPolicy::Unbounded,
+        });
+        match decision {
+            SegmentPlanningDecision::Segmented(plan) => plan,
+            other => panic!("expected multi-segment plan, got {other:?}"),
+        }
+    }
+
+    fn single_byte_probe_evidence(total: u64, etag: &str) -> SegmentResponseEvidence {
+        SegmentResponseEvidence {
+            status: SegmentResponseStatus::PartialContent,
+            content_range: parse_content_range(&format!("bytes 0-0/{total}")),
+            content_length: Some(1),
+            etag: EntityTag::Strong(etag.to_owned()),
+            last_modified: None,
+        }
+    }
+
+    #[test]
+    fn validate_probe_response_accepts_single_byte_probe_against_multisegment_plan() {
+        let total = 18 * 1024 * 1024;
+        let plan = multisegment_plan_with_etag(total, "\"burst-s3-etag-v1\"");
+        assert_eq!(plan.ranges().len(), 4);
+        let probe_range = SegmentRange { start: 0, end: 1 };
+        assert!(!plan.contains_range(&probe_range));
+
+        let evidence = single_byte_probe_evidence(total, "\"burst-s3-etag-v1\"");
+        assert_eq!(
+            validate_segment_response(&plan, &probe_range, &evidence),
+            SegmentResponseDecision::FailMalformedEvidence(
+                MalformedEvidenceReason::ExpectedRangeOutsidePlan,
+            )
+        );
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &evidence),
+            SegmentResponseDecision::AcceptSegment
+        );
+
+        let lm = LastModified::new("Sun, 20 Dec 2026 00:00:00 GMT");
+        let SegmentPlanningDecision::Segmented(lm_plan) = plan_segments(&SegmentPlanningInput {
+            remote_length: RemoteLength::Known(total),
+            range_capability: RangeCapability::Proven,
+            etag: EntityTag::Absent,
+            last_modified: Some(lm.clone()),
+            frozen_checksum: None,
+            context: SegmentPlanContext::Fresh,
+            requested_level: SegmentLevel::Four,
+            minimum_segment_bytes: 2 * 1024 * 1024,
+            maximum_segment_policy: MaximumSegmentPolicy::Unbounded,
+        }) else {
+            panic!("expected conditional Last-Modified multi-segment plan");
+        };
+        let lm_evidence = SegmentResponseEvidence {
+            status: SegmentResponseStatus::PartialContent,
+            content_range: parse_content_range(&format!("bytes 0-0/{total}")),
+            content_length: Some(1),
+            etag: EntityTag::Absent,
+            last_modified: Some(lm),
+        };
+        assert_eq!(
+            validate_probe_response(&lm_plan, &probe_range, &lm_evidence),
+            SegmentResponseDecision::AcceptSegment
+        );
+    }
+
+    #[test]
+    fn validate_probe_response_rejects_invalid_bounds_and_wrong_range() {
+        let total = 18 * 1024 * 1024;
+        let plan = multisegment_plan_with_etag(total, "\"burst-s3-etag-v1\"");
+        let valid_evidence = single_byte_probe_evidence(total, "\"burst-s3-etag-v1\"");
+
+        assert_eq!(
+            validate_probe_response(&plan, &SegmentRange { start: 0, end: 0 }, &valid_evidence),
+            SegmentResponseDecision::FailMalformedEvidence(
+                MalformedEvidenceReason::ExpectedRangeOutsidePlan,
+            )
+        );
+        assert_eq!(
+            validate_probe_response(&plan, &SegmentRange { start: 2, end: 1 }, &valid_evidence),
+            SegmentResponseDecision::FailMalformedEvidence(
+                MalformedEvidenceReason::ExpectedRangeOutsidePlan,
+            )
+        );
+        assert_eq!(
+            validate_probe_response(
+                &plan,
+                &SegmentRange {
+                    start: 0,
+                    end: total + 1,
+                },
+                &valid_evidence,
+            ),
+            SegmentResponseDecision::FailMalformedEvidence(
+                MalformedEvidenceReason::ExpectedRangeOutsidePlan,
+            )
+        );
+
+        let probe_range = SegmentRange { start: 0, end: 1 };
+        let mut wrong_start = valid_evidence.clone();
+        wrong_start.content_range = parse_content_range(&format!("bytes 1-1/{total}"));
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &wrong_start),
+            SegmentResponseDecision::FailMalformedEvidence(MalformedEvidenceReason::WrongStart)
+        );
+
+        let mut wrong_end = valid_evidence.clone();
+        wrong_end.content_range = parse_content_range(&format!("bytes 0-1/{total}"));
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &wrong_end),
+            SegmentResponseDecision::FailMalformedEvidence(MalformedEvidenceReason::WrongEnd)
+        );
+
+        let mut missing_cr = valid_evidence;
+        missing_cr.content_range = None;
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &missing_cr),
+            SegmentResponseDecision::FailMalformedEvidence(
+                MalformedEvidenceReason::MissingContentRange,
+            )
+        );
+    }
+
+    #[test]
+    fn validate_probe_response_rejects_wrong_total_content_length_and_etag_mismatch() {
+        let total = 18 * 1024 * 1024;
+        let plan = multisegment_plan_with_etag(total, "\"burst-s3-etag-v1\"");
+        let probe_range = SegmentRange { start: 0, end: 1 };
+        let base = single_byte_probe_evidence(total, "\"burst-s3-etag-v1\"");
+
+        let mut wrong_total = base.clone();
+        wrong_total.content_range = parse_content_range(&format!("bytes 0-0/{}", total + 4096));
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &wrong_total),
+            SegmentResponseDecision::FailRemoteIdentityConflict(
+                IdentityConflictReason::TotalLengthChanged,
+            )
+        );
+
+        let mut missing_total = base.clone();
+        missing_total.content_range = parse_content_range("bytes 0-0/*");
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &missing_total),
+            SegmentResponseDecision::FailMalformedEvidence(MalformedEvidenceReason::MissingTotal)
+        );
+
+        let mut wrong_content_length = base.clone();
+        wrong_content_length.content_length = Some(2);
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &wrong_content_length),
+            SegmentResponseDecision::FailMalformedEvidence(
+                MalformedEvidenceReason::ContentLengthMismatch,
+            )
+        );
+
+        let mut etag_mismatch = base.clone();
+        etag_mismatch.etag = EntityTag::Strong("\"burst-s3-etag-v2\"".to_owned());
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &etag_mismatch),
+            SegmentResponseDecision::FailRemoteIdentityConflict(
+                IdentityConflictReason::ValidatorChanged,
+            )
+        );
+
+        let mut weak_etag = base.clone();
+        weak_etag.etag = EntityTag::Weak("W/\"burst-s3-etag-v1\"".to_owned());
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &weak_etag),
+            SegmentResponseDecision::RestartNativeSingleStream(
+                RestartReason::MissingRequiredValidator,
+            )
+        );
+
+        let mut full_body = base;
+        full_body.status = SegmentResponseStatus::FullBodyOk;
+        assert_eq!(
+            validate_probe_response(&plan, &probe_range, &full_body),
+            SegmentResponseDecision::RestartNativeSingleStream(
+                RestartReason::RangeRequestReturnedFullBody,
+            )
+        );
+    }
 }

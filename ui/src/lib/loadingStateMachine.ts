@@ -1,3 +1,4 @@
+import { t, translate } from "../i18n/index.ts";
 /**
  * Pure, framework-free state math for loading/waiting rhythms:
  * - 300ms delay / 500ms minimum hold gate (prevents sub-300ms flicker)
@@ -49,6 +50,7 @@ export interface EtaEstimateInput {
   completed?: number | null;
   total?: number | null;
   ratePerSecond?: number | null;
+  baselineCompleted?: number | null;
 }
 
 export interface EtaEstimateResult {
@@ -57,33 +59,50 @@ export interface EtaEstimateResult {
   textZh: string;
 }
 
-/**
- * Formats estimated remaining seconds into concise Chinese duration copy.
- */
+export function formatTaskEta(result: EtaEstimateResult): string {
+  if (result.kind === "hidden") return "";
+  return result.secondsLeft === null ? t("downloads.row.etaEstimating") : formatEtaSeconds(result.secondsLeft, t);
+}
+
 export function formatEtaSecondsZh(seconds: number): string {
+  return formatEtaSeconds(seconds, (key, values) => translate("zh-CN", key, values));
+}
+
+function formatEtaSeconds(seconds: number, tr: typeof t): string {
   const safe = Math.max(1, Math.ceil(seconds));
   if (safe < 60) {
-    return `约 ${safe} 秒剩余`;
+    return tr("downloads.row.etaSeconds", { safe });
   }
   const totalMinutes = Math.floor(safe / 60);
   const remSeconds = safe % 60;
   if (totalMinutes < 60) {
     return remSeconds > 0 && totalMinutes < 10
-      ? `约 ${totalMinutes} 分 ${remSeconds} 秒剩余`
-      : `约 ${totalMinutes} 分钟剩余`;
+      ? tr("downloads.row.etaMinutesSeconds", { totalMinutes, remSeconds })
+      : tr("downloads.row.etaMinutes", { totalMinutes });
   }
   const hours = Math.floor(totalMinutes / 60);
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    return remHours > 0 ? tr("downloads.row.etaDaysHours", { days, remHours }) : tr("downloads.row.etaDays", { days });
+  }
   const remMinutes = totalMinutes % 60;
-  return remMinutes > 0 ? `约 ${hours} 小时 ${remMinutes} 分剩余` : `约 ${hours} 小时剩余`;
+  return remMinutes > 0 ? tr("downloads.row.etaHoursMinutes", { hours, remMinutes }) : tr("downloads.row.etaHours", { hours });
 }
 
 /**
  * Estimates time left for counted progress (bytes or items).
  * Shows "估算中…" during the first 1 second (or before measurable rate), then
  * returns remaining seconds & formatted text.
+ *
+ * When `ratePerSecond` is a finite number <= 0 (or non-finite number), it is treated
+ * as authoritative zero live speed and immediately returns "估算中…".
+ * Only when `ratePerSecond` is null/undefined (e.g. item-count or LongWork progress
+ * without byte-rate telemetry) is fallback rate derived from strictly positive
+ * progress completed since `baselineCompleted` in the current session.
  */
 export function estimateRemainingEta(input: EtaEstimateInput): EtaEstimateResult {
-  const { startedAtMs, nowMs, completed, total, ratePerSecond } = input;
+  const { startedAtMs, nowMs, completed, total, ratePerSecond, baselineCompleted } = input;
   if (total == null || !Number.isFinite(total) || total <= 0) {
     return { kind: "hidden", secondsLeft: null, textZh: "" };
   }
@@ -97,12 +116,25 @@ export function estimateRemainingEta(input: EtaEstimateInput): EtaEstimateResult
     return { kind: "estimating", secondsLeft: null, textZh: "估算中…" };
   }
 
-  const measuredRate =
-    ratePerSecond != null && Number.isFinite(ratePerSecond) && ratePerSecond > 0
-      ? ratePerSecond
-      : done > 0
-      ? done / (elapsedMs / 1000)
+  if (typeof ratePerSecond === "number") {
+    if (!Number.isFinite(ratePerSecond) || ratePerSecond <= 0) {
+      return { kind: "estimating", secondsLeft: null, textZh: "估算中…" };
+    }
+    const remainingUnits = total - done;
+    const secondsLeft = Math.max(1, Math.ceil(remainingUnits / ratePerSecond));
+    return {
+      kind: "eta",
+      secondsLeft,
+      textZh: formatEtaSecondsZh(secondsLeft),
+    };
+  }
+
+  const baseline =
+    baselineCompleted != null && Number.isFinite(baselineCompleted)
+      ? Math.max(0, Math.min(done, baselineCompleted))
       : 0;
+  const sessionDelta = Math.max(0, done - baseline);
+  const measuredRate = sessionDelta > 0 ? sessionDelta / (elapsedMs / 1000) : 0;
 
   if (!Number.isFinite(measuredRate) || measuredRate <= 0) {
     return { kind: "estimating", secondsLeft: null, textZh: "估算中…" };
@@ -128,6 +160,11 @@ export interface TaskEtaLike {
   completed_items_count?: number;
 }
 
+export interface TaskEtaBaseline {
+  doneBytes?: number | null;
+  completedItems?: number | null;
+}
+
 /**
  * Estimates remaining ETA for a running download/transfer task from bytes first
  * (when reliable total_bytes exists) and falls back to item count (>1 items).
@@ -135,7 +172,8 @@ export interface TaskEtaLike {
 export function estimateDownloadTaskEta(
   task: TaskEtaLike,
   runningStartedAtMs: number | null,
-  nowMs: number
+  nowMs: number,
+  baseline?: TaskEtaBaseline
 ): EtaEstimateResult {
   if (task.status !== "running" || runningStartedAtMs == null) {
     return { kind: "hidden", secondsLeft: null, textZh: "" };
@@ -151,9 +189,8 @@ export function estimateDownloadTaskEta(
       completed: task.done_bytes,
       total: task.total_bytes,
       ratePerSecond:
-        typeof task.bytes_per_second === "number" && task.bytes_per_second > 0
-          ? task.bytes_per_second
-          : null,
+        typeof task.bytes_per_second === "number" ? task.bytes_per_second : null,
+      baselineCompleted: baseline?.doneBytes ?? 0,
     });
   }
   if (typeof task.items_count === "number" && task.items_count > 1) {
@@ -162,6 +199,7 @@ export function estimateDownloadTaskEta(
       nowMs,
       completed: task.completed_items_count ?? 0,
       total: task.items_count,
+      baselineCompleted: baseline?.completedItems ?? 0,
     });
   }
   return { kind: "hidden", secondsLeft: null, textZh: "" };

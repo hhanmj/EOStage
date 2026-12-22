@@ -22,6 +22,7 @@ import type {
   ResolvedPreviewAsset,
   SarDownloadPolicySettings,
   SearchCancelOutcome,
+  SnapshotItem,
   StoreTaskSourceBatchPage,
   StoreTaskSourceBatchPageRequest,
   TaskConflictFileDeleteResult,
@@ -239,6 +240,47 @@ export type DesktopAoiNormalizeRequest = {
   download_mode?: "merge" | "split" | string;
 };
 
+export type DesktopInspectLocalGisFileRequest = {
+  path: string;
+  render_preview?: boolean;
+  max_preview_dim?: number;
+};
+
+export type DesktopLocalGisMetadata = {
+  driver?: string | null;
+  width?: number | null;
+  height?: number | null;
+  band_count?: number | null;
+  dtype?: unknown;
+  feature_count?: number | null;
+  fields?: string[];
+  display_field?: string | null;
+  bbox_truncated?: boolean | null;
+};
+
+export type DesktopLocalGisInspectResult =
+  | {
+      ok: true;
+      kind: "raster" | "vector";
+      path: string;
+      file_name: string;
+      extension: string;
+      size_bytes: number;
+      can_map_preview: boolean;
+      map_preview_reason?: string | null;
+      crs?: string | null;
+      wgs84_bbox?: [number, number, number, number] | null;
+      preview_data_url?: string | null;
+      vector_geojson?: DesktopJsonObject | null;
+      aoi_geometry?: DesktopJsonObject | null;
+      metadata?: DesktopLocalGisMetadata;
+    }
+  | {
+      ok: false;
+      error: string;
+      code?: string | null;
+    };
+
 export type DesktopAdminBoundarySearchRequest = {
   query?: string;
   province?: string;
@@ -329,6 +371,65 @@ export type DesktopBurstCreateAssetTaskRequest = {
   layout: DownloadLayout;
   concurrency: number;
   created_at: string;
+  reconstruct_safe?: boolean;
+  enforce_esd_min_bursts?: boolean;
+};
+
+export type DesktopS1BurstSafePlanBurstInput = {
+  burst_id: string;
+  acquisition_date?: string | null;
+  subswath?: string | null;
+  polarization?: string | null;
+  relative_burst_id?: number | null;
+  absolute_burst_id?: number | null;
+  relative_orbit?: number | null;
+  platform?: string | null;
+  pass_direction?: string | null;
+  mission_data_take_id?: number | null;
+};
+
+export type DesktopS1BurstSafePlanRequest = {
+  selected_bursts: DesktopS1BurstSafePlanBurstInput[];
+  candidate_batch_bursts?: DesktopS1BurstSafePlanBurstInput[];
+  source_batch_id?: string | null;
+  enforce_esd_min_bursts?: boolean;
+};
+
+export type DesktopS1BurstSafeEsdWarning = {
+  group_key: string;
+  acquisition_date: string;
+  subswath: string;
+  polarization: string;
+  burst_count: number;
+  min_required: number;
+  suggested_neighbor_burst_ids: string[];
+};
+
+export type DesktopS1BurstSafeSbasIncompleteDate = {
+  acquisition_date: string;
+  missing_relative_burst_ids: number[];
+};
+
+export type DesktopS1BurstSafeSbasTrackSummary = {
+  track_number: number;
+  subswath: string;
+  polarization: string;
+  recommended_common_burst_ids: number[];
+  total_dates: number;
+  complete_date_count: number;
+  incomplete_dates: DesktopS1BurstSafeSbasIncompleteDate[];
+};
+
+export type DesktopS1BurstSafePlanReport = {
+  acquisition_group_count: number;
+  predicted_safe_count: number;
+  selected_burst_count: number;
+  subswaths: string[];
+  polarizations: string[];
+  esd_warnings: DesktopS1BurstSafeEsdWarning[];
+  sbas_tracks: DesktopS1BurstSafeSbasTrackSummary[];
+  requires_paired_assets: boolean;
+  unparseable_burst_ids: string[];
 };
 
 export type DesktopBurstAppendAssetTaskRequest = {
@@ -374,6 +475,16 @@ export type DesktopOpenTaskOutputRequest = {
 
 export type DesktopOpenTaskOutputResult =
   | { ok: true; task_id: string; revision: number }
+  | DesktopApplicationError;
+
+export type DesktopExportDownloadTaskManifestCsvRequest = {
+  task_id: string;
+  csv_content: string;
+  suggested_file_name?: string | null;
+};
+
+export type DesktopExportDownloadTaskManifestCsvResult =
+  | { ok: true; output_path: string; directory: string }
   | DesktopApplicationError;
 
 export type DesktopListTaskConflictFilesRequest = {
@@ -473,6 +584,17 @@ export type DesktopWorkspacePrepareLocationResult =
 
 export type DesktopDemTaskOperation = "inspect" | "prepare_sarscape" | "convert";
 
+export type DesktopDemPlannedOutput = {
+  role: string;
+  path: string;
+};
+
+export type DesktopDemDeliverable = {
+  role: string;
+  path: string;
+  size_bytes: number;
+};
+
 export type DesktopDemTaskPlanRequest = {
   request_id: string;
   task_id: string;
@@ -487,10 +609,16 @@ export type DesktopDemTaskPlanRequest = {
   source_vertical_datum?: string | null;
   target_vertical_datum?: string | null;
   output_mode?: "ellipsoid" | "sarscape" | string | null;
+  convert_to_wgs84_ellipsoid?: boolean | null;
+  export_sarscape?: boolean | null;
   created_at: string;
 };
 
-export type DesktopDemTaskPlan = DesktopDemTaskPlanRequest;
+export type DesktopDemTaskPlan = DesktopDemTaskPlanRequest & {
+  convert_to_wgs84_ellipsoid?: boolean;
+  export_sarscape?: boolean;
+  planned_outputs?: DesktopDemPlannedOutput[];
+};
 
 export type DesktopDemTaskPlanResult =
   | { ok: true; plan: DesktopDemTaskPlan }
@@ -517,6 +645,8 @@ export type DesktopStandaloneDemRequest = {
   source_vertical_datum?: string | null;
   target_vertical_datum?: string | null;
   output_mode?: string | null;
+  convert_to_wgs84_ellipsoid?: boolean | null;
+  export_sarscape?: boolean | null;
 };
 
 export type DesktopStandaloneDemTaskRequest = {
@@ -528,6 +658,8 @@ export type DesktopStandaloneDemTaskRequest = {
   aoi_name: string;
   output_root: string;
   convert: boolean;
+  convert_to_wgs84_ellipsoid?: boolean | null;
+  export_sarscape?: boolean | null;
   concurrency: number;
   created_at: string;
 };
@@ -647,6 +779,8 @@ export type DesktopGacosSubmissionResult =
 export type DesktopNetworkSettings = {
   proxy_enabled: boolean;
   proxy_url: string;
+  global_mode?: "direct" | "system" | "manual";
+  source_overrides?: Record<string, "follow_global" | "direct" | "system" | "manual">;
   cache_enabled: boolean;
   cache_dir: string;
   cache_limit_mb: number;
@@ -1280,7 +1414,9 @@ export type DesktopNisarPrepareSubsetBatchV2Request = {
   expected_workbench_revision: number;
   subset_draft_geometry: DesktopJsonObject;
   selected_frequency: "A" | "B";
+  selected_frequencies?: ("A" | "B")[];
   selected_polarizations: string[];
+  concat_adjacent_rslc_frames?: boolean;
 };
 
 export type DesktopNisarSubsetBatchExcludedItemV2 = {
@@ -1313,6 +1449,7 @@ export type DesktopNisarConfirmSubsetBatchTaskV2Request = {
   layout: DesktopDownloadLayout;
   concurrency: number;
   created_at: string;
+  concat_adjacent_rslc_frames?: boolean;
 };
 
 export type DesktopNisarAppendSubsetBatchTaskV2Request = {
@@ -1396,6 +1533,57 @@ export type DesktopDownloadLayout =
   | "sentinel1_slc"
   | "sentinel_orbit_aux_poeorb"
   | "sar_dataset_processing";
+
+export type DesktopAsfFullSceneTaskItem = {
+  item_id: string;
+  download_url: string;
+  file_name: string;
+  file_size_bytes: number;
+  acquisition_datetime?: string | null;
+  footprint_geojson?: Record<string, unknown> | null;
+  product_type: string;
+  release_tier: string;
+  short_name: string;
+  collection_concept_id?: string | null;
+};
+
+export type DesktopCreateAsfFullSceneTaskRequest = {
+  task_id: string;
+  resource_id: string;
+  aoi_name: string;
+  aoi_geojson?: Record<string, unknown> | null;
+  output_root: string;
+  layout: DesktopDownloadLayout;
+  concurrency: number;
+  created_at: string;
+  items: DesktopAsfFullSceneTaskItem[];
+};
+
+export type DesktopNisarSubsetSceneSourceV2 = DesktopAsfFullSceneTaskItem & {
+  crid: string;
+  product_specification_version?: string | null;
+  frequency_a_polarization: string;
+  frequency_b_polarization?: string | null;
+  checksum_algorithm?: string | null;
+  checksum_value?: string | null;
+};
+
+export type DesktopCreateNisarSubsetTaskFromScenesV2Request = {
+  task_id: string;
+  resource_id: string;
+  aoi_name: string;
+  aoi_geojson?: Record<string, unknown> | null;
+  output_root: string;
+  layout: DesktopDownloadLayout;
+  concurrency: number;
+  created_at: string;
+  subset_draft_geometry: Record<string, unknown>;
+  selected_frequency: "A" | "B";
+  selected_frequencies: ("A" | "B")[];
+  selected_polarizations: string[];
+  items: DesktopNisarSubsetSceneSourceV2[];
+  concat_adjacent_rslc_frames?: boolean;
+};
 
 export type DesktopCreateDownloadTaskRequest = {
   task_id: string;
@@ -1731,6 +1919,10 @@ export type DesktopApplicationBridge = {
   mapgisInspect?(request: any): Promise<any>;
   mapgisConvert?(request: any): Promise<any>;
   openGeodataQuery?(request: any): Promise<any>;
+  nisarSubsetSubmitBackground?(request: any): Promise<any>;
+  nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
+  nisarWriteMultiframeManifest?(request: any): Promise<any>;
+  nisarConcatRslcSubsets?(request: any): Promise<any>;
   fetchGeodataPreviewDataUrl?(url: string): Promise<{ ok: boolean; data_url?: string; error?: string }>;
   inspectLocalPmTiles?(path: string): Promise<LocalPmTilesInfo>;
   readLocalPmTilesTile?(
@@ -1747,6 +1939,8 @@ export type DesktopApplicationBridge = {
   desktopOnboardingStateSet?(completed: boolean): Promise<{ completed: boolean }>;
   desktopActiveResourceGet?(): Promise<string | null>;
   desktopActiveResourceSet?(resourceId: string): Promise<string | null>;
+  desktopLastDownloadDirGet?(): Promise<string | null>;
+  desktopLastDownloadDirSet?(path: string): Promise<string | null>;
   getCacheSummary?(): Promise<{ ok?: boolean; cache_dir?: string } | null>;
   diagnosticsGetState?(): Promise<{ enabled: boolean; total_count: number; pending_count: number }>;
   diagnosticsSetEnabled?(enabled: boolean): Promise<{ enabled: boolean; total_count: number; pending_count: number }>;
@@ -1771,10 +1965,14 @@ export type DesktopApplicationBridge = {
     latest_version: string | null;
     has_update: boolean;
     release_url: string | null;
+    github_release_url?: string | null;
+    gitcode_release_url?: string | null;
     release_notes: string | null;
     published_at?: string | null;
     installer_asset_name?: string | null;
     installer_download_url?: string | null;
+    github_download_url?: string | null;
+    gitcode_download_url?: string | null;
     installer_sha256?: string | null;
     installer_size_bytes?: number | null;
     install_strategy?: string | null;
@@ -1784,6 +1982,7 @@ export type DesktopApplicationBridge = {
   }>;
   downloadAndApplyAppUpdate?(request: {
     version: string;
+    attempt_id?: string;
     asset_name?: string;
     expected_sha256?: string;
     launch_after_download?: boolean;
@@ -1792,8 +1991,17 @@ export type DesktopApplicationBridge = {
     sha256: string;
     size_bytes: number;
     launched: boolean;
+    should_exit?: boolean;
     install_strategy: string;
     message_zh: string;
+  }>;
+  cancelAppUpdateDownload?(request?: {
+    version?: string;
+    attempt_id?: string;
+  }): Promise<{
+    cancelled: boolean;
+    version: string | null;
+    attempt_id?: string | null;
   }>;
   getReadiness(): Promise<DesktopApplicationReadiness>;
   coreRestore(includeTerminal?: boolean): Promise<DesktopCoreRestoreSnapshot>;
@@ -1805,6 +2013,9 @@ export type DesktopApplicationBridge = {
   taskHistoryPage(request: DesktopTaskHistoryPageRequest): Promise<DesktopTaskHistoryPageSnapshot>;
   taskEventPage(request: DesktopTaskEventPageRequest): Promise<DesktopTaskEventPageSnapshot>;
   openTaskOutput(request: DesktopOpenTaskOutputRequest): Promise<DesktopOpenTaskOutputResult>;
+  exportDownloadTaskManifestCsv?(
+    request: DesktopExportDownloadTaskManifestCsvRequest,
+  ): Promise<DesktopExportDownloadTaskManifestCsvResult>;
   listTaskConflictFiles(
     request: DesktopListTaskConflictFilesRequest,
   ): Promise<DesktopTaskConflictFileListResult>;
@@ -1829,6 +2040,9 @@ export type DesktopApplicationBridge = {
   createBurstAssetTask(
     request: DesktopBurstCreateAssetTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;
+  planS1BurstSafe?(
+    request: DesktopS1BurstSafePlanRequest,
+  ): Promise<DesktopS1BurstSafePlanReport | DesktopApplicationError>;
   appendBurstAssetTask(
     request: DesktopBurstAppendAssetTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;
@@ -1847,6 +2061,9 @@ export type DesktopApplicationBridge = {
   /** Present on the formal Tauri route; legacy/browser adapters do not own these tasks. */
   aoiImport?(request: DesktopAoiImportRequest): Promise<DesktopNativeJsonResult>;
   aoiNormalize?(request: DesktopAoiNormalizeRequest): Promise<DesktopNativeJsonResult>;
+  inspectLocalGisFile?(
+    request: DesktopInspectLocalGisFileRequest,
+  ): Promise<DesktopLocalGisInspectResult>;
   adminBoundarySearch?(request: DesktopAdminBoundarySearchRequest): Promise<DesktopNativeJsonResult>;
   adminBoundaryResolve?(request: DesktopAdminBoundaryResolveRequest): Promise<DesktopNativeJsonResult>;
   adminOptions?(request: DesktopAdminBoundaryOptionsRequest): Promise<DesktopNativeJsonResult>;
@@ -1862,6 +2079,9 @@ export type DesktopApplicationBridge = {
     settings: DesktopSarDownloadPolicySettings,
   ): Promise<DesktopSarDownloadPolicySettings | DesktopApplicationError>;
   openExternalUrl?(url: string): Promise<DesktopOpenExternalUrlResult>;
+  readLocalFilePreview?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  openLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  revealLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   standaloneDem?(
     request: DesktopStandaloneDemRequest,
   ): Promise<DesktopNativeJsonResult>;
@@ -2001,6 +2221,9 @@ export type DesktopApplicationBridge = {
   confirmNisarSubsetBatchTaskV2(
     request: DesktopNisarConfirmSubsetBatchTaskV2Request,
   ): Promise<DesktopCoreRestoreSnapshot>;
+  createNisarSubsetTaskFromScenesV2(
+    request: DesktopCreateNisarSubsetTaskFromScenesV2Request,
+  ): Promise<DesktopCoreRestoreSnapshot>;
   appendNisarSubsetBatchTaskV2(
     request: DesktopNisarAppendSubsetBatchTaskV2Request,
   ): Promise<DesktopCoreRestoreSnapshot>;
@@ -2017,6 +2240,9 @@ export type DesktopApplicationBridge = {
   createDownloadTask(
     request: DesktopCreateDownloadTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;
+  createAsfFullSceneTask?(
+    request: DesktopCreateAsfFullSceneTaskRequest,
+  ): Promise<import("./generated/v3-contracts.ts").TaskRef>;
   appendDownloadTask(
     request: DesktopAppendDownloadTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;
@@ -2059,9 +2285,32 @@ export type DesktopApplicationBridge = {
   unified?: DesktopUnifiedBridge;
 };
 
+export type RetireSourceViewOptions = {
+  expectedBatchId?: string | null;
+  cutoffAt?: string | null;
+};
+
+export type RecordSourceViewBatchRequest = {
+  resource_id: string;
+  aoi_name?: string | null;
+  aoi_geojson?: Record<string, unknown> | null;
+  query?: Record<string, unknown>;
+  candidates: SnapshotItem[];
+  remote_total?: number | null;
+  expected_batch_id?: string | null;
+  cutoff_at?: string | null;
+};
+
+export type RecordSourceViewBatchOutcome = {
+  view: SourceView;
+  persisted: boolean;
+};
+
 export type DesktopUnifiedBridge = {
   listSources(): Promise<SourceDescriptor[]>;
   sourceViews(): Promise<SourceView[]>;
+  retireSourceView?(resourceId: string, options?: RetireSourceViewOptions): Promise<boolean | void>;
+  recordSourceViewBatch?(request: RecordSourceViewBatchRequest): Promise<RecordSourceViewBatchOutcome | null>;
   searchStart(request: UnifiedSearchRequest, options?: { bypassCache?: boolean }): Promise<SearchProgress>;
   searchProgress(requestId: string): Promise<SearchProgress | null>;
   searchCancel(requestId: string): Promise<boolean>;
@@ -2094,7 +2343,11 @@ export type DesktopUnifiedBridge = {
   checkExistingDownloadedScenes?(
     items: import("../shell/api/types.ts").ExistingDownloadCheckItem[],
     targetDir?: string | null,
-  ): Promise<import("../shell/api/types.ts").ExistingDownloadMatch[]>;
+    options?: import("../shell/api/types.ts").ExistingDownloadPrecheckOptions,
+  ): Promise<
+    | import("../shell/api/types.ts").ExistingDownloadPrecheckResult
+    | import("../shell/api/types.ts").ExistingDownloadMatch[]
+  >;
   taskOverview(): Promise<TaskOverview>;
   accountSessionStatuses(): Promise<AccountSessionStatus[]>;
   testNetworkConnection(): Promise<string>;
@@ -2131,7 +2384,7 @@ export interface DesktopShellBridge {
   readonly dialog: {
     pickOpenFile(title?: string, filters?: string[]): Promise<DesktopPickResult>;
     pickOpenFiles(title?: string, filters?: string[]): Promise<DesktopPickResult>;
-    pickDirectory(title?: string): Promise<DesktopPickResult>;
+    pickDirectory(title?: string, defaultPath?: string): Promise<DesktopPickResult>;
   };
 }
 
@@ -2184,6 +2437,7 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
       taskHistoryPage: async () => unavailableApplicationError(),
       taskEventPage: async () => unavailableApplicationError(),
       openTaskOutput: async () => unavailableApplicationError(),
+      exportDownloadTaskManifestCsv: async () => unavailableApplicationError(),
       listTaskConflictFiles: async () => unavailableApplicationError(),
       deleteTaskConflictFiles: async () => unavailableApplicationError(),
       updateWorkbenchSelection: async () => unavailableApplicationError(),
@@ -2192,6 +2446,10 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
       appendTaskFromSourceBatch: async () => unavailableApplicationError(),
       createTaskFromHistoricalSourceBatch: async () => unavailableApplicationError(),
       createBurstAssetTask: async () => unavailableApplicationError(),
+      planS1BurstSafe: async (request: DesktopS1BurstSafePlanRequest) => {
+        const { computeLocalS1BurstSafePlan } = await import("./s1BurstSafePlanFallback");
+        return computeLocalS1BurstSafePlan(request);
+      },
       appendBurstAssetTask: async () => unavailableApplicationError(),
       createHistoricalBurstAssetTask: async () => unavailableApplicationError(),
       workspacePrepareLocation: async () => unavailableApplicationError(),
@@ -2253,6 +2511,7 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
       prepareNisarSubsetBatchV2: async () => unavailableApplicationError(),
       confirmNisarSubsetTaskV2: async () => unavailableApplicationError(),
       confirmNisarSubsetBatchTaskV2: async () => unavailableApplicationError(),
+      createNisarSubsetTaskFromScenesV2: async () => unavailableApplicationError(),
       appendNisarSubsetBatchTaskV2: async () => unavailableApplicationError(),
       readNisarSubsetAppendContextV2: async () => unavailableApplicationError(),
       preflightNisarSubsetAppendV2: async () => unavailableApplicationError(),

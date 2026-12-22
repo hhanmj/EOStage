@@ -36,3 +36,47 @@ DEM 基准转换、光学裁剪与部分栅格处理由 `crates/insar-gis` 调�
 4. **公开洁净度检查**：`python3 scripts/check_public_hygiene.py`
 5. **分发依赖许可审计**：`python3 scripts/audit_tauri_host_licenses.py --mode distribution`（要求 `GPL-3.0-or-later` 零不兼容依赖、零临时豁免）
 6. **版本与说明核对**：核对 `src-tauri/tauri.conf.json`、`ui/package.json`、`CITATION.cff`、`CHANGELOG.md` 与 `THIRD-PARTY-NOTICES.md` 版本及声明一致。
+
+## 4. GitHub Release 标题与正文
+
+创建和编辑 Release 时统一使用 `EOStage vX.Y.Z`，预发布版本保留标签后缀。
+在 `CHANGELOG.md` 中按版本从新到旧排列，使用以下双语模板。将示例日期、版本和正文替换为实际内容。
+
+```markdown
+## [0.1.4] - 2026-12-23
+
+## 概要
+本次更新概述。
+
+## 问题修复
+- 修复内容。
+
+## 新功能
+- 新增功能。
+
+## 体验优化
+- 改进内容。
+
+---
+
+## Summary
+Overview of this release.
+
+## Bug Fixes
+- Fixed an issue.
+
+## New Features
+- Added a feature.
+
+## Improvements
+- Improved a workflow.
+
+[完整变更 / Full Changelog](https://github.com/hhanmj/EOStage/compare/v0.1.3...v0.1.4)
+```
+
+提取脚本省略版本日期行，按顺序校验八个二级标题和分隔线。末尾仅保留一行完整变更链接。
+省略链接时，脚本使用下一条较旧的版本记录生成比较链接。没有较旧记录时须手动提供链接。
+双语模板也可统一使用三级标题，发布时自动转为二级标题。历史单语条目保留原文。
+
+正文不附加下载说明或校验和。`SHA256SUMS.txt` 仅作为附件上传，禁止粘贴到正文。
+发布前仍须校验并上传 `SHA256SUMS.txt` 和 `latest-release.json`，供桌面更新和 GitCode 同步使用。

@@ -322,17 +322,37 @@ impl CompatWorkerState {
     }
 
     pub fn shutdown(&self) -> Result<(), crate::ShellError> {
+        let _ = self.shutdown_with_timeout(self.shutdown_timeout)?;
+        Ok(())
+    }
+
+    /// Bounded shutdown that never blocks indefinitely on a wedged compat
+    /// worker lock, child exit, or stdout reader thread.
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> Result<bool, crate::ShellError> {
         if self.shutdown_started.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return Ok(true);
         }
-        let mut manager = self
-            .manager
-            .lock()
-            .map_err(|_| worker_error("COMPAT_WORKER_STATE_POISONED"))?;
+        let deadline = Instant::now() + timeout;
+        let mut manager = loop {
+            match self.manager.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(false);
+                    }
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(10)),
+                    );
+                }
+            }
+        };
         manager.shutdown_state = ShutdownState::Shutdown;
         manager.pending.clear();
-        self.terminate_session(&mut manager, false);
-        Ok(())
+        Ok(self.terminate_session_until(&mut manager, false, deadline))
     }
 
     fn start_process(&self, manager: &mut WorkerManager) -> Result<(), crate::ShellError> {
@@ -346,14 +366,14 @@ impl CompatWorkerState {
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
-                reap_child(&mut child, self.shutdown_timeout);
+                reap_child(child, self.shutdown_timeout);
                 return Err(worker_error("COMPAT_WORKER_STDOUT_UNAVAILABLE"));
             }
         };
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
-                reap_child(&mut child, self.shutdown_timeout);
+                reap_child(child, self.shutdown_timeout);
                 return Err(worker_error("COMPAT_WORKER_STDIN_UNAVAILABLE"));
             }
         };
@@ -502,19 +522,51 @@ impl CompatWorkerState {
     }
 
     fn terminate_session(&self, manager: &mut WorkerManager, unexpected: bool) {
+        let deadline = Instant::now() + self.shutdown_timeout;
+        let _ = self.terminate_session_until(manager, unexpected, deadline);
+    }
+
+    fn terminate_session_until(
+        &self,
+        manager: &mut WorkerManager,
+        unexpected: bool,
+        deadline: Instant,
+    ) -> bool {
+        let mut clean = true;
         manager.pending.clear();
         manager.stdin.take();
         manager.responses.take();
-        if let Some(mut child) = manager.child.take() {
-            reap_child(&mut child, self.shutdown_timeout);
+        if let Some(child) = manager.child.take() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !reap_child(child, remaining) {
+                clean = false;
+            }
         }
         if let Some(reader) = manager.stdout_reader.take() {
+            while !reader.is_finished() {
+                let now = Instant::now();
+                if now >= deadline {
+                    // Detach past deadline so shutdown never wedges on a stuck pipe reader.
+                    drop(reader);
+                    manager.verified_component_identity = None;
+                    if unexpected && manager.shutdown_state == ShutdownState::Running {
+                        manager.restart_pending = true;
+                    }
+                    return false;
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
             let _ = reader.join();
         }
         manager.verified_component_identity = None;
         if unexpected && manager.shutdown_state == ShutdownState::Running {
             manager.restart_pending = true;
         }
+        clean
     }
 }
 
@@ -674,28 +726,34 @@ fn resolve_component() -> Result<VerifiedComponent, &'static str> {
         .parent()
         .ok_or("COMPAT_WORKER_MISSING")?
         .to_path_buf();
+    let inputs = insar_gis::RuntimeRootInputs::from_process();
     let macos_resources_dir = exe_dir
         .parent()
         .map(|parent| parent.join("Resources"))
         .filter(|res| {
-            res.join("runtime")
-                .join("compat-worker")
-                .join("component-manifest.json")
-                .is_file()
+            !inputs.is_legacy_path(res)
+                && res
+                    .join("runtime")
+                    .join("compat-worker")
+                    .join("component-manifest.json")
+                    .is_file()
         });
-    let install_root = if exe_dir
-        .join("runtime")
-        .join("compat-worker")
-        .join("component-manifest.json")
-        .is_file()
+    let install_root = if !inputs.is_legacy_path(&exe_dir)
+        && exe_dir
+            .join("runtime")
+            .join("compat-worker")
+            .join("component-manifest.json")
+            .is_file()
     {
         exe_dir
     } else if let Some(res_dir) = macos_resources_dir {
         res_dir
     } else if cfg!(debug_assertions) {
-        crate::application::discover_runtime_root()
-    } else {
+        crate::application::discover_runtime_root().map_err(|_| "COMPAT_WORKER_MISSING")?
+    } else if !inputs.is_legacy_path(&exe_dir) {
         exe_dir
+    } else {
+        return Err("COMPAT_WORKER_MISSING");
     };
     let test_override = if cfg!(debug_assertions) {
         std::env::var_os(TEST_WORKER_OVERRIDE_ENV).map(PathBuf::from)
@@ -836,19 +894,141 @@ fn compat_worker_command(component_path: &std::path::Path) -> Command {
     command
 }
 
-fn reap_child(child: &mut Child, timeout: Duration) {
-    let started = Instant::now();
+fn reap_child(mut child: Child, timeout: Duration) -> bool {
+    drain_unreaped_children();
+    let deadline = Instant::now() + timeout;
+    // Reserve part of the caller's deadline for SIGKILL + reaping so we never
+    // wait out the entire budget before killing, and never overrun `deadline`.
+    let kill_reserve = (timeout / 2).min(Duration::from_millis(250));
+    let graceful_deadline = deadline.checked_sub(kill_reserve).unwrap_or(deadline);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if started.elapsed() < timeout => thread::sleep(FRAME_POLL_INTERVAL),
-            Ok(None) | Err(_) => {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= graceful_deadline {
+                    break;
+                }
+                thread::sleep(
+                    graceful_deadline
+                        .saturating_duration_since(now)
+                        .min(FRAME_POLL_INTERVAL),
+                );
+            }
+            Err(_) => {
                 let _ = child.kill();
-                let _ = child.wait();
-                return;
+                spawn_background_reaper(child);
+                return false;
             }
         }
     }
+    let _ = child.kill();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    spawn_background_reaper(child);
+                    return false;
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            Err(_) => {
+                let _ = child.kill();
+                spawn_background_reaper(child);
+                return false;
+            }
+        }
+    }
+}
+
+fn unreaped_children_queue() -> &'static Mutex<Vec<Child>> {
+    static QUEUE: std::sync::OnceLock<Mutex<Vec<Child>>> = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn is_no_child_wait_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        // ECHILD (10): no child processes exist to wait for.
+        err.raw_os_error() == Some(10)
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_INVALID_HANDLE (6): handle is no longer valid.
+        err.raw_os_error() == Some(6)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn drain_unreaped_children() -> Vec<u32> {
+    let mut queue = unreaped_children_queue()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut still_alive = Vec::new();
+    let mut reaped_pids = Vec::new();
+    for mut child in queue.drain(..) {
+        let pid = child.id();
+        match child.try_wait() {
+            Ok(Some(_)) => reaped_pids.push(pid),
+            Err(err) if is_no_child_wait_error(&err) => {}
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                match child.try_wait() {
+                    Ok(Some(_)) => reaped_pids.push(pid),
+                    Err(err) if is_no_child_wait_error(&err) => {}
+                    Ok(None) | Err(_) => still_alive.push(child),
+                }
+            }
+        }
+    }
+    *queue = still_alive;
+    reaped_pids
+}
+
+fn spawn_background_reaper(child: Child) {
+    spawn_background_reaper_with(child, |task| {
+        thread::Builder::new()
+            .name("eostage-child-reap".to_owned())
+            .spawn(task)
+            .map(|_| ())
+    });
+}
+
+fn spawn_background_reaper_with(
+    mut child: Child,
+    spawn_fn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    // Always signal kill before queuing/handing off so a live process is never abandoned.
+    let _ = child.kill();
+    {
+        let mut queue = unreaped_children_queue()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        queue.push(child);
+    }
+    let spawned = spawn_fn(Box::new(|| {
+        let pending: Vec<Child> = {
+            let mut queue = unreaped_children_queue()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            queue.drain(..).collect()
+        };
+        for mut child in pending {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }));
+    let _ = spawned;
 }
 
 #[cfg(test)]
@@ -1226,5 +1406,138 @@ mod tests {
                 String::from_utf8_lossy(&stdout)
             );
         }
+    }
+
+    #[test]
+    fn shutdown_with_timeout_returns_false_when_manager_lock_is_wedged() {
+        let state = Arc::new(CompatWorkerState::ui_smoke());
+        let locked = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+        let holder_state = Arc::clone(&state);
+        let holder_locked = Arc::clone(&locked);
+        let holder_release = Arc::clone(&release);
+        let holder = thread::spawn(move || {
+            let _guard = holder_state.manager.lock().unwrap();
+            {
+                let (m, cv) = &*holder_locked;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*holder_release;
+            let mut done = m.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
+            }
+        });
+
+        {
+            let (m, cv) = &*locked;
+            let mut is_locked = m.lock().unwrap();
+            while !*is_locked {
+                is_locked = cv.wait(is_locked).unwrap();
+            }
+        }
+
+        let start = Instant::now();
+        let clean = state
+            .shutdown_with_timeout(Duration::from_millis(80))
+            .expect("bounded shutdown must not error on lock contention");
+        assert!(
+            !clean,
+            "expected timeout (false) while manager lock is held"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "bounded shutdown took too long: {:?}",
+            start.elapsed()
+        );
+
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn reap_child_respects_strict_deadline_without_extra_grace_window() {
+        #[cfg(windows)]
+        let child = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 10 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn sleeping child");
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn sleeping child");
+
+        let start = Instant::now();
+        let reaped = super::reap_child(child, Duration::from_millis(200));
+        let elapsed = start.elapsed();
+        assert!(
+            reaped,
+            "reap_child must kill and synchronously reap within its deadline ({elapsed:?})"
+        );
+        // 200ms budget + 180ms Windows timer/scheduling margin, strictly below
+        // the old 200ms + 250ms = 450ms extra grace bug.
+        assert!(
+            elapsed < Duration::from_millis(380),
+            "reap_child exceeded strict 200ms deadline budget with margin: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn reaper_spawn_failure_retains_and_drains_child_from_fallback_queue() {
+        #[cfg(windows)]
+        let child = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 10 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn sleeping child");
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn sleeping child");
+
+        let pid = child.id();
+        super::spawn_background_reaper_with(child, |_| {
+            Err(std::io::Error::other("simulated reaper spawn failure"))
+        });
+
+        let retained = super::unreaped_children_queue()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .any(|c| c.id() == pid);
+        assert!(
+            retained,
+            "spawn failure must retain child pid={pid} in fallback queue"
+        );
+
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        let mut confirmed_reaped = false;
+        while Instant::now() < wait_deadline {
+            if super::drain_unreaped_children().contains(&pid) {
+                confirmed_reaped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            confirmed_reaped,
+            "drain_unreaped_children must confirm pid={pid} was reaped"
+        );
+        let still_queued = super::unreaped_children_queue()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .any(|c| c.id() == pid);
+        assert!(
+            !still_queued,
+            "reaped child pid={pid} must be removed from fallback queue"
+        );
     }
 }

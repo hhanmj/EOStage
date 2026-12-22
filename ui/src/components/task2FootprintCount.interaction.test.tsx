@@ -30,7 +30,6 @@ const { CatalogWorkbenchDock } = await import("./CatalogWorkbenchDock.tsx");
 const { SceneFootprintLayer } = await import("./SceneFootprintLayer.tsx");
 const { AoiOverlay } = await import("./AoiOverlay.tsx");
 const { PreviewImageOverlay, computeMercatorPolygonClipPath } = await import("./PreviewImageOverlay.tsx");
-const { MapContainer, ImageOverlay } = await import("./map/leafletBindings.tsx");
 const { AdminBoundaryBindButton, AdminBoundarySearchButton } = await import("./AdminBoundaryActions.tsx");
 
 const noop = () => undefined;
@@ -374,52 +373,4 @@ test("administrative candidate search and AOI bind expose independent native but
   assert.equal((search as HTMLButtonElement).disabled, false);
   assert.equal(bind.getAttribute("aria-busy"), "true");
   assert.equal(bind.getAttribute("data-state"), "binding");
-});
-
-test("ImageOverlay immediately dispatches load for already-cached complete images so PreviewImageOverlay opacity reaches 1", async () => {
-  const completeDesc = Object.getOwnPropertyDescriptor(dom.window.HTMLImageElement.prototype, "complete");
-  const natWidthDesc = Object.getOwnPropertyDescriptor(dom.window.HTMLImageElement.prototype, "naturalWidth");
-  Object.defineProperty(dom.window.HTMLImageElement.prototype, "complete", {
-    configurable: true,
-    get: () => true,
-  });
-  Object.defineProperty(dom.window.HTMLImageElement.prototype, "naturalWidth", {
-    configurable: true,
-    get: () => 256,
-  });
-
-  try {
-    const view = render(
-      createElement(
-        MapContainer,
-        { center: [30.5, 100.5], zoom: 6, style: { width: 320, height: 240 } },
-        createElement(PreviewImageOverlay, {
-          identity: "cached-scene-1",
-          url: "https://bhoonidhi.nrsc.gov.in/thumb-cached.jpg",
-          bounds: [[30, 100], [31, 101]],
-          renderImage: ({ url, bounds, opacity, className, clipPath, onLoad, onError }) =>
-            createElement(ImageOverlay, {
-              url,
-              bounds,
-              opacity,
-              className,
-              clipPath,
-              eventHandlers: { load: onLoad, error: onError },
-            }),
-        }),
-      ),
-    );
-
-    const imgEl = await waitFor(() => {
-      const node = view.container.querySelector("img.catalog-preview-image") as HTMLImageElement | null;
-      assert.ok(node !== null);
-      assert.equal(node.style.opacity, "1");
-      return node;
-    });
-    assert.equal(imgEl.style.opacity, "1");
-    view.unmount();
-  } finally {
-    if (completeDesc) Object.defineProperty(dom.window.HTMLImageElement.prototype, "complete", completeDesc);
-    if (natWidthDesc) Object.defineProperty(dom.window.HTMLImageElement.prototype, "naturalWidth", natWidthDesc);
-  }
 });

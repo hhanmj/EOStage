@@ -109,6 +109,97 @@ function derivePlatformFromHint(hint: string): string | null {
   return null;
 }
 
+const SENSITIVE_URL_QUERY_KEYS = new Set([
+  "token",
+  "access_token",
+  "id_token",
+  "refresh_token",
+  "auth_token",
+  "security_token",
+  "session_token",
+  "secret",
+  "client_secret",
+  "password",
+  "passwd",
+  "authorization",
+  "auth",
+  "cookie",
+  "api_key",
+  "apikey",
+  "access_key",
+  "access_key_id",
+  "private_key",
+  "bearer",
+  "credential",
+  "credentials",
+  "signature",
+  "sig",
+  "x-amz-signature",
+  "x-amz-credential",
+  "x-amz-security-token",
+  "x-goog-signature",
+  "x-goog-credential",
+  "jwt",
+  "key",
+  "session",
+  "sessionid",
+  "session_id",
+  "sas",
+]);
+
+function isSensitiveUrlQueryKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  if (SENSITIVE_URL_QUERY_KEYS.has(lower)) return true;
+  return (
+    lower.includes("token") ||
+    lower.includes("secret") ||
+    lower.includes("password") ||
+    lower.includes("signature") ||
+    lower.includes("credential") ||
+    lower.includes("authorization") ||
+    lower.includes("cookie") ||
+    lower.includes("api_key") ||
+    lower.includes("access_key") ||
+    lower.includes("private_key")
+  );
+}
+
+/**
+ * Strips URL userinfo and credential/signature query parameters while keeping
+ * authoritative http(s) download URLs intact for persisted source_views rows.
+ */
+export function sanitizeDownloadUrlForPersistence(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  let modified = false;
+  if (parsed.username || parsed.password) {
+    parsed.username = "";
+    parsed.password = "";
+    modified = true;
+  }
+  const keysToDelete: string[] = [];
+  for (const key of parsed.searchParams.keys()) {
+    if (isSensitiveUrlQueryKey(key)) {
+      keysToDelete.push(key);
+    }
+  }
+  if (keysToDelete.length > 0) {
+    for (const key of new Set(keysToDelete)) {
+      parsed.searchParams.delete(key);
+    }
+    modified = true;
+  }
+  return modified ? parsed.toString() : trimmed;
+}
+
 export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
   const meta = (item.metadata || {}) as Record<string, unknown>;
   const payload = (item.payload || {}) as Record<string, unknown>;
@@ -155,7 +246,9 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
     payload.frame_number ??
     meta.frameNumber ??
     payload.frameNumber;
-  const frame =
+  const frameText =
+    typeof rawFrame === "string" && rawFrame.trim() ? rawFrame.trim() : null;
+  const frameNumber =
     typeof rawFrame === "number" && !Number.isNaN(rawFrame)
       ? rawFrame
       : (propertyNumber(rawFrame) ??
@@ -164,12 +257,63 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
         propertyNumber(props.asf_frame) ??
         propertyNumber(props.frame_number) ??
         propertyNumber(props.frameNumber));
+  // 非数值 Frame 标识（如 OPERA `T040_084321_IW1` / `F11116`）保留为 asf_frame 文本键，
+  // 严禁把可读图幅号丢弃或强转数字。
+  const asfFrame =
+    frameText ??
+    (typeof meta.asf_frame === "string" ? meta.asf_frame.trim() || null : null) ??
+    (typeof payload.asf_frame === "string" ? payload.asf_frame.trim() || null : null) ??
+    (typeof props.asf_frame === "string" ? props.asf_frame.trim() || null : null) ??
+    (frameNumber === null ? null : undefined);
 
   const rawAbsOrbit = meta.absolute_orbit ?? payload.absolute_orbit;
   const absoluteOrbit =
     typeof rawAbsOrbit === "number" && !Number.isNaN(rawAbsOrbit)
       ? rawAbsOrbit
       : (propertyNumber(props.absolute_orbit) ?? propertyNumber(props.Imaging_Orbit) ?? propertyNumber(props.imaging_orbit));
+
+  // Burst 原生标识：优先权威顶层字段，其次 `native_metadata.burst` 嵌套对象
+  // （ASF SLC Burst 冻结为 `burst.full_id`），绝不伪造缺失的 Burst 号。
+  const nestedBurstRecord = (source: unknown): string | null => {
+    const obj = source && typeof source === "object" && !Array.isArray(source)
+      ? (source as Record<string, unknown>)
+      : null;
+    if (!obj) return null;
+    for (const key of ["full_id", "full_burst_id", "fullBurstID", "burst_id", "burstId"]) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim()) return val.trim();
+    }
+    return null;
+  };
+  const burstFullId =
+    (typeof meta.full_burst_id === "string" ? meta.full_burst_id.trim() : "") ||
+    (typeof payload.full_burst_id === "string" ? payload.full_burst_id.trim() : "") ||
+    nestedBurstRecord(meta.burst) ||
+    nestedBurstRecord(meta.native_metadata) ||
+    nestedBurstRecord(payload.burst) ||
+    nestedBurstRecord(props.burst) ||
+    null;
+  const burstIdValue = (source: unknown): string | null => {
+    const obj = source && typeof source === "object" && !Array.isArray(source)
+      ? (source as Record<string, unknown>)
+      : null;
+    if (!obj) return null;
+    for (const key of ["burst_id", "burstId"]) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim()) return val.trim();
+    }
+    return null;
+  };
+  const burstId =
+    (typeof meta.burst_id === "string" ? meta.burst_id.trim() : "") ||
+    (typeof payload.burst_id === "string" ? payload.burst_id.trim() : "") ||
+    burstIdValue(meta.burst) ||
+    burstIdValue(meta.native_metadata) ||
+    burstIdValue(payload.burst) ||
+    burstIdValue(props.burst) ||
+    (typeof meta.OPERA_BURST_ID === "string" ? meta.OPERA_BURST_ID.trim() : "") ||
+    null;
+  const burstText = burstFullId || burstId || null;
 
   // 3. 极化模式与波束模式
   const polarization =
@@ -265,6 +409,15 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
         }
       : undefined;
 
+  const downloadUrl =
+    sanitizeDownloadUrlForPersistence(meta.download_url) ??
+    sanitizeDownloadUrlForPersistence(meta.downloadUrl) ??
+    sanitizeDownloadUrlForPersistence(payload.download_url) ??
+    sanitizeDownloadUrlForPersistence(payload.downloadUrl) ??
+    sanitizeDownloadUrlForPersistence(props.download_url) ??
+    sanitizeDownloadUrlForPersistence(props.downloadUrl) ??
+    null;
+
   return {
     scene_id: item.item_id,
     product_key: item.item_id,
@@ -281,13 +434,92 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
     polarization,
     orbit_direction: orbitDirection,
     relative_orbit: relativeOrbit,
-    frame,
+    frame: frameNumber ?? null,
+    ...(asfFrame ? { asf_frame: asfFrame } : {}),
+    ...(burstText ? { full_burst_id: burstText } : {}),
     absolute_orbit: absoluteOrbit,
     path,
     file_size_remote: remoteSize ?? snapshotSize(item, rawAssets),
-    has_url: false,
+    ...(downloadUrl ? { download_url: downloadUrl } : {}),
+    has_url: Boolean(downloadUrl),
     assets: rawAssets as any,
     native_metadata: nativeMetadata as any,
+  };
+}
+
+/**
+ * SceneRow → SnapshotItem 序列化投影，用于把 dedicated/non-batch 搜索结果
+ * （如 NISAR L-Band `nisar_products` / S-Band `bhoonidhi_sband_products`）
+ * 持久化进 `search_batches` + `source_views`，确保切源和重启后立即恢复。
+ */
+export function sceneRowToSnapshotItem(
+  scene: SceneRow,
+  fallbackProviderId: string,
+): SnapshotItem {
+  const rawMeta =
+    scene.native_metadata && typeof scene.native_metadata === "object"
+      ? (scene.native_metadata as Record<string, unknown>)
+      : {};
+  const metadata: Record<string, unknown> = { ...rawMeta };
+  const assignIfMissing = (key: string, value: unknown) => {
+    if (value === undefined || value === null || value === "") return;
+    if (metadata[key] === undefined || metadata[key] === null || metadata[key] === "") {
+      metadata[key] = value;
+    }
+  };
+  assignIfMissing("platform", scene.platform);
+  assignIfMissing("processing_level", scene.processing_level);
+  assignIfMissing("product_type", scene.product_type);
+  assignIfMissing("beam_mode", scene.beam_mode);
+  assignIfMissing("polarization", scene.polarization);
+  assignIfMissing("orbit_direction", scene.orbit_direction);
+  assignIfMissing("relative_orbit", scene.relative_orbit);
+  assignIfMissing("absolute_orbit", scene.absolute_orbit);
+  assignIfMissing("frame", scene.frame);
+  assignIfMissing("asf_frame", scene.asf_frame);
+  assignIfMissing("full_burst_id", scene.full_burst_id);
+  assignIfMissing("path", scene.path);
+  assignIfMissing("file_size_remote", scene.file_size_remote);
+  const sanitizedSceneUrl = sanitizeDownloadUrlForPersistence(scene.download_url);
+  if (sanitizedSceneUrl) {
+    metadata.download_url = sanitizedSceneUrl;
+  } else if (metadata.download_url !== undefined) {
+    const sanitizedMetaUrl = sanitizeDownloadUrlForPersistence(metadata.download_url);
+    if (sanitizedMetaUrl) {
+      metadata.download_url = sanitizedMetaUrl;
+    } else {
+      delete metadata.download_url;
+    }
+  }
+  if (metadata.downloadUrl !== undefined) {
+    const sanitizedMetaCamelUrl = sanitizeDownloadUrlForPersistence(metadata.downloadUrl);
+    if (sanitizedMetaCamelUrl) {
+      metadata.downloadUrl = sanitizedMetaCamelUrl;
+    } else {
+      delete metadata.downloadUrl;
+    }
+  }
+  if (scene.footprint_bbox) {
+    assignIfMissing("footprint_bbox", scene.footprint_bbox);
+  }
+  if (Array.isArray(scene.assets) && scene.assets.length > 0) {
+    assignIfMissing("assets", scene.assets);
+  }
+  const footprintGeojson =
+    scene.footprint_geojson && typeof scene.footprint_geojson === "object"
+      ? (scene.footprint_geojson as Record<string, unknown>)
+      : undefined;
+  return {
+    item_id: scene.scene_id,
+    provider_id:
+      typeof scene.provider === "string" && scene.provider.trim()
+        ? scene.provider.trim()
+        : fallbackProviderId,
+    display_name: scene.file_name || scene.scene_id,
+    acquisition_datetime: scene.acquisition_datetime || null,
+    footprint_geojson: footprintGeojson ?? null,
+    metadata,
+    payload: {},
   };
 }
 

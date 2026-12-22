@@ -750,6 +750,10 @@ impl TaskStore {
         request_id: &str,
         search_stats: Option<FrozenSearchStats>,
         activate_workbench_slot: bool,
+        // `true` for Manual Workbench publications (per-source view
+        // indexing); `false` for Agent publications, whose batches stay
+        // isolated from Map Workbench's `source_views` pointer.
+        view_eligible: bool,
         terminal: SearchBatchProgressState,
     ) -> Result<(), StoreError> {
         if terminal == SearchBatchProgressState::Loading {
@@ -777,7 +781,7 @@ impl TaskStore {
             request_id,
             search_stats,
             activate_workbench_slot,
-            true,
+            view_eligible || matches!(terminal, SearchBatchProgressState::Interrupted),
             None,
             terminal,
         )?;
@@ -1552,7 +1556,14 @@ impl TaskStore {
                 payload,
             ],
         )?;
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &request.task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         self.load_task_record(&request.task_id)?
             .ok_or(StoreError::NotFound)
     }
@@ -1717,7 +1728,14 @@ impl TaskStore {
                 payload,
             ],
         )?;
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &request.task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         self.load_task_record(&request.task_id)?
             .ok_or(StoreError::NotFound)
     }
@@ -2425,7 +2443,9 @@ impl TaskStore {
     }
 
     fn load_compact_tasks(&self) -> Result<Vec<StoredTask>, StoreError> {
-        let sql = "SELECT s.task_id, s.snapshot_json, r.state_json, \
+        let sql =
+            "SELECT s.task_id, s.batch_id, s.provider_id, s.created_at, s.output_root, s.layout, \
+                    s.snapshot_json, r.status, r.revision, r.updated_at, r.state_json, \
                     v.checked_item_ids_json, v.page_index, v.page_size \
              FROM task_snapshots s \
              JOIN task_runtime r ON r.task_id = s.task_id \
@@ -2436,32 +2456,120 @@ impl TaskStore {
                AND r.status IN ('queued', 'running', 'paused') \
              ORDER BY s.created_at, s.task_id";
         let mut statement = self.connection.prepare(sql)?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (task_id, snapshot, runtime, checked_item_ids, page_index, page_size) = row?;
-            if !crate::core_restore::task_is_actionable(&self.connection, &task_id)? {
-                return Ok(None);
+        let raw_rows = statement.query_map([], |row| {
+            let task_id_opt = row.get::<_, String>(0).ok();
+            let extracted = (|| -> rusqlite::Result<_> {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
+                    row.get::<_, Option<i64>>(13)?,
+                ))
+            })();
+            match extracted {
+                Ok(values) => Ok(Ok(values)),
+                Err(err) if is_per_row_sqlite_error(&err) => Ok(Err(task_id_opt)),
+                Err(err) => Err(err),
             }
-            let additions = load_task_membership_additions(&self.connection, &task_id)?;
-            let task = decode_scheduler_task(&snapshot, &runtime, &additions)?;
-            let task = crate::source_index::apply_task_item_rebinds(&self.connection, task)?;
-            apply_task_view(task, checked_item_ids, page_index, page_size).map(Some)
-        })
-        .filter_map(|row| row.transpose())
-        .collect()
+        })?;
+        let mut tasks = Vec::new();
+        for raw_row in raw_rows {
+            let (
+                task_id,
+                batch_id,
+                provider_id,
+                created_at,
+                output_root,
+                layout,
+                snapshot_json,
+                runtime_status,
+                runtime_revision,
+                runtime_updated_at,
+                runtime_json,
+                checked_item_ids,
+                page_index,
+                page_size,
+            ) = match raw_row? {
+                Ok(values) => values,
+                Err(task_id_opt) => {
+                    log_invalid_scheduler_row(
+                        task_id_opt.as_deref().unwrap_or("<row-decode>"),
+                        "V3_STORE_ROW_CONVERSION_ERROR",
+                    );
+                    continue;
+                }
+            };
+            let decoded = (|| -> Result<Option<StoredTask>, StoreError> {
+                let snapshot = decode_v2_only_snapshot(&snapshot_json)?;
+                let runtime: TaskRuntimeSnapshot =
+                    serde_json::from_str(&runtime_json).map_err(StoreError::Corrupt)?;
+                let envelope = crate::core_restore::SchedulerTaskRowEnvelope {
+                    task_id: &task_id,
+                    batch_id: &batch_id,
+                    provider_id: &provider_id,
+                    created_at: &created_at,
+                    output_root: std::path::Path::new(&output_root),
+                    layout: &layout,
+                    runtime_status: &runtime_status,
+                    runtime_revision,
+                    runtime_updated_at: &runtime_updated_at,
+                };
+                if !crate::core_restore::decoded_task_is_actionable(envelope, &snapshot, &runtime) {
+                    return Ok(None);
+                }
+                let additions = load_task_membership_additions(&self.connection, &task_id)?;
+                let snapshot = hydrate_task_snapshot_for_runtime(snapshot, &additions, &runtime)?;
+                // External background downloads are owned by their detached
+                // spawn_blocking job, not the ordinary scheduler. Claiming them
+                // here would race finalization/cancellation and advance the task
+                // revision underneath the external job.
+                if snapshot.candidates.iter().any(|item| {
+                    item.metadata
+                        .get("external_background_download")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                }) {
+                    return Ok(None);
+                }
+                let task = StoredTask { snapshot, runtime };
+                let task = crate::source_index::apply_task_item_rebinds(&self.connection, task)?;
+                apply_task_view(task, checked_item_ids, page_index, page_size).map(Some)
+            })();
+            match decoded {
+                Ok(Some(task)) => tasks.push(task),
+                Ok(None) => {}
+                Err(error @ (StoreError::Database(_) | StoreError::Filesystem(_))) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    // Isolate one malformed/corrupt row so healthy sibling tasks
+                    // keep scheduling instead of stranding the entire queue.
+                    log_invalid_scheduler_row(&task_id, error.code());
+                }
+            }
+        }
+        Ok(tasks)
     }
 
     pub fn load_scheduler_task(&self, task_id: &str) -> Result<Option<StoredTask>, StoreError> {
         load_scheduler_task_connection(&self.connection, task_id)
+    }
+
+    /// Loads a compact task header (candidates + runtime) for any task status
+    /// including terminal and archived rows, without reading
+    /// `search_batches.snapshot_json`.
+    pub fn load_compact_task(&self, task_id: &str) -> Result<Option<StoredTask>, StoreError> {
+        load_compact_task_connection(&self.connection, task_id)
     }
 }
 
@@ -2824,10 +2932,33 @@ fn create_task_in_transaction_with_candidates_authorized(
         .as_str()
         .expect("generated layout serializes as a string")
         .to_string();
+    let card_dataset_id = crate::core_restore::resolve_snapshot_dataset_id(&snapshot);
+    let card_task_type = crate::core_restore::resolve_snapshot_task_type(
+        card_dataset_id.as_deref(),
+        &snapshot.candidates,
+    );
+    let card_summary = crate::compute_task_card_summary(&crate::TaskCardSummaryContext {
+        task_id: &snapshot.task_id,
+        batch_id: &snapshot.batch_id,
+        provider_id: &snapshot.provider_id,
+        dataset_id: card_dataset_id.as_deref(),
+        task_type: card_task_type.as_deref(),
+        status: Some(&runtime.status),
+        selected_item_ids: &runtime.selected_item_ids,
+        completed_item_ids: Some(&runtime.completed_item_ids),
+        skipped_item_ids: &runtime.skipped_item_ids,
+        selected_products: &snapshot.candidates,
+        query: &snapshot.query,
+        operation: snapshot.operation.as_ref(),
+        destinations_by_item: &HashMap::new(),
+        dem_deliverables_by_item: &HashMap::new(),
+        synthesis_events: &[],
+    });
+    let card_summary_json = crate::serialize_card_summary_json(&card_summary)?;
     transaction.execute(
         "INSERT INTO task_snapshots( \
-            task_id, batch_id, provider_id, created_at, output_root, layout, snapshot_json \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            task_id, batch_id, provider_id, created_at, output_root, layout, snapshot_json, card_summary_json \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             snapshot.task_id,
             snapshot.batch_id,
@@ -2835,7 +2966,8 @@ fn create_task_in_transaction_with_candidates_authorized(
             snapshot.created_at,
             snapshot.output_root.to_string_lossy(),
             layout,
-            snapshot_json
+            snapshot_json,
+            card_summary_json
         ],
     )?;
     transaction.execute(
@@ -3061,6 +3193,66 @@ fn upsert_workbench_state(
     Ok(())
 }
 
+pub(crate) fn is_per_row_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::InvalidColumnType(_, _, _)
+            | rusqlite::Error::FromSqlConversionFailure(_, _, _)
+            | rusqlite::Error::IntegralValueOutOfRange(_, _)
+            | rusqlite::Error::Utf8Error(_, _)
+            | rusqlite::Error::NulError(_)
+    )
+}
+
+pub(crate) fn sanitize_log_token(raw: &str) -> String {
+    const MAX_LEN: usize = 48;
+    let is_safe = !raw.is_empty()
+        && raw.len() <= MAX_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if is_safe {
+        return raw.to_owned();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let prefix: String = raw
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        .take(16)
+        .map(char::from)
+        .collect();
+    if prefix.is_empty() {
+        format!("redacted-{hash:016x}")
+    } else {
+        format!("{prefix}#{hash:016x}")
+    }
+}
+
+pub(crate) fn log_invalid_scheduler_row(task_id: &str, code: &str) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static LAST_LOGGED: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    const INTERVAL: Duration = Duration::from_secs(60);
+    let now = Instant::now();
+    let safe_id = sanitize_log_token(task_id);
+    let safe_code = sanitize_log_token(code);
+    let map = LAST_LOGGED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+    let key = (safe_id.clone(), safe_code.clone());
+    let should_log = guard
+        .get(&key)
+        .is_none_or(|last| now.saturating_duration_since(*last) >= INTERVAL);
+    if should_log {
+        guard.insert(key, now);
+        eprintln!("scheduler skipped invalid task row: task_id={safe_id} code={safe_code}");
+    }
+}
+
 pub(crate) fn load_task_connection(
     connection: &Connection,
     task_id: &str,
@@ -3104,28 +3296,82 @@ pub(crate) fn load_compact_task_connection(
 ) -> Result<Option<StoredTask>, StoreError> {
     let row = connection
         .query_row(
-            "SELECT s.snapshot_json, r.state_json, \
+            "SELECT s.task_id, s.batch_id, s.provider_id, s.created_at, s.output_root, s.layout, \
+                    s.snapshot_json, r.status, r.revision, r.updated_at, r.state_json, \
                     v.checked_item_ids_json, v.page_index, v.page_size \
              FROM task_snapshots s \
              JOIN task_runtime r ON r.task_id = s.task_id \
              LEFT JOIN task_view_state v ON v.task_id = s.task_id \
-             WHERE s.task_id = ?1",
+             LEFT JOIN task_tombstones d ON d.task_id = s.task_id \
+             WHERE s.task_id = ?1 AND d.task_id IS NULL",
             [task_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
+                    row.get::<_, Option<i64>>(13)?,
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(snapshot, runtime, checked_item_ids, page_index, page_size)| {
+        |(
+            row_task_id,
+            batch_id,
+            provider_id,
+            created_at,
+            output_root,
+            layout,
+            snapshot_json,
+            runtime_status,
+            runtime_revision,
+            runtime_updated_at,
+            runtime_json,
+            checked_item_ids,
+            page_index,
+            page_size,
+        )| {
+            let parsed_snapshot = decode_v2_only_snapshot(&snapshot_json)?;
+            let runtime: TaskRuntimeSnapshot =
+                serde_json::from_str(&runtime_json).map_err(StoreError::Corrupt)?;
+            let parsed_layout = crate::core_restore::parse_download_layout(&layout)
+                .ok_or_else(|| StoreError::invalid("task snapshot row layout is invalid"))?;
+            crate::snapshot_codec::validate_task_snapshot_row_envelope(
+                crate::snapshot_codec::TaskSnapshotRowEnvelope {
+                    task_id: &row_task_id,
+                    batch_id: &batch_id,
+                    provider_id: &provider_id,
+                    created_at: &created_at,
+                    output_root: std::path::Path::new(&output_root),
+                    layout: &parsed_layout,
+                },
+                &parsed_snapshot,
+            )?;
+            runtime.validate().map_err(StoreError::invalid)?;
+            let runtime_envelope_matches = runtime.task_id == row_task_id
+                && runtime_status == crate::core_restore::lifecycle_status_name(&runtime.status)
+                && u64::try_from(runtime_revision).ok() == Some(runtime.revision)
+                && runtime_updated_at == runtime.updated_at;
+            if !runtime_envelope_matches {
+                return Err(StoreError::invalid(
+                    "task runtime row envelope disagrees with state_json",
+                ));
+            }
             let additions = load_task_membership_additions(connection, task_id)?;
-            let task = decode_scheduler_task(&snapshot, &runtime, &additions)?;
+            let snapshot =
+                hydrate_task_snapshot_for_runtime(parsed_snapshot, &additions, &runtime)?;
+            let task = StoredTask { snapshot, runtime };
             let task = crate::source_index::apply_task_item_rebinds(connection, task)?;
             apply_task_view(task, checked_item_ids, page_index, page_size)
         },
@@ -3480,7 +3726,15 @@ pub(crate) fn load_task_membership_additions(
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     rows.map(|row| {
-        let (item_id, item_json) = row?;
+        let (item_id, item_json) = match row {
+            Ok(values) => values,
+            Err(err) if is_per_row_sqlite_error(&err) => {
+                return Err(StoreError::invalid(
+                    "task membership addition row conversion failed",
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
         decode_task_membership_addition(&item_id, &item_json)
     })
     .collect()
@@ -4048,6 +4302,97 @@ fn normalize_external_dedup_path(raw: &std::path::Path) -> std::path::PathBuf {
     normalized
 }
 
+fn external_subset_request_identity(
+    item: &SnapshotItem,
+    bbox: Option<[f64; 4]>,
+    output_root: &std::path::Path,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bbox_value = bbox
+        .or_else(|| {
+            item.metadata
+                .get("bbox")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|values| {
+                    let mut values = values.iter().filter_map(serde_json::Value::as_f64);
+                    Some([
+                        values.next()?,
+                        values.next()?,
+                        values.next()?,
+                        values.next()?,
+                    ])
+                })
+        })
+        .unwrap_or([117.0, 31.0, 117.5, 31.5]);
+    let [west, south, east, north] = bbox_value;
+    if ![west, south, east, north]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return None;
+    }
+    let min_lon = west.min(east).clamp(-180.0, 179.999);
+    let max_lon = west.max(east).max(min_lon + 1e-4).clamp(-179.999, 180.0);
+    let min_lat = south.min(north).clamp(-90.0, 89.999);
+    let max_lat = south.max(north).max(min_lat + 1e-4).clamp(-89.999, 90.0);
+    let mut frequencies = item
+        .metadata
+        .get("subset_frequencies")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(|raw| {
+                    let raw = raw.trim();
+                    if raw.eq_ignore_ascii_case("A") || raw.eq_ignore_ascii_case("frequencyA") {
+                        Some("A".to_owned())
+                    } else if raw.eq_ignore_ascii_case("B")
+                        || raw.eq_ignore_ascii_case("frequencyB")
+                    {
+                        Some("B".to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    frequencies.sort();
+    frequencies.dedup();
+    let mut datasets = item
+        .metadata
+        .get("subset_datasets")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    datasets.sort();
+    datasets.dedup();
+    let mosaic_adjacent_frames = item
+        .metadata
+        .get("mosaic_adjacent_frames")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let identity = serde_json::json!({
+        "bbox": [min_lon, min_lat, max_lon, max_lat],
+        "frequencies": frequencies,
+        "datasets": datasets,
+        "output_root": normalize_external_dedup_path(output_root).to_string_lossy(),
+        "mosaic_adjacent_frames": mosaic_adjacent_frames,
+    });
+    Some(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&identity).ok()?)
+    ))
+}
+
 impl TaskStore {
     #[allow(clippy::too_many_arguments)]
     pub fn record_completed_external_download_task_atomic(
@@ -4183,6 +4528,725 @@ impl TaskStore {
             output_root: output_root.to_path_buf(),
             already_recorded: false,
         })
+    }
+
+    /// Create one VISIBLE queued/active Download Center row immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_pending_external_download_task_atomic(
+        &mut self,
+        provider_id: &str,
+        output_root: &std::path::Path,
+        item_id: &str,
+        estimated_bytes: u64,
+        bbox: Option<[f64; 4]>,
+        batch_request: &StoreSearchBatchRequest,
+        task_request: &StoreCreateTaskRequest,
+        now_sec: &str,
+    ) -> Result<RecordedExternalTaskTxResult, StoreError> {
+        self.record_pending_external_download_batch_atomic(
+            provider_id,
+            output_root,
+            &[(item_id.to_owned(), estimated_bytes, bbox)],
+            batch_request,
+            task_request,
+            now_sec,
+        )
+    }
+
+    /// Create one multi-item visible task for a batch subset submission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_pending_external_download_batch_atomic(
+        &mut self,
+        provider_id: &str,
+        output_root: &std::path::Path,
+        items: &[(String, u64, Option<[f64; 4]>)],
+        batch_request: &StoreSearchBatchRequest,
+        task_request: &StoreCreateTaskRequest,
+        now_sec: &str,
+    ) -> Result<RecordedExternalTaskTxResult, StoreError> {
+        if items.is_empty() || items.len() != task_request.selected_item_ids.len() {
+            return Err(StoreError::invalid(
+                "pending external batch selection is empty or inconsistent",
+            ));
+        }
+        let canon_output_root = normalize_external_dedup_path(output_root);
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut requested = std::collections::BTreeMap::<String, String>::new();
+        for (item_id, _, bbox) in items {
+            let item = batch_request
+                .batch
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.item_id == item_id)
+                .ok_or_else(|| StoreError::invalid("pending external item is absent from batch"))?;
+            requested.insert(
+                item_id.clone(),
+                external_subset_request_identity(item, *bbox, output_root).ok_or_else(|| {
+                    StoreError::invalid("pending external subset identity is invalid")
+                })?,
+            );
+        }
+        let existing: Vec<(String, i64, String, String, String)> = {
+            let mut statement = transaction.prepare(
+                "SELECT s.task_id, r.revision, s.output_root, i.task_item_id, c.item_json
+                 FROM task_snapshots s
+                 JOIN task_runtime r ON r.task_id = s.task_id
+                 JOIN batch_task_items i ON i.task_id = s.task_id
+                 JOIN search_batch_candidates c ON c.batch_id = i.source_batch_id AND c.item_id = i.source_item_id
+                 WHERE s.provider_id = ?1 AND r.status IN ('queued', 'running', 'completed')
+                   AND NOT EXISTS (SELECT 1 FROM task_tombstones t WHERE t.task_id = s.task_id)",
+            )?;
+            let rows = statement.query_map(params![provider_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut by_task = std::collections::BTreeMap::<
+            String,
+            (i64, String, std::collections::BTreeMap<String, String>),
+        >::new();
+        for (task_id, revision, root, item_id, item_json) in existing {
+            if normalize_external_dedup_path(std::path::Path::new(&root)) != canon_output_root {
+                continue;
+            }
+            let Ok(item) = serde_json::from_str::<SnapshotItem>(&item_json) else {
+                continue;
+            };
+            let Some(identity) =
+                external_subset_request_identity(&item, None, std::path::Path::new(&root))
+            else {
+                continue;
+            };
+            let entry = by_task
+                .entry(task_id)
+                .or_insert_with(|| (revision, root.clone(), Default::default()));
+            entry.2.insert(item_id, identity);
+        }
+        for (task_id, (revision, root, identities)) in by_task {
+            if identities == requested {
+                return Ok(RecordedExternalTaskTxResult {
+                    task_id,
+                    revision: u64::try_from(revision)
+                        .map_err(|_| StoreError::invalid("negative task revision"))?,
+                    output_root: std::path::PathBuf::from(root),
+                    already_recorded: true,
+                });
+            }
+        }
+        let mut batch_request = batch_request.clone();
+        use serde_json::json;
+        batch_request.batch.created_at = now_sec.to_owned();
+        for (item_id, estimated_bytes, bbox) in items {
+            let candidate = batch_request
+                .batch
+                .candidates
+                .iter_mut()
+                .find(|candidate| &candidate.item_id == item_id)
+                .ok_or_else(|| StoreError::invalid("pending external item is absent from batch"))?;
+            candidate
+                .metadata
+                .insert("estimated_subset_bytes".to_owned(), json!(estimated_bytes));
+            if let Some(bbox) = bbox {
+                candidate.metadata.insert("bbox".to_owned(), json!(bbox));
+            }
+        }
+        let mut task_request = task_request.clone();
+        task_request.created_at = now_sec.to_owned();
+        save_search_batch_in_transaction(&transaction, &batch_request)?;
+        let stored = create_task_in_transaction(&transaction, &task_request, None, None)?;
+        if !matches!(
+            stored.runtime.status,
+            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+        ) {
+            return Err(StoreError::invalid(
+                "pending external download task did not reach a visible queued state",
+            ));
+        }
+        transaction.commit()?;
+        Ok(RecordedExternalTaskTxResult {
+            task_id: task_request.task_id.clone(),
+            revision: stored.runtime.revision,
+            output_root: canon_output_root,
+            already_recorded: false,
+        })
+    }
+
+    /// Finalize a pending background download task once its file landed:
+    /// persist the completed result + telemetry and mark the task completed
+    /// in place (never a duplicate Download Center row). Returns `Ok(None)`
+    /// when the task row was already cancelled/stopped by the user — the
+    /// caller must then remove any partial file and must NOT resurrect the
+    /// row to Completed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_external_download_task_atomic(
+        &mut self,
+        provider_id: &str,
+        output_root: &std::path::Path,
+        item_id: &str,
+        saved_file_path: &std::path::Path,
+        task_request: &StoreCreateTaskRequest,
+        now_sec: &str,
+        bytes_written: u64,
+        elapsed_millis: u64,
+    ) -> Result<Option<RecordedExternalTaskTxResult>, StoreError> {
+        let canon_output_root = normalize_external_dedup_path(output_root);
+        let _ = provider_id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Check under the write transaction: a concurrent cancel either wins
+        // before this lock or is rejected after finalization, never overwritten.
+        let cancelled_before_finalize =
+            crate::runtime::load_runtime_snapshot_connection(&transaction, &task_request.task_id)?
+                .filter(|runtime| {
+                    matches!(
+                        runtime.status,
+                        TaskLifecycleStatus::Cancelled | TaskLifecycleStatus::Paused
+                    )
+                })
+                .is_some();
+        if cancelled_before_finalize {
+            // The task was cancelled/paused: never resurrect it. The caller
+            // removes the partial file.
+            return Ok(None);
+        }
+        let dl_rev = crate::download::persist_download_result(
+            &transaction,
+            &insar_core::DownloadItemResult {
+                task_id: task_request.task_id.clone(),
+                item_id: item_id.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: saved_file_path.to_path_buf(),
+                bytes_written,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec.to_owned(),
+            },
+            0,
+            false,
+        )?;
+        crate::task_telemetry::save_task_transfer_telemetry_in_transaction(
+            &transaction,
+            &crate::task_telemetry::StoreTaskTransferTelemetryUpdate {
+                task_id: task_request.task_id.clone(),
+                expected_revision: dl_rev,
+                transfer_active_millis: elapsed_millis.max(50),
+                updated_at: now_sec.to_owned(),
+            },
+            Some(bytes_written),
+        )?;
+        // The task is already queued from creation; mark completion against
+        // its CURRENT runtime revision (not the download-result revision).
+        let current_revision: i64 = transaction.query_row(
+            "SELECT revision FROM task_runtime WHERE task_id = ?1",
+            params![task_request.task_id],
+            |row| row.get(0),
+        )?;
+        let current_revision = u64::try_from(current_revision)
+            .map_err(|_| StoreError::invalid("negative task revision"))?;
+        let mut complete_req = insar_core::StoreUpdateTaskRequest {
+            task_id: task_request.task_id.clone(),
+            expected_revision: current_revision,
+            command: insar_core::StoreTaskCommand {
+                kind: insar_core::TaskStateCommandKind::MarkCompleted,
+                item_ids: vec![item_id.to_owned()],
+            },
+            event_id: format!("geodata:{}:complete", task_request.task_id),
+            occurred_at: now_sec.to_owned(),
+        };
+        let completed = crate::runtime::update_scheduler_runtime_in_transaction(
+            &transaction,
+            &mut complete_req,
+            None,
+        )?;
+        transaction.commit()?;
+        Ok(Some(RecordedExternalTaskTxResult {
+            task_id: task_request.task_id.clone(),
+            revision: completed.revision,
+            output_root: canon_output_root.to_path_buf(),
+            already_recorded: false,
+        }))
+    }
+
+    /// Persist one finished item inside an active external subset batch task in place
+    /// so completed/failed items immediately leave the active state, release the
+    /// concurrency slot for the next item, and clear active throughput from Store.
+    pub fn finalize_external_download_item_atomic(
+        &mut self,
+        task_id: &str,
+        result: &insar_core::DownloadItemResult,
+        now_sec: &str,
+    ) -> Result<bool, StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let runtime = crate::runtime::load_runtime_snapshot_connection(&transaction, task_id)?
+            .ok_or(StoreError::NotFound)?;
+        if matches!(
+            runtime.status,
+            TaskLifecycleStatus::Cancelled | TaskLifecycleStatus::Paused
+        ) {
+            return Ok(false);
+        }
+        if runtime
+            .completed_item_ids
+            .iter()
+            .any(|id| id == &result.item_id)
+            || runtime
+                .failed_item_ids
+                .iter()
+                .any(|id| id == &result.item_id)
+            || runtime
+                .cancelled_item_ids
+                .iter()
+                .any(|id| id == &result.item_id)
+            || runtime
+                .skipped_item_ids
+                .iter()
+                .any(|id| id == &result.item_id)
+        {
+            return Ok(true);
+        }
+        let revision: i64 = transaction
+            .query_row(
+                "SELECT revision FROM download_engine_state WHERE task_id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let revision = u64::try_from(revision)
+            .map_err(|_| StoreError::invalid("negative download revision"))?;
+        crate::download::persist_download_result(&transaction, result, revision, false)?;
+        let kind = match result.outcome {
+            insar_core::DownloadOutcome::Completed => {
+                insar_core::TaskStateCommandKind::MarkCompleted
+            }
+            insar_core::DownloadOutcome::Failed | insar_core::DownloadOutcome::Interrupted => {
+                insar_core::TaskStateCommandKind::MarkFailed
+            }
+            insar_core::DownloadOutcome::Cancelled => insar_core::TaskStateCommandKind::CancelItems,
+            insar_core::DownloadOutcome::Skipped => insar_core::TaskStateCommandKind::MarkSkipped,
+        };
+        let mut request = insar_core::StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: runtime.revision,
+            command: insar_core::StoreTaskCommand {
+                kind,
+                item_ids: vec![result.item_id.clone()],
+            },
+            event_id: if result.attempt_count > 1 {
+                format!(
+                    "geodata:{task_id}:{}:item:attempt={}",
+                    result.item_id, result.attempt_count
+                )
+            } else {
+                format!("geodata:{task_id}:{}:item", result.item_id)
+            },
+            occurred_at: now_sec.to_owned(),
+        };
+        crate::runtime::update_scheduler_runtime_in_transaction(&transaction, &mut request, None)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Update only the durable `destination` path inside `download_results.result_json`
+    /// for items already persisted with `outcome = 'completed'`. Never mutates task
+    /// lifecycle status or non-completed items.
+    pub fn update_completed_item_destinations_atomic(
+        &mut self,
+        task_id: &str,
+        updates: &[(String, std::path::PathBuf)],
+    ) -> Result<usize, StoreError> {
+        if task_id.trim().is_empty() {
+            return Err(StoreError::invalid("task_id must not be empty"));
+        }
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _runtime = crate::runtime::load_runtime_snapshot_connection(&transaction, task_id)?
+            .ok_or(StoreError::NotFound)?;
+        let mut updated = 0usize;
+        for (item_id, new_destination) in updates {
+            if item_id.trim().is_empty() || new_destination.as_os_str().is_empty() {
+                return Err(StoreError::invalid(
+                    "item_id and new destination must not be empty",
+                ));
+            }
+            let row: Option<(String, String)> = transaction
+                .query_row(
+                    "SELECT outcome, result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                    params![task_id, item_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((outcome, result_json)) = row else {
+                return Err(StoreError::invalid(format!(
+                    "completed download result missing for item {item_id} in task {task_id}"
+                )));
+            };
+            if outcome != "completed" {
+                return Err(StoreError::invalid(format!(
+                    "download result for item {item_id} in task {task_id} is not completed ({outcome})"
+                )));
+            }
+            let mut result: insar_core::DownloadItemResult =
+                serde_json::from_str(&result_json).map_err(StoreError::Corrupt)?;
+            if result.outcome != insar_core::DownloadOutcome::Completed {
+                return Err(StoreError::invalid(format!(
+                    "download result payload for item {item_id} in task {task_id} is not completed"
+                )));
+            }
+            result.destination = new_destination.clone();
+            result.validate().map_err(StoreError::invalid)?;
+            let updated_json = serde_json::to_string(&result).map_err(StoreError::Corrupt)?;
+            let affected = transaction.execute(
+                "UPDATE download_results SET result_json = ?1 \
+                 WHERE task_id = ?2 AND item_id = ?3 AND outcome = 'completed'",
+                params![updated_json, task_id, item_id],
+            )?;
+            updated = updated
+                .checked_add(affected)
+                .ok_or_else(|| StoreError::invalid("updated destination count overflow"))?;
+        }
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            task_id,
+            None,
+            None,
+        )?;
+        transaction.commit()?;
+        self.invalidate_snapshot_header_cache(task_id);
+        Ok(updated)
+    }
+
+    /// Finalize a multi-item external subset task atomically. Each item result
+    /// is persisted in place and the single parent task settles only after all
+    /// items have reached a terminal state.
+    pub fn finalize_external_download_batch_atomic(
+        &mut self,
+        task_id: &str,
+        results: &[insar_core::DownloadItemResult],
+        now_sec: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        if results.is_empty() {
+            return Err(StoreError::invalid(
+                "external batch finalization requires item results",
+            ));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut runtime = crate::runtime::load_runtime_snapshot_connection(&transaction, task_id)?
+            .ok_or(StoreError::NotFound)?;
+        if matches!(
+            runtime.status,
+            TaskLifecycleStatus::Cancelled | TaskLifecycleStatus::Paused
+        ) {
+            return Ok(None);
+        }
+        let mut total_bytes = 0_u64;
+        for result in results {
+            total_bytes = total_bytes
+                .checked_add(result.bytes_written)
+                .ok_or_else(|| StoreError::invalid("external batch byte total overflow"))?;
+            let already_settled = runtime
+                .completed_item_ids
+                .iter()
+                .any(|id| id == &result.item_id)
+                || runtime
+                    .failed_item_ids
+                    .iter()
+                    .any(|id| id == &result.item_id)
+                || runtime
+                    .cancelled_item_ids
+                    .iter()
+                    .any(|id| id == &result.item_id)
+                || runtime
+                    .skipped_item_ids
+                    .iter()
+                    .any(|id| id == &result.item_id);
+            if already_settled {
+                continue;
+            }
+            let revision: i64 = transaction
+                .query_row(
+                    "SELECT revision FROM download_engine_state WHERE task_id = ?1",
+                    [task_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let revision = u64::try_from(revision)
+                .map_err(|_| StoreError::invalid("negative download revision"))?;
+            crate::download::persist_download_result(&transaction, result, revision, false)?;
+            let kind = match result.outcome {
+                insar_core::DownloadOutcome::Completed => {
+                    insar_core::TaskStateCommandKind::MarkCompleted
+                }
+                insar_core::DownloadOutcome::Failed | insar_core::DownloadOutcome::Interrupted => {
+                    insar_core::TaskStateCommandKind::MarkFailed
+                }
+                insar_core::DownloadOutcome::Cancelled => {
+                    insar_core::TaskStateCommandKind::CancelItems
+                }
+                insar_core::DownloadOutcome::Skipped => {
+                    insar_core::TaskStateCommandKind::MarkSkipped
+                }
+            };
+            let mut request = insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.to_owned(),
+                expected_revision: runtime.revision,
+                command: insar_core::StoreTaskCommand {
+                    kind,
+                    item_ids: vec![result.item_id.clone()],
+                },
+                event_id: if result.attempt_count > 1 {
+                    format!(
+                        "geodata:{task_id}:{}:item:attempt={}",
+                        result.item_id, result.attempt_count
+                    )
+                } else {
+                    format!("geodata:{task_id}:{}:item", result.item_id)
+                },
+                occurred_at: now_sec.to_owned(),
+            };
+            runtime = crate::runtime::update_scheduler_runtime_in_transaction(
+                &transaction,
+                &mut request,
+                None,
+            )?;
+        }
+        let revision: i64 = transaction
+            .query_row(
+                "SELECT revision FROM download_engine_state WHERE task_id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let revision = u64::try_from(revision)
+            .map_err(|_| StoreError::invalid("negative download revision"))?;
+        crate::task_telemetry::save_task_transfer_telemetry_in_transaction(
+            &transaction,
+            &crate::task_telemetry::StoreTaskTransferTelemetryUpdate {
+                task_id: task_id.to_owned(),
+                expected_revision: revision,
+                transfer_active_millis: 1,
+                updated_at: now_sec.to_owned(),
+            },
+            Some(total_bytes),
+        )?;
+        transaction.commit()?;
+        self.invalidate_snapshot_header_cache(task_id);
+        Ok(Some(runtime.revision))
+    }
+
+    /// Persist live active progress (bytes completed + throughput, including explicit
+    /// `0.0` B/s on stream stalls) onto a Store-tracked pending external download item.
+    pub fn update_external_download_progress_atomic(
+        &mut self,
+        task_id: &str,
+        item_id: &str,
+        bytes_completed: u64,
+        total_bytes: Option<u64>,
+        bytes_per_second: f64,
+        updated_at: &str,
+    ) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(runtime) =
+            crate::runtime::load_runtime_snapshot_connection(&transaction, task_id)?
+        else {
+            return Ok(());
+        };
+        if !matches!(
+            runtime.status,
+            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+        ) || !runtime.selected_item_ids.iter().any(|id| id == item_id)
+            || runtime.completed_item_ids.iter().any(|id| id == item_id)
+            || runtime.failed_item_ids.iter().any(|id| id == item_id)
+            || runtime.cancelled_item_ids.iter().any(|id| id == item_id)
+            || runtime.paused_item_ids.iter().any(|id| id == item_id)
+            || runtime.skipped_item_ids.iter().any(|id| id == item_id)
+        {
+            return Ok(());
+        }
+        if !runtime.active_item_ids.iter().any(|id| id == item_id) {
+            let mut activate_req = insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.to_owned(),
+                expected_revision: runtime.revision,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::ActivateItems,
+                    item_ids: vec![item_id.to_owned()],
+                },
+                event_id: format!("geodata:{task_id}:{item_id}:activate"),
+                occurred_at: updated_at.to_owned(),
+            };
+            crate::runtime::update_scheduler_runtime_in_transaction(
+                &transaction,
+                &mut activate_req,
+                None,
+            )?;
+        }
+        let download_rev = crate::download::current_download_revision(&transaction, task_id)?;
+        let safe_bps = if bytes_per_second.is_finite() && bytes_per_second >= 0.0 {
+            bytes_per_second
+        } else {
+            0.0
+        };
+        let progress = insar_core::DownloadItemProgress {
+            task_id: task_id.to_owned(),
+            item_id: item_id.to_owned(),
+            status: insar_core::DownloadItemStatus::Active,
+            bytes_completed,
+            total_bytes: total_bytes.filter(|v| *v > 0),
+            bytes_per_second: safe_bps,
+            attempt: 1,
+            updated_at: updated_at.to_owned(),
+        };
+        crate::download::persist_download_progress(&transaction, &progress, download_rev, false)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Persist a background download failure onto its Store-tracked task row:
+    /// the item result carries the structured failure code + reason so the
+    /// Download Center shows the failure cleanly (never a stuck Queued row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_external_download_task_failed(
+        &mut self,
+        task_id: &str,
+        item_id: &str,
+        code: &str,
+        reason_zh: &str,
+        occurred_at: &str,
+    ) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let output_root: String = transaction.query_row(
+            "SELECT output_root FROM task_snapshots WHERE task_id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )?;
+        let runtime = crate::runtime::load_runtime_snapshot_connection(&transaction, task_id)?
+            .ok_or(StoreError::NotFound)?;
+        let item_ids = runtime
+            .selected_item_ids
+            .iter()
+            .take_while(|id| !id.is_empty())
+            .cloned()
+            .collect::<Vec<_>>();
+        let item_ids = if item_ids.is_empty() {
+            vec![item_id.to_owned()]
+        } else {
+            item_ids
+        };
+        let result_item_id = item_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| item_id.to_owned());
+        crate::download::persist_download_result(
+            &transaction,
+            &insar_core::DownloadItemResult {
+                task_id: task_id.to_owned(),
+                item_id: result_item_id.clone(),
+                outcome: insar_core::DownloadOutcome::Failed,
+                destination: std::path::PathBuf::from(output_root),
+                bytes_written: 0,
+                attempt_count: 1,
+                failure: Some(insar_core::DownloadFailure {
+                    code: code.to_owned(),
+                    reason_zh: reason_zh.to_owned(),
+                    retryable: false,
+                }),
+                finished_at: occurred_at.to_owned(),
+            },
+            0,
+            false,
+        )?;
+        let mut fail_req = insar_core::StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: runtime.revision,
+            command: insar_core::StoreTaskCommand {
+                kind: insar_core::TaskStateCommandKind::MarkFailed,
+                item_ids,
+            },
+            event_id: format!("geodata:{task_id}:failed"),
+            occurred_at: occurred_at.to_owned(),
+        };
+        crate::runtime::update_scheduler_runtime_in_transaction(&transaction, &mut fail_req, None)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Startup recovery for orphaned background NISAR subset rows: a job that
+    /// died with the process (crash/restart) leaves its Store row stuck
+    /// Queued/Running forever. Mark every stale external background subset
+    /// row Failed with an interrupted message so Download Center never shows
+    /// a permanently stuck pending row.
+    pub fn reconcile_stale_external_download_tasks(
+        &mut self,
+        now_sec: &str,
+    ) -> Result<u64, StoreError> {
+        let stale_rows: Vec<(String, String)> = {
+            let mut statement = self.connection.prepare(
+                "SELECT r.task_id, i.task_item_id, c.item_json
+                 FROM task_runtime r
+                 JOIN batch_task_items i ON i.task_id = r.task_id
+                 JOIN search_batch_candidates c
+                   ON c.batch_id = i.source_batch_id AND c.item_id = i.source_item_id
+                 WHERE r.status IN ('queued', 'running')",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.filter_map(|row| {
+                let (task_id, item_id, item_json) = row.ok()?;
+                let item: SnapshotItem = serde_json::from_str(&item_json).ok()?;
+                let is_external_subset = item
+                    .metadata
+                    .get("dataset")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("nisar_hdf5_subset");
+                let is_http_range = item
+                    .metadata
+                    .get("subset_execution_mode")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("http_range");
+                (is_external_subset && is_http_range).then_some((task_id, item_id))
+            })
+            .collect::<Vec<_>>()
+        };
+        let mut marked = 0u64;
+        for (task_id, item_id) in stale_rows {
+            self.mark_external_download_task_failed(
+                &task_id,
+                &item_id,
+                "NISAR_SUBSET_BACKGROUND_INTERRUPTED",
+                "应用重启导致后台 NISAR AOI 裁剪下载中断；任务已标记失败，可重新提交。",
+                now_sec,
+            )?;
+            marked += 1;
+        }
+        Ok(marked)
     }
 
     pub fn find_completed_external_download_task_id(
@@ -4342,5 +5406,155 @@ mod streaming_batch_blob_tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_completed_item_destinations_rolls_back_atomically_on_missing_or_incomplete_item() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_store_dest_rollback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.sqlite");
+        let mut store = TaskStore::open(&db).unwrap();
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let item1_id = "scene-1".to_owned();
+        let item2_id = "scene-2".to_owned();
+        let mk_item = |id: &str| insar_core::SnapshotItem {
+            item_id: id.to_owned(),
+            provider_id: "open_geodata.nisar_hdf5_subset".to_owned(),
+            display_name: id.to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        let batch_req = insar_core::StoreSearchBatchRequest {
+            batch: insar_core::FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: "batch-dest-rollback".to_owned(),
+                provider_id: "open_geodata.nisar_hdf5_subset".to_owned(),
+                created_at: "2026-12-18T00:00:00Z".to_owned(),
+                aoi_name: "AOI".to_owned(),
+                aoi_geojson: None,
+                query: serde_json::Map::new(),
+                search_stats: None,
+                candidates: vec![mk_item(&item1_id), mk_item(&item2_id)],
+            },
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: "batch-dest-rollback".to_owned(),
+                checked_item_ids: vec![item1_id.clone(), item2_id.clone()],
+                page_index: 0,
+                page_size: 10,
+                revision: 0,
+            },
+            activate_workbench: false,
+        };
+        store.save_search_batch(&batch_req).unwrap();
+        let create_req = insar_core::StoreCreateTaskRequest {
+            task_id: "task-dest-rollback".to_owned(),
+            batch_id: "batch-dest-rollback".to_owned(),
+            selected_item_ids: vec![item1_id.clone(), item2_id.clone()],
+            checked_item_ids: vec![item1_id.clone(), item2_id.clone()],
+            page_index: 0,
+            page_size: 10,
+            output_root: out_dir.clone(),
+            layout: insar_core::DownloadLayout::Direct,
+            concurrency: 2,
+            created_at: "2026-12-18T00:00:00Z".to_owned(),
+        };
+        store.create_task(&create_req).unwrap();
+        let orig_dest1 = out_dir.join("scene1_SUBSET.h5");
+        let orig_dest2 = out_dir.join("scene2_SUBSET.h5");
+        let results = vec![
+            insar_core::DownloadItemResult {
+                task_id: "task-dest-rollback".to_owned(),
+                item_id: item1_id.clone(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: orig_dest1.clone(),
+                bytes_written: 10,
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-12-18T00:00:01Z".to_owned(),
+            },
+            insar_core::DownloadItemResult {
+                task_id: "task-dest-rollback".to_owned(),
+                item_id: item2_id.clone(),
+                outcome: insar_core::DownloadOutcome::Failed,
+                destination: orig_dest2,
+                bytes_written: 0,
+                attempt_count: 1,
+                failure: Some(insar_core::DownloadFailure {
+                    code: "ERR".to_owned(),
+                    reason_zh: "failed".to_owned(),
+                    retryable: true,
+                }),
+                finished_at: "2026-12-18T00:00:01Z".to_owned(),
+            },
+        ];
+        store
+            .finalize_external_download_batch_atomic(
+                "task-dest-rollback",
+                &results,
+                "2026-12-18T00:00:02Z",
+            )
+            .unwrap();
+
+        let new_dest = out_dir.join("concat.h5");
+        let err = store
+            .update_completed_item_destinations_atomic(
+                "task-dest-rollback",
+                &[(item1_id.clone(), new_dest.clone()), (item2_id, new_dest)],
+            )
+            .expect_err("updating a batch containing a failed row must fail atomically");
+        assert!(
+            matches!(err, StoreError::InvalidSnapshot { ref reason } if reason.contains("not completed")),
+            "unexpected error: {err:?}"
+        );
+
+        let stored_json: String = store
+            .connection
+            .query_row(
+                "SELECT result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                params!["task-dest-rollback", item1_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored: insar_core::DownloadItemResult = serde_json::from_str(&stored_json).unwrap();
+        assert_eq!(
+            stored.destination, orig_dest1,
+            "first item destination MUST roll back when second item fails"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_log_token_strips_control_chars_and_bounds_length() {
+        assert_eq!(
+            super::sanitize_log_token("task_123-abc.4"),
+            "task_123-abc.4"
+        );
+        let dirty = "bad\nid\x1b[31m\t\r";
+        let sanitized = super::sanitize_log_token(dirty);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\t'));
+        assert!(!sanitized.contains('\x1b'));
+        assert!(sanitized.starts_with("badid31m#"), "got {sanitized}");
+        assert!(sanitized.len() <= 33);
+
+        let long = "a".repeat(200);
+        let long_sanitized = super::sanitize_log_token(&long);
+        assert!(long_sanitized.len() <= 33);
+        assert!(long_sanitized.contains('#'));
     }
 }

@@ -1245,7 +1245,7 @@ test("Issue #48: primary nav preserves 新对话 -> 地图工作台 -> 下载中
   }
 });
 
-test("Wave 7: collapsed main rail keeps Search + Inbox stacked in top slot and collapsed settings rail preserves all 9 buttons", async () => {
+test("Wave 7: collapsed main rail keeps Search + Inbox stacked in top slot and collapsed settings rail preserves all 10 buttons", async () => {
   // 1. Collapsed main sidebar retains Search + Inbox buttons with 15px icons above primary nav
   const collapsedMain = render(
     <DesktopActivityRail
@@ -1264,7 +1264,7 @@ test("Wave 7: collapsed main rail keeps Search + Inbox stacked in top slot and c
   assert.ok(topSlot?.className.includes("h-[60px]"), "top slot maintains fixed height when collapsed");
   cleanup();
 
-  // 2. Unified Settings rail preserves DOM identity of rail-settings-grouped-nav & all 9 buttons across collapse/expand
+  // 2. Unified Settings rail preserves DOM identity of rail-settings-grouped-nav & all 10 buttons across collapse/expand
   const selectedCategories: string[] = [];
   function SettingsRailHarness() {
     const [expanded, setExpanded] = useState(true);
@@ -1293,7 +1293,9 @@ test("Wave 7: collapsed main rail keeps Search + Inbox stacked in top slot and c
 
   const settingsView = render(<SettingsRailHarness />);
   const initialGroupedNav = settingsView.getByTestId("rail-settings-grouped-nav");
-  assert.equal(nav(settingsView.container).querySelectorAll("button").length, 9, "expanded settings rail has Back + 8 category buttons");
+  assert.equal(nav(settingsView.container).querySelectorAll("button").length, 10, "expanded settings rail has Back + 9 category buttons");
+  const webSearchBtn = settingsView.container.querySelector('button[aria-label="联网搜索"]') as HTMLButtonElement | null;
+  assert.ok(webSearchBtn, "settings rail must render Web Search category button");
 
   await act(async () => {
     fireEvent.click(settingsView.getByTestId("toggle-settings-rail"));
@@ -1301,7 +1303,7 @@ test("Wave 7: collapsed main rail keeps Search + Inbox stacked in top slot and c
   assert.equal(nav(settingsView.container).style.width, "52px");
   assert.equal(settingsView.getByTestId("rail-settings-grouped-nav"), initialGroupedNav, "settings nav container keeps DOM identity across collapse");
   const collapsedBtns = Array.from(nav(settingsView.container).querySelectorAll("button"));
-  assert.equal(collapsedBtns.length, 9, "collapsed settings rail keeps Back + all 8 category buttons visible");
+  assert.equal(collapsedBtns.length, 10, "collapsed settings rail keeps Back + all 9 category buttons visible");
   for (const btn of collapsedBtns) {
     const svg = btn.querySelector("svg");
     assert.ok(svg, "every collapsed settings button must render an icon");

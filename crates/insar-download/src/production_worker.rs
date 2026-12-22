@@ -31,15 +31,16 @@ use crate::{
     finalize_part, inspect_resolved_destination, plan_download_target, plan_sar_catalog_target,
     resolve_earthdata_burst_credential, resolve_earthdata_credential, route_frozen_execution,
     run_shadow_then_legacy, AdmittedTransferBackend, BhoonidhiSession,
-    BhoonidhiSessionTokenProvider, BurstAuthEndpoints, CdseNetworkFoundation, CdseOAuthSession,
-    DestinationLeaseController, DestinationLeaseError, DestinationLeaseGuard, DownloadFileError,
-    DownloadWork, DownloadWorker, EarthdataCredentialSource, ExpectedChecksum, FilePreparation,
-    HttpTransfer, LegacyTransferIntent, NisarExecutionPlanFreezeAuthority, NisarSourceSizeReadyV2,
-    ResolvedAsset, ResolvedPartContext, ResolverExecutionRuntime, ResolverShadowInput,
-    ResolverShadowObserver, ResolverShadowRuntime, ShadowAssetClass, ShadowAuthKind,
-    ShadowDestinationPolicy, TaskTransferActivityRegistry, TransferAdmissionController,
-    TransferAuth, TransferBackend, TransferBackendSelector, TransferIntentFingerprint,
-    TransferOptions, TransferRequest, TransferUpdate, WorkerControl, NISAR_SUBSET_V2_DELIVERY_KIND,
+    BhoonidhiSessionTokenProvider, BurstAuthEndpoints, BurstSessionError, CdseNetworkFoundation,
+    CdseOAuthSession, DestinationLeaseController, DestinationLeaseError, DestinationLeaseGuard,
+    DownloadFileError, DownloadWork, DownloadWorker, EarthdataCredentialSource, ExpectedChecksum,
+    FilePreparation, HttpTransfer, LegacyTransferIntent, NisarExecutionPlanFreezeAuthority,
+    NisarSourceSizeReadyV2, ResolvedAsset, ResolvedPartContext, ResolverExecutionRuntime,
+    ResolverShadowInput, ResolverShadowObserver, ResolverShadowRuntime, ShadowAssetClass,
+    ShadowAuthKind, ShadowDestinationPolicy, TaskTransferActivityRegistry,
+    TransferAdmissionController, TransferAuth, TransferBackend, TransferBackendSelector,
+    TransferIntentFingerprint, TransferOptions, TransferRequest, TransferUpdate, WorkerControl,
+    NISAR_SUBSET_V2_DELIVERY_KIND,
 };
 #[cfg(test)]
 use crate::{NisarSubsetMetadataBootstrapV2, NisarSubsetPlanningCompleteV2};
@@ -382,15 +383,24 @@ struct NisarSubsetV2PlanningFixtureRuntime {
 }
 
 #[cfg(feature = "nisar-subset-production")]
-const NISAR_SUBSET_PROGRESS_EMIT_BYTES: u64 = 1024 * 1024;
+const NISAR_SUBSET_PROGRESS_EMIT_BYTES: u64 = 256 * 1024;
+#[cfg(feature = "nisar-subset-production")]
+const NISAR_SUBSET_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(500);
 
 #[cfg(feature = "nisar-subset-production")]
 struct NisarSubsetTransferProgressReporter<'a> {
     task_id: String,
     item_id: String,
-    started: Instant,
+    last_published_at: Instant,
+    last_rate_sample_at: Instant,
+    last_rate_sample_bytes: u64,
+    smoothed_bps: Option<f64>,
     observed_bytes: u64,
     last_published_bytes: u64,
+    planned_total_bytes: Option<u64>,
+    planning_bytes: u64,
+    committed_science_bytes: u64,
+    suppress_pre_seed_emit: bool,
     transfer_complete_published: bool,
     waiting_for_output_published: bool,
     sink: &'a mut dyn FnMut(DownloadItemProgress),
@@ -398,17 +408,35 @@ struct NisarSubsetTransferProgressReporter<'a> {
 
 #[cfg(feature = "nisar-subset-production")]
 impl<'a> NisarSubsetTransferProgressReporter<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(
         task_id: impl Into<String>,
         item_id: impl Into<String>,
         sink: &'a mut dyn FnMut(DownloadItemProgress),
     ) -> Self {
+        Self::new_with_resume_guard(task_id, item_id, false, sink)
+    }
+
+    fn new_with_resume_guard(
+        task_id: impl Into<String>,
+        item_id: impl Into<String>,
+        suppress_pre_seed_emit: bool,
+        sink: &'a mut dyn FnMut(DownloadItemProgress),
+    ) -> Self {
+        let now = Instant::now();
         Self {
             task_id: task_id.into(),
             item_id: item_id.into(),
-            started: Instant::now(),
+            last_published_at: now,
+            last_rate_sample_at: now,
+            last_rate_sample_bytes: 0,
+            smoothed_bps: None,
             observed_bytes: 0,
             last_published_bytes: 0,
+            planned_total_bytes: None,
+            planning_bytes: 0,
+            committed_science_bytes: 0,
+            suppress_pre_seed_emit,
             transfer_complete_published: false,
             waiting_for_output_published: false,
             sink,
@@ -416,14 +444,80 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
     }
 
     fn observe(&mut self, delta: u64) {
-        self.observed_bytes = self.observed_bytes.saturating_add(delta);
-        if self
+        let next = self.observed_bytes.saturating_add(delta);
+        self.observed_bytes = match self.planned_total_bytes {
+            Some(total) if total > 0 => next.min(total),
+            _ => next,
+        };
+        if self.suppress_pre_seed_emit {
+            return;
+        }
+        let pending_bytes = self
             .observed_bytes
-            .saturating_sub(self.last_published_bytes)
-            >= NISAR_SUBSET_PROGRESS_EMIT_BYTES
+            .saturating_sub(self.last_published_bytes);
+        if pending_bytes >= NISAR_SUBSET_PROGRESS_EMIT_BYTES
+            || (pending_bytes > 0
+                && self.last_published_at.elapsed() >= NISAR_SUBSET_PROGRESS_EMIT_INTERVAL)
         {
             self.publish();
         }
+    }
+
+    /// Seeds verified already-completed science range bytes from
+    /// `science-checkpoint-v2.json` before publishing the first resumed
+    /// progress update. Clears `suppress_pre_seed_emit`, aligns
+    /// `last_rate_sample_bytes` to prevent a fake speed spike, clamps to
+    /// `total_bytes`, and publishes immediately when `planned_execution_bytes > 0`.
+    fn seed_resumed_bytes(&mut self, verified_completed_bytes: u64, planned_execution_bytes: u64) {
+        self.suppress_pre_seed_emit = false;
+        self.planning_bytes = self.observed_bytes;
+        self.committed_science_bytes = verified_completed_bytes;
+        let total_bytes = planned_execution_bytes.saturating_add(self.planning_bytes);
+        if verified_completed_bytes > 0 {
+            let seeded = self.planning_bytes.saturating_add(verified_completed_bytes);
+            let clamped = if total_bytes > 0 {
+                seeded.min(total_bytes)
+            } else {
+                seeded
+            };
+            self.observed_bytes = clamped;
+            self.last_rate_sample_bytes = clamped;
+            self.last_rate_sample_at = Instant::now();
+            self.smoothed_bps = None;
+            self.last_published_bytes = 0;
+        }
+        if total_bytes > 0 {
+            self.report_planned_total_bytes(total_bytes);
+        }
+    }
+
+    fn record_committed_science_bytes(&mut self, committed_science_bytes: u64) {
+        self.committed_science_bytes = self.committed_science_bytes.max(committed_science_bytes);
+    }
+
+    /// On pause/error/cancel, publish ONLY durably checkpoint-committed bytes
+    /// (planning bytes + verified/committed science range bytes), clamped to
+    /// `planned_total_bytes`. Never flush uncommitted in-flight response body
+    /// bytes so a subsequent resume never regresses below what pause showed.
+    fn publish_committed_only(&mut self) {
+        let committed = self
+            .planning_bytes
+            .saturating_add(self.committed_science_bytes);
+        let clamped = match self.planned_total_bytes {
+            Some(total) if total > 0 => committed.min(total),
+            _ => committed,
+        };
+        self.observed_bytes = clamped;
+        self.last_rate_sample_bytes = clamped;
+        self.smoothed_bps = None;
+        if self.suppress_pre_seed_emit {
+            self.last_published_bytes = clamped;
+            return;
+        }
+        if clamped == 0 && self.last_published_bytes == 0 {
+            return;
+        }
+        self.publish_with(Some(0.0));
     }
 
     fn observe_science(
@@ -434,6 +528,12 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
             crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Bytes(delta) => {
                 self.observe(delta)
             }
+            crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Committed(total) => {
+                self.record_committed_science_bytes(total)
+            }
+            crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Stalled => {
+                self.publish_with(Some(0.0));
+            }
             crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::TransferComplete => {
                 self.mark_transfer_complete()
             }
@@ -441,11 +541,15 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
     }
 
     fn flush(&mut self) {
+        if self.suppress_pre_seed_emit {
+            return;
+        }
         if self.observed_bytes > self.last_published_bytes {
             self.publish();
         }
     }
 
+    #[cfg(test)]
     fn observed_bytes(&self) -> u64 {
         self.observed_bytes
     }
@@ -489,32 +593,352 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
         self.publish_with(None);
     }
 
+    /// Truthful Range V2 progress: publish the planned SUBSET transfer bytes
+    /// from the frozen plan as the item's total_bytes, so the Download
+    /// Center never shows the full-scene archive size (tens of GB) on a
+    /// Range V2 subset task. Published once immediately when the plan attaches,
+    /// and retained on subsequent active transfer updates until completion.
+    fn report_planned_total_bytes(&mut self, planned_bytes: u64) {
+        if planned_bytes == 0 {
+            return;
+        }
+        self.suppress_pre_seed_emit = false;
+        self.planned_total_bytes = Some(planned_bytes);
+        if self.observed_bytes > planned_bytes {
+            self.observed_bytes = planned_bytes;
+        }
+        self.publish();
+    }
+
     fn publish_with(&mut self, bytes_per_second: Option<f64>) {
         self.publish_row(DownloadItemStatus::Active, bytes_per_second);
     }
 
     fn publish_row(&mut self, status: DownloadItemStatus, bytes_per_second: Option<f64>) {
-        let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
+        let now = Instant::now();
+        let computed_bps = if let Some(explicit) = bytes_per_second {
+            if explicit <= 0.0 {
+                self.smoothed_bps = None;
+                self.last_rate_sample_at = now;
+                self.last_rate_sample_bytes = self.observed_bytes;
+            } else {
+                self.smoothed_bps = Some(explicit);
+                self.last_rate_sample_at = now;
+                self.last_rate_sample_bytes = self.observed_bytes;
+            }
+            explicit
+        } else {
+            let sample_bytes = self
+                .observed_bytes
+                .saturating_sub(self.last_rate_sample_bytes);
+            let sample_elapsed = now.saturating_duration_since(self.last_rate_sample_at);
+            if sample_bytes > 0 {
+                let (bps, reset_window) = crate::stream_health::sample_nisar_ewma_bps(
+                    sample_bytes,
+                    sample_elapsed,
+                    self.smoothed_bps,
+                );
+                if reset_window {
+                    self.smoothed_bps = Some(bps);
+                    self.last_rate_sample_at = now;
+                    self.last_rate_sample_bytes = self.observed_bytes;
+                }
+                bps
+            } else {
+                self.smoothed_bps.unwrap_or(0.0)
+            }
+        };
+        let row_total_bytes =
+            if status == DownloadItemStatus::Active && !self.transfer_complete_published {
+                self.planned_total_bytes
+            } else {
+                None
+            };
         (self.sink)(DownloadItemProgress {
             task_id: self.task_id.clone(),
             item_id: self.item_id.clone(),
             status,
             bytes_completed: self.observed_bytes,
-            total_bytes: None,
-            bytes_per_second: bytes_per_second.unwrap_or(self.observed_bytes as f64 / elapsed),
+            total_bytes: row_total_bytes,
+            bytes_per_second: computed_bps,
             attempt: 1,
             updated_at: timestamp_now(),
         });
         self.last_published_bytes = self.observed_bytes;
+        self.last_published_at = now;
+    }
+}
+
+#[cfg(all(test, feature = "nisar-subset-production"))]
+mod planned_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn planned_total_bytes_publishes_real_subset_estimate_before_transfer() {
+        let mut rows = Vec::new();
+        let planned = 158_000_000_u64;
+        let mut sink = |row| rows.push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new("task", "item", &mut sink);
+            reporter.observe(1024 * 1024);
+            reporter.report_planned_total_bytes(planned);
+            reporter.observe(1024 * 1024);
+            reporter.mark_transfer_complete();
+        }
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].total_bytes, None);
+        assert_eq!(rows[1].total_bytes, Some(planned));
+        assert_eq!(rows[1].bytes_completed, 1024 * 1024);
+        assert_eq!(rows[2].total_bytes, Some(planned));
+        assert_eq!(rows[2].bytes_completed, 2 * 1024 * 1024);
+        assert_eq!(rows[2].status, DownloadItemStatus::Active);
+        assert_eq!(rows[3].total_bytes, None);
+        assert_eq!(rows[3].bytes_per_second, 0.0);
+    }
+
+    #[test]
+    fn resume_guard_suppresses_pre_seed_planning_emits_and_progresses_monotonically_to_total() {
+        let rows = std::cell::RefCell::new(Vec::new());
+        let planned_execution = 1_788_000_000_u64;
+        let verified_checkpoint_bytes = 1_030_000_000_u64;
+        let mut sink = |row| rows.borrow_mut().push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
+                "task-resume",
+                "item-resume",
+                true,
+                &mut sink,
+            );
+            // Tiny planning-reopen reads MUST NOT overwrite persisted checkpoint bytes with KB!
+            reporter.observe(512 * 1024);
+            reporter.observe(256 * 1024);
+            reporter.flush();
+            assert!(
+                rows.borrow().is_empty(),
+                "pre-seed planning emits must stay suppressed on resume"
+            );
+
+            // Seed verified bytes from science-checkpoint-v2.json.
+            reporter.seed_resumed_bytes(verified_checkpoint_bytes, planned_execution);
+            let expected_planning = 768 * 1024_u64;
+            let expected_total = planned_execution + expected_planning;
+            {
+                let snap = rows.borrow();
+                assert_eq!(snap.len(), 1);
+                assert_eq!(
+                    snap[0].bytes_completed,
+                    verified_checkpoint_bytes + expected_planning
+                );
+                assert_eq!(snap[0].total_bytes, Some(expected_total));
+                // Must NOT report a fake multi-GB/s spike from resumed checkpoint bytes!
+                assert_eq!(snap[0].bytes_per_second, 0.0);
+            }
+
+            // Subsequent new bytes advance monotonically from seeded bytes and clamp to total.
+            reporter.observe(200_000_000);
+            reporter.observe(900_000_000);
+            reporter.flush();
+            let snap = rows.borrow();
+            assert!(snap.len() >= 2);
+            assert!(snap[1].bytes_completed > snap[0].bytes_completed);
+            let last = snap.last().unwrap();
+            assert_eq!(last.bytes_completed, expected_total);
+            assert_eq!(last.total_bytes, Some(expected_total));
+            assert!(snap
+                .windows(2)
+                .all(|w| w[0].bytes_completed <= w[1].bytes_completed));
+        }
+    }
+
+    #[test]
+    fn publish_committed_only_drops_uncommitted_inflight_bytes_on_pause_or_error() {
+        let rows = std::cell::RefCell::new(Vec::new());
+        let planned_execution = 2_000_000_000_u64;
+        let verified_checkpoint = 500_000_000_u64;
+        let mut sink = |row| rows.borrow_mut().push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
+                "task-commit",
+                "item-commit",
+                true,
+                &mut sink,
+            );
+            reporter.observe(100_000);
+            reporter.seed_resumed_bytes(verified_checkpoint, planned_execution);
+
+            // Simulate uncommitted in-flight body reads that have NOT hit checkpoint commit yet.
+            reporter.observe(300_000_000);
+            // Only 100 MB more actually reached durable checkpoint commit.
+            reporter.record_committed_science_bytes(verified_checkpoint + 100_000_000);
+            // Pause/error path MUST snap back to committed bytes, NOT uncommitted 800 MB.
+            reporter.publish_committed_only();
+
+            let last = rows.borrow().last().unwrap().clone();
+            assert_eq!(
+                last.bytes_completed,
+                100_000 + verified_checkpoint + 100_000_000
+            );
+            assert_eq!(last.bytes_per_second, 0.0);
+            assert_eq!(reporter.observed_bytes(), last.bytes_completed);
+        }
+    }
+
+    #[test]
+    fn publish_committed_only_resets_zero_commit_inflight_bytes() {
+        let rows = std::cell::RefCell::new(Vec::new());
+        let planned_execution = 1_000_000_000_u64;
+        let mut sink = |row| rows.borrow_mut().push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
+                "task-zero-commit",
+                "item-zero-commit",
+                true,
+                &mut sink,
+            );
+            reporter.seed_resumed_bytes(0, planned_execution);
+            // Uncommitted in-flight bytes cross emit threshold and get published.
+            reporter.observe(NISAR_SUBSET_PROGRESS_EMIT_BYTES + 12_345);
+            assert!(reporter.observed_bytes() > 0);
+            let emitted_before_pause = rows.borrow().last().unwrap().bytes_completed;
+            assert!(emitted_before_pause > 0);
+
+            // Pause/error before ANY range commits must drop observed bytes back to 0
+            // and publish 0 B at 0 B/s so resume never appears to regress.
+            reporter.publish_committed_only();
+            assert_eq!(reporter.observed_bytes(), 0);
+            let last = rows.borrow().last().unwrap().clone();
+            assert_eq!(last.bytes_completed, 0);
+            assert_eq!(last.bytes_per_second, 0.0);
+        }
+
+        // Also cover coalesced Committed event arriving before pause/error.
+        let rows2 = std::cell::RefCell::new(Vec::new());
+        let mut sink2 = |row| rows2.borrow_mut().push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
+                "task-coalesced-commit",
+                "item-coalesced-commit",
+                true,
+                &mut sink2,
+            );
+            reporter.seed_resumed_bytes(0, 500_000);
+            reporter.observe_science(
+                crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Bytes(400_000),
+            );
+            reporter.observe_science(
+                crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Committed(
+                    250_000,
+                ),
+            );
+            reporter.publish_committed_only();
+            assert_eq!(reporter.observed_bytes(), 250_000);
+            let last = rows2.borrow().last().unwrap().clone();
+            assert_eq!(last.bytes_completed, 250_000);
+            assert_eq!(last.bytes_per_second, 0.0);
+        }
     }
 }
 
 #[cfg(test)]
 type NisarSubsetV2ScienceRetryBackoff = Arc<dyn Fn(u32, Option<u16>) -> Duration + Send + Sync>;
 
+#[derive(Default)]
+struct BurstSessionState {
+    ready: bool,
+    establishing: bool,
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct BurstSessionGate {
+    state: Mutex<BurstSessionState>,
+    cv: std::sync::Condvar,
+}
+
+impl BurstSessionGate {
+    fn ensure_cancellable(
+        &self,
+        transfer: &HttpTransfer,
+        credential: &TransferAuth,
+        endpoints: &BurstAuthEndpoints,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), BurstSessionError> {
+        const WAIT_SLICE: Duration = Duration::from_millis(50);
+        let epoch = {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            loop {
+                if state.ready {
+                    if transfer.has_burst_session_cookie(endpoints) {
+                        return Ok(());
+                    }
+                    state.ready = false;
+                }
+                if cancelled() {
+                    return Err(BurstSessionError::Remote);
+                }
+                if !state.establishing {
+                    state.establishing = true;
+                    break state.epoch;
+                }
+                state = self
+                    .cv
+                    .wait_timeout(state, WAIT_SLICE)
+                    .unwrap_or_else(|err| err.into_inner())
+                    .0;
+            }
+        };
+        struct ResetEstablishing<'a> {
+            state: &'a Mutex<BurstSessionState>,
+            cv: &'a std::sync::Condvar,
+            done: bool,
+        }
+        impl Drop for ResetEstablishing<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+                    state.establishing = false;
+                    self.cv.notify_all();
+                }
+            }
+        }
+        let mut guard = ResetEstablishing {
+            state: &self.state,
+            cv: &self.cv,
+            done: false,
+        };
+        let established =
+            transfer.establish_burst_session_cancellable(credential, endpoints, cancelled);
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.establishing = false;
+        guard.done = true;
+        match established {
+            Ok(()) if state.epoch == epoch => {
+                state.ready = true;
+                self.cv.notify_all();
+                Ok(())
+            }
+            Ok(()) => {
+                self.cv.notify_all();
+                Err(BurstSessionError::Remote)
+            }
+            Err(error) => {
+                self.cv.notify_all();
+                Err(error)
+            }
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.ready = false;
+        state.epoch = state.epoch.wrapping_add(1);
+        self.cv.notify_all();
+    }
+}
+
 pub struct ProductionDownloadWorker {
-    asf: AsfHttpClient,
-    orbit: OrbitHttpClient,
+    asf: std::sync::RwLock<AsfHttpClient>,
+    orbit: std::sync::RwLock<OrbitHttpClient>,
     /// Existing ASF/Orbit system-route transfer. It remains unchanged when a
     /// CDSE session is attached with an explicit diagnostic route.
     transfer: Arc<HttpTransfer>,
@@ -526,9 +950,11 @@ pub struct ProductionDownloadWorker {
     /// clients and keep the configured/system network route.
     mpc_transfer: Arc<HttpTransfer>,
     transfer_options: TransferOptions,
-    burst_session_ready: Mutex<bool>,
+    burst_session_gate: Arc<BurstSessionGate>,
     shadow: Option<Arc<ResolverShadowRuntime>>,
-    resolver_runtime: ResolverExecutionRuntime,
+    resolver_runtime: std::sync::RwLock<ResolverExecutionRuntime>,
+    pending_resolver_policies: Mutex<Option<insar_core::ChannelProxyPolicies>>,
+    zero_speed_bodies: Mutex<std::collections::HashSet<(String, String, u32)>>,
     transfer_backends: TransferBackendSelector,
     admission: Arc<TransferAdmissionController>,
     bhoonidhi_admission: Arc<TransferAdmissionController>,
@@ -538,6 +964,7 @@ pub struct ProductionDownloadWorker {
     #[cfg(feature = "nisar-subset-production")]
     nisar_writer_output_slots: Arc<crate::nisar_writer_admission_v2::NisarWriterOutputSlotsV2>,
     transfer_activity: Arc<TaskTransferActivityRegistry>,
+    burst_prewarm: Arc<BurstPrewarmCoordinator>,
     #[cfg(test)]
     nisar_subset_v2_planning_fixture: Option<NisarSubsetV2PlanningFixtureRuntime>,
     #[cfg(test)]
@@ -744,17 +1171,23 @@ impl ProductionDownloadWorker {
         );
         let native_backend: Arc<dyn TransferBackend> = transfer.clone();
         Ok(Self {
-            asf: AsfHttpClient::production().map_err(|_| ProductionWorkerError::AsfClient)?,
-            orbit: OrbitHttpClient::production().map_err(|_| ProductionWorkerError::OrbitClient)?,
+            asf: std::sync::RwLock::new(
+                AsfHttpClient::production().map_err(|_| ProductionWorkerError::AsfClient)?,
+            ),
+            orbit: std::sync::RwLock::new(
+                OrbitHttpClient::production().map_err(|_| ProductionWorkerError::OrbitClient)?,
+            ),
             transfer,
             cdse_transfer,
             bhoonidhi_transfer: None,
             usgs_transfer: None,
             mpc_transfer,
             transfer_options: options,
-            burst_session_ready: Mutex::new(false),
+            burst_session_gate: Arc::new(BurstSessionGate::default()),
             shadow: None,
-            resolver_runtime,
+            resolver_runtime: std::sync::RwLock::new(resolver_runtime),
+            pending_resolver_policies: Mutex::new(None),
+            zero_speed_bodies: Mutex::new(std::collections::HashSet::new()),
             transfer_backends: TransferBackendSelector::native(native_backend),
             admission: TransferAdmissionController::compatibility(),
             bhoonidhi_admission: TransferAdmissionController::compatibility(),
@@ -765,6 +1198,7 @@ impl ProductionDownloadWorker {
             nisar_writer_output_slots:
                 crate::nisar_writer_admission_v2::nisar_writer_output_slots_from_environment(),
             transfer_activity: Arc::new(TaskTransferActivityRegistry::default()),
+            burst_prewarm: Arc::new(BurstPrewarmCoordinator::new()),
             #[cfg(test)]
             nisar_subset_v2_planning_fixture: None,
             #[cfg(test)]
@@ -788,6 +1222,37 @@ impl ProductionDownloadWorker {
         })
     }
 
+    /// Configure per-channel outbound proxy policies across all provider clients
+    /// and transfers owned by this worker.
+    pub fn with_channel_proxy_policies(
+        self,
+        policies: insar_core::ChannelProxyPolicies,
+    ) -> Result<Self, ProductionWorkerError> {
+        self.transfer.set_proxy_policy(policies.earthdata.route());
+        self.mpc_transfer.set_proxy_policy(policies.mpc.route());
+        if let Some(transfer) = self.cdse_transfer.as_ref() {
+            transfer.set_proxy_policy(policies.cdse.route());
+        }
+        if let Some(transfer) = self.bhoonidhi_transfer.as_ref() {
+            transfer.set_proxy_policy(policies.bhoonidhi.route());
+        }
+        if let Some(transfer) = self.usgs_transfer.as_ref() {
+            transfer.set_proxy_policy(policies.usgs_m2m.route());
+        }
+        *self.asf.write().unwrap_or_else(|e| e.into_inner()) =
+            AsfHttpClient::production_with_network_policy(policies.earthdata)
+                .map_err(|_| ProductionWorkerError::AsfClient)?;
+        *self.orbit.write().unwrap_or_else(|e| e.into_inner()) =
+            OrbitHttpClient::production_with_network_policy(policies.earthdata)
+                .map_err(|_| ProductionWorkerError::OrbitClient)?;
+        let _ = self
+            .resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .refresh_channel_proxy_policies(policies);
+        Ok(self)
+    }
+
     /// Ordinary ASF/Orbit control requests and ASF/Orbit/MPC file transfer all
     /// follow the saved ordinary route; Bhoonidhi, CDSE and USGS own theirs.
     fn set_ordinary_network_policy(
@@ -795,21 +1260,16 @@ impl ProductionDownloadWorker {
         network_policy: ProviderNetworkPolicy,
     ) -> Result<(), ProductionWorkerError> {
         let policy = network_policy.route();
-        let transfer = Arc::new(
-            HttpTransfer::new_with_proxy_policy(self.transfer_options, policy)
-                .map_err(|_| ProductionWorkerError::TransferClient)?,
-        );
-        let backend: Arc<dyn TransferBackend> = transfer.clone();
-        self.transfer = transfer;
-        self.transfer_backends = TransferBackendSelector::native(backend);
-        self.mpc_transfer = Arc::new(
-            HttpTransfer::new_with_proxy_policy(self.transfer_options, policy)
-                .map_err(|_| ProductionWorkerError::TransferClient)?,
-        );
-        self.asf = AsfHttpClient::production_with_network_policy(network_policy)
-            .map_err(|_| ProductionWorkerError::AsfClient)?;
-        self.orbit = OrbitHttpClient::production_with_network_policy(network_policy)
-            .map_err(|_| ProductionWorkerError::OrbitClient)?;
+        // Mutate the shared transfer in place: workers already executing hold
+        // this Arc and must see the new route on their next Range request.
+        self.transfer.set_proxy_policy(policy);
+        self.mpc_transfer.set_proxy_policy(policy);
+        *self.asf.write().unwrap_or_else(|e| e.into_inner()) =
+            AsfHttpClient::production_with_network_policy(network_policy)
+                .map_err(|_| ProductionWorkerError::AsfClient)?;
+        *self.orbit.write().unwrap_or_else(|e| e.into_inner()) =
+            OrbitHttpClient::production_with_network_policy(network_policy)
+                .map_err(|_| ProductionWorkerError::OrbitClient)?;
         Ok(())
     }
 
@@ -834,26 +1294,50 @@ impl ProductionDownloadWorker {
             HttpTransfer::new_with_proxy_policy(self.transfer_options, route)
                 .map_err(|_| ProductionWorkerError::TransferClient)?,
         );
-        self.resolver_runtime = self
-            .resolver_runtime
-            .with_usgs_session(session)
+        self.resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .install_usgs_session(session)
             .map_err(|_| ProductionWorkerError::ResolverRuntime)?;
         self.usgs_transfer = Some(usgs_transfer);
         Ok(self)
     }
 
+    fn apply_pending_resolver_policy(&self) {
+        let mut pending = self
+            .pending_resolver_policies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(policies) = pending.take() else {
+            return;
+        };
+        if let Ok(mut runtime) = self.resolver_runtime.try_write() {
+            let _ = runtime.refresh_channel_proxy_policies(policies);
+        } else {
+            *pending = Some(policies);
+        }
+    }
+
+    fn resolver_runtime_for_use(&self) -> std::sync::RwLockReadGuard<'_, ResolverExecutionRuntime> {
+        self.apply_pending_resolver_policy();
+        self.resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn resolver_runtime_ready(&self) -> bool {
-        self.resolver_runtime.is_ready()
+        self.resolver_runtime_for_use().is_ready()
     }
 
     #[doc(hidden)]
     pub fn shares_usgs_session(&self, session: &Arc<UsgsM2mSession>) -> bool {
-        self.resolver_runtime.shares_usgs_session(session)
+        self.resolver_runtime_for_use().shares_usgs_session(session)
     }
 
     #[doc(hidden)]
     pub fn shares_bhoonidhi_session(&self, session: &Arc<BhoonidhiSession>) -> bool {
-        self.resolver_runtime.shares_bhoonidhi_session(session)
+        self.resolver_runtime_for_use()
+            .shares_bhoonidhi_session(session)
     }
 
     #[doc(hidden)]
@@ -875,7 +1359,10 @@ impl ProductionDownloadWorker {
         runtime: ResolverExecutionRuntime,
         transfer: Arc<dyn TransferBackend>,
     ) -> Self {
-        self.resolver_runtime = runtime;
+        *self
+            .resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = runtime;
         self.cdse_transfer = None;
         self.transfer_backends =
             TransferBackendSelector::with_preferred_for_test(self.transfer.clone(), transfer);
@@ -889,7 +1376,10 @@ impl ProductionDownloadWorker {
         native: Arc<dyn TransferBackend>,
         preferred: Arc<dyn TransferBackend>,
     ) -> Self {
-        self.resolver_runtime = runtime;
+        *self
+            .resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = runtime;
         self.cdse_transfer = None;
         self.transfer_backends =
             TransferBackendSelector::with_preferred_for_test(native, preferred);
@@ -1105,6 +1595,41 @@ impl ProductionDownloadWorker {
     #[cfg(feature = "nisar-subset-production")]
     fn execute_nisar_subset_v2_inner(
         &self,
+        work: DownloadWork,
+        control: WorkerControl,
+        authority: &NisarExecutionPlanFreezeAuthority,
+        progress: &mut dyn FnMut(DownloadItemProgress),
+    ) -> DownloadItemResult {
+        let workspace_root = nisar_subset_v2_recovery_workspace_root(&work);
+        let output_root = work.task.output_root.clone();
+        let result = self.execute_nisar_subset_v2_body(work, control, authority, progress);
+        if result.outcome == DownloadOutcome::Cancelled {
+            // All Hdf5RangeWorkspaceV1, bootstrap, range_transfer, writer, and lock
+            // handles inside execute_nisar_subset_v2_body have been dropped. Reclaim
+            // only this item's temporary recovery workspace if unlocked.
+            let _ = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&workspace_root);
+        } else if result.outcome == DownloadOutcome::Completed && result.failure.is_none() {
+            // Once the final subset artifact and manifest are durably promoted on
+            // the destination volume, reclaim only dedicated off-volume sparse
+            // staging (never touching on-volume recovery or destination outputs).
+            if let Some(staging_base) = default_sparse_recovery_staging_base() {
+                if let Err(error) = cleanup_off_volume_sparse_staging_if_unlocked(
+                    &workspace_root,
+                    &output_root,
+                    &staging_base,
+                ) {
+                    eprintln!(
+                        "warning: failed to reclaim completed off-volume sparse staging error={error:?}"
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    fn execute_nisar_subset_v2_body(
+        &self,
         mut work: DownloadWork,
         control: WorkerControl,
         authority: &NisarExecutionPlanFreezeAuthority,
@@ -1204,12 +1729,22 @@ impl ProductionDownloadWorker {
         // Design 2026-10-17 §6.1: once a Store science anchor exists, the
         // recovery workspace must already exist; open it, never recreate it
         // (a removed old-path junction must not yield a fresh empty root).
-        let workspace_root = nisar_subset_v2_recovery_workspace_root(&work);
         let anchored = stored_science_anchor.is_some();
-        let opened = if anchored {
-            Hdf5RangeWorkspaceV1::open_existing(workspace_root)
-        } else {
-            Hdf5RangeWorkspaceV1::new(workspace_root)
+        let opened = match try_nisar_subset_v2_recovery_workspace_root_pinned(&work) {
+            Ok((workspace_root, Some(pinned))) => {
+                let result =
+                    open_and_verify_pinned_staging_workspace(&pinned, &workspace_root, anchored);
+                pinned.release();
+                result
+            }
+            Ok((workspace_root, None)) => {
+                if anchored {
+                    Hdf5RangeWorkspaceV1::open_existing(workspace_root)
+                } else {
+                    Hdf5RangeWorkspaceV1::new(workspace_root)
+                }
+            }
+            Err(error) => Err(error),
         };
         let workspace = match opened {
             Ok(workspace) => workspace,
@@ -1302,10 +1837,32 @@ impl ProductionDownloadWorker {
             return nisar_v2_budget_migration_failure(&work, destination, failure, &control);
         }
         control.complete_nisar_budget_migration();
+        // Acquire the process-wide exclusive Bhoonidhi execution permit before
+        // resolver auth/probing and hold it through planning & science transfer
+        // so scheduler workers and detached L2 external jobs (`geodata_tools`)
+        // never authenticate or stream concurrently against Bhoonidhi APISIX.
+        // Non-Bhoonidhi providers never touch this gate.
+        let _bhoonidhi_permit = if work.item.provider_id
+            == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+        {
+            let cancelled = || control.is_cancelled() || control.is_paused();
+            let shutting_down = || authority.is_stopping();
+            match crate::asset_resolver::bhoonidhi::acquire_bhoonidhi_execution_permit_with_shutdown(
+                &cancelled,
+                &shutting_down,
+            ) {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return nisar_v2_stopped_result(&work, destination, &control);
+                }
+            }
+        } else {
+            None
+        };
         let asset = match self
-            .resolver_runtime
+            .resolver_runtime_for_use()
             .resolve_for_nisar_remote_subset(&work.item, &|| {
-                control.is_cancelled() || control.is_paused()
+                control.is_cancelled() || control.is_paused() || authority.is_stopping()
             }) {
             Ok(asset) => asset,
             Err(error) if nisar_v2_resolver_error_is_lifecycle_stop(&error) => {
@@ -1428,13 +1985,31 @@ impl ProductionDownloadWorker {
             work.task.task_id.clone(),
             work.item.item_id.clone(),
         );
+        let bhoonidhi_bearer_hook: Option<
+            Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>,
+        > = if work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID {
+            self.resolver_runtime_for_use()
+                .bhoonidhi_session()
+                .map(|session| {
+                    Arc::new(BhoonidhiBearerAuthHookV2(session))
+                        as Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>
+                })
+        } else {
+            None
+        };
         let subset_transfer = self.nisar_subset_transfer(&work.item.provider_id);
         let bootstrap = match crate::nisar_planning_v2::NisarSubsetHttpMetadataBootstrapV2::new(
             Arc::clone(&subset_transfer),
             asset,
             workspace,
         ) {
-            Ok(bootstrap) => bootstrap.with_body_activity(body_activity.clone()),
+            Ok(bootstrap) => {
+                let bootstrap = bootstrap.with_body_activity(body_activity.clone());
+                match &bhoonidhi_bearer_hook {
+                    Some(hook) => bootstrap.with_bearer_auth_hook(Arc::clone(hook)),
+                    None => bootstrap,
+                }
+            }
             Err(error) => {
                 return nisar_v2_planning_failure(&work, destination, error, None, &control)
             }
@@ -1450,9 +2025,17 @@ impl ProductionDownloadWorker {
         // means "science transfer complete, output being produced" to the
         // task card; until this run transfers bytes the item has no row and
         // reads as preparing, or verifying when verified bytes already exist.
-        let mut progress_reporter = NisarSubsetTransferProgressReporter::new(
+        // On resume from an existing `science-checkpoint-v2.json`, suppress
+        // tiny pre-seed planning updates so `download_progress.bytes_completed`
+        // never resets backward before verified checkpoint bytes are seeded.
+        let has_existing_science_checkpoint = bootstrap
+            .science_workspace_v2()
+            .science_checkpoint_path_v2()
+            .is_file();
+        let mut progress_reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
             work.task.task_id.clone(),
             work.item.item_id.clone(),
+            has_existing_science_checkpoint,
             progress,
         );
         let completed = match crate::plan_and_freeze_nisar_subset_v2_with_progress(
@@ -1521,12 +2104,75 @@ impl ProductionDownloadWorker {
             return nisar_v2_stopped_result(&work, destination, &control);
         }
         let physical = completed.physical_execution_plan().clone();
+        // Verify already-completed science checkpoint bytes for BOTH in-place
+        // sparse workspaces and off-volume APFS sparse staging so resumed
+        // transfers start monotonically at `>= verified_completed_bytes`
+        // instead of resetting `download_progress.bytes_completed` to 0 B.
+        let planned_bytes = physical
+            .estimated_execution_transfer_response_bytes()
+            .unwrap_or(0);
+        let verified_completed_bytes = if has_existing_science_checkpoint {
+            match bootstrap.resolved_asset_v2().ok().and_then(|asset| {
+                crate::nisar_science_transfer_v2::NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+                    asset.effective_url(),
+                    &work,
+                    &completed,
+                    &physical,
+                )
+                .ok()
+            }) {
+                Some(remote_source) => {
+                    crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+                        bootstrap.science_workspace_v2(),
+                        &work,
+                        &physical,
+                        &remote_source,
+                        &|| {
+                            if control.is_cancelled() {
+                                Some(crate::nisar_science_transfer_v2::NisarSubsetScienceTransferErrorV2::Cancelled)
+                            } else if control.is_paused() {
+                                Some(crate::nisar_science_transfer_v2::NisarSubsetScienceTransferErrorV2::Paused)
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
+        // Truthful Range V2 progress: seed verified checkpoint bytes (when
+        // resuming) and publish the real planned subset transfer total before
+        // any science byte moves — never the full-scene archive size.
+        if control.is_cancelled() || control.is_paused() {
+            return nisar_v2_stopped_result(&work, destination, &control);
+        }
+        if planned_bytes > 0 || verified_completed_bytes > 0 {
+            progress_reporter.seed_resumed_bytes(verified_completed_bytes, planned_bytes);
+        }
         // Issue #8 slice 6: a frozen plan, including one frozen before output
         // admission existed, is admitted again before any science request.
-        if let Err(refusal) = crate::nisar_subset_stream_v2::v2_admit_planned_output(
+        let off_volume_staging_dir = nisar_subset_v2_off_volume_staging_dir(
+            &work.task.output_root,
+            &work.task.task_id,
+            &work.item.item_id,
+        );
+        let staging_pending_bytes = if off_volume_staging_dir.is_some() {
+            remaining_staging_transfer_bytes(
+                planned_bytes,
+                verified_completed_bytes,
+                part_file_physical_bytes(&bootstrap.science_workspace_v2().part_path()),
+            )
+        } else {
+            0
+        };
+        if let Err(refusal) = crate::nisar_subset_stream_v2::v2_admit_planned_output_with_staging(
             &physical,
             &work.task.output_root,
-            0,
+            off_volume_staging_dir.as_deref(),
+            staging_pending_bytes,
         ) {
             let failure = crate::nisar_output_diagnostics_v2::nisar_v2_output_refusal(
                 "pre_science_admission",
@@ -1607,10 +2253,18 @@ impl ProductionDownloadWorker {
             ) {
                 Ok(executor) => {
                     let executor = executor.with_body_activity(body_activity);
+                    let executor = match &bhoonidhi_bearer_hook {
+                        Some(hook) => executor.with_bearer_auth_hook(Arc::clone(hook)),
+                        None => executor,
+                    };
                     if !cfg!(test) {
-                        executor.with_parallel_range_workers(nisar_science_parallel_range_workers(
-                            &work.item.provider_id,
-                        ))
+                        executor
+                            .with_parallel_range_workers(nisar_science_parallel_range_workers(
+                                &work.item.provider_id,
+                            ))
+                            .with_science_coalesce_max_span_bytes(
+                                nisar_science_coalesce_max_span_bytes(&work.item.provider_id),
+                            )
                     } else {
                         executor
                     }
@@ -1639,12 +2293,12 @@ impl ProductionDownloadWorker {
             science_executor
         };
         let mut science_auth_cause = None;
-        let science_result = if work.item.provider_id
-            == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+        let science_result = if bhoonidhi_bearer_hook.is_none()
+            && work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
         {
             let mut auth_refresh =
                 |rejected_asset: &ResolvedAsset, refresh_control: &WorkerControl| {
-                    self.resolver_runtime
+                    self.resolver_runtime_for_use()
                         .refresh_bhoonidhi_nisar_remote_subset(&work.item, rejected_asset, &|| {
                             refresh_control.is_cancelled() || refresh_control.is_paused()
                         })
@@ -1675,6 +2329,7 @@ impl ProductionDownloadWorker {
         let science = match science_result {
             Ok(science) => science,
             Err(error) => {
+                progress_reporter.publish_committed_only();
                 return nisar_v2_science_execution_failure(
                     &work,
                     destination,
@@ -1682,7 +2337,7 @@ impl ProductionDownloadWorker {
                     &control,
                     science_auth_cause,
                     science_executor.failure_diagnostic_for(error),
-                )
+                );
             }
         };
         progress_reporter.mark_transfer_complete();
@@ -1823,18 +2478,14 @@ impl ProductionDownloadWorker {
                 failure.retryable,
             );
         }
-        let accounted_network_bytes = science.accounting().combined_response_body_bytes();
-        let observed_network_bytes = progress_reporter.observed_bytes();
+        let _ = science.accounting().combined_response_body_bytes();
         drop(progress_reporter);
-        let completed_bytes = accounted_network_bytes
-            .max(observed_network_bytes)
-            .saturating_add(artifact_size);
         progress(DownloadItemProgress {
             task_id: work.task.task_id.clone(),
             item_id: work.item.item_id.clone(),
             status: DownloadItemStatus::Completed,
-            bytes_completed: completed_bytes,
-            total_bytes: Some(completed_bytes),
+            bytes_completed: artifact_size,
+            total_bytes: Some(artifact_size),
             bytes_per_second: 0.0,
             attempt: 1,
             updated_at: timestamp_now(),
@@ -1887,6 +2538,48 @@ impl EarthdataSessionOwner for ProductionDownloadWorker {
 }
 
 impl DownloadWorker for ProductionDownloadWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        let network_policy = insar_core::ProviderNetworkPolicy::from(policy);
+        let bhoonidhi_policy = if policy == insar_core::ProxyPolicy::Direct {
+            insar_core::ProviderNetworkPolicy::system()
+        } else {
+            network_policy
+        };
+        let mut policies = insar_core::ChannelProxyPolicies::uniform(network_policy);
+        policies.bhoonidhi = bhoonidhi_policy;
+        self.set_channel_proxy_policies(policies);
+    }
+
+    fn set_channel_proxy_policies(&self, policies: insar_core::ChannelProxyPolicies) {
+        self.transfer.set_proxy_policy(policies.earthdata.route());
+        self.mpc_transfer.set_proxy_policy(policies.mpc.route());
+        if let Some(transfer) = self.cdse_transfer.as_ref() {
+            transfer.set_proxy_policy(policies.cdse.route());
+        }
+        if let Some(transfer) = self.usgs_transfer.as_ref() {
+            transfer.set_proxy_policy(policies.usgs_m2m.route());
+        }
+        if let Some(transfer) = self.bhoonidhi_transfer.as_ref() {
+            transfer.set_proxy_policy(policies.bhoonidhi.route());
+        }
+        let mut pending = self
+            .pending_resolver_policies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut runtime) = self.resolver_runtime.try_write() {
+            let _ = pending.take();
+            let _ = runtime.refresh_channel_proxy_policies(policies);
+        } else {
+            *pending = Some(policies);
+        }
+        if let Ok(client) = AsfHttpClient::production_with_network_policy(policies.earthdata) {
+            *self.asf.write().unwrap_or_else(|e| e.into_inner()) = client;
+        }
+        if let Ok(client) = OrbitHttpClient::production_with_network_policy(policies.earthdata) {
+            *self.orbit.write().unwrap_or_else(|e| e.into_inner()) = client;
+        }
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         let resolver_state = if self.resolver_runtime_ready() {
             insar_core::RuntimeReadinessState::Ready
@@ -1924,6 +2617,14 @@ impl DownloadWorker for ProductionDownloadWorker {
         self.transfer_activity
             .recent_stall_count(task_id, Instant::now())
             .unwrap_or(0)
+    }
+
+    fn notify_queued_lookahead(&self, task_id: &str, queued_work: &[DownloadWork]) {
+        self.dispatch_burst_lookahead(task_id, queued_work);
+    }
+
+    fn cancel_task_lookahead(&self, task_id: &str) {
+        self.burst_prewarm.cancel_task(task_id);
     }
 
     fn execute_with_authority(
@@ -2039,6 +2740,22 @@ impl DownloadWorker for ProductionDownloadWorker {
         store: Option<&NisarExecutionPlanFreezeAuthority>,
     ) -> crate::LocalScanVerdict {
         use crate::LocalScanVerdict as Verdict;
+        // Fail-closed consistency gate (mirrors execute_with_store): a
+        // subset intent envelope paired with a foreign/missing delivery
+        // strategy must never be released to the complete-archive route.
+        if work
+            .item
+            .metadata
+            .contains_key("nisar_subset_prepared_intent_v2_envelope")
+            && work
+                .item
+                .metadata
+                .get("delivery_kind")
+                .and_then(serde_json::Value::as_str)
+                != Some(NISAR_SUBSET_V2_DELIVERY_KIND)
+        {
+            return Verdict::Stopped;
+        }
         if work
             .item
             .metadata
@@ -2049,7 +2766,7 @@ impl DownloadWorker for ProductionDownloadWorker {
         {
             return Verdict::Release;
         }
-        let execution = self.resolver_runtime.classify(&work.item);
+        let execution = self.resolver_runtime_for_use().classify(&work.item);
         let (file_name, size, checksum, needs_validation) = match &execution {
             crate::FrozenExecution::ResolverAuthoritative(eligible) => {
                 let Some(file_name) = eligible.frozen_access.file_name.clone() else {
@@ -2123,6 +2840,32 @@ impl ProductionDownloadWorker {
         store: Option<&NisarExecutionPlanFreezeAuthority>,
         progress: &mut dyn FnMut(DownloadItemProgress),
     ) -> DownloadItemResult {
+        // Fail-closed intent/execution-strategy consistency gate: a NISAR
+        // subset item carrying the remote_range prepared-intent envelope
+        // MUST execute through the HTTP Range subset route. If the entry
+        // metadata ever carries the subset intent together with a strategy
+        // that would route to the complete-archive download (delivery_kind
+        // missing/foreign while the envelope is present), refuse loudly —
+        // NEVER silently download the full multi-GB archive.
+        if work
+            .item
+            .metadata
+            .contains_key("nisar_subset_prepared_intent_v2_envelope")
+            && work
+                .item
+                .metadata
+                .get("delivery_kind")
+                .and_then(serde_json::Value::as_str)
+                != Some(NISAR_SUBSET_V2_DELIVERY_KIND)
+        {
+            return failure_result(
+                &work,
+                work.task.output_root.clone(),
+                "NISAR_SUBSET_V2_INTENT_STRATEGY_CONFLICT",
+                "NISAR 子集任务携带 remote_range 裁剪意图，但执行策略与 HTTP Range 裁剪不一致，已阻止整景下载。",
+                false,
+            );
+        }
         if work
             .item
             .metadata
@@ -2139,7 +2882,7 @@ impl ProductionDownloadWorker {
             );
         }
         let burst_asset = is_burst_asset(&work);
-        let execution = self.resolver_runtime.classify(&work.item);
+        let execution = self.resolver_runtime_for_use().classify(&work.item);
         if burst_asset && !matches!(&execution, crate::FrozenExecution::ResolverAuthoritative(_)) {
             return failure_result(
                 &work,
@@ -2513,15 +3256,196 @@ fn record_nisar_v2_category_ranges(
 }
 
 #[cfg(feature = "nisar-subset-production")]
+trait ScienceEvidenceRecorder {
+    fn record_science_range_span(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+        source_size_bytes: u64,
+        request_count: u64,
+        response_body_bytes: u64,
+        validator_sha256: &str,
+    ) -> std::io::Result<()>;
+    fn record_science_failures(&self, requests: u64, response_bytes: u64) -> std::io::Result<()>;
+    fn record_science_totals(&self, requests: u64, response_bytes: u64) -> std::io::Result<()>;
+    #[allow(clippy::too_many_arguments)]
+    fn record_science_budget_limits(
+        &self,
+        max_requests: u64,
+        max_response_bytes: u64,
+        remaining_requests: u64,
+        remaining_response_bytes: u64,
+        planning_requests: u64,
+        planning_response_bytes: u64,
+        reserved_science_requests: u64,
+        reserved_science_response_bytes: u64,
+        committed_science_requests: u64,
+        committed_science_response_bytes: u64,
+    ) -> std::io::Result<()>;
+}
+
+#[cfg(all(
+    feature = "nisar-subset-production",
+    feature = "nisar-subset-live-acceptance"
+))]
+impl ScienceEvidenceRecorder for crate::nisar_live_evidence::NisarLiveAcceptanceEvidenceSink {
+    fn record_science_range_span(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+        source_size_bytes: u64,
+        request_count: u64,
+        response_body_bytes: u64,
+        validator_sha256: &str,
+    ) -> std::io::Result<()> {
+        self.record_range_observation(NisarLiveRangeObservationInput {
+            stage: "science",
+            start,
+            end_exclusive,
+            source_size_bytes,
+            request_count,
+            http_status: 206,
+            response_body_bytes,
+            validator_sha256,
+        })
+    }
+
+    fn record_science_failures(&self, requests: u64, response_bytes: u64) -> std::io::Result<()> {
+        self.record_science_failures(requests, response_bytes)
+    }
+
+    fn record_science_totals(&self, requests: u64, response_bytes: u64) -> std::io::Result<()> {
+        self.record_science_range(requests, response_bytes)
+    }
+
+    fn record_science_budget_limits(
+        &self,
+        max_requests: u64,
+        max_response_bytes: u64,
+        remaining_requests: u64,
+        remaining_response_bytes: u64,
+        planning_requests: u64,
+        planning_response_bytes: u64,
+        reserved_science_requests: u64,
+        reserved_science_response_bytes: u64,
+        committed_science_requests: u64,
+        committed_science_response_bytes: u64,
+    ) -> std::io::Result<()> {
+        self.record_budget_limits(NisarLiveBudgetLimitsInput {
+            max_requests,
+            max_response_bytes,
+            remaining_requests,
+            remaining_response_bytes,
+            planning_requests,
+            planning_response_bytes,
+            reserved_science_requests,
+            reserved_science_response_bytes,
+            committed_science_requests,
+            committed_science_response_bytes,
+        })
+    }
+}
+
+#[cfg(all(
+    feature = "nisar-subset-production",
+    not(feature = "nisar-subset-live-acceptance")
+))]
+impl ScienceEvidenceRecorder for NisarLiveAcceptanceEvidenceSink {
+    fn record_science_range_span(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+        source_size_bytes: u64,
+        request_count: u64,
+        response_body_bytes: u64,
+        validator_sha256: &str,
+    ) -> std::io::Result<()> {
+        self.record_range_observation(NisarLiveRangeObservationInput {
+            stage: "science",
+            start,
+            end_exclusive,
+            source_size_bytes,
+            request_count,
+            http_status: 206,
+            response_body_bytes,
+            validator_sha256,
+        })
+    }
+
+    fn record_science_failures(&self, requests: u64, response_bytes: u64) -> std::io::Result<()> {
+        self.record_science_failures(requests, response_bytes)
+    }
+
+    fn record_science_totals(&self, requests: u64, response_bytes: u64) -> std::io::Result<()> {
+        self.record_science_range(requests, response_bytes)
+    }
+
+    fn record_science_budget_limits(
+        &self,
+        max_requests: u64,
+        max_response_bytes: u64,
+        remaining_requests: u64,
+        remaining_response_bytes: u64,
+        planning_requests: u64,
+        planning_response_bytes: u64,
+        reserved_science_requests: u64,
+        reserved_science_response_bytes: u64,
+        committed_science_requests: u64,
+        committed_science_response_bytes: u64,
+    ) -> std::io::Result<()> {
+        self.record_budget_limits(NisarLiveBudgetLimitsInput {
+            max_requests,
+            max_response_bytes,
+            remaining_requests,
+            remaining_response_bytes,
+            planning_requests,
+            planning_response_bytes,
+            reserved_science_requests,
+            reserved_science_response_bytes,
+            committed_science_requests,
+            committed_science_response_bytes,
+        })
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
 fn record_nisar_v2_science_evidence(
     evidence: &NisarLiveAcceptanceEvidenceSink,
+    completed: &crate::NisarSubsetPlanningCompleteV2,
+    science: &crate::nisar_science_transfer_v2::NisarSubsetScienceTransferResultV2,
+) -> std::io::Result<()> {
+    record_nisar_v2_science_evidence_with_recorder(evidence, completed, science)
+}
+
+#[cfg(all(
+    test,
+    feature = "nisar-subset-production",
+    feature = "nisar-subset-live-acceptance"
+))]
+pub(crate) fn record_nisar_v2_science_evidence_for_test(
+    evidence: &crate::nisar_live_evidence::NisarLiveAcceptanceEvidenceSink,
+    completed: &crate::NisarSubsetPlanningCompleteV2,
+    science: &crate::nisar_science_transfer_v2::NisarSubsetScienceTransferResultV2,
+) -> std::io::Result<()> {
+    record_nisar_v2_science_evidence_with_recorder(evidence, completed, science)
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn record_nisar_v2_science_evidence_with_recorder(
+    evidence: &impl ScienceEvidenceRecorder,
     completed: &crate::NisarSubsetPlanningCompleteV2,
     science: &crate::nisar_science_transfer_v2::NisarSubsetScienceTransferResultV2,
 ) -> std::io::Result<()> {
     let physical = completed.physical_execution_plan();
     let accounting = science.accounting();
     if science.completed_ranges().len() != science.completed_range_request_counts().len()
-        || science.completed_range_request_counts().contains(&0)
+        || science.completed_range_request_counts().first().copied() == Some(0)
+        || (science
+            .completed_range_request_counts()
+            .iter()
+            .filter(|&&count| count == 0)
+            .count() as u64)
+            != accounting.coalesced_follower_range_count()
         || science
             .completed_range_request_counts()
             .iter()
@@ -2533,36 +3457,54 @@ fn record_nisar_v2_science_evidence(
         ));
     }
     let mut committed_bytes = 0_u64;
-    for (&(start, end_exclusive), &request_count) in science
-        .completed_ranges()
-        .iter()
-        .zip(science.completed_range_request_counts())
-    {
+    for &(start, end_exclusive) in science.completed_ranges() {
         let response_bytes = end_exclusive
             .checked_sub(start)
             .ok_or_else(|| std::io::Error::other("NISAR V2 invalid science range"))?;
         committed_bytes = committed_bytes
             .checked_add(response_bytes)
             .ok_or_else(|| std::io::Error::other("NISAR V2 science byte counter overflow"))?;
-        evidence.record_range_observation(NisarLiveRangeObservationInput {
-            stage: "science",
-            start,
-            end_exclusive,
-            source_size_bytes: physical.source_size(),
-            request_count,
-            http_status: 206,
-            response_body_bytes: response_bytes,
-            validator_sha256: physical.source_validator_sha256(),
-        })?;
     }
     if committed_bytes != accounting.committed_science_response_body_bytes() {
         return Err(std::io::Error::other(
             "NISAR V2 science response bytes do not match accounting",
         ));
     }
+    let mut http_span_requests = 0_u64;
+    let mut http_span_bytes = 0_u64;
+    for &(start, end_exclusive, request_count) in science.completed_http_spans() {
+        let response_bytes = end_exclusive
+            .checked_sub(start)
+            .ok_or_else(|| std::io::Error::other("NISAR V2 invalid science HTTP span"))?;
+        http_span_requests = http_span_requests
+            .checked_add(request_count)
+            .ok_or_else(|| std::io::Error::other("NISAR V2 science request counter overflow"))?;
+        http_span_bytes = http_span_bytes
+            .checked_add(response_bytes)
+            .ok_or_else(|| std::io::Error::other("NISAR V2 science span byte overflow"))?;
+        evidence.record_science_range_span(
+            start,
+            end_exclusive,
+            physical.source_size(),
+            request_count,
+            response_bytes,
+            physical.source_validator_sha256(),
+        )?;
+    }
+    let expected_wire_science_bytes = accounting
+        .committed_science_response_body_bytes()
+        .checked_add(accounting.coalesced_gap_response_body_bytes())
+        .ok_or_else(|| std::io::Error::other("NISAR V2 science wire byte overflow"))?;
+    if http_span_requests != accounting.committed_science_request_count()
+        || http_span_bytes != expected_wire_science_bytes
+    {
+        return Err(std::io::Error::other(
+            "NISAR V2 science HTTP span totals do not match accounting",
+        ));
+    }
     let failed_bytes = accounting
         .observed_science_response_body_bytes()
-        .checked_sub(accounting.committed_science_response_body_bytes())
+        .checked_sub(expected_wire_science_bytes)
         .ok_or_else(|| {
             std::io::Error::other("science observed byte count below committed bytes")
         })?;
@@ -2579,9 +3521,9 @@ fn record_nisar_v2_science_evidence(
         ));
     }
     evidence.record_science_failures(accounting.failed_science_request_count(), failed_bytes)?;
-    evidence.record_science_range(
+    evidence.record_science_totals(
         accounting.committed_science_request_count(),
-        accounting.committed_science_response_body_bytes(),
+        expected_wire_science_bytes,
     )?;
     let remaining_requests = science
         .max_request_count()
@@ -2598,18 +3540,18 @@ fn record_nisar_v2_science_evidence(
         .checked_sub(accounting.planning_response_body_bytes())
         .and_then(|value| value.checked_sub(accounting.reserved_science_response_body_bytes()))
         .ok_or_else(|| std::io::Error::other("NISAR V2 remaining byte budget underflow"))?;
-    evidence.record_budget_limits(NisarLiveBudgetLimitsInput {
-        max_requests: science.max_request_count(),
-        max_response_bytes: science.max_response_body_bytes(),
+    evidence.record_science_budget_limits(
+        science.max_request_count(),
+        science.max_response_body_bytes(),
         remaining_requests,
         remaining_response_bytes,
-        planning_requests: accounting.planning_request_count(),
-        planning_response_bytes: accounting.planning_response_body_bytes(),
-        reserved_science_requests: accounting.reserved_science_request_count(),
-        reserved_science_response_bytes: accounting.reserved_science_response_body_bytes(),
-        committed_science_requests: accounting.committed_science_request_count(),
-        committed_science_response_bytes: accounting.committed_science_response_body_bytes(),
-    })
+        accounting.planning_request_count(),
+        accounting.planning_response_body_bytes(),
+        accounting.reserved_science_request_count(),
+        accounting.reserved_science_response_body_bytes(),
+        accounting.committed_science_request_count(),
+        accounting.committed_science_response_body_bytes(),
+    )
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -2652,6 +3594,14 @@ impl ProductionDownloadWorker {
             }
         }
         let result = self.run_nisar_remote_subset(&work, &control, progress, evidence);
+        if control.is_cancelled() && work.task.initial_selected_item_ids.len() == 1 {
+            let workspace_root = work
+                .task
+                .output_root
+                .join(".insar-nisar-range")
+                .join(&work.task.task_id);
+            let _ = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&workspace_root);
+        }
         match result {
             Ok((destination, bytes_written)) => {
                 if let Some(evidence) = evidence {
@@ -2792,7 +3742,7 @@ impl ProductionDownloadWorker {
                 false,
             ))?;
         let mut asset = self
-            .resolver_runtime
+            .resolver_runtime_for_use()
             .resolve_for_nisar_remote_subset(&work.item, &cancelled)
             .map_err(|error| {
                 if error.code() == "DL004" {
@@ -3248,6 +4198,31 @@ fn map_nisar_range_error(error: Hdf5RangeTransferError) -> (&'static str, &'stat
 }
 
 impl ProductionDownloadWorker {
+    fn publish_zero_transfer_speed(
+        &self,
+        task_id: &str,
+        item_id: &str,
+        attempt: u32,
+        control: &WorkerControl,
+        bytes_completed: u64,
+        progress: &mut dyn FnMut(DownloadItemProgress),
+    ) {
+        progress(DownloadItemProgress {
+            task_id: task_id.to_owned(),
+            item_id: item_id.to_owned(),
+            status: if control.is_paused() {
+                DownloadItemStatus::Paused
+            } else {
+                DownloadItemStatus::Active
+            },
+            bytes_completed,
+            total_bytes: None,
+            bytes_per_second: 0.0,
+            attempt: u64::from(attempt),
+            updated_at: timestamp_now(),
+        });
+    }
+
     fn publish_transfer_update(
         &self,
         task_id: &str,
@@ -3269,6 +4244,19 @@ impl ProductionDownloadWorker {
                     bytes_completed,
                     now,
                 );
+                // A resumed body starts at zero throughput. Initial body
+                // start remains silent so clean one-shot transfers keep their
+                // existing progress callback contract.
+                if bytes_completed > 0 {
+                    self.publish_zero_transfer_speed(
+                        task_id,
+                        item_id,
+                        attempt,
+                        control,
+                        bytes_completed,
+                        progress,
+                    );
+                }
             }
             TransferUpdate::Progress(value) => {
                 let _ = self.transfer_activity.observe_bytes(
@@ -3278,10 +4266,14 @@ impl ProductionDownloadWorker {
                     value.bytes_completed,
                     now,
                 );
-                let bytes_per_second = self
-                    .transfer_activity
-                    .member_bytes_per_second(task_id, item_id, value.attempt)
-                    .unwrap_or(0.0);
+                let completed = value.total_bytes == Some(value.bytes_completed);
+                let bytes_per_second = if completed {
+                    0.0
+                } else {
+                    self.transfer_activity
+                        .member_bytes_per_second(task_id, item_id, value.attempt)
+                        .unwrap_or(0.0)
+                };
                 progress(DownloadItemProgress {
                     task_id: task_id.to_owned(),
                     item_id: item_id.to_owned(),
@@ -3298,12 +4290,62 @@ impl ProductionDownloadWorker {
                 });
             }
             TransferUpdate::BodyStopped { attempt } => {
+                let bytes_completed = self
+                    .transfer_activity
+                    .member_bytes_completed(task_id, item_id, attempt);
                 let _ = self
                     .transfer_activity
                     .body_stopped(task_id, item_id, attempt, now);
+                let stalled = self
+                    .zero_speed_bodies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(task_id.to_owned(), item_id.to_owned(), attempt));
+                if stalled || control.is_paused() || control.is_cancelled() {
+                    self.publish_zero_transfer_speed(
+                        task_id,
+                        item_id,
+                        attempt,
+                        control,
+                        bytes_completed,
+                        progress,
+                    );
+                }
             }
-            TransferUpdate::StallReconnect { .. } => {
+            TransferUpdate::StallReconnect { attempt } => {
+                let bytes_completed = self
+                    .transfer_activity
+                    .member_bytes_completed(task_id, item_id, attempt);
                 let _ = self.transfer_activity.record_stall_reconnect(task_id, now);
+                self.zero_speed_bodies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((task_id.to_owned(), item_id.to_owned(), attempt));
+                self.publish_zero_transfer_speed(
+                    task_id,
+                    item_id,
+                    attempt,
+                    control,
+                    bytes_completed,
+                    progress,
+                );
+            }
+            TransferUpdate::ThroughputStalled {
+                attempt,
+                bytes_completed,
+            } => {
+                self.zero_speed_bodies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((task_id.to_owned(), item_id.to_owned(), attempt));
+                self.publish_zero_transfer_speed(
+                    task_id,
+                    item_id,
+                    attempt,
+                    control,
+                    bytes_completed,
+                    progress,
+                );
             }
         }
     }
@@ -3402,12 +4444,15 @@ impl ProductionDownloadWorker {
                     Some("RESORB") => insar_core::OrbitProductType::RESORB,
                     _ => insar_core::OrbitProductType::POEORB,
                 };
-                self.orbit.resolve_with_orbit_type(
-                    &work.item.item_id,
-                    work.item.acquisition_datetime.as_deref(),
-                    requested_orbit_type,
-                    &|| control.is_cancelled(),
-                )
+                self.orbit
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolve_with_orbit_type(
+                        &work.item.item_id,
+                        work.item.acquisition_datetime.as_deref(),
+                        requested_orbit_type,
+                        &|| control.is_cancelled(),
+                    )
             }
             DownloadProviderKind::AsfSentinel1 => match sentinel_resolution_plan(&work) {
                 Ok(SentinelResolutionPlan::Frozen {
@@ -3419,7 +4464,7 @@ impl ProductionDownloadWorker {
                     file_name,
                     product_type,
                 }) => resolve_asf_download(
-                    &self.asf,
+                    &*self.asf.read().unwrap_or_else(|e| e.into_inner()),
                     &work.item.item_id,
                     &file_name,
                     &product_type,
@@ -3599,18 +4644,20 @@ impl ProductionDownloadWorker {
             Arc::clone(&self.admission)
         };
         let admitted = AdmittedTransferBackend::new(transfer, admission);
-        let result = self.resolver_runtime.execute_resolver_authoritative(
-            &admitted,
-            eligible,
-            &task_id,
-            &item_id,
-            destination.clone(),
-            &|| control.is_cancelled(),
-            &|| control.is_paused(),
-            &mut |update| {
-                self.publish_transfer_update(&task_id, &item_id, &control, update, progress);
-            },
-        );
+        let result = self
+            .resolver_runtime_for_use()
+            .execute_resolver_authoritative(
+                &admitted,
+                eligible,
+                &task_id,
+                &item_id,
+                destination.clone(),
+                &|| control.is_cancelled(),
+                &|| control.is_paused(),
+                &mut |update| {
+                    self.publish_transfer_update(&task_id, &item_id, &control, update, progress);
+                },
+            );
         match result {
             Ok(result) => {
                 let outcome =
@@ -3658,6 +4705,22 @@ impl ProductionDownloadWorker {
                 finished_at: timestamp_now(),
             },
         }
+    }
+
+    fn ensure_burst_session(
+        &self,
+        credential: &TransferAuth,
+        control: &WorkerControl,
+    ) -> Result<(), BurstSessionError> {
+        let endpoints = self.transfer.default_burst_auth_endpoints();
+        self.burst_session_gate
+            .ensure_cancellable(&self.transfer, credential, &endpoints, &|| {
+                control.is_cancelled() || control.is_paused()
+            })
+    }
+
+    fn invalidate_burst_session(&self) {
+        self.burst_session_gate.invalidate();
     }
 
     fn resolve_standard_earthdata_auth(
@@ -3756,32 +4819,14 @@ impl ProductionDownloadWorker {
                         );
                     }
                 };
-                let mut ready = match self.burst_session_ready.lock() {
-                    Ok(value) => value,
-                    Err(_) => {
-                        return failure_result(
-                            &work,
-                            destination,
-                            "DL005",
-                            "Burst 下载会话状态不可用，请重启应用后重试。",
-                            true,
-                        );
-                    }
-                };
-                if !*ready {
-                    if let Err(error) = self
-                        .transfer
-                        .establish_burst_session(&credential, &BurstAuthEndpoints::official())
-                    {
-                        return failure_result(
-                            &work,
-                            destination,
-                            error.code(),
-                            error.reason_zh(),
-                            error.code() == "DL005",
-                        );
-                    }
-                    *ready = true;
+                if let Err(error) = self.ensure_burst_session(&credential, &control) {
+                    return failure_result(
+                        &work,
+                        destination,
+                        error.code(),
+                        error.reason_zh(),
+                        error.code() == "DL005",
+                    );
                 }
                 (TransferAuth::None, ShadowAuthKind::EarthdataSessionCookie)
             }
@@ -3834,9 +4879,7 @@ impl ProductionDownloadWorker {
                 .as_ref()
                 .is_some_and(|failure| failure.code == "DL004")
         {
-            if let Ok(mut ready) = self.burst_session_ready.lock() {
-                *ready = false;
-            }
+            self.invalidate_burst_session();
             result.failure = Some(DownloadFailure {
                 code: "ASF_BURST_COOKIE_REQUIRED".to_string(),
                 reason_zh: "Burst 下载会话 Cookie 已失效或被拒绝，请检查账号密码或 .netrc 后重试。"
@@ -4168,6 +5211,445 @@ fn is_burst_asset(work: &DownloadWork) -> bool {
             .unwrap_or(false)
 }
 
+const BURST_PREWARM_MAX_LOOKAHEAD: usize = 6;
+const BURST_PREWARM_MAX_INFLIGHT: usize = 2;
+const BURST_PREWARM_DEFAULT_PACING: Duration = Duration::from_millis(400);
+const BURST_PREWARM_SEEN_CAP: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BurstPrewarmStats {
+    pub triggered_count: u64,
+    pub already_warm_count: u64,
+    pub rate_limited_count: u64,
+}
+
+#[cfg(test)]
+type PrewarmTestAuthFactory = Arc<dyn Fn() -> Option<TransferAuth> + Send + Sync>;
+
+struct BurstPrewarmState {
+    seen_urls: std::collections::HashSet<String>,
+    inflight_urls: std::collections::HashSet<String>,
+    inflight_workers: usize,
+    cooldown_until: Option<Instant>,
+    last_probe_at: Option<Instant>,
+    pacing: Duration,
+    allow_loopback_for_test: bool,
+    task_tokens: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    stats: BurstPrewarmStats,
+    #[cfg(test)]
+    test_auth_factory: Option<PrewarmTestAuthFactory>,
+    #[cfg(test)]
+    test_burst_endpoints: Option<BurstAuthEndpoints>,
+    #[cfg(test)]
+    test_panic_on_url_substring: Option<String>,
+}
+
+struct BurstPrewarmCoordinator {
+    state: Mutex<BurstPrewarmState>,
+}
+
+impl BurstPrewarmCoordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BurstPrewarmState {
+                seen_urls: std::collections::HashSet::new(),
+                inflight_urls: std::collections::HashSet::new(),
+                inflight_workers: 0,
+                cooldown_until: None,
+                last_probe_at: None,
+                pacing: BURST_PREWARM_DEFAULT_PACING,
+                allow_loopback_for_test: false,
+                task_tokens: std::collections::HashMap::new(),
+                stats: BurstPrewarmStats::default(),
+                #[cfg(test)]
+                test_auth_factory: None,
+                #[cfg(test)]
+                test_burst_endpoints: None,
+                #[cfg(test)]
+                test_panic_on_url_substring: None,
+            }),
+        }
+    }
+
+    fn cancel_task(&self, task_id: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = guard.task_tokens.remove(task_id) {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// RAII drop guard ensuring background prewarm workers always release their
+/// `inflight_workers` slot and any unconsumed `inflight_urls` entries even on
+/// early `break` (e.g. `RateLimited`, session establishment failure) or panic.
+struct PrewarmWorkerGuard {
+    coordinator: Arc<BurstPrewarmCoordinator>,
+    pending_urls: Vec<String>,
+}
+
+impl PrewarmWorkerGuard {
+    fn new(coordinator: Arc<BurstPrewarmCoordinator>, pending_urls: Vec<String>) -> Self {
+        Self {
+            coordinator,
+            pending_urls,
+        }
+    }
+
+    fn finish_url(&mut self, url_key: &str) {
+        self.pending_urls.retain(|u| u != url_key);
+    }
+}
+
+impl Drop for PrewarmWorkerGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for url_key in self.pending_urls.drain(..) {
+            guard.inflight_urls.remove(&url_key);
+        }
+        guard.inflight_workers = guard.inflight_workers.saturating_sub(1);
+    }
+}
+
+impl ProductionDownloadWorker {
+    #[doc(hidden)]
+    pub fn configure_burst_prewarm_for_testing(&self, pacing: Duration, allow_loopback: bool) {
+        let mut guard = self
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.pacing = pacing;
+        guard.allow_loopback_for_test = allow_loopback;
+    }
+
+    #[doc(hidden)]
+    pub fn burst_prewarm_stats(&self) -> BurstPrewarmStats {
+        self.burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+    }
+
+    pub(crate) fn dispatch_burst_lookahead(&self, task_id: &str, queued_work: &[DownloadWork]) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if queued_work.is_empty() {
+            return;
+        }
+        let allow_loopback = self
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_loopback_for_test;
+        let mut candidates: Vec<crate::asset_resolver::ResolvedAsset> = Vec::new();
+        for work in queued_work.iter().take(BURST_PREWARM_MAX_LOOKAHEAD) {
+            let is_burst = work
+                .item
+                .execution_policy
+                .as_ref()
+                .is_some_and(|p| p.policy_id == "asf.sentinel-1.burst.asset.v1")
+                || work
+                    .item
+                    .payload
+                    .get("burst_asset")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            let is_primary = work
+                .item
+                .asset_access
+                .as_ref()
+                .is_some_and(|a| a.role == insar_core::AssetRole::Primary)
+                || work
+                    .item
+                    .payload
+                    .get("asset_role")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|r| r == "primary");
+            if !is_burst || !is_primary {
+                continue;
+            }
+            let href_opt = work
+                .item
+                .asset_access
+                .as_ref()
+                .and_then(|a| a.descriptor.stable_href.as_deref())
+                .or_else(|| {
+                    work.item
+                        .metadata
+                        .get("official_href")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .or_else(|| {
+                    work.item
+                        .payload
+                        .get("download_url")
+                        .and_then(serde_json::Value::as_str)
+                });
+            let Some(href) = href_opt else {
+                continue;
+            };
+            let Ok(mut asset) = crate::asset_resolver::ResolvedAsset::new(
+                href,
+                crate::asset_resolver::ResolvedMethod::Get,
+            ) else {
+                continue;
+            };
+            if !allow_loopback {
+                asset = asset
+                    .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::EarthdataAsfV1);
+            }
+            if let Some(policy) = asset.host_policy() {
+                if !policy.allows_authenticated_request_url(asset.effective_url()) {
+                    continue;
+                }
+            }
+            candidates.push(asset);
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut to_spawn: Vec<crate::asset_resolver::ResolvedAsset> = Vec::new();
+        let mut reserved_urls: Vec<String> = Vec::new();
+        let cancel_token = {
+            let mut guard = self
+                .burst_prewarm
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.cooldown_until.is_some_and(|until| now < until) {
+                return;
+            }
+            if guard.inflight_workers >= BURST_PREWARM_MAX_INFLIGHT {
+                return;
+            }
+            let token = guard
+                .task_tokens
+                .entry(task_id.to_owned())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                .clone();
+            if token.load(Ordering::Acquire) {
+                let fresh = Arc::new(AtomicBool::new(false));
+                guard.task_tokens.insert(task_id.to_owned(), fresh.clone());
+                fresh
+            } else {
+                token
+            }
+        };
+
+        #[cfg(test)]
+        let (test_auth_factory, test_endpoints, test_panic_substr) = {
+            let guard = self
+                .burst_prewarm
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                guard.test_auth_factory.clone(),
+                guard.test_burst_endpoints.clone(),
+                guard.test_panic_on_url_substring.clone(),
+            )
+        };
+
+        {
+            let mut guard = self
+                .burst_prewarm
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let slots = BURST_PREWARM_MAX_INFLIGHT.saturating_sub(guard.inflight_workers);
+            if slots == 0 {
+                return;
+            }
+            if guard.seen_urls.len() >= BURST_PREWARM_SEEN_CAP {
+                guard.seen_urls.clear();
+            }
+            for asset in candidates {
+                let url_key = asset.effective_url().as_str().to_owned();
+                if guard.seen_urls.contains(&url_key) || guard.inflight_urls.contains(&url_key) {
+                    continue;
+                }
+                guard.inflight_urls.insert(url_key.clone());
+                reserved_urls.push(url_key);
+                to_spawn.push(asset);
+                if to_spawn.len() >= BURST_PREWARM_MAX_LOOKAHEAD {
+                    break;
+                }
+            }
+            if to_spawn.is_empty() {
+                return;
+            }
+            guard.inflight_workers += 1;
+        }
+
+        let mut worker_guard =
+            PrewarmWorkerGuard::new(Arc::clone(&self.burst_prewarm), reserved_urls);
+        let runtime_auth: Option<TransferAuth> = {
+            #[cfg(test)]
+            {
+                if let Some(factory) = test_auth_factory {
+                    factory()
+                } else if allow_loopback {
+                    None
+                } else {
+                    resolve_earthdata_credential(EarthdataCredentialSource::Auto, None)
+                        .ok()
+                        .or_else(|| resolve_earthdata_burst_credential(None).ok())
+                }
+            }
+            #[cfg(not(test))]
+            {
+                if allow_loopback {
+                    None
+                } else {
+                    resolve_earthdata_credential(EarthdataCredentialSource::Auto, None)
+                        .ok()
+                        .or_else(|| resolve_earthdata_burst_credential(None).ok())
+                }
+            }
+        };
+        let burst_endpoints = {
+            #[cfg(test)]
+            {
+                test_endpoints.unwrap_or_else(|| self.transfer.default_burst_auth_endpoints())
+            }
+            #[cfg(not(test))]
+            {
+                self.transfer.default_burst_auth_endpoints()
+            }
+        };
+        let transfer = Arc::clone(&self.transfer);
+        let coordinator = Arc::clone(&self.burst_prewarm);
+        let session_gate = Arc::clone(&self.burst_session_gate);
+        std::thread::spawn(move || {
+            let _keep_guard_alive = &worker_guard;
+            for asset in to_spawn {
+                let url_key = asset.effective_url().as_str().to_owned();
+                #[cfg(test)]
+                if let Some(ref needle) = test_panic_substr {
+                    if url_key.contains(needle.as_str()) {
+                        panic!("injected burst prewarm worker panic for {url_key}");
+                    }
+                }
+                if cancel_token.load(Ordering::Acquire) {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.inflight_urls.remove(&url_key);
+                    drop(guard);
+                    worker_guard.finish_url(&url_key);
+                    continue;
+                }
+                if let Some(policy) = asset.host_policy() {
+                    if !policy.allows_authenticated_request_url(asset.effective_url()) {
+                        let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.inflight_urls.remove(&url_key);
+                        drop(guard);
+                        worker_guard.finish_url(&url_key);
+                        continue;
+                    }
+                }
+                if let Some(ref basic_auth @ TransferAuth::Basic { .. }) = runtime_auth {
+                    if session_gate
+                        .ensure_cancellable(&transfer, basic_auth, &burst_endpoints, &|| {
+                            cancel_token.load(Ordering::Acquire)
+                        })
+                        .is_err()
+                    {
+                        // Leave remaining inflight_urls to PrewarmWorkerGuard::drop without
+                        // polluting seen_urls, so subsequent ticks retry once session is ready.
+                        break;
+                    }
+                }
+                let wait_delay = {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    if guard.cooldown_until.is_some_and(|until| now < until) {
+                        guard.inflight_urls.remove(&url_key);
+                        drop(guard);
+                        worker_guard.finish_url(&url_key);
+                        continue;
+                    }
+                    let delay = guard
+                        .last_probe_at
+                        .map(|last| {
+                            guard
+                                .pacing
+                                .saturating_sub(now.saturating_duration_since(last))
+                        })
+                        .unwrap_or(Duration::ZERO);
+                    guard.last_probe_at = Some(now + delay);
+                    delay
+                };
+                if !wait_delay.is_zero()
+                    && crate::transient_retry::wait_unless_stopped(wait_delay, &|| {
+                        cancel_token.load(Ordering::Acquire)
+                    })
+                {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.inflight_urls.remove(&url_key);
+                    drop(guard);
+                    worker_guard.finish_url(&url_key);
+                    continue;
+                }
+                let prewarm_auth = match runtime_auth.as_ref() {
+                    Some(TransferAuth::Basic { .. }) => Some(&TransferAuth::None),
+                    other => other,
+                };
+                let outcome = transfer.prewarm_burst_extraction_once_with_endpoints(
+                    &asset,
+                    prewarm_auth,
+                    &burst_endpoints,
+                    &|| cancel_token.load(Ordering::Acquire),
+                );
+                let mut is_auth_required = false;
+                {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.inflight_urls.remove(&url_key);
+                    match outcome {
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::ExtractionTriggered {
+                            retry_after,
+                        }) => {
+                            guard.seen_urls.insert(url_key.clone());
+                            guard.stats.triggered_count += 1;
+                            if let Some(hint) = retry_after {
+                                let gentle = hint.min(Duration::from_secs(2));
+                                guard.last_probe_at = Some(Instant::now() + gentle);
+                            }
+                        }
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::AlreadyWarm) => {
+                            guard.seen_urls.insert(url_key.clone());
+                            guard.stats.already_warm_count += 1;
+                        }
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::RateLimited { cooldown }) => {
+                            guard.stats.rate_limited_count += 1;
+                            guard.cooldown_until = Some(Instant::now() + cooldown);
+                            drop(guard);
+                            worker_guard.finish_url(&url_key);
+                            break;
+                        }
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::AuthRequired) => {
+                            is_auth_required = true;
+                        }
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::Cancelled)
+                        | Ok(crate::http_transfer::BurstPrewarmOutcome::Skipped(_))
+                        | Err(_) => {}
+                    }
+                }
+                worker_guard.finish_url(&url_key);
+                if is_auth_required && matches!(runtime_auth, Some(TransferAuth::Basic { .. })) {
+                    session_gate.invalidate();
+                    break;
+                }
+            }
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DownloadProviderKind {
     AsfSentinel1,
@@ -4477,18 +5959,1224 @@ fn normalize_sentinel_product_type(value: &str) -> Option<String> {
     matches!(family, "SLC" | "GRD" | "RAW" | "OCN").then(|| family.to_string())
 }
 
-#[cfg(feature = "nisar-subset-production")]
-pub(crate) fn nisar_subset_v2_recovery_workspace_root(work: &DownloadWork) -> PathBuf {
+fn legacy_nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
     let mut digest = Sha256::new();
     digest.update(b"NisarSubsetV2RecoveryWorkspaceIdentity");
-    for value in [&work.task.task_id, &work.item.item_id] {
+    for value in [task_id, item_id] {
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value.as_bytes());
     }
-    work.task
-        .output_root
+    output_root
         .join(".nisar-subset-v2-recovery")
         .join(format!("{:x}", digest.finalize()))
+}
+
+fn first_existing_ancestor(path: &std::path::Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        match std::fs::symlink_metadata(candidate) {
+            Ok(md) if md.file_type().is_symlink() => return None,
+            Ok(_) => return Some(candidate.to_path_buf()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                current = candidate.parent();
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+struct ProbeDirFd(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+fn open_pinned_non_symlink_dir(dir: &std::path::Path) -> Option<ProbeDirFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let md = std::fs::symlink_metadata(dir).ok()?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return None;
+    }
+    let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c_dir` is NUL-terminated; O_DIRECTORY | O_NOFOLLOW rejects symlinks and non-dirs.
+    let fd = unsafe { libc::open(c_dir.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor returned by `libc::open`.
+    Some(ProbeDirFd(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+struct ProbeFileUnlinkGuard<'a> {
+    dir_fd: std::os::fd::RawFd,
+    name: &'a std::ffi::CStr,
+}
+
+#[cfg(unix)]
+impl Drop for ProbeFileUnlinkGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `dir_fd` outlives this guard and `name` is a NUL-terminated filename.
+        unsafe {
+            libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_dir_fd_is_known_non_sparse(dir_fd: std::os::fd::RawFd) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `dir_fd` is a live directory descriptor and `stat` is writable storage.
+    if unsafe { libc::fstatfs(dir_fd, stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstatfs` returned 0 so `stat` is initialized.
+    let stat = unsafe { stat.assume_init() };
+    // SAFETY: `f_fstypename` is a NUL-terminated ASCII C string populated by `fstatfs`.
+    let fs_type = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+    let name = fs_type.to_bytes();
+    name.eq_ignore_ascii_case(b"exfat")
+        || name.eq_ignore_ascii_case(b"msdos")
+        || name.eq_ignore_ascii_case(b"fat32")
+}
+
+#[cfg(unix)]
+fn unix_probe_dir_fd_supports_sparse(dir_fd: std::os::fd::RawFd) -> Option<bool> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    const PROBE_OFFSET: u64 = 16 * 1024 * 1024;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_name = std::ffi::CString::new(format!(".eostage-sparse-probe-{pid}-{nanos}")).ok()?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir_fd` is a pinned non-symlink directory descriptor and `probe_name`
+    // is a single NUL-terminated basename created with O_CREAT | O_EXCL | O_NOFOLLOW.
+    let fd = unsafe { libc::openat(dir_fd, probe_name.as_ptr(), flags, 0o600_u32) };
+    if fd < 0 {
+        return None;
+    }
+    let _unlink = ProbeFileUnlinkGuard {
+        dir_fd,
+        name: &probe_name,
+    };
+    // SAFETY: `fd` is a newly created owned descriptor returned by `openat`.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let result = file
+        .seek(SeekFrom::Start(PROBE_OFFSET))
+        .and_then(|_| file.write_all(&[1_u8]))
+        .and_then(|_| file.metadata());
+    drop(file);
+    match result {
+        Ok(metadata) => Some(metadata.blocks().saturating_mul(512) < PROBE_OFFSET / 2),
+        Err(_) => None,
+    }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[cfg(unix)]
+fn unix_probe_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let pinned = open_pinned_non_symlink_dir(dir)?;
+    unix_probe_dir_fd_supports_sparse(pinned.0.as_raw_fd())
+}
+
+#[cfg(windows)]
+fn windows_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x0000_0040;
+    let wide = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let mut root_buf = vec![0_u16; wide.len().max(260)];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `root_buf` is writable storage.
+    let ok =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), root_buf.as_mut_ptr(), root_buf.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let mut flags = 0_u32;
+    // SAFETY: `root_buf` is NUL-terminated UTF-16 populated by `GetVolumePathNameW`.
+    let info_ok = unsafe {
+        GetVolumeInformationW(
+            root_buf.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (info_ok != 0).then_some(flags & FILE_SUPPORTS_SPARSE_FILES != 0)
+}
+
+#[cfg(all(unix, test))]
+fn directory_supports_sparse_files_strict_under_base(
+    base: &std::path::Path,
+    target: &std::path::Path,
+) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let rel = target.strip_prefix(base).ok()?;
+    let mut current = open_pinned_non_symlink_dir(base)?;
+    for component in rel.components() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        current = open_pinned_child_non_symlink_dir(current.0.as_raw_fd(), name)?;
+    }
+    #[cfg(target_os = "macos")]
+    if macos_dir_fd_is_known_non_sparse(current.0.as_raw_fd()) {
+        return Some(false);
+    }
+    unix_probe_dir_fd_supports_sparse(current.0.as_raw_fd())
+}
+
+fn directory_supports_sparse_files_strict(dir: &std::path::Path) -> Option<bool> {
+    let existing = first_existing_ancestor(dir)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let pinned = open_pinned_non_symlink_dir(&existing)?;
+        if macos_dir_fd_is_known_non_sparse(pinned.0.as_raw_fd()) {
+            return Some(false);
+        }
+        unix_probe_dir_fd_supports_sparse(pinned.0.as_raw_fd())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        unix_probe_directory_supports_sparse(&existing)
+    }
+    #[cfg(windows)]
+    {
+        let md = std::fs::symlink_metadata(&existing).ok()?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return None;
+        }
+        windows_directory_supports_sparse(&existing)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = existing;
+        Some(true)
+    }
+}
+
+/// Returns `false` when `dir` (or its closest existing ancestor) is on a
+/// non-sparse filesystem such as ExFAT/FAT32 where seeking near EOF zero-fills
+/// the entire multi-gigabyte gap synchronously.
+pub(crate) fn directory_supports_sparse_files(dir: &std::path::Path) -> bool {
+    directory_supports_sparse_files_strict(dir).unwrap_or(true)
+}
+
+#[cfg(unix)]
+fn open_pinned_child_non_symlink_dir(
+    parent_fd: std::os::fd::RawFd,
+    child_name: &std::ffi::OsStr,
+) -> Option<ProbeDirFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = child_name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return None;
+    }
+    let c_name = std::ffi::CString::new(bytes).ok()?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `parent_fd` is a live directory descriptor and `c_name` is a single
+    // NUL-terminated basename; O_DIRECTORY | O_NOFOLLOW rejects symlinks and non-dirs.
+    let fd = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor returned by `openat`.
+    Some(ProbeDirFd(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+fn mkdirat_and_open_child_non_symlink_dir(
+    parent_fd: std::os::fd::RawFd,
+    child_name: &std::ffi::OsStr,
+) -> Result<ProbeDirFd, Hdf5RangeTransferError> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = child_name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    let c_name =
+        std::ffi::CString::new(bytes).map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+    // SAFETY: `parent_fd` is a live directory descriptor and `c_name` is a single basename.
+    let rc = unsafe { libc::mkdirat(parent_fd, c_name.as_ptr(), 0o700) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+    }
+    open_pinned_child_non_symlink_dir(parent_fd, child_name)
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)
+}
+
+#[cfg(unix)]
+fn remove_dir_contents_at(
+    dir_fd: std::os::fd::RawFd,
+    skip_top_level_name: Option<&std::ffi::CStr>,
+) -> Result<(), Hdf5RangeTransferError> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: duplicating a live directory descriptor gives `fdopendir` its own FD to close.
+    let dup_fd = unsafe { libc::dup(dir_fd) };
+    if dup_fd < 0 {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    // SAFETY: `dup_fd` is a valid directory FD transferred exclusively to `fdopendir`.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        // SAFETY: `fdopendir` failed, so we still own `dup_fd`.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid `DIR*` from `fdopendir`.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let guard = DirGuard(dirp);
+    let mut entries: Vec<(std::ffi::CString, u8)> = Vec::new();
+    loop {
+        // SAFETY: `guard.0` is valid and used on this thread only.
+        let entry = unsafe { libc::readdir(guard.0) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is a NUL-terminated filename inside the returned `dirent`.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        if skip_top_level_name == Some(name) {
+            continue;
+        }
+        // SAFETY: `entry` is non-null from `readdir`.
+        let d_type = unsafe { (*entry).d_type };
+        entries.push((name.to_owned(), d_type));
+    }
+    drop(guard);
+    for (name, d_type) in entries {
+        let is_real_dir = if d_type == libc::DT_DIR {
+            true
+        } else if d_type == libc::DT_UNKNOWN {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `dir_fd` is live, `name` is NUL-terminated, `AT_SYMLINK_NOFOLLOW` never follows symlinks.
+            if unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    name.as_ptr(),
+                    st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+            // SAFETY: `fstatat` succeeded.
+            let mode = unsafe { st.assume_init().st_mode };
+            (mode & libc::S_IFMT) == libc::S_IFDIR
+        } else {
+            false
+        };
+        if is_real_dir {
+            use std::os::fd::AsRawFd;
+            let child_fd = open_pinned_child_non_symlink_dir(
+                dir_fd,
+                std::ffi::OsStr::from_bytes(name.as_bytes()),
+            )
+            .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+            remove_dir_contents_at(child_fd.0.as_raw_fd(), None)?;
+            drop(child_fd);
+            // SAFETY: `dir_fd` is pinned and `AT_REMOVEDIR` removes only an empty child directory.
+            if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+        } else {
+            // SAFETY: `dir_fd` is pinned and `unlinkat(..., 0)` unlinks files/symlinks without following targets.
+            if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn try_acquire_lock_at_dirfd(
+    workspace_fd: std::os::fd::RawFd,
+) -> Result<std::fs::File, Hdf5RangeTransferError> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let c_lock = c"range-workspace-v1.lock";
+    let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `workspace_fd` is pinned and `O_NOFOLLOW` refuses symlinks.
+    let fd = unsafe { libc::openat(workspace_fd, c_lock.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor returned by `openat`.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let md = file
+        .metadata()
+        .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+    if !md.is_file() || md.nlink() != 1 {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Hdf5RangeTransferError::WorkspaceBusy),
+        Err(std::fs::TryLockError::Error(_)) => Err(Hdf5RangeTransferError::WorkspaceInvalid),
+    }
+}
+
+#[cfg(unix)]
+struct PinnedStagingParentGuard {
+    _base_fd: ProbeDirFd,
+    _output_key_fd: ProbeDirFd,
+    recovery_fd: ProbeDirFd,
+    item_hash_name: std::ffi::OsString,
+    workspace_fd: Option<ProbeDirFd>,
+}
+
+#[cfg(not(unix))]
+struct PinnedStagingParentGuard;
+
+impl PinnedStagingParentGuard {
+    fn release(self) {}
+}
+
+#[cfg(unix)]
+fn unix_dir_fd_identity_marker(fd: std::os::fd::RawFd) -> Result<String, Hdf5RangeTransferError> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a live directory descriptor and `st` is writable storage.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    // SAFETY: `fstat` succeeded so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok(format!("unix:{}:{}", st.st_dev as u64, st.st_ino as u64))
+}
+
+#[cfg(unix)]
+fn open_and_verify_pinned_staging_workspace(
+    pinned: &PinnedStagingParentGuard,
+    workspace_root: &std::path::Path,
+    anchored: bool,
+) -> Result<Hdf5RangeWorkspaceV1, Hdf5RangeTransferError> {
+    use std::os::fd::AsRawFd;
+    let created_ws_fd;
+    let expected_fd = if let Some(existing_fd) = pinned.workspace_fd.as_ref() {
+        existing_fd.0.as_raw_fd()
+    } else if anchored {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    } else {
+        created_ws_fd = mkdirat_and_open_child_non_symlink_dir(
+            pinned.recovery_fd.0.as_raw_fd(),
+            &pinned.item_hash_name,
+        )?;
+        created_ws_fd.0.as_raw_fd()
+    };
+    let expected_identity = unix_dir_fd_identity_marker(expected_fd)?;
+    let workspace = Hdf5RangeWorkspaceV1::open_existing(workspace_root.to_path_buf())?;
+    let (_, opened_identity) = workspace.planning_workspace_identity_v2()?;
+    if opened_identity != expected_identity {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    Ok(workspace)
+}
+
+#[cfg(not(unix))]
+fn open_and_verify_pinned_staging_workspace(
+    _pinned: &PinnedStagingParentGuard,
+    workspace_root: &std::path::Path,
+    anchored: bool,
+) -> Result<Hdf5RangeWorkspaceV1, Hdf5RangeTransferError> {
+    if anchored {
+        Hdf5RangeWorkspaceV1::open_existing(workspace_root.to_path_buf())
+    } else {
+        Hdf5RangeWorkspaceV1::new(workspace_root.to_path_buf())
+    }
+}
+
+#[cfg(unix)]
+fn pin_staging_workspace_chain(
+    staging_base: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> Option<(
+    ProbeDirFd,
+    std::ffi::CString,
+    ProbeDirFd,
+    ProbeDirFd,
+    std::ffi::CString,
+    ProbeDirFd,
+)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let recovery_parent = workspace_root.parent()?;
+    if recovery_parent.file_name().and_then(|n| n.to_str()) != Some(".nisar-subset-v2-recovery") {
+        return None;
+    }
+    let output_key_dir = recovery_parent.parent()?;
+    if output_key_dir.parent() != Some(staging_base) {
+        return None;
+    }
+    let output_key_name = output_key_dir.file_name()?;
+    let item_hash_name = workspace_root.file_name()?;
+    let base_fd = open_pinned_non_symlink_dir(staging_base)?;
+    let output_key_fd = open_pinned_child_non_symlink_dir(base_fd.0.as_raw_fd(), output_key_name)?;
+    let recovery_fd = open_pinned_child_non_symlink_dir(
+        output_key_fd.0.as_raw_fd(),
+        std::ffi::OsStr::new(".nisar-subset-v2-recovery"),
+    )?;
+    let workspace_fd =
+        open_pinned_child_non_symlink_dir(recovery_fd.0.as_raw_fd(), item_hash_name)?;
+    let output_key_cname = std::ffi::CString::new(output_key_name.as_bytes()).ok()?;
+    let item_hash_cname = std::ffi::CString::new(item_hash_name.as_bytes()).ok()?;
+    Some((
+        base_fd,
+        output_key_cname,
+        output_key_fd,
+        recovery_fd,
+        item_hash_cname,
+        workspace_fd,
+    ))
+}
+
+#[cfg(not(unix))]
+fn verify_non_symlink_dir_metadata(path: &std::path::Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn is_regular_non_symlink_file(path: &std::path::Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn verify_staging_workspace_chain(
+    staging_base: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> bool {
+    let Some(recovery_parent) = workspace_root.parent() else {
+        return false;
+    };
+    if recovery_parent.file_name().and_then(|n| n.to_str()) != Some(".nisar-subset-v2-recovery") {
+        return false;
+    }
+    let Some(output_key_dir) = recovery_parent.parent() else {
+        return false;
+    };
+    if output_key_dir.parent() != Some(staging_base) {
+        return false;
+    }
+    verify_non_symlink_dir_metadata(staging_base)
+        && verify_non_symlink_dir_metadata(output_key_dir)
+        && verify_non_symlink_dir_metadata(recovery_parent)
+        && verify_non_symlink_dir_metadata(workspace_root)
+}
+
+#[cfg(unix)]
+fn part_file_physical_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|md| md.is_file())
+        .map(|md| md.blocks().saturating_mul(512))
+}
+
+#[cfg(not(unix))]
+fn part_file_physical_bytes(_path: &std::path::Path) -> Option<u64> {
+    // Never fall back to `metadata().len()`, which equals the full remote
+    // archive size on sparse files (for example Windows NTFS sparse files).
+    None
+}
+
+/// Exact remaining transfer bytes to admit on the off-volume sparse cache.
+/// Never reads logical file length; verified checkpoint bytes are additionally
+/// capped by real allocated physical bytes when the platform reports them.
+pub(crate) fn remaining_staging_transfer_bytes(
+    planned_bytes: u64,
+    verified_completed_bytes: u64,
+    part_physical_bytes: Option<u64>,
+) -> u64 {
+    let credited = match part_physical_bytes {
+        Some(physical) => verified_completed_bytes.min(physical),
+        None => verified_completed_bytes,
+    };
+    planned_bytes.saturating_sub(credited)
+}
+
+pub(crate) fn default_sparse_recovery_staging_base() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("EOStage")
+                .join("nisar-subset-v2-sparse-recovery"),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        Some(
+            PathBuf::from(local)
+                .join("EOStage")
+                .join("nisar-subset-v2-sparse-recovery"),
+        )
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(cache)
+                    .join("EOStage")
+                    .join("nisar-subset-v2-sparse-recovery"),
+            );
+        }
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join(".cache")
+                .join("EOStage")
+                .join("nisar-subset-v2-sparse-recovery"),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Normalizes Windows verbatim prefixes (`\\?\`, `\\?\UNC\`), slash separators,
+/// duplicate interior separators, trailing slashes, and ASCII drive-letter case
+/// so online canonicalized paths (e.g. `\\?\D:\Out`) and disconnected raw paths
+/// (e.g. `d:/Out\`) produce the exact same offline cache key.
+pub(crate) fn normalize_sparse_output_root_key_input(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let is_windows_verbatim_unc = raw.len() >= 8
+        && (raw.starts_with(r"\\?\") || raw.starts_with("//?/"))
+        && raw.as_bytes()[4..8].eq_ignore_ascii_case(br"UNC\")
+        || (raw.len() >= 8
+            && (raw.starts_with(r"\\?\") || raw.starts_with("//?/"))
+            && raw.as_bytes()[4..7].eq_ignore_ascii_case(b"UNC")
+            && raw.as_bytes()[7] == b'/');
+    let is_windows_verbatim_drive = raw.len() >= 6
+        && (raw.starts_with(r"\\?\") || raw.starts_with("//?/"))
+        && raw.as_bytes()[4].is_ascii_alphabetic()
+        && raw.as_bytes()[5] == b':';
+    let is_windows_drive =
+        raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':';
+    let is_windows_unc = raw.starts_with(r"\\") || raw.starts_with("//");
+    if is_windows_verbatim_unc || is_windows_verbatim_drive || is_windows_drive || is_windows_unc {
+        let mut s = raw.replace('/', r"\");
+        if s.len() >= 8
+            && s.starts_with(r"\\?\")
+            && s.as_bytes()[4..8].eq_ignore_ascii_case(br"UNC\")
+        {
+            s = format!(r"\\{}", &s[8..]);
+        } else if s.len() >= 6
+            && s.starts_with(r"\\?\")
+            && s.as_bytes()[4].is_ascii_alphabetic()
+            && s.as_bytes()[5] == b':'
+        {
+            s = s[4..].to_owned();
+        }
+        let mut out = String::with_capacity(s.len());
+        let is_unc = s.starts_with(r"\\");
+        let rest = if is_unc {
+            out.push_str(r"\\");
+            s[2..].trim_start_matches('\\')
+        } else {
+            s.as_str()
+        };
+        let mut prev_slash = false;
+        for (i, ch) in rest.chars().enumerate() {
+            if ch == '\\' {
+                if !prev_slash {
+                    out.push('\\');
+                    prev_slash = true;
+                }
+            } else {
+                prev_slash = false;
+                if !is_unc && i == 0 && ch.is_ascii_alphabetic() {
+                    out.push(ch.to_ascii_uppercase());
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        let is_drive_root =
+            out.len() == 3 && out.as_bytes()[1] == b':' && out.as_bytes()[2] == b'\\';
+        if !is_drive_root && out.len() > 2 {
+            while out.ends_with('\\') && out.len() > 2 {
+                out.pop();
+            }
+        }
+        return out;
+    }
+    let mut out = raw.into_owned();
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+fn sparse_staging_workspace_root_for_path(
+    staging_base: &std::path::Path,
+    output_path: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
+    let mut output_digest = Sha256::new();
+    output_digest.update(b"NisarSubsetV2SparseOutputRoot");
+    output_digest.update(normalize_sparse_output_root_key_input(output_path).as_bytes());
+    let output_key = format!("{:x}", output_digest.finalize());
+    legacy_nisar_subset_v2_recovery_workspace_root_for(
+        &staging_base.join(output_key),
+        task_id,
+        item_id,
+    )
+}
+
+pub(crate) fn nisar_subset_v2_sparse_staging_workspace_root_for(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
+    let canonical_output =
+        std::fs::canonicalize(output_root).unwrap_or_else(|_| output_root.to_path_buf());
+    sparse_staging_workspace_root_for_path(staging_base, &canonical_output, task_id, item_id)
+}
+
+fn find_existing_off_volume_sparse_staging_workspace_pinned(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<(PathBuf, PinnedStagingParentGuard)> {
+    let canonical_candidate = nisar_subset_v2_sparse_staging_workspace_root_for(
+        staging_base,
+        output_root,
+        task_id,
+        item_id,
+    );
+    let raw_candidate =
+        sparse_staging_workspace_root_for_path(staging_base, output_root, task_id, item_id);
+    for candidate in [canonical_candidate, raw_candidate] {
+        #[cfg(unix)]
+        if let Some((base_fd, _ok_c, output_key_fd, recovery_fd, _ih_c, workspace_fd)) =
+            pin_staging_workspace_chain(staging_base, &candidate)
+        {
+            let Some(item_hash_name) = candidate.file_name().map(|n| n.to_os_string()) else {
+                continue;
+            };
+            return Some((
+                candidate,
+                PinnedStagingParentGuard {
+                    _base_fd: base_fd,
+                    _output_key_fd: output_key_fd,
+                    recovery_fd,
+                    item_hash_name,
+                    workspace_fd: Some(workspace_fd),
+                },
+            ));
+        }
+        #[cfg(not(unix))]
+        if verify_staging_workspace_chain(staging_base, &candidate) {
+            return Some((candidate, PinnedStagingParentGuard));
+        }
+    }
+    None
+}
+
+#[cfg(all(test, unix))]
+fn find_existing_off_volume_sparse_staging_workspace(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<PathBuf> {
+    find_existing_off_volume_sparse_staging_workspace_pinned(
+        staging_base,
+        output_root,
+        task_id,
+        item_id,
+    )
+    .map(|(path, _)| path)
+}
+
+fn ensure_and_pin_staging_workspace_path(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Result<(PathBuf, PinnedStagingParentGuard), Hdf5RangeTransferError> {
+    let candidate = nisar_subset_v2_sparse_staging_workspace_root_for(
+        staging_base,
+        output_root,
+        task_id,
+        item_id,
+    );
+    let recovery_parent = candidate
+        .parent()
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+    let output_key_dir = recovery_parent
+        .parent()
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+    let output_key_name = output_key_dir
+        .file_name()
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+    let item_hash_name = candidate
+        .file_name()
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if matches!(
+            std::fs::symlink_metadata(staging_base),
+            Ok(ref md) if md.file_type().is_symlink() || !md.is_dir()
+        ) {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        std::fs::create_dir_all(staging_base)
+            .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        let base_fd = open_pinned_non_symlink_dir(staging_base)
+            .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+        let base_sparse = {
+            #[cfg(target_os = "macos")]
+            {
+                if macos_dir_fd_is_known_non_sparse(base_fd.0.as_raw_fd()) {
+                    Some(false)
+                } else {
+                    unix_probe_dir_fd_supports_sparse(base_fd.0.as_raw_fd())
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                unix_probe_dir_fd_supports_sparse(base_fd.0.as_raw_fd())
+            }
+        };
+        if base_sparse != Some(true) {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        let output_key_fd =
+            mkdirat_and_open_child_non_symlink_dir(base_fd.0.as_raw_fd(), output_key_name)?;
+        let recovery_fd = mkdirat_and_open_child_non_symlink_dir(
+            output_key_fd.0.as_raw_fd(),
+            std::ffi::OsStr::new(".nisar-subset-v2-recovery"),
+        )?;
+        let c_item = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::CString::new(item_hash_name.as_bytes())
+                .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?
+        };
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `recovery_fd` is live, `c_item` is NUL-terminated, `AT_SYMLINK_NOFOLLOW` never follows symlinks.
+        let rc = unsafe {
+            libc::fstatat(
+                recovery_fd.0.as_raw_fd(),
+                c_item.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        let mut existing_ws_fd = None;
+        if rc == 0 {
+            // SAFETY: `fstatat` returned 0.
+            let mode = unsafe { st.assume_init().st_mode };
+            if (mode & libc::S_IFMT) != libc::S_IFDIR {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+            let ws_fd =
+                open_pinned_child_non_symlink_dir(recovery_fd.0.as_raw_fd(), item_hash_name)
+                    .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+            existing_ws_fd = Some(ws_fd);
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+        }
+        let guard = PinnedStagingParentGuard {
+            _base_fd: base_fd,
+            _output_key_fd: output_key_fd,
+            recovery_fd,
+            item_hash_name: item_hash_name.to_os_string(),
+            workspace_fd: existing_ws_fd,
+        };
+        Ok((candidate, guard))
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(staging_base).is_ok()
+            && !verify_non_symlink_dir_metadata(staging_base)
+        {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        std::fs::create_dir_all(staging_base)
+            .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        if !verify_non_symlink_dir_metadata(staging_base)
+            || directory_supports_sparse_files_strict(staging_base) != Some(true)
+        {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        for dir in [output_key_dir, recovery_parent] {
+            if std::fs::symlink_metadata(dir).is_ok() {
+                if !verify_non_symlink_dir_metadata(dir) {
+                    return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+                }
+            } else {
+                std::fs::create_dir(dir).map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+                if !verify_non_symlink_dir_metadata(dir) {
+                    return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+                }
+            }
+        }
+        if std::fs::symlink_metadata(&candidate).is_ok()
+            && !verify_non_symlink_dir_metadata(&candidate)
+        {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        let _ = (output_key_name, item_hash_name);
+        Ok((candidate, PinnedStagingParentGuard))
+    }
+}
+
+fn cleanup_off_volume_sparse_staging_if_unlocked(
+    workspace_root: &std::path::Path,
+    output_root: &std::path::Path,
+    staging_base: &std::path::Path,
+) -> Result<bool, Hdf5RangeTransferError> {
+    if workspace_root.starts_with(output_root) || !workspace_root.starts_with(staging_base) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let Some((
+            base_fd,
+            output_key_cname,
+            output_key_fd,
+            recovery_fd,
+            item_hash_cname,
+            workspace_fd,
+        )) = pin_staging_workspace_chain(staging_base, workspace_root)
+        else {
+            return Ok(false);
+        };
+        // Hold an exclusive non-blocking flock on the pinned workspace directory fd
+        // AND on the required lock file fd across all child unlinks AND AT_REMOVEDIR.
+        // If either lock cannot be acquired, skip cleanup safely without deleting anything.
+        // SAFETY: `workspace_fd` is a valid pinned directory descriptor.
+        if unsafe { libc::flock(workspace_fd.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Ok(false);
+        }
+        let lock_file = match try_acquire_lock_at_dirfd(workspace_fd.0.as_raw_fd()) {
+            Ok(file) => file,
+            Err(_) => return Ok(false),
+        };
+        // Delete all children except `range-workspace-v1.lock`, keeping the lock file
+        // linked while contents are removed and while the workspace dir flock is held.
+        remove_dir_contents_at(workspace_fd.0.as_raw_fd(), Some(c"range-workspace-v1.lock"))?;
+        // Unlink the lock file immediately before AT_REMOVEDIR while holding both
+        // `lock_file` and the exclusive `flock` on `workspace_fd`.
+        // SAFETY: `workspace_fd` is pinned and exclusively flocked.
+        if unsafe {
+            libc::unlinkat(
+                workspace_fd.0.as_raw_fd(),
+                c"range-workspace-v1.lock".as_ptr(),
+                0,
+            )
+        } != 0
+        {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        // SAFETY: `recovery_fd`, `output_key_fd`, and `base_fd` are pinned non-symlink FDs;
+        // `AT_REMOVEDIR` removes only empty child directories. Keep `workspace_fd` (flocked)
+        // and `lock_file` alive strictly through `AT_REMOVEDIR`.
+        unsafe {
+            if libc::unlinkat(
+                recovery_fd.0.as_raw_fd(),
+                item_hash_cname.as_ptr(),
+                libc::AT_REMOVEDIR,
+            ) != 0
+            {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+            drop(lock_file);
+            drop(workspace_fd);
+            drop(recovery_fd);
+            libc::unlinkat(
+                output_key_fd.0.as_raw_fd(),
+                c".nisar-subset-v2-recovery".as_ptr(),
+                libc::AT_REMOVEDIR,
+            );
+            drop(output_key_fd);
+            libc::unlinkat(
+                base_fd.0.as_raw_fd(),
+                output_key_cname.as_ptr(),
+                libc::AT_REMOVEDIR,
+            );
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        if !verify_staging_workspace_chain(staging_base, workspace_root) {
+            return Ok(false);
+        }
+        let (Ok(canon_base), Ok(canon_ws)) = (
+            std::fs::canonicalize(staging_base),
+            std::fs::canonicalize(workspace_root),
+        ) else {
+            return Ok(false);
+        };
+        if !canon_ws.starts_with(&canon_base) {
+            return Ok(false);
+        }
+        // Match the Unix contract: require an existing regular, non-symlink
+        // lock file before attempting cleanup (never let `cleanup_if_unlocked`
+        // create one via `create(true)`), and skip safely when locked/busy.
+        let lock_path = workspace_root.join("range-workspace-v1.lock");
+        if !is_regular_non_symlink_file(&lock_path) {
+            return Ok(false);
+        }
+        let removed = match Hdf5RangeWorkspaceV1::cleanup_if_unlocked(workspace_root) {
+            Ok(removed) => removed,
+            Err(Hdf5RangeTransferError::WorkspaceBusy) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if removed {
+            if let Some(output_key_dir) = workspace_root.parent().and_then(|p| p.parent()) {
+                if verify_non_symlink_dir_metadata(output_key_dir)
+                    && std::fs::read_dir(output_key_dir)
+                        .ok()
+                        .is_some_and(|mut entries| entries.next().is_none())
+                {
+                    let _ = std::fs::remove_dir(output_key_dir);
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+    output_supports_sparse: bool,
+    staging_base: Option<&std::path::Path>,
+) -> Result<(PathBuf, Option<PinnedStagingParentGuard>), Hdf5RangeTransferError> {
+    let legacy_root =
+        legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
+    // Always honor an existing legacy workspace so preserved/resumed tasks are never orphaned.
+    if std::fs::symlink_metadata(&legacy_root).is_ok() {
+        return Ok((legacy_root, None));
+    }
+    // Always honor an existing off-volume staged workspace BEFORE consulting
+    // output_supports_sparse so temporarily disconnecting an external ExFAT drive
+    // never orphans an in-progress recovery workspace.
+    if let Some(base) = staging_base {
+        if let Some((existing_staged, guard)) =
+            find_existing_off_volume_sparse_staging_workspace_pinned(
+                base,
+                output_root,
+                task_id,
+                item_id,
+            )
+        {
+            return Ok((existing_staged, Some(guard)));
+        }
+    }
+    if output_supports_sparse {
+        return Ok((legacy_root, None));
+    }
+    if let Some(base) = staging_base {
+        let (path, guard) =
+            ensure_and_pin_staging_workspace_path(base, output_root, task_id, item_id)?;
+        return Ok((path, Some(guard)));
+    }
+    Ok((legacy_root, None))
+}
+
+#[cfg(test)]
+fn try_select_nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+    output_supports_sparse: bool,
+    staging_base: Option<&std::path::Path>,
+) -> Result<PathBuf, Hdf5RangeTransferError> {
+    try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+        output_root,
+        task_id,
+        item_id,
+        output_supports_sparse,
+        staging_base,
+    )
+    .map(|(path, _)| path)
+}
+
+#[cfg(test)]
+fn select_nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+    output_supports_sparse: bool,
+    staging_base: Option<&std::path::Path>,
+) -> PathBuf {
+    try_select_nisar_subset_v2_recovery_workspace_root_for(
+        output_root,
+        task_id,
+        item_id,
+        output_supports_sparse,
+        staging_base,
+    )
+    .unwrap_or_else(|_| {
+        legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id)
+    })
+}
+
+fn try_nisar_subset_v2_recovery_workspace_root_pinned_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Result<(PathBuf, Option<PinnedStagingParentGuard>), Hdf5RangeTransferError> {
+    let legacy_root =
+        legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
+    if std::fs::symlink_metadata(&legacy_root).is_ok() {
+        return Ok((legacy_root, None));
+    }
+    let staging_base = default_sparse_recovery_staging_base();
+    if let Some(base) = staging_base.as_deref() {
+        if let Some((existing_staged, guard)) =
+            find_existing_off_volume_sparse_staging_workspace_pinned(
+                base,
+                output_root,
+                task_id,
+                item_id,
+            )
+        {
+            return Ok((existing_staged, Some(guard)));
+        }
+    }
+    let output_supports_sparse = directory_supports_sparse_files(output_root);
+    try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+        output_root,
+        task_id,
+        item_id,
+        output_supports_sparse,
+        staging_base.as_deref(),
+    )
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn try_nisar_subset_v2_recovery_workspace_root_pinned(
+    work: &DownloadWork,
+) -> Result<(PathBuf, Option<PinnedStagingParentGuard>), Hdf5RangeTransferError> {
+    try_nisar_subset_v2_recovery_workspace_root_pinned_for(
+        &work.task.output_root,
+        &work.task.task_id,
+        &work.item.item_id,
+    )
+}
+
+pub fn nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
+    try_nisar_subset_v2_recovery_workspace_root_pinned_for(output_root, task_id, item_id)
+        .map(|(path, _)| path)
+        .unwrap_or_else(|_| {
+            legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id)
+        })
+}
+
+pub(crate) fn nisar_subset_v2_off_volume_staging_dir(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<PathBuf> {
+    let workspace_root = nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
+    if workspace_root.starts_with(output_root) {
+        None
+    } else {
+        Some(workspace_root)
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+pub(crate) fn nisar_subset_v2_recovery_workspace_root(work: &DownloadWork) -> PathBuf {
+    nisar_subset_v2_recovery_workspace_root_for(
+        &work.task.output_root,
+        &work.task.task_id,
+        &work.item.item_id,
+    )
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -4562,6 +7250,81 @@ fn nisar_v2_stopped_result(
 }
 
 #[cfg(feature = "nisar-subset-production")]
+struct BhoonidhiBearerAuthHookV2(Arc<crate::BhoonidhiSession>);
+
+#[cfg(feature = "nisar-subset-production")]
+fn classify_bhoonidhi_bearer_error(
+    error: crate::BhoonidhiAuthError,
+) -> crate::nisar_planning_v2::NisarBearerAuthErrorV2 {
+    use crate::nisar_planning_v2::NisarBearerAuthErrorV2 as HookErr;
+    use crate::BhoonidhiAuthError as Auth;
+    match error {
+        Auth::Timeout | Auth::Transport => HookErr::Transient(error.code()),
+        _ => HookErr::Terminal(error.code()),
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+impl crate::nisar_planning_v2::NisarBearerAuthHookV2 for BhoonidhiBearerAuthHookV2 {
+    fn current_bearer(
+        &self,
+        control: &WorkerControl,
+    ) -> Result<
+        Option<(crate::http_transfer::SecretString, u64)>,
+        crate::nisar_planning_v2::NisarBearerAuthErrorV2,
+    > {
+        if control.is_cancelled() || control.is_paused() {
+            return Err(crate::nisar_planning_v2::NisarBearerAuthErrorV2::Terminal(
+                "EXECUTION_STOPPED",
+            ));
+        }
+        let token = match self.0.access_token() {
+            Ok(token) => token,
+            Err(crate::BhoonidhiAuthError::Timeout) => {
+                self.0
+                    .refresh_if_expired()
+                    .map_err(classify_bhoonidhi_bearer_error)?;
+                self.0
+                    .access_token()
+                    .map_err(classify_bhoonidhi_bearer_error)?
+            }
+            Err(error) => return Err(classify_bhoonidhi_bearer_error(error)),
+        };
+        Ok(Some((
+            crate::http_transfer::SecretString::new(token.as_str().to_owned()),
+            token.generation(),
+        )))
+    }
+
+    fn refresh_after_rejection(
+        &self,
+        failed_generation: u64,
+        control: &WorkerControl,
+    ) -> Result<
+        (crate::http_transfer::SecretString, u64),
+        crate::nisar_planning_v2::NisarBearerAuthErrorV2,
+    > {
+        if control.is_cancelled() || control.is_paused() {
+            return Err(crate::nisar_planning_v2::NisarBearerAuthErrorV2::Terminal(
+                "EXECUTION_STOPPED",
+            ));
+        }
+        let _outcome = self
+            .0
+            .refresh_after_rejection(failed_generation)
+            .map_err(classify_bhoonidhi_bearer_error)?;
+        let token = self
+            .0
+            .access_token()
+            .map_err(classify_bhoonidhi_bearer_error)?;
+        Ok((
+            crate::http_transfer::SecretString::new(token.as_str().to_owned()),
+            token.generation(),
+        ))
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
 fn nisar_v2_planning_failure(
     work: &DownloadWork,
     destination: PathBuf,
@@ -4584,7 +7347,7 @@ fn nisar_v2_planning_failure(
 /// enhancement D1c: the preflight; D1d: metadata prefix, metadata discovery and
 /// additional geolocation, each retried up to three times).
 #[cfg(feature = "nisar-subset-production")]
-fn nisar_v2_planning_failure_after(
+pub(crate) fn nisar_v2_planning_failure_after(
     work: &DownloadWork,
     destination: PathBuf,
     error: crate::NisarSubsetPlanningErrorV2,
@@ -4636,6 +7399,8 @@ fn nisar_v2_planning_failure_after(
         }
         crate::NisarSubsetPlanningErrorV2::RecoveryInvalid => "NISAR_SUBSET_V2_RECOVERY_INVALID",
         crate::NisarSubsetPlanningErrorV2::BootstrapFailed => "NISAR_SUBSET_V2_BOOTSTRAP_FAILED",
+        crate::NisarSubsetPlanningErrorV2::BootstrapAuthRejected => "NISAR_SUBSET_V2_AUTH_FAILED",
+        crate::NisarSubsetPlanningErrorV2::BootstrapForbidden => "NISAR_SUBSET_V2_ACCESS_FORBIDDEN",
         crate::NisarSubsetPlanningErrorV2::BootstrapSourceUnavailable => {
             "NISAR_SUBSET_V2_SOURCE_UNAVAILABLE"
         }
@@ -4692,9 +7457,18 @@ fn nisar_v2_planning_failure_after(
         crate::NisarSubsetPlanningErrorV2::OutputDiskSpaceInsufficient { .. } => {
             "NISAR_SUBSET_V2_WRITER_DISK_SPACE_INSUFFICIENT"
         }
+        crate::NisarSubsetPlanningErrorV2::StagingDiskSpaceInsufficient { .. } => {
+            "NISAR_SUBSET_V2_STAGING_DISK_SPACE_INSUFFICIENT"
+        }
         crate::NisarSubsetPlanningErrorV2::ExecutionStopped => unreachable!(),
     };
     let mut reason = error.to_string();
+    if let Some(diagnostic) = crate::take_last_nisar_v2_planning_diagnostic() {
+        // The planning diagnostic is built from allowlisted fields; filter and
+        // truncate again so no URL, path or token can reach persistence.
+        let sanitized = crate::nisar_diagnostic_text::sanitize_persisted_diagnostic(&diagnostic);
+        reason.push_str(&format!(" ({sanitized})"));
+    }
     if let Some((observation, diagnostic)) = observation
         .and_then(|observation| {
             observation
@@ -4742,10 +7516,15 @@ fn nisar_v2_planning_failure_after(
         }
         // The retried planning Ranges name their real attempts (D1c: the
         // preflight; D1d: metadata prefix, metadata discovery and additional
-        // geolocation): every observed failure of the same stage and Range.
+        // geolocation; planning_revalidation retries): every observed failure
+        // of the same stage and Range.
         if matches!(
             observation.stage.as_str(),
-            "preflight" | "metadata_prefix" | "metadata_discovery" | "additional_geolocation"
+            "preflight"
+                | "metadata_prefix"
+                | "metadata_discovery"
+                | "additional_geolocation"
+                | "planning_revalidation"
         ) {
             let attempts = observations
                 .iter()
@@ -4763,6 +7542,48 @@ fn nisar_v2_planning_failure_after(
             reason.push_str(" source=tls_certificate");
         }
         reason.push(']');
+    } else if let Some(observation) = observation.filter(|observation| {
+        observation.failure_code == code
+            && observation.http_status.is_some()
+            && matches!(
+                observation.stage.as_str(),
+                "preflight"
+                    | "metadata_prefix"
+                    | "metadata_discovery"
+                    | "additional_geolocation"
+                    | "planning_revalidation"
+            )
+    }) {
+        let http_status = observation
+            .http_status
+            .map_or_else(|| "none".to_owned(), |value| value.to_string());
+        let response_body_bytes = observation
+            .response_body_bytes
+            .map_or_else(|| "none".to_owned(), |value| value.to_string());
+        reason.push_str(&format!(
+            " [stage={} http_status={} request_count={} response_body_bytes={} range_start={} range_end_exclusive={}]",
+            observation.stage,
+            http_status,
+            observation.request_count,
+            response_body_bytes,
+            observation.start,
+            observation.end_exclusive,
+        ));
+    }
+    // Fallback disclosure for the owner: when remote Range planning genuinely
+    // fails, the structured error names the full-scene archive size that was
+    // NOT downloaded, so no silent fallback to a complete-archive download
+    // can ever be mistaken for a subset download.
+    if let Some(full_scene_bytes) = work
+        .item
+        .asset_access
+        .as_ref()
+        .and_then(|asset| asset.expected_size_bytes)
+    {
+        reason.push_str(&format!(
+            " [fallback_disclosure full_scene_bytes={} 未下载；如需完整档案下载须用户显式确认]",
+            full_scene_bytes
+        ));
     }
     failure_result(work, destination, code, &reason, retryable)
 }
@@ -4773,6 +7594,15 @@ fn nisar_science_parallel_range_workers(provider_id: &str) -> usize {
         1
     } else {
         4
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn nisar_science_coalesce_max_span_bytes(provider_id: &str) -> u64 {
+    if provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID {
+        crate::nisar_science_transfer_v2::NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2
+    } else {
+        crate::nisar_science_transfer_v2::NISAR_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2
     }
 }
 
@@ -4983,6 +7813,7 @@ fn nisar_v2_science_execution_failure(
             error,
             ScienceError::AuthRefreshFailed | ScienceError::AuthRefreshTransient
         );
+    let auth_cause = auth_cause.or(diagnostic.transport_cause);
     let local_limit = auth && is_local_refresh_limit(auth_cause);
     let tail = if auth {
         format!(
@@ -5028,6 +7859,8 @@ fn nisar_v2_science_execution_failure(
         == Some(crate::http_transfer::ExactRangeTransportCause::TlsCertificate.as_str())
     {
         crate::http_transfer::TLS_CERTIFICATE_FAILURE_ZH.to_owned()
+    } else if diagnostic.transport_cause == Some("stream_stalled") {
+        "下载数据流长时间无响应（连接停滞），已保留断点".to_owned()
     } else if diagnostic.transport_cause.is_some() {
         "连接失败或超时".to_owned()
     } else if error == ScienceError::ScienceTransferIncomplete {
@@ -5810,6 +8643,58 @@ mod tests {
     /// total, so it never becomes a persisted total; it is published once.
     #[cfg(feature = "nisar-subset-production")]
     #[test]
+    fn nisar_subset_transfer_progress_reporter_emits_at_256k_and_500ms_heartbeat_with_ewma_speed() {
+        let updates = std::cell::RefCell::new(Vec::new());
+        let mut sink = |update| updates.borrow_mut().push(update);
+        {
+            let mut reporter = super::NisarSubsetTransferProgressReporter::new(
+                "task-ewma",
+                "item-ewma",
+                &mut sink,
+            );
+            assert_eq!(super::NISAR_SUBSET_PROGRESS_EMIT_BYTES, 256 * 1024);
+            // Sub-256 KiB chunk stays buffered until the 500ms heartbeat expires.
+            reporter.observe(64 * 1024);
+            assert_eq!(updates.borrow().len(), 0);
+            reporter.last_published_at =
+                std::time::Instant::now() - std::time::Duration::from_millis(550);
+            reporter.observe(1);
+            assert_eq!(updates.borrow().len(), 1);
+            assert_eq!(updates.borrow()[0].bytes_completed, 64 * 1024 + 1);
+            assert!(updates.borrow()[0].bytes_per_second > 0.0);
+
+            // Reaching 256 KiB immediately emits and smooths the speed with EWMA.
+            reporter.observe(256 * 1024);
+            assert_eq!(updates.borrow().len(), 2);
+            assert!(updates.borrow()[1].bytes_per_second > 0.0);
+
+            // Stall resets smoothed speed to 0.0 cleanly.
+            reporter.observe_science(
+                crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Stalled,
+            );
+            assert_eq!(updates.borrow().len(), 3);
+            assert_eq!(updates.borrow()[2].bytes_per_second, 0.0);
+
+            // Fast sub-50ms 256 KiB emit must not cap speed to ~5 MiB/s or reset rate window prematurely.
+            let before_fast = std::time::Instant::now() - std::time::Duration::from_millis(5);
+            reporter.last_rate_sample_at = before_fast;
+            reporter.last_rate_sample_bytes = reporter.observed_bytes;
+            reporter.smoothed_bps = None;
+            reporter.observe(256 * 1024);
+            assert_eq!(updates.borrow().len(), 4);
+            assert!(
+                updates.borrow()[3].bytes_per_second > 20.0 * 1024.0 * 1024.0,
+                "expected high-speed sub-50ms emission to exceed 20 MiB/s, got {}",
+                updates.borrow()[3].bytes_per_second
+            );
+            // Rate window must remain open until >= 250ms has elapsed.
+            assert_eq!(reporter.last_rate_sample_at, before_fast);
+            assert!(reporter.smoothed_bps.is_none());
+        }
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
     fn nisar_subset_transfer_progress_reporter_marks_the_writer_boundary() {
         for observed in [0, 7] {
             let mut updates = Vec::new();
@@ -6052,12 +8937,12 @@ mod tests {
         for (error, code, retryable, sizes) in [
             (
                 crate::NisarSubsetPlanningErrorV2::OutputLimitExceeded {
-                    required: 3_000_000_000,
-                    limit: 2_147_483_648,
+                    required: 18 * 1024 * 1024 * 1024,
+                    limit: crate::nisar_subset_stream_v2::V2_OUTPUT_LOGICAL_LIMIT_BYTES,
                 },
                 "NISAR_SUBSET_V2_WRITER_CAPTURE_LIMIT",
                 false,
-                "required=3000000000 limit=2147483648]",
+                "required=19327352832 limit=17179869184]",
             ),
             (
                 crate::NisarSubsetPlanningErrorV2::OutputDiskSpaceInsufficient {
@@ -7347,9 +10232,16 @@ mod tests {
         )
         .expect("both independently routed sessions should share one worker");
         assert!(worker.shares_bhoonidhi_session(&bhoonidhi));
-        assert_eq!(worker.resolver_runtime.network_policy(), direct);
         assert_eq!(
-            worker.resolver_runtime.bhoonidhi_network_policy(),
+            worker.resolver_runtime.read().unwrap().network_policy(),
+            direct
+        );
+        assert_eq!(
+            worker
+                .resolver_runtime
+                .read()
+                .unwrap()
+                .bhoonidhi_network_policy(),
             Some(system)
         );
         assert_eq!(
@@ -7561,6 +10453,59 @@ mod tests {
     }
 
     #[test]
+    fn live_policy_update_waits_for_active_resolver_read_then_applies() {
+        let worker = ProductionDownloadWorker::new(TransferOptions::default()).unwrap();
+        let manual =
+            ProviderNetworkPolicy::manual(insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap());
+        let active_read = worker.resolver_runtime.read().unwrap();
+        worker.set_network_policy(manual.route());
+        drop(active_read);
+        assert_eq!(worker.resolver_runtime_for_use().network_policy(), manual);
+    }
+
+    #[test]
+    fn bhoonidhi_manual_to_direct_keeps_the_system_route_live() {
+        let system = ProviderNetworkPolicy::system();
+        let cdse = Arc::new(CdseNetworkFoundation::new(system).oauth_session().unwrap());
+        let endpoint = Arc::new(crate::ReqwestBhoonidhiTokenEndpoint::new(system).unwrap());
+        let bhoonidhi = Arc::new(
+            crate::BhoonidhiSession::new(system, endpoint, Arc::new(SystemClock)).unwrap(),
+        );
+        let worker = ProductionDownloadWorker::new_with_cdse_and_bhoonidhi_sessions(
+            TransferOptions::default(),
+            cdse,
+            system,
+            Arc::clone(&bhoonidhi),
+            Duration::from_secs(45),
+            TransferAdmissionController::compatibility(),
+        )
+        .unwrap();
+        let manual = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap(),
+        );
+        worker.set_network_policy(manual);
+        assert_eq!(
+            worker.bhoonidhi_transfer.as_ref().unwrap().proxy_policy(),
+            manual
+        );
+        assert_eq!(bhoonidhi.network_policy().route(), manual);
+        worker.set_network_policy(insar_core::ProxyPolicy::Direct);
+        assert_eq!(
+            worker.bhoonidhi_transfer.as_ref().unwrap().proxy_policy(),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(bhoonidhi.network_policy(), ProviderNetworkPolicy::system());
+        assert_eq!(
+            worker
+                .resolver_runtime
+                .read()
+                .unwrap()
+                .bhoonidhi_network_policy(),
+            Some(ProviderNetworkPolicy::system())
+        );
+    }
+
+    #[test]
     fn cdse_worker_uses_the_selected_route_without_changing_asf_transfer_routing() {
         for policy in [
             ProviderNetworkPolicy::system(),
@@ -7587,7 +10532,10 @@ mod tests {
                     .proxy_policy(),
                 policy.route()
             );
-            assert_eq!(worker.resolver_runtime.network_policy(), policy);
+            assert_eq!(
+                worker.resolver_runtime.read().unwrap().network_policy(),
+                policy
+            );
         }
     }
 
@@ -8259,5 +11207,892 @@ mod tests {
         assert!(bhoonidhi_workers <= crate::BHOONIDHI_MAX_CONCURRENT_DOWNLOADS);
         assert_eq!(bhoonidhi_workers, 1);
         assert_eq!(super::nisar_science_parallel_range_workers("asf.nisar"), 4);
+    }
+
+    #[test]
+    fn non_sparse_output_uses_sparse_staging_root_and_preserves_legacy_workspace() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-non-sparse-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+
+        let sparse_choice = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-1",
+            "item-1",
+            true,
+            Some(&staging_base),
+        );
+        assert!(sparse_choice.starts_with(&output_root));
+        assert_eq!(
+            sparse_choice
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
+            Some(".nisar-subset-v2-recovery")
+        );
+
+        let non_sparse_choice = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-1",
+            "item-1",
+            false,
+            Some(&staging_base),
+        );
+        assert!(non_sparse_choice.starts_with(&staging_base));
+        assert!(!non_sparse_choice.starts_with(&output_root));
+        assert_eq!(
+            non_sparse_choice
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
+            Some(".nisar-subset-v2-recovery")
+        );
+
+        // Existing legacy workspace must always be preserved, even on non-sparse volumes.
+        std::fs::create_dir_all(&sparse_choice).unwrap();
+        let preserved = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-1",
+            "item-1",
+            false,
+            Some(&staging_base),
+        );
+        assert_eq!(preserved, sparse_choice);
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    #[ignore = "requires INSAR_EXFAT_TEST_DIR pointing at a real non-sparse ExFAT volume"]
+    fn real_exfat_output_routes_sparse_staging_and_avoids_zero_fill() {
+        use std::io::{Seek, SeekFrom, Write};
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let exfat_dir = PathBuf::from(
+            std::env::var("INSAR_EXFAT_TEST_DIR").expect("INSAR_EXFAT_TEST_DIR must be set"),
+        );
+        std::fs::create_dir_all(&exfat_dir).unwrap();
+        assert!(
+            !super::directory_supports_sparse_files(&exfat_dir),
+            "ExFAT test dir must be detected as non-sparse"
+        );
+        let ws = super::nisar_subset_v2_recovery_workspace_root_for(
+            &exfat_dir,
+            "item105-sparse-proof-task",
+            "item105-sparse-proof-scene",
+        );
+        assert!(
+            !ws.starts_with(&exfat_dir),
+            "sparse workspace for ExFAT output must stage off-volume: {}",
+            ws.display()
+        );
+        std::fs::create_dir_all(&ws).unwrap();
+        let part = ws.join("ranges.part");
+        let eof_size = 37_404_603_735_u64;
+        let eof_heap_start = 37_403_317_047_u64;
+        let heap_len = (eof_size - eof_heap_start) as usize;
+        let t0 = std::time::Instant::now();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&part)
+                .unwrap();
+            file.set_len(eof_size).unwrap();
+            file.seek(SeekFrom::Start(eof_heap_start)).unwrap();
+            file.write_all(&vec![0x42_u8; heap_len]).unwrap();
+            file.flush().unwrap();
+        }
+        let elapsed = t0.elapsed();
+        let md = std::fs::metadata(&part).unwrap();
+        assert_eq!(md.len(), eof_size);
+        #[cfg(unix)]
+        {
+            let physical_bytes = md.blocks().saturating_mul(512);
+            eprintln!(
+                "EXFAT_SPARSE_PROOF ws={} elapsed_ms={} logical={} physical={}",
+                ws.display(),
+                elapsed.as_millis(),
+                md.len(),
+                physical_bytes
+            );
+            assert!(
+                physical_bytes < 16 * 1024 * 1024,
+                "expected < 16 MiB physical bytes, got {physical_bytes}"
+            );
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "EOF HEAP write into sparse staging must be instant, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+        if let Some(parent) = ws.parent() {
+            let _ = std::fs::remove_dir(parent);
+            if let Some(grandparent) = parent.parent() {
+                let _ = std::fs::remove_dir(grandparent);
+            }
+        }
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn nisar_v2_planning_failure_surfaces_http_status_stage_and_range_without_transport_diagnostic()
+    {
+        let item = burst_worker_item(AssetRole::Primary);
+        let task = burst_worker_task(std::slice::from_ref(&item), std::path::Path::new("output"));
+        let work = DownloadWork { task, item };
+        let obs = crate::nisar_planning_v2::NisarSubsetRangeFailureObservationV2 {
+            stage: "metadata_discovery".to_owned(),
+            start: 37_403_317_047,
+            end_exclusive: 37_404_603_735,
+            source_size_bytes: 37_404_603_735,
+            disposition: "sent_response_rejected",
+            request_count: 1,
+            http_status: Some(401),
+            response_body_bytes: None,
+            transport_diagnostic: None,
+            validator_sha256: None,
+            failure_code: "NISAR_SUBSET_V2_AUTH_FAILED",
+            redirect_occurred: false,
+            redirect_hop_index: None,
+            redirect_source_host_class: None,
+            redirect_destination_host_class: None,
+            redirect_source_path_class: None,
+            redirect_destination_path_class: None,
+            redirect_same_origin: None,
+            redirect_scheme_transition: None,
+            redirect_policy_result: None,
+            redirect_rejection_reason: None,
+        };
+        let result = super::nisar_v2_planning_failure_after(
+            &work,
+            std::path::PathBuf::from("/tmp/out"),
+            crate::NisarSubsetPlanningErrorV2::BootstrapAuthRejected,
+            &[obs],
+            &WorkerControl::default(),
+        );
+        let failure = result.failure.expect("failure");
+        assert_eq!(failure.code, "NISAR_SUBSET_V2_AUTH_FAILED");
+        assert!(!failure.retryable);
+        assert!(failure.reason_zh.contains("stage=metadata_discovery"));
+        assert!(failure.reason_zh.contains("http_status=401"));
+        assert!(failure.reason_zh.contains("range_start=37403317047"));
+        assert!(failure
+            .reason_zh
+            .contains("range_end_exclusive=37404603735"));
+    }
+
+    #[test]
+    fn existing_off_volume_staged_recovery_is_preserved_even_when_output_reports_sparse() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-staged-preserve-{}-{nanos}",
+            std::process::id()
+        ));
+        let disconnected_output = temp_root.join("disconnected-exfat-drive").join("out");
+        let staging_base = temp_root.join("sparse-cache");
+        std::fs::create_dir_all(&staging_base).unwrap();
+
+        let staged_ws = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &disconnected_output,
+            "task-disconnected",
+            "item-disconnected",
+        );
+        std::fs::create_dir_all(&staged_ws).unwrap();
+
+        // Simulate temporarily disconnected external drive whose existing ancestor
+        // (/Volumes on macOS APFS) reports sparse=true.
+        let resolved_while_disconnected = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &disconnected_output,
+            "task-disconnected",
+            "item-disconnected",
+            true,
+            Some(&staging_base),
+        );
+        assert_eq!(resolved_while_disconnected, staged_ws);
+
+        // Once reconnected, the same staged recovery workspace must still be returned.
+        std::fs::create_dir_all(&disconnected_output).unwrap();
+        let resolved_after_reconnect = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &disconnected_output,
+            "task-disconnected",
+            "item-disconnected",
+            true,
+            Some(&staging_base),
+        );
+        assert_eq!(resolved_after_reconnect, staged_ws);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_probe_rejects_symlinked_directory_and_leaves_no_probe_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-sparse-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        let real_dir = temp_root.join("real");
+        let symlink_dir = temp_root.join("symlink");
+        let output_dir = temp_root.join("non-sparse-out");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&output_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
+
+        assert_eq!(
+            super::unix_probe_directory_supports_sparse(&symlink_dir),
+            None
+        );
+        assert_eq!(
+            super::directory_supports_sparse_files_strict(&symlink_dir),
+            None
+        );
+        assert_eq!(std::fs::read_dir(&real_dir).unwrap().count(), 0);
+
+        let selected = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_dir,
+            "task-sym",
+            "item-sym",
+            false,
+            Some(&symlink_dir),
+        );
+        assert!(
+            selected.starts_with(&output_dir),
+            "symlinked staging_base must be refused, got {}",
+            selected.display()
+        );
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn cleanup_off_volume_sparse_staging_removes_only_dedicated_staging_tree() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-staging-cleanup-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+
+        let staged_a = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &output_root,
+            "task-clean",
+            "item-a",
+        );
+        let legacy_a = super::legacy_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-clean",
+            "item-a",
+        );
+        let ws_a = crate::Hdf5RangeWorkspaceV1::new(staged_a.clone()).unwrap();
+        std::fs::write(ws_a.part_path(), b"partial").unwrap();
+        // Missing lock file must safely skip cleanup without deleting anything.
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &staged_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(staged_a.exists());
+        assert!(ws_a.part_path().exists());
+        // Create the workspace lock file (as production transfer does) and hold it: must skip.
+        let lock_a = ws_a.acquire_lock().unwrap();
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &staged_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(staged_a.exists());
+        assert!(ws_a.part_path().exists());
+        drop(lock_a);
+        drop(ws_a);
+        let ws_legacy = crate::Hdf5RangeWorkspaceV1::new(legacy_a.clone()).unwrap();
+        std::fs::write(ws_legacy.part_path(), b"keep-on-volume").unwrap();
+        drop(ws_legacy);
+
+        // On-volume legacy workspace must never be deleted by off-volume staging cleanup.
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &legacy_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(legacy_a.exists());
+
+        // Off-volume staged workspace and its now-empty output_key parent are reclaimed.
+        assert!(super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &staged_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(!staged_a.exists());
+        assert!(!staged_a.parent().unwrap().exists());
+        assert!(!staged_a.parent().unwrap().parent().unwrap().exists());
+        assert!(legacy_a.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn sparse_resume_remaining_bytes_ignores_logical_len_and_caps_at_physical() {
+        let planned = 100 * 1024 * 1024_u64;
+        // Fresh sparse file: logical len may be 37.4 GiB while physical is 0 and verified is 0.
+        assert_eq!(
+            super::remaining_staging_transfer_bytes(planned, 0, Some(0)),
+            planned
+        );
+        // Non-Unix (Windows NTFS sparse) returns None for physical bytes: must trust only verified.
+        assert_eq!(
+            super::remaining_staging_transfer_bytes(planned, 20 * 1024 * 1024, None),
+            80 * 1024 * 1024
+        );
+        // Verified > physical (e.g. truncated part file) caps credited bytes at physical.
+        assert_eq!(
+            super::remaining_staging_transfer_bytes(
+                planned,
+                40 * 1024 * 1024,
+                Some(10 * 1024 * 1024)
+            ),
+            90 * 1024 * 1024
+        );
+        // Real sparse file whose logical length exceeds planned bytes must still report full remaining.
+        #[cfg(unix)]
+        {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "eostage-sparse-remaining-{}-{nanos}.part",
+                std::process::id()
+            ));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+            drop(file);
+            assert!(std::fs::metadata(&path).unwrap().len() > planned);
+            let remaining = super::remaining_staging_transfer_bytes(
+                planned,
+                0,
+                super::part_file_physical_bytes(&path),
+            );
+            assert_eq!(remaining, planned);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_output_key_dir_is_refused_by_probe_discovery_and_cleanup() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-symlink-output-key-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        let outside_target = temp_root.join("outside-target");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+        let expected_ws = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &output_root,
+            "task-sym-key",
+            "item-sym-key",
+        );
+        let item_hash = expected_ws.file_name().unwrap();
+        let output_key_dir = expected_ws.parent().unwrap().parent().unwrap();
+        let target_ws = outside_target
+            .join(".nisar-subset-v2-recovery")
+            .join(item_hash);
+        let ws = crate::Hdf5RangeWorkspaceV1::new(target_ws.clone()).unwrap();
+        std::fs::write(ws.part_path(), b"do-not-delete").unwrap();
+        drop(ws);
+        // Replace `output_key_dir` with a symlink pointing outside `staging_base`.
+        std::os::unix::fs::symlink(&outside_target, output_key_dir).unwrap();
+
+        assert_eq!(
+            super::find_existing_off_volume_sparse_staging_workspace(
+                &staging_base,
+                &output_root,
+                "task-sym-key",
+                "item-sym-key",
+            ),
+            None
+        );
+        assert_eq!(
+            super::directory_supports_sparse_files_strict_under_base(&staging_base, &expected_ws),
+            None
+        );
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &expected_ws,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(target_ws.join("ranges.part").exists());
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn windows_verbatim_and_raw_drive_paths_normalize_to_identical_offline_key() {
+        let base = std::path::Path::new("/tmp/cache");
+        let a = super::sparse_staging_workspace_root_for_path(
+            base,
+            std::path::Path::new(r"\\?\D:\Out\"),
+            "task-win",
+            "item-win",
+        );
+        let b = super::sparse_staging_workspace_root_for_path(
+            base,
+            std::path::Path::new("d:/Out"),
+            "task-win",
+            "item-win",
+        );
+        let c = super::sparse_staging_workspace_root_for_path(
+            base,
+            std::path::Path::new(r"D:\Out"),
+            "task-win",
+            "item-win",
+        );
+        let d = super::sparse_staging_workspace_root_for_path(
+            base,
+            std::path::Path::new(r"\\?\d:/Out//"),
+            "task-win",
+            "item-win",
+        );
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(c, d);
+        assert_eq!(
+            super::normalize_sparse_output_root_key_input(std::path::Path::new(
+                r"\\?\UNC\Server\Share\Out\"
+            )),
+            super::normalize_sparse_output_root_key_input(std::path::Path::new(
+                "//Server/Share/Out"
+            ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn production_cache_selection_rejects_symlinked_output_key_and_cleanup_is_descriptor_relative()
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-prod-chain-pin-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        let outside_target = temp_root.join("outside-target");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+        std::fs::create_dir_all(&outside_target).unwrap();
+
+        let expected_ws = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &output_root,
+            "task-r3",
+            "item-r3",
+        );
+        let output_key_dir = expected_ws.parent().unwrap().parent().unwrap();
+        std::os::unix::fs::symlink(&outside_target, output_key_dir).unwrap();
+
+        // Production cache selector must fail closed (Err(WorkspaceInvalid)) on symlinked output_key.
+        assert_eq!(
+            super::try_select_nisar_subset_v2_recovery_workspace_root_for(
+                &output_root,
+                "task-r3",
+                "item-r3",
+                false,
+                Some(&staging_base),
+            ),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        );
+
+        // Replace symlink with real dir + nested subdir + internal symlink pointing outside;
+        // descriptor-relative cleanup must delete the workspace & symlink itself without touching outside_target.
+        std::fs::remove_file(output_key_dir).unwrap();
+        let outside_secret = outside_target.join("must-survive.txt");
+        std::fs::write(&outside_secret, b"keep").unwrap();
+        let ws = crate::Hdf5RangeWorkspaceV1::new(expected_ws.clone()).unwrap();
+        let lock = ws.acquire_lock().unwrap();
+        std::fs::create_dir_all(expected_ws.join("nested")).unwrap();
+        std::fs::write(expected_ws.join("nested").join("chunk.bin"), b"data").unwrap();
+        std::os::unix::fs::symlink(&outside_secret, expected_ws.join("escape-link")).unwrap();
+        drop(lock);
+        drop(ws);
+
+        assert!(super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &expected_ws,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(!expected_ws.exists());
+        assert!(!output_key_dir.exists());
+        assert!(outside_secret.exists());
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_staging_handoff_rejects_intermediate_swap_before_workspace_open() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-handoff-swap-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        let moved_dir = temp_root.join("moved-original");
+        let replacement_dir = temp_root.join("replacement");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+        std::fs::create_dir_all(&replacement_dir).unwrap();
+
+        let (ws_path, guard) =
+            super::try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+                &output_root,
+                "task-swap",
+                "item-swap",
+                false,
+                Some(&staging_base),
+            )
+            .unwrap();
+        let guard = guard.expect("staging guard must be retained");
+        let initial_ws = super::open_and_verify_pinned_staging_workspace(&guard, &ws_path, false)
+            .expect("matching pinned handoff must succeed");
+        drop(initial_ws);
+
+        // Re-pin the existing staged workspace as resume does.
+        let (resumed_path, resumed_guard) =
+            super::find_existing_off_volume_sparse_staging_workspace_pinned(
+                &staging_base,
+                &output_root,
+                "task-swap",
+                "item-swap",
+            )
+            .expect("existing staged workspace must return pinned guard");
+        assert_eq!(resumed_path, ws_path);
+        assert!(resumed_guard.workspace_fd.is_some());
+
+        // Simulate an intermediate swap: move real directory aside and substitute a symlink.
+        std::fs::rename(&ws_path, &moved_dir).unwrap();
+        std::os::unix::fs::symlink(&replacement_dir, &ws_path).unwrap();
+        assert!(matches!(
+            super::open_and_verify_pinned_staging_workspace(&resumed_guard, &ws_path, false),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        ));
+        assert!(matches!(
+            super::open_and_verify_pinned_staging_workspace(&resumed_guard, &ws_path, true),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        ));
+
+        // Even replacing with a real directory having a different (dev, ino) must fail closed.
+        std::fs::remove_file(&ws_path).unwrap();
+        std::fs::create_dir(&ws_path).unwrap();
+        assert!(matches!(
+            super::open_and_verify_pinned_staging_workspace(&resumed_guard, &ws_path, true),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    fn build_burst_prewarm_work_for_test(task_id: &str, item_id: &str, href: &str) -> DownloadWork {
+        let item = insar_core::SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: format!("{item_id}.tiff"),
+            acquisition_datetime: Some("2020-06-04T02:23:12Z".to_owned()),
+            footprint_geojson: None,
+            metadata: serde_json::json!({
+                "dataset": "SLC-BURST",
+                "official_href": href,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            payload: serde_json::json!({
+                "burst_asset": true,
+                "asset_role": "primary",
+                "download_url": href,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            asset_access: None,
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.sentinel-1.burst.asset.v1".to_owned(),
+                collection_profile_id: None,
+            }),
+        };
+        let mut task = burst_worker_task(std::slice::from_ref(&item), &std::env::temp_dir());
+        task.task_id = task_id.to_owned();
+        DownloadWork { task, item }
+    }
+
+    #[test]
+    fn burst_prewarm_worker_guard_reclaims_inflight_workers_and_urls_on_panic_and_cancels_task_token(
+    ) {
+        let worker =
+            ProductionDownloadWorker::new(TransferOptions::default()).expect("production worker");
+        {
+            let mut guard = worker.burst_prewarm.state.lock().unwrap();
+            guard.pacing = Duration::from_millis(1);
+            guard.allow_loopback_for_test = true;
+            guard.test_panic_on_url_substring = Some("item-1.tiff".to_owned());
+        }
+        let url_a = format!("http://{}/item-1.tiff", "127.0.0.1:9");
+        let url_b = format!("http://{}/item-2.tiff", "127.0.0.1:9");
+        let queue = vec![
+            build_burst_prewarm_work_for_test("task-panic", "item-1", &url_a),
+            build_burst_prewarm_work_for_test("task-panic", "item-2", &url_b),
+        ];
+        worker.dispatch_burst_lookahead("task-panic", &queue);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (workers, inflight_len, seen_len) = {
+                let guard = worker
+                    .burst_prewarm
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.inflight_workers,
+                    guard.inflight_urls.len(),
+                    guard.seen_urls.len(),
+                )
+            };
+            if workers == 0 && inflight_len == 0 {
+                assert_eq!(seen_len, 0);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "panicked prewarm worker leaked inflight_workers={workers} or inflight_urls={inflight_len}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(worker
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .task_tokens
+            .contains_key("task-panic"));
+        worker.cancel_task_lookahead("task-panic");
+        assert!(!worker
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .task_tokens
+            .contains_key("task-panic"));
+    }
+
+    #[test]
+    fn burst_prewarm_coordinator_basic_auth_and_urs_302_do_not_pollute_seen_urls_or_already_warm() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let redirect_to_urs = Arc::new(AtomicBool::new(true));
+        let burst_hits = Arc::new(AtomicUsize::new(0));
+        let saw_cookie = Arc::new(AtomicBool::new(false));
+        let leaked_basic = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let redirect_srv = Arc::clone(&redirect_to_urs);
+        let hits_srv = Arc::clone(&burst_hits);
+        let cookie_srv = Arc::clone(&saw_cookie);
+        let leaked_srv = Arc::clone(&leaked_basic);
+        let stop_srv = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream);
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    lines.push(line);
+                }
+                if lines.is_empty() {
+                    continue;
+                }
+                let req_line = &lines[0];
+                let mut out = reader.into_inner();
+                if req_line.starts_with("POST /token ") {
+                    let body = br#"{"access_token":"fixture-edl-token"}"#;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = out.write_all(hdr.as_bytes());
+                    let _ = out.write_all(body);
+                } else if req_line.starts_with("GET /authorize ") {
+                    let _ = out.write_all(
+                        b"HTTP/1.1 200 OK\r\nSet-Cookie: asf-urs=fixture-session; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if req_line.starts_with("GET /burst-item.tiff ") {
+                    for h in &lines[1..] {
+                        let lower = h.to_ascii_lowercase();
+                        if lower.contains("cookie: asf-urs=fixture-session") {
+                            cookie_srv.store(true, Ordering::Release);
+                        }
+                        if lower.starts_with("authorization: basic") {
+                            leaked_srv.store(true, Ordering::Release);
+                        }
+                    }
+                    hits_srv.fetch_add(1, Ordering::AcqRel);
+                    if redirect_srv.load(Ordering::Acquire) {
+                        let _ = out.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: https://urs.earthdata.nasa.gov/oauth/authorize?splash=false&client_id=BO_n7nTIlMljdvU6kRRB3g&response_type=code&redirect_uri=https://auth.asf.alaska.edu/login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let _ = out.write_all(
+                            b"HTTP/1.1 202 Accepted\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                let _ = out.flush();
+            }
+        });
+
+        let worker = ProductionDownloadWorker::new(TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::from_millis(10),
+            timeout: Duration::from_secs(3),
+            chunk_size: 64 * 1024,
+            max_accepted_polls: 2,
+            accepted_poll_timeout: Duration::from_secs(2),
+        })
+        .expect("production worker");
+        let endpoints = crate::BurstAuthEndpoints::new(
+            format!("http://{addr}/token"),
+            format!("http://{addr}/authorize"),
+            format!("http://{addr}/"),
+        )
+        .expect("endpoints");
+        {
+            let mut guard = worker.burst_prewarm.state.lock().unwrap();
+            guard.pacing = Duration::from_millis(2);
+            guard.allow_loopback_for_test = true;
+            guard.test_burst_endpoints = Some(endpoints);
+            guard.test_auth_factory = Some(Arc::new(|| {
+                Some(TransferAuth::basic("fixture-user", "fixture-pass").unwrap())
+            }));
+        }
+
+        let item_url = format!("http://{addr}/burst-item.tiff");
+        let queue = vec![build_burst_prewarm_work_for_test(
+            "task-basic-urs",
+            "item-urs",
+            &item_url,
+        )];
+
+        // Pass 1: 302 -> URS login must NOT mark AlreadyWarm and must NOT insert into seen_urls.
+        worker.dispatch_burst_lookahead("task-basic-urs", &queue);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while burst_hits.load(Ordering::Acquire) < 1
+            || worker.burst_prewarm.state.lock().unwrap().inflight_workers > 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for URS 302 prewarm"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_cookie.load(Ordering::Acquire));
+        assert!(!leaked_basic.load(Ordering::Acquire));
+        {
+            let guard = worker.burst_prewarm.state.lock().unwrap();
+            assert_eq!(guard.stats.already_warm_count, 0);
+            assert_eq!(guard.stats.triggered_count, 0);
+            assert!(
+                !guard.seen_urls.contains(&item_url),
+                "302 -> URS must never pollute seen_urls"
+            );
+        }
+
+        // Pass 2: once session works (202 Accepted), the unpolluted URL is retried and marked warm/triggered.
+        redirect_to_urs.store(false, Ordering::Release);
+        worker.dispatch_burst_lookahead("task-basic-urs", &queue);
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while worker.burst_prewarm_stats().triggered_count < 1 {
+            assert!(
+                Instant::now() < deadline2,
+                "timed out waiting for retry after AuthRequired"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap()
+            .seen_urls
+            .contains(&item_url));
+
+        worker.cancel_task_lookahead("task-basic-urs");
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
     }
 }

@@ -57,14 +57,9 @@ import {
 } from "@/shell/api/agentComposerLogic";
 import { AgentPermissionMenu } from "./AgentPermissionMenu";
 import { AgentModelPicker } from "./AgentModelPicker";
-import {
-  AGENT_MODEL_GLOBAL_SESSION,
-  AGENT_MODEL_SELECTION_STORAGE_KEY,
-  AGENT_MODEL_SELECTION_SYNC_EVENT,
-  getAgentModelSelection,
-} from "./agentModelSelection";
 import { AgentContextHud } from "./AgentContextHud";
-import { resolveActiveModelMeta } from "@/shell/api/channelModels";
+import { parseStoredModelSelection, resolveActiveModelMeta } from "@/shell/api/channelModels";
+import { readSessionModelSelection } from "@/shell/api/agentModelSelectionMemory";
 import {
   getPerformanceAndUsagePrefs,
   subscribePerformanceAndUsagePrefs,
@@ -96,6 +91,20 @@ const COMPOSER_MENTION_DATASETS = [
   { id: "GEBCO-2026", descKey: "agent.composer.mentionDescGebco" },
 ] as const;
 
+function formatGisAttachmentDisplayName(name: string, maxLen = 30): string {
+  const trimmed = name.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const dot = trimmed.lastIndexOf(".");
+  if (dot > 0 && dot < trimmed.length - 1 && trimmed.length - dot <= 10) {
+    const ext = trimmed.slice(dot);
+    const keepStart = Math.max(6, maxLen - ext.length - 1);
+    return `${trimmed.slice(0, keepStart)}…${ext}`;
+  }
+  const keepStart = Math.max(6, Math.floor((maxLen - 1) / 2));
+  const keepEnd = Math.max(4, maxLen - keepStart - 1);
+  return `${trimmed.slice(0, keepStart)}…${trimmed.slice(trimmed.length - keepEnd)}`;
+}
+
 export interface AgentComposerProps {
   compact?: boolean;
   eyebrow?: React.ReactNode;
@@ -116,6 +125,7 @@ export interface AgentComposerProps {
   };
   channels: AgentChannelView[];
   sessionId: string | null;
+  modelStale?: boolean;
   onModelChange?: (selection: AgentModelSelection | null) => void;
   onChannelGoSettings?: () => void;
   onOpenPerfSettings?: () => void;
@@ -139,6 +149,8 @@ export interface AgentComposerProps {
   sessionHasImages?: boolean;
   onAddAttachments?: (files: File[]) => void | Promise<void>;
   onRemoveAttachment?: (id: string) => void;
+  onLoadGisAttachmentToMap?: (att: ComposerAttachment) => void | Promise<void>;
+  nativeDragOver?: boolean;
   attachmentError?: string | null;
   hasWorkbenchHandoff?: boolean;
   manualWorkbenchHandoff?: {
@@ -198,6 +210,7 @@ export function AgentComposer({
   channelReadiness,
   channels,
   sessionId,
+  modelStale = false,
   onModelChange,
   onChannelGoSettings,
   contextRuns = [],
@@ -217,6 +230,8 @@ export function AgentComposer({
   sessionHasImages = false,
   onAddAttachments,
   onRemoveAttachment,
+  onLoadGisAttachmentToMap,
+  nativeDragOver = false,
   attachmentError: controlledAttachmentError = null,
   hasWorkbenchHandoff = false,
   manualWorkbenchHandoff = null,
@@ -243,6 +258,7 @@ export function AgentComposer({
   const [pickerCloseNonce, setPickerCloseNonce] = useState(0);
   const [triedSubmitWithoutModel, setTriedSubmitWithoutModel] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [loadingGisAttachmentId, setLoadingGisAttachmentId] = useState<string | null>(null);
   const [localAttachments, setLocalAttachments] = useState<ComposerAttachment[]>([]);
   const [localAttachmentError, setLocalAttachmentError] = useState<string | null>(null);
   const effectiveAttachments = controlledAttachments ?? localAttachments;
@@ -250,47 +266,41 @@ export function AgentComposer({
   const [hudMode, setHudMode] = useState<ContextHudMode>(
     () => getPerformanceAndUsagePrefs().hudMode
   );
-  const [selectedModel, setSelectedModel] = useState<AgentModelSelection | null>(
-    () => getAgentModelSelection(sessionId) ?? null,
-  );
+  const [selectedModel, setSelectedModel] = useState<AgentModelSelection | null>(() => {
+    try {
+      return typeof window !== "undefined"
+        ? readSessionModelSelection(sessionId)
+        : null;
+    } catch {
+      return null;
+    }
+  });
   useEffect(() => {
-    const syncSelectedModel = (selection: AgentModelSelection | null) => {
-      setSelectedModel((previous) => {
-        if (
-          previous?.channel_id === selection?.channel_id &&
-          previous?.model_id === selection?.model_id &&
-          (previous?.reasoning_level ?? null) === (selection?.reasoning_level ?? null)
-        ) {
-          return previous;
-        }
-        return selection;
-      });
-    };
-    syncSelectedModel(getAgentModelSelection(sessionId) ?? null);
-    const onModelSync = (event: Event) => {
-      const detail = (event as CustomEvent<{
-        sessionKey?: string;
-        selection?: AgentModelSelection | null;
-        updateGlobal?: boolean;
-      }>).detail;
+    setSelectedModel(readSessionModelSelection(sessionId));
+    const onModelSync = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          sessionKey?: string;
+          selection?: AgentModelSelection | null;
+          updateGlobal?: boolean;
+        }>
+      ).detail;
       if (!detail) return;
-      const sessionKey = detail.sessionKey || AGENT_MODEL_GLOBAL_SESSION;
-      if (
-        sessionKey === (sessionId || AGENT_MODEL_GLOBAL_SESSION) ||
-        (!sessionId && detail.updateGlobal !== false)
-      ) {
-        syncSelectedModel(detail.selection ?? null);
+      const syncKey = detail.sessionKey || "__global__";
+      const curKey = sessionId || "__global__";
+      if (syncKey === curKey || (!sessionId && detail.updateGlobal !== false)) {
+        setSelectedModel(detail.selection ?? null);
       }
     };
-    const onStorage = (event: StorageEvent) => {
-      if (!sessionId && event.key === AGENT_MODEL_SELECTION_STORAGE_KEY) {
-        syncSelectedModel(getAgentModelSelection(null) ?? null);
+    const onStorage = (ev: StorageEvent) => {
+      if (!sessionId && ev.key === "eostage.agent.modelSelection") {
+        setSelectedModel(parseStoredModelSelection(ev.newValue));
       }
     };
-    window.addEventListener(AGENT_MODEL_SELECTION_SYNC_EVENT, onModelSync);
+    window.addEventListener("eostage:agent-model-selection-sync", onModelSync);
     window.addEventListener("storage", onStorage);
     return () => {
-      window.removeEventListener(AGENT_MODEL_SELECTION_SYNC_EVENT, onModelSync);
+      window.removeEventListener("eostage:agent-model-selection-sync", onModelSync);
       window.removeEventListener("storage", onStorage);
     };
   }, [sessionId]);
@@ -576,12 +586,13 @@ export function AgentComposer({
   const effectiveBusyLock = busy && !allowSendWhileBusy;
 
   const canSend =
-    canSendComposer({
+    !modelStale &&
+    (canSendComposer({
       text: value,
       channelReady: channelReadiness.ready,
       busy: effectiveBusyLock,
     }) ||
-    (effectiveAttachments.length > 0 && channelReadiness.ready && !effectiveBusyLock);
+      (effectiveAttachments.length > 0 && channelReadiness.ready && !effectiveBusyLock));
 
   const handleAddFiles = useCallback(
     async (files: File[]) => {
@@ -891,9 +902,19 @@ export function AgentComposer({
           data-testid="eo-input-shell-inner"
           className={cn(
             "eo-concentric-inner relative rounded-[13px] border border-[#e4e4e7] bg-white px-3.5 pt-3 pb-2.5 transition-colors dark:border-[#323238] dark:bg-[#1e1e22]",
-            isDragOver && "ring-1 ring-sp-accent border-sp-accent bg-sp-surface-muted/40"
+            (isDragOver || nativeDragOver) && "ring-1 ring-sp-accent border-sp-accent bg-sp-surface-muted/40"
           )}
         >
+          {nativeDragOver && (
+            <div
+              data-testid="composer-native-gis-drop-hint"
+              className="mb-1.5 flex items-center gap-1.5 rounded-[8px] border border-dashed border-sp-accent bg-sp-accent/10 px-2.5 py-1.5 text-xs font-medium text-sp-accent"
+            >
+              <Layers className="h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 truncate">{t("agent.composer.gisRefNativeDropHint")}</span>
+            </div>
+          )}
+
           {effectiveAttachments.length > 0 && (
             <div
               data-testid="composer-attachments-strip"
@@ -942,6 +963,65 @@ export function AgentComposer({
                       <X className="h-2.5 w-2.5" />
                     </button>
                   </div>
+                ) : att.localPath && att.gisKind ? (
+                  <div
+                    key={att.id}
+                    data-testid={`composer-attachment-item-${att.id}`}
+                    data-attachment-kind="gis-ref"
+                    data-gis-kind={att.gisKind}
+                    title={att.localPath}
+                    className="inline-flex max-w-[min(100%,520px)] items-center gap-1.5 rounded-[8px] border border-sp-line bg-sp-surface-muted px-2.5 py-1.5 text-xs text-sp-text"
+                  >
+                    <span className="shrink-0 rounded bg-sp-accent/12 px-1.5 py-0.5 text-xs font-semibold text-sp-accent">
+                      {att.gisKind === "raster"
+                        ? t("agent.composer.gisRefRasterBadge")
+                        : t("agent.composer.gisRefVectorBadge")}
+                    </span>
+                    <span className="shrink-0 max-w-[260px] truncate font-medium" title={att.name}>
+                      {formatGisAttachmentDisplayName(att.name)}
+                    </span>
+                    {att.sizeBytes > 0 && (
+                      <span className="shrink-0 text-xs text-sp-text-muted tabular-nums">
+                        {formatAttachmentSize(att.sizeBytes)}
+                      </span>
+                    )}
+                    {att.gisSummary && (
+                      <span
+                        className="hidden sm:inline min-w-0 max-w-[160px] truncate text-xs text-sp-text-secondary"
+                        title={att.gisSummary}
+                      >
+                        {att.gisSummary}
+                      </span>
+                    )}
+                    {onLoadGisAttachmentToMap && (
+                      <button
+                        type="button"
+                        data-testid={`composer-attachment-load-map-${att.id}`}
+                        disabled={loadingGisAttachmentId === att.id}
+                        aria-label={t("agent.composer.gisRefLoadToMapAria", { name: att.name })}
+                        title={att.mapPreviewReason || t("agent.composer.gisRefLoadToMap")}
+                        onClick={() => {
+                          setLoadingGisAttachmentId(att.id);
+                          void Promise.resolve(onLoadGisAttachmentToMap(att)).finally(() => {
+                            setLoadingGisAttachmentId((prev) => (prev === att.id ? null : prev));
+                          });
+                        }}
+                        className="ml-0.5 inline-flex shrink-0 items-center gap-1 rounded border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary hover:border-sp-accent hover:text-sp-accent disabled:opacity-50 cursor-pointer"
+                      >
+                        <MapPin className="h-3 w-3 shrink-0" />
+                        <span>{t("agent.composer.gisRefLoadToMap")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid={`composer-attachment-remove-${att.id}`}
+                      aria-label={t("agent.composer.removeAttachmentAria", { name: att.name })}
+                      onClick={() => handleRemoveAttachmentItem(att.id)}
+                      className="ml-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
                 ) : (
                   <div
                     key={att.id}
@@ -978,7 +1058,7 @@ export function AgentComposer({
               className="mb-1.5 flex items-center gap-1.5 px-1 text-xs text-sp-text-secondary"
             >
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-sp-status-warning" />
-              <span className="min-w-0 truncate">{effectiveAttachmentError}</span>
+              <span className="min-w-0 truncate" title={effectiveAttachmentError}>{effectiveAttachmentError}</span>
             </div>
           )}
           {(selectedSkills.length > 0 || inlineEntityTokens.length > 0) && (
@@ -1089,6 +1169,30 @@ export function AgentComposer({
             )}
           </div>
 
+          {modelStale && (
+            <div
+              data-testid="composer-model-stale-hint"
+              className="mt-1.5 flex items-center justify-between gap-2 rounded-[7px] border border-sp-line bg-sp-warning-bg/70 px-2.5 py-1 text-xs text-sp-warning-text"
+            >
+              <span className="min-w-0 truncate">
+                {t("agent.composer.modelStaleBanner")}
+              </span>
+              {onChannelGoSettings && (
+                <button
+                  type="button"
+                  data-testid="composer-switch-model-btn"
+                  onClick={() => {
+                    if (typeof window !== "undefined") {
+                      window.dispatchEvent(new window.CustomEvent("eostage:agent-open-model-picker"));
+                    }
+                  }}
+                  className="shrink-0 font-medium text-sp-accent hover:underline cursor-pointer"
+                >
+                  {t("agent.composer.modelStaleSwitch")}
+                </button>
+              )}
+            </div>
+          )}
           {!channelReadiness.ready && (Boolean(cleanText.trim()) || triedSubmitWithoutModel) && (
             <div
               data-testid="composer-model-required-hint"
@@ -1368,30 +1472,40 @@ export function AgentComposer({
                 compact={compact}
               />
 
-              {/* 4. Explicit Pull from Manual Workbench (Entry B — visible ONLY when manual workbench has results) */}
+              {/* 4. Explicit Pull / Toggle from Manual Workbench (Entry B — visible ONLY when manual workbench has results) */}
               {manualWorkbenchHandoff?.hasResults && onPullFromManualWorkbench && (
                 <button
                   type="button"
                   data-testid="btn-pull-workbench-handoff"
                   onClick={onPullFromManualWorkbench}
-                  aria-label={t("agent.liveContext.pullWorkbenchResults")}
+                  aria-pressed={Boolean(hasWorkbenchHandoff)}
+                  aria-label={
+                    hasWorkbenchHandoff
+                      ? t("agent.liveContext.cancelWorkbenchResults")
+                      : t("agent.liveContext.pullWorkbenchResults")
+                  }
                   title={
-                    manualWorkbenchHandoff.selectedCount > 0
-                      ? t("agent.liveContext.pullWorkbenchResultsTooltipSelected", {
-                          name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
-                          count: manualWorkbenchHandoff.totalCount,
-                          selected: manualWorkbenchHandoff.selectedCount,
-                        })
-                      : t("agent.liveContext.pullWorkbenchResultsTooltip", {
+                    hasWorkbenchHandoff
+                      ? t("agent.liveContext.cancelWorkbenchResultsTooltip", {
                           name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
                           count: manualWorkbenchHandoff.totalCount,
                         })
+                      : manualWorkbenchHandoff.selectedCount > 0
+                        ? t("agent.liveContext.pullWorkbenchResultsTooltipSelected", {
+                            name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                            count: manualWorkbenchHandoff.totalCount,
+                            selected: manualWorkbenchHandoff.selectedCount,
+                          })
+                        : t("agent.liveContext.pullWorkbenchResultsTooltip", {
+                            name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                            count: manualWorkbenchHandoff.totalCount,
+                          })
                   }
                   className={cn(
-                    "cds-btn-squish inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-xs font-medium transition-colors cursor-pointer shrink-0 whitespace-nowrap",
+                    "cds-btn-squish inline-flex h-7 items-center gap-1 rounded-[7px] border px-2 text-xs font-medium transition-colors cursor-pointer shrink-0 whitespace-nowrap",
                     hasWorkbenchHandoff
-                      ? "bg-sp-hover text-sp-accent"
-                      : "text-sp-text-secondary hover:bg-[#f4f4f5] hover:text-[#18181b] dark:hover:bg-[#27272a] dark:hover:text-white"
+                      ? "border-sp-accent/30 bg-sp-accent/10 text-sp-accent hover:bg-sp-accent/15"
+                      : "border-transparent text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
                   )}
                 >
                   <Layers className="h-3.5 w-3.5 shrink-0" />

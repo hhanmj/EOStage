@@ -9,6 +9,9 @@ import { ADMIN_BOUNDARY_INDEX, type AdminBoundaryLite } from "@/data/adminBounda
 import asfCapabilitiesFixture from "../../../contracts/v3/asf-capabilities.v1.json" with { type: "json" };
 import resourceRegistryFixture from "../../../contracts/v3/resource-registry.v1.json" with { type: "json" };
 import { formatBridgeErrorValue } from "./bridgeErrorFormat.ts";
+import { LOCALES, t } from "../i18n/index.ts";
+import { MESSAGES } from "../i18n/locales.ts";
+import { canonicalAdministrativeAoiGeometry } from "./administrativeAoiGeometry.ts";
 import { getTransferEnginePrefs } from "./transferEnginePrefs.ts";
 import {
   getDesktopShellBridge,
@@ -25,11 +28,15 @@ import {
   type DesktopSentinel2MapPreviewRequest,
   type DesktopPreviewAssetRequest,
   type DesktopCreateDownloadTaskRequest,
+  type DesktopCreateAsfFullSceneTaskRequest,
+  type DesktopCreateNisarSubsetTaskFromScenesV2Request,
   type DesktopCreateTaskFromWorkbenchRequest,
   type DesktopAppendTaskFromWorkbenchRequest,
   type DesktopAppendTaskFromSourceBatchRequest,
   type DesktopBurstAppendAssetTaskRequest,
   type DesktopBurstCreateAssetTaskRequest,
+  type DesktopS1BurstSafePlanReport,
+  type DesktopS1BurstSafePlanRequest,
   type DesktopBurstCreateHistoricalAssetTaskRequest,
   type DesktopCreateTaskFromHistoricalSourceBatchRequest,
   type DesktopTaskSourceBatchPageRequest,
@@ -91,6 +98,8 @@ import {
   type DesktopTaskEventPageRequest,
   type DesktopTaskHistoryPageRequest,
   type DesktopOpenTaskOutputRequest,
+  type DesktopExportDownloadTaskManifestCsvRequest,
+  type DesktopExportDownloadTaskManifestCsvResult,
   type DesktopListTaskConflictFilesRequest,
   type DesktopDeleteTaskConflictFilesRequest,
   type DesktopTaskConflictFileListResult,
@@ -364,6 +373,12 @@ export type SceneRow = {
   relative_orbit: number | null;
   path: number | null;
   frame: number | null;
+  /** Native frame/burst identity text when the provider reports a non-numeric id (e.g. OPERA `T040_084321_IW1`). */
+  asf_frame?: string | null;
+  /** Native burst identity (ASF SLC Burst / OPERA burst), when the provider reports it. */
+  full_burst_id?: string | null;
+  burst_id?: string | null;
+  frame_coverage?: string | null;
   orbit_direction: string;
   file_size_remote?: number | null;
   footprint_bbox?: Bbox | null;
@@ -986,6 +1001,8 @@ export type NetworkSettings = {
   ok: true;
   proxy_enabled: boolean;
   proxy_url: string;
+  global_mode?: "direct" | "system" | "manual";
+  source_overrides?: Record<string, "follow_global" | "direct" | "system" | "manual">;
   cache_enabled: boolean;
   cache_dir: string;
   cache_limit_mb: number;
@@ -1031,6 +1048,15 @@ export type AsfSearchParams = {
   max_results?: string | number | null;
 };
 export type SimpleOk = { ok: true; [key: string]: unknown } | ApiError;
+export type LocalFilePreviewResult =
+  | {
+      ok: true;
+      path: string;
+      content: string;
+      truncated: boolean;
+      size_bytes: number;
+    }
+  | ApiError;
 export type PublicPreviewSaveResult =
   | {
       ok: true;
@@ -1116,7 +1142,7 @@ type DesktopCompatApi = {
   get_v3_store_settings?: () => Promise<V3StoreSettingsResult>;
   stage_v3_store_migration?: (targetDirectory: string) => Promise<V3StoreSettingsResult | SimpleOk>;
   pick_open_file: (title?: string, filters?: string[]) => Promise<PickResult>;
-  pick_directory: (title?: string) => Promise<PickResult>;
+  pick_directory: (title?: string, defaultPath?: string) => Promise<PickResult>;
   save_public_preview?: (
     url: string,
     outputDir: string,
@@ -2664,10 +2690,96 @@ export async function loadApplicationTaskEventPage(
   };
 }
 
+export const MAX_SYNTHESIS_EVENT_PAGES = 25;
+
+export interface PaginatedTaskEventsResult {
+  ok: boolean;
+  /** First (newest) page only, keeping activity feed UI bounded. */
+  feedItems: TaskEventProjection[];
+  /** All loaded events across paginated pages for complete synthesis resolution. */
+  allItems: TaskEventProjection[];
+  /** True only when `!has_more` was reached cleanly without stalled cursors or errors. */
+  fullyResolved: boolean;
+}
+
+export async function loadPaginatedTaskEvents(options: {
+  task_id: string;
+  expected_revision: number;
+  page_size?: number;
+  max_pages?: number;
+  isCancelled?: () => boolean;
+}): Promise<PaginatedTaskEventsResult> {
+  const pageSize = Math.min(100, Math.max(1, options.page_size ?? 20));
+  const maxPages = Math.max(1, options.max_pages ?? MAX_SYNTHESIS_EVENT_PAGES);
+  const feedItems: TaskEventProjection[] = [];
+  const allItems: TaskEventProjection[] = [];
+  const seenCursors = new Set<number>();
+  let beforeSequence: number | null = null;
+  let fullyResolved = false;
+  let firstPageOk = false;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const res = await loadApplicationTaskEventPage({
+      task_id: options.task_id,
+      expected_revision: options.expected_revision,
+      before_sequence: beforeSequence,
+      page_size: pageSize,
+    });
+    if (options.isCancelled?.()) {
+      return { ok: false, feedItems, allItems, fullyResolved: false };
+    }
+    if (!res.ok) {
+      fullyResolved = false;
+      break;
+    }
+    if (page === 0) {
+      firstPageOk = true;
+      feedItems.push(...res.items);
+    }
+    allItems.push(...res.items);
+    if (!res.has_more) {
+      fullyResolved = true;
+      break;
+    }
+    const nextCursor =
+      typeof res.next_before_sequence === "number" &&
+      Number.isFinite(res.next_before_sequence)
+        ? res.next_before_sequence
+        : null;
+    if (nextCursor === null || seenCursors.has(nextCursor)) {
+      fullyResolved = false;
+      break;
+    }
+    seenCursors.add(nextCursor);
+    beforeSequence = nextCursor;
+  }
+
+  return {
+    ok: firstPageOk,
+    feedItems,
+    allItems,
+    fullyResolved,
+  };
+}
+
 export async function openApplicationTaskOutput(
   request: DesktopOpenTaskOutputRequest,
 ): Promise<{ ok: true; task_id: string; revision: number } | ApiError> {
   return getDesktopShellBridge().application.openTaskOutput(request);
+}
+
+export async function exportApplicationDownloadTaskManifestCsv(
+  request: DesktopExportDownloadTaskManifestCsvRequest,
+): Promise<DesktopExportDownloadTaskManifestCsvResult | ApiError> {
+  const app = getDesktopShellBridge().application;
+  if (typeof app.exportDownloadTaskManifestCsv !== "function") {
+    return {
+      ok: false,
+      error: "当前桌面宿主不支持任务清单 CSV 导出",
+      code: "V3_APPLICATION_UNAVAILABLE",
+    };
+  }
+  return app.exportDownloadTaskManifestCsv(request);
 }
 
 export async function listApplicationTaskConflictFiles(
@@ -2784,6 +2896,25 @@ export async function createApplicationBurstAssetTask(
   return downloadStatus
     ? { ok: true as const, task_id: request.task_id, download_status: downloadStatus }
     : m1LegacyCommandError(applicationProjectionError());
+}
+
+export async function planApplicationS1BurstSafe(
+  request: DesktopS1BurstSafePlanRequest,
+): Promise<DesktopS1BurstSafePlanReport> {
+  try {
+    const bridge = getDesktopShellBridge().application;
+    if (typeof bridge.planS1BurstSafe === "function") {
+      const result = await bridge.planS1BurstSafe(request);
+      if (result && !("ok" in result && result.ok === false)) {
+        return result as DesktopS1BurstSafePlanReport;
+      }
+    }
+  } catch {
+    // Browser preview and standalone test harnesses without a registered desktop shell bridge
+    // fall back to the deterministic local planner.
+  }
+  const { computeLocalS1BurstSafePlan } = await import("./s1BurstSafePlanFallback");
+  return computeLocalS1BurstSafePlan(request);
 }
 
 export async function appendApplicationBurstAssetTask(
@@ -3197,6 +3328,12 @@ export async function confirmNisarSubsetBatchTaskV2(
   return getDesktopShellBridge().application.confirmNisarSubsetBatchTaskV2(request);
 }
 
+export async function createNisarSubsetTaskFromScenesV2(
+  request: DesktopCreateNisarSubsetTaskFromScenesV2Request,
+) {
+  return getDesktopShellBridge().application.createNisarSubsetTaskFromScenesV2(request);
+}
+
 export async function appendNisarSubsetBatchTaskV2(
   request: DesktopNisarAppendSubsetBatchTaskV2Request,
 ) {
@@ -3251,6 +3388,16 @@ export async function createApplicationDownloadTask(
   return getDesktopShellBridge().application.createDownloadTask(request);
 }
 
+export async function createApplicationAsfFullSceneTask(
+  request: DesktopCreateAsfFullSceneTaskRequest,
+): Promise<import("./generated/v3-contracts.ts").TaskRef> {
+  const create = getDesktopShellBridge().application.createAsfFullSceneTask;
+  if (!create) {
+    throw { code: "V3_APPLICATION_UNAVAILABLE", message_zh: "当前桌面版本不支持 NISAR 完整场景队列下载" };
+  }
+  return create(request);
+}
+
 export async function appendApplicationDownloadTask(
   request: DesktopAppendDownloadTaskRequest,
 ) {
@@ -3291,10 +3438,10 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | ApiErr
     ok: true,
     checked: false,
     update_available: false,
-    current_version: "0.1.0-beta.1",
-    latest_version: "0.1.0-beta.1",
+    current_version: "0.1.3",
+    latest_version: "0.1.3",
     html_url: "https://github.com/hhanmj/EOStage/releases/latest",
-    release_name: "EOStage 0.1.0-beta.1",
+    release_name: "EOStage 0.1.3",
     changelog: "Update checks run only in the packaged desktop app.",
     published_at: "",
     message: "Update checks run only in the packaged desktop app.",
@@ -3728,6 +3875,8 @@ export async function saveNetworkSettings(
     cache_limit_mb: Number.isFinite(Number(settings.cache_limit_mb)) ? Number(settings.cache_limit_mb) : 0,
     tianditu_token: typeof settings.tianditu_token === "string" ? settings.tianditu_token : "",
     asf_ssl_verify: settings.asf_ssl_verify !== false,
+    ...(settings.global_mode ? { global_mode: settings.global_mode } : {}),
+    ...(settings.source_overrides ? { source_overrides: settings.source_overrides } : {}),
   };
   if (isTauriDesktopHost()) {
     const route = getDesktopShellBridge().application.saveNetworkSettings;
@@ -3816,8 +3965,11 @@ export async function pickOpenFiles(
   return getDesktopShellBridge().dialog.pickOpenFiles(title, filters);
 }
 
-export async function pickDirectory(title = ""): Promise<PickResult> {
-  return getDesktopShellBridge().dialog.pickDirectory(title);
+export async function pickDirectory(title = "", defaultPath?: string): Promise<PickResult> {
+  const trimmedDefault = typeof defaultPath === "string" ? defaultPath.trim() : "";
+  return trimmedDefault
+    ? getDesktopShellBridge().dialog.pickDirectory(title, trimmedDefault)
+    : getDesktopShellBridge().dialog.pickDirectory(title);
 }
 
 export async function savePublicPreview(
@@ -3876,6 +4028,61 @@ export async function openPath(path: string): Promise<SimpleOk> {
   if (isTauriDesktopHost()) return tauriLegacyUnavailable("open_path");
   if (hasBridge()) return api().open_path(path);
   return { ok: true, path };
+}
+
+/** Read a bounded, read-only preview of an authorized exported text file. */
+export async function previewLocalFile(path: string): Promise<LocalFilePreviewResult> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.readLocalFilePreview;
+    if (!route) return demProtocolError("read_local_file_preview");
+    const result = await route(trimmed);
+    const record = recordValue(result);
+    if (
+      record?.ok === true &&
+      typeof record.path === "string" &&
+      typeof record.content === "string" &&
+      typeof record.truncated === "boolean" &&
+      typeof record.size_bytes === "number" &&
+      Number.isFinite(record.size_bytes) &&
+      record.size_bytes >= 0
+    ) {
+      return {
+        ok: true,
+        path: record.path,
+        content: record.content,
+        truncated: record.truncated,
+        size_bytes: record.size_bytes,
+      };
+    }
+    return applicationError(result);
+  }
+  return { ok: false, error: "仅桌面端支持预览本机文件", code: "GUI003" };
+}
+
+/** Open an exported local file with the operating system default app. */
+export async function openLocalFile(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.openLocalFile;
+    if (!route) return demProtocolError("open_local_file");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持打开本机文件", code: "GUI003" };
+}
+
+/** Reveal an exported local file in Finder / Explorer. */
+export async function revealLocalFile(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.revealLocalFile;
+    if (!route) return demProtocolError("reveal_local_file");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持在本机文件夹中显示文件", code: "GUI003" };
 }
 
 export async function minimizeNativeWindow(): Promise<SimpleOk> {
@@ -4096,77 +4303,147 @@ async function currentTauriRegionId(): Promise<string | ApiError> {
 }
 
 let mockWorkingAoi: WorkingAoiOk | null = null;
+let workingAoiMutationEpoch = 0;
+let workingAoiMutationQueue: Promise<unknown> = Promise.resolve();
+
+export const AOI_IMPORT_CANCELLED_CODE = "AOI_IMPORT_CANCELLED";
+
+export type WorkingAoiCommitOptions = {
+  shouldCommit?: () => boolean;
+};
+
+export function captureWorkingAoiMutationEpoch(): number {
+  return workingAoiMutationEpoch;
+}
+
+export function advanceWorkingAoiMutationEpoch(): number {
+  workingAoiMutationEpoch += 1;
+  return workingAoiMutationEpoch;
+}
+
+export function isCancelledWorkingAoiResult(value: unknown): boolean {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      (value as { ok?: unknown }).ok === false &&
+      (value as { code?: unknown }).code === AOI_IMPORT_CANCELLED_CODE,
+  );
+}
+
+function cancelledWorkingAoiResult(): ApiError {
+  return {
+    ok: false,
+    code: AOI_IMPORT_CANCELLED_CODE,
+    error: "AOI import superseded",
+  };
+}
+
+function enqueueWorkingAoiMutation<T>(task: () => Promise<T>): Promise<T> {
+  const next = workingAoiMutationQueue.then(task, task);
+  workingAoiMutationQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 export async function setWorkingAoi(
   geometry: Json,
   displayName = "工作范围",
   sourceKind = "manual_polygon",
+  options?: WorkingAoiCommitOptions,
 ): Promise<WorkingAoiResult> {
+  const shouldCommit = options?.shouldCommit;
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledWorkingAoiResult();
+  }
   const bbox = bboxFromGeojson(geometry);
-  if (isTauriDesktopHost()) {
-    const setter = getDesktopShellBridge().application.setWorkingAoi;
-    if (typeof setter !== "function") {
-      return { ok: false, error: "当前桌面 API 未暴露工作 AOI 命令", code: "GUI003" };
+  return enqueueWorkingAoiMutation(async () => {
+    if (shouldCommit && !shouldCommit()) {
+      return cancelledWorkingAoiResult();
     }
-    const request: DesktopSetWorkingAoiRequest = {
+    if (isTauriDesktopHost()) {
+      const setter = getDesktopShellBridge().application.setWorkingAoi;
+      if (typeof setter !== "function") {
+        return { ok: false, error: "当前桌面 API 未暴露工作 AOI 命令", code: "GUI003" };
+      }
+      const request: DesktopSetWorkingAoiRequest = {
+        source_kind: sourceKind,
+        geometry: (recordValue(geometry) ?? {}) as Record<string, unknown>,
+        bbox: [bbox.west, bbox.south, bbox.east, bbox.north],
+        crs: "EPSG:4326",
+        display_name: displayName,
+      };
+      const value: DesktopWorkingAoi | ApiError = await setter(request);
+      if ("ok" in value) {
+        return value;
+      }
+      const working = {
+        ok: true as const,
+        state: "working" as const,
+        source_kind: value.source_kind,
+        geometry: value.geometry,
+        bbox: value.bbox,
+        crs: value.crs,
+        display_name: value.display_name,
+      };
+      if (!shouldCommit || shouldCommit()) {
+        notifyContextChanged();
+      }
+      return working;
+    }
+    if (hasBridge()) {
+      return {
+        ok: false,
+        error: "当前正式桌面路由未提供 working AOI 命令",
+        code: "GUI003",
+      };
+    }
+    mockWorkingAoi = {
+      ok: true,
+      state: "working",
       source_kind: sourceKind,
-      geometry: (recordValue(geometry) ?? {}) as Record<string, unknown>,
+      geometry,
       bbox: [bbox.west, bbox.south, bbox.east, bbox.north],
       crs: "EPSG:4326",
       display_name: displayName,
     };
-    const value: DesktopWorkingAoi | ApiError = await setter(request);
-    if ("ok" in value) {
-      return value;
+    if (!shouldCommit || shouldCommit()) {
+      notifyContextChanged();
     }
-    const working = {
-      ok: true as const,
-      state: "working" as const,
-      source_kind: value.source_kind,
-      geometry: value.geometry,
-      bbox: value.bbox,
-      crs: value.crs,
-      display_name: value.display_name,
-    };
-    notifyContextChanged();
-    return working;
-  }
-  if (hasBridge()) {
-    return {
-      ok: false,
-      error: "当前正式桌面路由未提供 working AOI 命令",
-      code: "GUI003",
-    };
-  }
-  mockWorkingAoi = {
-    ok: true,
-    state: "working",
-    source_kind: sourceKind,
-    geometry,
-    bbox: [bbox.west, bbox.south, bbox.east, bbox.north],
-    crs: "EPSG:4326",
-    display_name: displayName,
-  };
-  notifyContextChanged();
-  return mockWorkingAoi;
+    return mockWorkingAoi;
+  });
 }
 
-export async function clearWorkingAoi(): Promise<{ ok: true } | ApiError> {
-  if (isTauriDesktopHost()) {
-    const clearer = getDesktopShellBridge().application.clearWorkingAoi;
-    if (typeof clearer !== "function") {
-      return { ok: false, error: "当前桌面 API 未暴露工作 AOI 清除命令", code: "GUI003" };
+export async function clearWorkingAoi(
+  options?: WorkingAoiCommitOptions,
+): Promise<{ ok: true } | ApiError> {
+  const shouldCommit = options?.shouldCommit;
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledWorkingAoiResult();
+  }
+  return enqueueWorkingAoiMutation(async () => {
+    if (shouldCommit && !shouldCommit()) {
+      return cancelledWorkingAoiResult();
     }
-    const value = await clearer();
-    if (value.ok) notifyContextChanged();
-    return value;
-  }
-  if (hasBridge()) {
-    return { ok: false, error: "当前正式桌面路由未提供 working AOI 命令", code: "GUI003" };
-  }
-  mockWorkingAoi = null;
-  notifyContextChanged();
-  return { ok: true };
+    if (isTauriDesktopHost()) {
+      const clearer = getDesktopShellBridge().application.clearWorkingAoi;
+      if (typeof clearer !== "function") {
+        return { ok: false, error: "当前桌面 API 未暴露工作 AOI 清除命令", code: "GUI003" };
+      }
+      const value = await clearer();
+      if (value.ok && (!shouldCommit || shouldCommit())) notifyContextChanged();
+      return value;
+    }
+    if (hasBridge()) {
+      return { ok: false, error: "当前正式桌面路由未提供 working AOI 命令", code: "GUI003" };
+    }
+    mockWorkingAoi = null;
+    if (!shouldCommit || shouldCommit()) {
+      notifyContextChanged();
+    }
+    return { ok: true };
+  });
 }
 
 export async function getWorkingAoi(): Promise<WorkingAoiResult | { ok: true; state: "no_aoi" }> {
@@ -4390,15 +4667,67 @@ export async function setRegionAoiFile(path: string): Promise<AoiResult> {
   };
 }
 
-function aoiPreviewFailure(value: Record<string, unknown> | null | undefined, fallback: string): AoiPreviewResult {
-  const error = String(value?.error ?? fallback);
-  const context = typeof value?.context === "string" ? value.context : undefined;
-  return {
-    ok: false,
-    error: context && context !== error ? `${error}：${context}` : error,
-    code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
-    context,
-  };
+function isUncertainUnavailableMessage(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return LOCALES.some(
+    (locale) =>
+      trimmed === MESSAGES[locale].errors.messageKeys.application_service.unavailable
+      || trimmed === MESSAGES[locale].errors.bridge.V3_APPLICATION_UNAVAILABLE
+      || trimmed === MESSAGES[locale].mapWorkbench.desktop.uncertainBridgeResponse,
+  );
+}
+
+function formatAoiBridgeFailure(
+  value: Record<string, unknown> | null | undefined,
+  defaultCode: "AOI_PREVIEW_INVALID" | "AOI_NORMALIZE_INVALID",
+  fallbackMessageKey: "errors.bridgeText.aoiImportFailedFallback" | "errors.bridgeText.aoiNormalizeFailedFallback",
+): { ok: false; error: string; code: string; context?: string } {
+  const fallback = t(fallbackMessageKey);
+  const code = typeof value?.code === "string" && value.code.trim() ? value.code.trim() : defaultCode;
+  const rawContext = typeof value?.context === "string" ? value.context.trim() : "";
+  const rawError = typeof value?.error === "string" ? value.error.trim() : "";
+  const context = rawContext || undefined;
+  const hasAoiContextPrefix = /^(?:AOI_GEOMETRY_INVALID|AOI_FORMAT_UNSUPPORTED)\s*:/.test(rawContext);
+
+  // Preserve genuine backend/IPC unavailability without masking it as an AOI geometry error.
+  if (code === "V3_APPLICATION_UNAVAILABLE" && !hasAoiContextPrefix) {
+    return {
+      ok: false,
+      error: rawError || t("errors.messageKeys.application_service.unavailable"),
+      code,
+      context,
+    };
+  }
+
+  if (rawContext) {
+    const aoiFormatted = formatBridgeErrorValue({ code, error: rawError, context: rawContext });
+    const isGeneric = LOCALES.some((locale) => aoiFormatted === MESSAGES[locale].errors.bridgeText.generic);
+    if (aoiFormatted && !isGeneric && !isUncertainUnavailableMessage(aoiFormatted)) {
+      return { ok: false, error: aoiFormatted, code, context };
+    }
+    if (rawError && !isUncertainUnavailableMessage(rawError) && !/ApplicationService|Tauri|Rust|Sidecar|V3_/i.test(rawError)) {
+      return { ok: false, error: rawError, code, context };
+    }
+    return { ok: false, error: fallback, code, context };
+  }
+  if (rawError && !isUncertainUnavailableMessage(rawError) && !/ApplicationService|Tauri|Rust|Sidecar|V3_/i.test(rawError)) {
+    return { ok: false, error: rawError, code, context };
+  }
+  if (code === "AOI_GEOMETRY_INVALID") {
+    return { ok: false, error: t("errors.bridgeText.aoiGeometryInvalid"), code, context };
+  }
+  if (code === "AOI_FORMAT_UNSUPPORTED") {
+    return { ok: false, error: t("errors.bridgeText.aoiFormatUnsupported"), code, context };
+  }
+  if (code === "V3_APPLICATION_INVALID_REQUEST") {
+    return { ok: false, error: formatBridgeErrorValue({ code, error: "" }), code, context };
+  }
+  return { ok: false, error: fallback, code, context };
+}
+
+function aoiPreviewFailure(value: Record<string, unknown> | null | undefined, _fallback?: string): AoiPreviewResult {
+  return formatAoiBridgeFailure(value, "AOI_PREVIEW_INVALID", "errors.bridgeText.aoiImportFailedFallback");
 }
 
 export async function previewAoiFile(path: string): Promise<AoiPreviewResult> {
@@ -4411,7 +4740,7 @@ export async function previewAoiFile(path: string): Promise<AoiPreviewResult> {
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI 预览");
+    return aoiPreviewFailure(value);
   }
   if (hasBridge()) return api().preview_aoi_file(path);
   if (!path.trim()) return { ok: false, error: "请提供矢量文件路径", code: "AOI001" };
@@ -4439,13 +4768,12 @@ export async function setWorkingAoiFile(path: string): Promise<WorkingAoiResult>
   return setWorkingAoi(preview.geojson, preview.file_name || "文件工作范围", "uploaded_geometry");
 }
 
-export async function setWorkingAoiGeojsonFeatures(
+export async function normalizeWorkingAoiGeojsonFeatures(
   geojson: Json,
   featureIds: string[],
   nameField = "",
   downloadMode: "merge" | "split" = "merge",
-  displayName = "矢量文件选区",
-): Promise<WorkingAoiResult> {
+): Promise<{ ok: true; geometry: Json } | ApiError> {
   if (isTauriDesktopHost()) {
     const normalizer = getDesktopShellBridge().application.aoiNormalize;
     if (typeof normalizer !== "function") {
@@ -4458,16 +4786,10 @@ export async function setWorkingAoiGeojsonFeatures(
       download_mode: downloadMode,
     }));
     if (!record) {
-      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+      return formatAoiBridgeFailure(null, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     if (record.ok !== true) {
-      return {
-        ok: false,
-        error: typeof record.context === "string" && record.context !== record.error
-          ? `${String(record.error ?? "AOI 要素归一化失败")}：${record.context}`
-          : String(record.error ?? "AOI 要素归一化失败"),
-        code: typeof record.code === "string" ? record.code : "AOI_NORMALIZE_INVALID",
-      };
+      return formatAoiBridgeFailure(record, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     // `geojson` is still a FeatureCollection here; Store authority accepts
     // only the normalizer's merged Polygon/MultiPolygon `geometry` field.
@@ -4475,10 +4797,97 @@ export async function setWorkingAoiGeojsonFeatures(
     if (!normalizedGeometry || typeof normalizedGeometry !== "object") {
       return { ok: false, error: "AOI 归一化未返回有效的 Polygon 或 MultiPolygon 几何", code: "AOI_NORMALIZE_INVALID" };
     }
-    return setWorkingAoi(normalizedGeometry as Json, displayName, "uploaded_geometry");
+    return { ok: true, geometry: normalizedGeometry as Json };
   }
 
-  return setWorkingAoi(geojson, displayName, "uploaded_geometry");
+  return { ok: true, geometry: geojson };
+}
+
+export async function setWorkingAoiGeojsonFeatures(
+  geojson: Json,
+  featureIds: string[],
+  nameField = "",
+  downloadMode: "merge" | "split" = "merge",
+  displayName = "矢量文件选区",
+  options?: WorkingAoiCommitOptions,
+): Promise<WorkingAoiResult> {
+  const shouldCommit = options?.shouldCommit;
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledWorkingAoiResult();
+  }
+  const normalized = await normalizeWorkingAoiGeojsonFeatures(geojson, featureIds, nameField, downloadMode);
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledWorkingAoiResult();
+  }
+  if (!normalized.ok) {
+    return normalized;
+  }
+  return setWorkingAoi(normalized.geometry, displayName, "uploaded_geometry", { shouldCommit });
+}
+
+export type NormalizedAoiGeometryResult =
+  | { ok: true; geometry: Record<string, unknown>; bbox: [number, number, number, number] | null }
+  | ApiError;
+
+function parseNormalizedBboxTuple(raw: unknown): [number, number, number, number] | null {
+  if (Array.isArray(raw) && raw.length >= 4) {
+    const nums = raw.slice(0, 4).map(Number);
+    if (nums.every(Number.isFinite)) {
+      return [nums[0], nums[1], nums[2], nums[3]];
+    }
+  }
+  const obj = recordValue(raw);
+  if (obj) {
+    const nums = [obj.west, obj.south, obj.east, obj.north].map(Number);
+    if (nums.every(Number.isFinite)) {
+      return [nums[0], nums[1], nums[2], nums[3]];
+    }
+  }
+  return null;
+}
+
+export async function normalizeMergedAoiGeometry(
+  geojson: Json,
+  fallbackGeometry?: Record<string, unknown> | null,
+): Promise<NormalizedAoiGeometryResult> {
+  if (isTauriDesktopHost()) {
+    const normalizer = getDesktopShellBridge().application.aoiNormalize;
+    if (typeof normalizer !== "function") {
+      return { ok: false, error: "当前桌面 API 未暴露 AOI 归一化接口", code: "GUI003" };
+    }
+    const record = recordValue(await normalizer({
+      geojson,
+      feature_ids: [],
+      name_field: "",
+      download_mode: "merge",
+    }));
+    if (!record) {
+      return formatAoiBridgeFailure(null, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
+    }
+    if (record.ok !== true) {
+      return formatAoiBridgeFailure(record, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
+    }
+    const normalizedGeometry = canonicalAdministrativeAoiGeometry(record.geometry ?? record.aoi_geojson);
+    if (!normalizedGeometry) {
+      return { ok: false, error: "AOI 归一化未返回有效的 Polygon 或 MultiPolygon 几何", code: "AOI_NORMALIZE_INVALID" };
+    }
+    const bbox = parseNormalizedBboxTuple(record.bbox) ?? (() => {
+      const b = bboxFromGeojson(normalizedGeometry as Json);
+      return [b.west, b.south, b.east, b.north] as [number, number, number, number];
+    })();
+    return { ok: true, geometry: normalizedGeometry, bbox };
+  }
+
+  const direct = canonicalAdministrativeAoiGeometry(fallbackGeometry ?? geojson);
+  if (!direct) {
+    return { ok: false, error: "AOI 合并几何无效，缺少有效 Polygon 或 MultiPolygon", code: "AOI_NORMALIZE_INVALID" };
+  }
+  const b = bboxFromGeojson(direct as Json);
+  return {
+    ok: true,
+    geometry: direct,
+    bbox: [b.west, b.south, b.east, b.north],
+  };
 }
 
 export async function setWorkingAoiFileFeatures(
@@ -4512,7 +4921,7 @@ export async function previewAoiFileContent(fileName: string, text: string): Pro
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI 预览");
+    return aoiPreviewFailure(value);
   }
   if (hasBridge()) {
     const previewer = api().preview_aoi_file_content;
@@ -4532,7 +4941,7 @@ export async function previewAoiFileBytes(fileName: string, base64Data: string):
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI 预览");
+    return aoiPreviewFailure(value);
   }
   if (hasBridge()) {
     const previewer = api().preview_aoi_file_bytes;
@@ -4655,10 +5064,10 @@ export async function setRegionAoiGeojsonFeatures(
       download_mode: downloadMode,
     }));
     if (!record) {
-      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+      return formatAoiBridgeFailure(null, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     if (record.ok !== true) {
-      return { ok: false, error: String(record.error ?? "set_region_aoi_geojson_features failed"), code: record.code != null ? String(record.code) : null };
+      return formatAoiBridgeFailure(record, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     const normalizedGeojson = (record.geojson ?? record.aoi_geojson ?? geojson) as Json;
     const bbox = (record.bbox as Bbox | undefined) ?? bboxFromGeojson(normalizedGeojson);
@@ -5843,13 +6252,71 @@ function mockAsfPlan(): Json {
   };
 }
 
+export interface DemExportOptions {
+  convertToWgs84Ellipsoid?: boolean;
+  exportSarscape?: boolean;
+}
+
+function resolveDemExportFlags(
+  options?: DemExportOptions,
+  legacyConvert = true,
+): { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean } {
+  if (
+    options &&
+    (typeof options.convertToWgs84Ellipsoid === "boolean" ||
+      typeof options.exportSarscape === "boolean")
+  ) {
+    return {
+      convertToWgs84Ellipsoid: Boolean(options.convertToWgs84Ellipsoid),
+      exportSarscape: Boolean(options.exportSarscape),
+    };
+  }
+  return {
+    convertToWgs84Ellipsoid: Boolean(legacyConvert),
+    exportSarscape: Boolean(legacyConvert),
+  };
+}
+
+function buildPlannedDemOutputs(
+  rawPath: string,
+  outputRoot: string,
+  stem: string,
+  options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+): Array<{ role: string; path: string }> {
+  const outputs: Array<{ role: string; path: string }> = [
+    { role: "raw_dem", path: rawPath },
+  ];
+  if (options.convertToWgs84Ellipsoid) {
+    outputs.push({
+      role: "ellipsoid_dem",
+      path: joinDemPath(outputRoot, `${stem}_ellipsoid.tif`),
+    });
+  }
+  if (options.exportSarscape) {
+    outputs.push(
+      { role: "sarscape_dem", path: joinDemPath(outputRoot, `${stem}_dem`) },
+      { role: "sarscape_hdr", path: joinDemPath(outputRoot, `${stem}_dem.hdr`) },
+      { role: "sarscape_sml", path: joinDemPath(outputRoot, `${stem}_dem.sml`) },
+    );
+  }
+  return outputs;
+}
+
 function mockDemPlan(
   dataset: string,
   bbox: Bbox = mock.region?.bbox ?? MOCK_BBOX,
   safe = mock.region?.safe_name ?? "standalone_dem",
   root = mock.workspace?.root ?? "C:\\InSAR",
+  options?: DemExportOptions,
 ): Json {
   const b = bbox;
+  const flags = resolveDemExportFlags(options, true);
+  const sourceDatum = mockSourceDatum(dataset);
+  const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : sourceDatum;
+  const stem = demSourceStem(dataset);
+  const rawDemPath = `${root}\\${stem}.tif`;
+  const ellipsoidDemPath = flags.convertToWgs84Ellipsoid ? `${root}\\${stem}_ellipsoid.tif` : "";
+  const sarscapeDemPath = flags.exportSarscape ? `${root}\\${stem}_dem` : "";
   return {
     dataset,
     provider: "OPENTOPOGRAPHY",
@@ -5861,11 +6328,14 @@ function mockDemPlan(
     },
     processing_bbox: b,
     buffer_degrees: 0.05,
-    source_vertical_datum: mockSourceDatum(dataset),
-    target_vertical_datum: "WGS84_ELLIPSOID",
-    raw_dem_path: `${root}\\${demSourceStem(dataset)}.tif`,
-    ellipsoid_dem_path: `${root}\\${demSourceStem(dataset)}_ellipsoid.tif`,
-    sarscape_ready_dem_path: `${root}\\${demSourceStem(dataset)}_dem`,
+    source_vertical_datum: sourceDatum,
+    target_vertical_datum: targetDatum,
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
+    planned_outputs: buildPlannedDemOutputs(rawDemPath, root, stem, flags),
+    raw_dem_path: rawDemPath,
+    ellipsoid_dem_path: ellipsoidDemPath,
+    sarscape_ready_dem_path: sarscapeDemPath,
   };
 }
 
@@ -6935,6 +7405,7 @@ async function planFormalDemTask(
   dataset: string,
   requestedBbox?: Bbox,
   requestedProvider = "auto",
+  options?: DemExportOptions,
 ): Promise<PlanReportResult> {
   const context = await getContext();
   if (!context.ok) return context;
@@ -6957,6 +7428,7 @@ async function planFormalDemTask(
   if (!identity) {
     return { ok: false, error: "该 DEM 数据集未在 ResourceRegistry 中登记正式任务路由", code: "RESOURCE_REGISTRY_UNAVAILABLE" };
   }
+  const flags = resolveDemExportFlags(options, true);
   const taskId = stableUiNodeId("dem-plan", `${context.region.region_id}-${dataset}`);
   const plan = await planApplicationDemTask({
     request_id: `dem-plan-${taskId}`,
@@ -6969,6 +7441,8 @@ async function planFormalDemTask(
     operation: "prepare_sarscape",
     input_path: joinDemPath(root, `${demSourceStem(dataset)}.tif`),
     output_root: root,
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
     created_at: new Date().toISOString(),
   });
   if (!plan.ok) return plan;
@@ -6987,10 +7461,18 @@ async function planFormalDemTask(
       source_vertical_datum: plan.plan.source_vertical_datum ?? null,
       target_vertical_datum: plan.plan.target_vertical_datum ?? null,
       output_mode: plan.plan.output_mode ?? null,
+      convert_to_wgs84_ellipsoid: plan.plan.convert_to_wgs84_ellipsoid ?? flags.convertToWgs84Ellipsoid,
+      export_sarscape: plan.plan.export_sarscape ?? flags.exportSarscape,
+      planned_outputs: plan.plan.planned_outputs ?? buildPlannedDemOutputs(plan.plan.input_path, plan.plan.output_root, demSourceStem(dataset), flags),
       operation: plan.plan.operation,
       created_at: plan.plan.created_at,
       raw_dem_path: plan.plan.input_path,
-      sarscape_ready_dem_path: joinDemPath(plan.plan.output_root, `${demSourceStem(dataset)}_dem`),
+      ellipsoid_dem_path: (plan.plan.convert_to_wgs84_ellipsoid ?? flags.convertToWgs84Ellipsoid)
+        ? joinDemPath(plan.plan.output_root, `${demSourceStem(dataset)}_ellipsoid.tif`)
+        : "",
+      sarscape_ready_dem_path: (plan.plan.export_sarscape ?? flags.exportSarscape)
+        ? joinDemPath(plan.plan.output_root, `${demSourceStem(dataset)}_dem`)
+        : "",
     },
     report: {
       source: "ApplicationService.ResourceRegistry.runtime_projection",
@@ -7004,14 +7486,19 @@ export async function planDemDownload(
   outputDir = "",
   dataset = "COP30",
   provider = "auto",
+  options?: DemExportOptions,
 ): Promise<PlanReportResult> {
-  if (isTauriDesktopHost()) return planFormalDemTask(outputDir, dataset, undefined, provider);
+  if (isTauriDesktopHost()) return planFormalDemTask(outputDir, dataset, undefined, provider, options);
   if (hasBridge()) return api().plan_dem_download(outputDir, dataset);
   if (!mock.region?.has_aoi) {
     return { ok: false, error: "请先在『区域 AOI』设置处理范围（bbox）", code: "AOI001" };
   }
   mockDataset = dataset;
-  return { ok: true, plan: mockDemPlan(dataset), report: mockReport() };
+  return {
+    ok: true,
+    plan: mockDemPlan(dataset, mock.region?.bbox ?? MOCK_BBOX, mock.region?.safe_name ?? "standalone_dem", mock.workspace?.root ?? "C:\\InSAR", options),
+    report: mockReport(),
+  };
 }
 
 export async function planDemDownloadBbox(
@@ -7022,6 +7509,7 @@ export async function planDemDownloadBbox(
   outputDir = "",
   dataset = "COP30",
   provider = "auto",
+  options?: DemExportOptions,
 ): Promise<PlanReportResult> {
   if (isTauriDesktopHost()) {
     if (!(west < east) || !(south < north)) {
@@ -7040,6 +7528,7 @@ export async function planDemDownloadBbox(
       identity.provider,
       "auto",
       bbox,
+      options,
     );
     if (!planned.ok) return planned;
     return {
@@ -7062,7 +7551,7 @@ export async function planDemDownloadBbox(
   const bbox: Bbox = { west, east, south, north, crs: "EPSG:4326" };
   return {
     ok: true,
-    plan: mockDemPlan(dataset, bbox, "standalone_dem", outputDir || mock.workspace?.root || "C:\\InSAR"),
+    plan: mockDemPlan(dataset, bbox, "standalone_dem", outputDir || mock.workspace?.root || "C:\\InSAR", options),
     report: mockReport(),
   };
 }
@@ -7360,6 +7849,7 @@ async function startTauriDemForCurrentAoi(
   convert: boolean,
   provider: string,
   expectedBbox?: Bbox,
+  options?: DemExportOptions,
 ): Promise<DemTaskCommandResult> {
   const context = await getContext();
   if (!context.ok) return context;
@@ -7384,6 +7874,19 @@ async function startTauriDemForCurrentAoi(
       code: "RESOURCE_REGISTRY_UNAVAILABLE",
     };
   }
+  const hasExplicitFlags =
+    options &&
+    (typeof options.convertToWgs84Ellipsoid === "boolean" ||
+      typeof options.exportSarscape === "boolean");
+  const flags = hasExplicitFlags
+    ? {
+        convertToWgs84Ellipsoid: Boolean(options?.convertToWgs84Ellipsoid),
+        exportSarscape: Boolean(options?.exportSarscape),
+      }
+    : {
+        convertToWgs84Ellipsoid: Boolean(convert),
+        exportSarscape: Boolean(convert),
+      };
   const root = standaloneDemOutputRoot(outputDir);
   const taskId = stableUiNodeId(
     "dem-task-standalone",
@@ -7398,7 +7901,9 @@ async function startTauriDemForCurrentAoi(
     aoi_geojson: (recordValue(aoi.geometry) ?? {}) as Record<string, unknown>,
     aoi_name: aoi.display_name.trim(),
     output_root: root,
-    convert,
+    convert: flags.convertToWgs84Ellipsoid || flags.exportSarscape,
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
     // This is per-task window concurrency. Whole DEM tasks are admitted by the
     // native scheduler from its persisted limit, never by this request field.
     concurrency: 1,
@@ -7412,21 +7917,36 @@ export async function startDemDownload(
   keySource = "auto",
   convert = true,
   provider = "auto",
+  options?: DemExportOptions,
 ): Promise<DemTaskCommandResult> {
   if (isTauriDesktopHost()) {
-    return startTauriDemForCurrentAoi(outputDir, dataset, convert, provider);
+    return startTauriDemForCurrentAoi(outputDir, dataset, convert, provider, undefined, options);
   }
+  const hasExplicitFlags =
+    options &&
+    (typeof options.convertToWgs84Ellipsoid === "boolean" ||
+      typeof options.exportSarscape === "boolean");
+  const flags = hasExplicitFlags
+    ? {
+        convertToWgs84Ellipsoid: Boolean(options?.convertToWgs84Ellipsoid),
+        exportSarscape: Boolean(options?.exportSarscape),
+      }
+    : {
+        convertToWgs84Ellipsoid: Boolean(convert),
+        exportSarscape: Boolean(convert),
+      };
+  const effectiveConvert = flags.convertToWgs84Ellipsoid || flags.exportSarscape;
   if (hasBridge()) {
     const method = api().start_dem_download;
     return typeof method === "function"
       ? validateDemTaskCommandResult(
-          await method(outputDir, dataset, keySource, convert, provider),
+          await method(outputDir, dataset, keySource, effectiveConvert, provider),
           "start_dem_download",
         )
       : demProtocolError("start_dem_download");
   }
   if (!demDevelopmentMockEnabled()) return demProtocolError("start_dem_download");
-  return startMockDemDownload(outputDir, dataset, keySource, convert, undefined, provider);
+  return startMockDemDownload(outputDir, dataset, keySource, effectiveConvert, undefined, provider);
 }
 
 export async function startDemDownloadBbox(
@@ -7439,21 +7959,43 @@ export async function startDemDownloadBbox(
   keySource = "auto",
   convert = true,
   provider = "auto",
+  options?: DemExportOptions,
 ): Promise<DemTaskCommandResult> {
   if (isTauriDesktopHost()) {
-    return startTauriDemForCurrentAoi(outputDir, dataset, convert, provider, {
-      west,
-      east,
-      south,
-      north,
-      crs: "EPSG:4326",
-    });
+    return startTauriDemForCurrentAoi(
+      outputDir,
+      dataset,
+      convert,
+      provider,
+      {
+        west,
+        east,
+        south,
+        north,
+        crs: "EPSG:4326",
+      },
+      options,
+    );
   }
+  const hasExplicitFlags =
+    options &&
+    (typeof options.convertToWgs84Ellipsoid === "boolean" ||
+      typeof options.exportSarscape === "boolean");
+  const flags = hasExplicitFlags
+    ? {
+        convertToWgs84Ellipsoid: Boolean(options?.convertToWgs84Ellipsoid),
+        exportSarscape: Boolean(options?.exportSarscape),
+      }
+    : {
+        convertToWgs84Ellipsoid: Boolean(convert),
+        exportSarscape: Boolean(convert),
+      };
+  const effectiveConvert = flags.convertToWgs84Ellipsoid || flags.exportSarscape;
   if (hasBridge()) {
     const method = api().start_dem_download_bbox;
     return typeof method === "function"
       ? validateDemTaskCommandResult(
-          await method(west, east, south, north, outputDir, dataset, keySource, convert, provider),
+          await method(west, east, south, north, outputDir, dataset, keySource, effectiveConvert, provider),
           "start_dem_download_bbox",
         )
       : demProtocolError("start_dem_download_bbox");
@@ -7466,7 +8008,7 @@ export async function startDemDownloadBbox(
     outputDir,
     dataset,
     keySource,
-    convert,
+    effectiveConvert,
     {
       west,
       east,
@@ -8376,7 +8918,7 @@ export function joinDemPath(root: string, leaf: string): string {
 }
 
 export function standaloneDemOutputRoot(outputDir: string): string {
-  return outputDir.trim() || (isWindowsRuntime() ? "C:\\InSAR\\standalone-dem" : "/eostage/standalone-dem");
+  return outputDir.trim() || (isWindowsRuntime() ? "C:\\EOStage\\standalone-dem" : "/eostage/standalone-dem");
 }
 
 function standaloneDemSourceDatum(inputPath: string, dataset: string, requested: string): string {
@@ -8418,12 +8960,14 @@ async function planStandaloneDemConversion(
   provider: string,
   sourceVerticalDatum: string,
   bbox?: Bbox,
+  options?: DemExportOptions,
 ): Promise<ConvertResult> {
   if (!inputPath.trim()) return { ok: false, error: "请选择本地 DEM 文件", code: "DEM004" };
   const identity = formalDemIdentity(dataset, provider);
   if (!identity) {
     return { ok: false, error: "该 DEM 数据集未在 ResourceRegistry 中登记正式任务路由", code: "RESOURCE_REGISTRY_UNAVAILABLE" };
   }
+  const flags = resolveDemExportFlags(options, true);
   const root = standaloneDemOutputRoot(outputDir);
   const source = standaloneDemSourceDatum(inputPath, dataset, sourceVerticalDatum);
   if (source === "UNKNOWN") {
@@ -8433,8 +8977,9 @@ async function planStandaloneDemConversion(
       code: "DEM_SOURCE_DATUM_REQUIRED",
     };
   }
+  const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : source;
   const response = await runApplicationStandaloneDem({
-    request_id: stableUiNodeId("standalone-dem-plan", `${dataset}-${inputPath}`),
+    request_id: stableUiNodeId("standalone-dem-plan", `${dataset}-${inputPath}-${flags.convertToWgs84Ellipsoid ? "wgs84" : "raw"}-${flags.exportSarscape ? "sar" : "nosar"}`),
     dataset: identity.dataset,
     provider: identity.provider,
     operation: "prepare_sarscape",
@@ -8442,8 +8987,10 @@ async function planStandaloneDemConversion(
     output_root: root,
     bbox: bbox ? [bbox.west, bbox.south, bbox.east, bbox.north] : null,
     source_vertical_datum: source,
-    target_vertical_datum: "WGS84_ELLIPSOID",
-    output_mode: "sarscape",
+    target_vertical_datum: targetDatum,
+    output_mode: flags.exportSarscape ? "sarscape" : "ellipsoid",
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
   });
   if ("ok" in response && response.ok === false) return applicationError(response);
   const envelope = recordValue(response);
@@ -8452,32 +8999,38 @@ async function planStandaloneDemConversion(
     return standaloneDemError(response, "Native DEM 计划失败");
   }
   const stem = standaloneDemStem(inputPath, dataset);
-  const requires = source !== "WGS84_ELLIPSOID";
+  const requires = flags.convertToWgs84Ellipsoid && source !== "WGS84_ELLIPSOID";
   const geoid = requires ? (source === "EGM2008" ? "EGM2008" : "EGM96") : null;
+  const backendPlan = recordValue(operationResult.plan) ?? {};
   const plan = {
     dataset: identity.dataset,
     provider: identity.provider,
     raw_dem_path: inputPath,
     source_vertical_datum: source,
-    target_vertical_datum: "WGS84_ELLIPSOID",
+    target_vertical_datum: targetDatum,
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
+    planned_outputs: buildPlannedDemOutputs(inputPath, root, stem, flags),
     requires_conversion: requires,
     requires_geoid: requires,
-    ellipsoid_dem_path: joinDemPath(root, `${stem}_ellipsoid.tif`),
-    sarscape_ready_dem_path: joinDemPath(root, `${stem}_dem`),
+    ellipsoid_dem_path: flags.convertToWgs84Ellipsoid ? joinDemPath(root, `${stem}_ellipsoid.tif`) : "",
+    sarscape_ready_dem_path: flags.exportSarscape ? joinDemPath(root, `${stem}_dem`) : "",
     bbox: bbox ?? null,
-    ...(recordValue(operationResult.plan) ?? {}),
+    ...backendPlan,
   };
-  const steps = requires
-    ? [
-        {
+  const steps = [
+    ...(requires
+      ? [{
           step_type: "VERTICAL_DATUM_CONVERSION",
           description: `${source} → WGS84_ELLIPSOID（geoid: ${geoid}）`,
           requires_geoid: true,
           geoid_model: geoid,
-        },
-        { step_type: "COPY_TO_SARSCAPE_READY", description: "导出 SARscape ENVI _dem + .hdr + .sml" },
-      ]
-    : [{ step_type: "COPY_TO_SARSCAPE_READY", description: "导出 SARscape ENVI _dem + .hdr + .sml" }];
+        }]
+      : []),
+    ...(flags.exportSarscape
+      ? [{ step_type: "COPY_TO_SARSCAPE_READY", description: "导出 SARscape ENVI _dem + .hdr + .sml" }]
+      : []),
+  ];
   return {
     ok: true,
     dataset: identity.dataset,
@@ -8485,11 +9038,13 @@ async function planStandaloneDemConversion(
       requires_conversion: requires,
       requires_geoid: requires,
       source,
-      target: "WGS84_ELLIPSOID",
+      target: targetDatum,
       geoid_model: geoid,
       message: requires
         ? `检测到高程基准为 ${source}，将转换为 WGS84_ELLIPSOID，采用产品内置 ${geoid}。`
-        : "该 DEM 已按 WGS84 椭球高处理，将导出 SARscape ENVI _dem + .hdr + .sml。",
+        : flags.exportSarscape
+          ? `保留源高程基准 ${source}，并导出 SARscape ENVI _dem + .hdr + .sml。`
+          : `保留源高程基准 ${source}，仅保存原始 GeoTIFF。`,
     },
     plan: { ...plan, steps },
     report: {
@@ -8536,6 +9091,8 @@ async function runStandaloneDemConversion(
     source_vertical_datum: source,
     target_vertical_datum: "WGS84_ELLIPSOID",
     output_mode: outputMode,
+    convert_to_wgs84_ellipsoid: true,
+    export_sarscape: outputMode === "sarscape",
   });
   if ("ok" in response && response.ok === false) return applicationError(response);
   const envelope = recordValue(response);
@@ -10142,7 +10699,7 @@ export async function previewAoiFileBundle(
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI Bundle 预览");
+    return aoiPreviewFailure(value);
   }
   if (hasBridge()) {
     const previewer = api().preview_aoi_file_bundle;
@@ -10647,13 +11204,13 @@ export async function getRuntimeComponents(): Promise<RuntimeComponentsReport> {
     ok: true,
     install_root: "D:\\EOStage",
     manifest_found: true,
-    app_version: "0.1.0-beta.1",
+    app_version: "0.1.3",
     components: [
       {
         id: "eostage-core",
         name: "EOStage 主程序与核心服务",
         kind: "application",
-        version: "0.1.0-beta.1",
+        version: "0.1.3",
         install_root: ".",
         status: "ready",
         file_count: 1,
@@ -11051,6 +11608,55 @@ export async function saveAgentDisabledItemsBackend(items: {
   return false;
 }
 
+const DEFAULT_WEB_SEARCH_SETTINGS_VIEW = {
+  enabled: true,
+  provider: "auto" as const,
+  searxng_url: "",
+  allow_local_searxng: false,
+  api_keys_ready: {
+    tavily: false,
+    exa: false,
+    serper: false,
+    brave: false,
+  },
+};
+
+export async function loadAgentWebSearchSettings(): Promise<
+  import("@/shell/api/agentBridgeTypes").AgentWebSearchSettingsView
+> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.agent && typeof bridge.agent.webSearchSettingsGet === "function") {
+    return await bridge.agent.webSearchSettingsGet();
+  }
+  return { ...DEFAULT_WEB_SEARCH_SETTINGS_VIEW, api_keys_ready: { ...DEFAULT_WEB_SEARCH_SETTINGS_VIEW.api_keys_ready } };
+}
+
+export async function saveAgentWebSearchSettings(
+  settings: import("@/shell/api/agentBridgeTypes").AgentWebSearchSettingsSave
+): Promise<import("@/shell/api/agentBridgeTypes").AgentWebSearchSettingsView> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.agent && typeof bridge.agent.webSearchSettingsSave === "function") {
+    return await bridge.agent.webSearchSettingsSave(settings);
+  }
+  throw new Error("Desktop agent web search bridge unavailable");
+}
+
+export async function testAgentWebSearchConnection(): Promise<
+  import("@/shell/api/agentBridgeTypes").AgentWebSearchTestResult
+> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.agent && typeof bridge.agent.webSearchTest === "function") {
+    return await bridge.agent.webSearchTest();
+  }
+  return {
+    ok: false,
+    provider: "auto",
+    result_count: 0,
+    latency_ms: 0,
+    message: "Desktop agent web search bridge unavailable",
+  };
+}
+
 export async function getApplicationUsageStatistics(): Promise<ApplicationUsageStatisticsResponse> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
@@ -11431,7 +12037,101 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
     if (bridge?.application && typeof (bridge.application as any).openGeodataQuery === "function") {
-      return await (bridge.application as any).openGeodataQuery(request);
+      try {
+        return await (bridge.application as any).openGeodataQuery(request);
+      } catch (error) {
+        const record = error && typeof error === "object"
+          ? error as Record<string, unknown>
+          : null;
+        return {
+          ok: false,
+          code: typeof record?.code === "string" ? record.code : "V3_OPEN_GEODATA_QUERY_FAILED",
+          error: formatBridgeErrorValue(error),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Non-blocking NISAR AOI subset download submission. Returns immediately
+ * ({queued: true}) after the background job is armed; all remote HDF5 HTTP
+ * Range work runs off the calling thread and lands in the Download Center.
+ */
+export async function submitNisarSubsetDownload(request: {
+  url: string;
+  granule_id: string;
+  canonical_scene_id?: string;
+  product_level: string;
+  band: string;
+  bbox_wgs84: [number, number, number, number];
+  output_dir: string;
+  frequency?: string;
+  frequencies?: string[];
+  estimated_subset_bytes?: number;
+  datasets?: string[];
+}): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (
+      bridge?.application &&
+      typeof (bridge.application as any).nisarSubsetSubmitBackground === "function"
+    ) {
+      return await (bridge.application as any).nisarSubsetSubmitBackground(request);
+    }
+  }
+  return null;
+}
+
+export async function submitNisarSubsetDownloadBatch(
+  requests: Parameters<typeof submitNisarSubsetDownload>[0][],
+  options?: { mosaic_adjacent_frames?: boolean; concat_adjacent_rslc_frames?: boolean },
+): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (typeof (bridge?.application as any)?.nisarSubsetSubmitBackgroundBatch === "function") {
+      return await (bridge.application as any).nisarSubsetSubmitBackgroundBatch({
+        requests,
+        mosaic_adjacent_frames: options?.mosaic_adjacent_frames === true,
+        concat_adjacent_rslc_frames: options?.concat_adjacent_rslc_frames === true,
+      });
+    }
+  }
+  return null;
+}
+
+export async function writeNisarMultiframeManifest(request: {
+  output_dir: string;
+  product_level: string;
+  band: string;
+  bbox_wgs84: [number, number, number, number];
+  granule_ids: string[];
+  task_id?: string;
+  completed_outputs?: Record<string, string>;
+}): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (typeof (bridge?.application as any)?.nisarWriteMultiframeManifest === "function") {
+      return await (bridge.application as any).nisarWriteMultiframeManifest(request);
+    }
+  }
+  return null;
+}
+
+export async function concatNisarRslcSubsets(request: {
+  input_paths: string[];
+  band: string;
+  frame_numbers?: number[];
+  source_granule_ids?: string[];
+  aoi_bbox_wgs84?: [number, number, number, number];
+  output_dir: string;
+  output_filename?: string;
+}): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (typeof (bridge?.application as any)?.nisarConcatRslcSubsets === "function") {
+      return await (bridge.application as any).nisarConcatRslcSubsets(request);
     }
   }
   return null;
@@ -11595,6 +12295,22 @@ export async function setPreferredActiveResourceId(
   return null;
 }
 
+export async function getPreferredLastDownloadDir(): Promise<string | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.desktopLastDownloadDirGet === "function") {
+    return await bridge.application.desktopLastDownloadDirGet();
+  }
+  return null;
+}
+
+export async function setPreferredLastDownloadDir(path: string): Promise<string | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.desktopLastDownloadDirSet === "function") {
+    return await bridge.application.desktopLastDownloadDirSet(path);
+  }
+  return null;
+}
+
 export async function getCacheSummary(): Promise<{
   ok?: boolean;
   cache_dir?: string;
@@ -11676,6 +12392,7 @@ export async function checkAppUpdate() {
 
 export async function downloadAndApplyAppUpdate(request: {
   version: string;
+  attempt_id?: string;
   asset_name?: string;
   expected_sha256?: string;
   launch_after_download?: boolean;
@@ -11688,6 +12405,20 @@ export async function downloadAndApplyAppUpdate(request: {
     return await bridge.application.downloadAndApplyAppUpdate(request);
   }
   return null;
+}
+
+export async function cancelAppUpdateDownload(request?: {
+  version?: string;
+  attempt_id?: string;
+}) {
+  const bridge = getDesktopShellBridge();
+  if (
+    bridge?.application &&
+    typeof bridge.application.cancelAppUpdateDownload === "function"
+  ) {
+    return await bridge.application.cancelAppUpdateDownload(request);
+  }
+  return { cancelled: false, version: null, attempt_id: null };
 }
 
 function _noopEndMarker() {

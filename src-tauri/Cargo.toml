@@ -1,6 +1,6 @@
 [package]
 name = "eostage-desktop"
-version = "0.1.0-beta.1"
+version = "0.1.3"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -44,6 +44,7 @@ tauri-plugin-dialog = "=2.7.2"
 thiserror = "2"
 zeroize = "1"
 zip = { version = "=9.8.2", default-features = false, features = ["deflate"] }
+zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -71,7 +72,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 # Tests never pause on a nearly full development drive (W2d test isolation).
-insar-download = { path = "../crates/insar-download", features = ["test-plenty-disk-space"] }
+insar-download = { path = "../crates/insar-download", features = ["test-plenty-disk-space", "offline-nisar-subset-test-support"] }
 tokio = { version = "1", features = ["rt", "time"] }
 
 [target.'cfg(windows)'.dev-dependencies]

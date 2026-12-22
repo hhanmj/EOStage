@@ -30,6 +30,7 @@ import type {
   OrbitRecheckInfo as GeneratedOrbitRecheckInfo,
   DownloadFailure as GeneratedDownloadFailure,
   TaskOverviewOperation as GeneratedTaskOverviewOperation,
+  TaskCardSummaryV1,
 } from "../../lib/generated/v3-contracts.ts";
 import type { AccountSessionStatus as BridgeAccountSessionStatus } from "../../lib/accountSessions.ts";
 
@@ -123,6 +124,16 @@ export interface AccountStatus {
 // 网络与代理配置
 export type GlobalProxyMode = "direct" | "system" | "manual";
 export type SourceProxyOverride = "follow_global" | "system" | "direct" | "manual";
+export type SourceChannelId =
+  | "gee"
+  | "bhoonidhi"
+  | "earthdata"
+  | "cdse"
+  | "usgs_m2m"
+  | "dem"
+  | "gacos"
+  | "mpc"
+  | "comet_licsar";
 
 export interface NetworkProxySettings {
   global_mode: GlobalProxyMode;
@@ -208,6 +219,7 @@ export interface StoreTaskSummary {
    * 普通任务与旧数据为 null。
    */
   auxiliary_kind?: string | null;
+  card_summary?: TaskCardSummaryV1 | null;
 }
 
 export interface StoreTaskHistoryCursor {
@@ -281,6 +293,15 @@ export interface CreateTaskOptions {
    * 省略时按数据源策略：SLC / Burst 默认创建，GRD 默认不创建。
    */
   include_precise_orbit?: boolean;
+  /**
+   * 强制重新下载（"全部重新下载"）：标记任务项为 ReacquireRequested，
+   * 使 local_reuse 闸门重新下载已存在且完整的文件。
+   */
+  reacquire_requested?: boolean;
+  /** Sentinel-1 SLC-BURST opt-in ESA .SAFE post-download synthesis. */
+  reconstruct_safe?: boolean;
+  /** Optional strict ESD >= 2 burst-per-subswath enforcement. */
+  enforce_esd_min_bursts?: boolean;
 }
 
 export type TaskCategory = "scene_download" | "dem_convert";
@@ -327,6 +348,9 @@ export interface BatchAllMatchCreateTaskRequest {
   layout?: DownloadLayout;
   concurrency?: number;
   include_precise_orbit?: boolean;
+  reacquire_requested?: boolean;
+  reconstruct_safe?: boolean;
+  enforce_esd_min_bursts?: boolean;
 }
 
 export interface BatchAllMatchTaskOutcome {
@@ -342,6 +366,12 @@ export interface BatchAllMatchTaskOutcome {
   rejected_count: number;
 }
 
+export interface DemDeliverable {
+  role: string;
+  path: string;
+  size_bytes: number;
+}
+
 /**
  * 分景任务进度详情（可选，后端未下发时前端退回至 scene_ids 列表）
  */
@@ -355,11 +385,25 @@ export interface TaskSceneItem {
   resolved_orbit_type?: "POEORB" | "RESORB" | null;
   orbit_recheck?: OrbitRecheckInfo | null;
   failure?: DownloadFailure | null;
+  dem_deliverables?: DemDeliverable[] | null;
+  /** True when this row represents an ASF Sentinel-1 SLC-BURST asset (or grouped pair). */
+  is_burst_asset?: boolean;
+  /** Companion asset basenames (e.g. ["3.tiff", "3.xml"]) when grouped into one logical Burst row. */
+  asset_basenames?: string[];
+  /** Canonical Burst grouping key shared by the .tiff + .xml companion pair. */
+  burst_group_key?: string;
+  /** All Store item_ids represented by this row when companion files are grouped. */
+  member_item_ids?: string[];
+  /** Per-member lifecycle statuses keyed by Store item_id for action eligibility filtering. */
+  member_statuses?: Record<string, TaskLifecycleStatus>;
+  /** Count of underlying Store asset rows merged into this logical row. */
+  burst_member_count?: number;
 }
 
 export interface ApplicationTask {
   task_id: string;
   revision: number;
+  batch_id?: string;
   category: TaskCategory;
   name: string;
   provider?: string;
@@ -401,6 +445,7 @@ export interface ApplicationTask {
   pause_reason?: TaskPauseReason | null;
   source_task_id?: string | null;
   auxiliary_kind?: string | null;
+  card_summary?: TaskCardSummaryV1 | null;
 }
 
 export type TaskItemAction =
@@ -418,6 +463,7 @@ export interface ExistingDownloadCheckItem {
   scene_id: string;
   file_name: string;
   target_relpath?: string | null;
+  expected_bytes?: number | null;
 }
 
 export interface ExistingDownloadMatch {
@@ -425,6 +471,46 @@ export interface ExistingDownloadMatch {
   path: string;
   size_bytes: number;
   task_title?: string | null;
+}
+
+export type ExistingDownloadProblemCode =
+  | "truncated_zip"
+  | "invalid_geotiff"
+  | "invalid_hdf5"
+  | "invalid_eof"
+  | "size_mismatch"
+  | "zero_byte"
+  | "incomplete_part"
+  | "unsupported_format";
+
+export interface ExistingDownloadFileState {
+  scene_id: string;
+  file_name: string;
+  path: string;
+  actual_bytes: number;
+  expected_bytes?: number | null;
+}
+
+export interface ExistingDownloadFileProblem {
+  scene_id: string;
+  file_name: string;
+  path: string;
+  actual_bytes: number;
+  expected_bytes?: number | null;
+  reason_code: ExistingDownloadProblemCode;
+}
+
+export interface ExistingDownloadPrecheckOptions {
+  searchBatchId?: string | null;
+  selectedIds?: string[];
+  allMatching?: boolean;
+}
+
+export interface ExistingDownloadPrecheckResult {
+  existing_count: number;
+  existing_scenes: ExistingDownloadMatch[];
+  complete_existing: ExistingDownloadFileState[];
+  corrupted_or_incomplete: ExistingDownloadFileProblem[];
 }
 
 export * from "./agentTypes.ts";

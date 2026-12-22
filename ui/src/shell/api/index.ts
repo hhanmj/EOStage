@@ -40,10 +40,23 @@ export const listSources = async () =>
   isFixtureBackend() && fixture ? fixture.listSources() : prod.listSources();
 export const getSourceDescriptors = async () =>
   isFixtureBackend() && fixture ? fixture.getSourceDescriptors() : prod.getSourceDescriptors();
-export const getSourceViews = async () =>
-  isFixtureBackend() && fixture ? fixture.getSourceViews() : prod.getSourceViews();
+export const getSourceViews = async (options?: { fresh?: boolean }) =>
+  isFixtureBackend() && fixture ? fixture.getSourceViews() : prod.getSourceViews(options);
 export const getSourceView = async (id: string) =>
   isFixtureBackend() && fixture ? fixture.getSourceView(id) : prod.getSourceView(id);
+export const retireSourceView = async (
+  id: string,
+  options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
+) =>
+  isFixtureBackend() && fixture
+    ? fixture.retireSourceView(id, options)
+    : prod.retireSourceView(id, options);
+export const recordSourceViewBatch = async (
+  request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
+) =>
+  isFixtureBackend() && fixture
+    ? fixture.recordSourceViewBatch(request)
+    : prod.recordSourceViewBatch(request);
 export const searchStart = async (
   p: UnifiedSearchRequest | SearchStartParams,
   options?: { bypassCache?: boolean },

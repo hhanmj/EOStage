@@ -214,6 +214,27 @@ test("W4 Slice 10 Subtask 3: Shell Fixes Suite", async (t) => {
       // 绝不输出 task-unified 或 asf.catalog 原始实现名
       assert.ok(!s1.title.includes("task-unified"));
       assert.ok(!s1.subtitle.includes("asf.catalog"));
+
+      // NISAR 完整场景 Store 任务使用 asf.catalog 通道，绝不可误标为 Sentinel-1
+      const nisarFull = humanTaskLabel({
+        provider_id: "asf.catalog",
+        dataset_id: "NISAR",
+        selected_count: 2,
+        task_type: "nisar_complete",
+      });
+      assert.ok(nisarFull.title.includes("NISAR"), `unexpected title: ${nisarFull.title}`);
+      assert.ok(!nisarFull.title.includes("Sentinel-1"));
+      assert.strictEqual(nisarFull.subtitle, "ASF");
+
+      // 无 task_type 的历史/遗留 NISAR asf.catalog 任务同样显示为 NISAR
+      const nisarLegacy = humanTaskLabel({
+        provider_id: "asf.catalog",
+        dataset_id: "NISAR",
+        selected_count: 2,
+        task_type: null,
+      });
+      assert.ok(nisarLegacy.title.includes("NISAR"));
+      assert.ok(!nisarLegacy.title.includes("Sentinel-1"));
     }
   );
 
@@ -416,14 +437,6 @@ test("W4 Slice 10 Subtask 3: Shell Fixes Suite", async (t) => {
         `Center latitude ${centerLat} must be near Dujiangyan center 31.0589`
       );
 
-      // 源码检查：WorkbenchMap 中的 MapStatusOverlay 与 FitToData
-      const mapFile = path.resolve(uiSrcDir, "components/WorkbenchMap.tsx");
-      const mapCode = fs.readFileSync(mapFile, "utf-8");
-      assert.match(
-        mapCode,
-        /viewreset/,
-        "MapStatusOverlay must listen to viewreset event to catch fitBounds updates"
-      );
     }
   );
 

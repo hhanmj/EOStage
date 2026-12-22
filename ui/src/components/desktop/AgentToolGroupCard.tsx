@@ -7,11 +7,13 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, Loader2, MapPin } from "lucide-react";
+import { ChevronRight, ExternalLink, FileText, LockKeyhole, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import { openExternalUrl } from "@/lib/bridge";
+import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import type { AgentToolRoundPayload } from "@/lib/generated/v3-contracts";
-import type { StreamToolGroupItem } from "@/shell/api/agentStreamLogic";
+import type { StreamToolGroupItem, StreamToolRoundPayload } from "@/shell/api/agentStreamLogic";
 import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
 import {
   projectToolGroup,
@@ -27,8 +29,14 @@ import {
 import {
   renderToolSemanticGlyph,
   resolveToolSemanticMeta,
+  isLocalControlledExecutionTool,
   EO_MONOCHROME_ICON_CLASS,
 } from "./agent/agentToolSemantics";
+import {
+  AgentStatusIcon,
+  AgentToolStepStatus,
+  resolveAgentStatusPresentation,
+} from "./agent/agentStatusPresentation";
 import { formatThinkingElapsed, renderWidthLockedTimerText } from "./agent/AgentThinkingCard";
 
 const LOCATABLE_TOOL_IDS = new Set([
@@ -183,6 +191,8 @@ export function AgentToolGroupCard({
   const hasRunningRow = runningRowIdx >= 0;
   const isRunningGroup = item.status === "running" || hasRunningRow;
   const failedCount = proj.rows.filter((r) => r.status === "failed").length;
+  const groupStatus = failedCount > 0 ? "failed" : isRunningGroup ? "running" : item.status;
+  const groupStatusLabel = t(resolveAgentStatusPresentation(groupStatus).labelKey);
 
   const totalDurationMs = rawRounds.reduce(
     (sum, r) => (typeof r?.duration_ms === "number" && r.duration_ms > 0 ? sum + r.duration_ms : sum),
@@ -246,6 +256,9 @@ export function AgentToolGroupCard({
                 <span />
               </span>
             )}
+            {!isRunningGroup && (
+              <AgentStatusIcon status={groupStatus} label={groupStatusLabel} />
+            )}
             <span className="font-medium shrink-0">
               {t("agent.toolSteps.groupTitle", { count: proj.count })}
             </span>
@@ -257,8 +270,9 @@ export function AgentToolGroupCard({
               </span>
             ) : null}
             {failedCount > 0 && (
-              <span className="shrink-0 text-xs text-sp-text-muted">
-                · {failedCount} 项失败
+              <span className="inline-flex shrink-0 items-center gap-1 text-xs text-sp-danger-text">
+                <AgentStatusIcon status="failed" />
+                <span>{t("agent.toolSteps.failedCount", { count: failedCount })}</span>
               </span>
             )}
             <span className="shrink-0 text-sp-text-muted">
@@ -330,7 +344,7 @@ export function AgentToolGroupCard({
       )}
 
       {/* 展开态：EOStage 单色裸线条图标对齐轴 + 简短说明 + 单步耗时 */}
-      {isExpanded && (
+      <CollapsiblePanel open={isExpanded}>
         <div
           data-testid="agent-tool-drawer"
           className={cn("flex items-stretch", !headless && "pl-1 pt-0.5")}
@@ -352,9 +366,20 @@ export function AgentToolGroupCard({
               const rawRound = rawRounds[rIdx];
               const toolId = rawRound?.tool_id;
               const meta = resolveToolSemanticMeta(toolId);
+              const isLocalExecution = isLocalControlledExecutionTool(toolId);
+              const localScopeLabel = isLocalExecution
+                ? t("agent.toolSteps.localControlledScope")
+                : null;
+              const rowStatusLabel = t(resolveAgentStatusPresentation(row.status).labelKey);
               const isRowDetailOpen = toggledRowIndices.has(rIdx) ? !isDetailed : isDetailed;
               const displayBrief = row.summaryZh || meta.defaultBriefZh;
               const rawRec = rawRound as Record<string, unknown> | undefined;
+              const exportCard =
+                rawRec && typeof rawRec.export_card === "object" && rawRec.export_card
+                  ? (rawRec.export_card as { filename?: unknown })
+                  : null;
+              const exportedFilename =
+                exportCard && typeof exportCard.filename === "string" ? exportCard.filename : "";
               const targetLabel =
                 row.targetLabel ??
                 (typeof rawRec?.target_label === "string" && rawRec.target_label.trim()
@@ -365,14 +390,22 @@ export function AgentToolGroupCard({
                 (typeof rawRec?.input_summary === "string" && rawRec.input_summary.trim()
                   ? rawRec.input_summary.trim()
                   : null);
+              const commandPreview = isLocalExecution
+                ? inputSummary ?? targetLabel
+                : null;
               const outputSummary =
                 row.outputSummary ??
                 (typeof rawRec?.output_summary === "string" && rawRec.output_summary.trim()
                   ? rawRec.output_summary.trim()
                   : null);
+              const rawRoundWithSources = rawRound as StreamToolRoundPayload | undefined;
+              const rowWebSources = Array.isArray(rawRoundWithSources?.web_sources)
+                ? rawRoundWithSources.web_sources
+                : [];
               const hasExpandableDetail = Boolean(
                 inputSummary ||
                   outputSummary ||
+                  rowWebSources.length > 0 ||
                   (row.summaryZh && row.summaryZh.trim().length > 0) ||
                   (displayBrief && displayBrief.trim().length > 0)
               );
@@ -421,24 +454,49 @@ export function AgentToolGroupCard({
                         const triggerInner = (
                           <>
                             <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                              <span className="font-medium text-sp-text-secondary shrink-0">
+                              <span
+                                title={row.name_zh}
+                                className="max-w-64 min-w-0 truncate font-medium text-sp-text-secondary"
+                              >
                                 {row.name_zh}
                               </span>
+                              {localScopeLabel && (
+                                <span
+                                  data-testid="agent-tool-local-scope"
+                                  title={localScopeLabel}
+                                  className="inline-flex max-w-40 shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-1.5 py-0.5 text-xs text-sp-text-secondary"
+                                >
+                                  <LockKeyhole className={cn("h-3 w-3 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
+                                  <span className="truncate">{localScopeLabel}</span>
+                                </span>
+                              )}
+                              {commandPreview && (
+                                <code
+                                  data-testid="agent-tool-command-preview"
+                                  title={commandPreview}
+                                  className="max-w-64 min-w-0 truncate rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary"
+                                >
+                                  {commandPreview}
+                                </code>
+                              )}
                               {targetLabel && (
                                 <code
                                   data-testid="agent-tool-target-label"
                                   title={targetLabel}
-                                  className="max-w-[240px] truncate rounded bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text border border-sp-line/70 shrink-0"
+                                  className="max-w-64 min-w-0 truncate rounded-sp-sm bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text border border-sp-line/70"
                                 >
                                   {targetLabel}
                                 </code>
                               )}
                               {isDetailed && toolId && (
-                                <code className="rounded bg-sp-surface-muted px-1.5 py-0.5 font-mono text-xs text-sp-text-muted shrink-0">
+                                <code
+                                  title={toolId}
+                                  className="max-w-48 truncate rounded-sp-sm bg-sp-surface-muted px-1.5 py-0.5 font-mono text-xs text-sp-text-muted"
+                                >
                                   {toolId}
                                 </code>
                               )}
-                              {!isRowDetailOpen && displayBrief && (
+                              {!isRowDetailOpen && displayBrief && !commandPreview && (
                                 <span className="min-w-0 truncate text-sp-text-muted">
                                   {displayBrief}
                                 </span>
@@ -472,45 +530,10 @@ export function AgentToolGroupCard({
                                 />
                               )}
 
-                              {(row.status === "running" || row.status === "done") && (
-                                <span
-                                  aria-hidden="true"
-                                  data-testid="agent-tool-step-morph"
-                                  data-state={row.status === "done" ? "done" : "running"}
-                                  className="sp-action-icon-morph"
-                                >
-                                  <Loader2
-                                    className={cn(
-                                      "h-3.5 w-3.5 animate-spin",
-                                      EO_MONOCHROME_ICON_CLASS,
-                                      row.status === "running" ? "is-shown" : "is-hidden"
-                                    )}
-                                  />
-                                  <svg
-                                    viewBox="0 0 16 16"
-                                    fill="none"
-                                    className={cn(
-                                      "h-3.5 w-3.5",
-                                      EO_MONOCHROME_ICON_CLASS,
-                                      row.status === "done" ? "is-shown" : "is-hidden"
-                                    )}
-                                  >
-                                    <path
-                                      d="M3.5 8.5L6.5 11.5L12.5 4.5"
-                                      stroke="currentColor"
-                                      strokeWidth="1.6"
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      className={
-                                        row.status === "done" &&
-                                        freshlyDoneRowKeys.has(rawRound?.call_id || `row-${rIdx}`)
-                                          ? "sp-check-draw"
-                                          : undefined
-                                      }
-                                    />
-                                  </svg>
-                                </span>
-                              )}
+                              <AgentToolStepStatus
+                                status={row.status}
+                                freshlyDone={freshlyDoneRowKeys.has(rawRound?.call_id || `row-${rIdx}`)}
+                              />
                             </div>
                           </>
                         );
@@ -519,6 +542,7 @@ export function AgentToolGroupCard({
                             type="button"
                             onClick={() => toggleRowDetail(rIdx)}
                             aria-expanded={isRowDetailOpen}
+                            aria-label={`${row.name_zh}，${rowStatusLabel}${localScopeLabel ? `，${localScopeLabel}` : ""}`}
                             data-testid="agent-tool-row-trigger"
                             className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent rounded"
                           >
@@ -552,7 +576,17 @@ export function AgentToolGroupCard({
                       )}
                     </div>
 
-                    {isRowDetailOpen && (inputSummary || outputSummary || displayBrief || row.summaryZh) && (
+                    <CollapsiblePanel
+                      open={Boolean(
+                        isRowDetailOpen &&
+                          (inputSummary ||
+                            outputSummary ||
+                            displayBrief ||
+                            row.summaryZh ||
+                            rowWebSources.length > 0)
+                      )}
+                      duration="fast"
+                    >
                       <div
                         data-testid="agent-tool-row-detail-drawer"
                         className="mt-1.5 rounded-md border border-sp-line bg-sp-card/70 px-2.5 py-2 space-y-1 text-xs leading-relaxed text-sp-text-secondary break-words whitespace-normal select-text"
@@ -577,6 +611,41 @@ export function AgentToolGroupCard({
                             </span>
                           </div>
                         )}
+                        {rowWebSources.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-1">
+                            {rowWebSources.map((src) => (
+                              <button
+                                key={src.source_id}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (/^https?:\/\//i.test(src.url)) {
+                                    void openExternalUrl(src.url);
+                                  }
+                                }}
+                                title={`${src.title} — ${src.url}`}
+                                className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer"
+                              >
+                                <code className="font-mono text-xs font-semibold text-sp-text">
+                                  [{src.source_id}]
+                                </code>
+                                <span className="max-w-36 truncate">{src.domain}</span>
+                                <ExternalLink className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </CollapsiblePanel>
+                    {exportedFilename && (
+                      <div
+                        data-testid="agent-tool-file-activity"
+                        className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-sp-text-muted"
+                      >
+                        <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate" title={exportedFilename}>
+                          {t("agent.exportedFile.activity", { name: exportedFilename })}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -585,7 +654,7 @@ export function AgentToolGroupCard({
             })}
           </div>
         </div>
-      )}
+      </CollapsiblePanel>
     </div>
   );
 }

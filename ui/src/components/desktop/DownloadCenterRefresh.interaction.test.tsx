@@ -222,7 +222,54 @@ test("W5-8 R1 - 下载中心外部任务刷新与修订冲突单次重试交互�
   );
 
   await suite.test(
-    "3. Landsat 官方原始归档长标题准备卡完整保留标题且不在状态胶囊重复拼接",
+    "3. 创建失败卡显示真实原因，重试复用原卡片并恢复创建中状态",
+    async () => {
+      let retryCount = 0;
+      const Harness = () => {
+        const [preparations, setPreparations] = useState<React.ComponentProps<typeof DownloadCenterPage>["pendingPreparations"]>([
+          {
+            id: "prep-nisar-failed",
+            title: "NISAR L 波段 RSLC",
+            count: 2,
+            outputRoot: "E:\\GAMMA_test\\L_Band",
+            status: "failed",
+            error: "EARTHDATA_AUTH_REQUIRED: 请先登录 NASA Earthdata 账号",
+            onRetry: () => {
+              retryCount += 1;
+              setPreparations([{
+                id: "prep-nisar-failed",
+                title: "NISAR L 波段 RSLC",
+                count: 2,
+                outputRoot: "E:\\GAMMA_test\\L_Band",
+                status: "preparing",
+              }]);
+            },
+          },
+        ]);
+        return (
+          <DownloadCenterPage
+            pendingPreparations={preparations}
+            onDismissPreparation={(id) => setPreparations((prev) => prev?.filter((item) => item.id !== id))}
+          />
+        );
+      };
+      const view = render(<Harness />);
+      assert.ok(view.getByRole("alert").textContent?.includes("EARTHDATA_AUTH_REQUIRED"));
+      assert.ok(view.getByRole("alert").textContent?.includes("NASA Earthdata"));
+
+      assert.ok(view.getByRole("button", { name: "关闭" }));
+      const retryButton = view.getByRole("button", { name: "重试" });
+      fireEvent.click(retryButton);
+      fireEvent.click(retryButton);
+      assert.equal(retryCount, 1, "rapid double-click must not submit twice");
+      assert.ok(view.queryByRole("alert") === null);
+      assert.ok(view.getByText("正在创建下载任务…"));
+      assert.equal(view.queryByRole("button", { name: "重试" }), null);
+    }
+  );
+
+  await suite.test(
+    "4. Landsat 官方原始归档长标题准备卡完整保留标题且不在状态胶囊重复拼接",
     async () => {
       __resetFixtureState();
       const longTitle = "Landsat C2 L2 · 官方原始归档 (.tar)";
@@ -243,6 +290,98 @@ test("W5-8 R1 - 下载中心外部任务刷新与修订冲突单次重试交互�
       assert.equal(titleNode.textContent, longTitle);
       assert.equal(view.getAllByText("正在创建下载任务…").length, 1);
       assert.equal(view.queryByText(`正在创建 ${longTitle} 下载任务…`), null);
+    }
+  );
+
+  await suite.test(
+    "5. NISAR V2 子集任务从规划中(total_bytes=null)平滑推进至科学下载(1.59GB)并最终落入终态",
+    async () => {
+      __resetFixtureState();
+      const { timers, tick } = createManualTimers();
+      let phase: "planning" | "downloading" | "failed" | "completed" = "planning";
+
+      const buildTask = (): ApplicationTask => {
+        const base: ApplicationTask = {
+          task_id: "nisar-sband-live-transition",
+          revision: phase === "failed" || phase === "completed" ? 6 : 5,
+          category: "scene_download",
+          task_type: "nisar_subset",
+          name: "NISAR S-Band RSLC · 字节区间裁剪",
+          provider: "ISRO Bhoonidhi",
+          dataset: "sar.nisar.s.ssar.rslc.v1",
+          status:
+            phase === "failed"
+              ? "failed"
+              : phase === "completed"
+                ? "completed"
+                : "running",
+          done_bytes:
+            phase === "planning"
+              ? 197_856_346
+              : phase === "downloading"
+                ? 500_000_000
+                : phase === "completed"
+                  ? 1_189_981_349
+                  : 0,
+          total_bytes:
+            phase === "planning"
+              ? null
+              : phase === "completed"
+                ? 1_189_981_349
+                : 1_591_836_167,
+          source_total_bytes: 37_961_198_973,
+          network_bytes_received:
+            phase === "planning" ? 197_856_346 : 1_591_844_000,
+          bytes_per_second: phase === "downloading" ? 1_200_000 : 0,
+          speed_formatted: phase === "downloading" ? "1.1 MB/s" : undefined,
+          items_count: 1,
+          completed_items_count: phase === "completed" ? 1 : 0,
+          failed_items_count: phase === "failed" ? 1 : 0,
+          created_at: "2026-12-16T15:11:25.136Z",
+          updated_at:
+            phase === "planning"
+              ? "2026-12-16T15:24:20Z"
+              : phase === "downloading"
+                ? "2026-12-16T15:28:00Z"
+                : "2026-12-16T15:35:05Z",
+          error:
+            phase === "failed"
+              ? { code: "NISAR_SUBSET_ARTIFACT_INVALID", message_zh: "本地复核未通过" }
+              : null,
+        };
+        return base;
+      };
+
+      const source = createTaskOverviewSource({
+        fetchTasks: async () => [buildTask()],
+        pollIntervalMs: 1000,
+        timers,
+      });
+
+      function TransitionHarness() {
+        const [tasks, setTasks] = useState<ApplicationTask[]>([]);
+        useEffect(() => source.subscribe((fresh) => setTasks(fresh)), []);
+        return <DownloadCenterPage tasks={tasks} />;
+      }
+
+      const view = render(<TransitionHarness />);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      assert.ok(view.getByText(/规划裁剪中/));
+
+      phase = "downloading";
+      await tick();
+      assert.ok(view.getByText(/476\.8 MB \/ 1\.5 GB/));
+      assert.equal(view.queryByText(/规划裁剪中/), null);
+
+      phase = "failed";
+      await tick();
+      assert.ok(view.getByText(/本地复核未通过/));
+
+      phase = "completed";
+      await tick();
+      assert.ok(view.getByText(/1\.1 GB \/ 1\.1 GB/));
     }
   );
 });

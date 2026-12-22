@@ -1,15 +1,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use insar_core::{
     DownloadFailure, DownloadItemProgress, DownloadItemResult, DownloadOutcome, FrozenTaskSnapshot,
-    NisarSubsetPlanV2, SnapshotItem, StoreTaskCommand, StoreUpdateTaskRequest, TaskRuntimeSnapshot,
-    TaskStateCommandKind,
+    NisarSubsetPlanV2, SnapshotItem, StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus,
+    TaskRuntimeSnapshot, TaskStateCommandKind,
 };
 use insar_store::{
     parse_nisar_subset_plan_v2_envelope, parse_nisar_subset_prepared_intent_v2_envelope,
@@ -25,7 +25,7 @@ use insar_store::{
 
 use crate::disk_guard::{
     default_free_space_probe, stderr_disk_probe_log, CachedDiskVerdict, CoordinatorDiskGuard,
-    DiskProbeLogSink, FreeSpaceProbe,
+    DiskProbeLogSink, FreeSpaceProbe, DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
 };
 use crate::transfer_engine_prefs::{
     active_transfer_engine_prefs, active_transfer_engine_prefs_override, SmartConcurrencyInputs,
@@ -219,6 +219,7 @@ impl OrbitRecheckGate {
 struct ProgressForwardingGate {
     last_sent_at: Option<Instant>,
     last_status: Option<insar_core::DownloadItemStatus>,
+    last_total_bytes: Option<u64>,
     last_rate_positive: bool,
 }
 
@@ -226,6 +227,8 @@ impl ProgressForwardingGate {
     fn should_forward(&mut self, progress: &DownloadItemProgress, now: Instant) -> bool {
         let first = self.last_sent_at.is_none();
         let status_changed = self.last_status.as_ref() != Some(&progress.status);
+        let total_appeared_or_changed =
+            progress.total_bytes.is_some() && self.last_total_bytes != progress.total_bytes;
         let terminal_bytes = progress
             .total_bytes
             .is_some_and(|total| progress.bytes_completed >= total);
@@ -236,11 +239,16 @@ impl ProgressForwardingGate {
         let interval_elapsed = self
             .last_sent_at
             .is_some_and(|last| now.saturating_duration_since(last) >= PROGRESS_PERSIST_INTERVAL);
-        let forward =
-            first || status_changed || terminal_bytes || transfer_stopped || interval_elapsed;
+        let forward = first
+            || status_changed
+            || total_appeared_or_changed
+            || terminal_bytes
+            || transfer_stopped
+            || interval_elapsed;
         if forward {
             self.last_sent_at = Some(now);
             self.last_status = Some(progress.status.clone());
+            self.last_total_bytes = progress.total_bytes;
             self.last_rate_positive = progress.bytes_per_second > 0.0;
         }
         forward
@@ -297,6 +305,208 @@ impl UnrecordedFinishBackoff {
 
     fn holds(&self, key: &(String, String), now: Instant) -> bool {
         self.blocked.contains(key) || self.waits.get(key).is_some_and(|(until, _)| now < *until)
+    }
+}
+
+/// Item 49: appended once to a failure that settles after its one
+/// end-of-batch tail retry was already spent, so the diagnostic records the
+/// automatic retry honestly instead of looking like a first failure.
+const TAIL_RETRY_EXHAUSTED_MARKER: &str = "；已尝试过 1 次批次末尾自动重试";
+
+/// Item 49: the lifecycle of the one end-of-batch tail retry an item owns
+/// after it exhausted its in-place retries with an isolated remote-server
+/// hiccup (`timeout` / `stream_interrupted`).
+/// - `Pending`: re-enqueued and held out of ordinary claims until every
+///   healthy sibling has finished;
+/// - `Dispatched`: claimed for its one tail retry and in flight;
+/// - `Exhausted`: the one tail retry was spent and failed; the item is
+///   never claimed again and settles terminally at the batch tail.
+///
+/// Coordinator-lifetime bookkeeping: a restart loses the deferral, and the
+/// re-enqueued item is claimed by the ordinary queue path (an immediate
+/// retry, which is safe — the cap only binds within one coordinator
+/// lifetime, and no restart happens on its own).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TailRetryState {
+    #[default]
+    Pending,
+    Dispatched,
+    Exhausted,
+}
+
+struct TailRetryEntry {
+    state: TailRetryState,
+    /// The failed result of the spent tail retry (marker stamped), persisted
+    /// when the item settles terminally at the batch tail. Popped only once
+    /// the settlement transition has committed.
+    settle_result: Option<DownloadItemResult>,
+    /// The task's latest user retry/cancel event sequence observed when
+    /// this entry was created. A later explicit user retry/cancel (even one
+    /// that happens entirely between two reconcile ticks) starts a fresh
+    /// retry generation: the entry predating it must be cleared, or the
+    /// fresh user-retried item could be marked failed with the stale
+    /// exhausted result without ever downloading.
+    user_action_seq: Option<u64>,
+}
+
+#[derive(Default)]
+struct TailRetryBookkeeping {
+    entries: HashMap<(String, String), TailRetryEntry>,
+}
+
+impl TailRetryBookkeeping {
+    fn state_of(&self, key: &(String, String)) -> Option<TailRetryState> {
+        self.entries.get(key).map(|entry| entry.state)
+    }
+
+    fn is_pending(&self, key: &(String, String)) -> bool {
+        self.state_of(key) == Some(TailRetryState::Pending)
+    }
+
+    fn is_dispatched(&self, key: &(String, String)) -> bool {
+        self.state_of(key) == Some(TailRetryState::Dispatched)
+    }
+
+    fn is_exhausted(&self, key: &(String, String)) -> bool {
+        self.state_of(key) == Some(TailRetryState::Exhausted)
+    }
+
+    fn defer(&mut self, key: (String, String), user_action_seq: Option<u64>) {
+        self.entries.insert(
+            key,
+            TailRetryEntry {
+                state: TailRetryState::Pending,
+                settle_result: None,
+                user_action_seq,
+            },
+        );
+    }
+
+    /// Clone the saved settlement result without removing it: the entry is
+    /// dropped only once the Store transition commits, so a transient
+    /// SQLite busy error never strands the task in Exhausted.
+    fn peek_settle_result(&self, key: &(String, String)) -> Option<DownloadItemResult> {
+        self.entries
+            .get(key)
+            .and_then(|entry| entry.settle_result.clone())
+    }
+
+    fn mark_dispatched(&mut self, key: &(String, String)) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.state = TailRetryState::Dispatched;
+        }
+    }
+
+    /// A cooperative pause (user or disk-low) during an in-flight tail retry
+    /// never burns the retry: the entry reverts to pending and the item is
+    /// claimed again after the pause is lifted.
+    fn revert_to_pending(&mut self, key: &(String, String)) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.state = TailRetryState::Pending;
+        }
+    }
+
+    fn mark_exhausted(&mut self, key: &(String, String), result: DownloadItemResult) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.state = TailRetryState::Exhausted;
+            entry.settle_result = Some(result);
+        }
+    }
+
+    /// Take the failed result of the spent tail retry (marker stamped) for
+    /// terminal settlement at the batch tail.
+    fn remove(&mut self, key: &(String, String)) {
+        self.entries.remove(key);
+    }
+
+    /// A settled (terminal) item no longer owns a tail-retry entry.
+    fn remove_if_terminal(&mut self, store: &TaskStore, result: &DownloadItemResult) {
+        let key = (result.task_id.clone(), result.item_id.clone());
+        let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
+            return;
+        };
+        let terminal = runtime.completed_item_ids.contains(&result.item_id)
+            || runtime.failed_item_ids.contains(&result.item_id)
+            || runtime.skipped_item_ids.contains(&result.item_id)
+            || runtime.cancelled_item_ids.contains(&result.item_id);
+        if terminal {
+            self.entries.remove(&key);
+        }
+    }
+
+    /// Drop entries whose task left the schedulable set or whose item is no
+    /// longer active/queued (terminal, or explicitly user-paused mid-retry —
+    /// which reverts to pending instead). A user `RetryTask`/`RetryItems`
+    /// always starts from clean tail-retry state: its items left the
+    /// terminal set first, so their entries are gone before the retry.
+    fn reconcile(&mut self, store: &TaskStore, tasks: &[StoredTask]) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let live: HashMap<&str, &TaskRuntimeSnapshot> = tasks
+            .iter()
+            .map(|task| (task.runtime.task_id.as_str(), &task.runtime))
+            .collect();
+        // The current retry generation per live task: any explicit user
+        // retry/cancel event after an entry was created starts a fresh
+        // generation and clears that entry — even when the cancel + retry
+        // happened entirely between two ticks (a snapshot-only check would
+        // never see the intermediate cancelled state, and the stale entry
+        // could mark the fresh user-retried item failed without downloading).
+        let generations: HashMap<&str, Option<u64>> = tasks
+            .iter()
+            .map(|task| {
+                (
+                    task.runtime.task_id.as_str(),
+                    latest_user_retry_sequence(store, &task.runtime.task_id),
+                )
+            })
+            .collect();
+        let mut reverted: Vec<(String, String)> = Vec::new();
+        let keys: Vec<(String, String)> = self.entries.keys().cloned().collect();
+        for key in keys {
+            let Some(runtime) = live.get(key.0.as_str()) else {
+                self.entries.remove(&key);
+                continue;
+            };
+            if runtime.paused_item_ids.contains(&key.1)
+                && self
+                    .entries
+                    .get(&key)
+                    .is_some_and(|entry| entry.state == TailRetryState::Dispatched)
+            {
+                reverted.push(key);
+                continue;
+            }
+            let terminal = runtime.completed_item_ids.contains(&key.1)
+                || runtime.failed_item_ids.contains(&key.1)
+                || runtime.skipped_item_ids.contains(&key.1)
+                || runtime.cancelled_item_ids.contains(&key.1);
+            // A user-paused item still owns its entry: the pause reverted a
+            // dispatched retry to pending, and deleting the entry here would
+            // let a later ResumeItems re-run the item without the 1-retry cap.
+            let owns_state = runtime.active_item_ids.contains(&key.1)
+                || runtime.queued_item_ids.contains(&key.1)
+                || runtime.paused_item_ids.contains(&key.1);
+            // A user retry/cancel after this entry was created starts a fresh
+            // retry generation: the stale entry must go, or it could settle
+            // the fresh user-retried item with its outdated exhausted result.
+            let stale_generation = match self.entries.get(&key) {
+                Some(entry) => match generations.get(key.0.as_str()) {
+                    Some(&current) => entry.user_action_seq != current,
+                    None => false,
+                },
+                None => false,
+            };
+            if terminal || !owns_state || stale_generation {
+                self.entries.remove(&key);
+            }
+        }
+        for key in reverted {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.state = TailRetryState::Pending;
+            }
+        }
     }
 }
 
@@ -527,6 +737,11 @@ pub struct NisarExecutionPlanFreezeAuthority {
 }
 
 impl NisarExecutionPlanFreezeAuthority {
+    /// True once the scheduler coordinator is stopping/shutting down.
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.coordinator_stopping.load(Ordering::SeqCst)
+    }
+
     /// Downloader D3: reads the ledger row of a planned destination and the
     /// item's earlier local reuse decision; a pause or cancellation stops it.
     pub(crate) fn load_local_reuse(
@@ -1225,6 +1440,14 @@ pub trait DownloadWorker: Send + Sync + 'static {
         0
     }
 
+    /// Apply a changed effective route to clients shared with running workers.
+    fn set_network_policy(&self, _policy: insar_core::ProxyPolicy) {}
+
+    /// Apply per-channel proxy policies to clients shared with running workers.
+    fn set_channel_proxy_policies(&self, policies: insar_core::ChannelProxyPolicies) {
+        self.set_network_policy(policies.fallback.route());
+    }
+
     /// Execute with access to the Scheduler-owned NISAR V2 plan-freeze handshake.
     /// Existing workers remain unchanged until they explicitly enter V2 planning.
     fn execute_with_authority(
@@ -1237,6 +1460,13 @@ pub trait DownloadWorker: Send + Sync + 'static {
         let _ = plan_freeze;
         self.execute(work, control, progress)
     }
+
+    /// Bounded lookahead notification for queued items waiting behind active
+    /// workers (such as cold ASF Burst 202 S3 extraction pre-warming).
+    fn notify_queued_lookahead(&self, _task_id: &str, _queued_work: &[DownloadWork]) {}
+
+    /// Cancels any background lookahead activity for `task_id` on pause/cancel/shutdown.
+    fn cancel_task_lookahead(&self, _task_id: &str) {}
 
     fn execute(
         &self,
@@ -1253,6 +1483,7 @@ pub type SharedTaskStore = Arc<Mutex<TaskStore>>;
 
 enum Message {
     Wake,
+    NetworkPolicyChanged,
     Progress(DownloadItemProgress),
     /// Downloader D3-2: a pre-scan job reports decisions and progress.
     LocalScanReport(Box<crate::local_scan::LocalScanReport>),
@@ -1340,6 +1571,7 @@ enum Message {
         response: mpsc::SyncSender<Result<bool, NisarExecutionAnchorAuthorityError>>,
     },
     Finished(DownloadItemResult),
+    S1SafeFinished(String),
     Shutdown,
 }
 
@@ -1369,6 +1601,101 @@ impl PendingCancelledFinish {
             persisted: false,
             restored: false,
         }
+    }
+}
+
+/// Checks shutdown & per-task in-flight guard under a brief Store lock and
+/// extracts immutable Sentinel-1 Burst -> `.SAFE` synthesis inputs so heavy
+/// XML/TIFF assembly can run completely outside `store.lock()`.
+fn try_prepare_s1_safe_for_task(
+    store: &TaskStore,
+    task_id: &str,
+    stopping: &AtomicBool,
+    in_flight: &Mutex<std::collections::HashSet<String>>,
+) -> Option<crate::s1_burst_safe::PreparedS1BurstSafeSynthesis> {
+    if stopping.load(Ordering::SeqCst) {
+        return None;
+    }
+    {
+        let guard = in_flight.lock().ok()?;
+        if guard.contains(task_id) {
+            return None;
+        }
+    }
+    match crate::s1_burst_safe::prepare_s1_burst_safe_synthesis(store, task_id) {
+        Ok(Some(prepared)) => {
+            let mut guard = in_flight.lock().ok()?;
+            if guard.insert(prepared.task_id.clone()) {
+                Some(prepared)
+            } else {
+                None
+            }
+        }
+        Ok(None) | Err(_) => None,
+    }
+}
+
+/// Spawns a bounded background thread to run Sentinel-1 Burst -> `.SAFE`
+/// synthesis completely outside `store.lock()` and off the coordinator thread.
+fn spawn_s1_safe_synthesis_worker(
+    store: SharedTaskStore,
+    prepared: crate::s1_burst_safe::PreparedS1BurstSafeSynthesis,
+    stopping: Arc<AtomicBool>,
+    in_flight: Arc<Mutex<std::collections::HashSet<String>>>,
+    workers: &mut HashMap<String, JoinHandle<()>>,
+    sender: Sender<Message>,
+) {
+    let task_id = prepared.task_id.clone();
+    let task_id_for_worker = task_id.clone();
+    let handle = thread::spawn(move || {
+        let _ = crate::s1_burst_safe::run_prepared_synthesis_off_lock(
+            &store, prepared, &stopping, &in_flight,
+        );
+        let _ = sender.send(Message::S1SafeFinished(task_id_for_worker));
+    });
+    if let Some(prev) = workers.insert(task_id, handle) {
+        let _ = prev.join();
+    }
+}
+
+/// On scheduler startup, recovers any `Completed` task with
+/// `s1_reconstruct_safe = true` that still lacks a terminal synthesis event so
+/// a crash or shutdown right after the last burst item finishes never strands
+/// `stitch_outcome` in `Planned`.
+fn recover_pending_s1_safe_tasks(
+    store: &SharedTaskStore,
+    stopping: &Arc<AtomicBool>,
+    in_flight: &Arc<Mutex<std::collections::HashSet<String>>>,
+    workers: &mut HashMap<String, JoinHandle<()>>,
+    sender: &Sender<Message>,
+) {
+    if stopping.load(Ordering::SeqCst) {
+        return;
+    }
+    let prepared_batch: Vec<crate::s1_burst_safe::PreparedS1BurstSafeSynthesis> = {
+        let Ok(store_guard) = store.lock() else {
+            return;
+        };
+        let Ok(task_ids) = store_guard.list_completed_tasks_pending_s1_burst_safe_synthesis()
+        else {
+            return;
+        };
+        task_ids
+            .into_iter()
+            .filter_map(|task_id| {
+                try_prepare_s1_safe_for_task(&store_guard, &task_id, stopping, in_flight)
+            })
+            .collect()
+    };
+    for prepared in prepared_batch {
+        spawn_s1_safe_synthesis_worker(
+            Arc::clone(store),
+            prepared,
+            Arc::clone(stopping),
+            Arc::clone(in_flight),
+            workers,
+            sender.clone(),
+        );
     }
 }
 
@@ -1612,12 +1939,52 @@ fn transfer_checkpoint_retry_delay(retry_count: u32) -> Duration {
         .min(TRANSFER_CHECKPOINT_RETRY_MAX)
 }
 
+#[derive(Clone, Copy)]
+struct LiveNetworkPolicy {
+    policy: insar_core::ProxyPolicy,
+    policies: Option<insar_core::ChannelProxyPolicies>,
+    fingerprint: insar_provider::network_proxy::ProxyFingerprint,
+    generation: u64,
+}
+
+/// Lightweight handle that lets `ApplicationService::shutdown_with_timeout`
+/// signal the scheduler coordinator to stop even while `ApplicationService`'s
+/// outer `runtime` mutex is held by a slow call.
+#[derive(Clone)]
+pub struct SchedulerStopToken {
+    stopping: Arc<AtomicBool>,
+    fast_drop: Arc<AtomicBool>,
+    sender: Sender<Message>,
+}
+
+impl SchedulerStopToken {
+    pub fn signal_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let _ = self.sender.send(Message::Shutdown);
+    }
+
+    /// Marks the scheduler for fast bounded teardown (`100ms`) inside `Drop`
+    /// after an interactive shutdown timeout has already expired, and signals
+    /// stop. Normal drops without this flag wait up to `2s` so healthy
+    /// coordinators finish cleanly and release SQLite handles.
+    pub fn signal_fast_drop(&self) {
+        self.fast_drop.store(true, Ordering::SeqCst);
+        self.signal_stop();
+    }
+}
+
 pub struct DownloadScheduler {
     sender: Sender<Message>,
     coordinator: Option<JoinHandle<()>>,
     coordinator_stopping: Arc<AtomicBool>,
+    coordinator_fast_drop: Arc<AtomicBool>,
+    coordinator_done: Arc<(Mutex<bool>, Condvar)>,
     dem_limits: Arc<AtomicU64>,
+    worker: Arc<dyn DownloadWorker>,
+    network_policy: Arc<RwLock<Option<LiveNetworkPolicy>>>,
 }
+
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Whole-task admission limits, independent of each task's item concurrency.
 /// Persistence belongs to ApplicationService; this is its current runtime projection.
@@ -1737,6 +2104,7 @@ impl DownloadScheduler {
             diagnostics,
             DemTaskLimits::default(),
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             #[cfg(test)]
             None,
@@ -1763,6 +2131,30 @@ impl DownloadScheduler {
         )
     }
 
+    /// Start with a substituted free-space probe and custom soft timeout for
+    /// bounded single-flight probe tests.
+    pub fn start_with_store_free_space_probe_and_timeout(
+        store: SharedTaskStore,
+        worker: Arc<dyn DownloadWorker>,
+        poll_interval: Duration,
+        probe: Arc<dyn FreeSpaceProbe>,
+        probe_timeout: Duration,
+    ) -> Self {
+        Self::start_internal(
+            store,
+            worker,
+            poll_interval,
+            Arc::new(StderrTransferCheckpointDiagnosticSink),
+            DemTaskLimits::default(),
+            probe,
+            probe_timeout,
+            stderr_disk_probe_log(),
+            #[cfg(test)]
+            None,
+            Arc::new(SystemOrbitRecheckClock),
+        )
+    }
+
     /// `start_with_store_and_free_space_probe` with a substituted sink for the
     /// one-per-task "volume cannot be measured" diagnostic line.
     pub fn start_with_store_free_space_probe_and_log(
@@ -1779,6 +2171,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             DemTaskLimits::default(),
             probe,
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             log,
             #[cfg(test)]
             None,
@@ -1800,6 +2193,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             limits,
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             #[cfg(test)]
             None,
@@ -1824,6 +2218,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             DemTaskLimits::default(),
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             #[cfg(test)]
             None,
@@ -1836,6 +2231,67 @@ impl DownloadScheduler {
     pub fn update_dem_task_limits(&self, limits: DemTaskLimits) {
         self.dem_limits.store(limits.packed(), Ordering::Release);
         self.wake();
+    }
+
+    /// Apply a saved product route immediately, including to clients shared
+    /// with running workers. The coordinator separately watches ambient OS/env
+    /// changes while work or network-paused tasks exist.
+    pub fn has_running_workers(&self) -> bool {
+        ACTIVE_WORKERS.load(Ordering::Acquire) > 0
+    }
+
+    pub fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        let fingerprint = insar_provider::network_proxy::ProxyFingerprint::for_policy(policy);
+        let mut slot = self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = slot.as_ref().copied();
+        let generation = slot.map_or(1, |current| current.generation.saturating_add(1));
+        let changed = previous.is_some_and(|current| {
+            current.policy != policy
+                || current.policies.is_some()
+                || current.fingerprint != fingerprint
+        });
+        *slot = Some(LiveNetworkPolicy {
+            policy,
+            policies: None,
+            fingerprint,
+            generation,
+        });
+        drop(slot);
+        // Startup workers are already constructed with the saved policy. Only
+        // live changes rebuild clients, preserving controlled/custom resolver
+        // registries installed by embedders and loopback acceptance tests.
+        if changed {
+            self.worker.set_network_policy(policy);
+        }
+        let _ = self.sender.send(Message::NetworkPolicyChanged);
+    }
+
+    pub fn set_channel_proxy_policies(&self, policies: insar_core::ChannelProxyPolicies) {
+        let fingerprint =
+            insar_provider::network_proxy::ProxyFingerprint::for_channel_policies(policies);
+        let mut slot = self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = slot.as_ref().copied();
+        let generation = slot.map_or(1, |current| current.generation.saturating_add(1));
+        let changed = previous.is_some_and(|current| {
+            current.policies != Some(policies) || current.fingerprint != fingerprint
+        });
+        *slot = Some(LiveNetworkPolicy {
+            policy: policies.fallback.route(),
+            policies: Some(policies),
+            fingerprint,
+            generation,
+        });
+        drop(slot);
+        if changed {
+            self.worker.set_channel_proxy_policies(policies);
+        }
+        let _ = self.sender.send(Message::NetworkPolicyChanged);
     }
 
     #[cfg(test)]
@@ -1855,6 +2311,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             DemTaskLimits::default(),
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             Some(Arc::clone(&gate)),
             Arc::new(SystemOrbitRecheckClock),
@@ -1870,19 +2327,35 @@ impl DownloadScheduler {
         diagnostics: Arc<dyn TransferCheckpointDiagnosticSink>,
         limits: DemTaskLimits,
         disk_probe: Arc<dyn FreeSpaceProbe>,
+        disk_probe_timeout: Duration,
         disk_log: DiskProbeLogSink,
         #[cfg(test)] freeze_handler_gate: Option<Arc<NisarPlanFreezeHandlerGate>>,
         orbit_clock: Arc<dyn OrbitRecheckClock>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
         let worker_sender = sender.clone();
+        let scheduler_worker = Arc::clone(&worker);
         let coordinator_stopping = Arc::new(AtomicBool::new(false));
         let worker_coordinator_stopping = Arc::clone(&coordinator_stopping);
+        let coordinator_fast_drop = Arc::new(AtomicBool::new(false));
+        let coordinator_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_coordinator_done = Arc::clone(&coordinator_done);
         let dem_limits = Arc::new(AtomicU64::new(limits.packed()));
         let coordinator_dem_limits = Arc::clone(&dem_limits);
+        let network_policy = Arc::new(RwLock::new(None));
+        let coordinator_network_policy = Arc::clone(&network_policy);
         let coordinator = thread::Builder::new()
             .name("insar-download-coordinator".to_string())
             .spawn(move || {
+                struct CoordinatorDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for CoordinatorDoneGuard {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        cvar.notify_all();
+                    }
+                }
+                let _done_guard = CoordinatorDoneGuard(worker_coordinator_done);
                 coordinate(
                     store,
                     worker,
@@ -1895,7 +2368,9 @@ impl DownloadScheduler {
                         stopping: worker_coordinator_stopping,
                         dem_limits: coordinator_dem_limits,
                         disk_probe,
+                        disk_probe_timeout,
                         disk_log,
+                        network_policy: coordinator_network_policy,
                         #[cfg(test)]
                         freeze_handler_gate,
                     },
@@ -1906,7 +2381,19 @@ impl DownloadScheduler {
             sender,
             coordinator: Some(coordinator),
             coordinator_stopping,
+            coordinator_fast_drop,
+            coordinator_done,
             dem_limits,
+            worker: scheduler_worker,
+            network_policy,
+        }
+    }
+
+    pub fn stop_token(&self) -> SchedulerStopToken {
+        SchedulerStopToken {
+            stopping: Arc::clone(&self.coordinator_stopping),
+            fast_drop: Arc::clone(&self.coordinator_fast_drop),
+            sender: self.sender.clone(),
         }
     }
 
@@ -1918,6 +2405,13 @@ impl DownloadScheduler {
         self.stop();
     }
 
+    /// Signals shutdown and waits up to `timeout` for the coordinator and its
+    /// workers to exit cleanly. Returns `true` if joined within `timeout`, or
+    /// `false` if wedged SMB/network threads were detached after the deadline.
+    pub fn shutdown_with_timeout(mut self, timeout: Duration) -> bool {
+        self.stop_with_timeout(timeout)
+    }
+
     fn stop(&mut self) {
         self.coordinator_stopping.store(true, Ordering::SeqCst);
         let _ = self.sender.send(Message::Shutdown);
@@ -1925,11 +2419,53 @@ impl DownloadScheduler {
             let _ = coordinator.join();
         }
     }
+
+    fn stop_with_timeout(&mut self, timeout: Duration) -> bool {
+        self.coordinator_stopping.store(true, Ordering::SeqCst);
+        let _ = self.sender.send(Message::Shutdown);
+        let Some(coordinator) = self.coordinator.take() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.coordinator_done;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
+                drop(done);
+                drop(coordinator);
+                eprintln!(
+                    "download coordinator shutdown timed out after {}ms; detaching",
+                    timeout.as_millis()
+                );
+                return false;
+            }
+            done = cvar
+                .wait_timeout(done, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(done);
+        let _ = coordinator.join();
+        true
+    }
 }
+
+const DEFAULT_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const FAST_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
 impl Drop for DownloadScheduler {
     fn drop(&mut self) {
-        self.stop();
+        // Never block indefinitely inside Drop. After an interactive shutdown
+        // timeout has already expired (`signal_fast_drop`), bail out within
+        // 100ms so UI-thread teardown never stalls. Normal drops wait up to 2s
+        // so healthy coordinators exit cleanly and release SQLite handles.
+        let timeout = if self.coordinator_fast_drop.load(Ordering::Acquire) {
+            FAST_DROP_SHUTDOWN_TIMEOUT
+        } else {
+            DEFAULT_DROP_SHUTDOWN_TIMEOUT
+        };
+        let _ = self.stop_with_timeout(timeout);
     }
 }
 
@@ -1937,7 +2473,9 @@ struct CoordinatorControl {
     stopping: Arc<AtomicBool>,
     dem_limits: Arc<AtomicU64>,
     disk_probe: Arc<dyn FreeSpaceProbe>,
+    disk_probe_timeout: Duration,
     disk_log: DiskProbeLogSink,
+    network_policy: Arc<RwLock<Option<LiveNetworkPolicy>>>,
     #[cfg(test)]
     freeze_handler_gate: Option<Arc<NisarPlanFreezeHandlerGate>>,
 }
@@ -1966,20 +2504,47 @@ fn coordinate(
     let mut checkpoints = TransferCheckpointTracker::default();
     let mut transfer_samples = HashMap::new();
     let mut finish_backoff = UnrecordedFinishBackoff::default();
+    // Item 49: end-of-batch tail-retry deferral bookkeeping (one automatic
+    // tail retry per item that exhausted in-place retries with an isolated
+    // remote hiccup).
+    let mut tail_retries = TailRetryBookkeeping::default();
     let mut pending_cancelled: HashMap<(String, String), PendingCancelledFinish> = HashMap::new();
     restore_pending_cancelled_finishes(&store, &mut pending_cancelled, &mut finish_backoff);
+    let s1_safe_in_flight: Arc<Mutex<std::collections::HashSet<String>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let mut s1_safe_workers: HashMap<String, JoinHandle<()>> = HashMap::new();
+    recover_pending_s1_safe_tasks(
+        &store,
+        &control.stopping,
+        &s1_safe_in_flight,
+        &mut s1_safe_workers,
+        &sender,
+    );
     let mut orbit_gate = OrbitRecheckGate::default();
-    let mut disk = CoordinatorDiskGuard::new(
+    let mut disk = CoordinatorDiskGuard::new_with_timeout(
         Arc::clone(&control.disk_probe),
         Arc::clone(&control.disk_log),
+        control.disk_probe_timeout,
     );
+    let mut last_remaining: HashMap<(String, String), Option<u64>> = HashMap::new();
+    let mut live_item_rates: HashMap<(String, String), f64> = HashMap::new();
+    let mut active_lookahead_tasks: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut last_network_check = Instant::now();
+    let mut observed_network_generation = control
+        .network_policy
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |current| current.generation);
+    // One startup pass discovers persisted network pauses; once neither active
+    // nor network-paused work exists, fingerprint polling stops completely.
+    let mut network_watch_active = true;
     loop {
         // §3.4: the nearest future orbit recheck folds into the existing
         // receive-timeout computation so a due check wakes the coordinator
         // without touching the poll interval constant.
-        let orbit_wake = orbit_gate
-            .next_due(orbit_clock.now_utc_seconds())
-            .map(|due| Duration::from_secs(due - orbit_clock.now_utc_seconds()));
+        let orbit_wake = orbit_wake_duration(&orbit_gate, orbit_clock.now_utc_seconds());
         let timeout = orbit_wake
             .map_or_else(
                 || checkpoints.receive_timeout(Instant::now(), poll_interval),
@@ -1995,20 +2560,56 @@ fn coordinate(
             .map(|pending| pending.retry_at.saturating_duration_since(Instant::now()))
             .fold(timeout, Duration::min);
         let message = receiver.recv_timeout(receive_timeout);
+
         disk.begin_iteration();
         let mut run_schedule = match message {
             Ok(Message::Shutdown) => {
                 control.stopping.store(true, Ordering::SeqCst);
                 scans.shutdown();
+                for (tid, _) in running.keys() {
+                    worker.cancel_task_lookahead(tid);
+                }
                 running.values().for_each(|worker| worker.control.cancel());
+                for task_id in active_lookahead_tasks.drain() {
+                    worker.cancel_task_lookahead(&task_id);
+                }
                 for (_, worker) in running.drain() {
                     let _ = worker.handle.join();
                 }
+                for (_, handle) in s1_safe_workers.drain() {
+                    let _ = handle.join();
+                }
                 return;
             }
+            Ok(Message::S1SafeFinished(task_id)) => {
+                if let Some(handle) = s1_safe_workers.remove(&task_id) {
+                    let _ = handle.join();
+                }
+                false
+            }
             Ok(Message::Progress(progress)) => {
-                // Measured before the Store lock: a slow volume never blocks
-                // Store readers.
+                // Evaluated strictly from cached free space (no blocking probe
+                // on the coordinator thread); stale/missing roots are queued
+                // for the bounded single-flight refresh below.
+                if progress.status == insar_core::DownloadItemStatus::Active {
+                    last_remaining.insert(
+                        (progress.task_id.clone(), progress.item_id.clone()),
+                        progress
+                            .total_bytes
+                            .map(|total| total.saturating_sub(progress.bytes_completed)),
+                    );
+                    if progress.bytes_per_second > 0.0 {
+                        live_item_rates.insert(
+                            (progress.task_id.clone(), progress.item_id.clone()),
+                            progress.bytes_per_second,
+                        );
+                    } else {
+                        live_item_rates
+                            .remove(&(progress.task_id.clone(), progress.item_id.clone()));
+                    }
+                } else {
+                    live_item_rates.remove(&(progress.task_id.clone(), progress.item_id.clone()));
+                }
                 let low = disk_reason_while_writing(&mut disk, &running, &progress);
                 if let Ok(mut store) = store.lock() {
                     persist_progress(&mut store, &progress);
@@ -2022,13 +2623,53 @@ fn coordinate(
                 false
             }
             Ok(Message::LocalScanReport(report)) => {
-                if let Ok(mut store) = store.lock() {
-                    let released = commit_local_scan_report(&mut store, &report);
+                let prepared_s1_safe = if let Ok(mut store_guard) = store.lock() {
+                    let released = commit_local_scan_report(&mut store_guard, &report);
                     scans.report(&report, released);
                     record_local_scan_progress(
-                        &mut store,
+                        &mut store_guard,
                         &report,
                         scans.scan_pending(&report.task_id),
+                    );
+                    match store_guard
+                        .load_scheduler_control_runtime(&report.task_id)
+                        .ok()
+                        .flatten()
+                    {
+                        Some(rt)
+                            if matches!(
+                                rt.status,
+                                TaskLifecycleStatus::Completed
+                                    | TaskLifecycleStatus::Failed
+                                    | TaskLifecycleStatus::Cancelled
+                            ) =>
+                        {
+                            worker.cancel_task_lookahead(&report.task_id);
+                            active_lookahead_tasks.remove(&report.task_id);
+                            if rt.status == TaskLifecycleStatus::Completed {
+                                try_prepare_s1_safe_for_task(
+                                    &store_guard,
+                                    &report.task_id,
+                                    &control.stopping,
+                                    &s1_safe_in_flight,
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(prepared) = prepared_s1_safe {
+                    spawn_s1_safe_synthesis_worker(
+                        Arc::clone(&store),
+                        prepared,
+                        Arc::clone(&control.stopping),
+                        Arc::clone(&s1_safe_in_flight),
+                        &mut s1_safe_workers,
+                        sender.clone(),
                     );
                 }
                 true
@@ -2213,6 +2854,8 @@ fn coordinate(
                 false
             }
             Ok(Message::Finished(result)) => {
+                last_remaining.remove(&(result.task_id.clone(), result.item_id.clone()));
+                live_item_rates.remove(&(result.task_id.clone(), result.item_id.clone()));
                 let finished_worker = running
                     .remove(&(result.task_id.clone(), result.item_id.clone()))
                     .map(|worker| {
@@ -2239,7 +2882,9 @@ fn coordinate(
                     .as_ref()
                     .map(|(_, _, _, revision)| *revision);
                 let cached_snapshot = finished_worker.map(|(snapshot, _, _, _)| snapshot);
-                let scheduled_directly = if result.outcome == DownloadOutcome::Cancelled {
+                let (scheduled_directly, prepared_s1_safe) = if result.outcome
+                    == DownloadOutcome::Cancelled
+                {
                     if let Some(started_revision) = finished_revision {
                         let key = (result.task_id.clone(), result.item_id.clone());
                         finish_backoff.blocked.insert(key.clone());
@@ -2254,7 +2899,7 @@ fn coordinate(
                             .blocked
                             .insert((result.task_id.clone(), result.item_id.clone()));
                     }
-                    false
+                    (false, None)
                 } else if let Ok(mut store) = store.lock() {
                     // Orbit scheduled-fetch S3 (§3.4): an ORB002 finish is a
                     // "not published yet" verdict, not a failure. When the
@@ -2288,7 +2933,7 @@ fn coordinate(
                     {
                         checkpoints.request(&result.task_id, true, Instant::now());
                         let _ = sender.send(Message::Wake);
-                        false
+                        (false, None)
                     } else {
                         let updated_runtime = if preserve {
                             let runtime = finish_budget_migration(
@@ -2305,25 +2950,173 @@ fn coordinate(
                             }
                             runtime
                         } else {
-                            persist_result(&mut store, &result);
-                            let runtime = finish_runtime(&mut store, &result);
-                            if result.outcome != DownloadOutcome::Interrupted {
-                                let recorded = runtime.is_some()
-                                    || !finished_item_still_active(&store, &result);
-                                finish_backoff.observe(
-                                    (result.task_id.clone(), result.item_id.clone()),
-                                    recorded,
-                                    Instant::now(),
-                                );
+                            // Item 49: an isolated remote hiccup (timeout /
+                            // stream_interrupted) whose item still owns its
+                            // one end-of-batch tail retry is deferred to the
+                            // batch tail — healthy siblings keep flowing and
+                            // the item's .part checkpoint survives — instead
+                            // of pausing the whole task mid-batch.
+                            let has_live_sibling_throughput = running.keys().any(|(tid, iid)| {
+                                tid == &result.task_id
+                                    && iid != &result.item_id
+                                    && live_item_rates
+                                        .get(&(tid.clone(), iid.clone()))
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        > 0.0
+                            });
+                            let tail_deferred = defer_tail_retry_for_hiccup_with_siblings(
+                                &mut store,
+                                &result,
+                                &mut tail_retries,
+                                has_live_sibling_throughput,
+                            );
+                            let key = (result.task_id.clone(), result.item_id.clone());
+                            if let Some(requeued) = tail_deferred {
+                                // The item is re-enqueued (pending) or kept
+                                // queued (exhausted); the re-enqueued runtime
+                                // re-enters scheduling so healthy siblings keep
+                                // flowing and the batch tail settles it.
+                                finish_backoff.observe(key, true, Instant::now());
+                                Some(requeued)
+                            } else {
+                                // Keep the transient item Active under a task hold.
+                                // It resumes from .part without becoming terminal.
+                                let mut network_paused = false;
+                                if let Some(cause) = transient_network_pause_cause(&result) {
+                                    let existing = store
+                                        .load_network_paused_tasks()
+                                        .ok()
+                                        .and_then(|mut tasks| tasks.remove(&result.task_id));
+                                    if existing.is_some() {
+                                        network_paused = store
+                                            .append_network_pause_item(
+                                                &result.task_id,
+                                                &result.item_id,
+                                            )
+                                            .is_ok();
+                                    } else if let Ok(Some(runtime)) =
+                                        store.load_scheduler_control_runtime(&result.task_id)
+                                    {
+                                        if !runtime.task_paused {
+                                            let request = StoreUpdateTaskRequest {
+                                                task_id: result.task_id.clone(),
+                                                expected_revision: runtime.revision,
+                                                command: StoreTaskCommand {
+                                                    kind: TaskStateCommandKind::PauseTask,
+                                                    item_ids: vec![],
+                                                },
+                                                event_id: event_id(
+                                                    &result.task_id,
+                                                    &format!("network-pause-{}", result.item_id),
+                                                ),
+                                                occurred_at: result.finished_at.clone(),
+                                            };
+                                            let fingerprint = control
+                                            .network_policy
+                                            .read()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .as_ref()
+                                            .map_or_else(
+                                                || insar_provider::network_proxy::ProxyFingerprint::for_policy(insar_core::ProxyPolicy::System).token(),
+                                                |current| match current.policies {
+                                                    Some(policies) => insar_provider::network_proxy::ProxyFingerprint::for_channel_policies(policies).token(),
+                                                    None => insar_provider::network_proxy::ProxyFingerprint::for_policy(current.policy).token(),
+                                                },
+                                            );
+                                            if store
+                                                .pause_task_for_network(
+                                                    &request,
+                                                    cause,
+                                                    &result.item_id,
+                                                    &runtime.active_item_ids,
+                                                    fingerprint,
+                                                )
+                                                .is_ok()
+                                            {
+                                                network_paused = true;
+                                                network_watch_active = true;
+                                                // A failure settling into the network
+                                                // pause carries its tail-retry note
+                                                // on the pause event; persist_result
+                                                // would delete download_progress.
+                                                if result.failure.as_ref().is_some_and(|failure| {
+                                                    failure
+                                                        .reason_zh
+                                                        .contains(TAIL_RETRY_EXHAUSTED_MARKER)
+                                                }) {
+                                                    let _ = store.append_network_pause_diagnostic(
+                                                        &result.task_id,
+                                                        TAIL_RETRY_EXHAUSTED_MARKER,
+                                                    );
+                                                }
+                                                worker.cancel_task_lookahead(&result.task_id);
+                                                let _ =
+                                                    reconcile_live_controls(&store, &mut running);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !network_paused {
+                                    persist_result(&mut store, &result);
+                                }
+                                let runtime = if network_paused {
+                                    store
+                                        .load_scheduler_control_runtime(&result.task_id)
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    finish_runtime(&mut store, &result)
+                                };
+                                if result.outcome != DownloadOutcome::Interrupted {
+                                    let recorded = runtime.is_some()
+                                        || !finished_item_still_active(&store, &result);
+                                    finish_backoff.observe(
+                                        (result.task_id.clone(), result.item_id.clone()),
+                                        recorded,
+                                        Instant::now(),
+                                    );
+                                }
+                                runtime
                             }
-                            runtime
                         };
+                        tail_retries.remove_if_terminal(&store, &result);
                         if let Some(updated_runtime) = updated_runtime {
-                            if let Some(updated_task) = stored_task_for_updated_runtime(
-                                &store,
-                                cached_snapshot,
-                                updated_runtime,
+                            if matches!(
+                                updated_runtime.status,
+                                TaskLifecycleStatus::Completed
+                                    | TaskLifecycleStatus::Failed
+                                    | TaskLifecycleStatus::Cancelled
                             ) {
+                                worker.cancel_task_lookahead(&result.task_id);
+                                active_lookahead_tasks.remove(&result.task_id);
+                            }
+                            let prepared =
+                                if updated_runtime.status == TaskLifecycleStatus::Completed {
+                                    try_prepare_s1_safe_for_task(
+                                        &store,
+                                        &result.task_id,
+                                        &control.stopping,
+                                        &s1_safe_in_flight,
+                                    )
+                                } else {
+                                    None
+                                };
+                            let scheduled = if let Some(updated_task) =
+                                stored_task_for_updated_runtime(
+                                    &store,
+                                    cached_snapshot,
+                                    updated_runtime,
+                                ) {
+                                let other_bhoonidhi_active =
+                                    if is_bhoonidhi_task_snapshot(&updated_task.snapshot) {
+                                        count_other_active_bhoonidhi_items(
+                                            &store,
+                                            &updated_task.snapshot.task_id,
+                                        )
+                                    } else {
+                                        0
+                                    };
                                 schedule_stored_task(
                                     &mut store,
                                     updated_task,
@@ -2337,33 +3130,169 @@ fn coordinate(
                                     &mut disk,
                                     &orbit_gate,
                                     orbit_clock.now_utc_seconds(),
+                                    &mut tail_retries,
+                                    other_bhoonidhi_active,
+                                );
+                                sync_burst_lookahead_for_tasks(
+                                    &store,
+                                    worker.as_ref(),
+                                    &mut active_lookahead_tasks,
                                 );
                                 true
                             } else {
                                 false
-                            }
+                            };
+                            (scheduled, prepared)
                         } else {
-                            false
+                            if store
+                                .load_scheduler_control_runtime(&result.task_id)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|rt| {
+                                    matches!(
+                                        rt.status,
+                                        TaskLifecycleStatus::Completed
+                                            | TaskLifecycleStatus::Failed
+                                            | TaskLifecycleStatus::Cancelled
+                                    )
+                                })
+                            {
+                                worker.cancel_task_lookahead(&result.task_id);
+                                active_lookahead_tasks.remove(&result.task_id);
+                            }
+                            (false, None)
                         }
                     }
                 } else {
-                    false
+                    (false, None)
                 };
+                if let Some(prepared) = prepared_s1_safe {
+                    spawn_s1_safe_synthesis_worker(
+                        Arc::clone(&store),
+                        prepared,
+                        Arc::clone(&control.stopping),
+                        Arc::clone(&s1_safe_in_flight),
+                        &mut s1_safe_workers,
+                        sender.clone(),
+                    );
+                }
                 checkpoints.request(&result.task_id, true, Instant::now());
                 !scheduled_directly
             }
-            Ok(Message::Wake) | Err(RecvTimeoutError::Timeout) => true,
+            Ok(Message::Wake) => true,
+            Ok(Message::NetworkPolicyChanged) => {
+                network_watch_active = true;
+                true
+            }
+            Err(RecvTimeoutError::Timeout) => true,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        // Volumes a scheduling pass asked about are measured here, outside
-        // the Store lock, and that pass is repeated.
-        if disk.refresh_wanted() {
+        // Volumes a scheduling pass or progress sample asked about are measured
+        // here on a bounded single-flight probe thread outside the Store lock,
+        // and that pass is repeated.
+        let disk_refreshed = disk.refresh_wanted_until(&control.stopping);
+        if disk_refreshed {
             run_schedule = true;
         }
         if let Ok(mut store) = store.lock() {
+            if disk_refreshed && !running.is_empty() {
+                let eval_now = Instant::now();
+                let mut low_tasks: Vec<(String, TaskPauseReason)> = Vec::new();
+                for ((task_id, item_id), worker) in &running {
+                    let remaining = last_remaining
+                        .get(&(task_id.clone(), item_id.clone()))
+                        .copied()
+                        .flatten();
+                    if let Some(reason) = disk.evaluate_cached_for_active(
+                        &worker.snapshot.output_root,
+                        remaining,
+                        eval_now,
+                    ) {
+                        low_tasks.push((task_id.clone(), reason));
+                    }
+                }
+                let mut paused_any = false;
+                for (task_id, reason) in low_tasks {
+                    paused_any |= pause_unless_paused(&mut store, &task_id, &reason);
+                }
+                if paused_any {
+                    let _ = reconcile_live_controls(&store, &mut running);
+                }
+            }
             let now = Instant::now();
-            if retry_pending_cancelled_finishes(
+            if !running.is_empty() {
+                network_watch_active = true;
+            }
+            if network_watch_active
+                && now.duration_since(last_network_check) >= Duration::from_secs(4)
+            {
+                let paused = store.load_network_paused_tasks().unwrap_or_default();
+                network_watch_active = !running.is_empty() || !paused.is_empty();
+                let current = control
+                    .network_policy
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .copied();
+                if let Some(current) = current {
+                    let fingerprint = match current.policies {
+                        Some(policies) => {
+                            insar_provider::network_proxy::ProxyFingerprint::for_channel_policies(
+                                policies,
+                            )
+                        }
+                        None => insar_provider::network_proxy::ProxyFingerprint::for_policy(
+                            current.policy,
+                        ),
+                    };
+                    let route_changed = fingerprint != current.fingerprint
+                        || current.generation != observed_network_generation;
+                    let mut eligible_pauses = HashMap::new();
+                    for (task_id, pause) in paused {
+                        if pause.resume_count >= 3 {
+                            let _ = store.mark_network_resume_exhausted(&task_id);
+                            continue;
+                        }
+                        if network_resume_in_cooldown(&pause, &timestamp_now())
+                            || pause.fingerprint == fingerprint.token()
+                        {
+                            continue;
+                        }
+                        eligible_pauses.insert(task_id, pause);
+                    }
+                    let paused_route_changed = !eligible_pauses.is_empty();
+                    if route_changed {
+                        match current.policies {
+                            Some(policies) => worker.set_channel_proxy_policies(policies),
+                            None => worker.set_network_policy(current.policy),
+                        }
+                        if let Some(slot) = control
+                            .network_policy
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_mut()
+                        {
+                            slot.fingerprint = fingerprint;
+                        }
+                        observed_network_generation = current.generation;
+                    }
+                    if route_changed || paused_route_changed {
+                        for (task_id, network_pause) in eligible_pauses {
+                            resume_network_paused_task(
+                                &mut store,
+                                &task_id,
+                                &network_pause,
+                                fingerprint.token(),
+                            );
+                        }
+                        run_schedule = true;
+                    }
+                }
+                last_network_check = now;
+            }
+            if retry_pending_cancelled_finishes_with_lookahead(
                 &mut store,
+                Some((worker.as_ref(), &mut active_lookahead_tasks)),
                 &mut pending_cancelled,
                 &mut finish_backoff,
                 now,
@@ -2399,6 +3328,7 @@ fn coordinate(
             // under active transfers. Wake/Finished/idle ticks remain the scheduling
             // authority for claiming new work.
             if run_schedule {
+                network_watch_active = true;
                 schedule(
                     &mut store,
                     &worker,
@@ -2411,6 +3341,12 @@ fn coordinate(
                     &mut disk,
                     &orbit_gate,
                     orbit_clock.now_utc_seconds(),
+                    &mut tail_retries,
+                );
+                sync_burst_lookahead_for_tasks(
+                    &store,
+                    worker.as_ref(),
+                    &mut active_lookahead_tasks,
                 );
             }
         }
@@ -2420,8 +3356,25 @@ fn coordinate(
     }
 }
 
+#[cfg(test)]
 fn retry_pending_cancelled_finishes(
     store: &mut TaskStore,
+    pending_cancelled: &mut HashMap<(String, String), PendingCancelledFinish>,
+    finish_backoff: &mut UnrecordedFinishBackoff,
+    now: Instant,
+) -> bool {
+    retry_pending_cancelled_finishes_with_lookahead(
+        store,
+        None,
+        pending_cancelled,
+        finish_backoff,
+        now,
+    )
+}
+
+fn retry_pending_cancelled_finishes_with_lookahead(
+    store: &mut TaskStore,
+    mut lookahead: Option<(&dyn DownloadWorker, &mut std::collections::HashSet<String>)>,
     pending_cancelled: &mut HashMap<(String, String), PendingCancelledFinish>,
     finish_backoff: &mut UnrecordedFinishBackoff,
     now: Instant,
@@ -2450,7 +3403,26 @@ fn retry_pending_cancelled_finishes(
             },
         };
         match outcome {
-            Ok(SchedulerCancelledFinish::Retried(_)) | Ok(SchedulerCancelledFinish::Settled(_)) => {
+            Ok(SchedulerCancelledFinish::Retried(_)) => {
+                pending_cancelled.remove(&key);
+                finish_backoff.blocked.remove(&key);
+                finish_backoff.observe(key, true, now);
+                run_schedule = true;
+            }
+            Ok(SchedulerCancelledFinish::Settled(runtime)) => {
+                if runtime.is_none_or(|rt| {
+                    matches!(
+                        rt.status,
+                        TaskLifecycleStatus::Completed
+                            | TaskLifecycleStatus::Failed
+                            | TaskLifecycleStatus::Cancelled
+                    )
+                }) {
+                    if let Some((worker, active_tasks)) = lookahead.as_mut() {
+                        worker.cancel_task_lookahead(&key.0);
+                        active_tasks.remove(&key.0);
+                    }
+                }
                 pending_cancelled.remove(&key);
                 finish_backoff.blocked.remove(&key);
                 finish_backoff.observe(key, true, now);
@@ -2467,6 +3439,10 @@ fn retry_pending_cancelled_finishes(
                     pending.retry_at = now + UnrecordedFinishBackoff::delay(pending.failures);
                     pending.failures = pending.failures.saturating_add(1);
                     continue;
+                }
+                if let Some((worker, active_tasks)) = lookahead.as_mut() {
+                    worker.cancel_task_lookahead(&key.0);
+                    active_tasks.remove(&key.0);
                 }
                 pending_cancelled.remove(&key);
                 finish_backoff.blocked.remove(&key);
@@ -2728,6 +3704,47 @@ fn persist_result_and_orbit_recheck(
 /// Apply one runtime command against the revision just read, retrying once
 /// on a lost revision race (a concurrent pause or cancellation wins and is
 /// respected). Returns the runtime after the applied command.
+fn apply_runtime_command_with_retry(
+    store: &mut TaskStore,
+    task_id: &str,
+    item_id: &str,
+    runtime: &TaskRuntimeSnapshot,
+    kind: TaskStateCommandKind,
+    label: &str,
+    occurred_at: &str,
+) -> Option<TaskRuntimeSnapshot> {
+    let mut request = StoreUpdateTaskRequest {
+        task_id: task_id.to_owned(),
+        expected_revision: runtime.revision,
+        command: StoreTaskCommand {
+            kind,
+            item_ids: vec![item_id.to_owned()],
+        },
+        event_id: event_id(task_id, &format!("{item_id}:{label}")),
+        occurred_at: occurred_at.to_owned(),
+    };
+    let mut attempts = 0;
+    loop {
+        match store.update_task(&request) {
+            Ok(_) => {
+                return store.load_scheduler_control_runtime(task_id).ok().flatten();
+            }
+            Err(StoreError::RevisionConflict) if attempts == 0 => {
+                // A concurrent transition advanced the revision; re-read and
+                // retry once so the Store applies the current state.
+                attempts += 1;
+                let runtime = store
+                    .load_scheduler_control_runtime(task_id)
+                    .ok()
+                    .flatten()?;
+                request.expected_revision = runtime.revision;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Orbit scheduled-fetch S3 (§3.4) wrapper over the shared retry applier.
 fn apply_command_with_revision(
     store: &mut TaskStore,
     runtime: &TaskRuntimeSnapshot,
@@ -2736,38 +3753,354 @@ fn apply_command_with_revision(
     label: &str,
     occurred_at: &str,
 ) -> Option<TaskRuntimeSnapshot> {
-    let mut request = StoreUpdateTaskRequest {
-        task_id: recheck.task_id.clone(),
-        expected_revision: runtime.revision,
-        command: StoreTaskCommand {
-            kind,
-            item_ids: vec![recheck.item_id.clone()],
-        },
-        event_id: event_id(&recheck.task_id, &format!("{}:{label}", recheck.item_id)),
-        occurred_at: occurred_at.to_owned(),
+    apply_runtime_command_with_retry(
+        store,
+        &recheck.task_id,
+        &recheck.item_id,
+        runtime,
+        kind,
+        label,
+        occurred_at,
+    )
+}
+
+/// Item 49: re-enqueue an item that just exhausted its in-place retries with
+/// an isolated remote hiccup, so its ONE end-of-batch tail retry runs after
+/// every healthy sibling has finished instead of pausing the whole task
+/// mid-batch. The failure is recorded truthfully first, then the same
+/// Active → Failed → Queued pair a user-facing retry uses requeues the item
+/// Item 49: atomically re-enqueue an active item as queued for its single
+/// end-of-batch tail retry — or, for an item whose retry just failed, keep it
+/// queued awaiting terminal settlement. One Store transaction (no terminal
+/// result row, no timeline events, `download_progress` untouched); a
+/// concurrent user pause refuses the deferral instead of forcing it.
+fn requeue_for_tail_retry(
+    store: &mut TaskStore,
+    result: &DownloadItemResult,
+) -> Option<TaskRuntimeSnapshot> {
+    store
+        .defer_scheduler_item_for_tail_retry(&result.task_id, &result.item_id, &result.finished_at)
+        .ok()?;
+    store
+        .load_scheduler_control_runtime(&result.task_id)
+        .ok()
+        .flatten()
+}
+
+/// The task's latest explicit user retry/cancel event sequence, if any. A
+/// user retry/cancel starts a fresh retry generation: tail-retry entries
+/// predating it must be cleared even when the cancel + retry happened
+/// entirely between two reconcile ticks (a snapshot-only membership check
+/// would never see the intermediate cancelled state).
+fn latest_user_retry_sequence(store: &TaskStore, task_id: &str) -> Option<u64> {
+    store
+        .latest_user_retry_event_sequence(task_id)
+        .ok()
+        .flatten()
+}
+
+/// Item 49 deferral decision for one finished item. Returns the re-enqueued
+/// runtime when the item is deferred for its single end-of-batch tail retry
+/// (a fresh hiccup), or kept queued for terminal settlement (a spent retry);
+/// None otherwise, and the caller keeps the existing PR #45 network-pause /
+/// failed path.
+const BURST_LOOKAHEAD_WINDOW: usize = 6;
+
+fn is_burst_primary_snapshot_item(item: &insar_core::SnapshotItem) -> bool {
+    let is_burst = item
+        .execution_policy
+        .as_ref()
+        .is_some_and(|p| p.policy_id == "asf.sentinel-1.burst.asset.v1")
+        || item
+            .payload
+            .get("burst_asset")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    let is_primary = item
+        .asset_access
+        .as_ref()
+        .is_some_and(|a| a.role == insar_core::AssetRole::Primary)
+        || item
+            .payload
+            .get("asset_role")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|r| r == "primary");
+    is_burst && is_primary
+}
+
+fn sync_burst_lookahead_for_tasks(
+    store: &TaskStore,
+    worker: &dyn DownloadWorker,
+    active_lookahead_tasks: &mut std::collections::HashSet<String>,
+) {
+    let Ok(tasks) = store.load_scheduler_tasks() else {
+        return;
     };
-    let mut attempts = 0;
-    loop {
-        match store.update_task(&request) {
-            Ok(_) => {
-                return store
-                    .load_scheduler_control_runtime(&recheck.task_id)
-                    .ok()
-                    .flatten();
+    let mut still_running_with_queue: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for stored in tasks {
+        let task_id = stored.snapshot.task_id.clone();
+        if stored.runtime.task_paused
+            || stored.runtime.status != insar_core::TaskLifecycleStatus::Running
+        {
+            worker.cancel_task_lookahead(&task_id);
+            active_lookahead_tasks.remove(&task_id);
+            continue;
+        }
+        if stored.runtime.active_item_ids.is_empty() || stored.runtime.queued_item_ids.is_empty() {
+            continue;
+        }
+        let by_id: HashMap<&str, &insar_core::SnapshotItem> = stored
+            .snapshot
+            .candidates
+            .iter()
+            .map(|c| (c.item_id.as_str(), c))
+            .collect();
+        let mut lookahead = Vec::with_capacity(BURST_LOOKAHEAD_WINDOW);
+        for item_id in &stored.runtime.queued_item_ids {
+            if let Some(item) = by_id.get(item_id.as_str()) {
+                if is_burst_primary_snapshot_item(item) {
+                    lookahead.push(DownloadWork {
+                        task: stored.snapshot.clone(),
+                        item: (*item).clone(),
+                    });
+                    if lookahead.len() >= BURST_LOOKAHEAD_WINDOW {
+                        break;
+                    }
+                }
             }
-            Err(StoreError::RevisionConflict) if attempts == 0 => {
-                // A concurrent transition advanced the revision; re-read and
-                // retry once so the Store applies the current state.
-                attempts += 1;
-                let runtime = store
-                    .load_scheduler_control_runtime(&recheck.task_id)
-                    .ok()
-                    .flatten()?;
-                request.expected_revision = runtime.revision;
-            }
-            Err(_) => return None,
+        }
+        if !lookahead.is_empty() {
+            still_running_with_queue.insert(task_id.clone());
+            active_lookahead_tasks.insert(task_id.clone());
+            worker.notify_queued_lookahead(&task_id, &lookahead);
         }
     }
+    let stale_tasks: Vec<String> = active_lookahead_tasks
+        .iter()
+        .filter(|task_id| !still_running_with_queue.contains(*task_id))
+        .cloned()
+        .collect();
+    for stale_task_id in stale_tasks {
+        worker.cancel_task_lookahead(&stale_task_id);
+        active_lookahead_tasks.remove(&stale_task_id);
+    }
+}
+
+#[allow(dead_code)]
+fn defer_tail_retry_for_hiccup(
+    store: &mut TaskStore,
+    result: &DownloadItemResult,
+    tail_retries: &mut TailRetryBookkeeping,
+) -> Option<TaskRuntimeSnapshot> {
+    defer_tail_retry_for_hiccup_with_siblings(store, result, tail_retries, false)
+}
+
+fn defer_tail_retry_for_hiccup_with_siblings(
+    store: &mut TaskStore,
+    result: &DownloadItemResult,
+    tail_retries: &mut TailRetryBookkeeping,
+    has_live_sibling_throughput: bool,
+) -> Option<TaskRuntimeSnapshot> {
+    let key = (result.task_id.clone(), result.item_id.clone());
+    match tail_retries.state_of(&key) {
+        Some(TailRetryState::Dispatched) => {
+            // This finish completes the item's one tail-retry attempt.
+            if result.outcome == DownloadOutcome::Failed {
+                // The one automatic retry is spent: stamp the honest
+                // diagnostic, move the entry to exhausted and keep the item
+                // queued. It settles terminally at the batch tail — once
+                // every sibling (including sibling tail retries) finished.
+                let mut settle_result = result.clone();
+                if let Some(failure) = settle_result.failure.as_mut() {
+                    stamp_tail_retry_exhausted(&mut failure.reason_zh);
+                }
+                tail_retries.mark_exhausted(&key, settle_result);
+                requeue_for_tail_retry(store, result)
+            } else if result.outcome == DownloadOutcome::Interrupted {
+                // A cooperative pause during the retry never burns the retry.
+                tail_retries.revert_to_pending(&key);
+                None
+            } else {
+                // The tail retry succeeded; the entry is done.
+                tail_retries.remove(&key);
+                None
+            }
+        }
+        _ => {
+            // A fresh hiccup: defer only when no user pause/cancel/terminal
+            // transition is in force.
+            if isolated_remote_hiccup_cause(result).is_none() {
+                let isolated_connect_with_live_siblings = has_live_sibling_throughput
+                    && transient_network_pause_cause(result) == Some("connect");
+                if !isolated_connect_with_live_siblings {
+                    return None;
+                }
+            }
+            let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
+                return None;
+            };
+            if runtime.task_paused
+                || runtime
+                    .paused_item_ids
+                    .iter()
+                    .any(|item| item == &result.item_id)
+                || matches!(
+                    runtime.status,
+                    TaskLifecycleStatus::Failed
+                        | TaskLifecycleStatus::Cancelled
+                        | TaskLifecycleStatus::Completed
+                )
+            {
+                return None;
+            }
+            let requeued = requeue_for_tail_retry(store, result)?;
+            // Record the retry generation this deferral belongs to: any later
+            // explicit user retry/cancel starts a fresh generation and clears
+            // this entry in reconcile.
+            let user_action_seq = latest_user_retry_sequence(store, &result.task_id);
+            tail_retries.defer(key, user_action_seq);
+            Some(requeued)
+        }
+    }
+}
+
+/// Item 49 settle gate: any active or claimable batch work at all — including
+/// sibling tail retries still running or awaiting their one retry — must
+/// finish before an exhausted item settles.
+fn tail_batch_work_remains(
+    runtime: &TaskRuntimeSnapshot,
+    task_id: &str,
+    tail_retries: &TailRetryBookkeeping,
+    orbit_gate: &OrbitRecheckGate,
+    finish_backoff: &UnrecordedFinishBackoff,
+    orbit_now: u64,
+) -> bool {
+    if !runtime.active_item_ids.is_empty() {
+        return true;
+    }
+    runtime.queued_item_ids.iter().any(|item_id| {
+        if orbit_gate.holds(task_id, item_id, orbit_now)
+            || finish_backoff
+                .blocked
+                .contains(&(task_id.to_owned(), item_id.clone()))
+        {
+            return false;
+        }
+        match tail_retries.state_of(&(task_id.to_owned(), (*item_id).clone())) {
+            // A sibling retry still awaits its turn; ordinary queued work
+            // obviously keeps the batch open.
+            Some(TailRetryState::Pending) | None => true,
+            // An exhausted item settles at the tail; a dispatched one is
+            // active and covered above.
+            _ => false,
+        }
+    })
+}
+
+/// Item 49 claim gate: healthy sibling work ahead of the deferred tail
+/// retries. Active healthy items (an item already running ITS tail retry is
+/// not new work — claiming a sibling retry alongside it uses free slots) and
+/// ordinary queued items keep the batch open; queued items held by the orbit
+/// recheck gate or the finish backoff are not batch work; a pending tail
+/// retry is the deferred set itself and never blocks a sibling retry.
+fn tail_sibling_work_remains(
+    runtime: &TaskRuntimeSnapshot,
+    task_id: &str,
+    tail_retries: &TailRetryBookkeeping,
+    orbit_gate: &OrbitRecheckGate,
+    finish_backoff: &UnrecordedFinishBackoff,
+    orbit_now: u64,
+) -> bool {
+    if runtime
+        .active_item_ids
+        .iter()
+        .any(|item_id| !tail_retries.is_dispatched(&(task_id.to_owned(), item_id.clone())))
+    {
+        return true;
+    }
+    runtime.queued_item_ids.iter().any(|item_id| {
+        if orbit_gate.holds(task_id, item_id, orbit_now)
+            || finish_backoff
+                .blocked
+                .contains(&(task_id.to_owned(), item_id.clone()))
+        {
+            return false;
+        }
+        !matches!(
+            tail_retries.state_of(&(task_id.to_owned(), (*item_id).clone())),
+            Some(TailRetryState::Pending) | Some(TailRetryState::Exhausted)
+        )
+    })
+}
+
+/// Item 49: settle exhausted tail-retry items once no sibling batch work
+/// remains — sibling tail retries all ran to completion first. An exhausted
+/// item can never succeed on its own again (its one automatic retry is
+/// spent), so it settles terminally with the honest diagnostic instead of a
+/// network pause that could only re-dispatch it.
+fn settle_exhausted_tail_retries(
+    store: &mut TaskStore,
+    task: &FrozenTaskSnapshot,
+    runtime: &TaskRuntimeSnapshot,
+    tail_retries: &mut TailRetryBookkeeping,
+    orbit_gate: &OrbitRecheckGate,
+    finish_backoff: &UnrecordedFinishBackoff,
+    orbit_now: u64,
+) -> bool {
+    if runtime.task_paused {
+        // A user hold always wins; the entries survive for later.
+        return false;
+    }
+    let exhausted: Vec<String> = runtime
+        .queued_item_ids
+        .iter()
+        .filter(|item_id| tail_retries.is_exhausted(&(task.task_id.clone(), (*item_id).clone())))
+        .cloned()
+        .collect();
+    if exhausted.is_empty() {
+        return false;
+    }
+    if tail_batch_work_remains(
+        runtime,
+        &task.task_id,
+        tail_retries,
+        orbit_gate,
+        finish_backoff,
+        orbit_now,
+    ) {
+        return false;
+    }
+    let mut settled = false;
+    for item_id in exhausted {
+        let key = (task.task_id.clone(), item_id.clone());
+        // Peek (never pop): the entry is dropped only once the settlement
+        // transition commits, so a transient SQLite busy error retries the
+        // settlement next tick instead of stranding the task in Exhausted.
+        let Some(settle_result) = tail_retries.peek_settle_result(&key) else {
+            continue;
+        };
+        let Ok(Some(current)) = store.load_scheduler_control_runtime(&task.task_id) else {
+            continue;
+        };
+        if let Some(_updated) = apply_runtime_command_with_retry(
+            store,
+            &task.task_id,
+            &item_id,
+            &current,
+            TaskStateCommandKind::MarkFailed,
+            "tail-retry-settle",
+            &timestamp_now(),
+        ) {
+            // Truthful terminal record: the failure row carries the
+            // tail-retry-exhausted note. Only now, with the transition
+            // committed, is the entry dropped.
+            persist_result(store, &settle_result);
+            tail_retries.remove(&key);
+            settled = true;
+        }
+    }
+    settled
 }
 
 /// Waiting rows whose item is no longer in the schedulable, queued state are
@@ -2964,12 +4297,17 @@ fn schedule(
     disk: &mut CoordinatorDiskGuard,
     orbit_gate: &OrbitRecheckGate,
     orbit_now: u64,
+    tail_retries: &mut TailRetryBookkeeping,
 ) {
     if reconcile_live_controls(store, running).is_err() {
         return;
     }
-    let Ok(stored) = store.load_scheduler_tasks() else {
-        return;
+    let stored = match store.load_scheduler_tasks() {
+        Ok(stored) => stored,
+        Err(error) => {
+            log_scheduler_error("load_scheduler_tasks", None, error.code());
+            return;
+        }
     };
     scans.retain(
         &stored
@@ -2977,8 +4315,25 @@ fn schedule(
             .map(|task| task.runtime.task_id.clone())
             .collect(),
     );
+    // Item 49: drop tail-retry entries whose task left the schedulable set or
+    // whose item settled or was user-held; a user retry starts clean.
+    tail_retries.reconcile(store, &stored);
+    // Cross-task Bhoonidhi serialization gate: count active items across ALL
+    // Bhoonidhi tasks so two separate S-Band tasks never run concurrent HDF5
+    // Range discovery streams against APISIX.
+    let mut bhoonidhi_active_total: usize = stored
+        .iter()
+        .filter(|t| is_bhoonidhi_task_snapshot(&t.snapshot))
+        .map(|t| t.runtime.active_item_ids.len())
+        .sum();
     for stored_task in stored {
-        schedule_stored_task(
+        let task_is_bhoonidhi = is_bhoonidhi_task_snapshot(&stored_task.snapshot);
+        let other_bhoonidhi_active = if task_is_bhoonidhi {
+            bhoonidhi_active_total.saturating_sub(stored_task.runtime.active_item_ids.len())
+        } else {
+            0
+        };
+        let newly_activated = schedule_stored_task(
             store,
             stored_task,
             worker,
@@ -2991,7 +4346,12 @@ fn schedule(
             disk,
             orbit_gate,
             orbit_now,
+            tail_retries,
+            other_bhoonidhi_active,
         );
+        if task_is_bhoonidhi {
+            bhoonidhi_active_total = bhoonidhi_active_total.saturating_add(newly_activated);
+        }
     }
 }
 
@@ -3016,6 +4376,48 @@ fn commit_local_scan_report(
         }
     }
     released
+}
+
+fn is_bhoonidhi_task_snapshot(task: &insar_core::FrozenTaskSnapshot) -> bool {
+    task.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+        || task
+            .candidates
+            .iter()
+            .any(|item| item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID)
+}
+
+fn count_other_active_bhoonidhi_items(store: &TaskStore, exclude_task_id: &str) -> usize {
+    match store.load_scheduler_tasks() {
+        Ok(tasks) => tasks
+            .iter()
+            .filter(|t| {
+                t.snapshot.task_id != exclude_task_id && is_bhoonidhi_task_snapshot(&t.snapshot)
+            })
+            .map(|t| t.runtime.active_item_ids.len())
+            .sum(),
+        Err(_) => 1,
+    }
+}
+
+#[cfg(test)]
+fn effective_base_concurrency(is_bhoonidhi_task: bool, raw_ceiling: u64) -> u64 {
+    effective_bhoonidhi_base_concurrency(is_bhoonidhi_task, raw_ceiling, 0)
+}
+
+fn effective_bhoonidhi_base_concurrency(
+    is_bhoonidhi_task: bool,
+    raw_ceiling: u64,
+    other_bhoonidhi_active: usize,
+) -> u64 {
+    if is_bhoonidhi_task {
+        if other_bhoonidhi_active > 0 {
+            0
+        } else {
+            raw_ceiling.min(1)
+        }
+    } else {
+        raw_ceiling
+    }
 }
 
 /// Downloader D3-2: records the scan progress after a report. The first
@@ -3063,15 +4465,21 @@ fn schedule_stored_task(
     disk: &mut CoordinatorDiskGuard,
     orbit_gate: &OrbitRecheckGate,
     orbit_now: u64,
-) {
+    tail_retries: &mut TailRetryBookkeeping,
+    other_bhoonidhi_active: usize,
+) -> usize {
     let runtime = stored_task.runtime;
     let task = stored_task.snapshot;
     if runtime.task_paused {
         scans.pause(&task.task_id);
-        return;
+        return 0;
     }
     if !dem_task_has_slot(&task, running, dem_limits) {
-        return;
+        return 0;
+    }
+    let is_bhoonidhi_task = is_bhoonidhi_task_snapshot(&task);
+    if is_bhoonidhi_task && other_bhoonidhi_active > 0 && runtime.active_item_ids.is_empty() {
+        return 0;
     }
     if would_open_item(&runtime, running) {
         // Before any item is opened for writing: no worker starts on a low
@@ -3079,13 +4487,13 @@ fn schedule_stored_task(
         // measurement younger than one second; otherwise one is taken outside
         // the lock and the task is scheduled again right after.
         match disk.cached_verdict(&task.task_id, &task.output_root, Instant::now()) {
-            CachedDiskVerdict::Pending => return,
+            CachedDiskVerdict::Pending => return 0,
             CachedDiskVerdict::Allow => {}
             CachedDiskVerdict::Low(reason) => {
                 if pause_for_disk_low(store, &runtime.task_id, runtime.revision, &reason) {
                     let _ = reconcile_live_controls(store, running);
                 }
-                return;
+                return 0;
             }
         }
     }
@@ -3102,12 +4510,21 @@ fn schedule_stored_task(
         );
     }
     let engine_prefs = active_transfer_engine_prefs();
-    let base_ceiling: u64 = match active_transfer_engine_prefs_override() {
+    let raw_ceiling: u64 = match active_transfer_engine_prefs_override() {
         Some(prefs) => runtime
             .concurrency
             .min(u64::from(prefs.max_concurrent_tasks.max(1))),
         None => runtime.concurrency,
     };
+    // Bhoonidhi APISIX strictly rate-limits concurrent HDF5 Range discovery
+    // requests; serialize Bhoonidhi tasks globally to 1 active scene at a time
+    // across ALL tasks (including already-persisted tasks created with higher
+    // concurrency).
+    let base_ceiling: u64 = effective_bhoonidhi_base_concurrency(
+        is_bhoonidhi_task,
+        raw_ceiling,
+        other_bhoonidhi_active,
+    );
     let effective_concurrency: u64 = if !engine_prefs.smart_concurrency || base_ceiling <= 1 {
         base_ceiling
     } else {
@@ -3141,6 +4558,12 @@ fn schedule_stored_task(
     let capacity = usize::try_from(effective_concurrency)
         .unwrap_or(usize::MAX)
         .saturating_sub(runtime.active_item_ids.len());
+    if is_bhoonidhi_task
+        && (other_bhoonidhi_active > 0
+            || crate::asset_resolver::bhoonidhi::is_bhoonidhi_execution_permit_held())
+    {
+        return 0;
+    }
     // Downloader D3-2: only queued items the pre-scan released are claimed.
     let (claimable, scanning) = scans.claimable(
         &task,
@@ -3160,6 +4583,35 @@ fn schedule_stored_task(
             updated_at: timestamp_now(),
         });
     }
+    // Item 49: settle exhausted tail-retry items once no sibling batch work
+    // remains — sibling tail retries all ran to completion first. This runs
+    // before the claims so a settled item is no longer queued.
+    // Item 49: settle exhausted tail-retry items once no sibling batch work
+    // remains. When this settles the task, no redundant scheduling work
+    // runs in this tick.
+    if settle_exhausted_tail_retries(
+        store,
+        &task,
+        &runtime,
+        tail_retries,
+        orbit_gate,
+        finish_backoff,
+        orbit_now,
+    ) {
+        return 0;
+    }
+    // Item 49 claim gate: while healthy sibling work remains, a deferred
+    // (pending) tail-retry item stays out of the ordinary claims; once the
+    // batch tail is reached it is claimed for its strictly-once retry. An
+    // exhausted item is never claimed again.
+    let sibling_work_remains = tail_sibling_work_remains(
+        &runtime,
+        &task.task_id,
+        tail_retries,
+        orbit_gate,
+        finish_backoff,
+        orbit_now,
+    );
     let claims: Vec<String> = claimable
         .into_iter()
         .filter(|item_id| {
@@ -3172,11 +4624,23 @@ fn schedule_stored_task(
         // it occupies no capacity slot, triggers no ActivateItems and no
         // local scan, and cannot delay another task's items.
         .filter(|item_id| !orbit_gate.holds(&task.task_id, item_id, orbit_now))
+        .filter(|item_id| {
+            match tail_retries.state_of(&(task.task_id.clone(), item_id.clone())) {
+                // Never claimed again: its one automatic retry is spent.
+                Some(TailRetryState::Exhausted) => false,
+                // Held for the batch tail while healthy siblings remain.
+                Some(TailRetryState::Pending) => !sibling_work_remains,
+                // Ordinary item (or a racing entry reconcile should have
+                // removed): claimable as usual.
+                _ => true,
+            }
+        })
         .take(capacity)
         .collect();
     if claims.is_empty() {
-        return;
+        return 0;
     }
+    let claim_count = claims.len();
     let request = StoreUpdateTaskRequest {
         task_id: runtime.task_id.clone(),
         expected_revision: runtime.revision,
@@ -3187,11 +4651,20 @@ fn schedule_stored_task(
         event_id: event_id(&runtime.task_id, "activate"),
         occurred_at: timestamp_now(),
     };
-    let Ok(activated) = store.update_scheduler_runtime(&request) else {
-        return;
+    let activated = match store.update_scheduler_runtime(&request) {
+        Ok(activated) => activated,
+        Err(error) => {
+            log_scheduler_error("activate_items", Some(&runtime.task_id), error.code());
+            return 0;
+        }
     };
     for item_id in claims {
         let key = (task.task_id.clone(), item_id.clone());
+        // Item 49: a claimed pending tail-retry item is now in flight for its
+        // one automatic retry.
+        if tail_retries.is_pending(&key) {
+            tail_retries.mark_dispatched(&key);
+        }
         if let Some(worker) = running.get(&key) {
             worker.control.set_paused(false);
         } else {
@@ -3207,6 +4680,7 @@ fn schedule_stored_task(
             );
         }
     }
+    claim_count
 }
 
 /// Whether scheduling this task would start a worker: an active item without
@@ -3222,6 +4696,157 @@ fn would_open_item(
     let free_slot =
         usize::try_from(runtime.concurrency).unwrap_or(usize::MAX) > runtime.active_item_ids.len();
     unstarted_active || (free_slot && !runtime.queued_item_ids.is_empty())
+}
+
+/// The narrow failure set eligible for proxy-triggered recovery. Retryable
+/// alone is insufficient: auth, disk and invalid-request failures must stay put.
+fn transient_network_pause_cause(result: &DownloadItemResult) -> Option<&'static str> {
+    if result.outcome != DownloadOutcome::Failed {
+        return None;
+    }
+    let failure = result.failure.as_ref()?;
+    if !failure.retryable {
+        return None;
+    }
+    if failure.code == "S2_L1C_NETWORK_FAILED" {
+        return Some("connect");
+    }
+    if failure.code != "DL005" {
+        return None;
+    }
+    network_cause_token(result).and_then(is_transient_network_pause_cause_token)
+}
+
+/// Item 49: the isolated remote-server hiccup set eligible for end-of-batch
+/// tail retry. `connect` / `dns` / `proxy` are deliberately absent: they
+/// mean the local route itself is down (a global outage, not one sick
+/// remote), which keeps PR #45's task-wide network pause intact.
+fn isolated_remote_hiccup_cause(result: &DownloadItemResult) -> Option<&'static str> {
+    if result.outcome != DownloadOutcome::Failed {
+        return None;
+    }
+    let failure = result.failure.as_ref()?;
+    if !failure.retryable || failure.code != "DL005" {
+        return None;
+    }
+    network_cause_token(result).and_then(|cause| match cause {
+        "timeout" | "stream_interrupted" => Some(cause),
+        "tls" if result.bytes_written > 0 => Some("tls"),
+        _ => None,
+    })
+}
+
+fn network_cause_token(result: &DownloadItemResult) -> Option<&'static str> {
+    let failure = result.failure.as_ref()?;
+    let marker = "network_cause=";
+    let start = failure.reason_zh.find(marker)? + marker.len();
+    // The cause token ends at whitespace or a diagnostic delimiter: reasons
+    // such as `network_cause=timeout [source=network]` or
+    // `...；network_cause=stream_interrupted` must not swallow the suffix.
+    let cause = match failure.reason_zh[start..]
+        .find(|c: char| c.is_whitespace() || matches!(c, ';' | '；' | '[' | ']'))
+    {
+        Some(relative) => &failure.reason_zh[start..start + relative],
+        None => &failure.reason_zh[start..],
+    };
+    match cause {
+        "connect" => Some("connect"),
+        "proxy" => Some("proxy"),
+        "dns" => Some("dns"),
+        "timeout" => Some("timeout"),
+        "stream_interrupted" => Some("stream_interrupted"),
+        "tls" => Some("tls"),
+        _ => None,
+    }
+}
+
+/// Item 49: stamp the tail-retry-exhausted note into the human-readable
+/// Chinese sentence (before the first `。`, or before the machine-readable
+/// ` HTTP transport error:` / ` network_cause=` / ` [source=` suffix) so
+/// `failureFirstSentence` keeps it visible on task cards instead of hiding
+/// it behind the transport diagnostic.
+fn stamp_tail_retry_exhausted(reason: &mut String) {
+    if reason.contains(TAIL_RETRY_EXHAUSTED_MARKER) {
+        return;
+    }
+    let earliest = [
+        "。",
+        " HTTP transport error:",
+        " network_cause=",
+        " [source=",
+    ]
+    .iter()
+    .filter_map(|marker| reason.find(marker))
+    .min();
+    match earliest {
+        Some(position) => reason.insert_str(position, TAIL_RETRY_EXHAUSTED_MARKER),
+        None => reason.push_str(TAIL_RETRY_EXHAUSTED_MARKER),
+    }
+}
+
+fn is_transient_network_pause_cause_token(cause: &str) -> Option<&'static str> {
+    match cause {
+        "connect" => Some("connect"),
+        "proxy" => Some("proxy"),
+        "dns" => Some("dns"),
+        "timeout" => Some("timeout"),
+        "stream_interrupted" => Some("stream_interrupted"),
+        "tls" => Some("tls"),
+        _ => None,
+    }
+}
+
+fn network_resume_in_cooldown(pause: &insar_store::StoreNetworkPause, now: &str) -> bool {
+    pause.last_resume_at.as_ref().is_some_and(|last| {
+        parse_utc_seconds(last)
+            .zip(parse_utc_seconds(now))
+            .is_some_and(|(last, now)| now.saturating_sub(last) < 30)
+    })
+}
+
+fn resume_network_paused_task(
+    store: &mut TaskStore,
+    task_id: &str,
+    pause: &insar_store::StoreNetworkPause,
+    fingerprint: u64,
+) -> bool {
+    if pause.fingerprint == fingerprint {
+        return false;
+    }
+    if pause.exhausted || pause.resume_count >= 3 {
+        return false;
+    }
+    let now = timestamp_now();
+    if network_resume_in_cooldown(pause, &now) {
+        return false;
+    }
+    let Ok(Some(runtime)) = store.load_scheduler_control_runtime(task_id) else {
+        return false;
+    };
+    if !runtime.task_paused {
+        return false;
+    }
+    let request = StoreUpdateTaskRequest {
+        task_id: task_id.to_owned(),
+        expected_revision: runtime.revision,
+        command: StoreTaskCommand {
+            kind: TaskStateCommandKind::ResumeTask,
+            item_ids: vec![],
+        },
+        event_id: event_id(task_id, &format!("proxy-recovery-{fingerprint}")),
+        occurred_at: now,
+    };
+    // Only items paused cooperatively by this network hold are resumed.
+    // Explicit user PauseItems entries are not in active_item_ids.
+    let recover = runtime
+        .paused_item_ids
+        .iter()
+        .filter(|item_id| pause.active_item_ids.contains(item_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    store
+        .resume_network_paused_task(&request, pause.resume_count + 1, &recover)
+        .is_ok()
 }
 
 /// The user's pause transition with the typed reason on its event. A lost
@@ -3249,9 +4874,40 @@ fn pause_for_disk_low(
         .is_ok()
 }
 
+fn orbit_wake_duration(orbit_gate: &OrbitRecheckGate, orbit_now: u64) -> Option<Duration> {
+    orbit_gate
+        .next_due(orbit_now)
+        .map(|due| Duration::from_secs(due.saturating_sub(orbit_now)))
+}
+
+fn log_scheduler_error(op: &str, task_id: Option<&str>, code: &str) {
+    static LAST_LOGGED: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    const INTERVAL: Duration = Duration::from_secs(60);
+    let key = match task_id {
+        Some(task_id) => format!("{op}:{task_id}:{code}"),
+        None => format!("{op}:{code}"),
+    };
+    let now = Instant::now();
+    let map = LAST_LOGGED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+    let should_log = guard
+        .get(&key)
+        .is_none_or(|last| now.saturating_duration_since(*last) >= INTERVAL);
+    if should_log {
+        guard.insert(key, now);
+        match task_id {
+            Some(task_id) => {
+                eprintln!("download scheduler {op} failed: task_id={task_id} code={code}")
+            }
+            None => eprintln!("download scheduler {op} failed: code={code}"),
+        }
+    }
+}
+
 /// At the forwarded progress cadence of a writing item, before the Store
-/// lock: the pause reason when the drive is below the floor, counting the
-/// file's unwritten bytes when its size is known.
+/// lock: checks the cached free-space reading (never probing synchronously)
+/// and queues an async single-flight refresh if stale or missing.
 fn disk_reason_while_writing(
     disk: &mut CoordinatorDiskGuard,
     running: &HashMap<(String, String), RunningWorker>,
@@ -3264,7 +4920,12 @@ fn disk_reason_while_writing(
     let remaining = progress
         .total_bytes
         .map(|total| total.saturating_sub(progress.bytes_completed));
-    disk.verdict_while_writing(&progress.task_id, &worker.snapshot.output_root, remaining)
+    disk.cached_verdict_while_writing(
+        &progress.task_id,
+        &worker.snapshot.output_root,
+        remaining,
+        Instant::now(),
+    )
 }
 
 /// Under the Store lock: pause through the user's transition unless the task
@@ -3363,7 +5024,15 @@ fn spawn_if_missing(
         task: cached_snapshot.clone(),
         item,
     };
+    ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
     let handle = thread::spawn(move || {
+        struct ActiveWorkerGuard;
+        impl Drop for ActiveWorkerGuard {
+            fn drop(&mut self) {
+                ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _active_guard = ActiveWorkerGuard;
         let task_id = work.task.task_id.clone();
         let item_id = work.item.item_id.clone();
         let destination = work.task.output_root.clone();
@@ -3599,40 +5268,48 @@ fn finish_runtime(
     store: &mut TaskStore,
     result: &DownloadItemResult,
 ) -> Option<TaskRuntimeSnapshot> {
-    let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
-        return None;
-    };
-    let terminal = runtime.completed_item_ids.contains(&result.item_id)
-        || runtime.failed_item_ids.contains(&result.item_id)
-        || runtime.skipped_item_ids.contains(&result.item_id)
-        || runtime.cancelled_item_ids.contains(&result.item_id);
-    if terminal {
-        return None;
-    }
+    finish_runtime_with_hook(store, result, |_| {})
+}
+
+fn finish_runtime_with_hook(
+    store: &mut TaskStore,
+    result: &DownloadItemResult,
+    mut after_load_hook: impl FnMut(&mut TaskStore),
+) -> Option<TaskRuntimeSnapshot> {
     if result.outcome == DownloadOutcome::Interrupted {
-        // Task-level pause sets task_paused while the active worker is still in
-        // flight. When that worker cooperatively stops, make the durable item
-        // state match the recoverable transfer/science checkpoint. Item-level
-        // PauseItems has already performed this move before the worker exits.
-        if runtime.paused_item_ids.contains(&result.item_id) {
-            return None;
-        }
-        if runtime.task_paused && runtime.active_item_ids.contains(&result.item_id) {
-            return store
-                .update_scheduler_runtime(&StoreUpdateTaskRequest {
-                    task_id: result.task_id.clone(),
-                    expected_revision: runtime.revision,
-                    command: StoreTaskCommand {
-                        kind: TaskStateCommandKind::PauseItems,
-                        item_ids: vec![result.item_id.clone()],
-                    },
-                    event_id: event_id(&result.task_id, &format!("{}:pause", result.item_id)),
-                    occurred_at: result.finished_at.clone(),
-                })
-                .ok();
+        for attempt in 0..4 {
+            let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
+                return None;
+            };
+            after_load_hook(store);
+            let terminal = runtime.completed_item_ids.contains(&result.item_id)
+                || runtime.failed_item_ids.contains(&result.item_id)
+                || runtime.skipped_item_ids.contains(&result.item_id)
+                || runtime.cancelled_item_ids.contains(&result.item_id);
+            if terminal || runtime.paused_item_ids.contains(&result.item_id) {
+                return None;
+            }
+            if !(runtime.task_paused && runtime.active_item_ids.contains(&result.item_id)) {
+                return None;
+            }
+            match store.update_scheduler_runtime(&StoreUpdateTaskRequest {
+                task_id: result.task_id.clone(),
+                expected_revision: runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::PauseItems,
+                    item_ids: vec![result.item_id.clone()],
+                },
+                event_id: event_id(&result.task_id, &format!("{}:pause", result.item_id)),
+                occurred_at: result.finished_at.clone(),
+            }) {
+                Ok(updated) => return Some(updated),
+                Err(insar_store::StoreError::RevisionConflict) if attempt + 1 < 4 => continue,
+                Err(_) => return None,
+            }
         }
         return None;
     }
+
     let kind = match result.outcome {
         DownloadOutcome::Completed => TaskStateCommandKind::MarkCompleted,
         DownloadOutcome::Skipped => TaskStateCommandKind::MarkSkipped,
@@ -3640,18 +5317,34 @@ fn finish_runtime(
         DownloadOutcome::Cancelled => TaskStateCommandKind::CancelItems,
         DownloadOutcome::Interrupted => return None,
     };
-    store
-        .update_scheduler_runtime(&StoreUpdateTaskRequest {
+    for attempt in 0..4 {
+        let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
+            return None;
+        };
+        after_load_hook(store);
+        let terminal = runtime.completed_item_ids.contains(&result.item_id)
+            || runtime.failed_item_ids.contains(&result.item_id)
+            || runtime.skipped_item_ids.contains(&result.item_id)
+            || runtime.cancelled_item_ids.contains(&result.item_id);
+        if terminal {
+            return None;
+        }
+        match store.update_scheduler_runtime(&StoreUpdateTaskRequest {
             task_id: result.task_id.clone(),
             expected_revision: runtime.revision,
             command: StoreTaskCommand {
-                kind,
+                kind: kind.clone(),
                 item_ids: vec![result.item_id.clone()],
             },
             event_id: event_id(&result.task_id, &result.item_id),
             occurred_at: result.finished_at.clone(),
-        })
-        .ok()
+        }) {
+            Ok(updated) => return Some(updated),
+            Err(insar_store::StoreError::RevisionConflict) if attempt + 1 < 4 => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn event_id(task_id: &str, label: &str) -> String {
@@ -4137,5 +5830,759 @@ mod tests {
             transfer_checkpoint_retry_delay(u32::MAX),
             TRANSFER_CHECKPOINT_RETRY_MAX
         );
+    }
+
+    #[test]
+    fn finish_runtime_retries_on_concurrent_revision_conflict_and_settles_parent() {
+        use insar_core::{
+            DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenSearchBatch, SnapshotItem,
+            StoreCreateTaskRequest, StoreSearchBatchRequest, TaskLifecycleStatus,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "insar-sched-rev-conflict-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+        let mut store = TaskStore::open(&db_path).unwrap();
+        let make_cand = |item_id: &str| SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: item_id.to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-rev".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-15T00:00:00Z".to_owned(),
+                    aoi_name: "fixture".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: vec![make_cand("item-1"), make_cand("item-2")],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "batch-rev".to_owned(),
+                    checked_item_ids: vec![],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .unwrap();
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: "task-rev".to_owned(),
+                batch_id: "batch-rev".to_owned(),
+                selected_item_ids: vec!["item-1".to_owned(), "item-2".to_owned()],
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 25,
+                output_root: out_dir.clone(),
+                layout: DownloadLayout::Direct,
+                concurrency: 2,
+                created_at: "2026-12-15T00:00:00Z".to_owned(),
+            })
+            .unwrap();
+        store
+            .update_scheduler_runtime(&StoreUpdateTaskRequest {
+                task_id: "task-rev".to_owned(),
+                expected_revision: 0,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::ActivateItems,
+                    item_ids: vec!["item-1".to_owned(), "item-2".to_owned()],
+                },
+                event_id: "activate-both".to_owned(),
+                occurred_at: "2026-12-15T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+        store
+            .update_scheduler_runtime(&StoreUpdateTaskRequest {
+                task_id: "task-rev".to_owned(),
+                expected_revision: 1,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::MarkFailed,
+                    item_ids: vec!["item-2".to_owned()],
+                },
+                event_id: "fail-item-2".to_owned(),
+                occurred_at: "2026-12-15T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+
+        // Simulate a concurrent writer bumping revision right between
+        // `load_scheduler_control_runtime` and `update_scheduler_runtime`
+        // (for instance, a sibling item update or IPC command landing first).
+        let mut bumped = false;
+        let result = DownloadItemResult {
+            task_id: "task-rev".to_owned(),
+            item_id: "item-1".to_owned(),
+            outcome: DownloadOutcome::Completed,
+            destination: out_dir.join("item-1.h5"),
+            bytes_written: 100,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-15T00:00:03Z".to_owned(),
+        };
+        let updated = finish_runtime_with_hook(&mut store, &result, |hook_store| {
+            if !bumped {
+                bumped = true;
+                hook_store
+                    .update_scheduler_runtime(&StoreUpdateTaskRequest {
+                        task_id: "task-rev".to_owned(),
+                        expected_revision: 2,
+                        command: StoreTaskCommand {
+                            kind: TaskStateCommandKind::PauseItems,
+                            item_ids: vec!["item-1".to_owned()],
+                        },
+                        event_id: "concurrent-pause".to_owned(),
+                        occurred_at: "2026-12-15T00:00:02.500Z".to_owned(),
+                    })
+                    .unwrap();
+            }
+        })
+        .expect("finish_runtime must retry RevisionConflict and settle item-1");
+        assert_eq!(updated.completed_item_ids, vec!["item-1".to_owned()]);
+        assert_eq!(updated.failed_item_ids, vec!["item-2".to_owned()]);
+        assert!(updated.active_item_ids.is_empty());
+        assert_eq!(updated.status, TaskLifecycleStatus::Failed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_gate_forwards_immediately_when_planned_total_bytes_appears() {
+        let mut gate = ProgressForwardingGate::default();
+        let t0 = Instant::now();
+        let pre_plan = DownloadItemProgress {
+            task_id: "t-plan".to_owned(),
+            item_id: "i-plan".to_owned(),
+            status: DownloadItemStatus::Active,
+            bytes_completed: 195_035_136,
+            total_bytes: None,
+            bytes_per_second: 1_500_000.0,
+            attempt: 1,
+            updated_at: "2026-12-16T00:00:00Z".to_owned(),
+        };
+        assert!(gate.should_forward(&pre_plan, t0));
+
+        // Same millisecond: without total_bytes, throttled.
+        let pre_plan_second = DownloadItemProgress {
+            bytes_completed: 197_856_346,
+            ..pre_plan.clone()
+        };
+        assert!(!gate.should_forward(&pre_plan_second, t0));
+
+        // Same millisecond: execution plan attaches total_bytes -> must forward immediately.
+        let post_plan = DownloadItemProgress {
+            bytes_completed: 197_856_346,
+            total_bytes: Some(1_591_956_265),
+            ..pre_plan
+        };
+        assert!(gate.should_forward(&post_plan, t0));
+        // Duplicate unchanged total_bytes inside interval stays throttled cleanly.
+        assert!(!gate.should_forward(&post_plan, t0));
+    }
+
+    #[test]
+    fn bhoonidhi_tasks_cap_effective_base_concurrency_to_one() {
+        assert_eq!(effective_base_concurrency(true, 4), 1);
+        assert_eq!(effective_base_concurrency(true, 2), 1);
+        assert_eq!(effective_base_concurrency(true, 1), 1);
+        assert_eq!(effective_base_concurrency(true, 0), 0);
+        assert_eq!(effective_base_concurrency(false, 4), 4);
+        assert_eq!(effective_base_concurrency(false, 2), 2);
+        // Cross-task serialization: second Bhoonidhi task gets 0 slots while another is active.
+        assert_eq!(effective_bhoonidhi_base_concurrency(true, 4, 1), 0);
+        assert_eq!(effective_bhoonidhi_base_concurrency(true, 4, 2), 0);
+        assert_eq!(effective_bhoonidhi_base_concurrency(true, 4, 0), 1);
+        // Non-Bhoonidhi tasks remain unaffected by active Bhoonidhi work.
+        assert_eq!(effective_bhoonidhi_base_concurrency(false, 4, 1), 4);
+    }
+
+    #[test]
+    fn orbit_wake_duration_saturates_when_clock_advances() {
+        let mut gate = OrbitRecheckGate::default();
+        gate.entries.insert(
+            ("task-1".to_owned(), "item-1".to_owned()),
+            OrbitRecheckEntry {
+                task_id: "task-1".to_owned(),
+                item_id: "item-1".to_owned(),
+                scene_id: "scene-1".to_owned(),
+                acquisition_at: "2026-10-01T00:00:00Z".to_owned(),
+                attempt: 1,
+                next_check_at: 100,
+                waiting: true,
+            },
+        );
+        assert_eq!(orbit_wake_duration(&gate, 95), Some(Duration::from_secs(5)));
+        assert_eq!(orbit_wake_duration(&gate, 100), None);
+        assert_eq!(orbit_wake_duration(&gate, 105), None);
+        assert_eq!(orbit_wake_duration(&gate, u64::MAX), None);
+    }
+
+    #[test]
+    fn tail_retries_reconcile_short_circuits_when_empty_and_uses_scalar_query() {
+        let db = std::env::temp_dir().join(format!(
+            "insar-tail-retry-empty-{}-{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = TaskStore::open(&db).expect("open store");
+        let mut book = TailRetryBookkeeping::default();
+        assert!(book.entries.is_empty());
+        // Must return immediately without touching any task rows or task_events.
+        book.reconcile(&store, &[]);
+        assert_eq!(latest_user_retry_sequence(&store, "nonexistent-task"), None);
+        drop(store);
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn drop_on_wedged_scheduler_is_bounded_and_stop_token_signals_independently() {
+        struct BlockingWorker {
+            started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            cancelled: Arc<AtomicBool>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl DownloadWorker for BlockingWorker {
+            fn execute(
+                &self,
+                work: DownloadWork,
+                control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (m, cv) = &*self.release;
+                let mut done = m.lock().unwrap();
+                while !*done {
+                    if control.is_cancelled() {
+                        self.cancelled.store(true, Ordering::SeqCst);
+                    }
+                    let (guard, _) = cv.wait_timeout(done, Duration::from_millis(10)).unwrap();
+                    done = guard;
+                }
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Interrupted,
+                    destination: work.task.output_root.join("item-1"),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-10-01T00:00:02Z".to_owned(),
+                }
+            }
+        }
+
+        let db = std::env::temp_dir().join(format!(
+            "insar-drop-bounded-{}-{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "insar-drop-bounded-out-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = TaskStore::open(&db).expect("open store");
+        let item = insar_core::SnapshotItem {
+            item_id: "item-1".to_owned(),
+            provider_id: "test.provider".to_owned(),
+            display_name: "item-1".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "b1".to_owned(),
+                    provider_id: "test.provider".to_owned(),
+                    created_at: "2026-10-01T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: vec![item],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "b1".to_owned(),
+                    checked_item_ids: vec!["item-1".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .expect("save batch");
+        store
+            .create_task(&insar_core::StoreCreateTaskRequest {
+                task_id: "t1".to_owned(),
+                batch_id: "b1".to_owned(),
+                selected_item_ids: vec!["item-1".to_owned()],
+                checked_item_ids: vec!["item-1".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.clone(),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-10-01T00:00:01Z".to_owned(),
+            })
+            .expect("create task");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker = Arc::new(BlockingWorker {
+            started: Mutex::new(Some(started_tx)),
+            cancelled: Arc::clone(&cancelled),
+            release: Arc::clone(&release),
+        });
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::new(Mutex::new(store)),
+            worker,
+            Duration::from_millis(10),
+        );
+        scheduler.wake();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+
+        let token = scheduler.stop_token();
+        token.signal_stop();
+        let cancel_deadline = Instant::now() + Duration::from_secs(1);
+        while !cancelled.load(Ordering::SeqCst) && Instant::now() < cancel_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "stop_token must cancel worker independently of runtime mutex"
+        );
+
+        // Timed-out shutdown paths mark fast_drop so Drop exits within ~100ms.
+        token.signal_fast_drop();
+        let drop_start = Instant::now();
+        drop(scheduler);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(500),
+            "fast Drop on wedged DownloadScheduler must be bounded ({drop_elapsed:?})"
+        );
+
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let _ = std::fs::remove_file(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn normal_drop_waits_past_fast_budget_without_detaching() {
+        struct DelayedCancelWorker {
+            started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            exited: Arc<AtomicBool>,
+        }
+        impl DownloadWorker for DelayedCancelWorker {
+            fn execute(
+                &self,
+                work: DownloadWork,
+                control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                while !control.is_cancelled() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // Exceed the 100ms fast-drop timeout so normal Drop must use
+                // its bounded 2s budget and wait cleanly instead of detaching.
+                thread::sleep(Duration::from_millis(200));
+                self.exited.store(true, Ordering::SeqCst);
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Interrupted,
+                    destination: work.task.output_root.join("item-1"),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-10-01T00:00:02Z".to_owned(),
+                }
+            }
+        }
+
+        let db = std::env::temp_dir().join(format!(
+            "insar-normal-drop-{}-{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "insar-normal-drop-out-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = TaskStore::open(&db).expect("open store");
+        let item = insar_core::SnapshotItem {
+            item_id: "item-1".to_owned(),
+            provider_id: "test.provider".to_owned(),
+            display_name: "item-1".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "b1".to_owned(),
+                    provider_id: "test.provider".to_owned(),
+                    created_at: "2026-10-01T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: vec![item],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "b1".to_owned(),
+                    checked_item_ids: vec!["item-1".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .expect("save batch");
+        store
+            .create_task(&insar_core::StoreCreateTaskRequest {
+                task_id: "t1".to_owned(),
+                batch_id: "b1".to_owned(),
+                selected_item_ids: vec!["item-1".to_owned()],
+                checked_item_ids: vec!["item-1".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.clone(),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-10-01T00:00:01Z".to_owned(),
+            })
+            .expect("create task");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker = Arc::new(DelayedCancelWorker {
+            started: Mutex::new(Some(started_tx)),
+            exited: Arc::clone(&exited),
+        });
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::new(Mutex::new(store)),
+            worker,
+            Duration::from_millis(10),
+        );
+        scheduler.wake();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+        let done = Arc::clone(&scheduler.coordinator_done);
+
+        let drop_start = Instant::now();
+        drop(scheduler);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "normal Drop must wait for worker exit instead of detaching after 100ms ({drop_elapsed:?})"
+        );
+        assert!(
+            *done.0.lock().unwrap(),
+            "normal Drop must wait for coordinator completion ({drop_elapsed:?})"
+        );
+        assert!(
+            drop_elapsed < Duration::from_secs(2),
+            "normal Drop must stay within the 2s bounded budget ({drop_elapsed:?})"
+        );
+        std::fs::remove_file(&db).expect("remove db immediately after clean Drop");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scheduler_cleans_up_task_lookahead_tokens_on_completed_failed_and_cancelled_terminal_states()
+    {
+        struct LookaheadLifecycleWorker {
+            tokens: Mutex<std::collections::HashSet<String>>,
+            cancelled_calls: Mutex<Vec<String>>,
+            cancel_gate_started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+
+        impl DownloadWorker for LookaheadLifecycleWorker {
+            fn notify_queued_lookahead(&self, task_id: &str, queued_work: &[DownloadWork]) {
+                if !queued_work.is_empty() {
+                    self.tokens.lock().unwrap().insert(task_id.to_owned());
+                }
+            }
+
+            fn cancel_task_lookahead(&self, task_id: &str) {
+                self.tokens.lock().unwrap().remove(task_id);
+                self.cancelled_calls
+                    .lock()
+                    .unwrap()
+                    .push(task_id.to_owned());
+            }
+
+            fn execute(
+                &self,
+                work: DownloadWork,
+                control: WorkerControl,
+                _progress: &mut dyn FnMut(insar_core::DownloadItemProgress),
+            ) -> DownloadItemResult {
+                let destination = work.task.output_root.join(&work.item.item_id);
+                if work.task.task_id == "task-cancel" {
+                    if let Some(tx) = self.cancel_gate_started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !control.is_cancelled() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return DownloadItemResult {
+                        task_id: work.task.task_id,
+                        item_id: work.item.item_id,
+                        outcome: DownloadOutcome::Cancelled,
+                        destination,
+                        bytes_written: 0,
+                        attempt_count: 1,
+                        failure: None,
+                        finished_at: timestamp_now(),
+                    };
+                }
+                if work.task.task_id == "task-fail" {
+                    // Give coordinator one scheduling tick to observe queued item 2 before failing.
+                    std::thread::sleep(Duration::from_millis(15));
+                    return DownloadItemResult {
+                        task_id: work.task.task_id,
+                        item_id: work.item.item_id,
+                        outcome: DownloadOutcome::Failed,
+                        destination,
+                        bytes_written: 0,
+                        attempt_count: 1,
+                        failure: Some(insar_core::DownloadFailure {
+                            code: "DL004".to_owned(),
+                            reason_zh: "non-retryable test failure".to_owned(),
+                            retryable: false,
+                        }),
+                        finished_at: timestamp_now(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Completed,
+                    destination,
+                    bytes_written: 128,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: timestamp_now(),
+                }
+            }
+        }
+
+        fn make_burst_item(id: &str) -> insar_core::SnapshotItem {
+            insar_core::SnapshotItem {
+                item_id: id.to_owned(),
+                provider_id: "asf.catalog".to_owned(),
+                display_name: id.to_owned(),
+                acquisition_datetime: None,
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload: serde_json::json!({
+                    "burst_asset": true,
+                    "asset_role": "primary",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                asset_access: None,
+                execution_policy: Some(insar_core::AssetExecutionPolicy {
+                    authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                    policy_id: "asf.sentinel-1.burst.asset.v1".to_owned(),
+                    collection_profile_id: Some("asf.sentinel-1.burst.v1".to_owned()),
+                }),
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "insar-sched-lookahead-cleanup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db = root.join("tasks.sqlite3");
+        let mut store = TaskStore::open(&db).expect("open store");
+        let candidates = vec![make_burst_item("b1"), make_burst_item("b2")];
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-burst".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-21T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates,
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "batch-burst".to_owned(),
+                    checked_item_ids: vec!["b1".to_owned(), "b2".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .expect("save batch");
+
+        for (idx, task_id) in ["task-complete", "task-fail", "task-cancel"]
+            .iter()
+            .enumerate()
+        {
+            store
+                .create_task(&insar_core::StoreCreateTaskRequest {
+                    task_id: (*task_id).to_owned(),
+                    batch_id: "batch-burst".to_owned(),
+                    selected_item_ids: vec!["b1".to_owned(), "b2".to_owned()],
+                    checked_item_ids: vec!["b1".to_owned(), "b2".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    output_root: root.join(task_id),
+                    layout: insar_core::DownloadLayout::Direct,
+                    concurrency: 1,
+                    created_at: format!("2026-12-21T00:00:0{}Z", idx + 1),
+                })
+                .expect("create task");
+        }
+
+        let shared_store = Arc::new(Mutex::new(store));
+        let (cancel_started_tx, cancel_started_rx) = std::sync::mpsc::channel();
+        let worker = Arc::new(LookaheadLifecycleWorker {
+            tokens: Mutex::new(std::collections::HashSet::new()),
+            cancelled_calls: Mutex::new(Vec::new()),
+            cancel_gate_started: Mutex::new(Some(cancel_started_tx)),
+        });
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::clone(&shared_store),
+            Arc::clone(&worker) as Arc<dyn DownloadWorker>,
+            Duration::from_millis(10),
+        );
+        scheduler.wake();
+
+        cancel_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("task-cancel item started");
+        {
+            let mut guard = shared_store.lock().unwrap();
+            let rt = guard
+                .load_scheduler_control_runtime("task-cancel")
+                .expect("load runtime")
+                .expect("runtime exists");
+            guard
+                .update_task(&StoreUpdateTaskRequest {
+                    task_id: "task-cancel".to_owned(),
+                    expected_revision: rt.revision,
+                    command: StoreTaskCommand {
+                        kind: TaskStateCommandKind::CancelTask,
+                        item_ids: vec![],
+                    },
+                    event_id: "evt-cancel-task".to_owned(),
+                    occurred_at: timestamp_now(),
+                })
+                .expect("cancel task");
+        }
+        scheduler.wake();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all_terminal = {
+                let guard = shared_store.lock().unwrap();
+                [
+                    ("task-complete", TaskLifecycleStatus::Completed),
+                    ("task-fail", TaskLifecycleStatus::Failed),
+                    ("task-cancel", TaskLifecycleStatus::Cancelled),
+                ]
+                .iter()
+                .all(|(tid, expected)| {
+                    guard
+                        .load_scheduler_control_runtime(tid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|rt| rt.status == *expected)
+                })
+            };
+            let leaked = worker.tokens.lock().unwrap().clone();
+            if all_terminal && leaked.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for terminal lookahead cleanup; all_terminal={all_terminal}, leaked_tokens={leaked:?}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let cancelled_calls = worker.cancelled_calls.lock().unwrap().clone();
+        for tid in ["task-complete", "task-fail", "task-cancel"] {
+            assert!(
+                cancelled_calls.iter().any(|c| c == tid),
+                "expected cancel_task_lookahead({tid}) on terminal transition, got {cancelled_calls:?}"
+            );
+        }
+        assert!(worker.tokens.lock().unwrap().is_empty());
+
+        drop(scheduler);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

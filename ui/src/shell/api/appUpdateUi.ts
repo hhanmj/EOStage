@@ -6,10 +6,14 @@ export interface AppUpdateCheckResultView {
   latest_version: string | null;
   has_update: boolean;
   release_url: string | null;
+  github_release_url?: string | null;
+  gitcode_release_url?: string | null;
   release_notes: string | null;
   published_at?: string | null;
   installer_asset_name?: string | null;
   installer_download_url?: string | null;
+  github_download_url?: string | null;
+  gitcode_download_url?: string | null;
   installer_sha256?: string | null;
   installer_size_bytes?: number | null;
   install_strategy?: string | null;
@@ -35,6 +39,7 @@ export function isCoordinatedUpdateOutcome(
 
 export interface AppUpdateInstallRequest {
   version: string;
+  attempt_id?: string;
   asset_name?: string;
   expected_sha256?: string;
   launch_after_download?: boolean;
@@ -45,8 +50,245 @@ export interface AppUpdateInstallResult {
   sha256: string;
   size_bytes: number;
   launched: boolean;
+  should_exit?: boolean;
   install_strategy: string;
   message_zh: string;
+}
+
+export type AppUpdateDownloadPhase = "connecting" | "downloading" | "verifying" | "installing";
+
+export type AppUpdateMirror = "gitcode" | "github";
+
+export interface AppUpdateDownloadProgress {
+  version: string;
+  attempt_id?: string | null;
+  sequence?: number;
+  phase: AppUpdateDownloadPhase;
+  mirror?: AppUpdateMirror | string | null;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  bytes_per_second?: number | null;
+  speed_bytes_per_sec?: number | null;
+  switching_from?: AppUpdateMirror | string | null;
+  switch_reason?: string | null;
+}
+
+export function shouldAcceptUpdateProgressEvent(
+  incoming: AppUpdateDownloadProgress | null | undefined,
+  lastAcceptedSeq: number,
+  activeVersion: string | null | undefined,
+  activeAttemptId?: string | null
+): boolean {
+  if (!incoming || !activeVersion) return false;
+  if (normalizeVersionTag(incoming.version) !== normalizeVersionTag(activeVersion)) {
+    return false;
+  }
+  if (activeAttemptId && incoming.attempt_id && incoming.attempt_id !== activeAttemptId) {
+    return false;
+  }
+  if (typeof incoming.sequence === "number" && incoming.sequence > 0 && incoming.sequence <= lastAcceptedSeq) {
+    return false;
+  }
+  return true;
+}
+
+export function mergeUpdateProgressEvent(
+  previous: AppUpdateDownloadProgress | null | undefined,
+  incoming: AppUpdateDownloadProgress
+): AppUpdateDownloadProgress {
+  if (incoming.switching_from) {
+    return incoming;
+  }
+  if (
+    previous?.switching_from &&
+    previous.mirror &&
+    incoming.mirror === previous.mirror &&
+    incoming.phase !== "installing"
+  ) {
+    return {
+      ...incoming,
+      switching_from: previous.switching_from,
+      switch_reason: previous.switch_reason ?? incoming.switch_reason ?? null,
+    };
+  }
+  return incoming;
+}
+
+export interface AppUpdateCancelResult {
+  cancelled: boolean;
+  version: string | null;
+  attempt_id?: string | null;
+}
+
+let updateAttemptCounter = 0;
+
+export function createUpdateAttemptId(): string {
+  updateAttemptCounter += 1;
+  return `upd-${Date.now().toString(36)}-${updateAttemptCounter}`;
+}
+
+export function formatUpdateBytes(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (safe >= 1024 * 1024) {
+    return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (safe >= 1024) {
+    return `${(safe / 1024).toFixed(0)} KB`;
+  }
+  return `${Math.round(safe)} B`;
+}
+
+export function computeUpdateDownloadPercent(
+  progress: AppUpdateDownloadProgress | null | undefined
+): number | null {
+  if (!progress || progress.phase !== "downloading") return null;
+  const total = progress.total_bytes;
+  if (typeof total !== "number" || !Number.isFinite(total) || total <= 0) return null;
+  const done = Number.isFinite(progress.downloaded_bytes) ? Math.max(0, progress.downloaded_bytes) : 0;
+  return Math.min(100, Math.round((done / total) * 100));
+}
+
+export type AppUpdateProgressMessageKey =
+  | "shell.appUpdate.phaseConnecting"
+  | "shell.appUpdate.phaseDownloading"
+  | "shell.appUpdate.phaseDownloadingSize"
+  | "shell.appUpdate.phaseDownloadingPct"
+  | "shell.appUpdate.phaseVerifying"
+  | "shell.appUpdate.phaseInstalling"
+  | "shell.appUpdate.downloadingBtn"
+  | "shell.appUpdate.pillLabel"
+  | "shell.appUpdate.pillDownloadingPct"
+  | "shell.appUpdate.pillVerifying"
+  | "shell.appUpdate.pillConnecting"
+  | "shell.appUpdate.pillInstalling"
+  | "shell.appUpdate.mirrorGitcode"
+  | "shell.appUpdate.mirrorGithub"
+  | "shell.appUpdate.mirrorSwitching";
+
+export function formatUpdateMirrorLabel(
+  mirror: string | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string | null {
+  const normalized = (mirror ?? "").trim().toLowerCase();
+  if (normalized === "gitcode") {
+    return translateFn("shell.appUpdate.mirrorGitcode");
+  }
+  if (normalized === "github") {
+    return translateFn("shell.appUpdate.mirrorGithub");
+  }
+  return null;
+}
+
+export function formatUpdateSwitchNotice(
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string | null {
+  if (!progress?.switching_from || !progress?.mirror) return null;
+  const fromLabel = formatUpdateMirrorLabel(progress.switching_from, translateFn);
+  const toLabel = formatUpdateMirrorLabel(progress.mirror, translateFn);
+  if (!fromLabel || !toLabel || fromLabel === toLabel) return null;
+  return translateFn("shell.appUpdate.mirrorSwitching", { from: fromLabel, to: toLabel });
+}
+
+export function resolveManualDownloadLinks(
+  update: AppUpdateCheckResultView | null | undefined
+): { gitcodeUrl: string | null; githubUrl: string | null } {
+  if (!update) return { gitcodeUrl: null, githubUrl: null };
+  const rawRelease = update.release_url?.trim() || null;
+  const explicitGitcode = update.gitcode_release_url?.trim() || null;
+  const explicitGithub = update.github_release_url?.trim() || null;
+  const isReleaseGitcode = Boolean(rawRelease && rawRelease.toLowerCase().includes("gitcode.com"));
+  const gitcodeUrl = explicitGitcode ?? (isReleaseGitcode ? rawRelease : null);
+  const githubUrl = explicitGithub ?? (!isReleaseGitcode ? rawRelease : null);
+  return { gitcodeUrl, githubUrl };
+}
+
+export function formatUpdateProgressReadout(
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  if (!progress) {
+    return translateFn("shell.appUpdate.downloadingBtn");
+  }
+  if (progress.phase === "connecting") {
+    return translateFn("shell.appUpdate.phaseConnecting");
+  }
+  if (progress.phase === "verifying") {
+    return translateFn("shell.appUpdate.phaseVerifying");
+  }
+  if (progress.phase === "installing") {
+    return translateFn("shell.appUpdate.phaseInstalling");
+  }
+  const done = Number.isFinite(progress.downloaded_bytes) ? Math.max(0, progress.downloaded_bytes) : 0;
+  const total =
+    typeof progress.total_bytes === "number" && Number.isFinite(progress.total_bytes) && progress.total_bytes > 0
+      ? progress.total_bytes
+      : null;
+  const base =
+    total !== null
+      ? translateFn("shell.appUpdate.phaseDownloadingPct", {
+          downloaded: formatUpdateBytes(done),
+          total: formatUpdateBytes(total),
+          percent: Math.min(100, Math.round((done / total) * 100)),
+        })
+      : done > 0
+        ? translateFn("shell.appUpdate.phaseDownloadingSize", {
+            downloaded: formatUpdateBytes(done),
+          })
+        : translateFn("shell.appUpdate.phaseDownloading");
+  const bps = progress.speed_bytes_per_sec ?? progress.bytes_per_second;
+  if (typeof bps === "number" && Number.isFinite(bps) && bps > 0) {
+    return `${base} · ${formatUpdateBytes(bps)}/s`;
+  }
+  return base;
+}
+
+export function formatUpdatePillLabel(
+  busy: boolean,
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  if (!busy) {
+    return translateFn("shell.appUpdate.pillLabel");
+  }
+  if (!progress) {
+    return translateFn("shell.appUpdate.pillLabel");
+  }
+  if (progress.phase === "connecting") {
+    return translateFn("shell.appUpdate.pillConnecting");
+  }
+  if (progress.phase === "verifying") {
+    return translateFn("shell.appUpdate.pillVerifying");
+  }
+  if (progress.phase === "installing") {
+    return translateFn("shell.appUpdate.pillInstalling");
+  }
+  const pct = computeUpdateDownloadPercent(progress);
+  if (pct !== null) {
+    return translateFn("shell.appUpdate.pillDownloadingPct", { percent: pct });
+  }
+  return translateFn("shell.appUpdate.pillLabel");
+}
+
+function extractErrorText(err: unknown): string {
+  if (!err) return "";
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message;
+  if (typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    return [rec.code, rec.message, rec.context, rec.detail]
+      .filter((v): v is string => typeof v === "string")
+      .join(" ");
+  }
+  return String(err);
+}
+
+export function isUpdateCancelledError(err: unknown): boolean {
+  return extractErrorText(err).includes("UPDATE_DOWNLOAD_CANCELLED");
+}
+
+export function isUpdateStalledError(err: unknown): boolean {
+  return extractErrorText(err).includes("UPDATE_DOWNLOAD_STALLED");
 }
 
 export interface ParsedChangelogSection {
@@ -55,10 +297,17 @@ export interface ParsedChangelogSection {
 }
 
 export const UPDATE_SKIPPED_VERSION_STORAGE_KEY = "eostage.update.skippedVersion.v1";
+export const UPDATE_AUTO_CHECK_STORAGE_KEY = "eostage.update.autoCheck.v1";
 export const UPDATE_AUTO_INSTALL_STORAGE_KEY = "eostage.update.autoDownloadInstall.v1";
 export const UPDATE_LAST_CHECK_AT_STORAGE_KEY = "eostage.update.lastCheckAt.v1";
 export const UPDATE_LAST_AUTO_TRIGGERED_VERSION_STORAGE_KEY =
   "eostage.update.lastAutoTriggeredVersion.v1";
+export const UPDATE_SEEN_NOTIFICATION_VERSION_STORAGE_KEY =
+  "eostage.update.seenNotificationVersion.v1";
+export const UPDATE_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+export const UPDATE_CHECK_STARTUP_DELAY_MS = 2500;
+export const UPDATE_CHECK_ERROR_BACKOFF_BASE_MS = 5 * 60 * 1000;
+export const UPDATE_CHECK_ERROR_BACKOFF_MAX_MS = 60 * 60 * 1000;
 export const AUTO_UPDATE_PREF_EVENT = "eostage:auto-update-pref-changed";
 
 function getDefaultStorage(): SimpleStorage | null {
@@ -117,6 +366,34 @@ export function isVersionSkipped(
   return Boolean(a && b && a === b);
 }
 
+export function readAutoCheckEnabled(storage?: SimpleStorage | null): boolean {
+  const s = storage ?? getDefaultStorage();
+  if (!s) return true;
+  try {
+    const val = s.getItem(UPDATE_AUTO_CHECK_STORAGE_KEY);
+    if (val === null || val === "") return true;
+    return val !== "0" && val !== "false";
+  } catch {
+    return true;
+  }
+}
+
+export function writeAutoCheckEnabled(
+  enabled: boolean,
+  storage?: SimpleStorage | null
+): void {
+  const s = storage ?? getDefaultStorage();
+  if (!s) return;
+  try {
+    s.setItem(UPDATE_AUTO_CHECK_STORAGE_KEY, enabled ? "1" : "0");
+    if (!storage) {
+      notifyAutoUpdatePreferenceChanged();
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
 export function readAutoUpdateEnabled(storage?: SimpleStorage | null): boolean {
   const s = storage ?? getDefaultStorage();
   if (!s) return false;
@@ -125,6 +402,64 @@ export function readAutoUpdateEnabled(storage?: SimpleStorage | null): boolean {
   } catch {
     return false;
   }
+}
+
+export function readSeenUpdateNotificationVersion(storage?: SimpleStorage | null): string | null {
+  const s = storage ?? getDefaultStorage();
+  if (!s) return null;
+  try {
+    const clean = normalizeVersionTag(s.getItem(UPDATE_SEEN_NOTIFICATION_VERSION_STORAGE_KEY));
+    return clean || null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSeenUpdateNotificationVersion(
+  version: string | null,
+  storage?: SimpleStorage | null
+): void {
+  const s = storage ?? getDefaultStorage();
+  if (!s) return;
+  try {
+    const clean = normalizeVersionTag(version);
+    s.setItem(UPDATE_SEEN_NOTIFICATION_VERSION_STORAGE_KEY, clean);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function shouldRecordUpdateCheckCooldown(status: string | null | undefined): boolean {
+  return status === "update_available" || status === "up_to_date";
+}
+
+export function shouldRunPeriodicUpdateCheck(
+  nowMs: number,
+  lastCheckAtMs: number,
+  cooldownMs: number = UPDATE_CHECK_COOLDOWN_MS
+): boolean {
+  return lastCheckAtMs <= 0 || nowMs - lastCheckAtMs >= cooldownMs;
+}
+
+export function computeNextUpdateCheckDelayMs(
+  nowMs: number,
+  lastSuccessfulCheckAtMs: number,
+  consecutiveFailures: number = 0,
+  minDelayMs: number = UPDATE_CHECK_STARTUP_DELAY_MS,
+  cooldownMs: number = UPDATE_CHECK_COOLDOWN_MS
+): number {
+  if (lastSuccessfulCheckAtMs > 0 && nowMs - lastSuccessfulCheckAtMs < cooldownMs) {
+    return Math.max(minDelayMs, lastSuccessfulCheckAtMs + cooldownMs - nowMs);
+  }
+  if (consecutiveFailures > 0) {
+    const exponent = Math.min(consecutiveFailures - 1, 6);
+    const backoff = Math.min(
+      UPDATE_CHECK_ERROR_BACKOFF_MAX_MS,
+      UPDATE_CHECK_ERROR_BACKOFF_BASE_MS * 2 ** exponent
+    );
+    return Math.max(minDelayMs, backoff);
+  }
+  return minDelayMs;
 }
 
 export function notifyAutoUpdatePreferenceChanged(): void {
@@ -291,4 +626,26 @@ export function canInstallInApp(update: AppUpdateCheckResultView | null | undefi
     Boolean(update.installer_download_url?.trim()) &&
     Boolean(update.installer_sha256?.trim())
   );
+}
+
+export type AppUpdateInstallMessageKey =
+  | "shell.appUpdate.downloadedFallback"
+  | "shell.appUpdate.launchedMacosDmg"
+  | "shell.appUpdate.launchedWindowsExit"
+  | "shell.appUpdate.launchedSuccess";
+
+export function resolveInstallSuccessMessage(
+  res: Pick<AppUpdateInstallResult, "launched" | "install_strategy" | "should_exit">,
+  translateFn: (key: AppUpdateInstallMessageKey) => string
+): string {
+  if (!res.launched) {
+    return translateFn("shell.appUpdate.downloadedFallback");
+  }
+  if (res.install_strategy === "macos_installer") {
+    return translateFn("shell.appUpdate.launchedMacosDmg");
+  }
+  if (res.should_exit || res.install_strategy === "windows_installer") {
+    return translateFn("shell.appUpdate.launchedWindowsExit");
+  }
+  return translateFn("shell.appUpdate.launchedSuccess");
 }

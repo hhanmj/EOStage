@@ -5,6 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   stackKey,
+  trackKey,
+  extractSceneFrameTag,
+  describeSceneTrack,
   describeSceneStack,
   buildStacks,
   stackFor,
@@ -259,16 +262,11 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
       "CatalogResultRow 必须在鼠标悬停时触发 onHoverChange"
     );
 
-    // 2. WorkbenchMap 支持 hoveredSceneId 并提供加粗 hover 描边
+    // 2. WorkbenchMap 支持 hoveredSceneId 并透传至 MapLibre 引擎
     assert.match(
       workbenchMapSource,
-      /hovered\s*&&\s*!partSelected/,
-      "MapSceneFootprintEntry 必须在悬停且未选中时应用高亮悬停样式"
-    );
-    assert.match(
-      workbenchMapSource,
-      /3\.2/,
-      "悬停足迹描边权重必须为 3.2 (介于 normal 1.8 与 selected 4.8 之间)"
+      /hoveredSceneId/,
+      "WorkbenchMap 必须保留 hoveredSceneId 双向联动状态"
     );
 
     // 3. Map hint 必须存在且仅在有足迹时显示
@@ -285,7 +283,7 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
     // 5. ManualWorkbench 维护联动状态
     assert.match(
       manualWorkbenchSource,
-      /hoveredSceneId=\{[\s\S]*?hoveredSceneId[\s\S]*?\}[\s\S]*?stackScenesFor=\{stackScenesFor\}/,
+      /hoveredSceneId=\{[\s\S]*?hoveredSceneId[\s\S]*?\}[\s\S]*?stackScenesFor=\{(?:visibleStackScenesFor|stackScenesFor)\}/,
       "ManualWorkbench 必须向 WorkbenchMap 传入 hoveredSceneId 与 stackScenesFor"
     );
   });
@@ -500,4 +498,108 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
       __resetFixtureState();
     }
   });
+});
+
+test("trackKey / extractSceneFrameTag / describeSceneTrack support SAR, Landsat WRS-2, and Sentinel-2 without false merges", () => {
+  const baseScene = {
+    platform: "",
+    product_type: "",
+    beam_mode: "",
+    polarization: "",
+    acquisition_datetime: "2026-05-01T00:00:00Z",
+    absolute_orbit: null,
+    relative_orbit: null,
+    path: null,
+    frame: null,
+    orbit_direction: "",
+    has_url: true,
+  };
+
+  // 1. SAR orbital remains unchanged
+  const sarRow: SceneRow = {
+    ...baseScene,
+    scene_id: "S1A_IW_SLC__1SDV_20260501T100000_000001_000001_ABCD",
+    file_name: "S1A_IW_SLC__1SDV_20260501T100000_000001_000001_ABCD.zip",
+    dataset: "science.sentinel-1.standard.v1",
+    platform: "Sentinel-1A",
+    orbit_direction: "ASCENDING",
+    relative_orbit: 113,
+    path: 113,
+    frame: 19,
+  };
+  assert.equal(trackKey(sarRow), "SAR-TRACK:S1:ASC:113");
+  assert.equal(extractSceneFrameTag(sarRow), "F19");
+  const sarDesc = describeSceneTrack(sarRow, ["F19", "F20"]);
+  assert.equal(sarDesc.shortTag, "T113");
+  assert.match(sarDesc.groupLabel, /^Track 113 · (升轨|Ascending|上昇軌道) · F19\/F20$/);
+
+  // 2. Landsat WRS-2 Path + Row
+  const landsatRowA: SceneRow = {
+    ...baseScene,
+    scene_id: "LC09_L2SP_123034_20260501_20260503_02_T1",
+    file_name: "LC09_L2SP_123034_20260501_20260503_02_T1",
+    dataset: "science.landsat.c2l2.v1",
+    platform: "Landsat-9",
+    native_metadata: { wrs_path: 123, wrs_row: 34 },
+  };
+  const landsatRowB: SceneRow = {
+    ...baseScene,
+    scene_id: "LC09_L2SP_123035_20260501_20260503_02_T1",
+    file_name: "LC09_L2SP_123035_20260501_20260503_02_T1",
+    dataset: "science.landsat.c2l2.v1",
+    platform: "Landsat-9",
+    native_metadata: { "landsat:wrs_path": "123", "landsat:wrs_row": "035" },
+  };
+  assert.equal(trackKey(landsatRowA), "WRS-PATH:123");
+  assert.equal(trackKey(landsatRowB), "WRS-PATH:123");
+  assert.equal(extractSceneFrameTag(landsatRowA), "R034");
+  assert.equal(extractSceneFrameTag(landsatRowB), "R035");
+  const landsatDesc = describeSceneTrack(landsatRowA, ["R034", "R035"]);
+  assert.equal(landsatDesc.shortTag, "P123");
+  assert.equal(landsatDesc.groupLabel, "WRS-2 Path 123 · R034/R035");
+
+  // 3. Sentinel-2 relative orbit from filename _R104_ and from sat:relative_orbit
+  const s2RowA: SceneRow = {
+    ...baseScene,
+    scene_id: "S2A_MSIL2A_20260501T032541_N0511_R104_T47SQV_20260501T071200",
+    file_name: "S2A_MSIL2A_20260501T032541_N0511_R104_T47SQV_20260501T071200.SAFE",
+    dataset: "science.sentinel-2.l2a.v1",
+    platform: "Sentinel-2A",
+    orbit_direction: "DESCENDING",
+  };
+  const s2RowB: SceneRow = {
+    ...baseScene,
+    scene_id: "S2B_MSIL2A_20260506T032539_T47SQU",
+    file_name: "S2B_MSIL2A_20260506T032539_T47SQU.SAFE",
+    dataset: "science.sentinel-2.l2a.v1",
+    platform: "Sentinel-2B",
+    native_metadata: { properties: { "sat:relative_orbit": "104", mgrs_tile: "T47SQU" } },
+  };
+  assert.equal(trackKey(s2RowA), "S2-TRACK:104");
+  assert.equal(trackKey(s2RowB), "S2-TRACK:104");
+  assert.equal(extractSceneFrameTag(s2RowA), "T47SQV");
+  assert.equal(extractSceneFrameTag(s2RowB), "T47SQU");
+  const s2Desc = describeSceneTrack(s2RowA, ["T47SQV", "T47SQU"]);
+  assert.equal(s2Desc.shortTag, "R104");
+  assert.equal(s2Desc.groupLabel, "Track 104 · T47SQU/T47SQV");
+
+  // 4. HLS without track/path metadata & optical swath return null (never falsely merged)
+  const hlsNoTrack: SceneRow = {
+    ...baseScene,
+    scene_id: "HLS.S30.T47SQV.2026120T032541.v2.0",
+    file_name: "HLS.S30.T47SQV.2026120T032541.v2.0",
+    dataset: "science.hls.v1",
+    platform: "HLS",
+  };
+  assert.equal(trackKey(hlsNoTrack), null);
+
+  const modisSwath: SceneRow = {
+    ...baseScene,
+    scene_id: "MOD09GA.A2026120.h27v05.061",
+    file_name: "MOD09GA.A2026120.h27v05.061.hdf",
+    dataset: "science.modis.ndvi.v1",
+    platform: "Terra",
+    relative_orbit: 42,
+  };
+  assert.equal(trackKey(modisSwath), null);
 });

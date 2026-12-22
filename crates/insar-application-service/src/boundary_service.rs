@@ -7,20 +7,21 @@ use chrono::{SecondsFormat, Utc};
 use insar_core::{ContractError, ProviderResult, ProxyPolicy};
 use insar_download::SharedTaskStore;
 use insar_provider::boundary::{
-    china_province_for_text, default_boundary_attribution, normalize_polygonal_geometry,
-    ChinaAdminOption, ChinaAdminOptions, ChinaBoundaryProvider, DataVBoundaryProvider,
-    GlobalBoundaryProvider, NominatimBoundaryProvider, ProviderBoundaryCandidate,
-    ProviderBoundaryFeature,
+    china_province_for_text, default_boundary_attribution,
+    validate_authoritative_polygonal_geometry, ChinaAdminOption, ChinaAdminOptions,
+    ChinaBoundaryProvider, DataVBoundaryProvider, GlobalBoundaryProvider,
+    NominatimBoundaryProvider, ProviderBoundaryCandidate, ProviderBoundaryFeature,
 };
 use insar_provider::geoboundaries::{GeoBoundariesProvider, GeoBoundaryCatalog};
 use insar_store::{canonical_utc_identity_timestamp, StoreError, StoredAdministrativeBoundary};
 use serde_json::{Map, Value};
 
 use crate::admin_boundaries::{
-    is_unrestricted, local_options, taiwan_identity_for_selection, taiwan_options,
-    AdminBoundaryBbox, AdminBoundaryOption, AdminBoundaryOptionsRequest,
-    AdminBoundaryOptionsResult, AdminBoundaryResolveRequest, AdminBoundaryResult,
-    AdminBoundarySearchRequest, AdminBoundarySearchResult, TaiwanBoundaryIdentity,
+    china_gazetteer_entry, is_unrestricted, local_options, search_china_gazetteer,
+    taiwan_identity_for_selection, taiwan_options, AdminBoundaryBbox, AdminBoundaryOption,
+    AdminBoundaryOptionsRequest, AdminBoundaryOptionsResult, AdminBoundaryResolveRequest,
+    AdminBoundaryResult, AdminBoundarySearchRequest, AdminBoundarySearchResult,
+    TaiwanBoundaryIdentity,
 };
 use crate::geo_boundaries::{GeoBoundaryCache, UnavailableGeoCatalog};
 use crate::ApplicationServiceError;
@@ -44,14 +45,16 @@ pub(crate) struct BoundaryService {
     geo_cache: GeoBoundaryCache,
     last_nominatim_request: Mutex<Option<Instant>>,
     rate_limit_enabled: bool,
-    route_policy: Mutex<ProxyPolicy>,
     tianditu_token: Mutex<String>,
 }
 
 struct BoundaryProviders {
-    /// The route production providers were built on; `None` for injected
-    /// providers, which are never rebuilt.
+    /// The route overseas production providers (`nominatim`, `geoboundaries`)
+    /// were built on; `None` for injected providers, which are never rebuilt.
     route: Option<ProxyPolicy>,
+    /// Domestic DataV provider always stays strictly on Direct.
+    #[cfg_attr(not(test), allow(dead_code))]
+    china_route: Option<ProxyPolicy>,
     global: Arc<dyn GlobalBoundaryProvider>,
     china: Arc<dyn ChinaBoundaryProvider>,
     geo: Arc<dyn GeoBoundaryCatalog>,
@@ -64,8 +67,9 @@ impl BoundaryProviders {
                 Ok(provider) => Arc::new(provider),
                 Err(error) => Arc::new(UnavailableGlobalProvider { error }),
             };
+        let china_route = ProxyPolicy::Direct;
         let china: Arc<dyn ChinaBoundaryProvider> =
-            match DataVBoundaryProvider::production_with_route(route) {
+            match DataVBoundaryProvider::production_with_route(china_route) {
                 Ok(provider) => Arc::new(provider),
                 Err(error) => Arc::new(UnavailableChinaProvider { error }),
             };
@@ -76,6 +80,7 @@ impl BoundaryProviders {
             };
         Self {
             route: Some(route),
+            china_route: Some(china_route),
             global,
             china,
             geo,
@@ -92,13 +97,6 @@ impl BoundaryService {
 
     /// Rebuild production providers when the saved route changed.
     pub(crate) fn use_network_route(&self, route: ProxyPolicy) {
-        {
-            let mut policy = self
-                .route_policy
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *policy = route;
-        }
         let mut providers = self
             .providers
             .lock()
@@ -126,13 +124,6 @@ impl BoundaryService {
                 cache.clear();
             }
         }
-    }
-
-    fn current_route_policy(&self) -> ProxyPolicy {
-        *self
-            .route_policy
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn current_tianditu_token(&self) -> String {
@@ -193,6 +184,7 @@ impl BoundaryService {
         Self::from_providers(
             BoundaryProviders {
                 route: None,
+                china_route: None,
                 global: global_provider,
                 china: china_provider,
                 geo: geo_catalog,
@@ -209,6 +201,7 @@ impl BoundaryService {
         Self::from_providers(
             BoundaryProviders {
                 route: None,
+                china_route: None,
                 global: global_provider,
                 china: china_provider,
                 geo: Arc::new(UnavailableGeoCatalog::not_configured()),
@@ -224,7 +217,6 @@ impl BoundaryService {
             geo_cache: GeoBoundaryCache::default(),
             last_nominatim_request: Mutex::new(None),
             rate_limit_enabled,
-            route_policy: Mutex::new(ProxyPolicy::System),
             tianditu_token: Mutex::new(String::new()),
         }
     }
@@ -411,72 +403,83 @@ impl BoundaryService {
 
         let (provider, warning, results) = match &route {
             SearchRoute::Global { query } => {
-                self.wait_for_nominatim()?;
-                let mut candidates = normalize_candidates(
-                    "nominatim",
-                    self.global_provider()
-                        .discover(query, limit)
-                        .map_err(ApplicationServiceError::Provider)?,
-                    "miss",
-                )?;
-                let mut global_provider_name: &'static str = "nominatim";
-                let mut global_warning: Option<String> = None;
-                if candidates.is_empty() {
-                    if let Some(typo_target) = fuzzy_typo_admin_target(original_query) {
-                        match typo_target {
-                            FreeTextAliasTarget::Taiwan {
-                                province: tw_prov,
-                                city: tw_city,
-                            } => {
-                                if let Ok(tw_id) = taiwan_identity_for_selection(tw_prov, tw_city) {
-                                    let (tw_prov_name, tw_warn, tw_res) =
-                                        self.search_taiwan_domestic(&tw_id, store)?;
-                                    global_provider_name = tw_prov_name;
-                                    global_warning = tw_warn;
-                                    candidates = tw_res;
-                                }
-                            }
-                            FreeTextAliasTarget::ChinaProvince(prov_name) => {
-                                if let Ok(features) = self
-                                    .china_provider()
-                                    .search(prov_name, "全部", "全部", "", limit)
-                                {
-                                    if let Ok(res) = normalize_datav_features(features, None) {
-                                        persist_boundaries(store, &res)?;
-                                        global_provider_name = "datav";
-                                        candidates = res;
-                                    }
-                                }
-                            }
-                            FreeTextAliasTarget::ChinaCity { adcode, .. } => {
-                                if let Ok(feature) =
-                                    self.china_provider().resolve_exact_adcode(adcode)
-                                {
-                                    if let Ok(res) =
-                                        normalize_datav_features(vec![feature], Some(adcode))
+                let gazetteer_matches = if alias_target.is_none() {
+                    search_china_gazetteer(query, limit)?
+                } else {
+                    Vec::new()
+                };
+                if !gazetteer_matches.is_empty() {
+                    ("datav", None, gazetteer_matches)
+                } else {
+                    self.wait_for_nominatim()?;
+                    let mut candidates = normalize_candidates(
+                        "nominatim",
+                        self.global_provider()
+                            .discover(query, limit)
+                            .map_err(ApplicationServiceError::Provider)?,
+                        "miss",
+                    )?;
+                    let mut global_provider_name: &'static str = "nominatim";
+                    let mut global_warning: Option<String> = None;
+                    if candidates.is_empty() {
+                        if let Some(typo_target) = fuzzy_typo_admin_target(original_query) {
+                            match typo_target {
+                                FreeTextAliasTarget::Taiwan {
+                                    province: tw_prov,
+                                    city: tw_city,
+                                } => {
+                                    if let Ok(tw_id) =
+                                        taiwan_identity_for_selection(tw_prov, tw_city)
                                     {
-                                        persist_boundaries(store, &res)?;
-                                        global_provider_name = "datav";
-                                        candidates = res;
+                                        let (tw_prov_name, tw_warn, tw_res) =
+                                            self.search_taiwan_domestic(&tw_id, store)?;
+                                        global_provider_name = tw_prov_name;
+                                        global_warning = tw_warn;
+                                        candidates = tw_res;
                                     }
                                 }
-                            }
-                            FreeTextAliasTarget::Global(corrected_query) => {
-                                if corrected_query != *query {
-                                    self.wait_for_nominatim()?;
-                                    candidates = normalize_candidates(
-                                        "nominatim",
-                                        self.global_provider()
-                                            .discover(corrected_query, limit)
-                                            .map_err(ApplicationServiceError::Provider)?,
-                                        "miss",
-                                    )?;
+                                FreeTextAliasTarget::ChinaProvince(prov_name) => {
+                                    if let Ok(features) = self
+                                        .china_provider()
+                                        .search(prov_name, "全部", "全部", "", limit)
+                                    {
+                                        if let Ok(res) = normalize_datav_features(features, None) {
+                                            persist_boundaries(store, &res)?;
+                                            global_provider_name = "datav";
+                                            candidates = res;
+                                        }
+                                    }
+                                }
+                                FreeTextAliasTarget::ChinaCity { adcode, .. } => {
+                                    if let Ok(feature) =
+                                        self.china_provider().resolve_exact_adcode(adcode)
+                                    {
+                                        if let Ok(res) =
+                                            normalize_datav_features(vec![feature], Some(adcode))
+                                        {
+                                            persist_boundaries(store, &res)?;
+                                            global_provider_name = "datav";
+                                            candidates = res;
+                                        }
+                                    }
+                                }
+                                FreeTextAliasTarget::Global(corrected_query) => {
+                                    if corrected_query != *query {
+                                        self.wait_for_nominatim()?;
+                                        candidates = normalize_candidates(
+                                            "nominatim",
+                                            self.global_provider()
+                                                .discover(corrected_query, limit)
+                                                .map_err(ApplicationServiceError::Provider)?,
+                                            "miss",
+                                        )?;
+                                    }
                                 }
                             }
                         }
                     }
+                    (global_provider_name, global_warning, candidates)
                 }
-                (global_provider_name, global_warning, candidates)
             }
             SearchRoute::Taiwan { identity } => self.search_taiwan_domestic(identity, store)?,
             SearchRoute::China => {
@@ -533,7 +536,11 @@ impl BoundaryService {
             warning,
             results,
         };
-        let cache_search_result = !matches!(&route, SearchRoute::China) || provider == "datav";
+        let cache_search_result = match &route {
+            SearchRoute::China => provider == "datav",
+            SearchRoute::Global { .. } => provider != "datav",
+            SearchRoute::Taiwan { .. } => true,
+        };
         if cache_search_result {
             self.insert_cache(cache_key, result.clone())?;
         }
@@ -546,26 +553,20 @@ impl BoundaryService {
         request: &AdminBoundaryResolveRequest,
         store: Option<&SharedTaskStore>,
     ) -> Result<AdminBoundaryResult, ApplicationServiceError> {
-        if request.provider.trim() != "nominatim" {
-            // DataV candidates are bound through the China selector search
-            // (an exact adcode), never through this resolve path.
-            let fallback = (request.provider.trim() == "datav").then_some("china_selector");
-            let mut context =
+        let provider = request.provider.trim();
+        let provider_object_id = request.provider_object_id.trim();
+        if !matches!(provider, "nominatim" | "datav") {
+            let context =
                 Map::from_iter([("reason".to_owned(), Value::String("provider".to_owned()))]);
-            if let Some(fallback) = fallback {
-                context.insert("fallback".to_owned(), Value::String(fallback.to_owned()));
-            }
-            let message = if fallback.is_some() {
-                "DataV 行政区请在中国行政区选择器中选择后加载，不经此处解析"
-            } else {
-                "当前行政边界候选来源不可解析"
-            };
             return Err(ApplicationServiceError::Provider(
-                ContractError::new("BOUNDARY_PROVIDER_IDENTITY_INVALID", message, context)
-                    .expect("bounded boundary error context"),
+                ContractError::new(
+                    "BOUNDARY_PROVIDER_IDENTITY_INVALID",
+                    "当前行政边界候选来源不可解析",
+                    context,
+                )
+                .expect("bounded boundary error context"),
             ));
         }
-        let provider_object_id = request.provider_object_id.trim();
         if provider_object_id.is_empty() || provider_object_id.chars().count() > 128 {
             return Err(boundary_error(
                 "BOUNDARY_PROVIDER_IDENTITY_INVALID",
@@ -573,7 +574,32 @@ impl BoundaryService {
                 "provider_object_id",
             ));
         }
-        let cache_key = format!("resolve|nominatim|{provider_object_id}");
+        let datav_entry = if provider == "datav" {
+            let Some(entry) = china_gazetteer_entry(provider_object_id)? else {
+                let context = Map::from_iter([
+                    (
+                        "reason".to_owned(),
+                        Value::String("provider_object_id".to_owned()),
+                    ),
+                    (
+                        "fallback".to_owned(),
+                        Value::String("china_selector".to_owned()),
+                    ),
+                ]);
+                return Err(ApplicationServiceError::Provider(
+                    ContractError::new(
+                        "BOUNDARY_PROVIDER_IDENTITY_INVALID",
+                        "DataV 行政区划代码无效或不在受支持的国内索引中，请通过中国行政区选择器选择后加载",
+                        context,
+                    )
+                    .expect("bounded boundary error context"),
+                ));
+            };
+            Some(entry)
+        } else {
+            None
+        };
+        let cache_key = format!("resolve|{provider}|{provider_object_id}");
         if let Some(mut cached) = self.cached(&cache_key)? {
             set_cache_status(&mut cached, "hit");
             return cached.results.into_iter().next().ok_or_else(|| {
@@ -585,17 +611,27 @@ impl BoundaryService {
             });
         }
         if let Some(store) = store {
-            if let Some(cached) = load_persistent_boundary(store, "nominatim", provider_object_id)?
+            if let Some(mut cached) = load_persistent_boundary(store, provider, provider_object_id)?
             {
+                if let Some(entry) = datav_entry.as_ref() {
+                    if cached.parent.is_none() {
+                        cached.parent = entry.parent.clone();
+                    }
+                }
                 return Ok(cached);
             }
         }
-        self.wait_for_nominatim()?;
-        let feature = self
-            .global_provider()
-            .resolve(provider_object_id)
-            .map_err(ApplicationServiceError::Provider)?;
-        let result = normalize_feature("nominatim", feature, "miss")?;
+        let feature = if let Some(entry) = datav_entry.as_ref() {
+            self.china_provider()
+                .resolve_adcode_with_fallback(provider_object_id, entry.parent_adcode.as_deref())
+                .map_err(ApplicationServiceError::Provider)?
+        } else {
+            self.wait_for_nominatim()?;
+            self.global_provider()
+                .resolve(provider_object_id)
+                .map_err(ApplicationServiceError::Provider)?
+        };
+        let mut result = normalize_feature(provider, feature, "miss")?;
         if result.provider_object_id != provider_object_id {
             return Err(boundary_error(
                 "BOUNDARY_PROVIDER_IDENTITY_MISMATCH",
@@ -603,13 +639,18 @@ impl BoundaryService {
                 "provider_object_id",
             ));
         }
+        if let Some(entry) = datav_entry {
+            if result.parent.is_none() {
+                result.parent = entry.parent;
+            }
+        }
         persist_boundary(store, &result)?;
         self.insert_cache(
             cache_key,
             AdminBoundarySearchResult {
                 ok: true,
                 query: provider_object_id.to_owned(),
-                provider: "nominatim".to_owned(),
+                provider: provider.to_owned(),
                 warning: None,
                 results: vec![result.clone()],
             },
@@ -746,7 +787,7 @@ impl BoundaryService {
                 .unwrap_or(identity.display_name.as_str());
             if !token.trim().is_empty() {
                 if let Ok(feature) = insar_provider::boundary::fetch_tianditu_admin_boundary(
-                    self.current_route_policy(),
+                    ProxyPolicy::Direct,
                     keyword,
                     Some(&identity.provider_object_id),
                     token.trim(),
@@ -1180,13 +1221,14 @@ pub(crate) fn normalize_feature(
             "missing_identity",
         ));
     }
-    let geometry = normalize_polygonal_geometry(feature.geometry).map_err(|reason| {
-        boundary_error(
-            "BOUNDARY_GEOMETRY_UNAVAILABLE",
-            "行政边界服务未返回可预览的 Polygon/MultiPolygon 几何",
-            &reason,
-        )
-    })?;
+    let geometry =
+        validate_authoritative_polygonal_geometry(feature.geometry).map_err(|reason| {
+            boundary_error(
+                "BOUNDARY_GEOMETRY_UNAVAILABLE",
+                "行政边界服务未返回可预览的 Polygon/MultiPolygon 几何",
+                &reason,
+            )
+        })?;
     let bbox = AdminBoundaryBbox {
         west: geometry.bbox[0],
         south: geometry.bbox[1],
@@ -1895,12 +1937,24 @@ mod route_tests {
     fn production_providers_follow_the_saved_route_and_injected_ones_never_change() {
         let service = BoundaryService::production();
         let startup = service.global_provider();
+        assert_eq!(
+            service.providers.lock().unwrap().china_route,
+            Some(ProxyPolicy::Direct)
+        );
         service.use_network_route(ProxyPolicy::System);
         assert!(Arc::ptr_eq(&startup, &service.global_provider()));
+        assert_eq!(
+            service.providers.lock().unwrap().china_route,
+            Some(ProxyPolicy::Direct)
+        );
         service.use_network_route(ProxyPolicy::Direct);
         assert!(!Arc::ptr_eq(&startup, &service.global_provider()));
         assert_eq!(
             service.providers.lock().unwrap().route,
+            Some(ProxyPolicy::Direct)
+        );
+        assert_eq!(
+            service.providers.lock().unwrap().china_route,
             Some(ProxyPolicy::Direct)
         );
 

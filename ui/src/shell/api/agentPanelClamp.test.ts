@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clampPanelWidth } from "./agentPanelLogic.ts";
+import {
+  clampPanelWidth,
+  resolvePanelDragGesture,
+  PANEL_MIN_WIDTH,
+  PANEL_COLLAPSE_THRESHOLD,
+} from "./agentPanelLogic.ts";
 
 test("agentPanelLogic clampPanelWidth Unit Tests", async (t) => {
   await t.test("1. 边界限制：面板宽度不小于 360px", () => {
@@ -43,5 +48,63 @@ test("agentPanelLogic clampPanelWidth Unit Tests", async (t) => {
   await t.test("5. 非正常数值防守：NaN 或非有限值回退为 360px", () => {
     assert.strictEqual(clampPanelWidth(Number.NaN, 1920, 248), 360);
     assert.strictEqual(clampPanelWidth(Number.POSITIVE_INFINITY, 1920, 248), 360);
+  });
+});
+
+test("agentPanelLogic resolvePanelDragGesture Unit Tests", async (t) => {
+  await t.test("1. 最小宽度卡位：[180px, 360px) 展开态下牢牢卡在 360px 且不触发收起", () => {
+    const res = resolvePanelDragGesture({
+      rawDesired: 240,
+      wasCollapsed: false,
+      viewportWidth: 1440,
+      sidebarWidth: 248,
+    });
+    assert.deepEqual(res, {
+      collapsed: false,
+      displayWidth: PANEL_MIN_WIDTH,
+      crossedThreshold: false,
+    });
+  });
+
+  await t.test("2. 过半自动收起：< 180px 立即触发收起态与 crossedThreshold", () => {
+    const res = resolvePanelDragGesture({
+      rawDesired: PANEL_COLLAPSE_THRESHOLD - 1,
+      wasCollapsed: false,
+      viewportWidth: 1440,
+      sidebarWidth: 248,
+    });
+    assert.deepEqual(res, {
+      collapsed: true,
+      displayWidth: 0,
+      crossedThreshold: true,
+    });
+  });
+
+  await t.test("3. 未松手回拉展开：收起态下回到 >= 180px 立即重新展开到 360px", () => {
+    const res = resolvePanelDragGesture({
+      rawDesired: PANEL_COLLAPSE_THRESHOLD,
+      wasCollapsed: true,
+      viewportWidth: 1440,
+      sidebarWidth: 248,
+    });
+    assert.deepEqual(res, {
+      collapsed: false,
+      displayWidth: PANEL_MIN_WIDTH,
+      crossedThreshold: true,
+    });
+  });
+
+  await t.test("4. 正常区间 >= 360px：1:1 跟手调宽", () => {
+    const res = resolvePanelDragGesture({
+      rawDesired: 520,
+      wasCollapsed: false,
+      viewportWidth: 1440,
+      sidebarWidth: 248,
+    });
+    assert.deepEqual(res, {
+      collapsed: false,
+      displayWidth: 520,
+      crossedThreshold: false,
+    });
   });
 });

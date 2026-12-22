@@ -11,11 +11,13 @@ pub mod guardrails;
 pub mod history;
 pub mod host;
 pub mod insar_knowledge;
+pub mod local_files;
 pub mod message_dir;
 pub mod outbound;
 pub mod permission;
 pub mod plan;
 pub mod run;
 pub mod session;
+pub mod web;
 
 pub use insar_store::{AgentApprovalRow, AgentPlanRow};

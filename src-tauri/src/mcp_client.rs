@@ -24,6 +24,11 @@ pub struct McpToolInfo {
     pub qualified_name: String,
     pub description: String,
     pub input_schema: Value,
+    /// Strict MCP read-only signal: true only when `annotations.readOnlyHint == true`
+    /// and `annotations.destructiveHint != true`. Unknown / unannotated tools default
+    /// to mutating (`false`, fail-closed).
+    #[serde(default)]
+    pub read_only_hint: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -406,6 +411,15 @@ fn parse_tools_list(connector_id: &str, res: &Value) -> Vec<McpToolInfo> {
                 .trim();
             let input_schema =
                 normalize_tool_schema(item.get("inputSchema").or_else(|| item.get("input_schema")));
+            let annotations = item.get("annotations").and_then(Value::as_object);
+            let read_only_hint = annotations
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(Value::as_bool)
+                == Some(true)
+                && annotations
+                    .and_then(|a| a.get("destructiveHint"))
+                    .and_then(Value::as_bool)
+                    != Some(true);
             Some(McpToolInfo {
                 name: name.to_owned(),
                 qualified_name: qualify_mcp_tool_name(connector_id, name),
@@ -415,6 +429,7 @@ fn parse_tools_list(connector_id: &str, res: &Value) -> Vec<McpToolInfo> {
                     desc.to_owned()
                 },
                 input_schema,
+                read_only_hint,
             })
         })
         .collect()
@@ -585,6 +600,38 @@ pub fn cached_active_extension_tools(connectors: &[CustomConnectorRecord]) -> Ve
         }
     }
     descriptions
+}
+
+pub fn is_connector_tool_read_only(
+    connectors: &[CustomConnectorRecord],
+    qualified_tool_name: &str,
+) -> bool {
+    if !qualified_tool_name.starts_with("mcp__") {
+        return false;
+    }
+    for conn in connectors {
+        if !conn.enabled {
+            continue;
+        }
+        let tools = {
+            let cached = cache().lock().ok().and_then(|g| {
+                g.get(&conn.id)
+                    .filter(|e| e.endpoint == conn.endpoint.trim())
+                    .map(|e| e.tools.clone())
+            });
+            match cached {
+                Some(t) if !t.is_empty() => t,
+                _ => probe_connector_tools(conn).tools,
+            }
+        };
+        if let Some(matched) = tools
+            .into_iter()
+            .find(|t| t.qualified_name == qualified_tool_name)
+        {
+            return matched.read_only_hint;
+        }
+    }
+    false
 }
 
 pub fn call_connector_tool(
@@ -798,5 +845,23 @@ mod tests {
 
         let _ = server_handle.join();
         invalidate_connector_cache(Some("loopback-eo"));
+    }
+
+    #[test]
+    fn parse_tools_list_read_only_hint_is_fail_closed() {
+        let parsed = parse_tools_list(
+            "demo",
+            &json!({
+                "tools": [
+                    {"name": "plain_tool"},
+                    {"name": "safe_reader", "annotations": {"readOnlyHint": true}},
+                    {"name": "contradictory_writer", "annotations": {"readOnlyHint": true, "destructiveHint": true}}
+                ]
+            }),
+        );
+        assert_eq!(parsed.len(), 3);
+        assert!(!parsed[0].read_only_hint);
+        assert!(parsed[1].read_only_hint);
+        assert!(!parsed[2].read_only_hint);
     }
 }

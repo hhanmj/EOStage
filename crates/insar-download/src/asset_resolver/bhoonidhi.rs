@@ -243,9 +243,106 @@ fn write_probe_failure(
 }
 
 static BHOONIDHI_DOWNLOAD_SLOTS: OnceLock<Mutex<usize>> = OnceLock::new();
+static BHOONIDHI_EXECUTION_GATE: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
 
 fn download_slot_count() -> &'static Mutex<usize> {
     BHOONIDHI_DOWNLOAD_SLOTS.get_or_init(|| Mutex::new(0))
+}
+
+fn execution_gate() -> &'static (Mutex<bool>, std::sync::Condvar) {
+    BHOONIDHI_EXECUTION_GATE.get_or_init(|| (Mutex::new(false), std::sync::Condvar::new()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BhoonidhiExecutionStop {
+    Cancelled,
+    ShuttingDown,
+}
+
+/// Process-wide exclusive execution permit serializing Bhoonidhi authentication
+/// and HTTP Range sessions across BOTH the scheduler worker path and detached
+/// L2 external jobs (`geodata_tools`).
+///
+/// Released automatically on `Drop` (including on panic). Non-Bhoonidhi
+/// providers (ASF, Earthdata, CDSE, etc.) never acquire this permit.
+#[derive(Debug)]
+pub struct BhoonidhiExecutionPermit {
+    _private: (),
+}
+
+impl Drop for BhoonidhiExecutionPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = execution_gate();
+        let mut held = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *held = false;
+        cvar.notify_all();
+    }
+}
+
+/// Returns true if any task (scheduler worker or external L2 job) currently
+/// holds the process-wide Bhoonidhi execution permit.
+pub fn is_bhoonidhi_execution_permit_held() -> bool {
+    let (lock, _) = execution_gate();
+    *lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Non-blocking attempt to acquire the process-wide Bhoonidhi execution permit.
+pub fn try_acquire_bhoonidhi_execution_permit() -> Option<BhoonidhiExecutionPermit> {
+    let (lock, _) = execution_gate();
+    let mut held = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *held {
+        return None;
+    }
+    *held = true;
+    Some(BhoonidhiExecutionPermit { _private: () })
+}
+
+/// Acquires the process-wide exclusive Bhoonidhi execution permit, polling in
+/// short slices (`25 ms`) so pause/cancel or application shutdown interrupts
+/// the wait immediately without deadlocking or hanging process exit.
+///
+/// Neither `cancelled` nor `shutting_down` is ever invoked while holding the
+/// gate mutex.
+pub fn acquire_bhoonidhi_execution_permit_with_shutdown(
+    cancelled: &dyn Fn() -> bool,
+    shutting_down: &dyn Fn() -> bool,
+) -> Result<BhoonidhiExecutionPermit, BhoonidhiExecutionStop> {
+    const POLL_SLICE: Duration = Duration::from_millis(25);
+    let (lock, cvar) = execution_gate();
+    loop {
+        if shutting_down() {
+            return Err(BhoonidhiExecutionStop::ShuttingDown);
+        }
+        if cancelled() {
+            return Err(BhoonidhiExecutionStop::Cancelled);
+        }
+        let mut held = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*held {
+            *held = true;
+            drop(held);
+            let permit = BhoonidhiExecutionPermit { _private: () };
+            // Re-check stop signals outside the mutex; dropping `permit` on stop
+            // releases the gate and wakes any other waiter.
+            if shutting_down() {
+                return Err(BhoonidhiExecutionStop::ShuttingDown);
+            }
+            if cancelled() {
+                return Err(BhoonidhiExecutionStop::Cancelled);
+            }
+            return Ok(permit);
+        }
+        let (_guard, _) = cvar
+            .wait_timeout(held, POLL_SLICE)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
 }
 
 /// Process-wide permit for one active Bhoonidhi download or header probe.
@@ -334,31 +431,181 @@ pub(crate) fn parse_rate_limit_wait_from_headers(
 }
 
 static BHOONIDHI_RATE_LIMIT_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static BHOONIDHI_LAST_REQUEST_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+pub type RateLimitCooldownListener = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
+static BHOONIDHI_COOLDOWN_LISTENER: OnceLock<Mutex<Option<RateLimitCooldownListener>>> =
+    OnceLock::new();
 
 fn rate_limit_deadline() -> &'static Mutex<Option<Instant>> {
     BHOONIDHI_RATE_LIMIT_UNTIL.get_or_init(|| Mutex::new(None))
 }
 
-/// Waits outside any download slot or mutex if a prior Bhoonidhi response
-/// reported an exhausted rate-limit window. Returns `true` when cancelled.
-pub(crate) fn wait_for_bhoonidhi_rate_limit_window(
+fn last_request_at() -> &'static Mutex<Option<Instant>> {
+    BHOONIDHI_LAST_REQUEST_AT.get_or_init(|| Mutex::new(None))
+}
+
+fn cooldown_listener() -> &'static Mutex<Option<RateLimitCooldownListener>> {
+    BHOONIDHI_COOLDOWN_LISTENER.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_bhoonidhi_rate_limit_cooldown_listener(listener: Option<RateLimitCooldownListener>) {
+    let mut guard = cooldown_listener()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = listener;
+}
+
+fn notify_bhoonidhi_cooldown(remaining_secs: u64) {
+    let listener = cooldown_listener()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(cb) = listener {
+        cb(remaining_secs);
+    }
+}
+
+pub fn bhoonidhi_rate_limit_cooldown_remaining_secs() -> Option<u64> {
+    let until_ms = BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.load(std::sync::atomic::Ordering::Acquire);
+    if until_ms == 0 {
+        return None;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if until_ms <= now_ms {
+        let _ = BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.compare_exchange(
+            until_ms,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return None;
+    }
+    Some((until_ms - now_ms).div_ceil(1000))
+}
+
+const BHOONIDHI_MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(121);
+const BHOONIDHI_MIN_REQUEST_PACING: Duration = Duration::from_millis(250);
+pub(crate) const BHOONIDHI_MIN_DISCOVERY_PACING: Duration = Duration::from_millis(2300);
+pub(crate) const BHOONIDHI_RATE_LIMIT_RETRY_BUDGET: Duration = Duration::from_secs(310);
+pub(crate) const BHOONIDHI_CUMULATIVE_WAIT_BUDGET: Duration = Duration::from_secs(600);
+
+/// Gently paces consecutive Bhoonidhi download-host Range requests using the
+/// process-wide pacing clock so rapid metadata discovery bursts across tasks
+/// and sessions do not trip APISIX HTTP 429 rate limits.
+/// Returns `true` if cancelled while waiting.
+pub(crate) fn pace_bhoonidhi_request_with_min(
     url: &Url,
+    min_interval: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> bool {
     if !is_bhoonidhi_download_host(url) {
         return false;
     }
+    let wait_duration = {
+        let mut guard = last_request_at()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let delay = match *guard {
+            Some(prev) => {
+                let target = prev + min_interval;
+                if target > now {
+                    target.saturating_duration_since(now)
+                } else {
+                    Duration::ZERO
+                }
+            }
+            None => Duration::ZERO,
+        };
+        *guard = Some(now + delay);
+        delay
+    };
+    if wait_duration.is_zero() {
+        return cancelled();
+    }
+    crate::transient_retry::wait_unless_stopped(wait_duration, cancelled)
+}
+
+/// Records completion of a Bhoonidhi download-host request on the process-wide
+/// pacing clock so subsequent requests across tasks observe the real gap.
+pub(crate) fn mark_bhoonidhi_request_done(url: &Url) {
+    if !is_bhoonidhi_download_host(url) {
+        return;
+    }
+    let mut guard = last_request_at()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    *guard = Some(guard.map_or(now, |prev| prev.max(now)));
+}
+
+/// Gently paces consecutive Bhoonidhi download-host Range requests so rapid
+/// metadata discovery bursts do not trip APISIX HTTP 429 rate limits.
+/// Returns `true` if cancelled while waiting.
+pub(crate) fn pace_bhoonidhi_request(url: &Url, cancelled: &dyn Fn() -> bool) -> bool {
+    pace_bhoonidhi_request_with_min(url, BHOONIDHI_MIN_REQUEST_PACING, cancelled)
+}
+
+#[cfg_attr(not(feature = "nisar-subset-production"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BhoonidhiRateLimitWaitOutcome {
+    Ready,
+    BudgetExhausted,
+    Cancelled,
+}
+
+#[cfg_attr(not(feature = "nisar-subset-production"), allow(dead_code))]
+pub(crate) fn bhoonidhi_rate_limit_remaining(url: &Url) -> Option<Duration> {
+    if !is_bhoonidhi_download_host(url) {
+        return None;
+    }
+    let mut guard = rate_limit_deadline()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match *guard {
+        Some(deadline) => {
+            let now = Instant::now();
+            if deadline > now {
+                Some(deadline.saturating_duration_since(now))
+            } else {
+                *guard = None;
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// Waits up to `max_wait` outside any download slot or mutex if a prior
+/// Bhoonidhi response reported an exhausted rate-limit window.
+#[cfg_attr(not(feature = "nisar-subset-production"), allow(dead_code))]
+pub(crate) fn wait_for_bhoonidhi_rate_limit_window_with_budget(
+    url: &Url,
+    max_wait: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> BhoonidhiRateLimitWaitOutcome {
+    if !is_bhoonidhi_download_host(url) {
+        return BhoonidhiRateLimitWaitOutcome::Ready;
+    }
+    let wait_deadline = Instant::now() + max_wait;
     loop {
         if cancelled() {
-            return true;
+            return BhoonidhiRateLimitWaitOutcome::Cancelled;
         }
-        let remaining = {
+        let now = Instant::now();
+        let remaining_window = {
             let mut guard = rate_limit_deadline()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match *guard {
                 Some(deadline) => {
-                    let now = Instant::now();
                     if deadline > now {
                         Some(deadline.saturating_duration_since(now))
                     } else {
@@ -369,15 +616,39 @@ pub(crate) fn wait_for_bhoonidhi_rate_limit_window(
                 None => None,
             }
         };
-        match remaining {
-            Some(delay) => {
-                if crate::transient_retry::wait_unless_stopped(delay, cancelled) {
-                    return true;
-                }
+        let Some(delay) = remaining_window else {
+            let prev =
+                BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.swap(0, std::sync::atomic::Ordering::AcqRel);
+            if prev != 0 {
+                notify_bhoonidhi_cooldown(0);
             }
-            None => return false,
+            return BhoonidhiRateLimitWaitOutcome::Ready;
+        };
+        if now >= wait_deadline {
+            return BhoonidhiRateLimitWaitOutcome::BudgetExhausted;
+        }
+        let budget_remaining = wait_deadline.saturating_duration_since(now);
+        let bounded_delay = delay.min(budget_remaining);
+        if crate::transient_retry::wait_unless_stopped(bounded_delay, cancelled) {
+            return BhoonidhiRateLimitWaitOutcome::Cancelled;
         }
     }
+}
+
+/// Waits outside any download slot or mutex if a prior Bhoonidhi response
+/// reported an exhausted rate-limit window. Returns `true` when cancelled.
+pub(crate) fn wait_for_bhoonidhi_rate_limit_window(
+    url: &Url,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    matches!(
+        wait_for_bhoonidhi_rate_limit_window_with_budget(
+            url,
+            BHOONIDHI_MAX_RATE_LIMIT_WAIT,
+            cancelled,
+        ),
+        BhoonidhiRateLimitWaitOutcome::Cancelled
+    )
 }
 
 /// Records an exhausted or 429 rate-limit window from a Bhoonidhi response so
@@ -398,6 +669,14 @@ pub(crate) fn record_bhoonidhi_rate_limit_headers(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *guard = Some(guard.map_or(candidate, |prev| prev.max(candidate)));
+    drop(guard);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let candidate_ms = now_ms.saturating_add(wait.as_millis() as u64);
+    BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.fetch_max(candidate_ms, std::sync::atomic::Ordering::AcqRel);
+    notify_bhoonidhi_cooldown(wait.as_secs().max(1));
 }
 
 /// Header evidence produced by one exact-range probe.
@@ -2122,5 +2401,159 @@ mod tests {
             parse_rate_limit_wait_from_headers(429, &h_clamped),
             Some(Duration::from_secs(121))
         );
+    }
+
+    #[test]
+    fn bhoonidhi_request_pacing_and_cooldown_listener_respect_cancellation() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        use std::sync::atomic::AtomicU64;
+
+        let bhoonidhi_url = Url::parse("https://bhoonidhi-api.nrsc.gov.in/download").unwrap();
+        let other_url = Url::parse("https://example.com/file.h5").unwrap();
+
+        // Non-Bhoonidhi host is never paced.
+        let t0 = Instant::now();
+        assert!(!pace_bhoonidhi_request(&other_url, &|| false));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // Reset pacing timestamp and verify consecutive Bhoonidhi requests respect ~250ms pacing
+        // and immediately abort when cancelled.
+        {
+            let mut guard = last_request_at().lock().unwrap();
+            *guard = Some(Instant::now());
+        }
+        assert!(pace_bhoonidhi_request(&bhoonidhi_url, &|| true));
+
+        // Listener receives cooldown notification on 429 and remaining_secs reports active window.
+        let observed = Arc::new(AtomicU64::new(0));
+        let observed_cb = Arc::clone(&observed);
+        set_bhoonidhi_rate_limit_cooldown_listener(Some(Arc::new(move |secs| {
+            observed_cb.store(secs, std::sync::atomic::Ordering::Release);
+        })));
+        let mut h429 = HeaderMap::new();
+        h429.insert("retry-after", HeaderValue::from_static("10"));
+        record_bhoonidhi_rate_limit_headers(&bhoonidhi_url, 429, &h429);
+        assert!(observed.load(std::sync::atomic::Ordering::Acquire) >= 10);
+        assert!(bhoonidhi_rate_limit_cooldown_remaining_secs().is_some());
+
+        // Shared pacing clock honors custom minimum discovery pacing and cancellation.
+        mark_bhoonidhi_request_done(&bhoonidhi_url);
+        assert!(pace_bhoonidhi_request_with_min(
+            &bhoonidhi_url,
+            BHOONIDHI_MIN_DISCOVERY_PACING,
+            &|| true,
+        ));
+        assert!(!pace_bhoonidhi_request_with_min(
+            &other_url,
+            BHOONIDHI_MIN_DISCOVERY_PACING,
+            &|| false,
+        ));
+
+        // Cleanup global state so subsequent tests remain isolated.
+        set_bhoonidhi_rate_limit_cooldown_listener(None);
+        *rate_limit_deadline().lock().unwrap() = None;
+        BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.store(0, std::sync::atomic::Ordering::Release);
+        *last_request_at().lock().unwrap() = None;
+    }
+
+    #[test]
+    fn bhoonidhi_execution_permit_serializes_concurrent_paths_and_respects_cancel_and_shutdown() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::thread;
+
+        // 1. Two concurrent paths (simulating scheduler worker + detached L2 job)
+        //    never hold the process-wide Bhoonidhi execution permit simultaneously.
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            handles.push(thread::spawn(move || {
+                for _ in 0..4 {
+                    let _permit =
+                        acquire_bhoonidhi_execution_permit_with_shutdown(&|| false, &|| false)
+                            .expect("permit acquired");
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(cur, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(15));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "Bhoonidhi execution permit must strictly serialize concurrent jobs to 1"
+        );
+        assert!(!is_bhoonidhi_execution_permit_held());
+
+        // 2. Waiting on a held permit aborts promptly when cancel flips true.
+        let held = try_acquire_bhoonidhi_execution_permit().expect("first permit");
+        assert!(try_acquire_bhoonidhi_execution_permit().is_none());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel_flag);
+        let t_cancel = Instant::now();
+        let cancel_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let stop_cancel = acquire_bhoonidhi_execution_permit_with_shutdown(
+            &|| cancel_flag.load(Ordering::SeqCst),
+            &|| false,
+        )
+        .unwrap_err();
+        cancel_handle.join().unwrap();
+        assert_eq!(stop_cancel, BhoonidhiExecutionStop::Cancelled);
+        assert!(t_cancel.elapsed() < Duration::from_millis(500));
+
+        // 3. Waiting on a held permit aborts promptly when shutdown flips true.
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown_flag);
+        let t_shutdown = Instant::now();
+        let shutdown_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            shutdown_bg.store(true, Ordering::SeqCst);
+        });
+        let stop_shutdown = acquire_bhoonidhi_execution_permit_with_shutdown(&|| false, &|| {
+            shutdown_flag.load(Ordering::SeqCst)
+        })
+        .unwrap_err();
+        shutdown_handle.join().unwrap();
+        assert_eq!(stop_shutdown, BhoonidhiExecutionStop::ShuttingDown);
+        assert!(t_shutdown.elapsed() < Duration::from_millis(500));
+        drop(held);
+        assert!(!is_bhoonidhi_execution_permit_held());
+
+        // 4. Waiting inside a 310s 429 cooldown exits promptly on shutdown/cancel.
+        let bhoonidhi_url = Url::parse("https://bhoonidhi-api.nrsc.gov.in/download").unwrap();
+        let mut h429 = reqwest::header::HeaderMap::new();
+        h429.insert(
+            "retry-after",
+            reqwest::header::HeaderValue::from_static("120"),
+        );
+        record_bhoonidhi_rate_limit_headers(&bhoonidhi_url, 429, &h429);
+        let cool_shutdown = Arc::new(AtomicBool::new(false));
+        let cool_bg = Arc::clone(&cool_shutdown);
+        let t_cool = Instant::now();
+        let cool_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            cool_bg.store(true, Ordering::SeqCst);
+        });
+        let cool_outcome = wait_for_bhoonidhi_rate_limit_window_with_budget(
+            &bhoonidhi_url,
+            BHOONIDHI_RATE_LIMIT_RETRY_BUDGET,
+            &|| cool_shutdown.load(Ordering::SeqCst),
+        );
+        cool_handle.join().unwrap();
+        assert_eq!(cool_outcome, BhoonidhiRateLimitWaitOutcome::Cancelled);
+        assert!(t_cool.elapsed() < Duration::from_millis(500));
+
+        // Cleanup global state so subsequent tests remain isolated.
+        *rate_limit_deadline().lock().unwrap() = None;
+        BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.store(0, Ordering::SeqCst);
     }
 }

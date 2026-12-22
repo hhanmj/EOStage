@@ -97,6 +97,8 @@ fn online_download_and_convert_native_outputs() {
             convert,
             concurrency: 1,
             created_at: "2026-09-07T00:00:00Z".into(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .unwrap();
     let started = Instant::now();
@@ -212,6 +214,8 @@ fn online_download_and_convert_native_outputs() {
                 source_vertical_datum: Some("EGM2008".into()),
                 target_vertical_datum: Some("WGS84_ELLIPSOID".into()),
                 output_mode: Some("sarscape".into()),
+                convert_to_wgs84_ellipsoid: None,
+                export_sarscape: None,
             })
             .unwrap();
         assert_eq!(inspection["result"]["readable"], true);
@@ -318,6 +322,8 @@ fn existing_dem_outputs_and_archive_survive_restart() {
             source_vertical_datum: Some("EGM2008".into()),
             target_vertical_datum: Some("WGS84_ELLIPSOID".into()),
             output_mode: Some("sarscape".into()),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .unwrap();
     assert_eq!(inspection["result"]["readable"], true);
@@ -358,6 +364,8 @@ fn local_ellipsoid_conversion_then_sarscape_export_native_outputs() {
                 source_vertical_datum: Some(source.into()),
                 target_vertical_datum: Some("WGS84_ELLIPSOID".into()),
                 output_mode: Some(mode.into()),
+                convert_to_wgs84_ellipsoid: None,
+                export_sarscape: None,
             }
         };
     let conversion = service

@@ -151,3 +151,29 @@ test("typing a replacement draft leaves saved material untouched and uses the sa
   assert.equal(view.queryByRole("button", { name: "显示已保存的 GACOS 邮箱" }), null);
   await user.clear(view.getByLabelText("GACOS 邮箱"));
 });
+
+test("reveal error renders inline in header row without adding a vertical row below the input", async () => {
+  const user = setupUser();
+  const view = render(
+    <ProviderCredentialField
+      label="API Key"
+      credentialLabel="OpenTopography Key"
+      value=""
+      secret
+      onChange={() => undefined}
+      savedCredential={{
+        identity: "configured",
+        field: "opentopography_key",
+        onReveal: async () => ({ ok: false, error: "Keychain unavailable" }),
+      }}
+    />,
+  );
+  const wrapper = view.container.firstElementChild as HTMLElement;
+  const initialChildCount = wrapper.children.length;
+
+  await user.click(view.getByRole("button", { name: "显示已保存的 OpenTopography Key" }));
+  const alert = await view.findByRole("alert");
+  assert.equal(wrapper.children.length, initialChildCount);
+  assert.ok(wrapper.firstElementChild!.contains(alert));
+  assert.ok(alert.className.includes("truncate"));
+});

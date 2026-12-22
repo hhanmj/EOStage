@@ -29,6 +29,7 @@ import {
 } from "@/lib/catalogProductInfo";
 import { canSceneShowMapPreview } from "@/hooks/useWorkbenchMapPreview";
 import { cn } from "@/lib/utils";
+import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import { useI18n } from "@/i18n";
 import type { SceneRow } from "@/lib/bridge";
 import type { RowTaskState, RowAction, ApplicationTask } from "@/shell/api/types";
@@ -65,6 +66,7 @@ export interface CatalogResultRowProps {
   hideDownload?: boolean;
   onToggleFailureExpand?: (id: string) => void;
   onSelectScene?: (id: string) => void;
+  onFocusScene?: (scene: SceneRow) => void;
   onHoverChange?: (id: string | null) => void;
   onToggleCheckScene?: (id: string) => void;
   onRowAction?: (id: string, action: RowAction) => void;
@@ -114,6 +116,7 @@ export function CatalogResultRow({
   hideDownload = false,
   onToggleFailureExpand,
   onSelectScene,
+  onFocusScene,
   onHoverChange,
   onToggleCheckScene,
   onRowAction,
@@ -252,6 +255,14 @@ export function CatalogResultRow({
       data-scene-id={scene.scene_id}
       title={displayTitle}
       onClick={() => onSelectScene?.(scene.scene_id)}
+      onDoubleClick={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, input, select, textarea, a, [role="button"], [role="checkbox"]')) {
+          return;
+        }
+        onSelectScene?.(scene.scene_id);
+        onFocusScene?.(scene);
+      }}
       onMouseEnter={() => onHoverChange?.(scene.scene_id)}
       onMouseLeave={() => onHoverChange?.(null)}
       onFocus={() => onHoverChange?.(scene.scene_id)}
@@ -321,18 +332,18 @@ export function CatalogResultRow({
 
         {/* 主栏：完整名称、已有科学字段与操作 */}
         <div className="min-w-0 flex-1 flex flex-col justify-center gap-1">
-          <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1.5 min-w-0">
+          <div className="flex items-start justify-between gap-x-2 min-w-0">
             <div
               data-testid="product-name"
-              className="min-w-[180px] flex-1 font-mono text-xs leading-5 break-words [overflow-wrap:anywhere] text-sp-text"
+              className="min-w-0 flex-1 font-mono text-xs leading-5 text-sp-text"
               title={displayTitle}
             >
-              <ProductName value={displayTitle} />
+              <MiddleTruncateText text={displayTitle} className="w-full" title={displayTitle} />
             </div>
 
             {/* 右侧状态徽章与操作按钮 */}
             <div
-              className="flex flex-wrap items-center justify-end gap-1.5 shrink-0 ml-auto max-w-full"
+              className="flex items-center justify-end gap-1.5 shrink-0 ml-auto"
               onClick={(e) => e.stopPropagation()}
             >
               {taskStatus === "queued" && (
@@ -344,7 +355,14 @@ export function CatalogResultRow({
               {taskStatus === "running" && (
                 <span className="inline-flex items-center gap-1.5 text-xs text-sp-accent-strong font-medium tabular-nums whitespace-nowrap">
                   <span className="w-2 h-2 rounded-full bg-sp-accent" />
-                  <span>{t("mapWorkbench.row.transferring")}{progress !== null ? ` ${progress}%` : ""}</span>
+                  <span>
+                    {t("mapWorkbench.row.transferring")}
+                    {progress !== null && (
+                      <span className="inline-block min-w-[4ch] text-right tabular-nums">
+                        {` ${progress}%`}
+                      </span>
+                    )}
+                  </span>
                 </span>
               )}
               {taskStatus === "paused" && (
@@ -353,7 +371,14 @@ export function CatalogResultRow({
                   title={diskLowReason ?? undefined}
                 >
                   <span className="w-2 h-2 rounded-full bg-sp-status-warning" />
-                  <span>{t("mapWorkbench.row.paused")}{progress !== null ? ` ${progress}%` : ""}</span>
+                  <span>
+                    {t("mapWorkbench.row.paused")}
+                    {progress !== null && (
+                      <span className="inline-block min-w-[4ch] text-right tabular-nums">
+                        {` ${progress}%`}
+                      </span>
+                    )}
+                  </span>
                   {diskLowReason && (
                     <span className="text-xs font-normal">{t("mapWorkbench.row.diskLow")}</span>
                   )}
@@ -413,7 +438,7 @@ export function CatalogResultRow({
                     className={cn(
                       "sp-row-action-btn h-7 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
                       isPreviewPinned
-                        ? "bg-sp-accent/15 text-sp-accent font-semibold ring-1 ring-sp-accent/40"
+                        ? "bg-sp-accent/15 text-sp-accent ring-1 ring-sp-accent/40"
                         : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted",
                     )}
                   >
@@ -445,7 +470,7 @@ export function CatalogResultRow({
                     className={cn(
                       "sp-row-action-btn h-7 px-1.5 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
                       isPreviewPinned
-                        ? "bg-sp-accent/15 text-sp-accent font-semibold ring-1 ring-sp-accent/40"
+                        ? "bg-sp-accent/15 text-sp-accent ring-1 ring-sp-accent/40"
                         : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted",
                     )}
                   >

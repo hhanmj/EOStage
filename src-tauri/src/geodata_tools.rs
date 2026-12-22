@@ -11,8 +11,68 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+thread_local! {
+    static GEODATA_CANCEL_SCOPE: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct CancelScopeGuard {
+    prev: Option<Arc<AtomicBool>>,
+}
+
+impl CancelScopeGuard {
+    fn push(flag: Option<Arc<AtomicBool>>) -> Self {
+        let prev = GEODATA_CANCEL_SCOPE.with(|slot| slot.replace(flag));
+        Self { prev }
+    }
+}
+
+impl Drop for CancelScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        GEODATA_CANCEL_SCOPE.with(|slot| {
+            let _ = slot.replace(prev);
+        });
+    }
+}
+
+pub(crate) fn with_geodata_cancel_scope<R>(
+    flag: Option<Arc<AtomicBool>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _guard = CancelScopeGuard::push(flag);
+    f()
+}
+
+pub(crate) fn is_geodata_cancelled(explicit: Option<&AtomicBool>) -> bool {
+    if explicit.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+        return true;
+    }
+    GEODATA_CANCEL_SCOPE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(AtomicOrdering::Acquire))
+    })
+}
+
+fn sleep_cancellable(total: Duration, context_tag: &str) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        if is_geodata_cancelled(None) {
+            return Err(format!("{context_tag}: CANCELLED"));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let slice = (deadline - now).min(Duration::from_millis(50));
+        std::thread::sleep(slice);
+    }
+}
 
 #[path = "geo_vector_agent.rs"]
 pub(crate) mod geo_vector_agent;
@@ -110,84 +170,144 @@ pub struct OpenGeodataQueryRequest {
     pub custom_headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
+fn non_legacy_dev_gis_candidates(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(env_root) = inputs.non_legacy_env_override() {
+        candidates.push(env_root.to_path_buf());
+    }
+    if include_compile_time_workspace {
+        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
+    }
+    if let Some(exe) = inputs.executable.as_deref() {
+        for dir in exe.parent().into_iter().flat_map(|p| p.ancestors()).take(7) {
+            candidates.push(dir.join("runtime").join("gis"));
+            candidates.push(dir.join("Resources").join("runtime").join("gis"));
+        }
+    }
+    candidates.retain(|c| !inputs.is_legacy_path(c));
+    candidates
+}
+
 pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
-    let discovered = LazyNativeGisEngine::discover_product();
+    discover_native_gis_engine_inner(
+        &insar_gis::RuntimeRootInputs::from_process(),
+        true,
+        insar_gis::probe_gis_runtime_libraries,
+    )
+}
+
+pub(crate) fn discover_native_gis_engine_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> LazyNativeGisEngine {
+    discover_native_gis_engine_inner(inputs, false, insar_gis::probe_gis_runtime_libraries)
+}
+
+#[cfg(test)]
+pub(crate) fn discover_native_gis_engine_with_probe<F>(
+    inputs: &insar_gis::RuntimeRootInputs,
+    load_probe: F,
+) -> LazyNativeGisEngine
+where
+    F: FnMut(&Path, &insar_gis::NativeGisRuntimeIdentity) -> Result<(), String>,
+{
+    discover_native_gis_engine_inner(inputs, false, load_probe)
+}
+
+fn discover_native_gis_engine_inner<F>(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+    mut load_probe: F,
+) -> LazyNativeGisEngine
+where
+    F: FnMut(&Path, &insar_gis::NativeGisRuntimeIdentity) -> Result<(), String>,
+{
+    let discovered = LazyNativeGisEngine::discover_product_with_probe(inputs, &mut load_probe);
     if discovered.is_discovered() {
         return discovered;
     }
-    let mut candidates = Vec::new();
-    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
-        candidates.push(PathBuf::from(env_root));
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..7 {
-            if let Some(dir) = cur {
-                candidates.push(dir.join("runtime").join("gis"));
-                candidates.push(dir.join("Resources").join("runtime").join("gis"));
-                cur = dir.parent();
-            }
+    let user_grids: Vec<PathBuf> = (!inputs.user_root_aliases_legacy())
+        .then(|| inputs.user_root.join("runtime/vertical-grids"))
+        .into_iter()
+        .collect();
+    for cand in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
+        if !cand.join("manifest.json").is_file() {
+            continue;
         }
-    }
-    let user_grids = insar_gis::default_user_runtime_root().join("runtime/vertical-grids");
-    for cand in candidates {
-        if cand.join("manifest.json").is_file() {
-            let sibling_grids = cand
-                .parent()
-                .map(|p| p.join("vertical-grids"))
-                .filter(|p| p.join("manifest.json").is_file());
-            let child_grids = cand.join("vertical-grids");
-            let selected_grids = sibling_grids
-                .or_else(|| {
-                    child_grids
-                        .join("manifest.json")
-                        .is_file()
-                        .then_some(child_grids)
-                })
-                .or_else(|| {
-                    user_grids
-                        .join("manifest.json")
-                        .is_file()
-                        .then_some(user_grids.clone())
-                });
-            let res = match selected_grids {
-                Some(grids) => LazyNativeGisEngine::from_product_roots(&cand, grids),
-                None => LazyNativeGisEngine::from_product_root(&cand),
-            };
-            if let Ok(engine) = res {
-                return engine;
-            }
+        let Ok(identity) = insar_gis::validate_gis_runtime_dir(&cand) else {
+            continue;
+        };
+        if load_probe(&cand, &identity).is_err() {
+            continue;
+        }
+        let Ok(selected_grids) = insar_gis::validate_and_select_grid_root(&cand, &user_grids)
+        else {
+            continue;
+        };
+        if let Ok(engine) = LazyNativeGisEngine::from_product_roots(&cand, selected_grids) {
+            return engine;
         }
     }
     LazyNativeGisEngine::unavailable()
 }
 
 pub fn discover_native_gis_engine_for_coordinate() -> LazyNativeGisEngine {
-    let discovered = LazyNativeGisEngine::discover_product_for_coordinate();
+    discover_native_gis_engine_for_coordinate_inner(
+        &insar_gis::RuntimeRootInputs::from_process(),
+        true,
+        insar_gis::probe_gis_runtime_proj_library,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn discover_native_gis_engine_for_coordinate_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> LazyNativeGisEngine {
+    discover_native_gis_engine_for_coordinate_inner(
+        inputs,
+        false,
+        insar_gis::probe_gis_runtime_proj_library,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn discover_native_gis_engine_for_coordinate_with_probe<F>(
+    inputs: &insar_gis::RuntimeRootInputs,
+    load_probe: F,
+) -> LazyNativeGisEngine
+where
+    F: FnMut(&Path, &insar_gis::NativeGisRuntimeIdentity) -> Result<(), String>,
+{
+    discover_native_gis_engine_for_coordinate_inner(inputs, false, load_probe)
+}
+
+fn discover_native_gis_engine_for_coordinate_inner<F>(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+    mut load_probe: F,
+) -> LazyNativeGisEngine
+where
+    F: FnMut(&Path, &insar_gis::NativeGisRuntimeIdentity) -> Result<(), String>,
+{
+    let discovered =
+        LazyNativeGisEngine::discover_product_for_coordinate_with_probe(inputs, &mut load_probe);
     if discovered.is_discovered() {
         return discovered;
     }
-    let mut candidates = Vec::new();
-    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
-        candidates.push(PathBuf::from(env_root));
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..7 {
-            if let Some(dir) = cur {
-                candidates.push(dir.join("runtime").join("gis"));
-                candidates.push(dir.join("Resources").join("runtime").join("gis"));
-                cur = dir.parent();
-            }
+    for candidate in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
+        if !candidate.join("manifest.json").is_file() {
+            continue;
         }
-    }
-    for candidate in candidates {
-        if candidate.join("manifest.json").is_file() {
-            if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
-                return engine;
-            }
+        let Ok(identity) = insar_gis::validate_gis_runtime_dir(&candidate) else {
+            continue;
+        };
+        if load_probe(&candidate, &identity).is_err() {
+            continue;
+        }
+        if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
+            return engine;
         }
     }
     LazyNativeGisEngine::unavailable()
@@ -828,142 +948,168 @@ pub fn execute_mapgis_convert(req: &MapGisConvertRequest) -> Result<Value, Strin
 /// AWS Open Data, OpenTopography S3, and Microsoft Planetary Computer Blob,
 /// returning both direct HTTPS URLs and `/vsicurl/` streaming paths.
 pub fn resolve_open_dem_tiles(product_raw: &str, bbox: [f64; 4]) -> Result<Value, String> {
-    let [west, south, east, north] = bbox;
-    if !west.is_finite()
-        || !south.is_finite()
-        || !east.is_finite()
-        || !north.is_finite()
-        || west >= east
-        || south >= north
-        || west < -180.0
-        || east > 180.0
-        || south < -90.0
-        || north > 90.0
-    {
+    resolve_open_dem_tiles_for_windows(product_raw, &[bbox])
+}
+
+/// Resolve 1°x1° open DEM tiles across one or more wrapped non-antimeridian
+/// bbox windows (`[west, south, east, north]`), deduplicating shared tiles and
+/// enforcing the 64-tile ceiling on the combined tile count.
+pub(crate) fn resolve_open_dem_tiles_for_windows(
+    product_raw: &str,
+    windows: &[[f64; 4]],
+) -> Result<Value, String> {
+    if windows.is_empty() {
         return Err("INVALID_BBOX: 经纬度范围无效，需满足 [west, south, east, north]".to_owned());
     }
     let product = product_raw.trim().to_ascii_lowercase();
-    let lat_min = south.floor() as i32;
-    let lat_max = (north - 1e-9).floor() as i32;
-    let lon_min = west.floor() as i32;
-    let lon_max = (east - 1e-9).floor() as i32;
-    if (lat_max - lat_min + 1) * (lon_max - lon_min + 1) > 64 {
-        return Err("TOO_MANY_TILES: 单次解析的 1°×1° DEM 瓦片数量上限为 64 幅".to_owned());
-    }
-
-    let mut tiles = Vec::new();
-    for lat in lat_min..=lat_max {
-        for lon in lon_min..=lon_max {
-            let ns_upper = if lat >= 0 { 'N' } else { 'S' };
-            let ew_upper = if lon >= 0 { 'E' } else { 'W' };
-            let ns_lower = if lat >= 0 { 'n' } else { 's' };
-            let ew_lower = if lon >= 0 { 'e' } else { 'w' };
-            let lat_abs = lat.unsigned_abs();
-            let lon_abs = lon.unsigned_abs();
-
-            let (primary_url, mirror_urls, tile_id) = match product.as_str() {
-                "cop90" | "copernicus90" | "glo90" => {
-                    let stem = format!(
-                        "Copernicus_DSM_COG_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM"
-                    );
-                    let aws =
-                        format!("https://copernicus-dem-90m.s3.amazonaws.com/{stem}/{stem}.tif");
-                    let ot = format!(
-                        "https://opentopography.s3.sdsc.edu/raster/COP90/COP90_hh/Copernicus_DSM_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
-                    );
-                    let pc = format!(
-                        "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP90_hh/Copernicus_DSM_COG_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
-                    );
-                    (aws.clone(), vec![aws, ot, pc], stem)
-                }
-                "nasadem" => {
-                    let id = format!("NASADEM_HGT_{ns_lower}{lat_abs:02}{ew_lower}{lon_abs:03}");
-                    let pc = format!(
-                        "https://nasademeuwest.blob.core.windows.net/nasadem-cog/v001/{id}.tif"
-                    );
-                    let ot = format!(
-                        "https://opentopography.s3.sdsc.edu/raster/NASADEM/NASADEM_be/{id}.tif"
-                    );
-                    (ot.clone(), vec![ot, pc], id)
-                }
-                "aw3d30" | "alos" => {
-                    let id = format!("ALPSMLC30_{ns_upper}{lat_abs:03}{ew_upper}{lon_abs:03}_DSM");
-                    let ot = format!(
-                        "https://opentopography.s3.sdsc.edu/raster/AW3D30/AW3D30_global/{id}.tif"
-                    );
-                    let pc = format!(
-                        "https://ai4edataeuwest.blob.core.windows.net/alos-dem/AW3D30_global/{id}.tif"
-                    );
-                    (ot.clone(), vec![ot, pc], id)
-                }
-                "fabdem" | "fabdem_v1_2" => {
-                    if let Ok((stem, url)) = crate::application::fabdem_tile_url(lat, lon) {
-                        (url.clone(), vec![url], stem)
-                    } else {
-                        continue;
+    let mut tile_coords: Vec<(i32, i32)> = Vec::new();
+    let mut seen_coords = std::collections::HashSet::<(i32, i32)>::new();
+    for &bbox in windows {
+        let [west, south, east, north] = bbox;
+        if !west.is_finite()
+            || !south.is_finite()
+            || !east.is_finite()
+            || !north.is_finite()
+            || west >= east
+            || south >= north
+            || west < -180.0
+            || east > 180.0
+            || south < -90.0
+            || north > 90.0
+        {
+            return Err(
+                "INVALID_BBOX: 经纬度范围无效，需满足 [west, south, east, north]".to_owned(),
+            );
+        }
+        let lat_min = south.floor() as i32;
+        let lat_max = (north - 1e-9).floor() as i32;
+        let lon_min = west.floor() as i32;
+        let lon_max = (east - 1e-9).floor() as i32;
+        let lat_count = (lat_max - lat_min + 1).max(0) as usize;
+        let lon_count = (lon_max - lon_min + 1).max(0) as usize;
+        if lat_count.saturating_mul(lon_count) > 64 {
+            return Err("TOO_MANY_TILES: 单次解析的 1°×1° DEM 瓦片数量上限为 64 幅".to_owned());
+        }
+        for lat in lat_min..=lat_max {
+            for lon in lon_min..=lon_max {
+                if seen_coords.insert((lat, lon)) {
+                    tile_coords.push((lat, lon));
+                    if tile_coords.len() > 64 {
+                        return Err(
+                            "TOO_MANY_TILES: 单次解析的 1°×1° DEM 瓦片数量上限为 64 幅".to_owned()
+                        );
                     }
-                }
-                "gem15_dtm" | "gem15" => {
-                    if let Ok((stem, url)) =
-                        crate::application::gem15_tile_url("GEM15_DTM", lat, lon)
-                    {
-                        (url.clone(), vec![url], stem)
-                    } else {
-                        continue;
-                    }
-                }
-                "gem15_dsm" => {
-                    if let Ok((stem, url)) =
-                        crate::application::gem15_tile_url("GEM15_DSM", lat, lon)
-                    {
-                        (url.clone(), vec![url], stem)
-                    } else {
-                        continue;
-                    }
-                }
-                _ => {
-                    let stem = format!(
-                        "Copernicus_DSM_COG_10_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM"
-                    );
-                    let aws =
-                        format!("https://copernicus-dem-30m.s3.amazonaws.com/{stem}/{stem}.tif");
-                    let ot = format!(
-                        "https://opentopography.s3.sdsc.edu/raster/COP30/COP30_hh/Copernicus_DSM_10_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
-                    );
-                    let pc = format!(
-                        "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/{stem}.tif"
-                    );
-                    (aws.clone(), vec![aws, ot, pc], stem)
-                }
-            };
-            let mut tile_entry = json!({
-                "tile_id": tile_id,
-                "tile_bbox": [lon as f64, lat as f64, (lon + 1) as f64, (lat + 1) as f64],
-                "primary_url": primary_url,
-                "vsicurl_path": format!("/vsicurl/{primary_url}"),
-                "mirrors": mirror_urls,
-            });
-            if matches!(product.as_str(), "fabdem" | "fabdem_v1_2") {
-                if let Some(obj) = tile_entry.as_object_mut() {
-                    obj.insert(
-                        "license".to_owned(),
-                        json!("CC BY-NC-SA 4.0 (Non-Commercial)"),
-                    );
                 }
             }
-            if matches!(product.as_str(), "gem15" | "gem15_dtm" | "gem15_dsm") {
-                if let Some(obj) = tile_entry.as_object_mut() {
-                    obj.insert("license".to_owned(), json!("CC BY 4.0"));
-                    obj.insert(
-                        "coverage_note".to_owned(),
-                        json!("Excludes Mainland China, Russia, Mongolia, Greenland, and Antarctica in v1"),
-                    );
-                }
-            }
-            tiles.push(tile_entry);
         }
     }
 
+    let mut tiles = Vec::with_capacity(tile_coords.len());
+    for (lat, lon) in tile_coords {
+        let ns_upper = if lat >= 0 { 'N' } else { 'S' };
+        let ew_upper = if lon >= 0 { 'E' } else { 'W' };
+        let ns_lower = if lat >= 0 { 'n' } else { 's' };
+        let ew_lower = if lon >= 0 { 'e' } else { 'w' };
+        let lat_abs = lat.unsigned_abs();
+        let lon_abs = lon.unsigned_abs();
+
+        let (primary_url, mirror_urls, tile_id) = match product.as_str() {
+            "cop90" | "copernicus90" | "glo90" => {
+                let stem = format!(
+                    "Copernicus_DSM_COG_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM"
+                );
+                let aws = format!("https://copernicus-dem-90m.s3.amazonaws.com/{stem}/{stem}.tif");
+                let ot = format!(
+                        "https://opentopography.s3.sdsc.edu/raster/COP90/COP90_hh/Copernicus_DSM_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
+                    );
+                let pc = format!(
+                        "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP90_hh/Copernicus_DSM_COG_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
+                    );
+                (aws.clone(), vec![aws, ot, pc], stem)
+            }
+            "nasadem" => {
+                let id = format!("NASADEM_HGT_{ns_lower}{lat_abs:02}{ew_lower}{lon_abs:03}");
+                let pc = format!(
+                    "https://nasademeuwest.blob.core.windows.net/nasadem-cog/v001/{id}.tif"
+                );
+                let ot = format!(
+                    "https://opentopography.s3.sdsc.edu/raster/NASADEM/NASADEM_be/{id}.tif"
+                );
+                (ot.clone(), vec![ot, pc], id)
+            }
+            "aw3d30" | "alos" => {
+                let id = format!("ALPSMLC30_{ns_upper}{lat_abs:03}{ew_upper}{lon_abs:03}_DSM");
+                let ot = format!(
+                    "https://opentopography.s3.sdsc.edu/raster/AW3D30/AW3D30_global/{id}.tif"
+                );
+                let pc = format!(
+                    "https://ai4edataeuwest.blob.core.windows.net/alos-dem/AW3D30_global/{id}.tif"
+                );
+                (ot.clone(), vec![ot, pc], id)
+            }
+            "fabdem" | "fabdem_v1_2" => {
+                if let Ok((stem, url)) = crate::application::fabdem_tile_url(lat, lon) {
+                    (url.clone(), vec![url], stem)
+                } else {
+                    continue;
+                }
+            }
+            "gem15_dtm" | "gem15" => {
+                if let Ok((stem, url)) = crate::application::gem15_tile_url("GEM15_DTM", lat, lon) {
+                    (url.clone(), vec![url], stem)
+                } else {
+                    continue;
+                }
+            }
+            "gem15_dsm" => {
+                if let Ok((stem, url)) = crate::application::gem15_tile_url("GEM15_DSM", lat, lon) {
+                    (url.clone(), vec![url], stem)
+                } else {
+                    continue;
+                }
+            }
+            _ => {
+                let stem = format!(
+                    "Copernicus_DSM_COG_10_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM"
+                );
+                let aws = format!("https://copernicus-dem-30m.s3.amazonaws.com/{stem}/{stem}.tif");
+                let ot = format!(
+                        "https://opentopography.s3.sdsc.edu/raster/COP30/COP30_hh/Copernicus_DSM_10_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
+                    );
+                let pc = format!(
+                        "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/{stem}.tif"
+                    );
+                (aws.clone(), vec![aws, ot, pc], stem)
+            }
+        };
+        let mut tile_entry = json!({
+            "tile_id": tile_id,
+            "tile_bbox": [lon as f64, lat as f64, (lon + 1) as f64, (lat + 1) as f64],
+            "primary_url": primary_url,
+            "vsicurl_path": format!("/vsicurl/{primary_url}"),
+            "mirrors": mirror_urls,
+        });
+        if matches!(product.as_str(), "fabdem" | "fabdem_v1_2") {
+            if let Some(obj) = tile_entry.as_object_mut() {
+                obj.insert(
+                    "license".to_owned(),
+                    json!("CC BY-NC-SA 4.0 (Non-Commercial)"),
+                );
+            }
+        }
+        if matches!(product.as_str(), "gem15" | "gem15_dtm" | "gem15_dsm") {
+            if let Some(obj) = tile_entry.as_object_mut() {
+                obj.insert("license".to_owned(), json!("CC BY 4.0"));
+                obj.insert(
+                        "coverage_note".to_owned(),
+                        json!("Excludes Mainland China, Russia, Mongolia, Greenland, and Antarctica in v1"),
+                    );
+            }
+        }
+        tiles.push(tile_entry);
+    }
+
+    let bbox = windows[0];
     let mut payload = json!({
         "ok": true,
         "dataset": "open_dem_tiles",
@@ -972,6 +1118,11 @@ pub fn resolve_open_dem_tiles(product_raw: &str, bbox: [f64; 4]) -> Result<Value
         "tile_count": tiles.len(),
         "tiles": tiles,
     });
+    if windows.len() > 1 {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("bbox_windows".to_owned(), json!(windows));
+        }
+    }
     if product_raw.trim().eq_ignore_ascii_case("fabdem")
         || product_raw.trim().eq_ignore_ascii_case("fabdem_v1_2")
     {
@@ -997,7 +1148,9 @@ pub fn resolve_open_dem_tiles(product_raw: &str, bbox: [f64; 4]) -> Result<Value
     Ok(payload)
 }
 
-fn closed_geojson_geometry_for_aoi_check(geom: &Value) -> Option<serde_json::Map<String, Value>> {
+pub(crate) fn closed_geojson_geometry_for_aoi_check(
+    geom: &Value,
+) -> Option<serde_json::Map<String, Value>> {
     let mut obj = geom.as_object()?.clone();
     if obj.get("type").and_then(Value::as_str) == Some("Polygon") {
         if let Some(rings) = obj.get_mut("coordinates").and_then(Value::as_array_mut) {
@@ -1090,6 +1243,100 @@ pub(crate) fn filter_open_geodata_items_by_aoi(
         }
         true
     });
+}
+
+fn filter_open_dem_tiles_by_aoi(payload: &mut Value, aoi_geojson: Option<&Value>) {
+    let Some(aoi_obj) = aoi_geojson.and_then(Value::as_object) else {
+        return;
+    };
+    let Some(prepared) = insar_provider::catalog::PreparedCatalogueAoi::from_geojson(aoi_obj)
+    else {
+        return;
+    };
+    let Some(tiles) = payload.get_mut("tiles").and_then(Value::as_array_mut) else {
+        return;
+    };
+    tiles.retain(|tile| {
+        let Some(arr) = tile.get("tile_bbox").and_then(Value::as_array) else {
+            return true;
+        };
+        if arr.len() < 4 {
+            return true;
+        }
+        if let (Some(w), Some(s), Some(e), Some(n)) = (
+            arr[0].as_f64(),
+            arr[1].as_f64(),
+            arr[2].as_f64(),
+            arr[3].as_f64(),
+        ) {
+            if w < e && s < n {
+                let rect = json!({
+                    "type": "Polygon",
+                    "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
+                });
+                if let Some(rect_obj) = rect.as_object() {
+                    return prepared.intersects_footprint(rect_obj);
+                }
+            }
+        }
+        true
+    });
+    let new_count = tiles.len();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("tile_count".to_owned(), json!(new_count));
+    }
+}
+
+fn derive_dem_bbox_windows_from_aoi_geojson(aoi: &Value) -> Result<Vec<[f64; 4]>, String> {
+    let obj = aoi
+        .as_object()
+        .ok_or_else(|| "INVALID_AOI_GEOJSON: 研究区 GeoJSON 必须为对象".to_owned())?;
+    let geometry_obj = if obj.get("type").and_then(Value::as_str) == Some("Feature") {
+        obj.get("geometry")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "INVALID_AOI_GEOJSON: 研究区 Feature 缺少有效 geometry".to_owned())?
+    } else {
+        obj
+    };
+    if let Some(validated) = insar_core::validated_authoritative_polygonal_geojson(geometry_obj) {
+        if let Some(envelope) = insar_core::wrapped_aoi_envelope(&validated.geometry) {
+            if !envelope.request_windows.is_empty() {
+                return Ok(envelope
+                    .request_windows
+                    .into_iter()
+                    .map(|b| [b.west, b.south, b.east, b.north])
+                    .collect());
+            }
+        }
+    }
+    Ok(vec![validate_and_derive_bbox_from_aoi_geojson(aoi)?])
+}
+
+fn validate_and_derive_bbox_from_aoi_geojson(aoi: &Value) -> Result<[f64; 4], String> {
+    if !aoi.is_object() {
+        return Err("INVALID_AOI_GEOJSON: 研究区 GeoJSON 必须为对象".to_owned());
+    }
+    let bbox = insar_provider::bhoonidhi::derive_bbox_from_geojson(aoi).map_err(|err| {
+        format!(
+            "INVALID_AOI_GEOJSON: 研究区 GeoJSON 多边形无效 ({})",
+            err.user_message
+        )
+    })?;
+    Ok([bbox.west, bbox.south, bbox.east, bbox.north])
+}
+
+pub(crate) fn normalize_open_geodata_req_bbox(
+    req: &OpenGeodataQueryRequest,
+    derive_missing_bbox: bool,
+) -> Result<OpenGeodataQueryRequest, String> {
+    let mut normalized = req.clone();
+    if let Some(ref aoi_val) = req.aoi_geojson {
+        let derived = validate_and_derive_bbox_from_aoi_geojson(aoi_val)?;
+        if derive_missing_bbox && normalized.bbox.is_none() {
+            normalized.bbox = Some(derived);
+        }
+    }
+    Ok(normalized)
 }
 
 #[cfg(test)]
@@ -1616,6 +1863,41 @@ fn apply_geodata_client_proxy(
     Ok((builder, loopback_tls_bypass))
 }
 
+fn effective_mode_for_geodata(
+    parsed: &insar_core::ParsedNetworkProxyFile,
+    channel: Option<insar_core::NetworkSourceChannel>,
+) -> insar_core::GlobalProxyMode {
+    match channel {
+        Some(ch) => match parsed
+            .source_overrides
+            .get(&ch)
+            .copied()
+            .unwrap_or_else(|| ch.default_override())
+        {
+            insar_core::SourceProxyOverride::FollowGlobal => parsed.global_mode,
+            insar_core::SourceProxyOverride::Direct => insar_core::GlobalProxyMode::Direct,
+            insar_core::SourceProxyOverride::System => insar_core::GlobalProxyMode::System,
+            insar_core::SourceProxyOverride::Manual => insar_core::GlobalProxyMode::Manual,
+        },
+        None => parsed.global_mode,
+    }
+}
+
+fn validated_manual_proxy_from_parsed(
+    parsed: &insar_core::ParsedNetworkProxyFile,
+    effective_mode: insar_core::GlobalProxyMode,
+) -> Result<Option<String>, String> {
+    if effective_mode == insar_core::GlobalProxyMode::Manual {
+        let raw = parsed.proxy_url.trim();
+        if !raw.is_empty() {
+            reqwest::Proxy::all(raw).map_err(|err| format!("INVALID_PROXY_URL ({raw}): {err}"))?;
+            validate_proxy_target_url(raw)?;
+            return Ok(Some(raw.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_geodata_proxy_setting_for_url(
     app_data_dir: &Path,
     target_url: &reqwest::Url,
@@ -1623,60 +1905,40 @@ fn resolve_geodata_proxy_setting_for_url(
 ) -> Result<(bool, bool, Option<String>), String> {
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
-    let mut force_direct = loopback_tls_bypass;
-    let mut manual_proxy_url: Option<String> = None;
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+    if honor_loopback && parsed.test_loopback {
+        loopback_tls_bypass = true;
+    }
+    if loopback_tls_bypass {
+        return Ok((true, true, None));
+    }
 
-    let net_path = app_data_dir.join("network-settings.json");
-    if net_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&net_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                if honor_loopback
-                    && cfg!(debug_assertions)
-                    && parsed.get("test_loopback").and_then(Value::as_bool) == Some(true)
-                {
-                    loopback_tls_bypass = true;
-                    force_direct = true;
-                }
-                let proxy_enabled_opt = parsed.get("proxy_enabled").and_then(Value::as_bool);
-                let proxy_url = parsed["proxy_url"]
-                    .as_str()
-                    .or_else(|| parsed["https_proxy"].as_str())
-                    .or_else(|| parsed["http_proxy"].as_str())
-                    .or_else(|| parsed["all_proxy"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                let proxy_mode = parsed["proxy_mode"]
-                    .as_str()
-                    .or_else(|| parsed["mode"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !loopback_tls_bypass {
-                    if proxy_mode.eq_ignore_ascii_case("direct") || proxy_enabled_opt == Some(false)
-                    {
-                        force_direct = true;
-                    } else if !proxy_url.is_empty()
-                        && (proxy_enabled_opt == Some(true)
-                            || (proxy_enabled_opt.is_none()
-                                && (proxy_mode.eq_ignore_ascii_case("manual")
-                                    || proxy_mode.eq_ignore_ascii_case("custom")
-                                    || proxy_mode.is_empty())))
-                    {
-                        manual_proxy_url = Some(proxy_url.to_owned());
-                    }
-                }
+    let channel = insar_core::NetworkSourceChannel::from_url(target_url);
+    let effective_mode = effective_mode_for_geodata(&parsed, channel);
+    if let Some(proxy_url) = validated_manual_proxy_from_parsed(&parsed, effective_mode)? {
+        return Ok((false, false, Some(proxy_url)));
+    }
+    let resolved = match channel {
+        Some(ch) => insar_core::resolve_channel_proxy(&parsed, ch),
+        None => {
+            if app_data_dir.join("network-settings.json").is_file() {
+                insar_core::resolve_global_proxy(&parsed)
+            } else {
+                insar_core::ResolvedProxyPolicy::System
             }
         }
+    };
+    match resolved {
+        insar_core::ResolvedProxyPolicy::Direct => return Ok((false, true, None)),
+        insar_core::ResolvedProxyPolicy::Manual(proxy_url) => {
+            reqwest::Proxy::all(&proxy_url)
+                .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
+            validate_proxy_target_url(&proxy_url)?;
+            return Ok((false, false, Some(proxy_url)));
+        }
+        insar_core::ResolvedProxyPolicy::System => {}
     }
 
-    if force_direct {
-        return Ok((loopback_tls_bypass, true, None));
-    }
-    if let Some(proxy_url) = manual_proxy_url {
-        reqwest::Proxy::all(&proxy_url)
-            .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
-        validate_proxy_target_url(&proxy_url)?;
-        return Ok((loopback_tls_bypass, false, Some(proxy_url)));
-    }
     let scheme = target_url.scheme();
     let host = target_url.host_str().unwrap_or("");
     let port = target_url.port_or_known_default().unwrap_or(443);
@@ -1685,17 +1947,17 @@ fn resolve_geodata_proxy_setting_for_url(
             validate_proxy_target_url(&proxy_url)?;
             reqwest::Proxy::all(&proxy_url)
                 .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
-            Ok((loopback_tls_bypass, false, Some(proxy_url)))
+            Ok((false, false, Some(proxy_url)))
         }
-        GeodataEnvProxy::Bypass => Ok((loopback_tls_bypass, false, None)),
+        GeodataEnvProxy::Bypass => Ok((false, false, None)),
         GeodataEnvProxy::Unset => {
             if let Some(sys_proxy_url) = resolve_os_system_proxy_for_url(scheme, host, port) {
                 validate_proxy_target_url(&sys_proxy_url)?;
                 reqwest::Proxy::all(&sys_proxy_url)
                     .map_err(|err| format!("INVALID_PROXY_URL ({sys_proxy_url}): {err}"))?;
-                Ok((loopback_tls_bypass, false, Some(sys_proxy_url)))
+                Ok((false, false, Some(sys_proxy_url)))
             } else {
-                Ok((loopback_tls_bypass, false, None))
+                Ok((false, false, None))
             }
         }
     }
@@ -1717,9 +1979,30 @@ fn apply_geodata_client_proxy_for_url(
 }
 
 fn apply_geodata_client_proxy_for_url_with<F>(
+    builder: reqwest::blocking::ClientBuilder,
+    app_data_dir: &Path,
+    target_url: Option<&reqwest::Url>,
+    honor_loopback: bool,
+    ambient_env_fn: F,
+) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String>
+where
+    F: FnOnce() -> bool,
+{
+    apply_geodata_client_proxy_for_channel_with(
+        builder,
+        app_data_dir,
+        target_url,
+        None,
+        honor_loopback,
+        ambient_env_fn,
+    )
+}
+
+fn apply_geodata_client_proxy_for_channel_with<F>(
     mut builder: reqwest::blocking::ClientBuilder,
     app_data_dir: &Path,
     target_url: Option<&reqwest::Url>,
+    explicit_channel: Option<insar_core::NetworkSourceChannel>,
     honor_loopback: bool,
     ambient_env_fn: F,
 ) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String>
@@ -1743,50 +2026,32 @@ where
         return Ok((builder, loopback_tls_bypass, using_proxy));
     }
 
+    let net_path = app_data_dir.join("network-settings.json");
+    let has_settings_file = net_path.is_file();
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
+    if honor_loopback && parsed.test_loopback {
+        loopback_tls_bypass = true;
+    }
     let mut force_direct = loopback_tls_bypass;
     let mut manual_proxy_url: Option<String> = None;
 
-    let net_path = app_data_dir.join("network-settings.json");
-    if net_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&net_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                if honor_loopback
-                    && cfg!(debug_assertions)
-                    && parsed.get("test_loopback").and_then(Value::as_bool) == Some(true)
-                {
-                    loopback_tls_bypass = true;
-                    force_direct = true;
-                }
-                let proxy_enabled_opt = parsed.get("proxy_enabled").and_then(Value::as_bool);
-                let proxy_url = parsed["proxy_url"]
-                    .as_str()
-                    .or_else(|| parsed["https_proxy"].as_str())
-                    .or_else(|| parsed["http_proxy"].as_str())
-                    .or_else(|| parsed["all_proxy"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                let proxy_mode = parsed["proxy_mode"]
-                    .as_str()
-                    .or_else(|| parsed["mode"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !loopback_tls_bypass {
-                    if proxy_mode.eq_ignore_ascii_case("direct") || proxy_enabled_opt == Some(false)
-                    {
-                        force_direct = true;
-                    } else if !proxy_url.is_empty()
-                        && (proxy_enabled_opt == Some(true)
-                            || (proxy_enabled_opt.is_none()
-                                && (proxy_mode.eq_ignore_ascii_case("manual")
-                                    || proxy_mode.eq_ignore_ascii_case("custom")
-                                    || proxy_mode.is_empty())))
-                    {
-                        manual_proxy_url = Some(proxy_url.to_owned());
-                    }
+    if !loopback_tls_bypass && (has_settings_file || explicit_channel.is_some()) {
+        let effective_mode = effective_mode_for_geodata(&parsed, explicit_channel);
+        manual_proxy_url = validated_manual_proxy_from_parsed(&parsed, effective_mode)?;
+        let resolved = match explicit_channel {
+            Some(ch) => insar_core::resolve_channel_proxy(&parsed, ch),
+            None => insar_core::resolve_global_proxy(&parsed),
+        };
+        match resolved {
+            insar_core::ResolvedProxyPolicy::Direct => force_direct = true,
+            insar_core::ResolvedProxyPolicy::Manual(url) => {
+                if manual_proxy_url.is_none() {
+                    manual_proxy_url = Some(url);
                 }
             }
+            insar_core::ResolvedProxyPolicy::System => {}
         }
     }
 
@@ -1804,7 +2069,6 @@ where
         builder = builder.no_proxy().proxy(proxy);
         using_proxy = true;
     } else if ambient_env_fn() {
-        // Keep caller's Policy::none(), timeouts, user-agent, and reqwest ambient env/NO_PROXY routing intact.
         using_proxy = true;
     } else {
         #[cfg(target_os = "macos")]
@@ -1911,6 +2175,40 @@ pub(crate) fn build_http_client_with_timeout(
     builder
         .build()
         .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))
+}
+
+pub(crate) fn build_http_client_for_channel(
+    app_data_dir: &Path,
+    channel: insar_core::NetworkSourceChannel,
+    timeout_secs: u64,
+) -> Result<reqwest::blocking::Client, String> {
+    let builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("EOStage-GeoDataTools/1.0");
+    let (builder, _, _) = apply_geodata_client_proxy_for_channel_with(
+        builder,
+        app_data_dir,
+        None,
+        Some(channel),
+        true,
+        has_ambient_proxy_env,
+    )?;
+    builder
+        .build()
+        .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))
+}
+
+fn channel_proxy_policy_for_app_dir(app_data_dir: &Path, url: &str) -> insar_core::ProxyPolicy {
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+    let ch = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| insar_core::NetworkSourceChannel::from_url(&parsed))
+        .unwrap_or(insar_core::NetworkSourceChannel::Earthdata);
+    insar_core::resolve_channel_proxy(&parsed, ch)
+        .to_provider_policy()
+        .route()
 }
 
 fn http_get_with_retry(
@@ -7429,16 +7727,29 @@ pub(crate) fn scrub_gee_entries_from_local_vault(app_data_dir: &Path) {
     #[cfg(test)]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            let ambient_vault = PathBuf::from(home)
+            // The active Store profile may be a legacy brand folder, so the
+            // ambient guard must cover every profile an earlier release could
+            // have written, not only `EOStage/v3`.
+            let support = PathBuf::from(home)
                 .join("Library")
-                .join("Application Support")
+                .join("Application Support");
+            let mut ambient_vaults = vec![support
                 .join("EOStage")
                 .join("v3")
-                .join("credentials-vault.v1.json");
-            if local_vault == ambient_vault
-                || (local_vault.canonicalize().ok() == ambient_vault.canonicalize().ok()
-                    && ambient_vault.exists())
-            {
+                .join("credentials-vault.v1.json")];
+            for legacy_name in ["ScenePort", "InSAR Studio", "insar-studio"] {
+                ambient_vaults.push(
+                    support
+                        .join(legacy_name)
+                        .join("v3")
+                        .join("credentials-vault.v1.json"),
+                );
+            }
+            if ambient_vaults.iter().any(|ambient| {
+                local_vault == *ambient
+                    || (local_vault.canonicalize().ok() == ambient.canonicalize().ok()
+                        && ambient.exists())
+            }) {
                 return;
             }
         }
@@ -8576,6 +8887,53 @@ pub(crate) fn resolve_gee_bearer_token(
 }
 
 pub const MAX_SCIENCE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+// NISAR L-band full scenes are routinely 26–27 GB. Keep the conservative
+// generic science cap for other datasets while allowing the verified NISAR
+// full-scene route to stream large HDF5 products without loading them in memory.
+const MAX_NISAR_FULL_SCENE_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
+fn science_download_max_bytes(dataset: &str, short_name: &str) -> u64 {
+    let dataset = dataset.trim().to_ascii_lowercase();
+    if matches!(dataset.as_str(), "nisar_products" | "nisar_asf_cmr")
+        || short_name.trim().to_ascii_uppercase().starts_with("NISAR_")
+    {
+        MAX_NISAR_FULL_SCENE_DOWNLOAD_BYTES
+    } else {
+        MAX_SCIENCE_DOWNLOAD_BYTES
+    }
+}
+
+#[cfg(test)]
+mod nisar_full_scene_download_tests {
+    use super::{science_download_max_bytes, MAX_NISAR_FULL_SCENE_DOWNLOAD_BYTES};
+
+    #[test]
+    fn nisar_full_scene_sizes_are_not_rejected_by_the_generic_science_cap() {
+        for short_name in [
+            "NISAR_L1_RSLC_V1",
+            "NISAR_L1_RSLC_PROVISIONAL_V1",
+            "NISAR_L2_GSLC_V1",
+            "NISAR_L2_GCOV_V1",
+            "NISAR_L3_GUNW_V1",
+        ] {
+            let cap = science_download_max_bytes("nisar_products", short_name);
+            assert!(
+                26_000_000_000_u64 <= cap,
+                "26 GB {short_name} scene exceeded the NISAR cap"
+            );
+            assert!(
+                26_800_000_000_u64 <= cap,
+                "26.8 GB {short_name} scene exceeded the NISAR cap"
+            );
+            assert_eq!(cap, MAX_NISAR_FULL_SCENE_DOWNLOAD_BYTES);
+        }
+        assert_eq!(
+            science_download_max_bytes("opera_disp_s1", "OPERA_L3_DISP-S1_V1"),
+            20 * 1024 * 1024 * 1024
+        );
+    }
+}
+
 const MAX_JSON_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -11683,12 +12041,13 @@ pub(crate) fn read_json_response_bounded(
         .map_err(|e| format!("{context_tag}: JSON_PARSE_FAILED ({e})"))
 }
 
-fn stream_resp_into_open_file(
+fn stream_resp_into_open_file_with_cancel(
     resp: &mut reqwest::blocking::Response,
     file: &mut fs::File,
     expected_len: Option<u64>,
     max_bytes: u64,
     context_tag: &str,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<u64, String> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let started_at = std::time::Instant::now();
@@ -11696,6 +12055,9 @@ fn stream_resp_into_open_file(
     let mut buf = [0u8; 65536];
     let mut written: u64 = 0;
     loop {
+        if is_geodata_cancelled(cancel_flag) {
+            return Err(format!("{context_tag}: CANCELLED"));
+        }
         if started_at.elapsed() > max_elapsed {
             return Err(format!("{context_tag}: STREAM_TOTAL_TIMEOUT"));
         }
@@ -11732,11 +12094,24 @@ fn stream_resp_into_open_file(
 }
 
 pub(crate) fn stream_http_to_verified_open_file(
-    mut resp: reqwest::blocking::Response,
+    resp: reqwest::blocking::Response,
     staging_path: &Path,
     max_bytes: u64,
     context_tag: &str,
 ) -> Result<(fs::File, u64), String> {
+    stream_http_to_verified_open_file_with_cancel(resp, staging_path, max_bytes, context_tag, None)
+}
+
+pub(crate) fn stream_http_to_verified_open_file_with_cancel(
+    mut resp: reqwest::blocking::Response,
+    staging_path: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(fs::File, u64), String> {
+    if is_geodata_cancelled(cancel_flag) {
+        return Err(format!("{context_tag}: CANCELLED"));
+    }
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("{context_tag}: HTTP {status}"));
@@ -11782,7 +12157,14 @@ pub(crate) fn stream_http_to_verified_open_file(
             .map_err(|e| format!("{context_tag}: 创建暂存文件失败 ({e})"))?
     };
 
-    match stream_resp_into_open_file(&mut resp, &mut file, expected_len, max_bytes, context_tag) {
+    match stream_resp_into_open_file_with_cancel(
+        &mut resp,
+        &mut file,
+        expected_len,
+        max_bytes,
+        context_tag,
+        cancel_flag,
+    ) {
         Ok(written) => Ok((file, written)),
         Err(err) => {
             drop(file);
@@ -11973,12 +12355,13 @@ fn stream_http_to_file_verified(
         let _ = fs::remove_file(&tmp_path_cleanup);
     };
 
-    let written = match stream_resp_into_open_file(
+    let written = match stream_resp_into_open_file_with_cancel(
         &mut resp,
         &mut file,
         expected_len,
         max_bytes,
         context_tag,
+        None,
     ) {
         Ok(w) => w,
         Err(err) => {
@@ -12479,6 +12862,21 @@ fn extract_ionex_dcb_block(ionex_text: &str) -> Option<String> {
     }
 }
 
+fn filter_gem15_live_tiles_for_aoi_with_probe(
+    raw_tiles: &[Value],
+    band_label: &str,
+    aoi_geojson: Option<&Value>,
+    probe: &mut dyn FnMut(&str) -> Result<bool, String>,
+) -> Result<Vec<Value>, String> {
+    let mut payload = json!({
+        "tiles": raw_tiles,
+        "tile_count": raw_tiles.len()
+    });
+    filter_open_dem_tiles_by_aoi(&mut payload, aoi_geojson);
+    let filtered_tiles = payload["tiles"].as_array().cloned().unwrap_or_default();
+    filter_gem15_live_tiles_with_probe(&filtered_tiles, band_label, probe)
+}
+
 fn filter_gem15_live_tiles_with_probe(
     raw_tiles: &[Value],
     band_label: &str,
@@ -12538,23 +12936,34 @@ fn execute_gem15_public_gcs_query(
     let is_dsm = band_str.to_ascii_lowercase().contains("dsm");
     let product = if is_dsm { "gem15_dsm" } else { "gem15_dtm" };
     let band_label = if is_dsm { "DSM" } else { "DTM" };
-    let resolved = resolve_open_dem_tiles(product, bbox)?;
+    let resolved = if let Some(ref aoi) = req.aoi_geojson {
+        let windows = derive_dem_bbox_windows_from_aoi_geojson(aoi)?;
+        resolve_open_dem_tiles_for_windows(product, &windows)?
+    } else {
+        resolve_open_dem_tiles(product, bbox)?
+    };
     let raw_tiles = resolved["tiles"].as_array().cloned().unwrap_or_default();
-    let probe_client = build_http_client(app_data_dir)?;
-    let items = filter_gem15_live_tiles_with_probe(&raw_tiles, band_label, &mut |url| {
-        let resp = probe_client
-            .head(url)
-            .send()
-            .map_err(|e| format!("GEM15_GCS_PROBE_FAILED: {e}"))?;
-        let st = resp.status().as_u16();
-        if resp.status().is_success() {
-            Ok(true)
-        } else if st == 404 {
-            Ok(false)
-        } else {
-            Err(format!("GEM15_GCS_HTTP_ERROR: HTTP {st}"))
-        }
-    })?;
+    let probe_client =
+        build_http_client_for_channel(app_data_dir, insar_core::NetworkSourceChannel::Dem, 30)?;
+    let items = filter_gem15_live_tiles_for_aoi_with_probe(
+        &raw_tiles,
+        band_label,
+        req.aoi_geojson.as_ref(),
+        &mut |url| {
+            let resp = probe_client
+                .head(url)
+                .send()
+                .map_err(|e| format!("GEM15_GCS_PROBE_FAILED: {e}"))?;
+            let st = resp.status().as_u16();
+            if resp.status().is_success() {
+                Ok(true)
+            } else if st == 404 {
+                Ok(false)
+            } else {
+                Err(format!("GEM15_GCS_HTTP_ERROR: HTTP {st}"))
+            }
+        },
+    )?;
 
     let should_download = (kw_download || tool_name_eq(req, "download"))
         && !is_search_or_preview_tool(req)
@@ -13430,6 +13839,327 @@ fn licsar_frame_matches(frame_id: &str, req_frame: &str) -> bool {
         .to_ascii_uppercase()
         .split('_')
         .any(|seg| seg == f_up)
+}
+
+struct VerifiedLicsarScene {
+    item_id: String,
+    track: i32,
+    frame_id: String,
+    pair: Option<String>,
+    datetime_iso: String,
+    frame_bbox: [f64; 4],
+    polygon_ring: Vec<[f64; 2]>,
+    tif_url: String,
+    browse_png_url: Option<String>,
+    preview_data_url: Option<String>,
+    product_type: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_licsar_verified_scenes(
+    candidate_tracks: &[i32],
+    bbox: [f64; 4],
+    cy: f64,
+    req_frame: Option<&str>,
+    requested_item_tag: Option<&str>,
+    kw_sub_product: Option<&str>,
+    start_ymd: Option<&str>,
+    end_ymd: &str,
+    end_dt: &str,
+    exact_aoi: Option<&insar_provider::catalog::PreparedCatalogueAoi>,
+    max_scenes: usize,
+    fetch_text_retry: &dyn Fn(&str) -> Result<String, String>,
+    fetch_preview_data_url: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<VerifiedLicsarScene>, String) {
+    let [min_lon, min_lat, max_lon, max_lat] = bbox;
+    let mut verified_scenes: Vec<VerifiedLicsarScene> = Vec::new();
+    let mut primary_endpoint = String::new();
+
+    for &track in candidate_tracks.iter().take(6) {
+        let public_track_url = format!(
+            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/"
+        );
+        if primary_endpoint.is_empty() {
+            primary_endpoint = public_track_url.clone();
+        }
+        let Ok(track_html) = fetch_text_retry(&public_track_url) else {
+            continue;
+        };
+        let prefix = format!("{track:03}");
+        let mut frame_candidates: Vec<(f64, String)> = Vec::new();
+        for part in track_html.split("href=\"") {
+            if let Some(end_q) = part.find('"') {
+                let link = part[..end_q].trim_end_matches('/');
+                if link.starts_with(&prefix)
+                    && link.len() >= 15
+                    && (link.contains('A') || link.contains('D'))
+                {
+                    let exact_requested_frame =
+                        requested_item_tag.is_some_and(|tag| tag.contains(link));
+                    let approx_lat_diff = if exact_requested_frame {
+                        -1.0
+                    } else {
+                        link.split('_')
+                            .nth(1)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .map(|colat100| ((90.0 - colat100 / 100.0) - cy).abs())
+                            .unwrap_or(90.0)
+                    };
+                    if !frame_candidates.iter().any(|(_, f)| f == link) {
+                        frame_candidates.push((approx_lat_diff, link.to_owned()));
+                    }
+                }
+            }
+        }
+        frame_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(f_filter) = req_frame {
+            frame_candidates.retain(|(_, fid)| licsar_frame_matches(fid, f_filter));
+        }
+
+        // Apply exact polygon filtering BEFORE per-track frame cap (3) and scene cap (max_scenes)
+        // so bbox-only false hits cannot starve genuine intersecting frames.
+        let mut accepted_frames_for_track = 0usize;
+        for (_, frame_id) in frame_candidates {
+            if accepted_frames_for_track >= 3 || verified_scenes.len() >= max_scenes {
+                break;
+            }
+            let poly_url = format!(
+                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}-poly.txt"
+            );
+            let Ok(poly_txt) = fetch_text_retry(&poly_url) else {
+                continue;
+            };
+            let mut ring: Vec<[f64; 2]> = Vec::new();
+            let mut f_min_lon = f64::INFINITY;
+            let mut f_max_lon = f64::NEG_INFINITY;
+            let mut f_min_lat = f64::INFINITY;
+            let mut f_max_lat = f64::NEG_INFINITY;
+            for line in poly_txt.lines() {
+                let mut nums = line.split_whitespace();
+                if let (Some(lon_s), Some(lat_s)) = (nums.next(), nums.next()) {
+                    if let (Ok(lon), Ok(lat)) = (lon_s.parse::<f64>(), lat_s.parse::<f64>()) {
+                        f_min_lon = f_min_lon.min(lon);
+                        f_max_lon = f_max_lon.max(lon);
+                        f_min_lat = f_min_lat.min(lat);
+                        f_max_lat = f_max_lat.max(lat);
+                        ring.push([lon, lat]);
+                    }
+                }
+            }
+            if ring.len() < 3 {
+                continue;
+            }
+            if ring.first() != ring.last() {
+                if let Some(&first_pt) = ring.first() {
+                    ring.push(first_pt);
+                }
+            }
+            let intersects = f_max_lon >= min_lon
+                && f_min_lon <= max_lon
+                && f_max_lat >= min_lat
+                && f_min_lat <= max_lat;
+            if !intersects {
+                continue;
+            }
+            if let Some(aoi) = exact_aoi {
+                let frame_geom = json!({
+                    "type": "Polygon",
+                    "coordinates": [ring.clone()]
+                });
+                let Some(geom_obj) = frame_geom.as_object() else {
+                    continue;
+                };
+                if insar_core::validated_polygonal_geojson(geom_obj).is_none()
+                    || !aoi.intersects_footprint(geom_obj)
+                {
+                    continue;
+                }
+            }
+            let frame_bbox = [f_min_lon, f_min_lat, f_max_lon, f_max_lat];
+            let meta_mli_png = format!(
+                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.mli.png"
+            );
+
+            let want_meta_dem = kw_sub_product
+                .map(|s| {
+                    s.to_ascii_uppercase().contains("DEM") || s.to_ascii_uppercase().contains("HGT")
+                })
+                .unwrap_or(false);
+            let mut added_for_frame = 0usize;
+            if !want_meta_dem {
+                let ifg_index_url = format!(
+                    "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products.public/{track}/{frame_id}/interferograms/"
+                );
+                if let Ok(ifg_html) = fetch_text_retry(&ifg_index_url) {
+                    let mut pairs: Vec<String> = Vec::new();
+                    for p in ifg_html.split("href=\"") {
+                        if let Some(eq) = p.find('"') {
+                            let entry = p[..eq].trim_end_matches('/');
+                            if entry.len() == 17
+                                && entry.as_bytes().get(8) == Some(&b'_')
+                                && entry.chars().all(|c| c.is_ascii_digit() || c == '_')
+                            {
+                                pairs.push(entry.to_owned());
+                            }
+                        }
+                    }
+                    pairs.sort();
+                    pairs.dedup();
+                    let mut candidate_pairs: Vec<String> = Vec::new();
+                    if let Some(tag) = requested_item_tag {
+                        for pr in &pairs {
+                            if tag.ends_with(pr) {
+                                candidate_pairs.push(pr.clone());
+                            }
+                        }
+                    }
+                    let filtered_by_date: Vec<String> = pairs
+                        .iter()
+                        .filter(|pr| {
+                            let sec = &pr[9..17];
+                            let after_start = start_ymd.map(|s| sec >= s).unwrap_or(true);
+                            let before_end = sec <= end_ymd;
+                            after_start && before_end
+                        })
+                        .cloned()
+                        .collect();
+                    let source_pool = if !filtered_by_date.is_empty() {
+                        &filtered_by_date
+                    } else {
+                        &pairs
+                    };
+                    for pr in source_pool.iter().rev().take(2) {
+                        if !candidate_pairs.contains(pr) {
+                            candidate_pairs.push(pr.clone());
+                        }
+                    }
+                    let pref_upper = kw_sub_product.unwrap_or("").to_ascii_uppercase();
+                    let explicit_unw_only = pref_upper.contains("UNW")
+                        && !pref_upper.contains("COH")
+                        && !pref_upper.contains("CC");
+
+                    for pair in candidate_pairs {
+                        let pair_dir = format!("{ifg_index_url}{pair}/");
+                        let Ok(pair_html) = fetch_text_retry(&pair_dir) else {
+                            continue;
+                        };
+                        let mut tifs: Vec<String> = Vec::new();
+                        let mut pngs: Vec<String> = Vec::new();
+                        for p in pair_html.split("href=\"") {
+                            if let Some(eq) = p.find('"') {
+                                let fn_entry = &p[..eq];
+                                if !fn_entry.contains('/') {
+                                    if fn_entry.ends_with(".tif") {
+                                        tifs.push(fn_entry.to_owned());
+                                    } else if fn_entry.ends_with(".png") {
+                                        pngs.push(fn_entry.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        let preferred_tif = if explicit_unw_only {
+                            tifs.iter()
+                                .find(|f| f.ends_with(".geo.unw.tif"))
+                                .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.cc.tif")))
+                                .or_else(|| tifs.first())
+                        } else {
+                            tifs.iter()
+                                .find(|f| f.ends_with(".geo.cc.tif"))
+                                .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.unw.tif")))
+                                .or_else(|| tifs.first())
+                        };
+                        let Some(tif_fn) = preferred_tif else {
+                            continue;
+                        };
+                        let preferred_png = if tif_fn.contains("unw") {
+                            pngs.iter()
+                                .find(|f| f.ends_with(".geo.unw.png"))
+                                .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.diff_pha.png")))
+                                .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.cc.png")))
+                                .or_else(|| pngs.first())
+                        } else {
+                            pngs.iter()
+                                .find(|f| f.ends_with(".geo.cc.png"))
+                                .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.unw.png")))
+                                .or_else(|| pngs.first())
+                        };
+                        let browse_png_url = preferred_png
+                            .map(|f| format!("{pair_dir}{f}"))
+                            .unwrap_or_else(|| meta_mli_png.clone());
+                        let preview_data_url =
+                            fetch_preview_data_url(&browse_png_url).or_else(|| {
+                                if browse_png_url != meta_mli_png {
+                                    fetch_preview_data_url(&meta_mli_png)
+                                } else {
+                                    None
+                                }
+                            });
+                        let ptype = if tif_fn.contains("unw") {
+                            "GEOCODED_UNW_GEOTIFF"
+                        } else if tif_fn.contains("cc") {
+                            "GEOCODED_COHERENCE_GEOTIFF"
+                        } else {
+                            "GEOCODED_IFG_GEOTIFF"
+                        };
+                        let sec_dt = format!(
+                            "{}-{}-{}T00:00:00Z",
+                            &pair[9..13],
+                            &pair[13..15],
+                            &pair[15..17]
+                        );
+                        verified_scenes.push(VerifiedLicsarScene {
+                            item_id: format!("LiCSAR_{frame_id}_{pair}"),
+                            track,
+                            frame_id: frame_id.clone(),
+                            pair: Some(pair),
+                            datetime_iso: sec_dt,
+                            frame_bbox,
+                            polygon_ring: ring.clone(),
+                            tif_url: format!("{pair_dir}{tif_fn}"),
+                            browse_png_url: Some(browse_png_url),
+                            preview_data_url,
+                            product_type: ptype.to_owned(),
+                        });
+                        added_for_frame += 1;
+                        if verified_scenes.len() >= max_scenes {
+                            break;
+                        }
+                    }
+                }
+            }
+            if added_for_frame == 0 && verified_scenes.len() < max_scenes {
+                let hgt_url = format!(
+                    "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.hgt.tif"
+                );
+                let preview_data_url = fetch_preview_data_url(&meta_mli_png);
+                verified_scenes.push(VerifiedLicsarScene {
+                    item_id: format!("LiCSAR_{frame_id}"),
+                    track,
+                    frame_id,
+                    pair: None,
+                    datetime_iso: format!("{end_dt}T00:00:00Z"),
+                    frame_bbox,
+                    polygon_ring: ring,
+                    tif_url: hgt_url,
+                    browse_png_url: Some(meta_mli_png),
+                    preview_data_url,
+                    product_type: "GEOCODED_HGT_GEOTIFF".to_owned(),
+                });
+                added_for_frame += 1;
+            }
+            if added_for_frame > 0 {
+                accepted_frames_for_track += 1;
+            }
+            if verified_scenes.len() >= max_scenes {
+                break;
+            }
+        }
+        if verified_scenes.len() >= max_scenes {
+            break;
+        }
+    }
+
+    (verified_scenes, primary_endpoint)
 }
 
 pub(crate) fn infer_orbit_direction_from_granule_id(granule_id: &str) -> Option<&'static str> {
@@ -16713,6 +17443,9 @@ fn execute_ssrf_guarded_request_with_headers(
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .unwrap_or_default();
     for _hop in 0..10 {
+        if is_geodata_cancelled(None) {
+            return Err(format!("{context_tag}: CANCELLED"));
+        }
         let parsed = reqwest::Url::parse(&current_url).map_err(|e| {
             let safe_url = redact_tile_url_secrets(&current_url);
             let safe_err = redact_tile_url_secrets(&e.to_string());
@@ -17255,6 +17988,8 @@ fn parse_copernicus_pod_odata_entries(entries: &[Value]) -> Vec<Value> {
 pub(crate) fn preflight_validate_open_geodata_request(
     req: &OpenGeodataQueryRequest,
 ) -> Result<(), String> {
+    let normalized_req = normalize_open_geodata_req_bbox(req, true)?;
+    let req = &normalized_req;
     let dataset = req.dataset.trim().to_ascii_lowercase();
     if dataset.is_empty() {
         return Err("OPEN_GEODATA_INVALID_ARGS: 缺少 dataset 参数".to_owned());
@@ -17704,6 +18439,16 @@ pub fn execute_open_geodata_query(
     execute_open_geodata_query_with_progress(app_data_dir, req, &|_| {})
 }
 
+pub fn execute_open_geodata_query_with_cancel(
+    app_data_dir: &Path,
+    req: &OpenGeodataQueryRequest,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<Value, String> {
+    with_geodata_cancel_scope(cancel_flag, || {
+        execute_open_geodata_query_with_progress(app_data_dir, req, &|_| {})
+    })
+}
+
 pub fn execute_open_geodata_query_with_progress(
     app_data_dir: &Path,
     req: &OpenGeodataQueryRequest,
@@ -17798,14 +18543,23 @@ pub fn execute_open_geodata_query_with_progress(
             req.gee_params.as_ref(),
         );
     }
+    let normalized_req = normalize_open_geodata_req_bbox(req, !is_cloud_suite_dispatch)?;
+    let req = &normalized_req;
     let default_out_dir = app_data_dir.join("open_geodata");
 
     match dataset.as_str() {
         "open_dem_tiles" | "dem_tiles" => {
             validate_supported_tool_name(req, &["search"], &dataset)?;
-            let bbox = validate_required_bbox(req.bbox, &dataset)?;
             let product = req.dem_product.as_deref().unwrap_or("cop30");
-            resolve_open_dem_tiles(product, bbox)
+            let mut payload = if let Some(ref aoi) = req.aoi_geojson {
+                let windows = derive_dem_bbox_windows_from_aoi_geojson(aoi)?;
+                resolve_open_dem_tiles_for_windows(product, &windows)?
+            } else {
+                let bbox = validate_required_bbox(req.bbox, &dataset)?;
+                resolve_open_dem_tiles(product, bbox)?
+            };
+            filter_open_dem_tiles_by_aoi(&mut payload, req.aoi_geojson.as_ref());
+            Ok(payload)
         }
         "mca_xzqh" => {
             validate_supported_tool_name(req, &["search", "download"], "mca_xzqh")?;
@@ -18594,15 +19348,18 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "whitebox_run" | "whitebox" => {
-            let rt_root = crate::application::discover_runtime_root();
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/whitebox-cli"),
+            let rt_roots = crate::application::discover_component_execution_roots()?;
+            let (_comp_dir, exe) = crate::application::resolve_component_binary_in_roots(
+                &rt_roots,
+                "whitebox-cli",
                 &["whitebox_tools"],
             )
             .ok_or_else(|| {
                 format!(
                     "WHITEBOX_NOT_INSTALLED: 未找到 {}",
-                    rt_root.join("runtime/whitebox-cli/whitebox_tools").display()
+                    rt_roots[0]
+                        .join("runtime/whitebox-cli/whitebox_tools")
+                        .display()
                 )
             })?;
             let mut cmd = std::process::Command::new(&exe);
@@ -18638,18 +19395,19 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "duckdb_sql" | "duckdb" => {
-            let rt_root = crate::application::discover_runtime_root();
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/duckdb-cli"),
+            let rt_roots = crate::application::discover_component_execution_roots()?;
+            let (comp_dir, exe) = crate::application::resolve_component_binary_in_roots(
+                &rt_roots,
+                "duckdb-cli",
                 &["duckdb"],
             )
             .ok_or_else(|| {
                 format!(
                     "DUCKDB_NOT_INSTALLED: 未找到 {}",
-                    rt_root.join("runtime/duckdb-cli/duckdb").display()
+                    rt_roots[0].join("runtime/duckdb-cli/duckdb").display()
                 )
             })?;
-            let spatial_ext = rt_root.join("runtime/duckdb-cli/ext/spatial.duckdb_extension");
+            let spatial_ext = comp_dir.join("ext/spatial.duckdb_extension");
             let user_sql = req
                 .sql
                 .as_deref()
@@ -22420,7 +23178,7 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                 }
                 if attempt < 3 {
-                    std::thread::sleep(Duration::from_millis(1000 * (attempt as u64 + 1)));
+                    sleep_cancellable(Duration::from_millis(1000 * (attempt as u64 + 1)), "MPC_STAC")?;
                 }
             }
             let stac_resp: Value = stac_resp_opt.ok_or(last_stac_err)?;
@@ -23236,7 +23994,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             };
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Earthdata,
+                30,
+            )?;
             let has_track_or_frame_filter = req_track.is_some() || req_frame.is_some();
             let page_size = if has_track_or_frame_filter { 100 } else { 25 };
             let max_pages = if has_track_or_frame_filter { 5 } else { 1 };
@@ -23593,7 +24355,7 @@ pub fn execute_open_geodata_query_with_progress(
                     let written = stream_http_to_validated_dest(
                         resp,
                         &fpath,
-                        MAX_SCIENCE_DOWNLOAD_BYTES,
+                        science_download_max_bytes(&dataset, short_name),
                         &format!("EARTHDATA_SCIENCE_DOWNLOAD ({short_name}/{item_id})"),
                         |f| {
                             validate_science_artifact_open_file(f, ext)
@@ -23852,12 +24614,16 @@ pub fn execute_open_geodata_query_with_progress(
             let start = eq_spec.start_date.as_deref().unwrap_or("2020-01-01");
             let end = eq_spec.end_date.as_deref().unwrap_or("2026-12-31");
             let url = build_usgs_earthquake_query_url(bbox, start, end, &eq_spec);
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::UsgsM2m,
+                30,
+            )?;
             let mut last_err = String::new();
             let mut body_opt: Option<Value> = None;
             for attempt in 0..3 {
                 if attempt > 0 {
-                    std::thread::sleep(Duration::from_millis(450 * attempt as u64));
+                    sleep_cancellable(Duration::from_millis(450 * attempt as u64), "USGS_EQ")?;
                 }
                 match client.get(&url).send() {
                     Ok(resp) if resp.status().is_success() => {
@@ -24414,21 +25180,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
 
                 // 2. Query JASMIN LiCSAR track directories & verify real frame footprints + real browse quicklooks
-                struct VerifiedLicsarScene {
-                    item_id: String,
-                    track: i32,
-                    frame_id: String,
-                    pair: Option<String>,
-                    datetime_iso: String,
-                    frame_bbox: [f64; 4],
-                    polygon_ring: Vec<[f64; 2]>,
-                    tif_url: String,
-                    browse_png_url: Option<String>,
-                    preview_data_url: Option<String>,
-                    product_type: String,
-                }
-                let mut verified_scenes: Vec<VerifiedLicsarScene> = Vec::new();
-                let mut primary_endpoint = String::new();
+                let exact_aoi = req
+                    .aoi_geojson
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .and_then(insar_provider::catalog::PreparedCatalogueAoi::from_geojson);
                 let max_scenes = if should_download && requested_item_tag.is_some() {
                     3
                 } else if should_download {
@@ -24436,278 +25192,21 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     6
                 };
-
-                for &track in candidate_tracks.iter().take(6) {
-                    let public_track_url = format!(
-                        "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/"
-                    );
-                    if primary_endpoint.is_empty() {
-                        primary_endpoint = public_track_url.clone();
-                    }
-                    let Ok(track_html) = fetch_text_retry(&public_track_url) else {
-                        continue;
-                    };
-                    let prefix = format!("{track:03}");
-                    let mut frame_candidates: Vec<(f64, String)> = Vec::new();
-                    for part in track_html.split("href=\"") {
-                        if let Some(end_q) = part.find('"') {
-                            let link = part[..end_q].trim_end_matches('/');
-                            if link.starts_with(&prefix)
-                                && link.len() >= 15
-                                && (link.contains('A') || link.contains('D'))
-                            {
-                                let exact_requested_frame = requested_item_tag
-                                    .is_some_and(|tag| tag.contains(link));
-                                let approx_lat_diff = if exact_requested_frame {
-                                    -1.0
-                                } else {
-                                    link.split('_')
-                                        .nth(1)
-                                        .and_then(|s| s.parse::<f64>().ok())
-                                        .map(|colat100| ((90.0 - colat100 / 100.0) - cy).abs())
-                                        .unwrap_or(90.0)
-                                };
-                                if !frame_candidates.iter().any(|(_, f)| f == link) {
-                                    frame_candidates.push((approx_lat_diff, link.to_owned()));
-                                }
-                            }
-                        }
-                    }
-                    frame_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                    if let Some(ref f_filter) = req_frame {
-                        frame_candidates.retain(|(_, fid)| licsar_frame_matches(fid, f_filter));
-                    }
-
-                    for (_, frame_id) in frame_candidates.into_iter().take(3) {
-                        let poly_url = format!(
-                            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}-poly.txt"
-                        );
-                        let Ok(poly_txt) = fetch_text_retry(&poly_url) else {
-                            continue;
-                        };
-                        let mut ring: Vec<[f64; 2]> = Vec::new();
-                        let mut f_min_lon = f64::INFINITY;
-                        let mut f_max_lon = f64::NEG_INFINITY;
-                        let mut f_min_lat = f64::INFINITY;
-                        let mut f_max_lat = f64::NEG_INFINITY;
-                        for line in poly_txt.lines() {
-                            let mut nums = line.split_whitespace();
-                            if let (Some(lon_s), Some(lat_s)) = (nums.next(), nums.next()) {
-                                if let (Ok(lon), Ok(lat)) = (lon_s.parse::<f64>(), lat_s.parse::<f64>()) {
-                                    f_min_lon = f_min_lon.min(lon);
-                                    f_max_lon = f_max_lon.max(lon);
-                                    f_min_lat = f_min_lat.min(lat);
-                                    f_max_lat = f_max_lat.max(lat);
-                                    ring.push([lon, lat]);
-                                }
-                            }
-                        }
-                        if ring.len() < 3 {
-                            continue;
-                        }
-                        if ring.first() != ring.last() {
-                            if let Some(&first_pt) = ring.first() {
-                                ring.push(first_pt);
-                            }
-                        }
-                        let intersects = f_max_lon >= min_lon
-                            && f_min_lon <= max_lon
-                            && f_max_lat >= min_lat
-                            && f_min_lat <= max_lat;
-                        if !intersects {
-                            continue;
-                        }
-                        let frame_bbox = [f_min_lon, f_min_lat, f_max_lon, f_max_lat];
-                        let meta_mli_png = format!(
-                            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.mli.png"
-                        );
-
-                        let want_meta_dem = kw_sub_product
-                            .as_deref()
-                            .map(|s| s.to_ascii_uppercase().contains("DEM") || s.to_ascii_uppercase().contains("HGT"))
-                            .unwrap_or(false);
-                        let mut added_for_frame = 0usize;
-                        if !want_meta_dem {
-                            let ifg_index_url = format!(
-                                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products.public/{track}/{frame_id}/interferograms/"
-                            );
-                            if let Ok(ifg_html) = fetch_text_retry(&ifg_index_url) {
-                                let mut pairs: Vec<String> = Vec::new();
-                                for p in ifg_html.split("href=\"") {
-                                    if let Some(eq) = p.find('"') {
-                                        let entry = p[..eq].trim_end_matches('/');
-                                        if entry.len() == 17
-                                            && entry.as_bytes().get(8) == Some(&b'_')
-                                            && entry.chars().all(|c| c.is_ascii_digit() || c == '_')
-                                        {
-                                            pairs.push(entry.to_owned());
-                                        }
-                                    }
-                                }
-                                pairs.sort();
-                                pairs.dedup();
-                                let mut candidate_pairs: Vec<String> = Vec::new();
-                                if let Some(tag) = requested_item_tag {
-                                    for pr in &pairs {
-                                        if tag.ends_with(pr) {
-                                            candidate_pairs.push(pr.clone());
-                                        }
-                                    }
-                                }
-                                let filtered_by_date: Vec<String> = pairs
-                                    .iter()
-                                    .filter(|pr| {
-                                        let sec = &pr[9..17];
-                                        let after_start = start_ymd
-                                            .as_deref()
-                                            .map(|s| sec >= s)
-                                            .unwrap_or(true);
-                                        let before_end = sec <= end_ymd.as_str();
-                                        after_start && before_end
-                                    })
-                                    .cloned()
-                                    .collect();
-                                let source_pool = if !filtered_by_date.is_empty() {
-                                    &filtered_by_date
-                                } else {
-                                    &pairs
-                                };
-                                for pr in source_pool.iter().rev().take(2) {
-                                    if !candidate_pairs.contains(pr) {
-                                        candidate_pairs.push(pr.clone());
-                                    }
-                                }
-                                let pref_upper = kw_sub_product
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .to_ascii_uppercase();
-                                let explicit_unw_only = pref_upper.contains("UNW")
-                                    && !pref_upper.contains("COH")
-                                    && !pref_upper.contains("CC");
-
-                                for pair in candidate_pairs {
-                                    let pair_dir = format!("{ifg_index_url}{pair}/");
-                                    let Ok(pair_html) = fetch_text_retry(&pair_dir) else {
-                                        continue;
-                                    };
-                                    let mut tifs: Vec<String> = Vec::new();
-                                    let mut pngs: Vec<String> = Vec::new();
-                                    for p in pair_html.split("href=\"") {
-                                        if let Some(eq) = p.find('"') {
-                                            let fn_entry = &p[..eq];
-                                            if !fn_entry.contains('/') {
-                                                if fn_entry.ends_with(".tif") {
-                                                    tifs.push(fn_entry.to_owned());
-                                                } else if fn_entry.ends_with(".png") {
-                                                    pngs.push(fn_entry.to_owned());
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let preferred_tif = if explicit_unw_only {
-                                        tifs.iter()
-                                            .find(|f| f.ends_with(".geo.unw.tif"))
-                                            .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.cc.tif")))
-                                            .or_else(|| tifs.first())
-                                    } else {
-                                        tifs.iter()
-                                            .find(|f| f.ends_with(".geo.cc.tif"))
-                                            .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.unw.tif")))
-                                            .or_else(|| tifs.first())
-                                    };
-                                    let Some(tif_fn) = preferred_tif else {
-                                        continue;
-                                    };
-                                    let preferred_png = if tif_fn.contains("unw") {
-                                        pngs.iter()
-                                            .find(|f| f.ends_with(".geo.unw.png"))
-                                            .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.diff_pha.png")))
-                                            .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.cc.png")))
-                                            .or_else(|| pngs.first())
-                                    } else {
-                                        pngs.iter()
-                                            .find(|f| f.ends_with(".geo.cc.png"))
-                                            .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.unw.png")))
-                                            .or_else(|| pngs.first())
-                                    };
-                                    let browse_png_url = preferred_png
-                                        .map(|f| format!("{pair_dir}{f}"))
-                                        .unwrap_or_else(|| meta_mli_png.clone());
-                                    let preview_data_url =
-                                        fetch_allowlisted_preview_data_url(app_data_dir, &browse_png_url)
-                                            .ok()
-                                            .or_else(|| {
-                                                if browse_png_url != meta_mli_png {
-                                                    fetch_allowlisted_preview_data_url(
-                                                        app_data_dir,
-                                                        &meta_mli_png,
-                                                    )
-                                                    .ok()
-                                                } else {
-                                                    None
-                                                }
-                                            });
-                                    let ptype = if tif_fn.contains("unw") {
-                                        "GEOCODED_UNW_GEOTIFF"
-                                    } else if tif_fn.contains("cc") {
-                                        "GEOCODED_COHERENCE_GEOTIFF"
-                                    } else {
-                                        "GEOCODED_IFG_GEOTIFF"
-                                    };
-                                    let sec_dt = format!(
-                                        "{}-{}-{}T00:00:00Z",
-                                        &pair[9..13],
-                                        &pair[13..15],
-                                        &pair[15..17]
-                                    );
-                                    verified_scenes.push(VerifiedLicsarScene {
-                                        item_id: format!("LiCSAR_{frame_id}_{pair}"),
-                                        track,
-                                        frame_id: frame_id.clone(),
-                                        pair: Some(pair),
-                                        datetime_iso: sec_dt,
-                                        frame_bbox,
-                                        polygon_ring: ring.clone(),
-                                        tif_url: format!("{pair_dir}{tif_fn}"),
-                                        browse_png_url: Some(browse_png_url),
-                                        preview_data_url,
-                                        product_type: ptype.to_owned(),
-                                    });
-                                    added_for_frame += 1;
-                                    if verified_scenes.len() >= max_scenes {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if added_for_frame == 0 && verified_scenes.len() < max_scenes {
-                            let hgt_url = format!(
-                                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.hgt.tif"
-                            );
-                            let preview_data_url =
-                                fetch_allowlisted_preview_data_url(app_data_dir, &meta_mli_png).ok();
-                            verified_scenes.push(VerifiedLicsarScene {
-                                item_id: format!("LiCSAR_{frame_id}"),
-                                track,
-                                frame_id,
-                                pair: None,
-                                datetime_iso: format!("{end_dt}T00:00:00Z"),
-                                frame_bbox,
-                                polygon_ring: ring,
-                                tif_url: hgt_url,
-                                browse_png_url: Some(meta_mli_png),
-                                preview_data_url,
-                                product_type: "GEOCODED_HGT_GEOTIFF".to_owned(),
-                            });
-                        }
-                        if verified_scenes.len() >= max_scenes {
-                            break;
-                        }
-                    }
-                    if verified_scenes.len() >= max_scenes {
-                        break;
-                    }
-                }
+                let (mut verified_scenes, primary_endpoint) = collect_licsar_verified_scenes(
+                    &candidate_tracks,
+                    bbox,
+                    cy,
+                    req_frame.as_deref(),
+                    requested_item_tag,
+                    kw_sub_product.as_deref(),
+                    start_ymd.as_deref(),
+                    &end_ymd,
+                    end_dt,
+                    exact_aoi.as_ref(),
+                    max_scenes,
+                    &fetch_text_retry,
+                    &|url| fetch_allowlisted_preview_data_url(app_data_dir, url).ok(),
+                );
 
                 let licsar_bbox_tag = bbox_cache_tag(bbox);
                 let mut items = Vec::new();
@@ -24755,6 +25254,12 @@ pub fn execute_open_geodata_query_with_progress(
                         }
                     }));
                 }
+                filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
+                verified_scenes.retain(|vs| {
+                    items
+                        .iter()
+                        .any(|it| it["id"].as_str() == Some(vs.item_id.as_str()))
+                });
 
                 let mut downloaded_file: Option<String> = None;
                 let mut downloaded_bytes: u64 = 0;
@@ -24807,7 +25312,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 &chosen_vs.tif_url,
                                 None,
                                 None,
-                                None,
+                                Some(is_trusted_builtin_geodata_host),
                                 false,
                                 120,
                                 "LICSAR_GEOTIFF",
@@ -24833,7 +25338,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 Err(e) => last_dl_err = e,
                             }
                             if attempt < 2 {
-                                std::thread::sleep(Duration::from_millis(600));
+                                sleep_cancellable(Duration::from_millis(600), "LICSAR_GEOTIFF")?;
                             }
                         }
                         let Some((mut raw_file, _)) = raw_open_opt else {
@@ -25402,7 +25907,11 @@ pub fn execute_open_geodata_query_with_progress(
                 format!("{raw_end}T23:59:59Z")
             };
             let temporal = format!("{win_start},{win_end}");
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Earthdata,
+                30,
+            )?;
             let resp = http_get_with_retry(
                 &client,
                 "https://cmr.earthdata.nasa.gov/search/granules.json",
@@ -25538,7 +26047,11 @@ pub fn execute_open_geodata_query_with_progress(
             let filter_str = format!(
                 "{mission_clause} and ContentDate/Start ge {win_start} and ContentDate/Start le {win_end}"
             );
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Cdse,
+                30,
+            )?;
             let resp = http_get_with_retry(
                 &client,
                 "https://catalogue.dataspace.copernicus.eu/odata/v1/Products",
@@ -25612,6 +26125,9 @@ pub fn execute_open_geodata_query_with_progress(
                     downloaded_bytes = existing;
                     downloaded_file = Some(candidate_zip.to_string_lossy().to_string());
                 } else {
+                    if is_geodata_cancelled(None) {
+                        return Err("CDSE_POD_DOWNLOAD: CANCELLED".to_owned());
+                    }
                     let (cdse_user, cdse_pass) = resolve_cdse_credentials(CDSE_AUTH_ERR)?;
                     let token_resp = client
                         .post("https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token")
@@ -25637,6 +26153,9 @@ pub fn execute_open_geodata_query_with_progress(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| CDSE_AUTH_ERR.to_owned())?;
+                    if is_geodata_cancelled(None) {
+                        return Err("CDSE_POD_DOWNLOAD: CANCELLED".to_owned());
+                    }
 
                     let dl_resp = execute_ssrf_guarded_get(
                         app_data_dir,
@@ -25787,7 +26306,11 @@ pub fn execute_open_geodata_query_with_progress(
             let filter_str = format!(
                 "Collection/Name eq '{coll_name}'{name_clause} and ContentDate/Start ge {win_start} and ContentDate/Start le {win_end} and OData.CSC.Intersects(area=geography'{poly_wkt}')"
             );
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Cdse,
+                30,
+            )?;
             let resp = http_get_with_retry(
                 &client,
                 "https://catalogue.dataspace.copernicus.eu/odata/v1/Products",
@@ -26376,7 +26899,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Gee,
+                30,
+            )?;
             let safe_api_base = validate_gee_api_base_url_for_dir(app_data_dir, &api_base)?;
             // 1. Strictly exchange / validate Bearer token (NEVER swallow RSA / OAuth2 failures!)
             let bearer_token = resolve_gee_bearer_token(app_data_dir, &client, &secret)?;
@@ -26599,7 +27126,11 @@ pub fn execute_open_geodata_query_with_progress(
                 ));
             }
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Gee,
+                30,
+            )?;
             let safe_name = sanitize_gee_route2_safe_name(gee_asset_id);
             let min_lon = bbox[0].min(bbox[2]);
             let min_lat = bbox[1].min(bbox[3]);
@@ -27204,7 +27735,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Gee,
+                30,
+            )?;
             let mut official_auth_err: Option<String> = None;
 
             // 1. Attempt official authenticated GEE Maps REST API when credentials are present
@@ -27442,10 +27977,25 @@ pub fn execute_open_geodata_query_with_progress(
                 || (has_search_only_token(req.keyword.as_deref())
                     && !tool_name_eq(req, "download"));
 
+            let bhoonidhi_policy = {
+                let parsed =
+                    insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+                insar_core::resolve_channel_proxy(
+                    &parsed,
+                    insar_core::NetworkSourceChannel::Bhoonidhi,
+                )
+                .to_provider_policy()
+            };
             let sess_guard =
-                insar_download::nisar_multilevel_subset::BhoonidhiSessionGuard::authenticate()?;
+                insar_download::nisar_multilevel_subset::BhoonidhiSessionGuard::authenticate_with_policy(
+                    bhoonidhi_policy,
+                )?;
             let (mut bearer_tok, mut tok_gen) = sess_guard.access_token()?;
-            let client = build_http_client_with_timeout(app_data_dir, 90)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Bhoonidhi,
+                90,
+            )?;
 
             let search_url = insar_provider::bhoonidhi::BHOONIDHI_SEARCH_URL;
             let date_windows = split_bhoonidhi_date_windows(&start, &end);
@@ -27484,7 +28034,7 @@ pub fn execute_open_geodata_query_with_progress(
                             continue;
                         }
                         Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 2 => {
-                            std::thread::sleep(Duration::from_secs(35));
+                            sleep_cancellable(Duration::from_secs(35), "BHOONIDHI_SEARCH")?;
                             continue;
                         }
                         Ok(r) if r.status().is_success() => {
@@ -27635,7 +28185,8 @@ pub fn execute_open_geodata_query_with_progress(
                     .map(str::to_owned);
                 items.push(json!({
                     "id": id,
-                    "title": scene_identifier,
+                    "title": id,
+                    "scene_identifier": scene_identifier,
                     "short_name": sband_meta.collection_id,
                     "collection": sband_meta.collection_id,
                     "product_level": req_level,
@@ -27664,6 +28215,7 @@ pub fn execute_open_geodata_query_with_progress(
                     "geometry": geometry,
                 }));
             }
+            filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
             let mut already_exists = false;
             let mut target_item_id_out: Option<String> = None;
@@ -27727,7 +28279,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 continue;
                             }
                             Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 3 => {
-                                std::thread::sleep(Duration::from_secs(35));
+                                sleep_cancellable(Duration::from_secs(35), "BHOONIDHI_SBAND")?;
                                 continue;
                             }
                             Ok(resp) if resp.status().is_success() => {
@@ -27823,10 +28375,23 @@ pub fn execute_open_geodata_query_with_progress(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("L")
                 .to_ascii_uppercase();
-            let frequency = gp
+            let mut frequency = gp
                 .and_then(|v| v["frequency"].as_str())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
+            let frequencies = gp
+                .and_then(|v| v["frequencies"].as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|freqs| !freqs.is_empty());
+            if frequencies.is_some() {
+                frequency = None;
+            }
             let datasets = gp
                 .and_then(|v| v["datasets"].as_array())
                 .map(|arr| {
@@ -27855,12 +28420,28 @@ pub fn execute_open_geodata_query_with_progress(
                 output_dir: out_dir,
                 frequency,
                 datasets,
+                estimated_subset_bytes: None,
+                frequencies,
+                canonical_scene_id: None,
+            };
+            let subset_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
+                proxy_policy: Some(channel_proxy_policy_for_app_dir(app_data_dir, &sub_req.url)),
+                stall_timeout: None,
+                on_progress: None,
+                shutting_down: None,
             };
             if tool_name_eq(req, "preflight") {
-                let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset(&sub_req)?;
+                let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset_with_options(
+                    &sub_req,
+                    subset_opts,
+                )?;
                 serde_json::to_value(pre).map_err(|e| format!("NISAR_PREFLIGHT_SERIALIZE: {e}"))
             } else {
-                let res = insar_download::nisar_multilevel_subset::execute_remote_nisar_subset(&sub_req)?;
+                let res = insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
+                    &sub_req,
+                    subset_opts,
+                    None,
+                )?;
                 let out_str = res.output_path.to_string_lossy().to_string();
                 Ok(json!({
                     "ok": true,
@@ -28278,6 +28859,7 @@ fn execute_open_earth_env_dataset_query(
         }
         _ => unreachable!(),
     }
+    filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
     let mut downloaded_file: Option<String> = None;
     let mut downloaded_bytes: u64 = 0;
@@ -28752,6 +29334,2182 @@ fn scan_local_slc_dates_in_directory(dir: &Path) -> Result<Value, String> {
         "dominant_utc_minute": dominant_hm.as_ref().map(|(_, m)| m.clone()),
         "matched_entries": matched_entries,
     }))
+}
+
+fn settle_nisar_subset_batch_granule_in_store(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    item_result: &insar_core::DownloadItemResult,
+) -> bool {
+    service
+        .finalize_pending_external_download_batch_item("nisar_hdf5_subset", task_id, item_result)
+        .unwrap_or_else(|_| {
+            service.report_pending_external_download_progress(
+                "nisar_hdf5_subset",
+                task_id,
+                &item_result.item_id,
+                if matches!(item_result.outcome, insar_core::DownloadOutcome::Completed) {
+                    item_result.bytes_written
+                } else {
+                    0
+                },
+                None,
+                0.0,
+            );
+            false
+        })
+}
+
+fn build_nisar_subset_progress_callback(
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: String,
+    granule_id: String,
+    total_estimate: Option<u64>,
+    emit_event: impl Fn(serde_json::Value) + Send + Sync + 'static,
+) -> insar_download::nisar_multilevel_subset::NisarMultilevelProgressCallback {
+    let last_store_write = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let smoothed_speed =
+        std::sync::Arc::new(std::sync::Mutex::new(None::<(f64, std::time::Instant)>));
+    let total_estimate = total_estimate.filter(|v| *v > 0);
+    std::sync::Arc::new(move |ev| {
+        let reported_bps = if ev.stalled || ev.bytes_per_second <= 0.0 {
+            if let Ok(mut guard) = smoothed_speed.lock() {
+                *guard = None;
+            }
+            0.0
+        } else if let Ok(mut guard) = smoothed_speed.lock() {
+            let now = std::time::Instant::now();
+            let next = match *guard {
+                Some((prev, prev_at))
+                    if now.saturating_duration_since(prev_at)
+                        <= std::time::Duration::from_secs(5) =>
+                {
+                    prev * 0.65 + ev.bytes_per_second * 0.35
+                }
+                _ => ev.bytes_per_second,
+            };
+            *guard = Some((next, now));
+            next
+        } else {
+            ev.bytes_per_second
+        };
+        emit_event(serde_json::json!({
+            "task_id": task_id,
+            "granule_id": granule_id,
+            "bytes_fetched": ev.bytes_fetched,
+            "bytes_per_second": reported_bps,
+            "stalled": ev.stalled,
+        }));
+        let should_persist = if ev.stalled || reported_bps == 0.0 {
+            if let Ok(mut guard) = last_store_write.lock() {
+                *guard = Some(std::time::Instant::now());
+            }
+            true
+        } else if let Ok(mut guard) = last_store_write.lock() {
+            let due =
+                guard.is_none_or(|prev| prev.elapsed() >= std::time::Duration::from_millis(350));
+            if due {
+                *guard = Some(std::time::Instant::now());
+            }
+            due
+        } else {
+            false
+        };
+        if should_persist {
+            let total_opt = total_estimate.map(|est| est.max(ev.bytes_fetched));
+            service.report_pending_external_download_progress(
+                "nisar_hdf5_subset",
+                &task_id,
+                &granule_id,
+                ev.bytes_fetched,
+                total_opt,
+                reported_bps,
+            );
+        }
+    })
+}
+
+/// Submit one NISAR HDF5 AOI subset download for BACKGROUND execution and
+/// return immediately. Task-creation entry points must never run remote HDF5
+/// HTTP Range reads, metadata probes, or the subset writer inline: the modal
+/// would block for the whole transfer. Instead the work is detached onto its
+/// own thread; the caller gets `{queued: true}` in milliseconds and tracks
+/// progress/result in the Download Center (the job records its external
+/// download task when it lands, exactly like every other geodata download).
+pub fn submit_nisar_subset_download_background(
+    app: &tauri::AppHandle,
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    request: &insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest,
+) -> Result<serde_json::Value, String> {
+    use tauri::Emitter;
+    let granule_id_worker = request.granule_id.clone();
+    let granule_id_return = request.granule_id.clone();
+    let level = request.product_level.clone();
+    let band = request.band.clone();
+    let output_root = request.output_dir.clone();
+    let bbox_wgs84 = request.bbox_wgs84;
+    let estimated_bytes = request.estimated_subset_bytes.unwrap_or(0);
+    let app = app.clone();
+    let service = service.clone();
+    let request = request.clone();
+    let cache_key =
+        insar_download::nisar_multilevel_subset::compute_nisar_multilevel_cache_key(&request).ok();
+    // Create a VISIBLE queued Download Center row immediately so users can
+    // track live progress / cancel / inspect the job long before completion.
+    let (pending_task_id, already_recorded) = {
+        let pending_request = insar_application_service::PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: request.granule_id.clone(),
+            display_name: request.granule_id.clone(),
+            acquisition_datetime: None,
+            bbox: Some(bbox_wgs84),
+            output_root: request.output_dir.clone(),
+            estimated_bytes: estimated_bytes.max(1),
+            frequencies: request
+                .frequencies
+                .clone()
+                .unwrap_or_else(|| request.frequency.iter().cloned().collect()),
+            datasets: request.datasets.clone().unwrap_or_default(),
+            band: Some(request.band.clone()),
+            product_level: Some(request.product_level.clone()),
+            cache_key,
+            mosaic_adjacent_frames: false,
+        };
+        match service.record_pending_external_download_task(&pending_request) {
+            Ok(recorded) => (recorded.task_id, recorded.already_recorded),
+            Err(err) => {
+                return Err(format!(
+                    "NISAR_SUBSET_TASK_RECORD_FAILED: 无法创建可见的后台下载任务 ({err})"
+                ));
+            }
+        }
+    };
+    if already_recorded {
+        return Ok(serde_json::json!({
+            "ok": true, "queued": true, "already_recorded": true,
+            "dataset": "nisar_hdf5_subset", "granule_id": granule_id_return,
+            "task_id": pending_task_id,
+        }));
+    }
+    let started = std::time::Instant::now();
+    let pending_task_id_for_job = pending_task_id.clone();
+    // M4: the blocking HTTP-Range download + HDF5 writer runs on the blocking
+    // pool so concurrent large subsets never starve the tokio async runtime.
+    tauri::async_runtime::spawn_blocking(move || {
+        // Cancellation check before the transfer starts: a user who cancels
+        // the visible row in Download Center before the job picks it up
+        // must not start a transfer at all.
+        if service.pending_external_download_task_cancelled(&pending_task_id_for_job) {
+            let failure = serde_json::json!({
+                "ok": false,
+                "dataset": "nisar_hdf5_subset",
+                "granule_id": granule_id_worker,
+                "error": "NISAR_SUBSET_CANCELLED_BEFORE_TRANSFER",
+                "message": "任务已在下载中心取消，未发起任何字节传输。",
+            });
+            let _ = app.emit("nisar:subset-download-done", &failure);
+            return;
+        }
+        let service_for_cancel = service.clone();
+        let service_for_shutdown = service.clone();
+        let task_id_for_cancel = pending_task_id_for_job.clone();
+        let nisar_channel = reqwest::Url::parse(&request.url)
+            .ok()
+            .and_then(|parsed| insar_core::NetworkSourceChannel::from_url(&parsed))
+            .unwrap_or(insar_core::NetworkSourceChannel::Earthdata);
+        let nisar_proxy = service
+            .get_network_settings()
+            .map(|s| {
+                insar_core::resolve_channel_proxy(&s, nisar_channel)
+                    .to_provider_policy()
+                    .route()
+            })
+            .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
+        let progress_app = app.clone();
+        let nisar_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
+            proxy_policy: Some(nisar_proxy),
+            stall_timeout: None,
+            on_progress: Some(build_nisar_subset_progress_callback(
+                service.clone(),
+                pending_task_id_for_job.clone(),
+                granule_id_worker.clone(),
+                (estimated_bytes > 0).then_some(estimated_bytes),
+                move |payload| {
+                    let _ = progress_app.emit("nisar:subset-progress", payload);
+                },
+            )),
+            shutting_down: Some(std::sync::Arc::new(move || {
+                service_for_shutdown.is_shutting_down()
+            })),
+        };
+        let result =
+            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
+                &request,
+                nisar_opts,
+                Some(std::sync::Arc::new(move || {
+                    service_for_cancel.pending_external_download_task_cancelled(&task_id_for_cancel)
+                })),
+            ) {
+                Ok(res) => {
+                    let value =
+                        serde_json::to_value(&res).unwrap_or_else(|_| serde_json::json!({}));
+                    // Finalize the SAME pending task in place with the real
+                    // completed bytes (never a duplicate Download Center row).
+                    // Finalize errors are surfaced, never swallowed; a task
+                    // cancelled mid-transfer is NOT resurrected to Completed —
+                    // its partial file is removed instead.
+                    let saved = value
+                        .get("output_path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(std::path::PathBuf::from);
+                    if let Some(saved) = saved {
+                        match service.finalize_pending_external_download_task(
+                            &insar_application_service::PendingExternalDownloadTaskRequest {
+                                dataset: "nisar_hdf5_subset".to_owned(),
+                                provider_label: "NISAR_SUBSET".to_owned(),
+                                item_id: request.granule_id.clone(),
+                                display_name: request.granule_id.clone(),
+                                acquisition_datetime: None,
+                                bbox: Some(request.bbox_wgs84),
+                                output_root: request.output_dir.clone(),
+                                estimated_bytes: estimated_bytes.max(1),
+                                frequencies: Vec::new(),
+                                datasets: Vec::new(),
+                                band: Some(request.band.clone()),
+                                product_level: Some(request.product_level.clone()),
+                                cache_key: None,
+                                mosaic_adjacent_frames: false,
+                            },
+                            &pending_task_id_for_job,
+                            &saved,
+                            value
+                                .get("output_bytes")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0)
+                                .max(1),
+                            started.elapsed().as_millis().max(1) as u64,
+                        ) {
+                            Ok(Some(_finalized)) => {}
+                            Ok(None) => {
+                                // Cancelled/stopped mid-transfer: remove the
+                                // partial file and never resurrect the row.
+                                let _ = std::fs::remove_file(&saved);
+                                let failure = serde_json::json!({
+                                    "ok": false,
+                                    "dataset": "nisar_hdf5_subset",
+                                    "granule_id": granule_id_worker,
+                                    "error": "NISAR_SUBSET_CANCELLED_DURING_TRANSFER",
+                                    "message": "任务已在下载中心取消，已清理未完成的临时文件。",
+                                });
+                                let _ = app.emit("nisar:subset-download-done", &failure);
+                            }
+                            Err(err) => {
+                                // Finalize failed: persist the failure on the row
+                                // and surface it (never a stuck Queued row).
+                                let _ = service.mark_pending_external_download_task_failed(
+                                    &pending_task_id_for_job,
+                                    &request.granule_id,
+                                    "NISAR_SUBSET_FINALIZE_FAILED",
+                                    &format!("任务结果回写失败：{err}"),
+                                );
+                                let failure = serde_json::json!({
+                                    "ok": false,
+                                    "dataset": "nisar_hdf5_subset",
+                                    "granule_id": granule_id_worker,
+                                    "error": "NISAR_SUBSET_FINALIZE_FAILED",
+                                    "message": format!("任务结果回写失败：{err}"),
+                                });
+                                let _ = app.emit("nisar:subset-download-done", &failure);
+                            }
+                        }
+                    }
+                    let _ = app.emit("nisar:subset-download-done", &value);
+                    value
+                }
+                Err(err) => {
+                    // Partial `.part` cleanup is handled by the RAII guard inside
+                    // `nisar_multilevel_subset`; never delete pre-existing `*_SUBSET.h5`.
+                    // Persist the failure onto the Store row so Download Center
+                    // shows it cleanly (never a stuck Queued row).
+                    if !service.pending_external_download_task_cancelled(&pending_task_id_for_job) {
+                        let _ = service.mark_pending_external_download_task_failed(
+                            &pending_task_id_for_job,
+                            &request.granule_id,
+                            "NISAR_SUBSET_BACKGROUND_FAILED",
+                            &err,
+                        );
+                    }
+                    let failure = serde_json::json!({
+                        "ok": false,
+                        "dataset": "nisar_hdf5_subset",
+                        "granule_id": granule_id_worker,
+                        "error": err,
+                    });
+                    let _ = app.emit("nisar:subset-download-done", &failure);
+                    failure
+                }
+            };
+        let _ = result;
+    });
+    Ok(serde_json::json!({
+        "ok": true,
+        "queued": true,
+        "dataset": "nisar_hdf5_subset",
+        "granule_id": granule_id_return,
+        "product_level": level,
+        "band": band,
+        "output_root": output_root.to_string_lossy().to_string(),
+        "task_id": pending_task_id,
+        "note_zh": "AOI 裁剪下载任务已创建并在下载中心排队，可在下载中心查看实时进度",
+    }))
+}
+
+/// Compute the deterministic per-item dedup cache key for a NISAR subset batch,
+/// including multiframe mode so toggling L2 mosaic or L1 RSLC along-track concat
+/// never reuses a batch submitted under a different mode.
+pub fn nisar_batch_item_dedup_cache_key(
+    request: &insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest,
+    mosaic_adjacent_frames: bool,
+    concat_adjacent_rslc_frames: bool,
+) -> Option<String> {
+    let base = insar_download::nisar_multilevel_subset::compute_nisar_multilevel_cache_key(request)
+        .ok()?;
+    let is_rslc = request.product_level.eq_ignore_ascii_case("RSLC");
+    let mode = if is_rslc {
+        if concat_adjacent_rslc_frames {
+            "rslc_concat=1"
+        } else {
+            "multiframe=0"
+        }
+    } else if mosaic_adjacent_frames {
+        "l2_mosaic=1"
+    } else {
+        "multiframe=0"
+    };
+    Some(format!("{base}|{mode}"))
+}
+
+/// Submit all scenes from one modal request as ONE Store-tracked multi-item
+/// task. Scene transfers run sequentially on the blocking pool.
+pub fn submit_nisar_subset_download_batch_background(
+    app: &tauri::AppHandle,
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
+    mosaic_adjacent_frames: bool,
+    concat_adjacent_rslc_frames: bool,
+) -> Result<serde_json::Value, String> {
+    use tauri::Emitter;
+    if requests.is_empty() || requests.len() > 250 {
+        return Err("NISAR_SUBSET_BATCH_INVALID: expected 1..=250 scenes".to_owned());
+    }
+    let output_root = requests[0].output_dir.clone();
+    if requests
+        .iter()
+        .any(|request| request.output_dir != output_root)
+    {
+        return Err("NISAR_SUBSET_BATCH_OUTPUT_ROOT_MISMATCH".to_owned());
+    }
+    let pending = requests
+        .iter()
+        .map(
+            |request| insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: request.granule_id.clone(),
+                display_name: request.granule_id.clone(),
+                acquisition_datetime: None,
+                bbox: Some(request.bbox_wgs84),
+                output_root: request.output_dir.clone(),
+                estimated_bytes: request.estimated_subset_bytes.unwrap_or(0).max(1),
+                frequencies: request
+                    .frequencies
+                    .clone()
+                    .unwrap_or_else(|| request.frequency.iter().cloned().collect()),
+                datasets: request.datasets.clone().unwrap_or_default(),
+                band: Some(request.band.clone()),
+                product_level: Some(request.product_level.clone()),
+                cache_key: nisar_batch_item_dedup_cache_key(
+                    request,
+                    mosaic_adjacent_frames,
+                    concat_adjacent_rslc_frames,
+                ),
+                mosaic_adjacent_frames,
+            },
+        )
+        .collect::<Vec<_>>();
+    let (task_id, already_recorded) = {
+        let recorded = service
+            .record_pending_external_download_batch(&pending)
+            .map_err(|error| format!("NISAR_SUBSET_TASK_RECORD_FAILED: {error}"))?;
+        (recorded.task_id, recorded.already_recorded)
+    };
+    if already_recorded {
+        return Ok(
+            serde_json::json!({"ok": true, "queued": true, "already_recorded": true, "task_id": task_id, "total_items": requests.len()}),
+        );
+    }
+    let app = app.clone();
+    let service = service.clone();
+    let requests = requests.to_vec();
+    let total_items = requests.len();
+    let task_id_for_job = task_id.clone();
+    let started = std::time::Instant::now();
+    tauri::async_runtime::spawn_blocking(move || {
+        let service_for_cancel = service.clone();
+        let mut results = Vec::with_capacity(requests.len());
+        let mut completed_paths = Vec::new();
+        let mut completed_by_granule =
+            std::collections::BTreeMap::<String, std::path::PathBuf>::new();
+        // Hold items belonging to L2 mosaic / RSLC concat groups unsettled until
+        // synthesis finishes so `finalize_pending_external_download_batch`
+        // persists the durable destination path in the Download Center store
+        // BEFORE deleting temporary constituent files! Resolve validated
+        // canonical NISAR IDs separately from opaque Store `granule_id`s.
+        let mosaic_member_ids: std::collections::BTreeSet<String> =
+            if mosaic_adjacent_frames || concat_adjacent_rslc_frames {
+                let resolved = resolve_multiframe_request_ids(&requests);
+                insar_core::group_same_pass_adjacent_frames(&resolved.canonical_ids)
+                    .into_iter()
+                    .filter(|g| {
+                        (g.can_seamless_mosaic && mosaic_adjacent_frames)
+                            || (g.can_along_track_concat && concat_adjacent_rslc_frames)
+                    })
+                    .flat_map(|g| g.member_ids)
+                    .filter_map(|cid| resolved.store_id_by_canonical.get(&cid).cloned())
+                    .collect()
+            } else {
+                std::collections::BTreeSet::new()
+            };
+        for request in &requests {
+            if service.pending_external_download_task_cancelled(&task_id_for_job) {
+                results.push(insar_core::DownloadItemResult {
+                    task_id: task_id_for_job.clone(),
+                    item_id: request.granule_id.clone(),
+                    outcome: insar_core::DownloadOutcome::Cancelled,
+                    destination: request.output_dir.clone(),
+                    bytes_written: 0,
+                    attempt_count: 0,
+                    failure: None,
+                    finished_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        .replace("+00:00", "Z"),
+                });
+                continue;
+            }
+            let cancel_service = service_for_cancel.clone();
+            let shutdown_service = service_for_cancel.clone();
+            let cancel_task = task_id_for_job.clone();
+            let nisar_channel = reqwest::Url::parse(&request.url)
+                .ok()
+                .and_then(|parsed| insar_core::NetworkSourceChannel::from_url(&parsed))
+                .unwrap_or(insar_core::NetworkSourceChannel::Earthdata);
+            let nisar_proxy = service
+                .get_network_settings()
+                .map(|s| {
+                    insar_core::resolve_channel_proxy(&s, nisar_channel)
+                        .to_provider_policy()
+                        .route()
+                })
+                .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
+            let progress_app = app.clone();
+            let nisar_opts =
+                insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
+                    proxy_policy: Some(nisar_proxy),
+                    stall_timeout: None,
+                    on_progress: Some(build_nisar_subset_progress_callback(
+                        service.clone(),
+                        task_id_for_job.clone(),
+                        request.granule_id.clone(),
+                        request.estimated_subset_bytes,
+                        move |payload| {
+                            let _ = progress_app.emit("nisar:subset-progress", payload);
+                        },
+                    )),
+                    shutting_down: Some(std::sync::Arc::new(move || {
+                        shutdown_service.is_shutting_down()
+                    })),
+                };
+            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
+                request,
+                nisar_opts,
+                Some(std::sync::Arc::new(move || {
+                    cancel_service.pending_external_download_task_cancelled(&cancel_task)
+                })),
+            ) {
+                Ok(result) => {
+                    let output_path = result.output_path.clone();
+                    let item_result = insar_core::DownloadItemResult {
+                        task_id: task_id_for_job.clone(),
+                        item_id: request.granule_id.clone(),
+                        outcome: insar_core::DownloadOutcome::Completed,
+                        destination: result.output_path,
+                        bytes_written: result.output_bytes.max(1),
+                        attempt_count: 1,
+                        failure: None,
+                        finished_at: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                            .replace("+00:00", "Z"),
+                    };
+                    let defer_settle_for_mosaic = mosaic_member_ids.contains(&request.granule_id);
+                    if defer_settle_for_mosaic
+                        || !settle_nisar_subset_batch_granule_in_store(
+                            &service,
+                            &task_id_for_job,
+                            &item_result,
+                        )
+                    {
+                        completed_paths.push(output_path.clone());
+                    }
+                    completed_by_granule.insert(request.granule_id.clone(), output_path);
+                    results.push(item_result);
+                }
+                Err(error) => {
+                    // Partial `.part` cleanup is handled by the RAII guard inside
+                    // `nisar_multilevel_subset`; never delete pre-existing `*_SUBSET.h5`.
+                    let item_result = insar_core::DownloadItemResult {
+                        task_id: task_id_for_job.clone(),
+                        item_id: request.granule_id.clone(),
+                        outcome: insar_core::DownloadOutcome::Failed,
+                        destination: request.output_dir.clone(),
+                        bytes_written: 0,
+                        attempt_count: 1,
+                        failure: Some(insar_core::DownloadFailure {
+                            code: "NISAR_SUBSET_BACKGROUND_FAILED".to_owned(),
+                            reason_zh: error,
+                            retryable: true,
+                        }),
+                        finished_at: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                            .replace("+00:00", "Z"),
+                    };
+                    settle_nisar_subset_batch_granule_in_store(
+                        &service,
+                        &task_id_for_job,
+                        &item_result,
+                    );
+                    results.push(item_result);
+                }
+            }
+            let _ = app.emit("nisar:subset-download-done", serde_json::json!({
+                "ok": true, "dataset": "nisar_hdf5_subset", "task_id": task_id_for_job,
+                "granule_id": request.granule_id, "completed": results.len(), "total": requests.len(),
+            }));
+        }
+        let cancelled_before_finalize =
+            service.pending_external_download_task_cancelled(&task_id_for_job);
+        let (mosaic_dest_by_granule, pending_cleanup, mut mosaic_events, manifest_written) =
+            if !cancelled_before_finalize {
+                prepare_nisar_batch_multiframe(
+                    &task_id_for_job,
+                    &requests,
+                    &completed_by_granule,
+                    mosaic_adjacent_frames,
+                    concat_adjacent_rslc_frames,
+                )
+            } else {
+                (
+                    std::collections::BTreeMap::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                )
+            };
+
+        // Rewrite mosaic-group member destinations in `results` to the durable mosaic output
+        // path BEFORE persisting to the task store / Download Center.
+        for item_result in &mut results {
+            if item_result.outcome == insar_core::DownloadOutcome::Completed {
+                if let Some(mosaic_path) = mosaic_dest_by_granule.get(&item_result.item_id) {
+                    item_result.destination = mosaic_path.clone();
+                }
+            }
+        }
+
+        match service.finalize_pending_external_download_batch(
+            &task_id_for_job,
+            &results,
+            started.elapsed().as_millis() as u64,
+        ) {
+            Ok(true) => {
+                // ONLY delete constituent temporary `_SUBSET.h5` files AFTER:
+                // 1) deep-verified mosaic succeeded,
+                // 2) durable Download Center store persistence returned Ok(true),
+                // 3) durable multiframe_manifest.json write succeeded, and
+                // 4) mosaic file is verified intact (regular non-symlink, exact byte size).
+                if manifest_written {
+                    for (mosaic_path, inputs, expected_bytes) in pending_cleanup {
+                        let mosaic_intact = std::fs::symlink_metadata(&mosaic_path)
+                            .map(|m| {
+                                !m.file_type().is_symlink()
+                                    && m.is_file()
+                                    && m.len() == expected_bytes
+                                    && expected_bytes > 0
+                            })
+                            .unwrap_or(false);
+                        if mosaic_intact {
+                            for p in &inputs {
+                                if *p != mosaic_path {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                persist_multiframe_synthesis_events(&service, &task_id_for_job, &mut mosaic_events);
+                for event in mosaic_events {
+                    let _ = app.emit("nisar:subset-mosaic-done", event);
+                }
+            }
+            Ok(false) => {
+                for path in completed_paths {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            Err(error) => {
+                let _ = app.emit("nisar:subset-download-done", serde_json::json!({"ok": false, "task_id": task_id_for_job, "error": format!("NISAR_SUBSET_FINALIZE_FAILED: {error}")}));
+            }
+        }
+    });
+    Ok(
+        serde_json::json!({"ok": true, "queued": true, "task_id": task_id, "total_items": total_items, "dataset": "nisar_hdf5_subset"}),
+    )
+}
+
+type PreparedNisarMultiframe = (
+    std::collections::BTreeMap<String, std::path::PathBuf>,
+    Vec<(std::path::PathBuf, Vec<std::path::PathBuf>, u64)>,
+    Vec<serde_json::Value>,
+    bool,
+);
+
+struct ResolvedMultiframeRequestIds {
+    canonical_ids: Vec<String>,
+    store_id_by_canonical: std::collections::BTreeMap<String, String>,
+}
+
+/// Resolves validated canonical NISAR granule IDs separately from opaque Store
+/// `granule_id`s. Rejects query-polluted or malformed strings, never reads URL
+/// query parameters, and drops conflicting opaque-ID -> canonical-ID collisions
+/// instead of silently picking one.
+fn resolve_multiframe_request_ids(
+    requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
+) -> ResolvedMultiframeRequestIds {
+    let mut candidate_by_index: Vec<Option<String>> = Vec::with_capacity(requests.len());
+    let mut store_ids_by_canonical =
+        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for req in requests {
+        let canonical = req
+            .canonical_scene_id
+            .as_deref()
+            .and_then(insar_core::validate_canonical_nisar_id)
+            .or_else(|| insar_core::validate_canonical_nisar_id(&req.granule_id));
+        if let Some(ref cid) = canonical {
+            store_ids_by_canonical
+                .entry(cid.clone())
+                .or_default()
+                .insert(req.granule_id.clone());
+        }
+        candidate_by_index.push(canonical);
+    }
+    let mut canonical_ids = Vec::with_capacity(requests.len());
+    let mut store_id_by_canonical = std::collections::BTreeMap::<String, String>::new();
+    for (req, cid_opt) in requests.iter().zip(candidate_by_index) {
+        let Some(cid) = cid_opt else {
+            continue;
+        };
+        let owners = store_ids_by_canonical.get(&cid);
+        if owners.is_some_and(|set| set.len() == 1)
+            && store_id_by_canonical
+                .entry(cid.clone())
+                .or_insert_with(|| req.granule_id.clone())
+                == &req.granule_id
+        {
+            canonical_ids.push(cid);
+        }
+    }
+    ResolvedMultiframeRequestIds {
+        canonical_ids,
+        store_id_by_canonical,
+    }
+}
+
+fn prepare_nisar_batch_multiframe(
+    task_id: &str,
+    requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
+    completed_by_granule: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    mosaic_adjacent_frames: bool,
+    concat_adjacent_rslc_frames: bool,
+) -> PreparedNisarMultiframe {
+    if requests.is_empty() {
+        return (
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+    }
+    let resolved = resolve_multiframe_request_ids(requests);
+    let groups = insar_core::group_same_pass_adjacent_frames(&resolved.canonical_ids);
+    if groups.is_empty() {
+        return (
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+    }
+    let output_dir = &requests[0].output_dir;
+    let mut manifest_groups = Vec::with_capacity(groups.len());
+    let mut pending_cleanup: Vec<(std::path::PathBuf, Vec<std::path::PathBuf>, u64)> = Vec::new();
+    let mut mosaic_dest_by_granule =
+        std::collections::BTreeMap::<String, std::path::PathBuf>::new();
+    let mut mosaic_events: Vec<serde_json::Value> = Vec::new();
+
+    for group in groups {
+        let member_store_ids: Vec<&String> = group
+            .member_ids
+            .iter()
+            .filter_map(|cid| resolved.store_id_by_canonical.get(cid))
+            .collect();
+        if member_store_ids.len() != group.member_ids.len() {
+            continue;
+        }
+        let member_paths: Vec<Option<&std::path::PathBuf>> = member_store_ids
+            .iter()
+            .map(|store_id| completed_by_granule.get(*store_id))
+            .collect();
+        let all_completed = member_paths.iter().all(Option::is_some);
+        let mut members = Vec::with_capacity(group.member_ids.len());
+        for (idx, cid) in group.member_ids.iter().enumerate() {
+            let output_file = member_paths[idx]
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned);
+            members.push(insar_core::NisarMultiframeManifestMember {
+                granule_id: cid.clone(),
+                frame: group.frames[idx],
+                output_file,
+            });
+        }
+
+        if group.can_seamless_mosaic && mosaic_adjacent_frames {
+            if all_completed {
+                let inputs: Vec<std::path::PathBuf> = member_paths
+                    .iter()
+                    .filter_map(|p| p.map(|pb| (*pb).clone()))
+                    .collect();
+                let mosaic_req = insar_download::nisar_l2_mosaic::NisarL2MosaicRequest {
+                    input_paths: inputs.clone(),
+                    product_level: group.product_level.clone(),
+                    band: group.band.clone(),
+                    frame_numbers: group.frames.clone(),
+                    source_granule_ids: group.member_ids.clone(),
+                    aoi_bbox_wgs84: Some(requests[0].bbox_wgs84),
+                    output_dir: output_dir.clone(),
+                    output_filename: Some(group.canonical_mosaic_filename.clone()),
+                };
+                match insar_download::nisar_l2_mosaic::execute_nisar_l2_mosaic(&mosaic_req) {
+                    Ok(mosaic_res) => {
+                        for store_id in &member_store_ids {
+                            mosaic_dest_by_granule
+                                .insert((*store_id).clone(), mosaic_res.output_path.clone());
+                        }
+                        pending_cleanup.push((
+                            mosaic_res.output_path.clone(),
+                            inputs,
+                            mosaic_res.output_bytes,
+                        ));
+                        mosaic_events.push(serde_json::json!({
+                            "ok": true,
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                            "output_path": mosaic_res.output_path.to_string_lossy(),
+                            "output_filename": mosaic_res.output_filename,
+                            "output_bytes": mosaic_res.output_bytes,
+                            "frame_span": mosaic_res.frame_span_token,
+                            "primary_anchor_frame": mosaic_res.primary_anchor_frame,
+                            "anchor_selection_reason": mosaic_res.anchor_selection_reason,
+                            "gunw_phase_offsets": mosaic_res.gunw_phase_offsets,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id,
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames,
+                            frame_span_token: group.frame_span_token,
+                            pass_date: group.pass_date,
+                            status: "l2_mosaic_completed".to_owned(),
+                            mosaic_output_file: Some(mosaic_res.output_filename),
+                            diagnostic: None,
+                            members,
+                        });
+                    }
+                    Err(err) => {
+                        let diag = err.to_string();
+                        let static_code = extract_static_multiframe_code(&diag);
+                        eprintln!(
+                            "[nisar-l2-mosaic] task={task_id} group={} failed: {diag}",
+                            group.group_id
+                        );
+                        let mut ev = serde_json::json!({
+                            "ok": false,
+                            "fallback_separate": true,
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                        });
+                        if let Some(code) = static_code {
+                            ev["code"] = serde_json::Value::String(code);
+                        }
+                        mosaic_events.push(ev);
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id,
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames,
+                            frame_span_token: group.frame_span_token,
+                            pass_date: group.pass_date,
+                            status: "fallback_separate".to_owned(),
+                            mosaic_output_file: None,
+                            diagnostic: Some(diag),
+                            members,
+                        });
+                    }
+                }
+            } else {
+                mosaic_events.push(serde_json::json!({
+                    "ok": false,
+                    "mode": "l2_mosaic",
+                    "fallback_separate": true,
+                    "code": "NISAR_L2_MOSAIC_INCOMPLETE_GROUP",
+                    "task_id": task_id,
+                    "group_id": group.group_id,
+                }));
+                manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                    group_id: group.group_id,
+                    cycle: group.cycle,
+                    track: group.track,
+                    direction: group.direction,
+                    frames: group.frames,
+                    frame_span_token: group.frame_span_token,
+                    pass_date: group.pass_date,
+                    status: "fallback_separate".to_owned(),
+                    mosaic_output_file: None,
+                    diagnostic: Some("incomplete_group_frames".to_owned()),
+                    members,
+                });
+            }
+        } else if group.can_along_track_concat && concat_adjacent_rslc_frames {
+            if all_completed {
+                let inputs: Vec<std::path::PathBuf> = member_paths
+                    .iter()
+                    .filter_map(|p| p.map(|pb| (*pb).clone()))
+                    .collect();
+                let concat_req = insar_download::nisar_rslc_concat::NisarRslcConcatRequest {
+                    input_paths: inputs.clone(),
+                    product_level: group.product_level.clone(),
+                    band: group.band.clone(),
+                    frame_numbers: group.frames.clone(),
+                    source_granule_ids: group.member_ids.clone(),
+                    aoi_bbox_wgs84: Some(requests[0].bbox_wgs84),
+                    output_dir: output_dir.clone(),
+                    output_filename: Some(group.canonical_concat_filename.clone()),
+                };
+                match insar_download::nisar_rslc_concat::execute_nisar_rslc_concat(&concat_req) {
+                    Ok(concat_res) => {
+                        for store_id in &member_store_ids {
+                            mosaic_dest_by_granule
+                                .insert((*store_id).clone(), concat_res.output_path.clone());
+                        }
+                        pending_cleanup.push((
+                            concat_res.output_path.clone(),
+                            inputs,
+                            concat_res.output_bytes,
+                        ));
+                        mosaic_events.push(serde_json::json!({
+                            "ok": true,
+                            "mode": "rslc_along_track_concat",
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                            "output_path": concat_res.output_path.to_string_lossy(),
+                            "output_filename": concat_res.output_filename,
+                            "output_bytes": concat_res.output_bytes,
+                            "collision_renamed": concat_res.collision_renamed,
+                            "frame_span": concat_res.frame_span_token,
+                            "primary_anchor_frame": concat_res.primary_anchor_frame,
+                            "anchor_selection_reason": concat_res.anchor_selection_reason,
+                            "total_azimuth_lines": concat_res.total_azimuth_lines,
+                            "seam_stats": concat_res.seam_stats,
+                            "warnings": concat_res.warnings,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id,
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames,
+                            frame_span_token: group.frame_span_token,
+                            pass_date: group.pass_date,
+                            status: "rslc_concat_completed".to_owned(),
+                            mosaic_output_file: Some(concat_res.output_filename),
+                            diagnostic: if concat_res.warnings.is_empty() {
+                                None
+                            } else {
+                                Some(concat_res.warnings.join("; "))
+                            },
+                            members,
+                        });
+                    }
+                    Err(err) => {
+                        let diag = err.to_string();
+                        let static_code = extract_static_multiframe_code(&diag);
+                        eprintln!(
+                            "[nisar-rslc-concat] task={task_id} group={} failed: {diag}",
+                            group.group_id
+                        );
+                        let mut ev = serde_json::json!({
+                            "ok": false,
+                            "mode": "rslc_along_track_concat",
+                            "fallback_separate": true,
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                        });
+                        if let Some(code) = static_code {
+                            ev["code"] = serde_json::Value::String(code);
+                        }
+                        mosaic_events.push(ev);
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id,
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames,
+                            frame_span_token: group.frame_span_token,
+                            pass_date: group.pass_date,
+                            status: "fallback_separate".to_owned(),
+                            mosaic_output_file: None,
+                            diagnostic: Some(diag),
+                            members,
+                        });
+                    }
+                }
+            } else {
+                mosaic_events.push(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "fallback_separate": true,
+                    "code": "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
+                    "task_id": task_id,
+                    "group_id": group.group_id,
+                }));
+                manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                    group_id: group.group_id,
+                    cycle: group.cycle,
+                    track: group.track,
+                    direction: group.direction,
+                    frames: group.frames,
+                    frame_span_token: group.frame_span_token,
+                    pass_date: group.pass_date,
+                    status: "fallback_separate".to_owned(),
+                    mosaic_output_file: None,
+                    diagnostic: Some("incomplete_group_frames".to_owned()),
+                    members,
+                });
+            }
+        } else {
+            manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                group_id: group.group_id,
+                cycle: group.cycle,
+                track: group.track,
+                direction: group.direction,
+                frames: group.frames,
+                frame_span_token: group.frame_span_token,
+                pass_date: group.pass_date,
+                status: "pass_grouped_separate".to_owned(),
+                mosaic_output_file: None,
+                diagnostic: None,
+                members,
+            });
+        }
+    }
+
+    let first = &requests[0];
+    let product_class = insar_core::NisarProductClass::from_level(&first.product_level)
+        .unwrap_or(insar_core::NisarProductClass::L2);
+    let manifest = insar_core::NisarMultiframeManifest {
+        schema_version: insar_core::NisarMultiframeManifest::SCHEMA_VERSION,
+        product_level: first.product_level.clone(),
+        band: first.band.clone(),
+        product_class,
+        bbox_wgs84: first.bbox_wgs84,
+        groups: manifest_groups,
+    };
+    let manifest_written =
+        match insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest) {
+            Ok(_) => true,
+            Err(err) => {
+                let diag = format!("NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED: {err}");
+                eprintln!("[nisar-multiframe] task={task_id} {diag}");
+                mosaic_events.push(serde_json::json!({
+                    "ok": true,
+                    "warning_kind": "manifest_write_failed",
+                    "manifest_written": false,
+                    "code": "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED",
+                    "task_id": task_id,
+                }));
+                false
+            }
+        };
+    (
+        mosaic_dest_by_granule,
+        pending_cleanup,
+        mosaic_events,
+        manifest_written,
+    )
+}
+
+/// Writes `multiframe_manifest.json` (collision-safe) for pass-grouped L1 RSLC tasks
+/// using ACTUAL completed writer output paths (never predicting `*_SUBSET.h5` filenames).
+pub fn write_nisar_multiframe_manifest_from_completed_outputs(
+    output_dir: &std::path::Path,
+    product_level: &str,
+    band: &str,
+    bbox_wgs84: [f64; 4],
+    granule_ids: &[String],
+    completed_outputs: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> Result<serde_json::Value, String> {
+    let groups = insar_core::group_same_pass_adjacent_frames(granule_ids);
+    if groups.is_empty() {
+        return Ok(serde_json::json!({ "ok": true, "written": false, "group_count": 0 }));
+    }
+    let resolve_actual_filename = |gid: &str| -> Option<String> {
+        let lookup = completed_outputs.get(gid).or_else(|| {
+            let trimmed = gid
+                .strip_suffix(".h5")
+                .or_else(|| gid.strip_suffix(".hdf5"))
+                .unwrap_or(gid);
+            completed_outputs.get(trimmed)
+        })?;
+        lookup
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let mut completed_count = 0usize;
+    let manifest_groups = groups
+        .into_iter()
+        .map(|g| {
+            let members = g
+                .member_ids
+                .iter()
+                .zip(g.frames.iter())
+                .map(|(gid, frame)| {
+                    let output_file = resolve_actual_filename(gid);
+                    if output_file.is_some() {
+                        completed_count += 1;
+                    }
+                    insar_core::NisarMultiframeManifestMember {
+                        granule_id: gid.clone(),
+                        frame: *frame,
+                        output_file,
+                    }
+                })
+                .collect();
+            insar_core::NisarMultiframeManifestGroup {
+                group_id: g.group_id,
+                cycle: g.cycle,
+                track: g.track,
+                direction: g.direction,
+                frames: g.frames,
+                frame_span_token: g.frame_span_token,
+                pass_date: g.pass_date,
+                status: "pass_grouped_separate".to_owned(),
+                mosaic_output_file: None,
+                diagnostic: None,
+                members,
+            }
+        })
+        .collect::<Vec<_>>();
+    let group_count = manifest_groups.len();
+    if completed_count == 0 {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "written": false,
+            "group_count": group_count,
+            "reason": "awaiting_completed_outputs",
+        }));
+    }
+    let product_class = insar_core::NisarProductClass::from_level(product_level)
+        .unwrap_or(insar_core::NisarProductClass::L1);
+    let manifest = insar_core::NisarMultiframeManifest {
+        schema_version: insar_core::NisarMultiframeManifest::SCHEMA_VERSION,
+        product_level: product_level.to_owned(),
+        band: band.to_owned(),
+        product_class,
+        bbox_wgs84,
+        groups: manifest_groups,
+    };
+    let path = insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "written": true,
+        "group_count": group_count,
+        "completed_count": completed_count,
+        "path": path.to_string_lossy(),
+    }))
+}
+
+/// Concatenates completed same-pass adjacent NISAR L1 `RSLC` subset HDF5 files along track.
+pub fn concat_nisar_rslc_subsets(
+    input_paths: Vec<std::path::PathBuf>,
+    band: String,
+    frame_numbers: Vec<u32>,
+    source_granule_ids: Vec<String>,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    output_dir: std::path::PathBuf,
+    output_filename: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let req = insar_download::nisar_rslc_concat::NisarRslcConcatRequest {
+        input_paths,
+        product_level: "RSLC".to_owned(),
+        band,
+        frame_numbers,
+        source_granule_ids,
+        aoi_bbox_wgs84,
+        output_dir,
+        output_filename,
+    };
+    let res = insar_download::nisar_rslc_concat::execute_nisar_rslc_concat(&req)
+        .map_err(|err| err.to_string())?;
+    serde_json::to_value(res).map_err(|err| format!("serialize rslc concat result: {err}"))
+}
+
+fn update_bbox_from_coords(value: &serde_json::Value, bounds: &mut Option<[f64; 4]>) {
+    let Some(arr) = value.as_array() else {
+        return;
+    };
+    if arr.len() >= 2 {
+        if let (Some(lon), Some(lat)) = (arr[0].as_f64(), arr[1].as_f64()) {
+            if lon.is_finite() && lat.is_finite() {
+                match bounds {
+                    Some(b) => {
+                        b[0] = b[0].min(lon);
+                        b[1] = b[1].min(lat);
+                        b[2] = b[2].max(lon);
+                        b[3] = b[3].max(lat);
+                    }
+                    None => *bounds = Some([lon, lat, lon, lat]),
+                }
+                return;
+            }
+        }
+    }
+    for elem in arr {
+        update_bbox_from_coords(elem, bounds);
+    }
+}
+
+/// Extract a finite WGS84 `[west, south, east, north]` bounding box from a GeoJSON object.
+pub fn extract_geojson_bbox_wgs84(
+    geojson: &serde_json::Map<String, serde_json::Value>,
+) -> Option<[f64; 4]> {
+    if let Some(bbox) = geojson.get("bbox").and_then(serde_json::Value::as_array) {
+        if bbox.len() >= 4 {
+            let vals = [
+                bbox[0].as_f64(),
+                bbox[1].as_f64(),
+                bbox[2].as_f64(),
+                bbox[3].as_f64(),
+            ];
+            if let [Some(w), Some(s), Some(e), Some(n)] = vals {
+                if w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite() {
+                    return Some([w, s, e, n]);
+                }
+            }
+        }
+    }
+    let mut bounds: Option<[f64; 4]> = None;
+    if let Some(coords) = geojson.get("coordinates") {
+        update_bbox_from_coords(coords, &mut bounds);
+    }
+    if let Some(geom) = geojson
+        .get("geometry")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(b) = extract_geojson_bbox_wgs84(geom) {
+            return Some(b);
+        }
+    }
+    if let Some(features) = geojson
+        .get("features")
+        .and_then(serde_json::Value::as_array)
+    {
+        for feat in features {
+            if let Some(obj) = feat.as_object() {
+                if let Some(b) = extract_geojson_bbox_wgs84(obj) {
+                    match &mut bounds {
+                        Some(acc) => {
+                            acc[0] = acc[0].min(b[0]);
+                            acc[1] = acc[1].min(b[1]);
+                            acc[2] = acc[2].max(b[2]);
+                            acc[3] = acc[3].max(b[3]);
+                        }
+                        None => bounds = Some(b),
+                    }
+                }
+            }
+        }
+    }
+    bounds
+}
+
+/// Resolve the canonical NISAR granule identifier for a persisted V2 task item.
+/// Prefers explicit metadata (`granule_id`, `provider_product_id`,
+/// `asset_access.reference.provider_product_id`, `display_name`) before falling
+/// back to the output filename stem (stripping `_SUBSET.h5` or `_SUBSET-<hash>.h5`)
+/// so collision-suffixed filenames and composite `provider_product_key` item IDs
+/// still group accurately into same-pass adjacent frame chains.
+pub fn resolve_nisar_granule_id_for_task_item(entry: &insar_core::StoreTaskPageItem) -> String {
+    let mut candidates: Vec<&str> = Vec::with_capacity(5);
+    if let Some(gid) = entry
+        .item
+        .metadata
+        .get("granule_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(gid);
+    }
+    if let Some(ppid) = entry
+        .item
+        .metadata
+        .get("provider_product_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(ppid);
+    }
+    if let Some(ppid) = entry
+        .item
+        .asset_access
+        .as_ref()
+        .map(|a| a.reference.provider_product_id.trim())
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(ppid);
+    }
+    let display = entry.item.display_name.trim();
+    if !display.is_empty() {
+        candidates.push(display);
+    }
+    let filename_stem = entry
+        .destination
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|s| {
+            s.strip_suffix("_SUBSET.h5").or_else(|| {
+                let without_ext = s.strip_suffix(".h5")?;
+                let (stem, suffix) = without_ext.rsplit_once("_SUBSET-")?;
+                if !stem.is_empty() && !suffix.is_empty() {
+                    Some(stem)
+                } else {
+                    None
+                }
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(stem) = filename_stem {
+        candidates.push(stem);
+    }
+    if let Some(parsed) = candidates
+        .iter()
+        .copied()
+        .find(|cand| insar_core::parse_nisar_granule_tokens(cand).is_some())
+    {
+        return parsed.to_owned();
+    }
+    candidates
+        .first()
+        .map(|&s| s.to_owned())
+        .unwrap_or_else(|| entry.item.item_id.clone())
+}
+
+/// Explicit outcome of writing `multiframe_manifest.json` after V2 L1 RSLC
+/// post-download finalization so callers never confuse "no adjacent groups"
+/// with a manifest I/O failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RslcManifestOutcome {
+    NoGroups,
+    Written,
+    WriteFailed(String),
+}
+
+/// Post-download finalizer for V2 Store-backed L1 RSLC subset tasks.
+///
+/// Reads completed task items from Store, groups same-pass adjacent frames, runs
+/// `execute_nisar_rslc_concat`, durably updates completed Store item destinations
+/// to the concatenated `*_CONCAT_SUBSET.h5` path BEFORE writing the post-execution
+/// `multiframe_manifest.json` and cleaning up temporary constituent `_SUBSET.h5` files.
+/// On incompatibility or failure, preserves all constituent files and records
+/// `fallback_separate` in the manifest.
+pub fn finalize_nisar_rslc_concat_for_v2_task(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    output_dir: &std::path::Path,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: &str,
+) -> Result<(Vec<serde_json::Value>, RslcManifestOutcome), String> {
+    let (_status, expected_revision) = service
+        .task_lifecycle_status_and_revision(task_id)
+        .map_err(|err| format!("load task status: {err}"))?
+        .ok_or_else(|| format!("task {task_id} not found"))?;
+    let mut completed_by_granule = std::collections::BTreeMap::<String, std::path::PathBuf>::new();
+    let mut item_id_by_granule = std::collections::BTreeMap::<String, String>::new();
+    let mut all_granule_ids = Vec::<String>::new();
+    let mut page_index = 0u64;
+    loop {
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: task_id.to_owned(),
+                expected_revision,
+                page_index,
+                page_size: 200,
+            })
+            .map_err(|err| format!("load task page {page_index}: {err}"))?;
+        if page.items.is_empty() {
+            break;
+        }
+        for entry in page.items {
+            let gid = resolve_nisar_granule_id_for_task_item(&entry);
+            item_id_by_granule.insert(gid.clone(), entry.item.item_id);
+            all_granule_ids.push(gid.clone());
+            if entry.status == insar_core::DownloadItemStatus::Completed {
+                if let Some(dest) = entry.destination {
+                    completed_by_granule.insert(gid, dest);
+                }
+            }
+        }
+        let fetched = (page_index + 1).saturating_mul(200);
+        if fetched >= page.total_count {
+            break;
+        }
+        page_index = page_index.saturating_add(1);
+    }
+
+    let groups = insar_core::group_same_pass_adjacent_frames(&all_granule_ids);
+    if groups.is_empty() {
+        return Ok((Vec::new(), RslcManifestOutcome::NoGroups));
+    }
+
+    let mut manifest_groups = Vec::with_capacity(groups.len());
+    let mut events = Vec::new();
+    let mut pending_cleanup: Vec<(std::path::PathBuf, Vec<std::path::PathBuf>, u64)> = Vec::new();
+
+    for group in &groups {
+        let member_paths: Vec<Option<&std::path::PathBuf>> = group
+            .member_ids
+            .iter()
+            .map(|gid| completed_by_granule.get(gid))
+            .collect();
+        let all_completed = member_paths.iter().all(Option::is_some);
+        let members: Vec<insar_core::NisarMultiframeManifestMember> = group
+            .member_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, gid)| insar_core::NisarMultiframeManifestMember {
+                granule_id: gid.clone(),
+                frame: group.frames[idx],
+                output_file: member_paths[idx]
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned),
+            })
+            .collect();
+
+        if !group.can_along_track_concat {
+            manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                group_id: group.group_id.clone(),
+                cycle: group.cycle,
+                track: group.track,
+                direction: group.direction,
+                frames: group.frames.clone(),
+                frame_span_token: group.frame_span_token.clone(),
+                pass_date: group.pass_date.clone(),
+                status: "pass_grouped_separate".to_owned(),
+                mosaic_output_file: None,
+                diagnostic: None,
+                members,
+            });
+            continue;
+        }
+
+        if !all_completed {
+            events.push(serde_json::json!({
+                "ok": false,
+                "mode": "rslc_along_track_concat",
+                "fallback_separate": true,
+                "code": "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
+                "task_id": task_id,
+                "group_id": group.group_id,
+            }));
+            manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                group_id: group.group_id.clone(),
+                cycle: group.cycle,
+                track: group.track,
+                direction: group.direction,
+                frames: group.frames.clone(),
+                frame_span_token: group.frame_span_token.clone(),
+                pass_date: group.pass_date.clone(),
+                status: "fallback_separate".to_owned(),
+                mosaic_output_file: None,
+                diagnostic: Some("incomplete_group_frames".to_owned()),
+                members,
+            });
+            continue;
+        }
+
+        let inputs: Vec<std::path::PathBuf> = member_paths
+            .iter()
+            .filter_map(|p| p.map(|pb| (*pb).clone()))
+            .collect();
+        let concat_req = insar_download::nisar_rslc_concat::NisarRslcConcatRequest {
+            input_paths: inputs.clone(),
+            product_level: group.product_level.clone(),
+            band: group.band.clone(),
+            frame_numbers: group.frames.clone(),
+            source_granule_ids: group.member_ids.clone(),
+            aoi_bbox_wgs84,
+            output_dir: output_dir.to_path_buf(),
+            output_filename: Some(group.canonical_concat_filename.clone()),
+        };
+        match insar_download::nisar_rslc_concat::execute_nisar_rslc_concat(&concat_req) {
+            Ok(concat_res) => {
+                let updates: Vec<(String, std::path::PathBuf)> = group
+                    .member_ids
+                    .iter()
+                    .filter_map(|gid| {
+                        item_id_by_granule
+                            .get(gid)
+                            .map(|item_id| (item_id.clone(), concat_res.output_path.clone()))
+                    })
+                    .collect();
+                let store_update_result = if updates.len() != group.member_ids.len() {
+                    Err(format!(
+                        "STORE_DESTINATION_UPDATE_FAILED: missing item_id mapping ({}/{})",
+                        updates.len(),
+                        group.member_ids.len()
+                    ))
+                } else {
+                    match service.update_completed_task_item_destinations(task_id, &updates) {
+                        Ok(count) if count == updates.len() => Ok(()),
+                        Ok(count) => Err(format!(
+                            "STORE_DESTINATION_UPDATE_FAILED: updated {count}/{} completed rows",
+                            updates.len()
+                        )),
+                        Err(err) => Err(format!("STORE_DESTINATION_UPDATE_FAILED: {err}")),
+                    }
+                };
+                match store_update_result {
+                    Ok(()) => {
+                        pending_cleanup.push((
+                            concat_res.output_path.clone(),
+                            inputs,
+                            concat_res.output_bytes,
+                        ));
+                        events.push(serde_json::json!({
+                            "ok": true,
+                            "mode": "rslc_along_track_concat",
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                            "output_path": concat_res.output_path.to_string_lossy(),
+                            "output_filename": concat_res.output_filename,
+                            "output_bytes": concat_res.output_bytes,
+                            "collision_renamed": concat_res.collision_renamed,
+                            "store_updated": true,
+                            "frame_span": concat_res.frame_span_token,
+                            "primary_anchor_frame": concat_res.primary_anchor_frame,
+                            "anchor_selection_reason": concat_res.anchor_selection_reason,
+                            "total_azimuth_lines": concat_res.total_azimuth_lines,
+                            "seam_stats": concat_res.seam_stats,
+                            "warnings": concat_res.warnings,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id.clone(),
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames.clone(),
+                            frame_span_token: group.frame_span_token.clone(),
+                            pass_date: group.pass_date.clone(),
+                            status: "rslc_concat_completed".to_owned(),
+                            mosaic_output_file: Some(concat_res.output_filename),
+                            diagnostic: if concat_res.warnings.is_empty() {
+                                None
+                            } else {
+                                Some(concat_res.warnings.join("; "))
+                            },
+                            members,
+                        });
+                    }
+                    Err(diag) => {
+                        // NEVER report concat success or delete constituent temporary files
+                        // if durable Store destination persistence failed!
+                        eprintln!("[nisar-rslc-concat] task={task_id} group={} store update failed: {diag}", group.group_id);
+                        events.push(serde_json::json!({
+                            "ok": false,
+                            "mode": "rslc_along_track_concat",
+                            "fallback_separate": true,
+                            "store_updated": false,
+                            "code": "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED",
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id.clone(),
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames.clone(),
+                            frame_span_token: group.frame_span_token.clone(),
+                            pass_date: group.pass_date.clone(),
+                            status: "fallback_separate".to_owned(),
+                            mosaic_output_file: None,
+                            diagnostic: Some(diag),
+                            members,
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                let diag = err.to_string();
+                let static_code = extract_static_multiframe_code(&diag);
+                eprintln!(
+                    "[nisar-rslc-concat] task={task_id} group={} failed: {diag}",
+                    group.group_id
+                );
+                let mut ev = serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "fallback_separate": true,
+                    "task_id": task_id,
+                    "group_id": group.group_id,
+                });
+                if let Some(code) = static_code {
+                    ev["code"] = serde_json::Value::String(code);
+                }
+                events.push(ev);
+                manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                    group_id: group.group_id.clone(),
+                    cycle: group.cycle,
+                    track: group.track,
+                    direction: group.direction,
+                    frames: group.frames.clone(),
+                    frame_span_token: group.frame_span_token.clone(),
+                    pass_date: group.pass_date.clone(),
+                    status: "fallback_separate".to_owned(),
+                    mosaic_output_file: None,
+                    diagnostic: Some(diag),
+                    members,
+                });
+            }
+        }
+    }
+
+    let manifest = insar_core::NisarMultiframeManifest {
+        schema_version: insar_core::NisarMultiframeManifest::SCHEMA_VERSION,
+        product_level: "RSLC".to_owned(),
+        band: band_hint.to_owned(),
+        product_class: insar_core::NisarProductClass::L1,
+        bbox_wgs84: aoi_bbox_wgs84.unwrap_or([0.0, 0.0, 0.0, 0.0]),
+        groups: manifest_groups,
+    };
+    let manifest_outcome =
+        match insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest) {
+            Ok(_) => RslcManifestOutcome::Written,
+            Err(err) => {
+                let diag = format!("NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED: {err}");
+                eprintln!("[nisar-rslc-concat] task={task_id} {diag}");
+                // Distinct non-contradictory manifest warning: concat + Store state
+                // remain truthful; we simply skip deleting temporary constituent files.
+                events.push(serde_json::json!({
+                    "ok": true,
+                    "mode": "rslc_along_track_concat",
+                    "warning_kind": "manifest_write_failed",
+                    "manifest_written": false,
+                    "task_id": task_id,
+                    "warning": diag,
+                }));
+                RslcManifestOutcome::WriteFailed(diag)
+            }
+        };
+    // ONLY delete temporary constituent `_SUBSET.h5` files AFTER:
+    // 1) deep-verified concat succeeded,
+    // 2) durable Store destination update succeeded,
+    // 3) durable multiframe_manifest.json write succeeded, and
+    // 4) concat output file is verified intact (regular non-symlink, exact byte size).
+    if manifest_outcome == RslcManifestOutcome::Written {
+        for (concat_path, inputs, expected_bytes) in pending_cleanup {
+            let intact = std::fs::symlink_metadata(&concat_path)
+                .map(|m| {
+                    !m.file_type().is_symlink()
+                        && m.is_file()
+                        && m.len() == expected_bytes
+                        && expected_bytes > 0
+                })
+                .unwrap_or(false);
+            if intact {
+                for p in &inputs {
+                    if *p != concat_path {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+        }
+    }
+    Ok((events, manifest_outcome))
+}
+
+static ACTIVE_RSLC_CONCAT_WATCHERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, String), bool>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Claim the active watcher slot for `(service_key, task_id)`.
+///
+/// Returns `true` when the caller owns a fresh slot and must start the watcher loop.
+/// Returns `false` when a watcher is already active for the same task on the same
+/// service, setting `rearm_requested = true` so the active watcher re-polls instead
+/// of exiting after finalizing a prior `Failed` state (zero duplicates, zero missed retries).
+fn try_claim_or_request_rslc_concat_watcher(service_key: usize, task_id: &str) -> bool {
+    let mut map = ACTIVE_RSLC_CONCAT_WATCHERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (service_key, task_id.to_owned());
+    if let Some(rearm_requested) = map.get_mut(&key) {
+        *rearm_requested = true;
+        false
+    } else {
+        map.insert(key, false);
+        true
+    }
+}
+
+/// If a retry requested re-arming while this watcher was finalizing a terminal state,
+/// clear the flag and return `true` so the watcher continues polling. Otherwise release
+/// the slot and return `false`.
+fn consume_rslc_concat_rearm_or_release(service_key: usize, task_id: &str) -> bool {
+    let mut map = ACTIVE_RSLC_CONCAT_WATCHERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (service_key, task_id.to_owned());
+    if let Some(rearm_requested) = map.get_mut(&key) {
+        if *rearm_requested {
+            *rearm_requested = false;
+            return true;
+        }
+    }
+    map.remove(&key);
+    false
+}
+
+struct ActiveRslcConcatWatcherGuard {
+    service_key: usize,
+    task_id: String,
+    disarmed: bool,
+}
+
+impl ActiveRslcConcatWatcherGuard {
+    fn new(service_key: usize, task_id: String) -> Self {
+        Self {
+            service_key,
+            task_id,
+            disarmed: false,
+        }
+    }
+
+    fn consume_rearm_or_disarm(&mut self) -> bool {
+        if consume_rslc_concat_rearm_or_release(self.service_key, &self.task_id) {
+            true
+        } else {
+            self.disarmed = true;
+            false
+        }
+    }
+}
+
+impl Drop for ActiveRslcConcatWatcherGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut map = ACTIVE_RSLC_CONCAT_WATCHERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&(self.service_key, self.task_id.clone()));
+        }
+    }
+}
+
+/// Poll a V2 Store-backed L1 RSLC subset task until it reaches a terminal state
+/// (`Completed`, `Failed`, `Cancelled`, `Interrupted`, or removed), keeping the
+/// watcher alive across `Paused` intervals so resumed tasks still concatenate.
+pub fn watch_v2_rslc_concat_until_terminal<F>(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    output_dir: &std::path::Path,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: &str,
+    poll_interval: std::time::Duration,
+    mut emit_event: F,
+) where
+    F: FnMut(serde_json::Value),
+{
+    watch_v2_rslc_concat_loop(
+        service,
+        task_id,
+        output_dir,
+        aoi_bbox_wgs84,
+        band_hint,
+        poll_interval,
+        None,
+        &mut emit_event,
+    );
+}
+
+fn is_allowlisted_multiframe_code(code: &str) -> bool {
+    matches!(
+        code,
+        "NISAR_RSLC_CONCAT_INSUFFICIENT_INPUTS"
+            | "NISAR_RSLC_CONCAT_UNSUPPORTED_LEVEL"
+            | "NISAR_RSLC_CONCAT_MIXED_BAND_OR_LEVEL"
+            | "NISAR_RSLC_CONCAT_PASS_MISMATCH"
+            | "NISAR_RSLC_CONCAT_NON_CONTIGUOUS_FRAMES"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_EPOCH"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_SPACING"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_PHASE"
+            | "NISAR_RSLC_CONCAT_AZIMUTH_GAP"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_RANGE_GRID"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_SCHEMA"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_ORBIT"
+            | "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE"
+            | "NISAR_RSLC_CONCAT_GRID_TOO_LARGE"
+            | "NISAR_RSLC_CONCAT_UNSAFE_PATH"
+            | "NISAR_RSLC_CONCAT_VERIFY_FAILED"
+            | "NISAR_RSLC_CONCAT_IO"
+            | "NISAR_RSLC_CONCAT_GRID_MISMATCH"
+            | "NISAR_RSLC_CONCAT_PHASE_MISMATCH"
+            | "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP"
+            | "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED"
+            | "NISAR_RSLC_CONCAT_FINALIZE_FAILED"
+            | "NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED"
+            | "NISAR_MOSAIC_INSUFFICIENT_INPUTS"
+            | "NISAR_MOSAIC_UNSUPPORTED_LEVEL"
+            | "NISAR_MOSAIC_MIXED_BAND_OR_LEVEL"
+            | "NISAR_MOSAIC_INCOMPATIBLE_CRS"
+            | "NISAR_MOSAIC_INCOMPATIBLE_SPACING"
+            | "NISAR_MOSAIC_INCOMPATIBLE_GRID_PHASE"
+            | "NISAR_MOSAIC_INVALID_AXIS"
+            | "NISAR_MOSAIC_GRID_TOO_LARGE"
+            | "NISAR_MOSAIC_UNSUPPORTED_DTYPE"
+            | "NISAR_MOSAIC_INSUFFICIENT_GUNW_TIE_POINTS"
+            | "NISAR_MOSAIC_MISSING_GUNW_QUALITY_LAYER"
+            | "NISAR_MOSAIC_DISCONNECTED_FRAME"
+            | "NISAR_MOSAIC_INCONSISTENT_RASTER_SCHEMA"
+            | "NISAR_MOSAIC_NO_COMMON_GRIDS"
+            | "NISAR_MOSAIC_UNSAFE_PATH"
+            | "NISAR_MOSAIC_IO_FAILED"
+            | "NISAR_L2_MOSAIC_GRID_MISMATCH"
+            | "NISAR_L2_MOSAIC_CROSS_UTM"
+            | "NISAR_L2_MOSAIC_INCOMPATIBLE_GRID"
+            | "NISAR_L2_MOSAIC_LOW_OVERLAP_COHERENCE"
+            | "NISAR_L2_MOSAIC_INCOMPATIBLE_SCHEMA"
+            | "NISAR_L2_MOSAIC_IO"
+            | "NISAR_L2_MOSAIC_VERIFY_FAILED"
+            | "NISAR_L2_MOSAIC_INCOMPLETE_GROUP"
+            | "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED"
+            | "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED"
+    )
+}
+
+/// Extracts ONLY a fixed allowlisted static diagnostic code, never forwarding arbitrary text,
+/// file paths, or tokens.
+fn extract_static_multiframe_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("STORE_DESTINATION_UPDATE_FAILED") {
+        return Some("NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED".to_owned());
+    }
+    if trimmed == "incomplete_group_frames" {
+        return Some("NISAR_RSLC_CONCAT_INCOMPLETE_GROUP".to_owned());
+    }
+    let candidate = trimmed
+        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .find(|tok| is_allowlisted_multiframe_code(tok))?;
+    Some(candidate.to_owned())
+}
+
+/// Persists strictly sanitized multiframe synthesis outcome events (`fallback_separate` or
+/// completed) to the Store's `task_events` table, strips raw error strings from emitted live
+/// events, and logs Store persistence failures explicitly.
+fn persist_multiframe_synthesis_events(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    events: &mut [serde_json::Value],
+) {
+    for ev in events.iter_mut() {
+        let Some(obj) = ev.as_object_mut() else {
+            continue;
+        };
+        let is_fallback = obj
+            .get("fallback_separate")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let is_ok = obj.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+        let is_manifest_warn = obj.get("warning_kind").and_then(serde_json::Value::as_str)
+            == Some("manifest_write_failed");
+        if is_manifest_warn {
+            // Do not forward raw filesystem/error paths in live frontend events,
+            // and never persist a manifest write warning as a group-less fallback_separate.
+            let warn_code = obj
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .and_then(extract_static_multiframe_code)
+                .unwrap_or_else(|| "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED".to_owned());
+            obj.remove("warning");
+            obj.remove("error");
+            obj.remove("fallback_separate");
+            obj.insert("code".to_owned(), serde_json::Value::String(warn_code));
+            continue;
+        }
+        let raw_mode = obj
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("l2_mosaic");
+        let mode = if raw_mode.contains("rslc") || raw_mode.contains("concat") {
+            "rslc_along_track_concat"
+        } else {
+            "l2_mosaic"
+        };
+        let group_id = obj
+            .get("group_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|gid| !gid.is_empty())
+            .map(ToOwned::to_owned);
+        if is_fallback {
+            let static_code = obj
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .and_then(extract_static_multiframe_code)
+                .or_else(|| {
+                    obj.get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(extract_static_multiframe_code)
+                });
+            // Strip any raw diagnostic/error string before emitting to the frontend.
+            obj.remove("error");
+            obj.remove("warning");
+            if let Some(ref code) = static_code {
+                obj.insert("code".to_owned(), serde_json::Value::String(code.clone()));
+            } else {
+                obj.remove("code");
+            }
+            if let Err(err) = service.record_multiframe_synthesis_event(
+                task_id,
+                mode,
+                "fallback_separate",
+                group_id.as_deref(),
+                static_code.as_deref(),
+            ) {
+                eprintln!(
+                    "[nisar-multiframe] task={task_id} failed to persist fallback event: {err}"
+                );
+            }
+        } else if is_ok {
+            let status = if mode == "rslc_along_track_concat" {
+                "rslc_concat_completed"
+            } else {
+                "l2_mosaic_completed"
+            };
+            if let Err(err) = service.record_multiframe_synthesis_event(
+                task_id,
+                mode,
+                status,
+                group_id.as_deref(),
+                None,
+            ) {
+                eprintln!(
+                    "[nisar-multiframe] task={task_id} failed to persist completion event: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watch_v2_rslc_concat_loop<F>(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    output_dir: &std::path::Path,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: &str,
+    poll_interval: std::time::Duration,
+    mut watcher_guard: Option<&mut ActiveRslcConcatWatcherGuard>,
+    emit_event: &mut F,
+) where
+    F: FnMut(serde_json::Value),
+{
+    loop {
+        match service.task_lifecycle_status_and_revision(task_id) {
+            Ok(Some((insar_core::TaskLifecycleStatus::Completed, _)))
+            | Ok(Some((insar_core::TaskLifecycleStatus::Failed, _))) => {
+                match finalize_nisar_rslc_concat_for_v2_task(
+                    service,
+                    task_id,
+                    output_dir,
+                    aoi_bbox_wgs84,
+                    band_hint,
+                ) {
+                    Ok((mut events, manifest_outcome)) => {
+                        persist_multiframe_synthesis_events(service, task_id, &mut events);
+                        let already_reported = events.iter().any(|ev| {
+                            ev.get("warning_kind").and_then(serde_json::Value::as_str)
+                                == Some("manifest_write_failed")
+                        });
+                        for event in events {
+                            emit_event(event);
+                        }
+                        if let RslcManifestOutcome::WriteFailed(diag) = manifest_outcome {
+                            if !already_reported {
+                                eprintln!("[nisar-rslc-concat] task={task_id} {diag}");
+                                emit_event(serde_json::json!({
+                                    "ok": true,
+                                    "mode": "rslc_along_track_concat",
+                                    "warning_kind": "manifest_write_failed",
+                                    "manifest_written": false,
+                                    "task_id": task_id,
+                                    "warning": diag,
+                                }));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[nisar-rslc-concat] task={task_id} finalize failed: {err}");
+                        let mut fallback_events = vec![serde_json::json!({
+                            "ok": false,
+                            "mode": "rslc_along_track_concat",
+                            "fallback_separate": true,
+                            "code": "NISAR_RSLC_CONCAT_FINALIZE_FAILED",
+                            "task_id": task_id,
+                        })];
+                        persist_multiframe_synthesis_events(service, task_id, &mut fallback_events);
+                        for ev in fallback_events {
+                            emit_event(ev);
+                        }
+                    }
+                }
+                if watcher_guard
+                    .as_deref_mut()
+                    .is_some_and(ActiveRslcConcatWatcherGuard::consume_rearm_or_disarm)
+                {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
+                break;
+            }
+            Ok(Some((insar_core::TaskLifecycleStatus::Cancelled, _))) => {
+                emit_event(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "cancelled": true,
+                    "status": "cancelled",
+                    "task_id": task_id,
+                    "diagnostic": "task_cancelled_before_rslc_concat",
+                }));
+                if watcher_guard
+                    .as_deref_mut()
+                    .is_some_and(ActiveRslcConcatWatcherGuard::consume_rearm_or_disarm)
+                {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
+                break;
+            }
+            Ok(Some((insar_core::TaskLifecycleStatus::Interrupted, _))) => {
+                emit_event(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "status": "interrupted",
+                    "task_id": task_id,
+                    "diagnostic": "task_interrupted_before_rslc_concat",
+                }));
+                if watcher_guard
+                    .as_deref_mut()
+                    .is_some_and(ActiveRslcConcatWatcherGuard::consume_rearm_or_disarm)
+                {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
+                break;
+            }
+            Ok(None) => {
+                emit_event(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "status": "missing",
+                    "task_id": task_id,
+                    "diagnostic": "task_not_found_before_rslc_concat",
+                }));
+                break;
+            }
+            Err(err) => {
+                emit_event(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "status": "error",
+                    "task_id": task_id,
+                    "diagnostic": format!("task_status_poll_failed: {err}"),
+                }));
+                break;
+            }
+            // Keep watching paused tasks: users can resume them later and complete.
+            Ok(Some((insar_core::TaskLifecycleStatus::Paused, _)))
+            | Ok(Some((insar_core::TaskLifecycleStatus::Queued, _)))
+            | Ok(Some((insar_core::TaskLifecycleStatus::Running, _))) => {}
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
+/// Spawn a deduplicated non-blocking watcher with a custom event sink.
+/// Returns `true` if a new watcher thread was spawned, or `false` if an existing
+/// active watcher for the same `(service, task_id)` was flagged to re-poll.
+pub fn spawn_nisar_rslc_concat_watcher_with_emitter<F>(
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: String,
+    output_dir: std::path::PathBuf,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: String,
+    poll_interval: std::time::Duration,
+    mut emit_event: F,
+) -> bool
+where
+    F: FnMut(serde_json::Value) + Send + 'static,
+{
+    let service_key = std::sync::Arc::as_ptr(&service) as usize;
+    if !try_claim_or_request_rslc_concat_watcher(service_key, &task_id) {
+        return false;
+    }
+    let mut guard = ActiveRslcConcatWatcherGuard::new(service_key, task_id.clone());
+    std::thread::spawn(move || {
+        watch_v2_rslc_concat_loop(
+            &service,
+            &task_id,
+            &output_dir,
+            aoi_bbox_wgs84,
+            &band_hint,
+            poll_interval,
+            Some(&mut guard),
+            &mut emit_event,
+        );
+    });
+    true
+}
+
+/// Spawn a non-blocking, deduplicated watcher that waits for a V2 Store-backed L1 RSLC
+/// subset task to settle, then runs `finalize_nisar_rslc_concat_for_v2_task` and emits events.
+pub fn spawn_nisar_rslc_concat_after_v2_task(
+    app: tauri::AppHandle,
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: String,
+    output_dir: std::path::PathBuf,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: String,
+) {
+    use tauri::Emitter;
+    let service_key = std::sync::Arc::as_ptr(&service) as usize;
+    if !try_claim_or_request_rslc_concat_watcher(service_key, &task_id) {
+        return;
+    }
+    let mut guard = ActiveRslcConcatWatcherGuard::new(service_key, task_id.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut emit = |event: serde_json::Value| {
+            let _ = app.emit("nisar:subset-mosaic-done", event);
+        };
+        watch_v2_rslc_concat_loop(
+            &service,
+            &task_id,
+            &output_dir,
+            aoi_bbox_wgs84,
+            &band_hint,
+            std::time::Duration::from_secs(1),
+            Some(&mut guard),
+            &mut emit,
+        );
+    });
+}
+
+/// Install the host retry re-arm hook on `service` so retrying a failed concat-enabled
+/// V2 L1 RSLC task or item from Download Center (or any unified retry command)
+/// idempotently re-arms the RSLC concat watcher without spawning duplicates.
+pub fn install_nisar_rslc_concat_rearm_hook(
+    app: tauri::AppHandle,
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+) {
+    let weak_service = std::sync::Arc::downgrade(&service);
+    service.set_nisar_rslc_concat_rearm_hook(std::sync::Arc::new(move |target| {
+        let Some(svc) = weak_service.upgrade() else {
+            return;
+        };
+        let aoi_bbox_wgs84 = target
+            .aoi_geojson
+            .as_ref()
+            .and_then(extract_geojson_bbox_wgs84);
+        spawn_nisar_rslc_concat_after_v2_task(
+            app.clone(),
+            svc,
+            target.task_id.clone(),
+            target.output_dir.clone(),
+            aoi_bbox_wgs84,
+            target.band_hint.clone(),
+        );
+    }));
+}
+
+/// Writes `multiframe_manifest.json` for pass-grouped L1 RSLC tasks submitted via the V2 Store path.
+/// Only writes once actual completed writer output paths are provided (never predicts `*_SUBSET.h5`).
+pub fn write_nisar_multiframe_manifest_for_granules(
+    output_dir: &std::path::Path,
+    product_level: &str,
+    band: &str,
+    bbox_wgs84: [f64; 4],
+    granule_ids: &[String],
+    completed_outputs: Option<&std::collections::BTreeMap<String, std::path::PathBuf>>,
+) -> Result<serde_json::Value, String> {
+    let Some(outputs) = completed_outputs else {
+        let group_count = insar_core::group_same_pass_adjacent_frames(granule_ids).len();
+        return Ok(serde_json::json!({
+            "ok": true,
+            "written": false,
+            "group_count": group_count,
+            "reason": "awaiting_completed_outputs",
+        }));
+    };
+    write_nisar_multiframe_manifest_from_completed_outputs(
+        output_dir,
+        product_level,
+        band,
+        bbox_wgs84,
+        granule_ids,
+        outputs,
+    )
 }
 
 pub fn maybe_record_geodata_download_task(
@@ -30112,6 +32870,7 @@ fn execute_aws_sentinel1_grd_query(
         }
         items.push(item_json);
     }
+    filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
     let mut downloaded_file: Option<String> = None;
     let mut downloaded_bytes: u64 = 0;
@@ -31575,15 +34334,16 @@ fn execute_overture_maps_query(
 
         if tool_name_eq(req, "export_geojson") {
             preflight_safe_output_file(&geojson_dest, "OVERTURE_GEOJSON")?;
-            let rt_root = crate::application::discover_runtime_root();
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/duckdb-cli"),
+            let rt_roots = crate::application::discover_component_execution_roots()?;
+            let (comp_dir, exe) = crate::application::resolve_component_binary_in_roots(
+                &rt_roots,
+                "duckdb-cli",
                 &["duckdb"],
             )
             .ok_or_else(|| {
                 format!(
                     "DUCKDB_NOT_INSTALLED: 未找到 {}，无法从 Parquet 导出区域 GeoJSON",
-                    rt_root.join("runtime/duckdb-cli/duckdb").display()
+                    rt_roots[0].join("runtime/duckdb-cli/duckdb").display()
                 )
             })?;
             struct OvertureStageGuard(Option<PathBuf>);
@@ -31611,7 +34371,7 @@ fn execute_overture_maps_query(
             ));
             preflight_safe_output_file(&stage_geojson, "OVERTURE_GEOJSON_STAGE")?;
             let mut stage_guard = OvertureStageGuard(Some(stage_geojson.clone()));
-            let spatial_ext = rt_root.join("runtime/duckdb-cli/ext/spatial.duckdb_extension");
+            let spatial_ext = comp_dir.join("ext/spatial.duckdb_extension");
             let parquet_esc = dest_parquet.to_string_lossy().replace('\'', "''");
             let geo_esc = stage_geojson.to_string_lossy().replace('\'', "''");
             let mut sql = String::new();
@@ -32432,9 +35192,10 @@ files = [\n\
         assert!(shp_path.is_file());
 
         // 4. WhiteboxTools CLI & DuckDB Spatial SQL execution if installed in runtime
-        let rt_root = crate::application::discover_runtime_root();
-        if crate::application::resolve_component_binary(
-            &rt_root.join("runtime/whitebox-cli"),
+        let rt_roots = crate::application::discover_component_execution_roots().unwrap_or_default();
+        if crate::application::resolve_component_binary_in_roots(
+            &rt_roots,
+            "whitebox-cli",
             &["whitebox_tools"],
         )
         .is_some()
@@ -32470,8 +35231,9 @@ files = [\n\
             assert!(wbt["stdout"].as_str().unwrap().contains("WhiteboxTools"));
         }
 
-        if crate::application::resolve_component_binary(
-            &rt_root.join("runtime/duckdb-cli"),
+        if crate::application::resolve_component_binary_in_roots(
+            &rt_roots,
+            "duckdb-cli",
             &["duckdb"],
         )
         .is_some()
@@ -36782,6 +39544,286 @@ files = [\n\
     }
 
     #[test]
+    fn open_geodata_20000_vertex_concave_polygon_derives_bbox_and_filters_dem_and_items() {
+        let mut ring = Vec::with_capacity(20_005);
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([110.0 + 5.0 * t, 18.0]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([115.0, 18.0 + 2.0 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([115.0 - 3.0 * t, 20.0]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([112.0, 20.0 + 2.0 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([112.0 - 2.0 * t, 22.0]));
+        }
+        ring.push(json!([110.0, 22.0]));
+        ring.push(json!([110.0, 18.0]));
+        assert!(ring.len() > 20_000);
+
+        let aoi = json!({ "type": "Polygon", "coordinates": [ring] });
+        let req = OpenGeodataQueryRequest {
+            dataset: "copernicus_dem_glo30".into(),
+            bbox: None,
+            aoi_geojson: Some(aoi.clone()),
+            ..Default::default()
+        };
+        let normalized = normalize_open_geodata_req_bbox(&req, true)
+            .expect("20k-vertex concave AOI should derive conservative bbox without rejection");
+        assert_eq!(normalized.bbox, Some([110.0, 18.0, 115.0, 22.0]));
+
+        let mut dem_payload = json!({
+            "tile_count": 2,
+            "tiles": [
+                {"tile_id": "N18E110", "tile_bbox": [110.0, 18.0, 111.0, 19.0]},
+                {"tile_id": "NOTCH_MISS", "tile_bbox": [113.0, 20.5, 114.5, 21.5]}
+            ]
+        });
+        filter_open_dem_tiles_by_aoi(&mut dem_payload, Some(&aoi));
+        assert_eq!(dem_payload["tile_count"], 1);
+        assert_eq!(dem_payload["tiles"][0]["tile_id"], "N18E110");
+
+        let mut items = vec![
+            json!({"id": "arm_scene", "bbox": [110.2, 18.2, 111.2, 19.2]}),
+            json!({"id": "notch_miss_scene", "bbox": [113.0, 20.5, 114.5, 21.5]}),
+        ];
+        filter_open_geodata_items_by_aoi(&mut items, Some(&aoi));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "arm_scene");
+
+        // Malformed / out-of-range AOI must remain fail-closed.
+        let bad_req = OpenGeodataQueryRequest {
+            dataset: "copernicus_dem_glo30".into(),
+            aoi_geojson: Some(json!({
+                "type": "Polygon",
+                "coordinates": [[[250.0, 18.0], [251.0, 18.0], [251.0, 19.0], [250.0, 18.0]]]
+            })),
+            ..Default::default()
+        };
+        assert!(normalize_open_geodata_req_bbox(&bad_req, true).is_err());
+    }
+
+    #[test]
+    fn licsar_filters_exact_aoi_before_frame_and_scene_caps() {
+        // Concave L-shaped polygon over [110, 18]..[112, 20] with NE notch [111, 19]..[112, 20].
+        let concave_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [110.0, 18.0], [112.0, 18.0], [112.0, 19.0],
+                [111.0, 19.0], [111.0, 20.0], [110.0, 20.0], [110.0, 18.0]
+            ]]
+        });
+        let prepared = insar_provider::catalog::PreparedCatalogueAoi::from_geojson(
+            concave_aoi.as_object().unwrap(),
+        )
+        .expect("prepared concave AOI");
+
+        // 7 bbox-only notch false-hit frames (> per-track cap 3 and > max_scenes 6)
+        // precede 1 genuine intersecting frame in the L arm.
+        let mut frame_links = String::new();
+        for idx in 0..7 {
+            let fid = format!("042A_{:05}_131313", 7100 - idx);
+            frame_links.push_str(&format!("<a href=\"{fid}/\">{fid}/</a>\n"));
+        }
+        let genuine_fid = "042A_07000_131313";
+        frame_links.push_str(&format!("<a href=\"{genuine_fid}/\">{genuine_fid}/</a>\n"));
+
+        let fetch_text = move |url: &str| -> Result<String, String> {
+            if url.ends_with("/LiCSAR_products/42/") {
+                return Ok(frame_links.clone());
+            }
+            if url.contains(genuine_fid) && url.ends_with("-poly.txt") {
+                return Ok(
+                    "110.2 18.2\n110.8 18.2\n110.8 18.8\n110.2 18.8\n110.2 18.2\n".to_owned(),
+                );
+            }
+            if url.ends_with("-poly.txt") {
+                // Inside NE notch [111, 19]..[112, 20]: bbox intersects, exact polygon does NOT.
+                return Ok(
+                    "111.2 19.2\n111.8 19.2\n111.8 19.8\n111.2 19.8\n111.2 19.2\n".to_owned(),
+                );
+            }
+            Err("no interferograms in unit test".to_owned())
+        };
+
+        let (scenes, _) = collect_licsar_verified_scenes(
+            &[42],
+            [110.0, 18.0, 112.0, 20.0],
+            19.0,
+            None,
+            None,
+            None,
+            None,
+            "20240630",
+            "2024-06-30",
+            Some(&prepared),
+            6,
+            &fetch_text,
+            &|_| None,
+        );
+        assert_eq!(scenes.len(), 1);
+        assert_eq!(scenes[0].frame_id, genuine_fid);
+    }
+
+    #[test]
+    fn open_dem_tiles_antimeridian_narrow_polygon_splits_windows() {
+        let tmp = std::env::temp_dir().join(format!(
+            "test_dem_antimeridian_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Narrow ±179° antimeridian polygon (1° wide across dateline, NOT 359° wide!).
+        let narrow_antimeridian = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [179.5, 10.2], [-179.5, 10.2], [-179.5, 10.8], [179.5, 10.8], [179.5, 10.2]
+            ]]
+        });
+        let res = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "open_dem_tiles".into(),
+                tool_name: Some("search".into()),
+                dem_product: Some("cop30".into()),
+                bbox: None,
+                aoi_geojson: Some(narrow_antimeridian),
+                ..Default::default()
+            },
+        )
+        .expect(
+            "narrow ±179° antimeridian polygon must split cleanly without hitting 64-tile limit",
+        );
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["tile_count"], 2);
+        let tile_ids: Vec<&str> = res["tiles"]
+            .as_array()
+            .expect("tiles array")
+            .iter()
+            .map(|t| t["tile_id"].as_str().unwrap())
+            .collect();
+        assert!(tile_ids.iter().any(|id| id.contains("N10_00_E179")));
+        assert!(tile_ids.iter().any(|id| id.contains("N10_00_W180")));
+        assert_eq!(res["bbox_windows"].as_array().map(Vec::len), Some(2));
+
+        // Genuine >64-tile antimeridian polygon (2° lon x 40° lat = 80 tiles) must still fail closed.
+        let huge_antimeridian = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [179.1, 0.1], [-179.1, 0.1], [-179.1, 39.9], [179.1, 39.9], [179.1, 0.1]
+            ]]
+        });
+        let err = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "open_dem_tiles".into(),
+                tool_name: Some("search".into()),
+                dem_product: Some("cop30".into()),
+                bbox: None,
+                aoi_geojson: Some(huge_antimeridian),
+                ..Default::default()
+            },
+        )
+        .expect_err("genuinely >64-tile antimeridian AOI must remain rejected");
+        assert!(err.contains("TOO_MANY_TILES"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gem15_and_dem_tiles_filter_concave_notch_before_probing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "test_gem15_concave_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // L-shaped concave AOI covering [110, 18]..[112, 20] with NE notch [111, 19]..[112, 20].
+        // Tiles: N18E110, N18E111, N19E110 intersect; N19E111 is strictly inside the notch.
+        let concave_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [110.0, 18.0], [112.0, 18.0], [112.0, 19.0],
+                [111.0, 19.0], [111.0, 20.0], [110.0, 20.0], [110.0, 18.0]
+            ]]
+        });
+        let windows = derive_dem_bbox_windows_from_aoi_geojson(&concave_aoi).unwrap();
+        let resolved = resolve_open_dem_tiles_for_windows("gem15_dtm", &windows).unwrap();
+        let raw_tiles = resolved["tiles"].as_array().unwrap();
+        assert_eq!(
+            raw_tiles.len(),
+            4,
+            "envelope contains 3 hit tiles + 1 notch tile"
+        );
+
+        let mut probed_urls = Vec::new();
+        let items = filter_gem15_live_tiles_for_aoi_with_probe(
+            raw_tiles,
+            "DTM",
+            Some(&concave_aoi),
+            &mut |url| {
+                probed_urls.push(url.to_owned());
+                Ok(true)
+            },
+        )
+        .expect("pre-probe AOI filtering should succeed");
+
+        assert_eq!(
+            probed_urls.len(),
+            3,
+            "concave-notch tile must never be HEAD-probed: {probed_urls:?}"
+        );
+        assert!(
+            probed_urls.iter().all(|u| !u.contains("N19E111")),
+            "notch tile N19E111 must be excluded before probing: {probed_urls:?}"
+        );
+        let item_ids: Vec<&str> = items.iter().map(|it| it["id"].as_str().unwrap()).collect();
+        assert_eq!(item_ids.len(), 3);
+        assert!(item_ids.iter().all(|id| !id.contains("N19E111")));
+
+        // Verify open_dem_tiles outermost entrypoint matches.
+        let dem_res = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "open_dem_tiles".into(),
+                tool_name: Some("search".into()),
+                dem_product: Some("cop30".into()),
+                bbox: None,
+                aoi_geojson: Some(concave_aoi),
+                ..Default::default()
+            },
+        )
+        .expect("open_dem_tiles search should exclude notch tile");
+        assert_eq!(dem_res["tile_count"], 3);
+        let dem_ids: Vec<&str> = dem_res["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["tile_id"].as_str().unwrap())
+            .collect();
+        assert!(dem_ids.iter().all(|id| !id.contains("N19_00_E111")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn test_xyz_tiles_multi_zoom_over_64_concurrent_with_progress_and_mbtiles() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
@@ -39993,6 +43035,27 @@ files = [\n\
             "got: {preview_proxy_err}"
         );
 
+        // 5b. Per-channel comet_licsar override routes JASMIN/LiCSAR via manual proxy while global & earthdata stay Direct
+        fs::write(
+            root.join("network-settings.json"),
+            r#"{"global_mode":"direct","proxy_url":"http://127.0.0.1:7897","source_overrides":{"comet_licsar":"manual","earthdata":"follow_global"}}"#,
+        )
+        .unwrap();
+        let licsar_url = reqwest::Url::parse(
+            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/123/test.tif",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_geodata_proxy_setting_for_url(&root, &licsar_url, false).unwrap(),
+            (false, false, Some("http://127.0.0.1:7897".to_owned()))
+        );
+        let earthdata_url =
+            reqwest::Url::parse("https://datapool.asf.alaska.edu/test.tif").unwrap();
+        assert_eq!(
+            resolve_geodata_proxy_setting_for_url(&root, &earthdata_url, false).unwrap(),
+            (false, true, None)
+        );
+
         // 6. Unscoped client with ambient proxy preserves caller Policy::none(), timeout, and user-agent
         fs::remove_file(root.join("network-settings.json")).unwrap();
         let redir_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -40580,10 +43643,12 @@ files = [\n\
             &[0],
         ]
         .concat();
-        // Zero quantization entries + valid DC/AC Huffman + 1x1 scan passes structural check
-        // so GDAL's decode defense layer (`verify_xyz_tile_decodable`) is exercised.
-        let mut bad_jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
-        bad_jpeg.extend(std::iter::repeat_n(0u8, 64));
+        // Reserved JPEG marker 0xC8 (JPG) + valid DQT/DHT/SOF0/SOS/EOI passes structural check
+        // so GDAL/libjpeg's decode defense layer (`verify_xyz_tile_decodable`) is exercised and rejects it.
+        let mut bad_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC8, 0x00, 0x02, 0xFF, 0xDB, 0x00, 0x43, 0x00,
+        ];
+        bad_jpeg.extend(std::iter::repeat_n(1u8, 64));
         bad_jpeg.extend_from_slice(&[
             0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
             0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
@@ -46071,5 +49136,1648 @@ mod raster_probe_source_tests {
         assert_eq!(result["reason_code"], "DEM_INVALID_RASTER");
         assert_eq!(result["source_path"], Value::Null);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nisar_subset_progress_callback_emits_and_updates_displayed_speed_on_stall() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-nisar-progress-cb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let store_path = root.join("store.sqlite3");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&store_path),
+        ));
+        let recorded = service
+            .record_pending_external_download_task(
+                &insar_application_service::PendingExternalDownloadTaskRequest {
+                    dataset: "nisar_hdf5_subset".to_owned(),
+                    provider_label: "NISAR_SUBSET".to_owned(),
+                    item_id: "NISAR_CB_TEST_01".to_owned(),
+                    display_name: "NISAR_CB_TEST_01".to_owned(),
+                    acquisition_datetime: None,
+                    bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                    output_root: out_dir,
+                    estimated_bytes: 2_000_000,
+                    frequencies: vec!["A".to_owned()],
+                    datasets: vec!["HHHH".to_owned()],
+                    band: Some("S".to_owned()),
+                    product_level: Some("GCOV".to_owned()),
+                    cache_key: None,
+                    mosaic_adjacent_frames: false,
+                },
+            )
+            .unwrap();
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let emitted_sink = std::sync::Arc::clone(&emitted);
+        let cb = build_nisar_subset_progress_callback(
+            std::sync::Arc::clone(&service),
+            recorded.task_id.clone(),
+            "NISAR_CB_TEST_01".to_owned(),
+            Some(2_000_000),
+            move |payload| {
+                emitted_sink.lock().unwrap().push(payload);
+            },
+        );
+        cb(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 500_000,
+                bytes_per_second: 1_500_000.0,
+                stalled: false,
+            },
+        );
+        let active = service.task_overview().unwrap();
+        let active_row = active
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(active_row.active_bytes, 500_000);
+        assert_eq!(active_row.bytes_per_second, 1_500_000.0);
+
+        cb(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 500_000,
+                bytes_per_second: 0.0,
+                stalled: true,
+            },
+        );
+        let stalled = service.task_overview().unwrap();
+        let stalled_row = stalled
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(stalled_row.active_bytes, 500_000);
+        assert_eq!(stalled_row.bytes_per_second, 0.0);
+        assert_eq!(emitted.lock().unwrap().len(), 2);
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_granule_stall_clears_previous_granule_speed_and_drops_displayed_speed_to_zero() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-nisar-batch-stall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let store_path = root.join("store.sqlite3");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&store_path),
+        ));
+        let g1_raw_id = format!("NISAR_L2_PR_GCOV_001:FRAME_{}", "A".repeat(80));
+        let g2_raw_id = format!("NISAR_L2_PR_GCOV_002:FRAME_{}", "B".repeat(80));
+        assert!(g1_raw_id.contains(':') && g1_raw_id.len() > 96);
+        assert!(g2_raw_id.contains(':') && g2_raw_id.len() > 96);
+
+        let batch_reqs = [
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: g1_raw_id.clone(),
+                display_name: "NISAR_BATCH_G1".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root: out_dir.clone(),
+                estimated_bytes: 1_000_000,
+                frequencies: vec!["A".to_owned()],
+                datasets: vec!["HHHH".to_owned()],
+                band: Some("S".to_owned()),
+                product_level: Some("GCOV".to_owned()),
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: g2_raw_id.clone(),
+                display_name: "NISAR_BATCH_G2".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root: out_dir,
+                estimated_bytes: 1_000_000,
+                frequencies: vec!["A".to_owned()],
+                datasets: vec!["HHHH".to_owned()],
+                band: Some("S".to_owned()),
+                product_level: Some("GCOV".to_owned()),
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        ];
+        let recorded = service
+            .record_pending_external_download_batch(&batch_reqs)
+            .unwrap();
+
+        let cb1 = build_nisar_subset_progress_callback(
+            std::sync::Arc::clone(&service),
+            recorded.task_id.clone(),
+            g1_raw_id.clone(),
+            Some(1_000_000),
+            |_| {},
+        );
+        // Granule 1 reports positive live speed.
+        cb1(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 600_000,
+                bytes_per_second: 1_800_000.0,
+                stalled: false,
+            },
+        );
+        let mid_g1 = service.task_overview().unwrap();
+        let row_g1 = mid_g1
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(row_g1.bytes_per_second, 1_800_000.0);
+
+        // Granule 1 completes inside batch loop -> clears/zeros its active speed and settles its result
+        // before Granule 2 starts (freeing the concurrency=1 slot cleanly).
+        let g1_file = root.join("out/NISAR_BATCH_G1_SUBSET.h5");
+        fs::write(&g1_file, vec![0_u8; 16]).unwrap();
+        let g1_result = insar_core::DownloadItemResult {
+            task_id: recorded.task_id.clone(),
+            item_id: g1_raw_id.clone(),
+            outcome: insar_core::DownloadOutcome::Completed,
+            destination: g1_file,
+            bytes_written: 950_000,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-18T00:00:00Z".to_owned(),
+        };
+        assert!(settle_nisar_subset_batch_granule_in_store(
+            &service,
+            &recorded.task_id,
+            &g1_result
+        ));
+
+        // Granule 2 runs and then stalls with 0.0 B/s.
+        let cb2 = build_nisar_subset_progress_callback(
+            std::sync::Arc::clone(&service),
+            recorded.task_id.clone(),
+            g2_raw_id.clone(),
+            Some(1_000_000),
+            |_| {},
+        );
+        cb2(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 200_000,
+                bytes_per_second: 0.0,
+                stalled: true,
+            },
+        );
+
+        let stalled = service.task_overview().unwrap();
+        let row_stalled = stalled
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(row_stalled.bytes_per_second, 0.0);
+        assert_eq!(row_stalled.terminal_bytes, 950_000);
+        assert_eq!(row_stalled.active_bytes, 200_000);
+        assert_eq!(row_stalled.transferred_bytes, 1_150_000);
+
+        // Granule 2 then fails mid-loop and settles in Store.
+        let g2_result = insar_core::DownloadItemResult {
+            task_id: recorded.task_id.clone(),
+            item_id: g2_raw_id,
+            outcome: insar_core::DownloadOutcome::Failed,
+            destination: root.join("out/NISAR_BATCH_G2_SUBSET.h5"),
+            bytes_written: 0,
+            attempt_count: 2,
+            failure: Some(insar_core::DownloadFailure {
+                code: "NISAR_SUBSET_BACKGROUND_FAILED".to_owned(),
+                reason_zh: "远端流传输超时中断".to_owned(),
+                retryable: true,
+            }),
+            finished_at: "2026-12-18T00:00:30Z".to_owned(),
+        };
+        assert!(settle_nisar_subset_batch_granule_in_store(
+            &service,
+            &recorded.task_id,
+            &g2_result
+        ));
+
+        // Full batch finalization using raw (>96-char, colon-containing) item IDs must
+        // canonicalize identically, hit `already_settled`, and preserve outcomes/totals
+        // without duplicate result rows or invalid state transitions.
+        assert!(service
+            .finalize_pending_external_download_batch(
+                &recorded.task_id,
+                &[g1_result, g2_result],
+                250,
+            )
+            .expect("batch finalization after mid-loop settlement must succeed"));
+
+        let after_finalize = service.task_overview().unwrap();
+        let summary = after_finalize
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .map(|t| {
+                (
+                    t.status.clone(),
+                    t.revision,
+                    t.completed_count,
+                    t.failed_count,
+                    t.terminal_bytes,
+                    t.active_bytes,
+                    t.transferred_bytes,
+                    t.bytes_per_second,
+                )
+            })
+            .or_else(|| {
+                after_finalize
+                    .history_page
+                    .items
+                    .iter()
+                    .find(|t| t.task_id == recorded.task_id)
+                    .map(|t| {
+                        (
+                            t.status.clone(),
+                            t.revision,
+                            t.completed_count,
+                            t.failed_count,
+                            t.terminal_bytes,
+                            t.active_bytes,
+                            t.transferred_bytes,
+                            t.bytes_per_second,
+                        )
+                    })
+            })
+            .expect("finalized batch task must remain visible in overview");
+        let (
+            final_status,
+            final_revision,
+            completed_count,
+            failed_count,
+            terminal_bytes,
+            active_bytes,
+            transferred_bytes,
+            bytes_per_second,
+        ) = summary;
+        assert_eq!(final_status, insar_core::TaskLifecycleStatus::Failed);
+        assert_eq!(completed_count, 1);
+        assert_eq!(failed_count, 1);
+        assert_eq!(terminal_bytes, 950_000);
+        assert_eq!(active_bytes, 0);
+        assert_eq!(transferred_bytes, 950_000);
+        assert_eq!(bytes_per_second, 0.0);
+
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: recorded.task_id.clone(),
+                expected_revision: final_revision,
+                page_index: 0,
+                page_size: 10,
+            })
+            .unwrap();
+        assert_eq!(page.total_count, 2);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(
+            page.items
+                .iter()
+                .filter(|item| item.status == insar_core::DownloadItemStatus::Completed)
+                .map(|item| item.bytes_completed)
+                .collect::<Vec<_>>(),
+            vec![950_000]
+        );
+        assert_eq!(
+            page.items
+                .iter()
+                .filter(|item| item.status == insar_core::DownloadItemStatus::Failed)
+                .map(|item| item.bytes_completed)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn opaque_scene_ids_with_canonical_scene_id_resolve_multiframe_and_strip_query() {
+        let c11 = "NISAR_S2_UR_GCOV_038_127_A_011_3700_DHNA_A_20261219T235311_20261219T235348_P00500_N_F_I_001";
+        let c12 = "NISAR_S2_UR_GCOV_038_127_A_012_3700_DHNA_A_20261219T235344_20261219T235421_P00500_N_F_I_001";
+        let make_req = |store_id: &str, canonical: Option<&str>| {
+            insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest {
+                url: "https://bhoonidhi-api.nrsc.gov.in/download?token=DO_NOT_LEAK".to_owned(),
+                granule_id: store_id.to_owned(),
+                product_level: "GCOV".to_owned(),
+                band: "S".to_owned(),
+                bbox_wgs84: [74.0, 18.0, 76.0, 20.0],
+                output_dir: PathBuf::from("/tmp/eostage-opaque-multiframe-test"),
+                frequency: Some("A".to_owned()),
+                frequencies: Some(vec!["A".to_owned()]),
+                datasets: None,
+                estimated_subset_bytes: Some(1_024),
+                canonical_scene_id: canonical.map(ToOwned::to_owned),
+            }
+        };
+
+        // Opaque Store IDs paired with validated canonical_scene_id (with query stripped)
+        // resolve cleanly and preserve Store ID mapping.
+        let r1 = make_req(
+            "bhoonidhi-opaque-011",
+            Some(&format!(
+                "https://bhoonidhi.nrsc.gov.in/stac/{c11}.h5?token=SUPER_SECRET"
+            )),
+        );
+        let r2 = make_req("bhoonidhi-opaque-012", Some(c12));
+        let resolved = resolve_multiframe_request_ids(&[r1, r2]);
+        let groups = insar_core::group_same_pass_adjacent_frames(&resolved.canonical_ids);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].frames, vec![11, 12]);
+        assert!(groups[0].can_seamless_mosaic);
+        assert!(!groups[0].canonical_mosaic_filename.contains("SECRET"));
+        assert!(!groups[0].canonical_mosaic_filename.contains('?'));
+        assert_eq!(
+            resolved.store_id_by_canonical.get(c11).map(String::as_str),
+            Some("bhoonidhi-opaque-011")
+        );
+        assert_eq!(
+            resolved.store_id_by_canonical.get(c12).map(String::as_str),
+            Some("bhoonidhi-opaque-012")
+        );
+
+        // Query-only canonical_scene_id MUST NOT be parsed or trusted.
+        let r_query_only = make_req(
+            "bhoonidhi-opaque-q11",
+            Some(&format!(
+                "https://bhoonidhi.nrsc.gov.in/download?id={c11}&token=SECRET"
+            )),
+        );
+        let r_query_only_2 = make_req("bhoonidhi-opaque-q12", Some(c12));
+        let resolved_q = resolve_multiframe_request_ids(&[r_query_only, r_query_only_2]);
+        assert!(insar_core::group_same_pass_adjacent_frames(&resolved_q.canonical_ids).is_empty());
+
+        // Two distinct opaque Store IDs claiming the same canonical stem are rejected
+        // instead of silently picking one.
+        let r_dup_a = make_req("bhoonidhi-opaque-012-a", Some(c12));
+        let r_dup_b = make_req("bhoonidhi-opaque-012-b", Some(c12));
+        let r_lead = make_req("bhoonidhi-opaque-011", Some(c11));
+        let resolved_dup = resolve_multiframe_request_ids(&[r_lead, r_dup_a, r_dup_b]);
+        assert!(
+            insar_core::group_same_pass_adjacent_frames(&resolved_dup.canonical_ids).is_empty()
+        );
+    }
+
+    #[test]
+    fn nisar_rslc_concat_dedup_key_and_v2_finalize_fallback_and_store_update() {
+        let base_req = insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest {
+            url: "https://datapool.asf.alaska.edu/RSLC/NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001.h5".to_owned(),
+            granule_id: "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001".to_owned(),
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [94.0, 29.0, 95.0, 30.0],
+            output_dir: PathBuf::from("/tmp/eostage-dedup-test"),
+            frequency: Some("A".to_owned()),
+            frequencies: Some(vec!["A".to_owned()]),
+            datasets: None,
+            estimated_subset_bytes: Some(1_024),
+            canonical_scene_id: None,
+        };
+        let key_off = nisar_batch_item_dedup_cache_key(&base_req, false, false).unwrap();
+        let key_on = nisar_batch_item_dedup_cache_key(&base_req, false, true).unwrap();
+        assert_ne!(
+            key_off, key_on,
+            "toggling RSLC concat MUST change batch dedup cache key"
+        );
+        assert!(key_on.ends_with("|rslc_concat=1"));
+        assert!(key_off.ends_with("|multiframe=0"));
+
+        let mut l2_req = base_req.clone();
+        l2_req.product_level = "GSLC".to_owned();
+        let l2_off = nisar_batch_item_dedup_cache_key(&l2_req, false, false).unwrap();
+        let l2_on = nisar_batch_item_dedup_cache_key(&l2_req, true, false).unwrap();
+        assert_ne!(l2_off, l2_on);
+        assert!(l2_on.ends_with("|l2_mosaic=1"));
+
+        // GeoJSON bbox extraction
+        let poly_json: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "type": "Polygon",
+            "coordinates": [[[94.1, 29.2], [94.9, 29.2], [94.9, 29.8], [94.1, 29.8], [94.1, 29.2]]]
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_geojson_bbox_wgs84(&poly_json),
+            Some([94.1, 29.2, 94.9, 29.8])
+        );
+
+        // End-to-end V2 post-download hook: Store update + manifest + fallback preserving constituents
+        let root = std::env::temp_dir().join(format!(
+            "eostage_v2_rslc_finalize_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let db_path = root.join("tasks.sqlite");
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        service.startup().unwrap();
+
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+        let f1 = out_dir.join(format!("{gid1}_SUBSET.h5"));
+        let f2 = out_dir.join(format!("{gid2}_SUBSET.h5"));
+        // Deliberately write invalid bytes so concat rejects (fail-closed fallback)
+        fs::write(&f1, b"not-hdf5-1").unwrap();
+        fs::write(&f2, b"not-hdf5-2").unwrap();
+
+        let req1 = insar_application_service::PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: gid1.to_owned(),
+            display_name: gid1.to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([94.0, 29.0, 95.0, 30.0]),
+            output_root: out_dir.clone(),
+            estimated_bytes: 10,
+            frequencies: vec!["A".to_owned()],
+            datasets: Vec::new(),
+            band: Some("L".to_owned()),
+            product_level: Some("RSLC".to_owned()),
+            cache_key: Some("k1|rslc_concat=1".to_owned()),
+            mosaic_adjacent_frames: false,
+        };
+        let mut req2 = req1.clone();
+        req2.item_id = gid2.to_owned();
+        req2.display_name = gid2.to_owned();
+        req2.cache_key = Some("k2|rslc_concat=1".to_owned());
+        let recorded = service
+            .record_pending_external_download_batch(&[req1, req2])
+            .unwrap();
+        let now_sec = "2026-12-18T00:00:00Z".to_owned();
+        let results = vec![
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: gid1.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f1.clone(),
+                bytes_written: 10,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec.clone(),
+            },
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: gid2.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f2.clone(),
+                bytes_written: 10,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec,
+            },
+        ];
+        assert!(service
+            .finalize_pending_external_download_batch(&recorded.task_id, &results, 10)
+            .unwrap());
+
+        let (events, manifest_outcome) = finalize_nisar_rslc_concat_for_v2_task(
+            &service,
+            &recorded.task_id,
+            &out_dir,
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L",
+        )
+        .unwrap();
+        assert!(matches!(manifest_outcome, RslcManifestOutcome::Written));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["fallback_separate"], true);
+        assert!(f1.exists(), "fallback must preserve constituent file 1");
+        assert!(f2.exists(), "fallback must preserve constituent file 2");
+        let manifest_text = fs::read_to_string(out_dir.join("multiframe_manifest.json")).unwrap();
+        assert!(manifest_text.contains("\"fallback_separate\""));
+
+        // Verify durable Store destination update helper only mutates completed rows
+        let (_, rev_before) = service
+            .task_lifecycle_status_and_revision(&recorded.task_id)
+            .unwrap()
+            .unwrap();
+        let before_page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: recorded.task_id.clone(),
+                expected_revision: rev_before,
+                page_index: 0,
+                page_size: 10,
+            })
+            .unwrap();
+        let target_item_id = before_page
+            .items
+            .iter()
+            .find(|it| it.destination.as_deref() == Some(f1.as_path()))
+            .unwrap()
+            .item
+            .item_id
+            .clone();
+        let new_dest = out_dir.join("durable_concat.h5");
+        let updated = service
+            .update_completed_task_item_destinations(
+                &recorded.task_id,
+                &[(target_item_id.clone(), new_dest.clone())],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        let (_, rev) = service
+            .task_lifecycle_status_and_revision(&recorded.task_id)
+            .unwrap()
+            .unwrap();
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: recorded.task_id.clone(),
+                expected_revision: rev,
+                page_index: 0,
+                page_size: 10,
+            })
+            .unwrap();
+        let item1 = page
+            .items
+            .iter()
+            .find(|it| it.item.item_id == target_item_id)
+            .unwrap();
+        assert_eq!(item1.destination.as_deref(), Some(new_dest.as_path()));
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_nisar_granule_id_handles_provider_product_id_and_collision_filenames() {
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+
+        let mut meta1 = serde_json::Map::new();
+        meta1.insert("provider_product_id".to_owned(), json!(gid1));
+        let item1 = insar_core::StoreTaskPageItem {
+            ordinal: 0,
+            item: insar_core::SnapshotItem {
+                item_id: "asf.nisar.rslc::NISAR_L1_RSLC_BETA::composite-165".to_owned(),
+                provider_id: "asf.nisar.rslc".to_owned(),
+                display_name: "display-override".to_owned(),
+                acquisition_datetime: None,
+                footprint_geojson: None,
+                metadata: meta1,
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            },
+            checked: true,
+            status: insar_core::DownloadItemStatus::Completed,
+            bytes_completed: 100,
+            total_bytes: Some(100),
+            source_total_bytes: None,
+            local_reuse: None,
+            orbit_recheck: None,
+            bytes_per_second: 0.0,
+            attempt: 1,
+            destination: Some(PathBuf::from(format!("/tmp/{gid1}_SUBSET-a1b2c3d4.h5"))),
+            failure: None,
+            started_at: None,
+            finished_at: None,
+            retryable: false,
+        };
+        let item2 = insar_core::StoreTaskPageItem {
+            ordinal: 1,
+            item: insar_core::SnapshotItem {
+                item_id: "asf.nisar.rslc::NISAR_L1_RSLC_BETA::composite-166".to_owned(),
+                provider_id: "asf.nisar.rslc".to_owned(),
+                display_name: "display-override-2".to_owned(),
+                acquisition_datetime: None,
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            },
+            checked: true,
+            status: insar_core::DownloadItemStatus::Completed,
+            bytes_completed: 100,
+            total_bytes: Some(100),
+            source_total_bytes: None,
+            local_reuse: None,
+            orbit_recheck: None,
+            bytes_per_second: 0.0,
+            attempt: 1,
+            destination: Some(PathBuf::from(format!("/tmp/{gid2}_SUBSET-deadbeef.h5"))),
+            failure: None,
+            started_at: None,
+            finished_at: None,
+            retryable: false,
+        };
+
+        let r1 = resolve_nisar_granule_id_for_task_item(&item1);
+        let r2 = resolve_nisar_granule_id_for_task_item(&item2);
+        assert_eq!(r1, gid1);
+        assert_eq!(r2, gid2);
+        let groups = insar_core::group_same_pass_adjacent_frames(&[r1, r2]);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].can_along_track_concat);
+        assert_eq!(groups[0].frames, vec![165, 166]);
+    }
+
+    #[test]
+    fn watch_v2_rslc_concat_survives_paused_resume_and_reports_cancelled_diagnostic() {
+        let root =
+            std::env::temp_dir().join(format!("eostage_v2_rslc_watch_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let db_path = root.join("tasks.sqlite");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        ));
+        service.startup().unwrap();
+
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+        let f1 = out_dir.join(format!("{gid1}_SUBSET-1111aaaa.h5"));
+        let f2 = out_dir.join(format!("{gid2}_SUBSET-2222bbbb.h5"));
+        fs::write(&f1, b"not-hdf5-1").unwrap();
+        fs::write(&f2, b"not-hdf5-2").unwrap();
+
+        let mk_req =
+            |gid: &str, key: &str| insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: gid.to_owned(),
+                display_name: gid.to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([94.0, 29.0, 95.0, 30.0]),
+                output_root: out_dir.clone(),
+                estimated_bytes: 10,
+                frequencies: vec!["A".to_owned()],
+                datasets: Vec::new(),
+                band: Some("L".to_owned()),
+                product_level: Some("RSLC".to_owned()),
+                cache_key: Some(key.to_owned()),
+                mosaic_adjacent_frames: false,
+            };
+        let rec_cancel = service
+            .record_pending_external_download_batch(&[
+                mk_req(gid1, "c1|rslc_concat=1"),
+                mk_req(gid2, "c2|rslc_concat=1"),
+            ])
+            .unwrap();
+        let (_, cancel_rev) = service
+            .task_lifecycle_status_and_revision(&rec_cancel.task_id)
+            .unwrap()
+            .unwrap();
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: rec_cancel.task_id.clone(),
+                expected_revision: cancel_rev,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::CancelTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "cancel-watch-test".to_owned(),
+                occurred_at: "2026-12-18T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+        let mut cancel_events = Vec::new();
+        watch_v2_rslc_concat_until_terminal(
+            &service,
+            &rec_cancel.task_id,
+            &out_dir,
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L",
+            std::time::Duration::from_millis(10),
+            |ev| cancel_events.push(ev),
+        );
+        assert_eq!(cancel_events.len(), 1);
+        assert_eq!(cancel_events[0]["cancelled"], true);
+        assert_eq!(cancel_events[0]["status"], "cancelled");
+
+        // Now pause a task, wait >100ms while paused, then finalize it to Completed
+        // and confirm the watcher stayed alive through Paused and ran finalization!
+        let rec_pause = service
+            .record_pending_external_download_batch(&[
+                mk_req(gid1, "p1|rslc_concat=1"),
+                mk_req(gid2, "p2|rslc_concat=1"),
+            ])
+            .unwrap();
+        let (_, pause_rev) = service
+            .task_lifecycle_status_and_revision(&rec_pause.task_id)
+            .unwrap()
+            .unwrap();
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: rec_pause.task_id.clone(),
+                expected_revision: pause_rev,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::PauseTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "pause-watch-test".to_owned(),
+                occurred_at: "2026-12-18T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+
+        let svc_bg = service.clone();
+        let tid_bg = rec_pause.task_id.clone();
+        let f1_bg = f1.clone();
+        let f2_bg = f2.clone();
+        let resumer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let (_, r) = svc_bg
+                .task_lifecycle_status_and_revision(&tid_bg)
+                .unwrap()
+                .unwrap();
+            svc_bg
+                .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                    task_id: tid_bg.clone(),
+                    expected_revision: r,
+                    command: insar_core::StoreTaskCommand {
+                        kind: insar_core::TaskStateCommandKind::ResumeTask,
+                        item_ids: Vec::new(),
+                    },
+                    event_id: "resume-watch-test".to_owned(),
+                    occurred_at: "2026-12-18T00:00:03Z".to_owned(),
+                })
+                .unwrap();
+            let results = vec![
+                insar_core::DownloadItemResult {
+                    task_id: tid_bg.clone(),
+                    item_id: gid1.to_owned(),
+                    outcome: insar_core::DownloadOutcome::Completed,
+                    destination: f1_bg,
+                    bytes_written: 10,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-12-18T00:00:04Z".to_owned(),
+                },
+                insar_core::DownloadItemResult {
+                    task_id: tid_bg.clone(),
+                    item_id: gid2.to_owned(),
+                    outcome: insar_core::DownloadOutcome::Completed,
+                    destination: f2_bg,
+                    bytes_written: 10,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-12-18T00:00:04Z".to_owned(),
+                },
+            ];
+            svc_bg
+                .finalize_pending_external_download_batch(&tid_bg, &results, 20)
+                .unwrap();
+        });
+
+        let mut events = Vec::new();
+        watch_v2_rslc_concat_until_terminal(
+            &service,
+            &rec_pause.task_id,
+            &out_dir,
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L",
+            std::time::Duration::from_millis(10),
+            |ev| events.push(ev),
+        );
+        resumer.join().unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "watcher must stay alive across Paused and finalize after Resume"
+        );
+        assert_eq!(events[0]["fallback_separate"], true);
+        assert!(f1.exists() && f2.exists());
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn finalize_surfaces_manifest_write_failure_and_preserves_constituents() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_v2_rslc_manifest_fail_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        // Force manifest write failure by occupying multiframe_manifest.json with a directory.
+        fs::create_dir_all(out_dir.join("multiframe_manifest.json")).unwrap();
+        let db_path = root.join("tasks.sqlite");
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        service.startup().unwrap();
+
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+        // Build REAL valid synthetic NISAR RSLC HDF5 frames so concat + Store genuinely succeed first.
+        let (f1, f2) = insar_download::nisar_rslc_concat::write_synthetic_rslc_pair_for_test(
+            &out_dir, gid1, 165, gid2, 166, 38,
+        );
+        let sz1 = fs::metadata(&f1).unwrap().len();
+        let sz2 = fs::metadata(&f2).unwrap().len();
+
+        let mk_req = |gid: &str, key: &str, sz: u64| {
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: gid.to_owned(),
+                display_name: gid.to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([94.0, 29.0, 95.0, 30.0]),
+                output_root: out_dir.clone(),
+                estimated_bytes: sz,
+                frequencies: vec!["A".to_owned()],
+                datasets: Vec::new(),
+                band: Some("L".to_owned()),
+                product_level: Some("RSLC".to_owned()),
+                cache_key: Some(key.to_owned()),
+                mosaic_adjacent_frames: false,
+            }
+        };
+        let recorded = service
+            .record_pending_external_download_batch(&[
+                mk_req(gid1, "m1|rslc_concat=1", sz1),
+                mk_req(gid2, "m2|rslc_concat=1", sz2),
+            ])
+            .unwrap();
+        let now_sec = "2026-12-18T00:00:00Z".to_owned();
+        let results = vec![
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: gid1.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f1.clone(),
+                bytes_written: sz1,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec.clone(),
+            },
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: gid2.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f2.clone(),
+                bytes_written: sz2,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec,
+            },
+        ];
+        service
+            .finalize_pending_external_download_batch(&recorded.task_id, &results, 10)
+            .unwrap();
+
+        let (events, manifest_outcome) = finalize_nisar_rslc_concat_for_v2_task(
+            &service,
+            &recorded.task_id,
+            &out_dir,
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L",
+        )
+        .unwrap();
+        assert!(
+            matches!(manifest_outcome, RslcManifestOutcome::WriteFailed(_)),
+            "expected WriteFailed, got {manifest_outcome:?}"
+        );
+        let concat_event = events
+            .iter()
+            .find(|ev| ev.get("store_updated") == Some(&serde_json::Value::Bool(true)))
+            .expect("concat + Store update must genuinely succeed first");
+        assert_eq!(concat_event["ok"], true);
+        let concat_path = PathBuf::from(concat_event["output_path"].as_str().unwrap());
+        assert!(concat_path.exists());
+
+        // Manifest failure MUST emit a distinct non-contradictory warning (never fallback_separate!)
+        let warn_event = events
+            .iter()
+            .find(|ev| {
+                ev.get("warning_kind").and_then(serde_json::Value::as_str)
+                    == Some("manifest_write_failed")
+            })
+            .expect("manifest write failure warning must be surfaced");
+        assert_eq!(warn_event["ok"], true);
+        assert_eq!(warn_event["manifest_written"], false);
+        assert!(warn_event.get("fallback_separate").is_none());
+        assert!(warn_event["warning"]
+            .as_str()
+            .unwrap()
+            .contains("NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED"));
+
+        // Store keeps the durable concatenated file destination AND constituents remain preserved
+        let (_, rev) = service
+            .task_lifecycle_status_and_revision(&recorded.task_id)
+            .unwrap()
+            .unwrap();
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: recorded.task_id.clone(),
+                expected_revision: rev,
+                page_index: 0,
+                page_size: 10,
+            })
+            .unwrap();
+        for item in &page.items {
+            assert_eq!(
+                item.destination.as_deref(),
+                Some(concat_path.as_path()),
+                "Store must keep the durable concatenated output path"
+            );
+        }
+        assert!(
+            f1.exists() && f2.exists(),
+            "constituent files must be preserved when manifest write fails"
+        );
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_identity_distinguishes_separate_and_mosaic_modes() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-nisar-batch-mosaic-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let store_path = root.join("store.sqlite3");
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&store_path),
+        );
+
+        let g73 = "NISAR_L2_PR_GCOV_037_163_D_073_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001";
+        let g74 = "NISAR_L2_PR_GCOV_037_163_D_074_2005_DHDH_A_20261206T225818_20261206T225853_P05036_N_F_J_001";
+        let make_reqs = |mosaic_adjacent_frames: bool| {
+            [g73, g74]
+                .into_iter()
+                .map(
+                    |gid| insar_application_service::PendingExternalDownloadTaskRequest {
+                        dataset: "nisar_hdf5_subset".to_owned(),
+                        provider_label: "NISAR_SUBSET".to_owned(),
+                        item_id: gid.to_owned(),
+                        display_name: gid.to_owned(),
+                        acquisition_datetime: None,
+                        bbox: Some([94.0, 29.0, 94.5, 29.5]),
+                        output_root: out_dir.clone(),
+                        estimated_bytes: 1_000_000,
+                        frequencies: vec!["A".to_owned()],
+                        datasets: vec!["HHHH".to_owned()],
+                        band: Some("L".to_owned()),
+                        product_level: Some("GCOV".to_owned()),
+                        cache_key: None,
+                        mosaic_adjacent_frames,
+                    },
+                )
+                .collect::<Vec<_>>()
+        };
+
+        let separate_1 = service
+            .record_pending_external_download_batch(&make_reqs(false))
+            .unwrap();
+        assert!(!separate_1.already_recorded);
+
+        // Re-submitting separate mode deduplicates.
+        let separate_dup = service
+            .record_pending_external_download_batch(&make_reqs(false))
+            .unwrap();
+        assert!(separate_dup.already_recorded);
+        assert_eq!(separate_dup.task_id, separate_1.task_id);
+
+        // Switching to mosaic mode for the exact same frames/AOI/dir MUST create a distinct task.
+        let mosaic_1 = service
+            .record_pending_external_download_batch(&make_reqs(true))
+            .unwrap();
+        assert!(!mosaic_1.already_recorded);
+        assert_ne!(mosaic_1.task_id, separate_1.task_id);
+
+        // Re-submitting mosaic mode deduplicates to the mosaic task.
+        let mosaic_dup = service
+            .record_pending_external_download_batch(&make_reqs(true))
+            .unwrap();
+        assert!(mosaic_dup.already_recorded);
+        assert_eq!(mosaic_dup.task_id, mosaic_1.task_id);
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn l1_manifest_uses_actual_completed_collision_filenames_and_preserves_prior_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-nisar-l1-manifest-actual-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let store_path = root.join("store.sqlite3");
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&store_path),
+        );
+
+        let f73 = "NISAR_L1_PR_RSLC_037_163_D_073_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001";
+        let f74 = "NISAR_L1_PR_RSLC_037_163_D_074_2005_DHDH_A_20261206T225818_20261206T225853_P05036_N_F_J_001";
+        let gids = vec![f73.to_owned(), f74.to_owned()];
+
+        // Calling without completed outputs MUST NOT write a speculative predicted manifest.
+        let skipped = write_nisar_multiframe_manifest_for_granules(
+            &out_dir,
+            "RSLC",
+            "L",
+            [94.0, 29.0, 95.0, 30.0],
+            &gids,
+            None,
+        )
+        .unwrap();
+        assert_eq!(skipped["written"], serde_json::json!(false));
+        assert!(!out_dir.join("multiframe_manifest.json").exists());
+
+        // First run writes actual canonical filenames from completed outputs (with f74 incomplete -> None).
+        let mut run1_outputs = std::collections::BTreeMap::new();
+        run1_outputs.insert(f73.to_owned(), out_dir.join(format!("{f73}_SUBSET.h5")));
+        let res1 = write_nisar_multiframe_manifest_from_completed_outputs(
+            &out_dir,
+            "RSLC",
+            "L",
+            [94.0, 29.0, 95.0, 30.0],
+            &gids,
+            &run1_outputs,
+        )
+        .unwrap();
+        assert_eq!(res1["written"], serde_json::json!(true));
+        let manifest1_path = std::path::PathBuf::from(res1["path"].as_str().unwrap());
+        assert_eq!(
+            manifest1_path.file_name().unwrap(),
+            "multiframe_manifest.json"
+        );
+        let parsed1: insar_core::NisarMultiframeManifest =
+            serde_json::from_slice(&fs::read(&manifest1_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed1.groups[0].members[0].output_file.as_deref(),
+            Some(format!("{f73}_SUBSET.h5").as_str())
+        );
+        assert_eq!(
+            parsed1.groups[0].members[1].output_file, None,
+            "incomplete member must stay None instead of predicted *_SUBSET.h5"
+        );
+        let manifest1_bytes = fs::read(&manifest1_path).unwrap();
+
+        // Second run completes via Store with collision-suffixed filenames (*_SUBSET-<8hex>.h5).
+        let f73_collision = out_dir.join(format!("{f73}_SUBSET-abcdef01.h5"));
+        let f74_collision = out_dir.join(format!("{f74}_SUBSET-12345678.h5"));
+        fs::write(&f73_collision, vec![1u8; 8]).unwrap();
+        fs::write(&f74_collision, vec![2u8; 8]).unwrap();
+        let batch_reqs = [f73, f74]
+            .into_iter()
+            .map(
+                |gid| insar_application_service::PendingExternalDownloadTaskRequest {
+                    dataset: "nisar_hdf5_subset".to_owned(),
+                    provider_label: "NISAR_SUBSET".to_owned(),
+                    item_id: gid.to_owned(),
+                    display_name: gid.to_owned(),
+                    acquisition_datetime: None,
+                    bbox: Some([94.0, 29.0, 95.0, 30.0]),
+                    output_root: out_dir.clone(),
+                    estimated_bytes: 1_000_000,
+                    frequencies: vec!["A".to_owned()],
+                    datasets: vec!["HV".to_owned()],
+                    band: Some("L".to_owned()),
+                    product_level: Some("RSLC".to_owned()),
+                    cache_key: None,
+                    mosaic_adjacent_frames: false,
+                },
+            )
+            .collect::<Vec<_>>();
+        let recorded = service
+            .record_pending_external_download_batch(&batch_reqs)
+            .unwrap();
+        let item_results = vec![
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: f73.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f73_collision.clone(),
+                bytes_written: 8,
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-12-18T00:00:00Z".to_owned(),
+            },
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: f74.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f74_collision.clone(),
+                bytes_written: 8,
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-12-18T00:00:01Z".to_owned(),
+            },
+        ];
+        assert!(service
+            .finalize_pending_external_download_batch(&recorded.task_id, &item_results, 10)
+            .unwrap());
+
+        let completed_from_store = service
+            .completed_download_destinations_for_task(&recorded.task_id)
+            .unwrap();
+        let res2 = write_nisar_multiframe_manifest_for_granules(
+            &out_dir,
+            "RSLC",
+            "L",
+            [94.0, 29.0, 95.0, 30.0],
+            &gids,
+            Some(&completed_from_store),
+        )
+        .unwrap();
+        assert_eq!(res2["written"], serde_json::json!(true));
+        let manifest2_path = std::path::PathBuf::from(res2["path"].as_str().unwrap());
+        assert_ne!(
+            manifest2_path, manifest1_path,
+            "second run with collision-suffixed filenames must not clobber earlier manifest"
+        );
+        assert_eq!(fs::read(&manifest1_path).unwrap(), manifest1_bytes);
+        let parsed2: insar_core::NisarMultiframeManifest =
+            serde_json::from_slice(&fs::read(&manifest2_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed2.groups[0].members[0].output_file.as_deref(),
+            Some(format!("{f73}_SUBSET-abcdef01.h5").as_str())
+        );
+        assert_eq!(
+            parsed2.groups[0].members[1].output_file.as_deref(),
+            Some(format!("{f74}_SUBSET-12345678.h5").as_str())
+        );
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn v2_rslc_concat_rearms_on_item_retry_and_dedups_watchers() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_v2_rslc_retry_rearm_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let db_path = root.join("tasks.sqlite");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        ));
+        service.startup().unwrap();
+
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+        let (f1, f2) = insar_download::nisar_rslc_concat::write_synthetic_rslc_pair_for_test(
+            &out_dir, gid1, 165, gid2, 166, 38,
+        );
+        let sz1 = fs::metadata(&f1).unwrap().len();
+        let sz2 = fs::metadata(&f2).unwrap().len();
+
+        let mk_req = |gid: &str, key: &str, sz: u64| {
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: gid.to_owned(),
+                display_name: gid.to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([94.0, 29.0, 95.0, 30.0]),
+                output_root: out_dir.clone(),
+                estimated_bytes: sz,
+                frequencies: vec!["A".to_owned()],
+                datasets: Vec::new(),
+                band: Some("L".to_owned()),
+                product_level: Some("RSLC".to_owned()),
+                cache_key: Some(key.to_owned()),
+                mosaic_adjacent_frames: false,
+            }
+        };
+        let recorded = service
+            .record_pending_external_download_batch(&[
+                mk_req(gid1, "retry1|rslc_concat=1", sz1),
+                mk_req(gid2, "retry2|rslc_concat=1", sz2),
+            ])
+            .unwrap();
+        let task_id = recorded.task_id.clone();
+
+        // Fail frame-2 while frame-1 completes so task settles as Failed.
+        let now_sec = "2026-12-18T00:00:00Z".to_owned();
+        let initial_results = vec![
+            insar_core::DownloadItemResult {
+                task_id: task_id.clone(),
+                item_id: gid1.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f1,
+                bytes_written: sz1,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec.clone(),
+            },
+            insar_core::DownloadItemResult {
+                task_id: task_id.clone(),
+                item_id: gid2.to_owned(),
+                outcome: insar_core::DownloadOutcome::Failed,
+                destination: f2.clone(),
+                bytes_written: 0,
+                attempt_count: 1,
+                failure: Some(insar_core::DownloadFailure {
+                    code: "TIMEOUT".to_owned(),
+                    reason_zh: "simulated network timeout".to_owned(),
+                    retryable: true,
+                }),
+                finished_at: now_sec.clone(),
+            },
+        ];
+        service
+            .finalize_pending_external_download_batch(&task_id, &initial_results, 10)
+            .unwrap();
+
+        let (status, rev) = service
+            .task_lifecycle_status_and_revision(&task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, insar_core::TaskLifecycleStatus::Failed);
+
+        // Initial watcher observes Failed, writes fallback_separate manifest, and exits.
+        let service_key = std::sync::Arc::as_ptr(&service) as usize;
+        assert!(spawn_nisar_rslc_concat_watcher_with_emitter(
+            std::sync::Arc::clone(&service),
+            task_id.clone(),
+            out_dir.clone(),
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L".to_owned(),
+            std::time::Duration::from_millis(10),
+            |_| {},
+        ));
+        // Wait for the initial watcher to finish finalization and release the active slot.
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let manifest_path = out_dir.join("multiframe_manifest.json");
+        while !manifest_path.exists()
+            || ACTIVE_RSLC_CONCAT_WATCHERS
+                .lock()
+                .unwrap()
+                .contains_key(&(service_key, task_id.clone()))
+        {
+            assert!(
+                std::time::Instant::now() < release_deadline,
+                "initial watcher must finalize fallback_separate manifest and release active slot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let fallback_manifest: insar_core::NisarMultiframeManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(fallback_manifest.groups[0].status, "fallback_separate");
+        assert_eq!(
+            fallback_manifest.groups[0].diagnostic.as_deref(),
+            Some("incomplete_group_frames")
+        );
+
+        // Install re-arm hook wired through the exact deduplicated watcher launcher.
+        let hook_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawned_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (rearm_tx, rearm_rx) = std::sync::mpsc::channel();
+        {
+            let weak_service = std::sync::Arc::downgrade(&service);
+            let hook_calls = std::sync::Arc::clone(&hook_calls);
+            let spawned_count = std::sync::Arc::clone(&spawned_count);
+            let rearm_tx = rearm_tx.clone();
+            service.set_nisar_rslc_concat_rearm_hook(std::sync::Arc::new(move |target| {
+                hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(svc) = weak_service.upgrade() else {
+                    return;
+                };
+                let aoi_bbox = target
+                    .aoi_geojson
+                    .as_ref()
+                    .and_then(extract_geojson_bbox_wgs84);
+                let tx = rearm_tx.clone();
+                if spawn_nisar_rslc_concat_watcher_with_emitter(
+                    svc,
+                    target.task_id.clone(),
+                    target.output_dir.clone(),
+                    aoi_bbox,
+                    target.band_hint.clone(),
+                    std::time::Duration::from_millis(10),
+                    move |ev| {
+                        let _ = tx.send(ev);
+                    },
+                ) {
+                    spawned_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+        }
+
+        // Resolve the persisted item_id for frame-2 and retry it via Download Center's unified item action.
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev,
+                page_index: 0,
+                page_size: 20,
+            })
+            .unwrap();
+        let item2_id = page
+            .items
+            .iter()
+            .find(|entry| resolve_nisar_granule_id_for_task_item(entry) == gid2)
+            .expect("frame-2 item must exist in task page")
+            .item
+            .item_id
+            .clone();
+
+        service
+            .task_item_action(
+                task_id.clone(),
+                Some(rev),
+                item2_id.clone(),
+                insar_application_service::UnifiedTaskItemAction::Retry,
+            )
+            .expect("retrying failed frame-2 item must succeed");
+        assert_eq!(
+            hook_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "retrying concat-enabled RSLC item must invoke re-arm hook"
+        );
+        assert_eq!(
+            spawned_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "first retry after watcher exit must spawn exactly one new watcher"
+        );
+
+        // Deduplication check: while the watcher is active (task is Queued), another spawn request MUST NOT spawn a duplicate.
+        assert!(
+            !spawn_nisar_rslc_concat_watcher_with_emitter(
+                std::sync::Arc::clone(&service),
+                task_id.clone(),
+                out_dir.clone(),
+                Some([94.0, 29.0, 95.0, 30.0]),
+                "L".to_owned(),
+                std::time::Duration::from_millis(10),
+                |_| {},
+            ),
+            "duplicate watcher spawn for an active (service, task_id) must be deduplicated"
+        );
+        // Clear the synthetic rearm flag we just set so the watcher exits cleanly after Completed.
+        {
+            let mut map = ACTIVE_RSLC_CONCAT_WATCHERS.lock().unwrap();
+            if let Some(flag) = map.get_mut(&(service_key, task_id.clone())) {
+                *flag = false;
+            }
+        }
+
+        // Now complete the retried frame-2 item; the task transitions to Completed.
+        service
+            .finalize_pending_external_download_batch_item(
+                "nisar_hdf5_subset",
+                &task_id,
+                &insar_core::DownloadItemResult {
+                    task_id: task_id.clone(),
+                    item_id: item2_id,
+                    outcome: insar_core::DownloadOutcome::Completed,
+                    destination: f2,
+                    bytes_written: sz2,
+                    attempt_count: 2,
+                    failure: None,
+                    finished_at: now_sec,
+                },
+            )
+            .expect("finalizing retried frame-2 item must succeed");
+
+        let concat_ev = rearm_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("re-armed watcher must run concat finalizer once retried frame completes");
+        assert_eq!(
+            concat_ev["ok"], true,
+            "unexpected concat event: {concat_ev}"
+        );
+        assert_eq!(concat_ev["mode"], "rslc_along_track_concat");
+
+        let concat_path = std::path::PathBuf::from(
+            concat_ev["output_path"]
+                .as_str()
+                .expect("concat event must contain output_path"),
+        );
+        assert!(
+            concat_path.exists() && fs::metadata(&concat_path).unwrap().len() > 0,
+            "combined *_CONCAT_SUBSET.h5 must exist and be non-empty"
+        );
+        assert!(
+            concat_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("_CONCAT_SUBSET")),
+            "unexpected concat output filename: {concat_path:?}"
+        );
+
+        let final_manifest: insar_core::NisarMultiframeManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(final_manifest.groups[0].status, "rslc_concat_completed");
+
+        // Both Store item destinations must now point to the concatenated output.
+        let completed_from_store = service
+            .completed_download_destinations_for_task(&task_id)
+            .unwrap();
+        assert_eq!(completed_from_store.len(), 2);
+        for dest in completed_from_store.values() {
+            assert_eq!(dest, &concat_path);
+        }
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multiframe_synthesis_event_persists_static_code_only_and_rejects_raw_diagnostics() {
+        assert_eq!(
+            extract_static_multiframe_code(
+                "NISAR_RSLC_CONCAT_IO: H5Dread failed on /data/my user/f.h5"
+            ),
+            Some("NISAR_RSLC_CONCAT_IO".to_owned())
+        );
+        assert_eq!(
+            extract_static_multiframe_code("STORE_DESTINATION_UPDATE_FAILED: sqlite busy"),
+            Some("NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED".to_owned())
+        );
+        assert_eq!(
+            extract_static_multiframe_code("incomplete_group_frames"),
+            Some("NISAR_RSLC_CONCAT_INCOMPLETE_GROUP".to_owned())
+        );
+        assert_eq!(
+            extract_static_multiframe_code(
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_static_multiframe_code("C:\\My Docs\\secret folder\\f14.h5"),
+            None
+        );
+        assert_eq!(
+            extract_static_multiframe_code("NISAR_RSLC_CONCAT_FAKE_SECRET_123"),
+            None
+        );
+        assert_eq!(
+            extract_static_multiframe_code("NISAR_L2_MOSAIC_UNKNOWN_TOKEN"),
+            None
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "eostage-multiframe-event-persist-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("state").join("tasks.sqlite3"),
+            ),
+        );
+        service.startup().unwrap();
+        let batch_reqs = ["f13", "f14"]
+            .into_iter()
+            .map(
+                |gid| insar_application_service::PendingExternalDownloadTaskRequest {
+                    dataset: "nisar_hdf5_subset".to_owned(),
+                    provider_label: "NISAR_SUBSET".to_owned(),
+                    item_id: gid.to_owned(),
+                    display_name: gid.to_owned(),
+                    acquisition_datetime: None,
+                    bbox: Some([102.0, 23.0, 102.3, 23.4]),
+                    output_root: out_dir.clone(),
+                    estimated_bytes: 1_000_000,
+                    frequencies: vec!["A".to_owned()],
+                    datasets: vec!["HH".to_owned()],
+                    band: Some("L".to_owned()),
+                    product_level: Some("RSLC".to_owned()),
+                    cache_key: None,
+                    mosaic_adjacent_frames: true,
+                },
+            )
+            .collect::<Vec<_>>();
+        let task_id = service
+            .record_pending_external_download_batch(&batch_reqs)
+            .unwrap()
+            .task_id;
+
+        let mut events = vec![
+            serde_json::json!({
+                "ok": false,
+                "mode": "rslc_along_track_concat",
+                "fallback_separate": true,
+                "group_id": "cycle_037_track_155_A_f13_14",
+                "task_id": task_id,
+                "error": "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE: Bearer leaked-secret /data/private user/out.h5",
+            }),
+            serde_json::json!({
+                "ok": true,
+                "warning_kind": "manifest_write_failed",
+                "manifest_written": false,
+                "code": "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED",
+                "task_id": task_id,
+                "warning": "/data/private user/multiframe_manifest.json permission denied",
+            }),
+        ];
+        persist_multiframe_synthesis_events(&service, &task_id, &mut events);
+        assert_eq!(events[0]["code"], "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE");
+        assert!(
+            events[0].get("error").is_none(),
+            "raw error text must be stripped from emitted events"
+        );
+        assert_eq!(events[1]["code"], "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED");
+        assert!(events[1].get("warning").is_none());
+        assert!(events[1].get("fallback_separate").is_none());
+
+        let (_, rev) = service
+            .task_lifecycle_status_and_revision(&task_id)
+            .unwrap()
+            .unwrap();
+        let page = service
+            .task_event_page(&insar_application_service::StoreTaskEventPageRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev,
+                before_sequence: None,
+                page_size: 20,
+            })
+            .unwrap();
+        let fallback_items: Vec<_> = page
+            .items
+            .iter()
+            .filter(|item| item.message_zh.contains("fallback_separate"))
+            .collect();
+        assert_eq!(
+            fallback_items.len(),
+            1,
+            "manifest write warning must NOT be persisted as a group-less fallback_separate event"
+        );
+        let fallback_item = fallback_items[0];
+        assert_eq!(fallback_item.level, "warning");
+        assert_eq!(fallback_item.event_kind, "updated");
+        assert_eq!(
+            fallback_item.code.as_deref(),
+            Some("NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE")
+        );
+        assert_eq!(
+            fallback_item.item_label.as_deref(),
+            Some("cycle_037_track_155_A_f13_14")
+        );
+        assert!(!fallback_item.message_zh.contains("leaked-secret"));
+        assert!(!fallback_item.message_zh.contains("private user"));
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn geodata_cancel_scope_and_sleep_cancellable_abort_promptly() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel_flag);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            trigger.store(true, AtomicOrdering::Release);
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = with_geodata_cancel_scope(Some(Arc::clone(&cancel_flag)), || {
+            assert!(!is_geodata_cancelled(None));
+            let res = sleep_cancellable(Duration::from_secs(5), "TEST_CANCEL_SLEEP");
+            assert!(is_geodata_cancelled(None));
+            res
+        });
+        let _ = handle.join();
+
+        assert!(
+            matches!(outcome, Err(ref e) if e.contains("CANCELLED")),
+            "expected CANCELLED error, got {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "sleep_cancellable must exit promptly once cancel_flag is raised"
+        );
+        assert!(
+            !is_geodata_cancelled(None),
+            "cancel scope guard must restore slot"
+        );
     }
 }

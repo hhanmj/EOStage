@@ -1096,6 +1096,34 @@ pub(crate) fn exact_nisar_primary_href(locator: &str, expected_file_name: Option
         && expected_file_name.is_none_or(|expected| *file_name == expected)
 }
 
+pub(crate) fn valid_nisar_remote_subset_href(locator: &str, expected_file_name: &str) -> bool {
+    let Ok(parsed) = Url::parse(locator) else {
+        return false;
+    };
+    let Some(segments) = parsed
+        .path_segments()
+        .map(|segments| segments.collect::<Vec<_>>())
+    else {
+        return false;
+    };
+    let approved_host = matches!(
+        parsed.host_str().map(|host| host.to_ascii_lowercase()),
+        Some(host)
+            if host == "nisar.asf.earthdatacloud.nasa.gov"
+                || host == "cumulus.asf.earthdatacloud.nasa.gov"
+                || host == "datapool.asf.alaska.edu"
+    );
+    parsed.scheme() == "https"
+        && approved_host
+        && parsed.port_or_known_default() == Some(443)
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && segments.first().copied() == Some("NISAR")
+        && segments.last().copied() == Some(expected_file_name)
+}
+
 /// Construct one frozen CDSE archive access object from the immutable catalogue
 /// snapshot plus already-reviewed filename, size, and checksum evidence.
 ///

@@ -45,30 +45,12 @@ const scopedSource = (url: string) =>
 
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (
-      specifier === "react-leaflet" ||
-      specifier === "@/components/map/leafletBindings" ||
-      specifier.includes("leafletBindings")
-    ) {
-      return {
-        url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "leaflet") {
-      return {
-        url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (
       url.endsWith("/DesktopAgentWorkbench.tsx") ||
-      url.endsWith("/WorkbenchMap.tsx") ||
-      url.endsWith("/reactLeafletBoundaryStub.tsx") ||
-      url.endsWith("/leafletBoundaryStub.ts")
+      url.endsWith("/WorkbenchMap.tsx")
     ) {
       return {
         format: "module",
@@ -254,8 +236,6 @@ test("Native macOS 2026-11-19 independent audit 6 fixes verification", async (su
 
       // Inside old session, switch model to tokenh / neohorse-1.5-flash-preview
       fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-      await waitFor(() => assert.ok(view.getByTestId("model-picker-active-channel-header")));
-      fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
       await waitFor(() => assert.ok(view.getByTestId("model-picker-channel-tokenh")));
       fireEvent.click(view.getByTestId("model-picker-channel-tokenh"));
       await waitFor(() =>

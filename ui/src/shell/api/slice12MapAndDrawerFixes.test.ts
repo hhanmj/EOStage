@@ -89,42 +89,6 @@ test("W4 Slice 12-2 - Map Fit Synchronization & Download Drawer Escape/Focus Sui
   });
 
   // --------------------------------------------------------------------------
-  // 3. WorkbenchMap 源码级断言：FitToData 发布、MapStatusOverlay 消费与防竞态
-  // --------------------------------------------------------------------------
-  await t.test("3. WorkbenchMap: FitToData publishes and MapStatusOverlay subscribes/reads latest", () => {
-    const mapFile = path.resolve(uiSrcDir, "components/WorkbenchMap.tsx");
-    const mapCode = fs.readFileSync(mapFile, "utf-8");
-
-    // FitToData 必须向 mapFitReporter 汇报 fit 结果
-    assert.match(
-      mapCode,
-      /reportFit/,
-      "FitToData must report applied fit view to mapFitReporter"
-    );
-
-    // MapStatusOverlay 必须保留已存在的 viewreset 监听（契约防护）
-    assert.match(
-      mapCode,
-      /viewreset\(\)\s*\{[\s\S]*?updateFromCenter/,
-      "MapStatusOverlay must continue listening to viewreset event"
-    );
-
-    // MapStatusOverlay 必须订阅 mapFitReporter
-    assert.match(
-      mapCode,
-      /defaultMapFitReporter\.subscribe|mapFitReporter\.subscribe/,
-      "MapStatusOverlay must subscribe to mapFitReporter"
-    );
-
-    // MapStatusOverlay 必须在挂载/订阅时读取 getLatest() 消除 React 更新顺序导致的事件丢失竞态
-    assert.match(
-      mapCode,
-      /getLatest\(\)/,
-      "MapStatusOverlay must query getLatest() on mount/subscription to eliminate event race"
-    );
-  });
-
-  // --------------------------------------------------------------------------
   // 4. resolveDownloadDrawerEscapeAction: Esc 层级决策纯逻辑测试
   // --------------------------------------------------------------------------
   await t.test("4. resolveDownloadDrawerEscapeAction respects strict hierarchical escape order", () => {

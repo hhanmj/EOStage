@@ -1025,7 +1025,10 @@ pub fn ensure_gee_python_env(
         "earthengine-api",
         "requests",
     ]);
-    if let Some(px) = proxy_url.filter(|s| !s.trim().is_empty()) {
+    if super::is_gee_proxy_explicitly_direct(app_data_dir) {
+        pip_cmd.env("NO_PROXY", "*");
+        pip_cmd.env("no_proxy", "*");
+    } else if let Some(px) = proxy_url.filter(|s| !s.trim().is_empty()) {
         pip_cmd.env("HTTPS_PROXY", px);
         pip_cmd.env("HTTP_PROXY", px);
     }
@@ -1210,7 +1213,10 @@ if __name__ == "__main__":
     cmd.env("EOSTAGE_GEE_RESULT_JSON", &result_json_path);
     cmd.env("EOSTAGE_GEE_PREVIEW_PNG", &preview_png_path);
     cmd.env("EOSTAGE_GEE_USER_SCRIPT", &user_script_path);
-    if let Some(px) = proxy_url.filter(|s| !s.trim().is_empty()) {
+    if super::is_gee_proxy_explicitly_direct(app_data_dir) {
+        cmd.env("NO_PROXY", "*");
+        cmd.env("no_proxy", "*");
+    } else if let Some(px) = proxy_url.filter(|s| !s.trim().is_empty()) {
         cmd.env("HTTPS_PROXY", px);
         cmd.env("HTTP_PROXY", px);
     }

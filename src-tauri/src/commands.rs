@@ -23,33 +23,36 @@ use insar_application_service::{
     BurstCreateAssetTaskRequest, BurstCreateHistoricalAssetTaskRequest, CdseLoginRequest,
     CdseNetworkDiagnosticResult, CdseNetworkMode, CdseQuicklookRequest, CdseQuicklookResponse,
     CdseSessionStatus, CoreServiceSnapshot, DemConversionRequest, DemTaskPlan, DemTaskPlanRequest,
-    DemTaskRequest, DemTaskSettings, EffectiveCapabilityStatus, GacosConfirmRequest,
-    GacosCreateImportTaskRequest, GacosCreateResultTaskRequest, GacosResultImportRequest,
-    GacosSupplyResultLinkRequest, GeoBoundaryCountriesResult, GeoBoundaryLevelsRequest,
-    GeoBoundaryLevelsResult, GeoBoundaryResolveRequest, GeoBoundaryUnitsRequest,
-    GeoBoundaryUnitsResult, LandsatAssetDetailsRequest, LandsatAssetDetailsResponse,
-    LandsatBrowseRequest, LandsatBrowseResponse, LandsatCreateAssetTaskRequest,
-    LandsatCreateBundleTaskRequest, NisarAppendSubsetBatchTaskV2Request,
-    NisarAppendSubsetContextV2, NisarAppendSubsetContextV2Request,
-    NisarConfirmSubsetBatchTaskV2Request, NisarConfirmSubsetTaskV2Request,
-    NisarCreateRemoteSubsetTaskRequest, NisarCreateSubsetSuccessorTaskV2Request,
+    DemTaskRequest, DemTaskSettings, EffectiveCapabilityStatus,
+    ExportDownloadTaskManifestCsvRequest, ExportDownloadTaskManifestCsvResponse,
+    GacosConfirmRequest, GacosCreateImportTaskRequest, GacosCreateResultTaskRequest,
+    GacosResultImportRequest, GacosSupplyResultLinkRequest, GeoBoundaryCountriesResult,
+    GeoBoundaryLevelsRequest, GeoBoundaryLevelsResult, GeoBoundaryResolveRequest,
+    GeoBoundaryUnitsRequest, GeoBoundaryUnitsResult, LandsatAssetDetailsRequest,
+    LandsatAssetDetailsResponse, LandsatBrowseRequest, LandsatBrowseResponse,
+    LandsatCreateAssetTaskRequest, LandsatCreateBundleTaskRequest,
+    NisarAppendSubsetBatchTaskV2Request, NisarAppendSubsetContextV2,
+    NisarAppendSubsetContextV2Request, NisarConfirmSubsetBatchTaskV2Request,
+    NisarConfirmSubsetTaskV2Request, NisarCreateRemoteSubsetTaskRequest,
+    NisarCreateSubsetSuccessorTaskV2Request, NisarCreateSubsetTaskFromScenesV2Request,
     NisarPreflightSubsetAppendV2, NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
     NisarPreflightSubsetBatchV2Request, NisarPrepareSubsetBatchV2Request,
     NisarPrepareSubsetIntentV2Request, NisarPreparedSubsetBatchV2, NisarPreparedSubsetIntentV2,
     NisarRemoteSubsetCapability, OrbitDirectoryMatchRequest, OrbitTaskRequest, PreviewAssetRequest,
     PreviewSaveRequest, PreviewSaveResponse, ProviderConnectivityResult, ResolvedPreviewAsset,
-    ReviewedMpcCreateAssetTaskRequest, SarDownloadPolicySettings, SarSearchProgressUpdate,
-    SceneImportRequest, Sentinel2CreateArchiveBatchTaskRequest,
-    Sentinel2CreateArchiveBatchTaskResult, Sentinel2CreateArchiveTaskRequest,
-    Sentinel2CreateBandTaskRequest, Sentinel2MapPreviewRequest, Sentinel2MapPreviewResponse,
-    StandaloneDemAoiTaskRequest, StandaloneDemRequest, StandaloneOrbitTaskRequest,
-    StoreDemConversionSource, StoreDemConversionSourceRequest, StoreDemSourceIdentity,
-    StoreTaskConflictFilesRequest, StoreTaskEventPage, StoreTaskEventPageRequest,
-    StoreTaskHistoryPage, StoreTaskHistoryPageRequest, StoreTaskOutputDirectoryRequest,
-    StoreTaskSourceBatchPage, StoreTaskSourceBatchPageRequest, TaskConflictFileDeleteResult,
-    TaskConflictFileExpectation, TaskConflictFileList, UsgsM2mDesktopSessionStatus,
-    UsgsM2mLoginRequest, WorkspaceCreateRequest, WorkspaceNamedNodeRequest, WorkspaceOpenRequest,
-    WorkspacePrepareLocationRequest, WorkspacePreparedLocation, WorkspaceSelectNodeRequest,
+    ReviewedMpcCreateAssetTaskRequest, S1BurstSafePlanReport, S1BurstSafePlanRequest,
+    SarDownloadPolicySettings, SarSearchProgressUpdate, SceneImportRequest,
+    Sentinel2CreateArchiveBatchTaskRequest, Sentinel2CreateArchiveBatchTaskResult,
+    Sentinel2CreateArchiveTaskRequest, Sentinel2CreateBandTaskRequest, Sentinel2MapPreviewRequest,
+    Sentinel2MapPreviewResponse, StandaloneDemAoiTaskRequest, StandaloneDemRequest,
+    StandaloneOrbitTaskRequest, StoreDemConversionSource, StoreDemConversionSourceRequest,
+    StoreDemSourceIdentity, StoreTaskConflictFilesRequest, StoreTaskEventPage,
+    StoreTaskEventPageRequest, StoreTaskHistoryPage, StoreTaskHistoryPageRequest,
+    StoreTaskOutputDirectoryRequest, StoreTaskSourceBatchPage, StoreTaskSourceBatchPageRequest,
+    TaskConflictFileDeleteResult, TaskConflictFileExpectation, TaskConflictFileList,
+    UsgsM2mDesktopSessionStatus, UsgsM2mLoginRequest, WorkspaceCreateRequest,
+    WorkspaceNamedNodeRequest, WorkspaceOpenRequest, WorkspacePrepareLocationRequest,
+    WorkspacePreparedLocation, WorkspaceSelectNodeRequest,
 };
 use insar_core::{
     AppendTaskFromSourceBatchRequest, AppendTaskFromWorkbenchRequest,
@@ -570,19 +573,40 @@ pub fn application_open_external_url(
 }
 
 #[tauri::command]
-pub fn application_open_download_task_output(
+pub async fn application_open_download_task_output(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: StoreTaskOutputDirectoryRequest,
 ) -> Result<OpenTaskOutputDirectoryAck, ShellError> {
     validate_application_window(&window)?;
-    let resolved = state
-        .open_task_output_directory(&request)
-        .map_err(application_error)?;
-    Ok(OpenTaskOutputDirectoryAck {
-        task_id: resolved.task_id,
-        revision: resolved.revision,
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let resolved = app
+            .state::<ApplicationServiceState>()
+            .open_task_output_directory(&request)
+            .map_err(application_error)?;
+        Ok(OpenTaskOutputDirectoryAck {
+            task_id: resolved.task_id,
+            revision: resolved.revision,
+        })
     })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_export_download_task_manifest_csv(
+    window: tauri::WebviewWindow,
+    request: ExportDownloadTaskManifestCsvRequest,
+) -> Result<ExportDownloadTaskManifestCsvResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .export_download_task_manifest_csv(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -596,13 +620,35 @@ pub fn application_aoi_import(
 }
 
 #[tauri::command]
-pub fn application_aoi_normalize(
+pub async fn application_aoi_normalize(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: ApplicationAoiNormalizeRequest,
 ) -> Result<Value, ShellError> {
     validate_application_window(&window)?;
-    state.aoi_normalize(&request).map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .aoi_normalize(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_inspect_local_gis_file(
+    window: tauri::WebviewWindow,
+    request: crate::local_gis_drop::InspectLocalGisFileRequest,
+) -> Result<Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(app
+            .state::<ApplicationServiceState>()
+            .inspect_local_gis_file(&request))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1016,59 +1062,83 @@ pub fn application_working_aoi(
 }
 
 #[tauri::command]
-pub fn application_plan_dem_task(
+pub async fn application_plan_dem_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: DemTaskPlanRequest,
 ) -> Result<DemTaskPlan, ShellError> {
     validate_application_window(&window)?;
-    state.plan_dem_task(&request).map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .plan_dem_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_create_dem_task(
+pub async fn application_create_dem_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: DemTaskRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state.create_dem_task(&request).map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_dem_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_handoff_dem_conversion(
+pub async fn application_handoff_dem_conversion(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: DemConversionRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .handoff_dem_conversion(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .handoff_dem_conversion(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_resolve_dem_conversion_source(
+pub async fn application_resolve_dem_conversion_source(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: StoreDemConversionSourceRequest,
 ) -> Result<Option<StoreDemConversionSource>, ShellError> {
     validate_application_window(&window)?;
-    state
-        .resolve_dem_conversion_source(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .resolve_dem_conversion_source(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_set_dem_source_identity(
+pub async fn application_set_dem_source_identity(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     identity: StoreDemSourceIdentity,
 ) -> Result<StoreDemSourceIdentity, ShellError> {
     validate_application_window(&window)?;
-    state
-        .set_dem_source_identity(&identity)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .set_dem_source_identity(&identity)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1195,71 +1265,99 @@ pub async fn application_standalone_dem(
 }
 
 #[tauri::command]
-pub fn application_create_standalone_dem_task(
+pub async fn application_create_standalone_dem_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: StandaloneDemAoiTaskRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .create_standalone_dem_task(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_standalone_dem_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_import_scenes(
+pub async fn application_import_scenes(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: SceneImportRequest,
 ) -> Result<Value, ShellError> {
     validate_application_window(&window)?;
-    state.import_scenes(&request).map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .import_scenes(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_match_orbits_directory(
+pub async fn application_match_orbits_directory(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: OrbitDirectoryMatchRequest,
 ) -> Result<Value, ShellError> {
     validate_application_window(&window)?;
-    state
-        .match_orbits_directory(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .match_orbits_directory(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_create_companion_orbit_task(
+pub async fn application_create_companion_orbit_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     source_task_id: String,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .create_companion_orbit_task(&source_task_id)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_companion_orbit_task(&source_task_id)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_create_orbit_task(
+pub async fn application_create_orbit_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: OrbitTaskRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state.create_orbit_task(&request).map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_orbit_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_create_standalone_orbit_task(
+pub async fn application_create_standalone_orbit_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: StandaloneOrbitTaskRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .create_standalone_orbit_task(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_standalone_orbit_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1286,6 +1384,44 @@ pub async fn application_source_views(
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<ApplicationServiceState>()
             .source_views()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_retire_source_view(
+    window: tauri::WebviewWindow,
+    resource_id: String,
+    expected_batch_id: Option<String>,
+    cutoff_at: Option<String>,
+) -> Result<bool, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .retire_source_view(
+                &resource_id,
+                expected_batch_id.as_deref(),
+                cutoff_at.as_deref(),
+            )
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_record_source_view_batch(
+    window: tauri::WebviewWindow,
+    request: insar_application_service::RecordSourceViewBatchRequest,
+) -> Result<insar_application_service::RecordSourceViewBatchOutcome, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .record_source_view_batch(request)
             .map_err(application_error)
     })
     .await
@@ -1991,6 +2127,12 @@ pub async fn credential_update_field(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+pub(crate) fn earthdata_auth_proxy_policy(
+    state: &ApplicationServiceState,
+) -> insar_core::ProxyPolicy {
+    state.channel_proxy_policy(insar_core::NetworkSourceChannel::Earthdata)
+}
+
 #[tauri::command]
 pub async fn credential_earthdata_auth(
     window: tauri::WebviewWindow,
@@ -1998,9 +2140,7 @@ pub async fn credential_earthdata_auth(
 ) -> Result<DesktopEarthdataAuth, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
-    let proxy_policy = app
-        .state::<ApplicationServiceState>()
-        .ordinary_proxy_policy();
+    let proxy_policy = earthdata_auth_proxy_policy(&app.state::<ApplicationServiceState>());
     tauri::async_runtime::spawn_blocking(move || {
         credential_earthdata_auth_blocking(proxy_policy, force)
     })
@@ -2507,172 +2647,298 @@ pub fn application_nisar_remote_subset_capability(
 }
 
 #[tauri::command]
-pub fn application_create_nisar_remote_subset_task(
+pub async fn application_create_nisar_remote_subset_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: NisarCreateRemoteSubsetTaskRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .create_nisar_remote_subset_task(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_nisar_remote_subset_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_prepare_nisar_subset_intent_v2(
+pub async fn application_prepare_nisar_subset_intent_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: NisarPrepareSubsetIntentV2Request,
 ) -> Result<NisarPreparedSubsetIntentV2, ShellError> {
     validate_application_window(&window)?;
-    state
-        .prepare_nisar_subset_intent_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .prepare_nisar_subset_intent_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_confirm_nisar_subset_task_v2(
+pub async fn application_confirm_nisar_subset_task_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: NisarConfirmSubsetTaskV2Request,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .confirm_nisar_subset_task_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .confirm_nisar_subset_task_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_preflight_nisar_subset_batch_v2(
+pub async fn application_preflight_nisar_subset_batch_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: NisarPreflightSubsetBatchV2Request,
 ) -> Result<NisarPreflightSubsetBatchV2, ShellError> {
     validate_application_window(&window)?;
-    state
-        .preflight_nisar_subset_batch_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .preflight_nisar_subset_batch_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_prepare_nisar_subset_batch_v2(
+pub async fn application_prepare_nisar_subset_batch_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: NisarPrepareSubsetBatchV2Request,
 ) -> Result<NisarPreparedSubsetBatchV2, ShellError> {
     validate_application_window(&window)?;
-    state
-        .prepare_nisar_subset_batch_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .prepare_nisar_subset_batch_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_confirm_nisar_subset_batch_task_v2(
+pub async fn application_confirm_nisar_subset_batch_task_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: NisarConfirmSubsetBatchTaskV2Request,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .confirm_nisar_subset_batch_task_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    let app_for_watcher = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let snapshot = state
+            .confirm_nisar_subset_batch_task_v2(&request)
+            .map_err(application_error)?;
+        if request.concat_adjacent_rslc_frames {
+            let aoi_bbox_wgs84 = request.items.first().and_then(|item| {
+                crate::geodata_tools::extract_geojson_bbox_wgs84(
+                    &item.prepared_intent.requested_geometry.canonical_geojson,
+                )
+            });
+            let band_hint = request
+                .items
+                .first()
+                .and_then(|item| item.source_item_id.contains("NISAR_S1_").then_some("S"))
+                .unwrap_or("L")
+                .to_owned();
+            let service = state.agent_application().0;
+            crate::geodata_tools::spawn_nisar_rslc_concat_after_v2_task(
+                app_for_watcher,
+                service,
+                request.task_id,
+                request.output_root,
+                aoi_bbox_wgs84,
+                band_hint,
+            );
+        }
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_append_nisar_subset_batch_task_v2(
+pub async fn application_create_nisar_subset_task_from_scenes_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
+    request: NisarCreateSubsetTaskFromScenesV2Request,
+) -> Result<CoreServiceSnapshot, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let concat_after = request.concat_adjacent_rslc_frames;
+    let task_id = request.task_id.clone();
+    let output_root = request.output_root.clone();
+    let aoi_bbox_wgs84 =
+        crate::geodata_tools::extract_geojson_bbox_wgs84(&request.subset_draft_geometry);
+    let band_hint = if request
+        .items
+        .first()
+        .is_some_and(|item| item.file_name.starts_with("NISAR_S1_"))
+    {
+        "S"
+    } else {
+        "L"
+    }
+    .to_owned();
+    let app_for_watcher = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let snapshot = state
+            .create_nisar_subset_task_from_scenes_v2(&request)
+            .map_err(application_error)?;
+        if concat_after {
+            let service = state.agent_application().0;
+            crate::geodata_tools::spawn_nisar_rslc_concat_after_v2_task(
+                app_for_watcher,
+                service,
+                task_id,
+                output_root,
+                aoi_bbox_wgs84,
+                band_hint,
+            );
+        }
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_append_nisar_subset_batch_task_v2(
+    window: tauri::WebviewWindow,
     request: NisarAppendSubsetBatchTaskV2Request,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .append_nisar_subset_batch_task_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .append_nisar_subset_batch_task_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_read_nisar_subset_append_context_v2(
+pub async fn application_read_nisar_subset_append_context_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: NisarAppendSubsetContextV2Request,
 ) -> Result<NisarAppendSubsetContextV2, ShellError> {
     validate_application_window(&window)?;
-    state
-        .read_nisar_subset_append_context_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .read_nisar_subset_append_context_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_preflight_nisar_subset_append_v2(
+pub async fn application_preflight_nisar_subset_append_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: NisarPreflightSubsetAppendV2Request,
 ) -> Result<NisarPreflightSubsetAppendV2, ShellError> {
     validate_application_window(&window)?;
-    state
-        .preflight_nisar_subset_append_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .preflight_nisar_subset_append_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_create_nisar_subset_successor_task_v2(
+pub async fn application_create_nisar_subset_successor_task_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: NisarCreateSubsetSuccessorTaskV2Request,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .create_nisar_subset_successor_task_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_nisar_subset_successor_task_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_read_nisar_archived_recovery_context_v2(
+pub async fn application_read_nisar_archived_recovery_context_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     source_task_id: String,
     new_task_id: String,
 ) -> Result<insar_application_service::NisarArchivedRecoveryContextV2, ShellError> {
     validate_application_window(&window)?;
-    state
-        .read_nisar_archived_recovery_context_v2(&source_task_id, &new_task_id)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .read_nisar_archived_recovery_context_v2(&source_task_id, &new_task_id)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_create_nisar_archived_recovery_v2(
+pub async fn application_create_nisar_archived_recovery_v2(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: insar_application_service::NisarCreateArchivedRecoveryV2Request,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .create_nisar_archived_recovery_v2(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_nisar_archived_recovery_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_resume_nisar_subset_task(
+pub async fn application_resume_nisar_subset_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     task_id: String,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .resume_nisar_subset_task(&task_id)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .resume_nisar_subset_task(&task_id)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_start_newly_confirmed_task(
+pub async fn application_start_newly_confirmed_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     task_id: String,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .start_newly_confirmed_task(&task_id)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .start_newly_confirmed_task(&task_id)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -2710,6 +2976,33 @@ pub async fn application_create_task(
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<ApplicationServiceState>()
             .create_task(batch_id, revision, item_ids, options)
+    })
+    .await
+    .map_err(|_| insar_core::TypedError {
+        code: "V3_APPLICATION_UNAVAILABLE".to_owned(),
+        message_zh: "任务服务暂不可用".to_owned(),
+        retryable: true,
+        needs_account: None,
+        needs_user_confirmation: false,
+    })?
+}
+
+#[tauri::command]
+pub async fn application_create_asf_full_scene_task(
+    window: tauri::WebviewWindow,
+    request: insar_application_service::CreateAsfFullSceneTaskRequest,
+) -> Result<insar_core::TaskRef, insar_core::TypedError> {
+    validate_application_window(&window).map_err(|error| insar_core::TypedError {
+        code: error.code.to_owned(),
+        message_zh: "窗口未授权".to_owned(),
+        retryable: false,
+        needs_account: None,
+        needs_user_confirmation: false,
+    })?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_asf_full_scene_task(request)
     })
     .await
     .map_err(|_| insar_core::TypedError {
@@ -2792,15 +3085,19 @@ pub async fn application_create_download_task(
 }
 
 #[tauri::command]
-pub fn application_append_download_task(
+pub async fn application_append_download_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: StoreAppendTaskRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .append_download_task(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .append_download_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -2820,15 +3117,19 @@ pub async fn application_create_task_from_workbench(
 }
 
 #[tauri::command]
-pub fn application_append_task_from_workbench(
+pub async fn application_append_task_from_workbench(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: AppendTaskFromWorkbenchRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .append_task_from_workbench(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .append_task_from_workbench(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -2978,63 +3279,99 @@ pub async fn application_query_reacquire_status(
 }
 
 #[tauri::command]
-pub fn application_append_task_from_source_batch(
+pub async fn application_append_task_from_source_batch(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: AppendTaskFromSourceBatchRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .append_task_from_source_batch(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .append_task_from_source_batch(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_create_task_from_historical_source_batch(
+pub async fn application_create_task_from_historical_source_batch(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: CreateTaskFromHistoricalSourceBatchRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .create_task_from_historical_source_batch(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_task_from_historical_source_batch(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_create_burst_asset_task(
+pub async fn application_create_burst_asset_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: BurstCreateAssetTaskRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .create_burst_asset_task(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_burst_asset_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_append_burst_asset_task(
+pub async fn application_plan_s1_burst_safe(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
+    request: S1BurstSafePlanRequest,
+) -> Result<S1BurstSafePlanReport, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(app
+            .state::<ApplicationServiceState>()
+            .plan_s1_burst_safe(&request))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_append_burst_asset_task(
+    window: tauri::WebviewWindow,
     request: BurstAppendAssetTaskRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .append_burst_asset_task(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .append_burst_asset_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_create_historical_burst_asset_task(
+pub async fn application_create_historical_burst_asset_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: BurstCreateHistoricalAssetTaskRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .create_historical_burst_asset_task(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_historical_burst_asset_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -3113,27 +3450,35 @@ pub async fn application_update_download_task(
 }
 
 #[tauri::command]
-pub fn application_update_download_task_view(
+pub async fn application_update_download_task_view(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: StoreUpdateTaskViewRequest,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
-        .update_download_task_view(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .update_download_task_view(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_archive_download_task(
+pub async fn application_archive_download_task(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: StoreArchiveTaskRequest,
 ) -> Result<ArchiveDownloadTaskAck, ShellError> {
     validate_application_window(&window)?;
-    state
-        .archive_download_task(&request)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .archive_download_task(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -3273,12 +3618,23 @@ pub async fn check_existing_downloaded_scenes(
     window: tauri::WebviewWindow,
     items: Vec<insar_application_service::ExistingDownloadCheckItem>,
     target_dir: Option<String>,
-) -> Result<Vec<insar_application_service::ExistingDownloadMatch>, ShellError> {
+    search_batch_id: Option<String>,
+    selected_ids: Option<Vec<String>>,
+    all_matching: Option<bool>,
+) -> Result<insar_application_service::ExistingDownloadPrecheckResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<ApplicationServiceState>()
-            .check_existing_downloaded_scenes(items, target_dir)
+            .check_existing_downloaded_scenes_precheck(
+                insar_application_service::ExistingDownloadPrecheckRequest {
+                    scenes: items,
+                    target_dir,
+                    search_batch_id,
+                    selected_ids: selected_ids.unwrap_or_default(),
+                    all_matching: all_matching.unwrap_or(false),
+                },
+            )
             .map_err(application_error)
     })
     .await
@@ -3332,6 +3688,7 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
         if context != "invalid request reason redacted" {
             return ShellError::application_service_with_context(code, context);
         }
+        return ShellError::new(code, "application_service.invalid_request");
     }
     if let insar_application_service::ApplicationServiceError::Provider(source) = &error {
         // The provider owns this numeric status. Never forward its raw response,
@@ -3513,30 +3870,157 @@ fn sanitize_diagnostic_values(values: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn contains_unix_absolute_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &ch) in bytes.iter().enumerate() {
+        if ch != b'/' {
+            continue;
+        }
+        let at_token_start = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'(' | b'[' | b'{' | b':' | b',' | b';' | b'"' | b'\'' | b'='
+            )
+            || text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| matches!(prev, '，' | '：' | '（' | '【' | '；'));
+        if at_token_start
+            && text[idx + 1..]
+                .chars()
+                .next()
+                .is_some_and(|next| !next.is_whitespace())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_host_port(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &ch) in bytes.iter().enumerate() {
+        if ch != b':' {
+            continue;
+        }
+        let digit_len = bytes[idx + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digit_len == 0 {
+            continue;
+        }
+        if idx > 0 && bytes[idx - 1] == b']' {
+            return true;
+        }
+        let id_len = bytes[..idx]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(**b, b'.' | b'-' | b'_'))
+            .count();
+        if id_len == 0 {
+            continue;
+        }
+        let ident_lower = text[idx - id_len..idx].to_ascii_lowercase();
+        if matches!(ident_lower.as_str(), "epsg" | "crs" | "ogc" | "urn") {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
     let trimmed = reason.trim();
-    let bounded = trimmed.chars().count() <= 240;
+    let bounded = !trimmed.is_empty() && trimmed.chars().count() <= 240;
     let safe = trimmed.chars().all(|character| {
-        character.is_alphanumeric()
-            || character.is_whitespace()
-            || matches!(
-                character,
-                '_' | '-' | '.' | ',' | ':' | ';' | '(' | ')' | '+' | '=' | '>' | '<'
-            )
+        !character.is_control()
+            && (character.is_alphanumeric()
+                || character == ' '
+                || matches!(
+                    character,
+                    '.' | ','
+                        | ':'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '-'
+                        | '_'
+                        | '+'
+                        | '/'
+                        | '%'
+                        | '~'
+                        | '，'
+                        | '。'
+                        | '：'
+                        | '；'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '、'
+                        | '·'
+                        | '！'
+                        | '？'
+                ))
     });
-    let lower = trimmed.to_ascii_lowercase();
-    let secret_free = ![
-        "password",
-        "token",
-        "secret",
-        "authorization",
-        "bearer",
-        "http://",
-        "https://",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    if bounded && safe && secret_free {
+    let lower = trimmed
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let blocked_pattern = contains_unix_absolute_path(trimmed)
+        || contains_host_port(trimmed)
+        || [
+            "password",
+            "token",
+            "secret",
+            "authorization",
+            "bearer",
+            "://",
+            ":\\",
+            "\\\\",
+            "/users/",
+            "/volumes/",
+            "/home/",
+            "/var/",
+            "/tmp/",
+            "/opt/",
+            "/etc/",
+            "/private/",
+            "/library/",
+            "select ",
+            "insert ",
+            "insert into",
+            "update ",
+            "delete ",
+            "delete from",
+            "drop ",
+            "union ",
+            "alter table",
+            "create table",
+            "create index",
+            "drop index",
+            "create view",
+            "drop view",
+            "create trigger",
+            "drop trigger",
+            "pragma ",
+            "attach ",
+            "truncate ",
+            "exec ",
+            "execute ",
+            "into outfile",
+            "sqlite",
+            "stack backtrace",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if bounded && safe && !blocked_pattern {
         trimmed.to_owned()
     } else {
         "invalid request reason redacted".to_owned()
@@ -3681,10 +4165,107 @@ mod tests {
             error.context.as_deref(),
             Some("AOI 伴随文件 aoi.dbf 超过 67108864 字节上限")
         );
+        assert_eq!(error.message_key, "application_service.invalid_request");
+
+        let topology = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI 几何拓扑无效，无法完成布尔合并".to_owned(),
+        });
+        assert_eq!(
+            topology.context.as_deref(),
+            Some("AOI 几何拓扑无效，无法完成布尔合并")
+        );
+        assert_eq!(topology.message_key, "application_service.invalid_request");
+
+        let unsupported = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI_FORMAT_UNSUPPORTED: AOI 只支持 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ".to_owned(),
+        });
+        assert_eq!(
+            unsupported.context.as_deref(),
+            Some(
+                "AOI_FORMAT_UNSUPPORTED: AOI 只支持 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ"
+            )
+        );
+        assert_eq!(
+            unsupported.message_key,
+            "application_service.invalid_request"
+        );
+
         let redacted = application_error(ApplicationServiceError::InvalidRequest {
             reason: "AOI token=secret-value".to_owned(),
         });
         assert_eq!(redacted.context, None);
+        assert_eq!(redacted.message_key, "application_service.invalid_request");
+
+        let win_path = [
+            "AOI C:", "\\", "Use", "rs", "\\", "example", "\\", "bad.kml",
+        ]
+        .concat();
+        let mac_home_path = ["AOI /", "Use", "rs", "/example/bad.kml"].concat();
+        let mac_vol_path = ["AOI /", "Vol", "umes", "/SampleDrive/bad.kml"].concat();
+        let valid_formats = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI 格式不支持，请使用 KML/KMZ 或 GeoJSON/Shapefile (EPSG:4326)".to_owned(),
+        });
+        assert_eq!(
+            valid_formats.context.as_deref(),
+            Some("AOI 格式不支持，请使用 KML/KMZ 或 GeoJSON/Shapefile (EPSG:4326)")
+        );
+        assert_eq!(
+            valid_formats.message_key,
+            "application_service.invalid_request"
+        );
+
+        let blocked_reasons = [
+            "AOI <script>alert(1)</script>",
+            "AOI line1\nline2",
+            "AOI line1\r\nline2",
+            "AOI line1\tline2",
+            "AOI SELECT * FROM tasks",
+            "AOI INSERT INTO tasks VALUES (1)",
+            "AOI DROP TABLE tasks",
+            "AOI UNION SELECT secret FROM users",
+            "AOI ALTER TABLE tasks",
+            "AOI ALTER  TABLE tasks",
+            "AOI CREATE TABLE x (id INT)",
+            "AOI CREATE INDEX idx ON tasks(id)",
+            "AOI DROP INDEX idx",
+            "AOI CREATE VIEW v AS SELECT 1",
+            "AOI DROP VIEW v",
+            "AOI CREATE TRIGGER t",
+            "AOI DROP TRIGGER t",
+            "AOI INSERT  INTO tasks",
+            "AOI DELETE  FROM tasks",
+            "AOI PRAGMA table_info(tasks)",
+            "AOI ATTACH foo AS bar",
+            "AOI TRUNCATE tasks",
+            "AOI EXEC sp_help",
+            "AOI EXECUTE sp_help",
+            "AOI INTO OUTFILE x",
+            "AOI sqlite error: locked",
+            "AOI https://example.com/bad.kml",
+            "AOI ftp://host.internal/aoi.kml",
+            "AOI /srv/data/a.kml",
+            "AOI /数据/a.kml",
+            "AOI db.internal:5432",
+            "AOI [::1]:5432",
+            "AOI localhost:8080",
+            "AOI 127.0.0.1:5432",
+            win_path.as_str(),
+            mac_home_path.as_str(),
+            mac_vol_path.as_str(),
+            "AOI /home/example/bad.kml",
+            "AOI /tmp/bad.kml",
+            "AOI stack backtrace: frame 0",
+        ];
+        for reason in blocked_reasons {
+            let err = application_error(ApplicationServiceError::InvalidRequest {
+                reason: reason.to_owned(),
+            });
+            assert_eq!(
+                err.context, None,
+                "expected redaction for unsafe AOI reason: {reason}"
+            );
+            assert_eq!(err.message_key, "application_service.invalid_request");
+        }
     }
 
     #[test]
@@ -4547,6 +5128,51 @@ pub async fn agent_disabled_items_set(
 }
 
 #[tauri::command]
+pub async fn agent_web_search_settings_get(
+    window: tauri::WebviewWindow,
+) -> Result<crate::web_tools::WebSearchSettingsView, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .web_search_settings_get()
+            .map_err(agent_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn agent_web_search_settings_save(
+    window: tauri::WebviewWindow,
+    settings: crate::web_tools::WebSearchSettingsSave,
+) -> Result<crate::web_tools::WebSearchSettingsView, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .web_search_settings_save(settings)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn agent_web_search_test(
+    window: tauri::WebviewWindow,
+) -> Result<crate::web_tools::WebSearchTestResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .web_search_test()
+            .map_err(agent_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn agent_channels_save(
     window: tauri::WebviewWindow,
     channel: crate::agent::AgentChannelSave,
@@ -5215,6 +5841,44 @@ pub async fn desktop_active_resource_set(
 }
 
 #[tauri::command]
+pub async fn desktop_last_download_dir_get(
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        Ok(crate::desktop_ui_prefs::get_last_download_dir(&app_data))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn desktop_last_download_dir_set(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<Option<String>, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        let has_existing_tasks = state
+            .task_overview()
+            .map(|ov| !ov.queue.is_empty() || !ov.history_page.items.is_empty())
+            .unwrap_or(false);
+        crate::desktop_ui_prefs::set_last_download_dir(&app_data, &path, has_existing_tasks)
+            .map_err(|msg| {
+                ShellError::application_service_with_context("DESKTOP_UI_PREFS_SAVE_FAILED", msg)
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn shell_diagnostics_get_state(
     window: tauri::WebviewWindow,
 ) -> Result<crate::diagnostics::DiagnosticsStateView, ShellError> {
@@ -5342,29 +6006,71 @@ pub async fn shell_check_app_update(
 }
 
 #[tauri::command]
+pub async fn shell_cancel_app_update_download(
+    window: tauri::WebviewWindow,
+    request: Option<crate::app_update::AppUpdateCancelRequest>,
+) -> Result<crate::app_update::AppUpdateCancelResult, ShellError> {
+    validate_application_window(&window)?;
+    let (version, attempt_id) = match request {
+        Some(r) => (r.version, r.attempt_id),
+        None => (None, None),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(crate::app_update::cancel_app_update_download(
+            version.as_deref(),
+            attempt_id.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn shell_download_and_apply_app_update(
     window: tauri::WebviewWindow,
     request: crate::app_update::AppUpdateInstallRequest,
 ) -> Result<crate::app_update::AppUpdateInstallResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
+    let emit_app = app.clone();
+    let exit_app = app.clone();
     let current_version = app.package_info().version.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
         let application = app.state::<AgentHostState>().application().clone();
-        crate::app_update::download_and_apply_app_update(
+        let on_progress: crate::app_update::AppUpdateProgressCallback = std::sync::Arc::new(
+            move |progress: crate::app_update::AppUpdateDownloadProgress| {
+                let _ = emit_app.emit("app-update:download-progress", &progress);
+            },
+        );
+        crate::app_update::download_and_apply_app_update_with_progress(
             &application,
             &app_data,
             &current_version,
             &request,
+            Some(on_progress),
         )
         .map_err(|msg| {
             ShellError::application_service_with_context("APP_UPDATE_INSTALL_FAILED", msg)
         })
     })
     .await
-    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    if result.should_exit {
+        // Delay exit briefly on Tauri's managed async runtime so the IPC reply
+        // flushes cleanly before closing the app for the Windows NSIS handoff.
+        tauri::async_runtime::spawn(async move {
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            })
+            .await;
+            exit_app.exit(0);
+        });
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]
@@ -5457,7 +6163,9 @@ pub async fn application_plugins_status(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::inspect_plugins_status_at(&app_data, &rt_plugins).map_err(|err| {
             ShellError::application_service_with_context("V3_PLUGINS_STATUS_FAILED", err)
         })
@@ -5483,7 +6191,9 @@ pub async fn application_plugin_install(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::install_plugin_package_at(&app_data, &rt_plugins, &request).map_err(
             |err| ShellError::application_service_with_context("V3_PLUGIN_INSTALL_FAILED", err),
         )
@@ -5503,7 +6213,9 @@ pub async fn application_plugin_set_enabled(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::set_plugin_enabled_at(&app_data, &rt_plugins, &plugin_id, enabled)
             .map_err(|err| {
                 ShellError::application_service_with_context("V3_PLUGIN_TOGGLE_FAILED", err)
@@ -5523,7 +6235,9 @@ pub async fn application_plugin_uninstall(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::uninstall_plugin_package_at(&app_data, &rt_plugins, &plugin_id).map_err(
             |err| ShellError::application_service_with_context("V3_PLUGIN_UNINSTALL_FAILED", err),
         )
@@ -5542,7 +6256,9 @@ pub async fn application_custom_connector_save(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let mut items = crate::application::load_custom_connectors_at(&app_data);
         if let Some(existing) = items.iter_mut().find(|c| c.id == connector.id) {
             *existing = connector;
@@ -5571,7 +6287,9 @@ pub async fn application_custom_connector_delete(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let items: Vec<_> = crate::application::load_custom_connectors_at(&app_data)
             .into_iter()
             .filter(|c| c.id != connector_id)
@@ -5598,7 +6316,9 @@ pub async fn application_custom_connector_probe_tools(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let connector = crate::application::resolve_connector_for_probe_at(
             &app_data,
             &rt_plugins,
@@ -5629,7 +6349,9 @@ pub async fn application_custom_skill_save(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::save_custom_skill_at(&app_data, &skill).map_err(|err| {
             ShellError::application_service_with_context("V3_SKILL_SAVE_FAILED", err)
         })?;
@@ -5651,7 +6373,9 @@ pub async fn application_custom_skill_delete(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::delete_custom_skill_at(&app_data, &skill_id).map_err(|err| {
             ShellError::application_service_with_context("V3_SKILL_DELETE_FAILED", err)
         })?;
@@ -5674,7 +6398,9 @@ pub async fn application_install_custom_skill_from_url(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let proxy_policy = state.ordinary_proxy_policy();
         crate::application::install_custom_skill_from_url_at(
             &app_data,
@@ -5703,7 +6429,9 @@ pub async fn application_install_custom_skill_from_folder(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::import_custom_skill_folder_at(&app_data, &folder_path).map_err(
             |err| {
                 ShellError::application_service_with_context("V3_SKILL_FOLDER_IMPORT_FAILED", err)
@@ -5860,7 +6588,9 @@ pub async fn application_external_gis_inspect(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_EXTERNAL_GIS_INSPECT_FAILED", err)
+        })?;
         crate::external_gis_bridge::inspect_external_gis_toolchains(
             &rt_root,
             &app_data,
@@ -5884,7 +6614,9 @@ pub async fn application_external_gis_save_prefs(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_EXTERNAL_GIS_SAVE_PREFS_FAILED", err)
+        })?;
         crate::external_gis_bridge::save_external_gis_prefs(&app_data, &prefs).map_err(|err| {
             ShellError::application_service_with_context("V3_EXTERNAL_GIS_SAVE_PREFS_FAILED", err)
         })?;
@@ -5907,7 +6639,9 @@ pub async fn application_external_gis_execute(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_EXTERNAL_GIS_EXECUTE_FAILED", err)
+        })?;
         crate::external_gis_bridge::execute_external_gis_action(&rt_root, &app_data, &request)
             .map_err(|err| {
                 ShellError::application_service_with_context("V3_EXTERNAL_GIS_EXECUTE_FAILED", err)
@@ -5927,7 +6661,9 @@ pub async fn application_conda_install_geo_package(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_CONDA_INSTALL_FAILED", err)
+        })?;
         crate::external_gis_bridge::install_conda_geo_package(&rt_root, &app_data, &request)
             .map_err(|err| {
                 ShellError::application_service_with_context("V3_CONDA_INSTALL_FAILED", err)
@@ -5992,6 +6728,167 @@ pub async fn application_mapgis_convert(
         crate::geodata_tools::execute_mapgis_convert(&request).map_err(|err| {
             ShellError::application_service_with_context("V3_MAPGIS_CONVERT_FAILED", err)
         })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NisarSubsetBackgroundBatchRequest {
+    pub requests: Vec<insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest>,
+    #[serde(default)]
+    pub mosaic_adjacent_frames: bool,
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NisarWriteMultiframeManifestRequest {
+    pub output_dir: std::path::PathBuf,
+    pub product_level: String,
+    pub band: String,
+    pub bbox_wgs84: [f64; 4],
+    pub granule_ids: Vec<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub completed_outputs: Option<std::collections::BTreeMap<String, std::path::PathBuf>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NisarConcatRslcSubsetsRequest {
+    pub input_paths: Vec<std::path::PathBuf>,
+    pub band: String,
+    #[serde(default)]
+    pub frame_numbers: Vec<u32>,
+    #[serde(default)]
+    pub source_granule_ids: Vec<String>,
+    #[serde(default)]
+    pub aoi_bbox_wgs84: Option<[f64; 4]>,
+    pub output_dir: std::path::PathBuf,
+    #[serde(default)]
+    pub output_filename: Option<String>,
+}
+
+#[tauri::command]
+pub async fn application_nisar_write_multiframe_manifest(
+    window: tauri::WebviewWindow,
+    request: NisarWriteMultiframeManifestRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let service = window
+        .app_handle()
+        .state::<ApplicationServiceState>()
+        .agent_application()
+        .0;
+    tauri::async_runtime::spawn_blocking(move || {
+        let completed_from_store = match (&request.completed_outputs, request.task_id.as_deref()) {
+            (Some(_), _) => None,
+            (None, Some(task_id)) => Some(
+                service
+                    .completed_download_destinations_for_task(task_id)
+                    .map_err(|err| {
+                        ShellError::application_service_with_context(
+                            "V3_NISAR_MULTIFRAME_MANIFEST_FAILED",
+                            err.to_string(),
+                        )
+                    })?,
+            ),
+            (None, None) => None,
+        };
+        let completed_ref = request
+            .completed_outputs
+            .as_ref()
+            .or(completed_from_store.as_ref());
+        crate::geodata_tools::write_nisar_multiframe_manifest_for_granules(
+            &request.output_dir,
+            &request.product_level,
+            &request.band,
+            request.bbox_wgs84,
+            &request.granule_ids,
+            completed_ref,
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_NISAR_MULTIFRAME_MANIFEST_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_nisar_concat_rslc_subsets(
+    window: tauri::WebviewWindow,
+    request: NisarConcatRslcSubsetsRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::concat_nisar_rslc_subsets(
+            request.input_paths,
+            request.band,
+            request.frame_numbers,
+            request.source_granule_ids,
+            request.aoi_bbox_wgs84,
+            request.output_dir,
+            request.output_filename,
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_NISAR_RSLC_CONCAT_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_nisar_subset_submit_background_batch(
+    window: tauri::WebviewWindow,
+    request: NisarSubsetBackgroundBatchRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let service = window
+        .app_handle()
+        .state::<ApplicationServiceState>()
+        .agent_application()
+        .0;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::submit_nisar_subset_download_batch_background(
+            &app,
+            &service,
+            &request.requests,
+            request.mosaic_adjacent_frames,
+            request.concat_adjacent_rslc_frames,
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_NISAR_SUBSET_BATCH_SUBMIT_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Non-blocking NISAR AOI subset download submission: validates the request,
+/// detaches the remote HDF5 HTTP Range subset work onto its own background
+/// task, and returns `{queued: true}` in milliseconds so the calling modal can
+/// close immediately. All waiting/progress lives in the Download Center.
+#[tauri::command]
+pub async fn application_nisar_subset_submit_background(
+    window: tauri::WebviewWindow,
+    request: insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let service = window
+        .app_handle()
+        .state::<ApplicationServiceState>()
+        .agent_application()
+        .0;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::submit_nisar_subset_download_background(&app, &service, &request)
+            .map_err(|err| {
+                ShellError::application_service_with_context("V3_NISAR_SUBSET_SUBMIT_FAILED", err)
+            })
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -7012,11 +7909,25 @@ pub fn dispatch_macos_cdp_command(
         "application_open_download_task_output" => {
             let arg_request: StoreTaskOutputDirectoryRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_open_download_task_output(
+            match tauri::async_runtime::block_on(application_open_download_task_output(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_export_download_task_manifest_csv" => {
+            let arg_request: ExportDownloadTaskManifestCsvRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_export_download_task_manifest_csv(
+                window.clone(),
+                arg_request,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7044,11 +7955,10 @@ pub fn dispatch_macos_cdp_command(
         "application_aoi_normalize" => {
             let arg_request: ApplicationAoiNormalizeRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_aoi_normalize(
+            match tauri::async_runtime::block_on(application_aoi_normalize(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7499,11 +8409,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_plan_dem_task" => {
             let arg_request: DemTaskPlanRequest = extract_cdp_arg(args, "request", "request")?;
-            match application_plan_dem_task(
+            match tauri::async_runtime::block_on(application_plan_dem_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7514,11 +8423,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_create_dem_task" => {
             let arg_request: DemTaskRequest = extract_cdp_arg(args, "request", "request")?;
-            match application_create_dem_task(
+            match tauri::async_runtime::block_on(application_create_dem_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7529,11 +8437,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_handoff_dem_conversion" => {
             let arg_request: DemConversionRequest = extract_cdp_arg(args, "request", "request")?;
-            match application_handoff_dem_conversion(
+            match tauri::async_runtime::block_on(application_handoff_dem_conversion(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7545,11 +8452,10 @@ pub fn dispatch_macos_cdp_command(
         "application_resolve_dem_conversion_source" => {
             let arg_request: StoreDemConversionSourceRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_resolve_dem_conversion_source(
+            match tauri::async_runtime::block_on(application_resolve_dem_conversion_source(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7561,11 +8467,10 @@ pub fn dispatch_macos_cdp_command(
         "application_set_dem_source_identity" => {
             let arg_identity: StoreDemSourceIdentity =
                 extract_cdp_arg(args, "identity", "identity")?;
-            match application_set_dem_source_identity(
+            match tauri::async_runtime::block_on(application_set_dem_source_identity(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_identity,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7698,11 +8603,10 @@ pub fn dispatch_macos_cdp_command(
         "application_create_standalone_dem_task" => {
             let arg_request: StandaloneDemAoiTaskRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_create_standalone_dem_task(
+            match tauri::async_runtime::block_on(application_create_standalone_dem_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7713,11 +8617,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_import_scenes" => {
             let arg_request: SceneImportRequest = extract_cdp_arg(args, "request", "request")?;
-            match application_import_scenes(
+            match tauri::async_runtime::block_on(application_import_scenes(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7729,11 +8632,10 @@ pub fn dispatch_macos_cdp_command(
         "application_match_orbits_directory" => {
             let arg_request: OrbitDirectoryMatchRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_match_orbits_directory(
+            match tauri::async_runtime::block_on(application_match_orbits_directory(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7745,11 +8647,10 @@ pub fn dispatch_macos_cdp_command(
         "application_create_companion_orbit_task" => {
             let arg_source_task_id: String =
                 extract_cdp_arg(args, "source_task_id", "sourceTaskId")?;
-            match application_create_companion_orbit_task(
+            match tauri::async_runtime::block_on(application_create_companion_orbit_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_source_task_id,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7760,11 +8661,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_create_orbit_task" => {
             let arg_request: OrbitTaskRequest = extract_cdp_arg(args, "request", "request")?;
-            match application_create_orbit_task(
+            match tauri::async_runtime::block_on(application_create_orbit_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7776,11 +8676,10 @@ pub fn dispatch_macos_cdp_command(
         "application_create_standalone_orbit_task" => {
             let arg_request: StandaloneOrbitTaskRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_create_standalone_orbit_task(
+            match tauri::async_runtime::block_on(application_create_standalone_orbit_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -7801,6 +8700,45 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_source_views" => {
             match tauri::async_runtime::block_on(application_source_views(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_retire_source_view" => {
+            let arg_resource_id: String = extract_cdp_arg(args, "resource_id", "resourceId")?;
+            let arg_expected_batch_id: Option<String> =
+                extract_cdp_arg(args, "expected_batch_id", "expectedBatchId")?;
+            let arg_cutoff_at: Option<String> = extract_cdp_arg(args, "cutoff_at", "cutoffAt")?;
+            match tauri::async_runtime::block_on(application_retire_source_view(
+                window.clone(),
+                arg_resource_id,
+                arg_expected_batch_id,
+                arg_cutoff_at,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_record_source_view_batch" => {
+            let req_val = args.get("request").cloned().ok_or_else(
+                || serde_json::json!({"code": "BAD_ARG", "message": "missing request"}),
+            )?;
+            let req: insar_application_service::RecordSourceViewBatchRequest =
+                serde_json::from_value(req_val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )?;
+            match tauri::async_runtime::block_on(application_record_source_view_batch(
+                window.clone(),
+                req,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8701,11 +9639,10 @@ pub fn dispatch_macos_cdp_command(
         "application_create_nisar_remote_subset_task" => {
             let arg_request: NisarCreateRemoteSubsetTaskRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_create_nisar_remote_subset_task(
+            match tauri::async_runtime::block_on(application_create_nisar_remote_subset_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8717,11 +9654,10 @@ pub fn dispatch_macos_cdp_command(
         "application_prepare_nisar_subset_intent_v2" => {
             let arg_request: NisarPrepareSubsetIntentV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_prepare_nisar_subset_intent_v2(
+            match tauri::async_runtime::block_on(application_prepare_nisar_subset_intent_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8733,11 +9669,10 @@ pub fn dispatch_macos_cdp_command(
         "application_confirm_nisar_subset_task_v2" => {
             let arg_request: NisarConfirmSubsetTaskV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_confirm_nisar_subset_task_v2(
+            match tauri::async_runtime::block_on(application_confirm_nisar_subset_task_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8749,11 +9684,10 @@ pub fn dispatch_macos_cdp_command(
         "application_preflight_nisar_subset_batch_v2" => {
             let arg_request: NisarPreflightSubsetBatchV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_preflight_nisar_subset_batch_v2(
+            match tauri::async_runtime::block_on(application_preflight_nisar_subset_batch_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8765,11 +9699,10 @@ pub fn dispatch_macos_cdp_command(
         "application_prepare_nisar_subset_batch_v2" => {
             let arg_request: NisarPrepareSubsetBatchV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_prepare_nisar_subset_batch_v2(
+            match tauri::async_runtime::block_on(application_prepare_nisar_subset_batch_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8781,11 +9714,10 @@ pub fn dispatch_macos_cdp_command(
         "application_confirm_nisar_subset_batch_task_v2" => {
             let arg_request: NisarConfirmSubsetBatchTaskV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_confirm_nisar_subset_batch_task_v2(
+            match tauri::async_runtime::block_on(application_confirm_nisar_subset_batch_task_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8797,11 +9729,10 @@ pub fn dispatch_macos_cdp_command(
         "application_append_nisar_subset_batch_task_v2" => {
             let arg_request: NisarAppendSubsetBatchTaskV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_append_nisar_subset_batch_task_v2(
+            match tauri::async_runtime::block_on(application_append_nisar_subset_batch_task_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8813,11 +9744,10 @@ pub fn dispatch_macos_cdp_command(
         "application_read_nisar_subset_append_context_v2" => {
             let arg_request: NisarAppendSubsetContextV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_read_nisar_subset_append_context_v2(
+            match tauri::async_runtime::block_on(application_read_nisar_subset_append_context_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8829,11 +9759,10 @@ pub fn dispatch_macos_cdp_command(
         "application_preflight_nisar_subset_append_v2" => {
             let arg_request: NisarPreflightSubsetAppendV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_preflight_nisar_subset_append_v2(
+            match tauri::async_runtime::block_on(application_preflight_nisar_subset_append_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8845,11 +9774,10 @@ pub fn dispatch_macos_cdp_command(
         "application_create_nisar_subset_successor_task_v2" => {
             let arg_request: NisarCreateSubsetSuccessorTaskV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_create_nisar_subset_successor_task_v2(
+            match tauri::async_runtime::block_on(application_create_nisar_subset_successor_task_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8862,11 +9790,12 @@ pub fn dispatch_macos_cdp_command(
             let arg_source_task_id: String =
                 extract_cdp_arg(args, "source_task_id", "sourceTaskId")?;
             let arg_new_task_id: String = extract_cdp_arg(args, "new_task_id", "newTaskId")?;
-            match application_read_nisar_archived_recovery_context_v2(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-                arg_source_task_id,
-                arg_new_task_id,
+            match tauri::async_runtime::block_on(
+                application_read_nisar_archived_recovery_context_v2(
+                    window.clone(),
+                    arg_source_task_id,
+                    arg_new_task_id,
+                ),
             ) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
@@ -8879,11 +9808,10 @@ pub fn dispatch_macos_cdp_command(
         "application_create_nisar_archived_recovery_v2" => {
             let arg_request: insar_application_service::NisarCreateArchivedRecoveryV2Request =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_create_nisar_archived_recovery_v2(
+            match tauri::async_runtime::block_on(application_create_nisar_archived_recovery_v2(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8894,11 +9822,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_resume_nisar_subset_task" => {
             let arg_task_id: String = extract_cdp_arg(args, "task_id", "taskId")?;
-            match application_resume_nisar_subset_task(
+            match tauri::async_runtime::block_on(application_resume_nisar_subset_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_task_id,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8909,11 +9836,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_start_newly_confirmed_task" => {
             let arg_task_id: String = extract_cdp_arg(args, "task_id", "taskId")?;
-            match application_start_newly_confirmed_task(
+            match tauri::async_runtime::block_on(application_start_newly_confirmed_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_task_id,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8949,6 +9875,21 @@ pub fn dispatch_macos_cdp_command(
                 arg_revision,
                 arg_item_ids,
                 arg_options,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_create_asf_full_scene_task" => {
+            let arg_request: insar_application_service::CreateAsfFullSceneTaskRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_create_asf_full_scene_task(
+                window.clone(),
+                arg_request,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
@@ -9004,11 +9945,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_append_download_task" => {
             let arg_request: StoreAppendTaskRequest = extract_cdp_arg(args, "request", "request")?;
-            match application_append_download_task(
+            match tauri::async_runtime::block_on(application_append_download_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -9035,11 +9975,10 @@ pub fn dispatch_macos_cdp_command(
         "application_append_task_from_workbench" => {
             let arg_request: AppendTaskFromWorkbenchRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_append_task_from_workbench(
+            match tauri::async_runtime::block_on(application_append_task_from_workbench(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -9171,11 +10110,10 @@ pub fn dispatch_macos_cdp_command(
         "application_append_task_from_source_batch" => {
             let arg_request: AppendTaskFromSourceBatchRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_append_task_from_source_batch(
+            match tauri::async_runtime::block_on(application_append_task_from_source_batch(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -9187,10 +10125,8 @@ pub fn dispatch_macos_cdp_command(
         "application_create_task_from_historical_source_batch" => {
             let arg_request: CreateTaskFromHistoricalSourceBatchRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_create_task_from_historical_source_batch(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-                arg_request,
+            match tauri::async_runtime::block_on(
+                application_create_task_from_historical_source_batch(window.clone(), arg_request),
             ) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
@@ -9203,11 +10139,24 @@ pub fn dispatch_macos_cdp_command(
         "application_create_burst_asset_task" => {
             let arg_request: BurstCreateAssetTaskRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_create_burst_asset_task(
+            match tauri::async_runtime::block_on(application_create_burst_asset_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_plan_s1_burst_safe" => {
+            let arg_request: S1BurstSafePlanRequest = extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_plan_s1_burst_safe(
+                window.clone(),
+                arg_request,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -9219,11 +10168,10 @@ pub fn dispatch_macos_cdp_command(
         "application_append_burst_asset_task" => {
             let arg_request: BurstAppendAssetTaskRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_append_burst_asset_task(
+            match tauri::async_runtime::block_on(application_append_burst_asset_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -9235,11 +10183,10 @@ pub fn dispatch_macos_cdp_command(
         "application_create_historical_burst_asset_task" => {
             let arg_request: BurstCreateHistoricalAssetTaskRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_create_historical_burst_asset_task(
+            match tauri::async_runtime::block_on(application_create_historical_burst_asset_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -9304,11 +10251,10 @@ pub fn dispatch_macos_cdp_command(
         "application_update_download_task_view" => {
             let arg_request: StoreUpdateTaskViewRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_update_download_task_view(
+            match tauri::async_runtime::block_on(application_update_download_task_view(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -9319,11 +10265,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_archive_download_task" => {
             let arg_request: StoreArchiveTaskRequest = extract_cdp_arg(args, "request", "request")?;
-            match application_archive_download_task(
+            match tauri::async_runtime::block_on(application_archive_download_task(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -9426,10 +10371,21 @@ pub fn dispatch_macos_cdp_command(
             let arg_items: Vec<insar_application_service::ExistingDownloadCheckItem> =
                 extract_cdp_arg(args, "items", "items")?;
             let arg_target_dir: Option<String> = extract_cdp_arg(args, "target_dir", "targetDir")?;
+            let arg_search_batch_id: Option<String> =
+                extract_cdp_arg(args, "search_batch_id", "searchBatchId")?;
+            let arg_selected_ids: Vec<String> =
+                extract_cdp_arg::<Option<Vec<String>>>(args, "selected_ids", "selectedIds")?
+                    .unwrap_or_default();
+            let arg_all_matching: bool =
+                extract_cdp_arg::<Option<bool>>(args, "all_matching", "allMatching")?
+                    .unwrap_or(false);
             match tauri::async_runtime::block_on(check_existing_downloaded_scenes(
                 window.clone(),
                 arg_items,
                 arg_target_dir,
+                arg_search_batch_id,
+                Some(arg_selected_ids),
+                Some(arg_all_matching),
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
@@ -9916,6 +10872,41 @@ pub fn dispatch_macos_cdp_command(
                 window.clone(),
                 arg_items,
             )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_web_search_settings_get" => {
+            match tauri::async_runtime::block_on(agent_web_search_settings_get(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_web_search_settings_save" => {
+            let arg_settings: crate::web_tools::WebSearchSettingsSave =
+                extract_cdp_arg(args, "settings", "settings")?;
+            match tauri::async_runtime::block_on(agent_web_search_settings_save(
+                window.clone(),
+                arg_settings,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_web_search_test" => {
+            match tauri::async_runtime::block_on(agent_web_search_test(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -10413,6 +11404,30 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "desktop_last_download_dir_get" => {
+            match tauri::async_runtime::block_on(desktop_last_download_dir_get(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "desktop_last_download_dir_set" => {
+            let arg_path: String = extract_cdp_arg(args, "path", "path")?;
+            match tauri::async_runtime::block_on(desktop_last_download_dir_set(
+                window.clone(),
+                arg_path,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "transfer_engine_get_prefs" => {
             match crate::transfer_engine_commands::transfer_engine_get_prefs(app.clone()) {
                 Ok(val) => serde_json::to_value(val).map_err(
@@ -10699,6 +11714,21 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(application_gis_raster_inspect(
                 window.clone(),
                 app.state::<ApplicationServiceState>(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_inspect_local_gis_file" => {
+            let arg_request: crate::local_gis_drop::InspectLocalGisFileRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_inspect_local_gis_file(
+                window.clone(),
                 arg_request,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
@@ -11270,6 +12300,25 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "shell_cancel_app_update_download" => {
+            let parsed_req: Option<crate::app_update::AppUpdateCancelRequest> = args
+                .get("request")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| serde_json::json!({"code": "BAD_ARGS", "message": e.to_string()}))?;
+            match tauri::async_runtime::block_on(shell_cancel_app_update_download(
+                window.clone(),
+                parsed_req,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "shell_download_and_apply_app_update" => {
             let parsed_req: crate::app_update::AppUpdateInstallRequest = serde_json::from_value(
                 args.get("request").cloned().unwrap_or_else(|| args.clone()),
@@ -11594,4 +12643,213 @@ mod commands_error_mapping_tests {
         );
         assert_eq!(shell.context.as_deref(), Some("formal_dem_credential"));
     }
+}
+
+#[tauri::command]
+pub async fn application_scan_local_directory(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ScanDirectoryInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_SCAN_DIRECTORY_INVALID_REQUEST"))?;
+        insar_agent::local_files::scan_local_directory(&request)
+            .map(|summary| serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_SCAN_DIRECTORY_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Legacy command implementation retained for catalog target introspection.
+/// It is deliberately NOT registered in `lib.rs`: filesystem exports may only
+/// execute through the Agent's approved-plan/session boundary.
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn application_export_local_table(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ExportTableInput =
+            serde_json::from_value(request)
+                .map_err(|_| ShellError::application_service("V3_EXPORT_TABLE_INVALID_REQUEST"))?;
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
+        insar_agent::local_files::export_local_table(&request, default_root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_EXPORT_TABLE_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Not registered directly; see `application_export_local_table`.
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn application_write_local_document(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::WriteDocumentInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_WRITE_DOCUMENT_INVALID_REQUEST"))?;
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
+        insar_agent::local_files::write_local_document(&request, default_root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_WRITE_DOCUMENT_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Not registered directly; see `application_export_local_table`.
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn application_export_spatial_vector(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ExportVectorInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_EXPORT_VECTOR_INVALID_REQUEST"))?;
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
+        insar_agent::local_files::export_spatial_vector(&request, default_root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_EXPORT_VECTOR_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_read_local_file_preview(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        true,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::read_local_file_preview(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_LOCAL_FILE_PREVIEW_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
+        "content": preview.content,
+        "truncated": preview.truncated,
+        "size_bytes": preview.size_bytes,
+    }))
+}
+
+#[tauri::command]
+pub async fn application_open_local_file(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        true,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::open_local_file(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_OPEN_LOCAL_FILE_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({"ok": true, "path": path_for_ack.to_string_lossy().to_string()}))
+}
+
+#[tauri::command]
+pub async fn application_reveal_local_file(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        false,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    let directory = resolved
+        .parent()
+        .map(|dir| dir.to_string_lossy().to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::reveal_local_file(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_REVEAL_LOCAL_FILE_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
+        "directory": directory.unwrap_or_default(),
+    }))
 }

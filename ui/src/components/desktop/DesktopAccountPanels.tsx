@@ -26,23 +26,178 @@ import { useAutoSaveDraft } from "./useAutoSaveDraft";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { getDesktopShellBridge, type DesktopCredentialField } from "@/lib/desktopShellBridge";
 import { setAccountVerificationFailed } from "@/lib/dataSourceCatalogLogic";
+import {
+  ACCOUNT_AUTH_INVALIDATED_EVENT,
+  getAccountMonitoringTier,
+  getAccountsMonitoringTtlMs,
+  notifyAccountPassiveAuthOutcome,
+  type AccountMonitoringPlatformId,
+} from "@/shell/components/settings/AccountsSettingsTab";
 
 export const CREDENTIALS_CHANGED_EVENT = "eostage:credentials-changed";
 
 type Verification = { ok: boolean; message: string } | null;
 type PanelProps = { onChanged?: () => void };
 
-function useCredentialStatus(onChanged?: () => void) {
-  const [status, setStatus] = useState<CredentialStatus | null>(null);
+interface ScopedCredentialPanelCache {
+  status: CredentialStatus | null;
+  fetchedAtMs: number;
+  invalidated: boolean;
+  inFlight: Promise<CredentialStatus> | null;
+  usernames: Partial<Record<DesktopCredentialField, string>>;
+}
+
+const NO_PANEL_BRIDGE_SCOPE: unique symbol = Symbol("no-panel-bridge-scope");
+let panelCacheByBridge = new WeakMap<object, ScopedCredentialPanelCache>();
+let fallbackPanelCache: ScopedCredentialPanelCache = {
+  status: null,
+  fetchedAtMs: 0,
+  invalidated: false,
+  inFlight: null,
+  usernames: {},
+};
+
+function resolvePanelBridgeScope(): unknown {
+  try {
+    return getDesktopShellBridge();
+  } catch {
+    if (typeof window !== "undefined") {
+      const tauriInvoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+        .__TAURI_INTERNALS__?.invoke;
+      if (tauriInvoke) return tauriInvoke;
+    }
+    return NO_PANEL_BRIDGE_SCOPE;
+  }
+}
+
+function getScopedPanelCache(scope: unknown = resolvePanelBridgeScope()): ScopedCredentialPanelCache {
+  if ((typeof scope === "object" && scope !== null) || typeof scope === "function") {
+    const key = scope as object;
+    let bucket = panelCacheByBridge.get(key);
+    if (!bucket) {
+      bucket = {
+        status: null,
+        fetchedAtMs: 0,
+        invalidated: false,
+        inFlight: null,
+        usernames: {},
+      };
+      panelCacheByBridge.set(key, bucket);
+    }
+    return bucket;
+  }
+  return fallbackPanelCache;
+}
+
+async function fetchScopedPanelCredentialStatus(
+  scopeAtStart: unknown,
+  force: boolean,
+  accountId: AccountMonitoringPlatformId,
+): Promise<CredentialStatus | null> {
+  if (resolvePanelBridgeScope() !== scopeAtStart) return null;
+  const bucket = getScopedPanelCache(scopeAtStart);
+  const tier = getAccountMonitoringTier(accountId);
+  if (!force && bucket.status && bucket.fetchedAtMs > 0) {
+    if (tier === "strict_rate_limited" || tier === "static_local") {
+      return bucket.status;
+    }
+    if (!bucket.invalidated && Date.now() - bucket.fetchedAtMs < getAccountsMonitoringTtlMs()) {
+      return bucket.status;
+    }
+  }
+  if (bucket.inFlight) {
+    const shared = await bucket.inFlight;
+    return shared.ok ? shared : bucket.status;
+  }
+  const run = getCredentialStatus()
+    .then((next) => {
+      if (resolvePanelBridgeScope() === scopeAtStart && next.ok) {
+        const target = getScopedPanelCache(scopeAtStart);
+        target.status = next;
+        target.fetchedAtMs = Date.now();
+        target.invalidated = false;
+      }
+      return next;
+    })
+    .finally(() => {
+      if (resolvePanelBridgeScope() === scopeAtStart) {
+        getScopedPanelCache(scopeAtStart).inFlight = null;
+      }
+    });
+  bucket.inFlight = run;
+  const res = await run;
+  return res.ok ? res : bucket.status;
+}
+
+function getCachedSavedUsername(field: DesktopCredentialField): string {
+  return getScopedPanelCache().usernames[field] ?? "";
+}
+
+function setCachedSavedUsername(
+  field: DesktopCredentialField,
+  value: string,
+  scope: unknown = resolvePanelBridgeScope(),
+): void {
+  if (resolvePanelBridgeScope() !== scope) return;
+  if (value) {
+    getScopedPanelCache(scope).usernames[field] = value;
+  } else {
+    delete getScopedPanelCache(scope).usernames[field];
+  }
+}
+
+function useCredentialStatus(
+  onChanged?: () => void,
+  accountId: AccountMonitoringPlatformId = "earthdata",
+) {
+  const [status, setStatus] = useState<CredentialStatus | null>(
+    () => getScopedPanelCache().status,
+  );
   const refresh = useCallback(async () => {
-    const next = await getCredentialStatus();
-    if (next.ok) setStatus(next);
+    const scopeAtStart = resolvePanelBridgeScope();
+    const bucket = getScopedPanelCache(scopeAtStart);
+    bucket.invalidated = true;
+    bucket.usernames = {};
+    const next = await fetchScopedPanelCredentialStatus(scopeAtStart, true, accountId);
+    if (next) setStatus(next);
     onChanged?.();
-    window.dispatchEvent(new window.Event(CREDENTIALS_CHANGED_EVENT));
-  }, [onChanged]);
+    const EventCtor =
+      typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
+    window.dispatchEvent(
+      new EventCtor(CREDENTIALS_CHANGED_EVENT, { detail: { accountId } }),
+    );
+  }, [accountId, onChanged]);
   useEffect(() => {
-    void getCredentialStatus().then((next) => { if (next.ok) setStatus(next); });
-  }, []);
+    let cancelled = false;
+    const scopeAtMount = resolvePanelBridgeScope();
+    void fetchScopedPanelCredentialStatus(scopeAtMount, false, accountId).then((next) => {
+      if (!cancelled && next) setStatus(next);
+    });
+    if (typeof window === "undefined") {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const onPassiveAuth = (event: Event) => {
+      if (cancelled || resolvePanelBridgeScope() !== scopeAtMount) return;
+      if (getAccountMonitoringTier(accountId) === "strict_rate_limited") return;
+      const detail = (event as CustomEvent<{
+        accountId?: AccountMonitoringPlatformId | null;
+        outcome?: "auth_failed" | "auth_ok";
+      }>).detail;
+      if (detail?.outcome === "auth_ok") return;
+      if (detail?.accountId && detail.accountId !== accountId) return;
+      getScopedPanelCache(scopeAtMount).invalidated = true;
+      void fetchScopedPanelCredentialStatus(scopeAtMount, true, accountId).then((next) => {
+        if (!cancelled && next) setStatus(next);
+      });
+    };
+    window.addEventListener(ACCOUNT_AUTH_INVALIDATED_EVENT, onPassiveAuth);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(ACCOUNT_AUTH_INVALIDATED_EVENT, onPassiveAuth);
+    };
+  }, [accountId]);
   return { status, refresh };
 }
 
@@ -135,6 +290,11 @@ export function CredentialInputField({
           </label>
           {labelAccessory}
         </div>
+        {revealError && (
+          <span role="alert" title={revealError} className="min-w-0 truncate text-right text-xs text-sp-danger-text">
+            {revealError}
+          </span>
+        )}
       </div>
       <div className="relative">
         <input
@@ -174,7 +334,6 @@ export function CredentialInputField({
           </button>
         )}
       </div>
-      {revealError && <p className="mt-1 text-xs text-sp-danger-text">{revealError}</p>}
     </div>
   );
 }
@@ -188,6 +347,10 @@ function PanelActions({
   clearDisabled,
   onVerify,
   onClear,
+  saving = false,
+  saved = false,
+  saveError = null,
+  verification = null,
 }: {
   provider: string;
   verifyLabel: string;
@@ -197,33 +360,42 @@ function PanelActions({
   clearDisabled: boolean;
   onVerify: () => void;
   onClear: () => void;
+  saving?: boolean;
+  saved?: boolean;
+  saveError?: string | null;
+  verification?: Verification;
 }) {
   const { t } = useI18n();
   const showVerifySpinner = useDelayedFlag(verifying);
   const showClearSpinner = useDelayedFlag(clearing);
   return (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        onClick={onVerify}
-        aria-busy={verifying}
-        disabled={verifyDisabled}
-        className="cred-action-btn inline-flex h-8 min-w-[84px] items-center justify-center gap-2 px-3 text-[13px]"
-      >
-        {showVerifySpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <LogIn className="h-3.5 w-3.5 shrink-0" />}
-        <span>{verifyLabel}</span>
-      </button>
-      <button
-        type="button"
-        aria-label={t("accounts.fields.clearProvider", { provider })}
-        aria-busy={clearing}
-        onClick={onClear}
-        disabled={clearDisabled}
-        className="inline-flex h-8 min-w-[76px] items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface"
-      >
-        {showClearSpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Trash2 className="h-3.5 w-3.5 shrink-0" />}
-        <span>{t("accounts.clear")}</span>
-      </button>
+    <div className="flex min-h-[2rem] min-w-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          onClick={onVerify}
+          aria-busy={verifying}
+          disabled={verifyDisabled}
+          className="cred-action-btn inline-flex h-8 min-w-[84px] shrink-0 items-center justify-center gap-2 whitespace-nowrap px-3 text-[13px]"
+        >
+          {showVerifySpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <LogIn className="h-3.5 w-3.5 shrink-0" />}
+          <span>{verifyLabel}</span>
+        </button>
+        <button
+          type="button"
+          aria-label={t("accounts.fields.clearProvider", { provider })}
+          aria-busy={clearing}
+          onClick={onClear}
+          disabled={clearDisabled}
+          className="inline-flex h-8 min-w-[76px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface"
+        >
+          {showClearSpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Trash2 className="h-3.5 w-3.5 shrink-0" />}
+          <span>{t("accounts.clear")}</span>
+        </button>
+      </div>
+      <div data-testid="panel-inline-feedback" className="flex min-w-0 flex-1 items-center">
+        <PanelFeedback saving={saving} saved={saved} saveError={saveError} verification={verification} />
+      </div>
     </div>
   );
 }
@@ -240,28 +412,38 @@ function PanelFeedback({
   verification: Verification;
 }) {
   const { t } = useI18n();
-  return (
-    <>
-      {saving && <p role="status" className="text-xs text-sp-text-muted">{t("accounts.saving")}</p>}
-      {saved && !verification && <p role="status" className="text-xs text-sp-text-muted">{t("accounts.saved")}</p>}
-      {saveError && <p role="alert" className="break-words text-xs text-sp-danger-text">{saveError}</p>}
-      {verification && (
-        <p
-          role={verification.ok ? "status" : "alert"}
-          className={`inline-flex items-start gap-1.5 break-words text-xs ${verification.ok ? "text-sp-success-text" : "text-sp-danger-text"}`}
-        >
-          {verification.ok && <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
-          {verification.message}
-        </p>
-      )}
-    </>
-  );
+  if (saveError) {
+    return (
+      <p role="alert" title={saveError} className="min-w-0 truncate text-xs text-sp-danger-text">
+        {saveError}
+      </p>
+    );
+  }
+  if (verification) {
+    return (
+      <p
+        role={verification.ok ? "status" : "alert"}
+        title={verification.message}
+        className={`inline-flex min-w-0 max-w-full items-center gap-1.5 text-xs ${verification.ok ? "text-sp-success-text" : "text-sp-danger-text"}`}
+      >
+        {verification.ok && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+        <span className="min-w-0 truncate">{verification.message}</span>
+      </p>
+    );
+  }
+  if (saving) {
+    return <p role="status" className="min-w-0 truncate text-xs text-sp-text-muted">{t("accounts.saving")}</p>;
+  }
+  if (saved) {
+    return <p role="status" className="min-w-0 truncate text-xs text-sp-text-muted">{t("accounts.saved")}</p>;
+  }
+  return null;
 }
 
 export function DesktopCdseAccountPanel({ onChanged }: PanelProps) {
   const { t } = useI18n();
-  const { status, refresh } = useCredentialStatus(onChanged);
-  const [username, setUsername] = useState("");
+  const { status, refresh } = useCredentialStatus(onChanged, "cdse");
+  const [username, setUsername] = useState(() => getCachedSavedUsername("cdse_username"));
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
   const [verification, setVerification] = useState<Verification>(null);
@@ -272,9 +454,11 @@ export function DesktopCdseAccountPanel({ onChanged }: PanelProps) {
   // 回显已保存的用户名（非密文字段）
   useEffect(() => {
     let cancelled = false;
-    if (configured && !username) {
+    const scopeAtMount = resolvePanelBridgeScope();
+    if (configured && !username && !getCachedSavedUsername("cdse_username")) {
       void getDesktopShellBridge().credentials?.readForEdit("cdse_username").then((res) => {
         if (!cancelled && res?.ok && res.value) {
+          setCachedSavedUsername("cdse_username", res.value, scopeAtMount);
           setUsername(res.value);
         }
       });
@@ -343,16 +527,16 @@ export function DesktopCdseAccountPanel({ onChanged }: PanelProps) {
       <CredentialInputField provider="CDSE" label={t("accounts.otp")} value={totp} onChange={(value) => { setTotp(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret autoComplete="one-time-code" />
       <PanelActions provider="CDSE" verifyLabel={t("accounts.login")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
-        clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
+        clearDisabled={locked || autoSave.state.status === "saving" || !configured}
+        saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }
 
 export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
   const { t } = useI18n();
-  const { status, refresh } = useCredentialStatus(onChanged);
-  const [username, setUsername] = useState("");
+  const { status, refresh } = useCredentialStatus(onChanged, "usgs_m2m");
+  const [username, setUsername] = useState(() => getCachedSavedUsername("usgs_username"));
   const [token, setToken] = useState("");
   const [verification, setVerification] = useState<Verification>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -362,9 +546,11 @@ export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
   // 回显已保存的用户名（非密文字段）
   useEffect(() => {
     let cancelled = false;
-    if (configured && !username) {
+    const scopeAtMount = resolvePanelBridgeScope();
+    if (configured && !username && !getCachedSavedUsername("usgs_username")) {
       void getDesktopShellBridge().credentials?.readForEdit("usgs_username").then((res) => {
         if (!cancelled && res?.ok && res.value) {
+          setCachedSavedUsername("usgs_username", res.value, scopeAtMount);
           setUsername(res.value);
         }
       });
@@ -430,28 +616,30 @@ export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
       </div>
       <PanelActions provider="USGS" verifyLabel={t("accounts.login")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
-        clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
+        clearDisabled={locked || autoSave.state.status === "saving" || !configured}
+        saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }
 
 export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
   const { t } = useI18n();
-  const { status, refresh } = useCredentialStatus(onChanged);
-  const [username, setUsername] = useState("");
+  const { status, refresh } = useCredentialStatus(onChanged, "bhoonidhi");
+  const [username, setUsername] = useState(() => getCachedSavedUsername("bhoonidhi_username"));
   const [password, setPassword] = useState("");
   const [verification, setVerification] = useState<Verification>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"verify" | "clear" | null>(null);
   const configured = hasSavedProviderLogin(status?.bhoonidhi);
 
-  // 回显已保存的用户名（非密文字段）
+  // 回显已保存的用户名（非密文字段；强限频平台严禁自动探测远端会话）
   useEffect(() => {
     let cancelled = false;
-    if (configured && !username) {
+    const scopeAtMount = resolvePanelBridgeScope();
+    if (configured && !username && !getCachedSavedUsername("bhoonidhi_username")) {
       void getDesktopShellBridge().credentials?.readForEdit("bhoonidhi_username").then((res) => {
         if (!cancelled && res?.ok && res.value) {
+          setCachedSavedUsername("bhoonidhi_username", res.value, scopeAtMount);
           setUsername(res.value);
         }
       });
@@ -464,7 +652,11 @@ export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
     draftKey: `${username}\0${password}`,
     complete,
     save: () => saveBhoonidhiLogin(username.trim(), password),
-    onSaved: async () => { setVerification(null); setAccountVerificationFailed("bhoonidhi", false); await refresh(); },
+    onSaved: async () => {
+      setVerification(null);
+      setAccountVerificationFailed("bhoonidhi", false);
+      await refresh();
+    },
   });
   const editing = Boolean(password);
   const locked = busy !== null;
@@ -478,8 +670,10 @@ export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
       setAccountVerificationFailed("bhoonidhi", !result.ok);
       setVerification({ ok: result.ok, message: result.ok ? t("accounts.valid") : formatBridgeErrorValue(result) });
       await refresh();
+      notifyAccountPassiveAuthOutcome("bhoonidhi", result.ok ? "auth_ok" : "auth_failed");
     } catch (error) {
       setVerification({ ok: false, message: formatBridgeErrorValue(error) });
+      notifyAccountPassiveAuthOutcome("bhoonidhi", "auth_failed");
     } finally {
       setBusy(null);
     }
@@ -514,18 +708,18 @@ export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
       </div>
       <PanelActions provider="Bhoonidhi" verifyLabel={t("accounts.verify")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
-        clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
+        clearDisabled={locked || autoSave.state.status === "saving" || !configured}
+        saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }
 
 export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
   const { t } = useI18n();
-  const { status, refresh } = useCredentialStatus(onChanged);
+  const { status, refresh } = useCredentialStatus(onChanged, "earthdata");
   const [mode, setMode] = useState<"token" | "login">("token");
   const [token, setToken] = useState("");
-  const [username, setUsername] = useState("");
+  const [username, setUsername] = useState(() => getCachedSavedUsername("earthdata_username"));
   const [password, setPassword] = useState("");
   const [verification, setVerification] = useState<Verification>(null);
   const [netrcValidity, setNetrcValidity] = useState<"valid" | "invalid" | null>(null);
@@ -536,9 +730,11 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
   // 回显已保存的用户名（非密文字段）
   useEffect(() => {
     let cancelled = false;
-    if (configured && !username && mode === "login") {
+    const scopeAtMount = resolvePanelBridgeScope();
+    if (configured && !username && mode === "login" && !getCachedSavedUsername("earthdata_username")) {
       void getDesktopShellBridge().credentials?.readForEdit("earthdata_username").then((res) => {
         if (!cancelled && res?.ok && res.value) {
+          setCachedSavedUsername("earthdata_username", res.value, scopeAtMount);
           setUsername(res.value);
         }
       });
@@ -623,7 +819,10 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
   return (
     <div className="space-y-3" data-provider-session-panel="earthdata">
       {status?.earthdata === "netrc" && (
-        <p className={`text-xs ${netrcValidity === "valid" ? "text-sp-success-text" : netrcValidity === "invalid" ? "text-sp-danger-text" : "text-sp-text-secondary"}`}>
+        <p
+          title={`${t("accounts.earthdata.netrcDetected")}${netrcValidity ? ` · ${t(netrcValidity === "valid" ? "accounts.status.valid" : "accounts.status.invalid")}` : ""}`}
+          className={`truncate text-xs ${netrcValidity === "valid" ? "text-sp-success-text" : netrcValidity === "invalid" ? "text-sp-danger-text" : "text-sp-text-secondary"}`}
+        >
           {t("accounts.earthdata.netrcDetected")}{netrcValidity ? ` · ${t(netrcValidity === "valid" ? "accounts.status.valid" : "accounts.status.invalid")}` : ""}
         </p>
       )}
@@ -651,8 +850,8 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
       )}
       <PanelActions provider="Earthdata" verifyLabel={t("accounts.verify")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
-        clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
+        clearDisabled={locked || autoSave.state.status === "saving" || !configured}
+        saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }

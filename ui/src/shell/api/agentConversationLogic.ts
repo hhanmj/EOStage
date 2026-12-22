@@ -4,11 +4,13 @@
  */
 
 import type {
+  StreamItem,
   StreamToolGroupItem,
   StreamConfirmCardItem,
   StreamProgressCardItem,
   StreamConclusionItem,
 } from "./agentStreamLogic.ts";
+import type { AgentExportCard } from "../../lib/generated/v3-contracts.ts";
 import { confirmSnapshotOf, formatBytes } from "./agentStreamLogic.ts";
 import type { ApplicationTask, TaskItemAction } from "./types.ts";
 import { taskCardSizeLine } from "./taskCardLogic.ts";
@@ -106,6 +108,65 @@ export function projectSearchCard(
 
 export interface ProjectToolGroupOptions {
   reasoningResent?: boolean;
+}
+
+/**
+ * 将一轮对话中已完成导出的文件投影到最终助手回复。
+ * 工作步骤只保留活动摘要，文件结果与操作由最终回复统一拥有。
+ */
+export function exportedFilesByFinalReply(
+  items: readonly StreamItem[],
+): Map<number, AgentExportCard[]> {
+  const result = new Map<number, AgentExportCard[]>();
+  let turnStart = 0;
+  const turns: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind === "message" && item.role === "user" && i > turnStart) {
+      turns.push({ start: turnStart, end: i - 1 });
+      turnStart = i;
+    }
+  }
+  turns.push({ start: turnStart, end: items.length - 1 });
+
+  for (const turn of turns) {
+    let finalReplyIndex = -1;
+    for (let i = turn.end; i >= turn.start; i--) {
+      if (items[i].kind === "conclusion") {
+        finalReplyIndex = i;
+        break;
+      }
+    }
+    if (finalReplyIndex < 0) {
+      for (let i = turn.end; i >= turn.start; i--) {
+        const item = items[i];
+        if (item.kind === "message" && item.role === "assistant") {
+          finalReplyIndex = i;
+          break;
+        }
+      }
+    }
+    if (finalReplyIndex < 0) continue;
+
+    const files: AgentExportCard[] = [];
+    const seen = new Set<string>();
+    for (let i = turn.start; i <= turn.end; i++) {
+      const item = items[i];
+      if (item.kind !== "tool_group") continue;
+      for (const round of item.rounds) {
+        const card = round.export_card;
+        if (round.status !== "done" || !card) continue;
+        const key = round.call_id
+          ? `call:${round.run_id || item.run_id}:${round.call_id}`
+          : `path:${card.path}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        files.push(card);
+      }
+    }
+    if (files.length > 0) result.set(finalReplyIndex, files);
+  }
+  return result;
 }
 
 /**

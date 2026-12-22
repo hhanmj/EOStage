@@ -37,6 +37,9 @@ pub const GACOS_KEYRING_SERVICE: &str = "eostage:gacos";
 /// `eostage:agent-model:<channel id>`; the bare value is the legacy shared
 /// target that `credentials::agent_model` migrates away from.
 pub const AGENT_MODEL_KEYRING_SERVICE: &str = "eostage:agent-model";
+/// Agent web search provider API keys: each provider lives under
+/// `eostage:agent-web-search:<provider>`.
+pub const AGENT_WEB_SEARCH_KEYRING_SERVICE: &str = "eostage:agent-web-search";
 /// Stable OS Keyring service for Google Earth Engine (GEE) credentials.
 #[allow(dead_code)]
 pub const GEE_KEYRING_SERVICE: &str = "eostage:earthengine";
@@ -280,7 +283,14 @@ impl DesktopCredentialError {
 
     pub const fn reason_zh(&self) -> &'static str {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::StoreUnavailable => {
+                "无法访问系统凭证存储，请检查当前 macOS 用户的钥匙串访问权限。"
+            }
+            #[cfg(target_os = "windows")]
             Self::StoreUnavailable => "无法访问系统凭证存储，请检查当前 Windows 用户的凭证管理器。",
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            Self::StoreUnavailable => "无法访问系统凭证存储，请检查当前用户的系统密钥环服务。",
             Self::InvalidInput => "凭证内容为空或格式不正确，请检查后重新保存。",
         }
     }
@@ -988,6 +998,117 @@ mod platform_keyring {
     const VAULT_ENVELOPE_ALG: &str = "aes-256-gcm";
     const VAULT_AAD: &[u8] = b"eostage-mac-vault-v2";
 
+    /// Brand folder names written by earlier releases of the desktop product,
+    /// newest legacy brand first: users who upgraded `InSAR Studio` ->
+    /// `ScenePort` -> `EOStage` must keep reading the credentials vault that
+    /// sits beside their latest `ScenePort` Store.
+    const LEGACY_APP_DATA_DIR_NAMES: &[&str] = &["ScenePort", "InSAR Studio", "insar-studio"];
+
+    /// Minimum size (bytes) of a real SQLite TaskStore database.
+    const MIN_VALID_STORE_BYTES: u64 = 100;
+
+    /// The 16-byte magic header every SQLite database file starts with.
+    const SQLITE_FORMAT_HEADER: &[u8] = b"SQLite format 3\0";
+
+    /// Whether `path` is a real, non-empty SQLite TaskStore database: a regular
+    /// file of at least `MIN_VALID_STORE_BYTES` bytes whose first 16 bytes are
+    /// the SQLite magic header. Zero-byte files, truncated remnants and
+    /// non-SQLite files never pass, so they cannot shadow a valid Store.
+    fn is_valid_task_store_file(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.file_type().is_file() || meta.len() < MIN_VALID_STORE_BYTES {
+            return false;
+        }
+        let Ok(mut file) = File::open(path) else {
+            return false;
+        };
+        let mut header = [0u8; SQLITE_FORMAT_HEADER.len()];
+        use std::io::Read as _;
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(_) => return false,
+        }
+        header == SQLITE_FORMAT_HEADER
+    }
+
+    /// macOS per-user base directories, honouring isolation. A non-empty
+    /// `LOCALAPPDATA` is a single-base override ahead of `HOME`, matching
+    /// `default_store_path` on `origin/main` and the desktop Store resolver.
+    fn macos_app_data_base_dirs(
+        local_appdata: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> Vec<PathBuf> {
+        let mut bases = Vec::new();
+        if let Some(local_appdata) = local_appdata {
+            bases.push(local_appdata);
+            return bases;
+        }
+        if let Some(home) = home {
+            bases.push(home.join("Library").join("Application Support"));
+        }
+        bases
+    }
+
+    /// Resolve the active `v3` profile directory (the parent of the Store
+    /// database) for a user who may be upgrading from an earlier release.
+    /// Detection only: the canonical `EOStage/v3` directory wins whenever its
+    /// `tasks.sqlite3` is a valid TaskStore, otherwise the first legacy brand
+    /// folder holding a valid `v3/tasks.sqlite3` wins, and the canonical
+    /// directory is the final answer for a fresh profile. Nothing is created,
+    /// moved or deleted, so the credentials vault that sits beside the Store
+    /// is always read and written from the same profile.
+    fn active_v3_profile_dir_in(bases: &[PathBuf], canonical_v3: &Path) -> PathBuf {
+        if is_valid_task_store_file(&canonical_v3.join("tasks.sqlite3")) {
+            return canonical_v3.to_path_buf();
+        }
+        for base in bases {
+            let alt_base_v3 = base.join("EOStage").join("v3");
+            if alt_base_v3 != *canonical_v3
+                && is_valid_task_store_file(&alt_base_v3.join("tasks.sqlite3"))
+            {
+                return alt_base_v3;
+            }
+        }
+        for base in bases {
+            for name in LEGACY_APP_DATA_DIR_NAMES {
+                let legacy_v3 = base.join(name).join("v3");
+                if is_valid_task_store_file(&legacy_v3.join("tasks.sqlite3")) {
+                    return legacy_v3;
+                }
+            }
+        }
+        canonical_v3.to_path_buf()
+    }
+
+    /// The credentials vault path for a given base directory and canonical
+    /// `EOStage/v3` profile directory: always the `credentials-vault.v1.json`
+    /// sibling of the active Store profile, so a legacy Store never splits
+    /// brain into reading/writing under `EOStage/v3/`.
+    fn vault_path_in(bases: &[PathBuf], canonical_v3: &Path) -> PathBuf {
+        active_v3_profile_dir_in(bases, canonical_v3).join("credentials-vault.v1.json")
+    }
+
+    /// Default macOS vault location aligned with the active Store profile
+    /// (see `active_v3_profile_dir_in`), or the canonical
+    /// `EOStage/v3/credentials-vault.v1.json` for a fresh install.
+    fn default_macos_vault_path() -> PathBuf {
+        let bases = macos_app_data_base_dirs(
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+        );
+        let canonical_v3 = bases
+            .first()
+            .map(|base| base.join("EOStage").join("v3"))
+            .unwrap_or_else(|| std::env::temp_dir().join("EOStage").join("v3"));
+        vault_path_in(&bases, &canonical_v3)
+    }
+
     #[derive(serde::Serialize, serde::Deserialize)]
     pub(super) struct EncryptedVaultEnvelope {
         v: u8,
@@ -1386,15 +1507,7 @@ mod platform_keyring {
                 std::process::id()
             )));
         }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or(DesktopCredentialError::StoreUnavailable)?;
-        Ok(home
-            .join("Library")
-            .join("Application Support")
-            .join("EOStage")
-            .join("v3")
-            .join("credentials-vault.v1.json"))
+        Ok(default_macos_vault_path())
     }
 
     pub(super) fn decrypt_existing_envelope_with_fallback(
@@ -1754,6 +1867,131 @@ mod platform_keyring {
         }
         Ok(true)
     }
+    #[cfg(test)]
+    mod vault_path_tests {
+        use super::*;
+
+        static TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+        fn test_root(tag: &str) -> PathBuf {
+            let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "eostage-vault-path-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            root
+        }
+
+        fn touch_store(path: &Path) -> PathBuf {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let mut bytes = Vec::with_capacity(MIN_VALID_STORE_BYTES as usize);
+            bytes.extend_from_slice(SQLITE_FORMAT_HEADER);
+            while bytes.len() < MIN_VALID_STORE_BYTES as usize {
+                bytes.push(b'x');
+            }
+            let mut file = fs::File::create(path).unwrap();
+            file.write_all(&bytes).unwrap();
+            file.flush().unwrap();
+            path.to_path_buf()
+        }
+
+        fn touch_invalid_store(path: &Path, kind: u8) -> PathBuf {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let mut bytes = Vec::new();
+            match kind {
+                0 => {}
+                1 => {
+                    bytes.extend_from_slice(SQLITE_FORMAT_HEADER);
+                }
+                _ => {
+                    bytes.extend_from_slice(b"PYTHON");
+                    bytes.resize(MIN_VALID_STORE_BYTES as usize, b'~');
+                }
+            }
+            let mut file = fs::File::create(path).unwrap();
+            file.write_all(&bytes).unwrap();
+            file.flush().unwrap();
+            path.to_path_buf()
+        }
+
+        #[test]
+        fn vault_path_aligns_with_an_active_legacy_profile_directory() {
+            let root = test_root("legacy-profile");
+            let base = root.join("user-data");
+            let canonical_v3 = base.join("EOStage/v3");
+            let legacy_v3 = base.join("ScenePort/v3");
+            touch_store(&legacy_v3.join("tasks.sqlite3"));
+
+            let resolved = vault_path_in(std::slice::from_ref(&base), &canonical_v3);
+            assert_eq!(resolved, legacy_v3.join("credentials-vault.v1.json"));
+        }
+
+        #[test]
+        fn scene_port_vault_beats_insar_studio_vault() {
+            let root = test_root("brand-order");
+            let base = root.join("user-data");
+            let canonical_v3 = base.join("EOStage/v3");
+            touch_store(&base.join("InSAR Studio/v3/tasks.sqlite3"));
+            touch_store(&base.join("ScenePort/v3/tasks.sqlite3"));
+
+            let resolved = vault_path_in(std::slice::from_ref(&base), &canonical_v3);
+            assert_eq!(
+                resolved,
+                base.join("ScenePort/v3/credentials-vault.v1.json"),
+                "the latest ScenePort vault must be used, not stale InSAR Studio data"
+            );
+        }
+
+        #[test]
+        fn vault_path_defaults_to_eostage_v3_on_a_fresh_profile() {
+            let root = test_root("fresh-profile");
+            let base = root.join("user-data");
+            let canonical_v3 = base.join("EOStage/v3");
+
+            let resolved = vault_path_in(std::slice::from_ref(&base), &canonical_v3);
+            assert_eq!(
+                resolved,
+                base.join("EOStage/v3/credentials-vault.v1.json"),
+                "a fresh profile must default to the canonical EOStage vault"
+            );
+        }
+
+        #[test]
+        fn invalid_legacy_stores_never_move_the_vault() {
+            for kind in 0..3 {
+                let root = test_root("invalid-remnant");
+                let base = root.join(format!("user-data-{kind}"));
+                let canonical_v3 = base.join("EOStage/v3");
+                touch_invalid_store(&base.join("ScenePort/v3/tasks.sqlite3"), kind);
+                let valid = base.join("InSAR Studio/v3");
+                touch_store(&valid.join("tasks.sqlite3"));
+
+                let resolved = vault_path_in(std::slice::from_ref(&base), &canonical_v3);
+                assert_eq!(
+                    resolved,
+                    valid.join("credentials-vault.v1.json"),
+                    "invalid remnant kind {kind} must be skipped"
+                );
+            }
+        }
+
+        #[test]
+        fn an_explicit_localappdata_override_is_a_single_base_on_macos() {
+            // macOS LOCALAPPDATA parity: a non-empty LOCALAPPDATA is a
+            // single-base override ahead of HOME, so an isolated override
+            // never leaks into the real user vault location.
+            let local = std::env::temp_dir().join("isolated-local");
+            let home = std::env::temp_dir().join("real-home");
+            let bases = super::macos_app_data_base_dirs(Some(local.clone()), Some(home));
+            assert_eq!(bases, vec![local]);
+        }
+    }
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -2018,6 +2256,11 @@ mod agent_model;
 pub use agent_model::{
     delete_desktop_agent_model_key, desktop_agent_model_key_ready, store_desktop_agent_model_key,
     with_desktop_agent_model_key,
+};
+mod web_search;
+pub use web_search::{
+    delete_desktop_web_search_api_key, desktop_web_search_api_key_ready,
+    store_desktop_web_search_api_key, with_desktop_web_search_api_key,
 };
 
 /// Read the legacy `eostage:earthengine` entry (`(optional project_id, secret)`)
@@ -4348,5 +4591,26 @@ mod chunked_secret_tests {
         assert_eq!(fresh_store.writes.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_unavailable_reason_zh_matches_target_os() {
+        let reason = super::DesktopCredentialError::StoreUnavailable.reason_zh();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(reason.contains("macOS"), "unexpected reason: {reason}");
+            assert!(reason.contains("钥匙串"), "unexpected reason: {reason}");
+            assert!(!reason.contains("Windows"), "unexpected reason: {reason}");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(reason.contains("Windows"), "unexpected reason: {reason}");
+            assert!(reason.contains("凭证管理器"), "unexpected reason: {reason}");
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            assert!(!reason.contains("Windows"), "unexpected reason: {reason}");
+            assert!(!reason.contains("macOS"), "unexpected reason: {reason}");
+        }
     }
 }

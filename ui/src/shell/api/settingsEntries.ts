@@ -41,6 +41,7 @@ export function normalizeSettingsCategory(
     case "auth":
     case "network_proxy":
     case "runtime_tools":
+    case "web_search":
     case "network":
     case "usage_stats":
     case "storage":
@@ -108,6 +109,13 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategoryItem[] = [
     labelKey: "settings.categories.runtimeTools",
     fallbackLabel: "运行环境与工具",
     icon: Cpu,
+    group: "agent",
+  },
+  {
+    key: "web_search",
+    labelKey: "settings.categories.webSearch",
+    fallbackLabel: "联网搜索",
+    icon: Globe,
     group: "agent",
   },
   { key: "network", labelKey: "settings.categories.network", icon: ArrowDownUp, group: "agent" },

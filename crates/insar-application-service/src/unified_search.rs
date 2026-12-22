@@ -9,6 +9,7 @@ use insar_core::{
     SearchProgressStage, SourceSearchMode, StaticCapabilityLifecycle, TypedError,
     UnifiedSearchRequest,
 };
+use insar_store::StoreBatchPageRequest;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -20,6 +21,7 @@ use crate::{
 
 pub(crate) const SAR_BACKGROUND_CONTINUATION_CAP: u64 = 2_000;
 const SAR_FIRST_PAGE_SIZE: u64 = 250;
+const SAR_CONTINUATION_MAX_REQUESTS: usize = 8;
 pub(crate) const OPTICAL_BACKGROUND_CONTINUATION_CAP: u64 = 2_000;
 const OPTICAL_FIRST_PAGE_SIZE: u64 = insar_store::PROGRESSIVE_PUBLICATION_ROWS;
 
@@ -32,7 +34,6 @@ pub(crate) struct SarContinuationPlan {
     pub(crate) base_query: SarSearchQuery,
     pub(crate) loaded_count: u64,
     pub(crate) remote_total: Option<u64>,
-    pub(crate) oldest_dt: String,
     pub(crate) seen_ids: HashSet<String>,
     pub(crate) stats: FrozenSearchStats,
     pub(crate) continuation_cap: u64,
@@ -291,6 +292,9 @@ struct ContinuationGuard {
     service: Arc<ApplicationService>,
     request_id: String,
     resource_id: String,
+    /// Manual Workbench searches keep the shared `source_views` row in sync;
+    /// Agent searches never touch it (search-state isolation).
+    update_source_view: bool,
     completed: bool,
 }
 
@@ -307,9 +311,11 @@ impl Drop for ContinuationGuard {
         }
         let err = ApplicationServiceError::BusinessRuntimeUnavailable;
         let typed = search_error(&err);
-        self.service.update_source_view(|store, at| {
-            store.record_source_view_failure(&self.resource_id, &self.request_id, &typed, at)
-        });
+        if self.update_source_view {
+            self.service.update_source_view(|store, at| {
+                store.record_source_view_failure(&self.resource_id, &self.request_id, &typed, at)
+            });
+        }
         if let Ok(mut progress) = self.service.unified_searches.progress.lock() {
             if let Some(existing) = progress.get(&self.request_id).cloned() {
                 if !existing.terminal {
@@ -336,6 +342,9 @@ struct SearchWorkerGuard {
     registry: Arc<UnifiedSearchRegistry>,
     request_id: String,
     resource_id: String,
+    /// Manual Workbench searches keep the shared `source_views` row in sync;
+    /// Agent searches never touch it (search-state isolation).
+    update_source_view: bool,
     handed_off: bool,
     completed: bool,
 }
@@ -352,9 +361,11 @@ impl Drop for SearchWorkerGuard {
         }
         let err = ApplicationServiceError::BusinessRuntimeUnavailable;
         let typed = search_error(&err);
-        self.service.update_source_view(|store, at| {
-            store.record_source_view_failure(&self.resource_id, &self.request_id, &typed, at)
-        });
+        if self.update_source_view {
+            self.service.update_source_view(|store, at| {
+                store.record_source_view_failure(&self.resource_id, &self.request_id, &typed, at)
+            });
+        }
         if let Ok(mut progress) = self.registry.progress.lock() {
             if let Some(existing) = progress.get(&self.request_id).cloned() {
                 if !existing.terminal {
@@ -383,13 +394,15 @@ fn finalize_sar_continuation(
     request_id: &str,
     batch_id: &str,
     created_at: &str,
-    continuation_cap: u64,
     loaded_count: u64,
     remote_total: Option<u64>,
     exhausted: bool,
     continuation_error: Option<ApplicationServiceError>,
     mut final_stats: insar_core::FrozenSearchStats,
     continuation_guard: Option<ContinuationGuard>,
+    // Manual Workbench searches keep the shared `source_views` row in sync;
+    // Agent searches never touch it (search-state isolation).
+    update_source_view: bool,
 ) {
     let was_cancelled = service.unified_searches.is_cancelled(request_id);
     let terminal_state = if was_cancelled {
@@ -406,8 +419,14 @@ fn finalize_sar_continuation(
     ) {
         final_stats.truncated = true;
     }
-    let seal_result =
-        service.seal_sar_continuation_staging(request_id, created_at, final_stats, terminal_state);
+    let final_truncated = final_stats.truncated;
+    let seal_result = service.seal_sar_continuation_staging(
+        request_id,
+        created_at,
+        final_stats,
+        terminal_state,
+        update_source_view,
+    );
     if let Err(ref seal_err) = seal_result {
         service.unified_searches.clear_published(request_id);
         if !matches!(
@@ -422,9 +441,16 @@ fn finalize_sar_continuation(
     let (stage, error, sealed_batch_id, possibly_incomplete, message_zh, emit_complete) =
         if was_cancelled {
             if seal_result.is_ok() {
-                service.update_source_view(|store, at| {
-                    store.record_source_view_success(resource_id, batch_id, Some(request_id), at)
-                });
+                if update_source_view {
+                    service.update_source_view(|store, at| {
+                        store.record_source_view_success(
+                            resource_id,
+                            batch_id,
+                            Some(request_id),
+                            at,
+                        )
+                    });
+                }
                 (
                     SearchProgressStage::Cancelled,
                     None,
@@ -434,9 +460,11 @@ fn finalize_sar_continuation(
                     Some(false),
                 )
             } else {
-                service.update_source_view(|store, at| {
-                    store.clear_source_view_pending(resource_id, request_id, at)
-                });
+                if update_source_view {
+                    service.update_source_view(|store, at| {
+                        store.clear_source_view_pending(resource_id, request_id, at)
+                    });
+                }
                 (
                     SearchProgressStage::Cancelled,
                     None,
@@ -452,14 +480,16 @@ fn finalize_sar_continuation(
                     let err = continuation_error
                         .expect("checked continuation_error.is_some() when seal_result is Ok");
                     let typed = search_error(&err);
-                    service.update_source_view(|store, at| {
-                        store.record_source_view_success(
-                            resource_id,
-                            batch_id,
-                            Some(request_id),
-                            at,
-                        )
-                    });
+                    if update_source_view {
+                        service.update_source_view(|store, at| {
+                            store.record_source_view_success(
+                                resource_id,
+                                batch_id,
+                                Some(request_id),
+                                at,
+                            )
+                        });
+                    }
                     (
                         SearchProgressStage::Failed,
                         Some(typed),
@@ -472,9 +502,11 @@ fn finalize_sar_continuation(
                 Err(seal_err) => {
                     let err = continuation_error.unwrap_or(seal_err);
                     let typed = search_error(&err);
-                    service.update_source_view(|store, at| {
-                        store.record_source_view_failure(resource_id, request_id, &typed, at)
-                    });
+                    if update_source_view {
+                        service.update_source_view(|store, at| {
+                            store.record_source_view_failure(resource_id, request_id, &typed, at)
+                        });
+                    }
                     (
                         SearchProgressStage::Failed,
                         Some(typed),
@@ -486,18 +518,23 @@ fn finalize_sar_continuation(
                 }
             }
         } else {
-            service.update_source_view(|store, at| {
-                store.record_source_view_success(resource_id, batch_id, Some(request_id), at)
-            });
-            let incomplete = !exhausted
-                && (loaded_count >= continuation_cap
-                    || remote_total.is_some_and(|total| total > loaded_count));
+            if update_source_view {
+                service.update_source_view(|store, at| {
+                    store.record_source_view_success(resource_id, batch_id, Some(request_id), at)
+                });
+            }
+            let incomplete = final_truncated || !exhausted;
+            let message = if incomplete {
+                format!("已完成检索，共载入 {loaded_count} 景，结果可能不完整")
+            } else {
+                format!("已完成检索，共载入 {loaded_count} 景")
+            };
             (
                 SearchProgressStage::Done,
                 None,
                 Some(batch_id.to_owned()),
                 incomplete,
-                format!("已完成检索，共载入 {loaded_count} 景"),
+                message,
                 Some(true),
             )
         };
@@ -545,21 +582,26 @@ fn run_sar_background_continuation(
     service: Arc<ApplicationService>,
     resource_id: String,
     mut plan: SarContinuationPlan,
+    update_source_view: bool,
 ) {
     let continuation_guard = ContinuationGuard {
         service: Arc::clone(&service),
         request_id: plan.request_id.clone(),
         resource_id: resource_id.clone(),
+        update_source_view,
         completed: false,
     };
     let mut loaded_count = plan.loaded_count;
     let mut remote_total = plan.remote_total;
-    let mut cursor_dt = plan.oldest_dt.clone();
     let mut exhausted = false;
     let mut interrupted = false;
     let mut continuation_error: Option<ApplicationServiceError> = None;
+    let mut continuation_requests = 0_usize;
+    let mut dropped_new_identities = false;
 
-    while loaded_count < plan.continuation_cap {
+    while loaded_count < plan.continuation_cap
+        && continuation_requests < SAR_CONTINUATION_MAX_REQUESTS
+    {
         if service.unified_searches.is_cancelled(&plan.request_id) {
             interrupted = true;
             break;
@@ -572,16 +614,23 @@ fn run_sar_background_continuation(
             interrupted = true;
             break;
         }
-        let remaining = plan.continuation_cap.saturating_sub(loaded_count);
-        let page_limit = remaining.min(SAR_FIRST_PAGE_SIZE);
+        continuation_requests += 1;
+        // Coverage-prioritized truncation is not necessarily chronological:
+        // the oldest admitted row can be newer than rows that were not admitted.
+        // Re-request an expanding total and deduplicate by frozen identity instead
+        // of moving a temporal cursor past those skipped rows.
+        let target_limit = plan.continuation_cap.min(
+            loaded_count
+                .saturating_mul(2)
+                .max(loaded_count.saturating_add(SAR_FIRST_PAGE_SIZE)),
+        );
         let page_result = service.fetch_next_sar_continuation_page(
             &plan.request_id,
             &plan.base_query,
-            &cursor_dt,
-            page_limit,
+            target_limit,
             &mut plan.seen_ids,
         );
-        let (new_items, next_oldest, page_total, page_may_have_more) = match page_result {
+        let (new_items, page_total, page_may_have_more) = match page_result {
             Ok(tuple) => tuple,
             Err(err) => {
                 continuation_error = Some(err);
@@ -593,11 +642,26 @@ fn run_sar_background_continuation(
             remote_total = Some(remote_total.map_or(total, |prev| prev.max(total)));
         }
         if new_items.is_empty() {
-            exhausted = true;
+            exhausted = !page_may_have_more;
+            interrupted = !exhausted;
             break;
         }
-        let added = u64::try_from(new_items.len()).unwrap_or(0);
-        if let Err(err) = service.append_sar_continuation_candidates(&plan.request_id, &new_items) {
+        // Coverage ranking of the expanded candidate set can surface identities
+        // absent from the frozen first page, so the union of previously frozen
+        // rows and newly ranked rows may exceed the cap. Admit only what still
+        // fits below the cap and mark the batch incomplete when additional
+        // identities are discarded instead of letting the staging append fail.
+        let remaining_capacity = plan.continuation_cap.saturating_sub(loaded_count);
+        let page_new_count = u64::try_from(new_items.len()).unwrap_or(0);
+        let admitted = if page_new_count > remaining_capacity {
+            let keep = usize::try_from(remaining_capacity).unwrap_or(usize::MAX);
+            dropped_new_identities = true;
+            &new_items[..keep]
+        } else {
+            &new_items[..]
+        };
+        let added = u64::try_from(admitted.len()).unwrap_or(0);
+        if let Err(err) = service.append_sar_continuation_candidates(&plan.request_id, admitted) {
             continuation_error = Some(err);
             interrupted = true;
             break;
@@ -627,15 +691,10 @@ fn run_sar_background_continuation(
             "total_count": remote_total,
             "complete": false,
         }));
-        let Some(next_cursor) = next_oldest else {
+        if !page_may_have_more {
             exhausted = true;
             break;
-        };
-        if next_cursor == cursor_dt || !page_may_have_more {
-            exhausted = !page_may_have_more;
-            break;
         }
-        cursor_dt = next_cursor;
     }
 
     let mut final_stats = plan.stats;
@@ -645,7 +704,8 @@ fn run_sar_background_continuation(
     final_stats.provider_returned_count = loaded_count;
     final_stats.matched_count = remote_total;
     final_stats.truncated = interrupted
-        || (!exhausted && loaded_count >= plan.continuation_cap)
+        || !exhausted
+        || dropped_new_identities
         || remote_total.is_some_and(|total| total > loaded_count);
 
     finalize_sar_continuation(
@@ -654,13 +714,13 @@ fn run_sar_background_continuation(
         &plan.request_id,
         &plan.batch_id,
         &plan.created_at,
-        plan.continuation_cap,
         loaded_count,
         remote_total,
         exhausted,
         continuation_error,
         final_stats,
         Some(continuation_guard),
+        update_source_view,
     );
 }
 
@@ -709,18 +769,6 @@ fn asf_query_invalid_guidance(source: &insar_core::ContractError) -> Option<Stri
 fn search_error(error: &ApplicationServiceError) -> TypedError {
     let code = error.code();
     let provider_guidance: Option<String> = match error {
-        ApplicationServiceError::Provider(source)
-            if source.code == "BHOONIDHI_QUERY_INVALID"
-                && matches!(
-                    source.debug_context.get("reason").and_then(Value::as_str),
-                    Some("aoi_too_complex" | "aoi_too_deep")
-                ) =>
-        {
-            Some(
-                "研究区多边形边界顶点过多（超过 Bhoonidhi 接口上限），请改用矩形或简化多边形框选"
-                    .to_owned(),
-            )
-        }
         ApplicationServiceError::Provider(source)
             if source.code == "BHOONIDHI_RESPONSE_INVALID" =>
         {
@@ -1254,10 +1302,37 @@ impl ApplicationService {
         self.search_start_with_options(request, false)
     }
 
+    /// Manual Workbench search entry (`application_search_start`): freezes the
+    /// batch and keeps the shared `source_views` pointer in sync, so Map
+    /// Workbench keeps its per-resource batch across refreshes and restarts.
     pub fn search_start_with_options(
         self: &Arc<Self>,
         request: UnifiedSearchRequest,
         bypass_cache: bool,
+    ) -> Result<SearchProgress, ApplicationServiceError> {
+        self.search_start_impl(request, bypass_cache, true, true)
+    }
+
+    /// Agent `search_start` entry (invoked through `insar-agent`'s tool host).
+    /// Freezes the `search_batch` for the Agent session workspace and returns
+    /// its `batch_id` for session state and downloads, but stays strictly
+    /// isolated from Manual Map Workbench: it never writes the shared
+    /// `source_views` rows and never freezes a view-eligible batch that could
+    /// advance Map Workbench's per-resource pointer. Only an explicit user
+    /// sync may move that pointer.
+    pub fn search_start_isolated(
+        self: &Arc<Self>,
+        request: UnifiedSearchRequest,
+    ) -> Result<SearchProgress, ApplicationServiceError> {
+        self.search_start_impl(request, false, false, false)
+    }
+
+    fn search_start_impl(
+        self: &Arc<Self>,
+        request: UnifiedSearchRequest,
+        bypass_cache: bool,
+        update_source_view: bool,
+        activate_workbench: bool,
     ) -> Result<SearchProgress, ApplicationServiceError> {
         if let Some(unsupported) = auxiliary_unsupported(&request)? {
             let mut progress = self
@@ -1321,9 +1396,11 @@ impl ApplicationService {
         registry.prune_stale_cancellations();
         let resource_id_for_fallback = request.resource_id.clone();
         let request_id_for_fallback = request.request_id.clone();
-        self.update_source_view(|store, at| {
-            store.mark_source_view_pending(&request.resource_id, &request.request_id, at)
-        });
+        if update_source_view {
+            self.update_source_view(|store, at| {
+                store.mark_source_view_pending(&request.resource_id, &request.request_id, at)
+            });
+        }
         let service = Arc::clone(self);
         let worker_registry = Arc::clone(&registry);
         let pending_for_worker = pending.clone();
@@ -1342,6 +1419,7 @@ impl ApplicationService {
                     registry: Arc::clone(&worker_registry),
                     request_id: request_id.clone(),
                     resource_id: resource_id.clone(),
+                    update_source_view,
                     handed_off: false,
                     completed: false,
                 };
@@ -1469,6 +1547,7 @@ impl ApplicationService {
                                     workbench_page_size: 100,
                                 },
                                 bypass_cache,
+                                activate_workbench,
                                 publish,
                             )
                         })
@@ -1536,6 +1615,7 @@ impl ApplicationService {
                                         workbench_page_size: 100,
                                     },
                                     bypass_cache,
+                                    activate_workbench,
                                     publish,
                                 )
                             } else {
@@ -1566,6 +1646,7 @@ impl ApplicationService {
                                         &app_req,
                                         SAR_BACKGROUND_CONTINUATION_CAP,
                                         bypass_cache,
+                                        activate_workbench,
                                         &|mut update| {
                                             update.elapsed_ms =
                                                 u64::try_from(started.elapsed().as_millis())
@@ -1630,12 +1711,16 @@ impl ApplicationService {
                     let bg_resource = resource_id.clone();
                     let first_stats = plan.stats.clone();
                     let fallback_created_at = plan.created_at.clone();
-                    let fallback_cap = plan.continuation_cap;
                     let fallback_batch_id = plan.batch_id.clone();
                     let cont_spawn = std::thread::Builder::new()
                         .name("insar-sar-continuation".to_owned())
                         .spawn(move || {
-                            run_sar_background_continuation(bg_service, bg_resource, plan);
+                            run_sar_background_continuation(
+                                bg_service,
+                                bg_resource,
+                                plan,
+                                update_source_view,
+                            );
                         });
                     if cont_spawn.is_ok() {
                         worker_guard.handed_off = true;
@@ -1653,13 +1738,13 @@ impl ApplicationService {
                             &request_id,
                             &fallback_batch_id,
                             &fallback_created_at,
-                            fallback_cap,
                             first_loaded,
                             remote_total,
                             false,
                             Some(ApplicationServiceError::BusinessRuntimeUnavailable),
                             truncated_stats,
                             None,
+                            update_source_view,
                         );
                         worker_guard.completed = true;
                     }
@@ -1693,34 +1778,49 @@ impl ApplicationService {
                     registry.record_published(&request_id, &published_batch_id);
                 }
                 match &result {
-                    Err(_) if kept.is_some() => service.update_source_view(|store, at| {
-                        store.record_source_view_success(
-                            &resource_id,
-                            &published_batch_id,
-                            Some(&request_id),
-                            at,
-                        )
-                    }),
-                    Ok(_) => service.update_source_view(|store, at| {
-                        store.record_source_view_success(
-                            &resource_id,
-                            &published_batch_id,
-                            Some(&request_id),
-                            at,
-                        )
-                    }),
-                    Err(error) if super::sar_search_error_is_cancelled(error) => service
-                        .update_source_view(|store, at| {
-                            store.clear_source_view_pending(&resource_id, &request_id, at)
-                        }),
-                    Err(error) => service.update_source_view(|store, at| {
-                        store.record_source_view_failure(
-                            &resource_id,
-                            &request_id,
-                            &search_error(error),
-                            at,
-                        )
-                    }),
+                    Err(_) if kept.is_some() => {
+                        if update_source_view {
+                            service.update_source_view(|store, at| {
+                                store.record_source_view_success(
+                                    &resource_id,
+                                    &published_batch_id,
+                                    Some(&request_id),
+                                    at,
+                                )
+                            });
+                        }
+                    }
+                    Ok(_) => {
+                        if update_source_view {
+                            service.update_source_view(|store, at| {
+                                store.record_source_view_success(
+                                    &resource_id,
+                                    &published_batch_id,
+                                    Some(&request_id),
+                                    at,
+                                )
+                            });
+                        }
+                    }
+                    Err(error) if super::sar_search_error_is_cancelled(error) => {
+                        if update_source_view {
+                            service.update_source_view(|store, at| {
+                                store.clear_source_view_pending(&resource_id, &request_id, at)
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        if update_source_view {
+                            service.update_source_view(|store, at| {
+                                store.record_source_view_failure(
+                                    &resource_id,
+                                    &request_id,
+                                    &search_error(error),
+                                    at,
+                                )
+                            });
+                        }
+                    }
                 }
                 let outcome = registry.take_catalogue_outcome(&request_id);
                 let current = registry
@@ -1732,8 +1832,26 @@ impl ApplicationService {
                 let terminal = match result {
                     Ok(snapshot) => {
                         let workbench = snapshot.core.workbench.as_ref();
-                        let count =
-                            workbench.map_or(0, |workbench| workbench.candidate_count as u64);
+                        // Isolated Agent searches keep the shared workbench slot
+                        // on Manual Workbench's batch, so the terminal facts are
+                        // read from the Agent batch itself.
+                        let (count, remote_total) = if activate_workbench {
+                            (
+                                workbench.map_or(0, |workbench| workbench.candidate_count as u64),
+                                workbench
+                                    .and_then(|workbench| workbench.search_stats.as_ref())
+                                    .and_then(|stats| stats.matched_count),
+                            )
+                        } else {
+                            service
+                                .batch_page(&StoreBatchPageRequest {
+                                    batch_id: published_batch_id.clone(),
+                                    revision: 0,
+                                    page: 0,
+                                    page_size: 1,
+                                })
+                                .map_or((0, None), |page| (page.total_count, page.remote_total))
+                        };
                         let cut = newest_first_cut(
                             request.time_range.is_some(),
                             workbench.map(|workbench| workbench.provider_id.as_str()),
@@ -1741,19 +1859,31 @@ impl ApplicationService {
                             count,
                             effective_cap,
                         );
-                        let remote_total = workbench
-                            .and_then(|workbench| workbench.search_stats.as_ref())
-                            .and_then(|stats| stats.matched_count)
-                            .or(current.remote_total);
+                        let remote_total = if activate_workbench {
+                            workbench
+                                .and_then(|workbench| workbench.search_stats.as_ref())
+                                .and_then(|stats| stats.matched_count)
+                                .or(current.remote_total)
+                        } else {
+                            remote_total.or(current.remote_total)
+                        };
+                        // #22 B slice 3(a): the frozen batch's own flag, so
+                        // the done view and a later restore agree. Isolated
+                        // Agent reads derive it from the Agent batch's own
+                        // facts (the shared workbench slot is Manual's).
+                        let possibly_incomplete = if activate_workbench {
+                            frozen_possibly_incomplete(workbench)
+                        } else {
+                            count >= effective_cap
+                                || remote_total.is_some_and(|total| total > count)
+                        };
                         SearchProgress {
                             stage: SearchProgressStage::Done,
                             items_kept: count,
                             terminal: true,
                             message_zh: over_ceiling_message(remote_total, count)
                                 .unwrap_or_else(|| completed_message(count, cut)),
-                            // #22 B slice 3(a): the frozen batch's own flag, so
-                            // the done view and a later restore agree.
-                            possibly_incomplete: frozen_possibly_incomplete(workbench),
+                            possibly_incomplete,
                             // #22 B slice 3(c): the frozen batch and its count.
                             batch_id: Some(published_batch_id.clone()),
                             loaded_count: Some(count),
@@ -1820,13 +1950,15 @@ impl ApplicationService {
         if spawn_result.is_err() {
             let err = ApplicationServiceError::BusinessRuntimeUnavailable;
             let typed = search_error(&err);
-            self.update_source_view(|store, at| {
-                store.clear_source_view_pending(
-                    &resource_id_for_fallback,
-                    &request_id_for_fallback,
-                    at,
-                )
-            });
+            if update_source_view {
+                self.update_source_view(|store, at| {
+                    store.clear_source_view_pending(
+                        &resource_id_for_fallback,
+                        &request_id_for_fallback,
+                        at,
+                    )
+                });
+            }
             if let Ok(mut progress) = registry.progress.lock() {
                 if let Some(existing) = progress.get(&request_id_for_fallback).cloned() {
                     progress.insert_at(
@@ -2106,30 +2238,21 @@ mod error_tests {
     }
 
     #[test]
-    fn search_error_surfaces_bhoonidhi_complex_polygon_guidance() {
+    fn search_error_maps_bhoonidhi_query_invalid_without_vertex_rejection() {
         let mut ctx = serde_json::Map::new();
         ctx.insert(
             "reason".to_owned(),
-            serde_json::Value::String("aoi_too_complex".to_owned()),
+            serde_json::Value::String("datetime".to_owned()),
         );
         let provider_err = insar_core::ContractError::new(
             "BHOONIDHI_QUERY_INVALID",
-            "研究区多边形边界顶点过多（超过 Bhoonidhi 接口上限），请改用矩形或简化多边形框选",
+            "Bhoonidhi S-RSLC 目录查询无效",
             ctx,
         )
         .expect("safe provider error");
         let typed = search_error(&ApplicationServiceError::Provider(provider_err));
         assert_eq!(typed.code, "BHOONIDHI_QUERY_INVALID");
-        assert!(typed.message_zh.contains("研究区多边形边界顶点过多"));
-
-        let generic_err = insar_core::ContractError::new(
-            "BHOONIDHI_QUERY_INVALID",
-            "other",
-            serde_json::Map::new(),
-        )
-        .expect("safe generic error");
-        let generic_typed = search_error(&ApplicationServiceError::Provider(generic_err));
-        assert_eq!(generic_typed.message_zh, "检索失败，请查看错误码与诊断");
+        assert_eq!(typed.message_zh, "检索失败，请查看错误码与诊断");
     }
 
     #[test]
@@ -2302,7 +2425,11 @@ mod error_tests {
                         })
                         .collect();
                     store.append_search_batch_staging_candidates(req_id, &items)?;
-                    store.publish_search_batch_staging_progressive(req_id, Some(count as u64))?;
+                    store.publish_search_batch_staging_progressive(
+                        req_id,
+                        Some(count as u64),
+                        false,
+                    )?;
                     Ok(())
                 })
                 .unwrap();
@@ -2367,6 +2494,7 @@ mod error_tests {
                 "2026-11-17T00:01:00Z",
                 stats_254.clone(),
                 insar_core::SearchBatchProgressState::Complete,
+                true,
             )
             .unwrap();
         service.update_source_view(|store, at| {
@@ -2484,6 +2612,7 @@ mod error_tests {
                 "2026-11-17T00:02:00Z",
                 stats_254,
                 insar_core::SearchBatchProgressState::Complete,
+                true,
             )
             .unwrap();
         service.unified_searches.finish_continuation("req-s1-older");
@@ -2616,7 +2745,7 @@ mod error_tests {
                     })
                     .collect();
                 store.append_search_batch_staging_candidates(req_id, &items)?;
-                store.publish_search_batch_staging_progressive(req_id, Some(251))?;
+                store.publish_search_batch_staging_progressive(req_id, Some(251), false)?;
                 Ok(())
             })
             .unwrap();
@@ -2650,7 +2779,6 @@ mod error_tests {
             req_id,
             batch_id,
             created_at,
-            2_000,
             251,
             Some(500),
             false,
@@ -2669,6 +2797,7 @@ mod error_tests {
                 source_attempts: Vec::new(),
             },
             None,
+            true,
         );
 
         let prog = service.search_progress(req_id).unwrap();
@@ -2767,7 +2896,7 @@ mod error_tests {
                         })
                         .collect();
                     store.append_search_batch_staging_candidates(req, &items)?;
-                    store.publish_search_batch_staging_progressive(req, Some(251))?;
+                    store.publish_search_batch_staging_progressive(req, Some(251), false)?;
                     Ok(())
                 })
                 .unwrap();
@@ -2805,7 +2934,6 @@ mod error_tests {
             "req-s1-cancel",
             "batch-s1-cancel",
             created_at,
-            2_000,
             251,
             Some(500),
             false,
@@ -2821,6 +2949,7 @@ mod error_tests {
                 source_attempts: Vec::new(),
             },
             None,
+            true,
         );
         let cancel_prog = service.search_progress("req-s1-cancel").unwrap();
         assert_eq!(cancel_prog.stage, SearchProgressStage::Cancelled);
@@ -2845,6 +2974,36 @@ mod error_tests {
             .expect_err("cancelled continuation batch must reject all-match");
         assert_eq!(cancel_all_match_err.code, "V3_TASK_BATCH_INCOMPLETE");
 
+        // A downward total revision must not clear an already-truncated result.
+        stage_prog("req-s1-downward-total", "batch-s1-downward-total");
+        finalize_sar_continuation(
+            &service,
+            "science.sentinel-1.standard.v1",
+            "req-s1-downward-total",
+            "batch-s1-downward-total",
+            created_at,
+            251,
+            Some(100),
+            true,
+            None,
+            insar_core::FrozenSearchStats {
+                matched_count: Some(100),
+                fetched_record_count: Some(251),
+                mapped_record_count: Some(251),
+                provider_returned_count: 251,
+                frozen_candidate_count: 251,
+                truncated: true,
+                source: "TYPED_CATALOG".to_owned(),
+                source_attempts: Vec::new(),
+            },
+            None,
+            true,
+        );
+        let downward_prog = service.search_progress("req-s1-downward-total").unwrap();
+        assert_eq!(downward_prog.stage, SearchProgressStage::Done);
+        assert!(downward_prog.possibly_incomplete);
+        assert!(downward_prog.message_zh.contains("可能不完整"));
+
         // Case B2: non-shutdown seal failure (mismatched candidate count) withdraws `'loading'` and clears `published`.
         stage_prog("req-s1-sealfail", "batch-s1-sealfail");
         assert_eq!(
@@ -2857,7 +3016,6 @@ mod error_tests {
             "req-s1-sealfail",
             "batch-s1-sealfail",
             created_at,
-            2_000,
             251,
             Some(500),
             false,
@@ -2873,6 +3031,7 @@ mod error_tests {
                 source_attempts: Vec::new(),
             },
             None,
+            true,
         );
         let sealfail_prog = service.search_progress("req-s1-sealfail").unwrap();
         assert_eq!(sealfail_prog.stage, SearchProgressStage::Failed);
@@ -2918,6 +3077,7 @@ mod error_tests {
                 service: Arc::clone(&service),
                 request_id: "req-s1-guard".to_owned(),
                 resource_id: "science.sentinel-1.standard.v1".to_owned(),
+                update_source_view: true,
                 completed: false,
             };
         }

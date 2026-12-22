@@ -27,9 +27,10 @@ use crate::nisar_planning_v2::NisarSubsetPhysicalExecutionPlanV2;
 pub(crate) const V2_STREAM_BAND_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// No streamed tile, not even one output chunk, may exceed this.
 pub(crate) const V2_STREAM_TILE_LIMIT_BYTES: usize = 64 * 1024 * 1024;
-/// Logical bytes of all derived windows of one artifact: the V1 output bound
-/// (`MAX_OUTPUT_LOGICAL_BYTES`), now independent of the writer working set.
-pub(crate) const V2_OUTPUT_LOGICAL_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Logical bytes of all derived windows of one artifact (16 GiB), independent
+/// of the V1 in-memory bound (`MAX_OUTPUT_LOGICAL_BYTES`) and of the bounded
+/// streaming working set (`V2_STREAM_BAND_BUDGET_BYTES` / `V2_STREAM_TILE_LIMIT_BYTES`).
+pub(crate) const V2_OUTPUT_LOGICAL_LIMIT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Free space kept beyond the computed requirement for HDF5 structure, the
 /// sidecar and allocation rounding.
 pub(crate) const V2_DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
@@ -75,6 +76,9 @@ pub(crate) enum V2OutputAdmissionRefusal {
     OutputLimit { required: u64, limit: u64 },
     /// The output volume lacks free space for the derived artifact.
     DiskSpace { required: u64, available: u64 },
+    /// The off-volume sparse cache staging volume lacks free space for the
+    /// planned Range transfer bytes.
+    StagingDiskSpace { required: u64, available: u64 },
 }
 
 /// The band budget in effect (a test may lower it).
@@ -100,12 +104,14 @@ pub(crate) struct V2DerivedWindowExtent {
     pub(crate) line_end_exclusive: u64,
     pub(crate) sample_start: u64,
     pub(crate) sample_end_exclusive: u64,
+    pub(crate) mask_element_bytes: u64,
 }
 
 /// Logical bytes of every derived dataset of one artifact: each science
 /// window (8 bytes per complex sample), each distinct validity mask window
-/// (1 byte per sample) and each distinct zero-Doppler-time and slant-range
-/// scale (8 bytes per value). `None` on an inverted extent or overflow.
+/// (1 byte per `u8` sample, 2 bytes per `u16` or unknown sample) and each
+/// distinct zero-Doppler-time and slant-range scale (8 bytes per value).
+/// `None` on an inverted extent or overflow.
 pub(crate) fn v2_derived_output_logical_bytes_of(
     windows: impl IntoIterator<Item = V2DerivedWindowExtent>,
 ) -> Option<u64> {
@@ -128,7 +134,11 @@ pub(crate) fn v2_derived_output_logical_bytes_of(
             window.sample_start,
             window.sample_end_exclusive,
         )) {
-            total = total.checked_add(cells)?;
+            let mask_bytes = match window.mask_element_bytes {
+                1 => 1_u64,
+                _ => 2_u64,
+            };
+            total = total.checked_add(cells.checked_mul(mask_bytes)?)?;
         }
         if lines.insert((group, window.line_start, window.line_end_exclusive)) {
             total = total.checked_add(rows.checked_mul(8)?)?;
@@ -144,6 +154,14 @@ pub(crate) fn v2_derived_output_logical_bytes_of(
 pub(crate) fn v2_plan_window_extents(
     plan: &NisarSubsetPhysicalExecutionPlanV2,
 ) -> Vec<V2DerivedWindowExtent> {
+    let mask_element_bytes =
+        if plan.source_product_identity().crid == insar_provider::catalog::NISAR_P05023_CRID {
+            1_u64
+        } else {
+            // Bhoonidhi SSAR and post-P05023 NISAR releases may carry uint16 masks;
+            // reserve 2 bytes/sample conservatively until the source mask dtype is inspected.
+            2_u64
+        };
     plan.dataset_mappings()
         .iter()
         .flat_map(|mapping| {
@@ -151,13 +169,14 @@ pub(crate) fn v2_plan_window_extents(
                 .windows()
                 .iter()
                 .enumerate()
-                .map(|(ordinal, window)| V2DerivedWindowExtent {
+                .map(move |(ordinal, window)| V2DerivedWindowExtent {
                     component_id: window.component_id(),
                     ordinal,
                     line_start: window.line_start(),
                     line_end_exclusive: window.line_end_exclusive(),
                     sample_start: window.sample_start(),
                     sample_end_exclusive: window.sample_end_exclusive(),
+                    mask_element_bytes,
                 })
         })
         .collect()
@@ -230,14 +249,72 @@ pub(crate) fn v2_largest_output_chunk_bytes(plan: &NisarSubsetPhysicalExecutionP
 /// request of a frozen plan: the derived output must fit the shared bound and
 /// the output volume must hold it together with `pending_transfer_bytes` of
 /// Ranges still to transfer. Returns the derived output bytes.
-pub(crate) fn v2_admit_planned_output(
+/// Admission of a planned output when the sparse recovery workspace may reside
+/// on a separate cache volume (for example APFS cache backing an ExFAT output
+/// directory). Checks free space on BOTH the final output volume (for the
+/// derived HDF5 artifact) and the staging volume (for the planned Range bytes).
+pub(crate) fn v2_admit_planned_output_with_staging(
     plan: &NisarSubsetPhysicalExecutionPlanV2,
     output_root: &Path,
+    staging_root: Option<&Path>,
     pending_transfer_bytes: u64,
 ) -> Result<u64, V2OutputAdmissionRefusal> {
+    v2_admit_planned_output_with_staging_and_query(
+        plan,
+        output_root,
+        staging_root,
+        pending_transfer_bytes,
+        available_disk_bytes,
+    )
+}
+
+pub(crate) fn v2_admit_planned_output_with_staging_and_query(
+    plan: &NisarSubsetPhysicalExecutionPlanV2,
+    output_root: &Path,
+    staging_root: Option<&Path>,
+    pending_transfer_bytes: u64,
+    query_free_bytes: impl Fn(&Path) -> Option<u64>,
+) -> Result<u64, V2OutputAdmissionRefusal> {
     let output = v2_check_output_limit(plan)?;
-    v2_check_disk_space(output_root, output.saturating_add(pending_transfer_bytes))?;
+    if let Some(staging_dir) = staging_root {
+        v2_check_disk_space_with_query(output_root, output, &query_free_bytes)?;
+        let staging_query_dir = existing_ancestor_for_disk_query(staging_dir);
+        let staging_required = pending_transfer_bytes.saturating_add(V2_DISK_HEADROOM_BYTES);
+        match query_free_bytes(staging_query_dir) {
+            Some(available) if available >= staging_required => {}
+            Some(available) => {
+                return Err(V2OutputAdmissionRefusal::StagingDiskSpace {
+                    required: staging_required,
+                    available,
+                });
+            }
+            // Fail closed when free space on the off-volume sparse cache cannot be queried.
+            None => {
+                return Err(V2OutputAdmissionRefusal::StagingDiskSpace {
+                    required: staging_required,
+                    available: 0,
+                });
+            }
+        }
+    } else {
+        v2_check_disk_space_with_query(
+            output_root,
+            output.saturating_add(pending_transfer_bytes),
+            &query_free_bytes,
+        )?;
+    }
     Ok(output)
+}
+
+fn existing_ancestor_for_disk_query(path: &Path) -> &Path {
+    let mut current = path;
+    while !current.exists() {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    current
 }
 
 /// The admission refusal carried by a planning error, if any.
@@ -252,6 +329,13 @@ pub(crate) fn v2_output_refusal_of(
             required,
             available,
         } => Some(V2OutputAdmissionRefusal::DiskSpace {
+            required,
+            available,
+        }),
+        crate::NisarSubsetPlanningErrorV2::StagingDiskSpaceInsufficient {
+            required,
+            available,
+        } => Some(V2OutputAdmissionRefusal::StagingDiskSpace {
             required,
             available,
         }),
@@ -275,6 +359,13 @@ pub(crate) fn v2_planning_error_of(
             required,
             available,
         },
+        V2OutputAdmissionRefusal::StagingDiskSpace {
+            required,
+            available,
+        } => crate::NisarSubsetPlanningErrorV2::StagingDiskSpaceInsufficient {
+            required,
+            available,
+        },
     }
 }
 
@@ -285,8 +376,16 @@ pub(crate) fn v2_check_disk_space(
     directory: &Path,
     required: u64,
 ) -> Result<(), V2OutputAdmissionRefusal> {
+    v2_check_disk_space_with_query(directory, required, available_disk_bytes)
+}
+
+fn v2_check_disk_space_with_query(
+    directory: &Path,
+    required: u64,
+    query_free_bytes: impl Fn(&Path) -> Option<u64>,
+) -> Result<(), V2OutputAdmissionRefusal> {
     let required = required.saturating_add(V2_DISK_HEADROOM_BYTES);
-    match available_disk_bytes(directory) {
+    match query_free_bytes(directory) {
         Some(available) if available < required => Err(V2OutputAdmissionRefusal::DiskSpace {
             required,
             available,
@@ -449,6 +548,12 @@ pub(crate) trait V2StreamElement: H5Type + Copy {
 }
 
 impl V2StreamElement for u8 {
+    fn same_bits(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+impl V2StreamElement for u16 {
     fn same_bits(&self, other: &Self) -> bool {
         self == other
     }

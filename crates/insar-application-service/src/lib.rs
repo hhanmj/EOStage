@@ -8,6 +8,7 @@ mod account_sessions;
 mod admin_boundaries;
 mod administrative_boundary_contracts;
 mod agent_tools;
+pub mod asf_full_scene_task;
 mod boundary_service;
 mod capability_services;
 mod catalogue_intent;
@@ -15,6 +16,8 @@ mod china_admin_authority;
 mod companion_orbit;
 mod datav_geometry_verification;
 pub mod dem_limits;
+pub mod dem_plan;
+use dem_plan::DemPlannedOutput;
 pub mod experiment_projects;
 mod external_download_task;
 mod gacos_import_service;
@@ -25,30 +28,47 @@ mod gacos_result_worker;
 mod gacos_service;
 mod geo_boundaries;
 mod hls_catalogue;
+mod manifest_export;
 mod network_routes;
+pub use manifest_export::{
+    ExportDownloadTaskManifestCsvRequest, ExportDownloadTaskManifestCsvResponse,
+};
 mod nisar_subset;
+mod nisar_subset_scenes;
 mod optical_delivery;
 pub mod optical_derived;
 mod optical_preparation;
 mod resource_capabilities;
 
+pub use dem_plan::{
+    deliverables_from_conversion_result, planned_outputs, resolve_dem_export_options,
+    resolve_dem_export_options_from_flags, DemDeliverable, DemExportOptions,
+};
 pub use experiment_projects::{
     ExperimentProjectExportResult, ExperimentProjectItemView, ExperimentProjectSnapshot,
 };
 pub use optical_derived::{
-    provider_network_policy_from_settings, read_network_policy_for_store_path,
-    sign_mpc_optical_request_in_memory, OpticalDerivedCreateTaskRequest,
-    OpticalDerivedPrecheckBatchRequest, OpticalDerivedTaskCreatedResult,
+    provider_network_policy_from_settings, read_channel_proxy_policy_for_store_path,
+    read_network_policy_for_store_path, sign_mpc_optical_request_in_memory,
+    OpticalDerivedCreateTaskRequest, OpticalDerivedPrecheckBatchRequest,
+    OpticalDerivedTaskCreatedResult,
 };
 mod retry_fallback;
+pub mod s1_burst_safe_plan;
 mod sentinel2_band_delivery;
 mod stac_fixture;
+
+pub use s1_burst_safe_plan::{
+    plan_s1_burst_safe, S1BurstSafeEsdWarning, S1BurstSafePlanBurstInput, S1BurstSafePlanReport,
+    S1BurstSafePlanRequest, S1BurstSafeSbasIncompleteDate, S1BurstSafeSbasTrackSummary,
+};
 
 static NETWORK_SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static NETWORK_SETTINGS_TMP_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 mod ui_smoke_support;
 mod unified_search;
+pub use unified_sources::{RecordSourceViewBatchOutcome, RecordSourceViewBatchRequest};
 mod unified_sources;
 mod unified_tasks;
 pub use insar_core::UnifiedSearchRequest;
@@ -56,10 +76,11 @@ pub use retry_fallback::TaskRetryFallbackOutcome;
 pub use unified_tasks::{
     compare_retry_fallback, BatchAllMatchCreateTaskRequest, BatchAllMatchPreview,
     BatchAllMatchPreviewRequest, BatchAllMatchTaskOutcome, BatchSelectionPredicate,
-    ExistingDownloadCheckItem, ExistingDownloadMatch, RetryFallbackComparison,
-    TaskAdmissionPreflight, TaskOverview, UnifiedCreateTaskOptions, UnifiedTaskAction,
-    UnifiedTaskItemAction, ALL_MATCH_PREDICATE_VERSION_V1, MAX_ALL_MATCH_CANDIDATES,
-    MAX_ALL_MATCH_EXCLUSIONS,
+    ExistingDownloadCheckItem, ExistingDownloadFileProblem, ExistingDownloadFileState,
+    ExistingDownloadMatch, ExistingDownloadPrecheckRequest, ExistingDownloadPrecheckResult,
+    ExistingDownloadProblemCode, RetryFallbackComparison, TaskAdmissionPreflight, TaskOverview,
+    UnifiedCreateTaskOptions, UnifiedTaskAction, UnifiedTaskItemAction,
+    ALL_MATCH_PREDICATE_VERSION_V1, MAX_ALL_MATCH_CANDIDATES, MAX_ALL_MATCH_EXCLUSIONS,
 };
 
 pub use account_sessions::{AccountSessionStatus, AccountState};
@@ -77,6 +98,7 @@ pub use administrative_boundary_contracts::{
     GlobalBoundaryResolved,
 };
 pub use agent_tools::AgentApplication;
+pub use asf_full_scene_task::{AsfFullSceneTaskItem, CreateAsfFullSceneTaskRequest};
 pub use capability_services::{
     ApplicationAoiBundleFile, ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest,
 };
@@ -105,7 +127,13 @@ pub use datav_geometry_verification::{
     DATAV_BATCH_GEOMETRY_RESOLVER_ID, DATAV_BATCH_RESUME_SCHEMA_VERSION,
     DATAV_EXACT_GEOMETRY_RESOLVER_ID, DATAV_GEOMETRY_VERIFICATION_SCHEMA_VERSION,
 };
-pub use external_download_task::{RecordExternalDownloadTaskRequest, RecordedExternalDownloadTask};
+use external_download_task::{
+    cleanup_cancelled_task_temporary_workspaces, cleanup_deleted_task_temporary_workspaces,
+};
+pub use external_download_task::{
+    NisarRslcConcatRearmHook, NisarRslcConcatTaskTarget, PendingExternalDownloadTaskRequest,
+    RecordExternalDownloadTaskRequest, RecordedExternalDownloadTask,
+};
 pub use gacos_import_service::GacosCreateImportTaskRequest;
 pub use gacos_result_service::{GacosCreateResultTaskRequest, GacosSupplyResultLinkRequest};
 pub use gacos_service::{GacosConfirmRequest, GacosRequestError};
@@ -149,6 +177,7 @@ pub use nisar_subset::{
     NisarSubsetDependencyEvidenceV2Fixture, NisarSubsetSelectionV2, NISAR_REMOTE_SUBSET_FEATURE_ID,
     NISAR_REMOTE_SUBSET_OFFLINE_POLICY_ID,
 };
+pub use nisar_subset_scenes::{NisarCreateSubsetTaskFromScenesV2Request, NisarSubsetSceneSourceV2};
 pub use resource_capabilities::{
     CapabilityRuntimeObservations, EffectiveCapabilityService, EffectiveCapabilityStatus,
     KnownResourceSummary, ResourceDeliveryCapability, ResourceDescriptorKind,
@@ -158,7 +187,7 @@ pub use resource_capabilities::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -822,6 +851,10 @@ pub struct BurstCreateAssetTaskRequest {
     pub layout: DownloadLayout,
     pub concurrency: u64,
     pub created_at: String,
+    #[serde(default)]
+    pub reconstruct_safe: bool,
+    #[serde(default)]
+    pub enforce_esd_min_bursts: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -964,6 +997,13 @@ pub struct DemTaskPlanRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `output_mode`/`target_vertical_datum` request shape.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice (`_dem` + `.hdr` + `.sml`).
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub created_at: String,
 }
 
@@ -986,6 +1026,13 @@ pub struct DemTaskPlan {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Whether this plan converts the source DEM to WGS84 ellipsoid height.
+    pub convert_to_wgs84_ellipsoid: bool,
+    /// Whether this plan exports a SARscape-ready DEM.
+    pub export_sarscape: bool,
+    /// Exact planned deliverables (raw GeoTIFF, ellipsoid GeoTIFF and/or
+    /// SARscape `_dem` + `.hdr` + `.sml`), in scientific order.
+    pub planned_outputs: Vec<DemPlannedOutput>,
     pub created_at: String,
 }
 
@@ -1036,6 +1083,12 @@ pub struct StandaloneDemRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
 }
 
 /// A context-free online DEM task.  The bbox is the task's frozen request
@@ -1052,7 +1105,16 @@ pub struct StandaloneDemTaskRequest {
     pub provider: String,
     pub bbox: Vec<f64>,
     pub output_root: PathBuf,
+    #[serde(default)]
     pub convert: bool,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `convert` flag (conversion + SARscape export coupled).
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `convert` flag.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub concurrency: u64,
     pub created_at: String,
 }
@@ -1071,7 +1133,16 @@ pub struct StandaloneDemAoiTaskRequest {
     pub aoi_geojson: Map<String, Value>,
     pub aoi_name: String,
     pub output_root: PathBuf,
+    #[serde(default)]
     pub convert: bool,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `convert` flag (conversion + SARscape export coupled).
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `convert` flag.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub concurrency: u64,
     pub created_at: String,
 }
@@ -1102,18 +1173,109 @@ pub struct GacosResultImportRequest {
     pub output_dir: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+fn default_cache_enabled() -> bool {
+    true
+}
+
+fn default_cache_limit_mb() -> u64 {
+    2_048
+}
+
+fn default_asf_ssl_verify() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ApplicationNetworkSettings {
+    #[serde(default)]
     pub proxy_enabled: bool,
+    #[serde(default)]
     pub proxy_url: String,
+    #[serde(default)]
+    pub global_mode: Option<insar_core::GlobalProxyMode>,
+    #[serde(default = "insar_core::default_source_overrides")]
+    pub source_overrides: std::collections::BTreeMap<
+        insar_core::NetworkSourceChannel,
+        insar_core::SourceProxyOverride,
+    >,
+    #[serde(default = "default_cache_enabled")]
     pub cache_enabled: bool,
+    #[serde(default)]
     pub cache_dir: String,
+    #[serde(default = "default_cache_limit_mb")]
     pub cache_limit_mb: u64,
     /// User-configured Tianditu token used by admitted map/annotation providers.
     /// This stays in the product-owned settings sidecar and never enters Store.
+    #[serde(default)]
     pub tianditu_token: String,
+    #[serde(default = "default_asf_ssl_verify")]
     pub asf_ssl_verify: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplicationNetworkSettingsWire {
+    #[serde(default)]
+    proxy_enabled: Option<bool>,
+    #[serde(default)]
+    proxy_url: String,
+    #[serde(default)]
+    global_mode: Option<insar_core::GlobalProxyMode>,
+    #[serde(default)]
+    source_overrides: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    #[serde(default = "default_cache_enabled")]
+    cache_enabled: bool,
+    #[serde(default)]
+    cache_dir: String,
+    #[serde(default = "default_cache_limit_mb")]
+    cache_limit_mb: u64,
+    #[serde(default)]
+    tianditu_token: String,
+    #[serde(default = "default_asf_ssl_verify")]
+    asf_ssl_verify: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for ApplicationNetworkSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ApplicationNetworkSettingsWire::deserialize(deserializer)?;
+        let (resolved_mode, mut source_overrides) =
+            insar_core::resolve_legacy_or_v2_network_mode_and_overrides(
+                wire.global_mode,
+                wire.source_overrides.is_some(),
+                wire.proxy_enabled,
+                &wire.proxy_url,
+            );
+        if let Some(raw_overrides) = wire.source_overrides {
+            for (channel_id, raw_value) in raw_overrides {
+                // Ignore unknown channel keys cleanly for forward compatibility.
+                let Some(channel) = insar_core::NetworkSourceChannel::from_id(&channel_id) else {
+                    continue;
+                };
+                let parsed_override: insar_core::SourceProxyOverride =
+                    serde_json::from_value(raw_value).map_err(|err| {
+                        serde::de::Error::custom(format!(
+                            "invalid source_overrides[{channel_id}]: {err}"
+                        ))
+                    })?;
+                source_overrides.insert(channel, parsed_override);
+            }
+        }
+        Ok(Self {
+            proxy_enabled: resolved_mode != insar_core::GlobalProxyMode::Direct,
+            proxy_url: wire.proxy_url,
+            global_mode: Some(resolved_mode),
+            source_overrides,
+            cache_enabled: wire.cache_enabled,
+            cache_dir: wire.cache_dir,
+            cache_limit_mb: wire.cache_limit_mb,
+            tianditu_token: wire.tianditu_token,
+            asf_ssl_verify: wire.asf_ssl_verify,
+        })
+    }
 }
 
 /// One provider entry endpoint's connectivity probe outcome, serialized to the
@@ -1139,20 +1301,72 @@ pub enum NetworkProxyMode {
 }
 
 impl ApplicationNetworkSettings {
-    pub fn proxy_mode(&self) -> NetworkProxyMode {
-        match (self.proxy_enabled, self.proxy_url.trim().is_empty()) {
-            (false, _) => NetworkProxyMode::Direct,
-            (true, true) => NetworkProxyMode::Auto,
-            (true, false) => NetworkProxyMode::Manual,
+    pub fn effective_global_mode(&self) -> insar_core::GlobalProxyMode {
+        if let Some(mode) = self.global_mode {
+            return mode;
         }
+        match (self.proxy_enabled, self.proxy_url.trim().is_empty()) {
+            (false, _) => insar_core::GlobalProxyMode::Direct,
+            (true, true) => insar_core::GlobalProxyMode::System,
+            (true, false) => insar_core::GlobalProxyMode::Manual,
+        }
+    }
+
+    pub fn proxy_mode(&self) -> NetworkProxyMode {
+        match self.effective_global_mode() {
+            insar_core::GlobalProxyMode::Direct => NetworkProxyMode::Direct,
+            insar_core::GlobalProxyMode::System => NetworkProxyMode::Auto,
+            insar_core::GlobalProxyMode::Manual => NetworkProxyMode::Manual,
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mode = self.effective_global_mode();
+        let mut out = self.clone();
+        if let Some(canonical) = (!self.proxy_url.trim().is_empty())
+            .then(|| insar_core::ManualProxy::from_url(&self.proxy_url).ok())
+            .flatten()
+        {
+            out.proxy_url = canonical.url();
+        }
+        out.global_mode = Some(mode);
+        out.proxy_enabled = mode != insar_core::GlobalProxyMode::Direct;
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            out.source_overrides
+                .entry(ch)
+                .or_insert_with(|| ch.default_override());
+        }
+        out
+    }
+}
+
+impl insar_core::NetworkProxySettingsView for ApplicationNetworkSettings {
+    fn global_proxy_mode(&self) -> insar_core::GlobalProxyMode {
+        self.effective_global_mode()
+    }
+
+    fn manual_proxy_url(&self) -> &str {
+        &self.proxy_url
+    }
+
+    fn channel_override(
+        &self,
+        channel: insar_core::NetworkSourceChannel,
+    ) -> insar_core::SourceProxyOverride {
+        self.source_overrides
+            .get(&channel)
+            .copied()
+            .unwrap_or_else(|| channel.default_override())
     }
 }
 
 impl Default for ApplicationNetworkSettings {
     fn default() -> Self {
         Self {
-            proxy_enabled: true,
+            proxy_enabled: false,
             proxy_url: String::new(),
+            global_mode: None,
+            source_overrides: insar_core::default_source_overrides(),
             cache_enabled: true,
             cache_dir: String::new(),
             cache_limit_mb: 2_048,
@@ -1181,6 +1395,14 @@ pub struct DemConversionRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `output_mode` / `target_vertical_datum` request shape.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `output_mode` request shape.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub created_at: String,
     pub concurrency: u64,
 }
@@ -1431,6 +1653,9 @@ mod account_preflight_tests;
 #[cfg(test)]
 mod bhoonidhi_catalogue_completion_tests;
 
+#[cfg(test)]
+mod legacy_data_dir_tests;
+
 #[derive(Clone)]
 struct UsgsM2mSessionRuntime {
     session: Arc<UsgsM2mSession>,
@@ -1548,41 +1773,214 @@ pub struct ArchiveDownloadTaskAck {
     pub archived_at: String,
 }
 
+/// Windows per-user base directories, honouring isolation. `LOCALAPPDATA`
+/// is the canonical base; `APPDATA` is only probed as a secondary base when
+/// `LOCALAPPDATA` is unset or both share the same parent directory (the
+/// normal `...\AppData\Local` / `...\AppData\Roaming` layout). An isolated
+/// `LOCALAPPDATA` override therefore never falls through to the developer's
+/// real `APPDATA` Store.
+///
+/// Pure `PathBuf` helper: compiled and unit-tested on every platform
+/// (Windows CI must not fail with E0425), unused only where the platform
+/// probe does not select it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_app_data_bases(local: Option<PathBuf>, roaming: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Some(local) = local {
+        bases.push(local.clone());
+        if let Some(roaming) = roaming {
+            let shares_parent = local.parent() == roaming.parent();
+            if shares_parent {
+                bases.push(roaming);
+            }
+        }
+    } else if let Some(roaming) = roaming {
+        bases.push(roaming);
+    }
+    bases
+}
+
+/// Unix per-user base directories, honouring isolation. A non-empty
+/// `LOCALAPPDATA` is a single-base override ahead of everything else (Unix
+/// parity with the Windows canonical base and with `default_store_path` on
+/// `origin/main`). macOS then uses `~/Library/Application Support`; Linux
+/// probes `XDG_DATA_HOME` only when it is explicitly set and otherwise
+/// falls back to `~/.local/share`, so an explicit XDG override never falls
+/// through to `HOME`.
+/// Pure `PathBuf` helper: compiled and unit-tested on every platform
+/// (Windows CI must not fail with E0425), unused only where the platform
+/// probe does not select it.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn unix_app_data_bases(
+    local_appdata: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Some(local_appdata) = local_appdata {
+        bases.push(local_appdata);
+        return bases;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS never reads XDG_DATA_HOME; keep the parameter for a shared
+        // signature and silence the unused-variable lint on Darwin.
+        let _ = xdg;
+        if let Some(home) = home {
+            bases.push(home.join("Library").join("Application Support"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(xdg) = xdg {
+            bases.push(xdg);
+        } else if let Some(home) = home {
+            bases.push(home.join(".local").join("share"));
+        }
+    }
+    bases
+}
+
+/// Ordered per-user base directories that may hold desktop application
+/// data. Windows keeps the canonical Store under `LOCALAPPDATA` (see
+/// `windows_app_data_bases`); macOS uses `~/Library/Application Support`;
+/// Linux uses `XDG_DATA_HOME` or `~/.local/share` (see `unix_app_data_bases`).
+/// The first entry matches the base `default_store_path` has always used.
+fn app_data_base_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let bases = windows_app_data_bases(
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    );
+    #[cfg(unix)]
+    let bases = unix_app_data_bases(
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    );
+    if bases.is_empty() {
+        vec![std::env::temp_dir()]
+    } else {
+        bases
+    }
+}
+
 /// Default persisted Store location used by a desktop host. This function only
 /// resolves a local path; it does not open SQLite or inspect credentials.
 pub fn default_store_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("APPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
-    #[cfg(unix)]
-    let base = base.or_else(|| {
-        #[cfg(target_os = "macos")]
-        {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .map(|home| home.join("Library").join("Application Support"))
+    app_data_base_dirs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("EOStage")
+        .join("v3")
+        .join("tasks.sqlite3")
+}
+
+/// Brand folder names written by earlier releases of the desktop product,
+/// newest legacy brand first: users who upgraded `InSAR Studio` ->
+/// `ScenePort` -> `EOStage` must open their latest `ScenePort` data rather
+/// than stale `InSAR Studio` data.
+pub(crate) const LEGACY_APP_DATA_DIR_NAMES: &[&str] =
+    &["ScenePort", "InSAR Studio", "insar-studio"];
+
+/// The only Store layout an earlier release used that this resolver still
+/// probes: a versioned `v3/tasks.sqlite3` TaskStore database. Unversioned
+/// root databases (`insar.sqlite`, `store.sqlite`, `tasks.sqlite3` directly
+/// beneath the brand folder) can be Python-era v2 files that `TaskStore::open`
+/// would mutate or fail on, so they are never probed.
+pub(crate) const LEGACY_STORE_LAYOUTS: &[&[&str]] = &[&["v3", "tasks.sqlite3"]];
+
+/// Minimum size (bytes) of a real SQLite TaskStore database. Empty or
+/// near-empty remnants must never shadow a valid legacy Store.
+pub(crate) const MIN_VALID_STORE_BYTES: u64 = 100;
+
+/// The 16-byte magic header every SQLite database file starts with.
+pub(crate) const SQLITE_FORMAT_HEADER: &[u8] = b"SQLite format 3\0";
+
+fn legacy_store_candidates(base: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for name in LEGACY_APP_DATA_DIR_NAMES {
+        let brand_dir = base.join(name);
+        for layout in LEGACY_STORE_LAYOUTS {
+            let mut path = brand_dir.clone();
+            for segment in *layout {
+                path = path.join(segment);
+            }
+            candidates.push(path);
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            std::env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                        .map(|home| home.join(".local").join("share"))
-                })
+    }
+    candidates
+}
+
+/// Whether `path` is a real, non-empty SQLite TaskStore database: a regular
+/// file of at least `MIN_VALID_STORE_BYTES` bytes whose first 16 bytes are
+/// the SQLite magic header. Zero-byte files, truncated remnants and
+/// non-SQLite files never pass, so they cannot shadow a valid Store.
+pub(crate) fn is_valid_task_store_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() < MIN_VALID_STORE_BYTES {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; SQLITE_FORMAT_HEADER.len()];
+    use std::io::Read as _;
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(_) => return false,
+    }
+    header == SQLITE_FORMAT_HEADER
+}
+
+/// Core of `resolve_existing_store_path`: pick the Store a desktop host
+/// should open for a user who may be upgrading from an earlier release.
+///
+/// Detection only: the canonical `EOStage` location wins whenever its
+/// database is a valid TaskStore (including under a non-preferred base such
+/// as `APPDATA` while `LOCALAPPDATA` is preferred), a valid database found
+/// under a legacy brand folder wins otherwise, and the canonical location is
+/// the final answer for a fresh install. The chosen path is never created,
+/// moved, renamed or deleted here, so existing user data stays exactly
+/// where the earlier release left it.
+pub(crate) fn resolve_existing_store_path_in(bases: &[PathBuf], canonical: &Path) -> PathBuf {
+    if is_valid_task_store_file(canonical) {
+        return canonical.to_path_buf();
+    }
+    for base in bases {
+        let alt_base_store = base.join("EOStage").join("v3").join("tasks.sqlite3");
+        if alt_base_store != *canonical && is_valid_task_store_file(&alt_base_store) {
+            return alt_base_store;
         }
-    });
-    let base = base.unwrap_or_else(std::env::temp_dir);
-    base.join("EOStage").join("v3").join("tasks.sqlite3")
+    }
+    for base in bases {
+        for candidate in legacy_store_candidates(base) {
+            if is_valid_task_store_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    canonical.to_path_buf()
+}
+
+/// Desktop host entry point: resolve the Store that already holds the
+/// upgrading user's data (see `resolve_existing_store_path_in`).
+pub fn resolve_existing_store_path() -> PathBuf {
+    let bases = app_data_base_dirs();
+    resolve_existing_store_path_in(&bases, &default_store_path())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2670,6 +3068,7 @@ impl ApplicationServiceError {
                 "CDSE_ODATA_HTTP_UNAUTHORIZED" => "CDSE_ODATA_HTTP_UNAUTHORIZED",
                 "CDSE_ODATA_HTTP_FORBIDDEN" => "CDSE_ODATA_HTTP_FORBIDDEN",
                 "CDSE_ODATA_HTTP_NOT_FOUND" => "CDSE_ODATA_HTTP_NOT_FOUND",
+                "CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED" => "CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED",
                 "CDSE_ODATA_HTTP_RATE_LIMITED" => "CDSE_ODATA_HTTP_RATE_LIMITED",
                 "CDSE_ODATA_HTTP_SERVER" => "CDSE_ODATA_HTTP_SERVER",
                 "CDSE_ODATA_HTTP_STATUS" => "CDSE_ODATA_HTTP_STATUS",
@@ -2677,6 +3076,51 @@ impl ApplicationServiceError {
                 "CDSE_ODATA_JSON_INVALID" => "CDSE_ODATA_JSON_INVALID",
                 "CDSE_ODATA_PAGE_INVALID" => "CDSE_ODATA_PAGE_INVALID",
                 "CDSE_ODATA_UUID_CONFLICT" => "CDSE_ODATA_UUID_CONFLICT",
+                "CDSE_ODATA_CURSOR_UNTRUSTED" => "CDSE_ODATA_CURSOR_UNTRUSTED",
+                "CDSE_ODATA_WORKING_SET_INCOMPLETE" => "CDSE_ODATA_WORKING_SET_INCOMPLETE",
+                "CDSE_ODATA_PAGE_BUDGET_EXCEEDED" => "CDSE_ODATA_PAGE_BUDGET_EXCEEDED",
+                "CDSE_ODATA_RESULT_LIMIT_EXCEEDED" => "CDSE_ODATA_RESULT_LIMIT_EXCEEDED",
+                "CDSE_ODATA_AOI_INVALID" => "CDSE_ODATA_AOI_INVALID",
+                "CDSE_ODATA_AOI_TOO_COMPLEX" => "CDSE_ODATA_AOI_TOO_COMPLEX",
+                "CDSE_ODATA_CONFIG_INVALID" => "CDSE_ODATA_CONFIG_INVALID",
+                "CDSE_ODATA_ENDPOINT_INVALID" => "CDSE_ODATA_ENDPOINT_INVALID",
+                "CDSE_ODATA_FILTER_INVALID" => "CDSE_ODATA_FILTER_INVALID",
+                "CDSE_ODATA_ITEM_INVALID" => "CDSE_ODATA_ITEM_INVALID",
+                "CDSE_ODATA_LOOPBACK_INVALID" => "CDSE_ODATA_LOOPBACK_INVALID",
+                "CDSE_ODATA_QUERY_INVALID" => "CDSE_ODATA_QUERY_INVALID",
+                "CDSE_ODATA_ROUTE_INVALID" => "CDSE_ODATA_ROUTE_INVALID",
+                "CDSE_STAC_BACKEND_NOT_ENABLED" => "CDSE_STAC_BACKEND_NOT_ENABLED",
+                "CDSE_STAC_CANCELLED" => "CDSE_STAC_CANCELLED",
+                "CDSE_STAC_COLLECTION_UNSUPPORTED" => "CDSE_STAC_COLLECTION_UNSUPPORTED",
+                "CDSE_STAC_CURSOR_INVALID" => "CDSE_STAC_CURSOR_INVALID",
+                "CDSE_STAC_ENDPOINT_INVALID" => "CDSE_STAC_ENDPOINT_INVALID",
+                "CDSE_STAC_QUERY_INVALID" => "CDSE_STAC_QUERY_INVALID",
+                "CDSE_STAC_TIMEOUT_INVALID" => "CDSE_STAC_TIMEOUT_INVALID",
+                "USGS_M2M_CONFIG_INVALID" => "USGS_M2M_CONFIG_INVALID",
+                "USGS_M2M_AUTH_REQUIRED" => "USGS_M2M_AUTH_REQUIRED",
+                "USGS_M2M_AUTH_INVALID" => "USGS_M2M_AUTH_INVALID",
+                "USGS_M2M_AUTH_UNAUTHORIZED" => "USGS_M2M_AUTH_UNAUTHORIZED",
+                "USGS_M2M_AUTH_EXPIRED" => "USGS_M2M_AUTH_EXPIRED",
+                "USGS_M2M_RATE_LIMITED" => "USGS_M2M_RATE_LIMITED",
+                "USGS_M2M_REDIRECT_REJECTED" => "USGS_M2M_REDIRECT_REJECTED",
+                "USGS_M2M_TRANSPORT_FAILED" => "USGS_M2M_TRANSPORT_FAILED",
+                "USGS_M2M_TIMEOUT" => "USGS_M2M_TIMEOUT",
+                "USGS_M2M_RESPONSE_TOO_LARGE" => "USGS_M2M_RESPONSE_TOO_LARGE",
+                "USGS_M2M_RESPONSE_INVALID" => "USGS_M2M_RESPONSE_INVALID",
+                "USGS_M2M_REMOTE_ERROR" => "USGS_M2M_REMOTE_ERROR",
+                "USGS_M2M_DATASET_NOT_FOUND" => "USGS_M2M_DATASET_NOT_FOUND",
+                "USGS_M2M_DATASET_AMBIGUOUS" => "USGS_M2M_DATASET_AMBIGUOUS",
+                "USGS_M2M_DATASET_CONFLICT" => "USGS_M2M_DATASET_CONFLICT",
+                "USGS_M2M_SCENE_CONFLICT" => "USGS_M2M_SCENE_CONFLICT",
+                "USGS_M2M_SCENE_LIMIT_EXCEEDED" => "USGS_M2M_SCENE_LIMIT_EXCEEDED",
+                "USGS_M2M_PAGINATION_INVALID" => "USGS_M2M_PAGINATION_INVALID",
+                "USGS_M2M_DOWNLOAD_OPTION_INVALID" => "USGS_M2M_DOWNLOAD_OPTION_INVALID",
+                "USGS_M2M_DOWNLOAD_OPTION_AMBIGUOUS" => "USGS_M2M_DOWNLOAD_OPTION_AMBIGUOUS",
+                "USGS_M2M_DOWNLOAD_UNAVAILABLE" => "USGS_M2M_DOWNLOAD_UNAVAILABLE",
+                "USGS_M2M_DOWNLOAD_INTEGRITY_MISSING" => "USGS_M2M_DOWNLOAD_INTEGRITY_MISSING",
+                "USGS_M2M_DOWNLOAD_IDENTITY_CONFLICT" => "USGS_M2M_DOWNLOAD_IDENTITY_CONFLICT",
+                "USGS_M2M_DOWNLOAD_PREPARATION_INVALID" => "USGS_M2M_DOWNLOAD_PREPARATION_INVALID",
+                "USGS_M2M_CANCELLED" => "USGS_M2M_CANCELLED",
                 "BOUNDARY_QUERY_REQUIRED" => "BOUNDARY_QUERY_REQUIRED",
                 "BOUNDARY_PROVIDER_UNAVAILABLE" => "BOUNDARY_PROVIDER_UNAVAILABLE",
                 "BOUNDARY_PROVIDER_HTTP_ERROR" => "BOUNDARY_PROVIDER_HTTP_ERROR",
@@ -2741,13 +3185,55 @@ enum BusinessRuntimeFactory {
     },
 }
 
+const WAL_READ_POOL_SIZE: usize = 2;
+
 struct ServiceRuntime {
     store: SharedTaskStore,
+    /// Dedicated SQLite WAL read-only connections so concurrent UI polls,
+    /// task detail pagination, and "Open Folder" queries never contend on the
+    /// single writer mutex during active transfers. Empty when `:memory:` or
+    /// verification-only, falling back cleanly to `store`.
+    read_stores: Vec<SharedTaskStore>,
+    read_cursor: std::sync::atomic::AtomicUsize,
     dispatcher: Option<Arc<Dispatcher>>,
     scheduler: Option<DownloadScheduler>,
     capability_observations: CapabilityRuntimeObservations,
     /// The production worker's shared Earthdata session, for task admission.
     earthdata_sessions: Option<Arc<dyn insar_download::EarthdataSessionOwner>>,
+    channel_policies: insar_core::ChannelProxyPolicies,
+}
+
+impl ServiceRuntime {
+    fn open_read_stores(
+        store: &SharedTaskStore,
+    ) -> Result<Vec<SharedTaskStore>, ApplicationServiceError> {
+        let guard = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let mut readers = Vec::with_capacity(WAL_READ_POOL_SIZE);
+        for _ in 0..WAL_READ_POOL_SIZE {
+            match guard.try_open_wal_reader() {
+                Some(reader) => readers.push(Arc::new(Mutex::new(reader))),
+                None => break,
+            }
+        }
+        Ok(readers)
+    }
+
+    fn select_read_store(&self) -> SharedTaskStore {
+        if self.read_stores.is_empty() {
+            return Arc::clone(&self.store);
+        }
+        let len = self.read_stores.len();
+        let start = self.read_cursor.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let candidate = &self.read_stores[(start + offset) % len];
+            if candidate.try_lock().is_ok() {
+                return Arc::clone(candidate);
+            }
+        }
+        Arc::clone(&self.read_stores[start])
+    }
 }
 
 struct NativeDemDownloadWorker {
@@ -2756,14 +3242,17 @@ struct NativeDemDownloadWorker {
     port: Arc<dyn DemOperationPort>,
     store: Option<SharedTaskStore>,
     completed_dem_windows: Mutex<BTreeMap<String, DemWindowCompletion>>,
-    cdse_session: Option<(Arc<insar_download::CdseOAuthSession>, ProviderNetworkPolicy)>,
+    cdse_session: Option<(
+        Arc<insar_download::CdseOAuthSession>,
+        RwLock<ProviderNetworkPolicy>,
+    )>,
 }
 
 struct Sentinel2L1cBandWorker {
     transfer_activity: insar_download::TaskTransferActivityRegistry,
     base: Arc<dyn DownloadWorker>,
     cdse_session: Option<Arc<insar_download::CdseOAuthSession>>,
-    network_policy: ProviderNetworkPolicy,
+    network_policy: RwLock<ProviderNetworkPolicy>,
 }
 
 fn native_dem_download_failure(error: Option<&str>) -> DownloadFailure {
@@ -2830,6 +3319,50 @@ struct DemWindowCompletion {
 }
 
 impl NativeDemDownloadWorker {
+    fn record_dem_deliverables(
+        &self,
+        task_id: &str,
+        item_id: &str,
+        result: &Value,
+        raw_path: &str,
+    ) -> Result<(), String> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        let recorded = deliverables_from_conversion_result(result, std::path::Path::new(raw_path))
+            .map_err(|reason| format!("NATIVE_DEM_DELIVERABLES_INVALID: {reason}"))?;
+        if recorded.is_empty() {
+            // The operation left no file on disk to record (legacy mock ports);
+            // there is no deliverable truth to persist, and nothing is hidden.
+            return Ok(());
+        }
+        let deliverables = recorded
+            .into_iter()
+            .map(|deliverable| insar_store::StoreTaskDemDeliverable {
+                role: deliverable.role,
+                path: deliverable.path,
+                size_bytes: deliverable.size_bytes,
+            })
+            .collect::<Vec<_>>();
+        let occurred_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut store = store
+            .lock()
+            .map_err(|_| "DEM Store completion state is unavailable".to_owned())?;
+        store
+            .record_task_dem_deliverables(&insar_store::StoreTaskDemDeliverablesRequest {
+                task_id: task_id.to_owned(),
+                item_id: item_id.to_owned(),
+                deliverables,
+                occurred_at,
+            })
+            .map_err(|error| {
+                format!(
+                    "NATIVE_DEM_DELIVERABLES_PERSIST_FAILED: DEM deliverables could not be recorded: {error}"
+                )
+            })?;
+        Ok(())
+    }
+
     fn finalize_dem_windows_if_ready(
         &self,
         work: &DownloadWork,
@@ -2928,6 +3461,21 @@ impl NativeDemDownloadWorker {
             .map_err(|_| "DEM window completion state is unavailable".to_owned())?;
         if accepted {
             tasks.remove(&work.task.task_id);
+            if let Ok(value) = &result {
+                if let Some(merged_input) = value.get("merged_input_path").and_then(Value::as_str) {
+                    // Major-4: every window item of the merged task records the
+                    // same truthful deliverable set, so no item ever falls back
+                    // to a deleted staging file as its raw_dem.
+                    for candidate in &work.task.candidates {
+                        self.record_dem_deliverables(
+                            &work.task.task_id,
+                            &candidate.item_id,
+                            value,
+                            merged_input,
+                        )?;
+                    }
+                }
+            }
             Ok(())
         } else {
             if let Some(completion) = tasks.get_mut(&work.task.task_id) {
@@ -2941,6 +3489,14 @@ impl NativeDemDownloadWorker {
 }
 
 impl DownloadWorker for NativeDemDownloadWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        if let Some((_, network_policy)) = self.cdse_session.as_ref() {
+            *network_policy.write().unwrap_or_else(|e| e.into_inner()) =
+                insar_core::ProviderNetworkPolicy::from(policy);
+        }
+        self.base.set_network_policy(policy);
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         self.base.capability_runtime_observations()
     }
@@ -3086,6 +3642,11 @@ impl DownloadWorker for NativeDemDownloadWorker {
                 finished_at: now(),
             };
         }
+        let raw_input_path = payload
+            .get("input_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let operation_result = self.port.call_with_transfer_progress(
             operation.approved_worker_operation.as_str(),
             Value::Object(payload),
@@ -3174,6 +3735,40 @@ impl DownloadWorker for NativeDemDownloadWorker {
                             failure: Some(failure),
                             finished_at: now(),
                         };
+                    }
+                    let window_count = work
+                        .item
+                        .payload
+                        .get("window_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    if window_count <= 1 {
+                        // Single-window DEM download: record every file this item
+                        // actually wrote (raw GeoTIFF and any conversion outputs).
+                        let raw_path = &raw_input_path;
+                        if let Err(reason) = self.record_dem_deliverables(
+                            &work.task.task_id,
+                            &work.item.item_id,
+                            &result,
+                            raw_path,
+                        ) {
+                            return DownloadItemResult {
+                                task_id,
+                                item_id,
+                                outcome: DownloadOutcome::Failed,
+                                destination,
+                                bytes_written: 0,
+                                attempt_count: 1,
+                                failure: Some(DownloadFailure {
+                                    code: "NATIVE_DEM_DELIVERABLES_PERSIST_FAILED".to_owned(),
+                                    reason_zh: format!(
+                                        "DEM 交付文件清单无法写入任务记录：{reason}"
+                                    ),
+                                    retryable: false,
+                                }),
+                                finished_at: now(),
+                            };
+                        }
                     }
                 }
                 progress(DownloadItemProgress {
@@ -3370,7 +3965,10 @@ impl Sentinel2L1cBandWorker {
         }
 
         let client = match sentinel2_band_delivery::build_optical_http_client(
-            self.network_policy,
+            *self
+                .network_policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
             "EOStage/Sentinel2L1cTransfer",
             std::time::Duration::from_secs(300),
         ) {
@@ -3523,6 +4121,14 @@ impl Sentinel2L1cBandWorker {
 }
 
 impl DownloadWorker for Sentinel2L1cBandWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        *self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = insar_core::ProviderNetworkPolicy::from(policy);
+        self.base.set_network_policy(policy);
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         self.base.capability_runtime_observations()
     }
@@ -3570,7 +4176,8 @@ pub struct ApplicationService {
     business_factory: Option<BusinessRuntimeFactory>,
     catalogue_before_publication: Option<CataloguePublicationHook>,
     catalogue_after_publication: Option<CataloguePublicationHook>,
-    runtime: Mutex<Option<ServiceRuntime>>,
+    nisar_rslc_concat_rearm_hook: Mutex<Option<NisarRslcConcatRearmHook>>,
+    runtime: RwLock<Option<ServiceRuntime>>,
     cdse_session: Mutex<Option<CdseSessionRuntime>>,
     bhoonidhi_session: Mutex<Option<BhoonidhiSessionRuntime>>,
     usgs_session: Mutex<Option<UsgsM2mSessionRuntime>>,
@@ -3598,6 +4205,7 @@ pub struct ApplicationService {
     // Couples authoritative AOI reads used for capability planning/task
     // creation with every mutation that can change the active AOI identity.
     aoi_policy_gate: Mutex<()>,
+    dem_settings_gate: Mutex<()>,
     gacos_submission_gate: Mutex<Option<Instant>>,
     gacos_result_links: Arc<gacos_result_worker::GacosResultLinkCache>,
     quicklook_cancellations: CancellationRegistry,
@@ -3607,10 +4215,11 @@ pub struct ApplicationService {
     /// bounded; never read by production paths.
     catalogue_streaming_max_chunk: std::sync::Mutex<usize>,
     unified_searches: Arc<unified_search::UnifiedSearchRegistry>,
+    scheduler_stop: Mutex<Option<insar_download::SchedulerStopToken>>,
     shutting_down: AtomicBool,
 }
 
-pub(crate) type SarContinuationPage = (Vec<SnapshotItem>, Option<String>, Option<u64>, bool);
+pub(crate) type SarContinuationPage = (Vec<SnapshotItem>, Option<u64>, bool);
 
 impl ApplicationService {
     /// Read the exact request's recorded commit fact and target row state.
@@ -3673,7 +4282,8 @@ impl ApplicationService {
             business_factory,
             catalogue_before_publication: None,
             catalogue_after_publication: None,
-            runtime: Mutex::new(None),
+            nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -3690,6 +4300,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(
                 gacos_result_worker::GacosResultLinkCache::with_desktop_credentials(),
@@ -3698,6 +4309,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -3997,7 +4609,8 @@ impl ApplicationService {
             }),
             catalogue_before_publication: None,
             catalogue_after_publication: None,
-            runtime: Mutex::new(None),
+            nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4014,12 +4627,14 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4051,7 +4666,8 @@ impl ApplicationService {
             }),
             catalogue_before_publication: None,
             catalogue_after_publication: None,
-            runtime: Mutex::new(None),
+            nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4068,12 +4684,14 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4183,7 +4801,8 @@ impl ApplicationService {
             }),
             catalogue_before_publication: None,
             catalogue_after_publication: None,
-            runtime: Mutex::new(None),
+            nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4200,12 +4819,14 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4236,7 +4857,8 @@ impl ApplicationService {
             }),
             catalogue_before_publication: None,
             catalogue_after_publication: None,
-            runtime: Mutex::new(None),
+            nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4253,12 +4875,14 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4289,7 +4913,8 @@ impl ApplicationService {
             }),
             catalogue_before_publication: None,
             catalogue_after_publication: None,
-            runtime: Mutex::new(None),
+            nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4306,12 +4931,14 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4342,7 +4969,8 @@ impl ApplicationService {
             }),
             catalogue_before_publication: None,
             catalogue_after_publication: None,
-            runtime: Mutex::new(None),
+            nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4359,12 +4987,14 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4395,7 +5025,8 @@ impl ApplicationService {
             }),
             catalogue_before_publication: None,
             catalogue_after_publication: None,
-            runtime: Mutex::new(None),
+            nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4412,12 +5043,14 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4472,7 +5105,8 @@ impl ApplicationService {
             }),
             catalogue_before_publication,
             catalogue_after_publication,
-            runtime: Mutex::new(None),
+            nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4489,12 +5123,14 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4505,7 +5141,7 @@ impl ApplicationService {
         }
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         if runtime.is_some() {
             Ok(ServiceStatus::StoreReady)
@@ -4528,9 +5164,23 @@ impl ApplicationService {
             return Ok(ServiceReadiness::liveness_only());
         }
 
+        if let Some(read_store) = self
+            .runtime
+            .read()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .as_ref()
+            .map(ServiceRuntime::select_read_store)
+        {
+            let health = read_store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?
+                .health()?;
+            return Ok(ServiceReadiness::store_ready(&health));
+        }
+
         let mut runtime = self
             .runtime
-            .lock()
+            .write()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         self.ensure_running()?;
         if runtime.is_none() {
@@ -4559,6 +5209,13 @@ impl ApplicationService {
                 // its arrived rows; it never silently reads as complete.
                 if self.config.is_business() {
                     store.interrupt_loading_search_batches()?;
+                    // Startup recovery for orphaned background NISAR subset
+                    // rows: a job that died with the process leaves its Store
+                    // row stuck Queued/Running forever; mark those Failed so
+                    // Download Center never shows a permanently stuck row.
+                    store.reconcile_stale_external_download_tasks(
+                        &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    )?;
                     if matches!(
                         self.business_factory,
                         Some(BusinessRuntimeFactory::Production { .. })
@@ -4601,10 +5258,12 @@ impl ApplicationService {
             let shared_store = Arc::new(Mutex::new(store));
             *runtime = Some(self.build_runtime(shared_store)?);
         }
-        let health = runtime
+        let read_store = runtime
             .as_ref()
             .expect("runtime initialized before health")
-            .store
+            .select_read_store();
+        drop(runtime);
+        let health = read_store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
             .health()?;
@@ -4661,11 +5320,12 @@ impl ApplicationService {
         &self,
         include_terminal: bool,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        let readiness = self.startup()?;
-        let store = self.store_handle()?;
-        let core = store
+        let store = self.read_store_handle()?;
+        let guard = store
             .lock()
-            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let readiness = ServiceReadiness::store_ready(&guard.health()?);
+        let core = guard
             .core_restore(include_terminal)
             .map_err(ApplicationServiceError::from)?;
         Ok(CoreServiceSnapshot::from_parts(readiness, core))
@@ -4676,11 +5336,11 @@ impl ApplicationService {
         &self,
         request: &StoreWorkbenchPageRequest,
     ) -> Result<ApplicationWorkbenchPage, ApplicationServiceError> {
-        let readiness = self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let guard = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let readiness = ServiceReadiness::store_ready(&guard.health()?);
         let core = guard
             .core_restore(false)
             .map_err(ApplicationServiceError::from)?;
@@ -4701,8 +5361,7 @@ impl ApplicationService {
         &self,
         request: &StoreBatchPageRequest,
     ) -> Result<StoreBatchPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -4718,8 +5377,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskPageRequest,
     ) -> Result<StoreTaskPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -4735,8 +5393,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskSourceBatchPageRequest,
     ) -> Result<StoreTaskSourceBatchPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -4750,8 +5407,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskHistoryPageRequest,
     ) -> Result<StoreTaskHistoryPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -4766,8 +5422,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskEventPageRequest,
     ) -> Result<StoreTaskEventPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -4782,8 +5437,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskOutputDirectoryRequest,
     ) -> Result<StoreTaskOutputDirectory, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5057,11 +5711,16 @@ impl ApplicationService {
         settings: &DemTaskSettings,
     ) -> Result<DemTaskSettings, ApplicationServiceError> {
         validate_dem_task_settings(settings)?;
-        // Serialize publication with startup/shutdown. Startup holds this same
-        // lifecycle lock while loading the sidecar, so it cannot install stale limits.
+        // Serialize DEM settings writes against each other and with startup/shutdown.
+        // Startup/shutdown hold `self.runtime.write()`, while shared `.read()` here
+        // avoids blocking concurrent WAL reader queries if `store.lock()` is busy.
+        let _dem_gate = self
+            .dem_settings_gate
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let path = self.dem_task_settings_path()?;
         let parent = path
@@ -5178,7 +5837,7 @@ impl ApplicationService {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ApplicationNetworkSettings::default())
+                return Ok(ApplicationNetworkSettings::default().normalized())
             }
             Err(_) => return Err(invalid_request("network settings could not be read")),
         };
@@ -5188,20 +5847,26 @@ impl ApplicationService {
         let settings: ApplicationNetworkSettings = serde_json::from_slice(&bytes)
             .map_err(|_| invalid_request("network settings file is invalid"))?;
         validate_network_settings(&settings)?;
-        Ok(settings)
+        Ok(settings.normalized())
     }
 
     pub fn ordinary_proxy_policy(&self) -> insar_core::ProxyPolicy {
-        self.network_policy(network_routes::ServiceRoute::Ordinary)
-            .route()
+        insar_core::resolve_global_proxy(&self.network_settings_or_default()).to_proxy_policy()
+    }
+
+    pub fn channel_proxy_policy(
+        &self,
+        channel: insar_core::NetworkSourceChannel,
+    ) -> insar_core::ProxyPolicy {
+        self.channel_policy(channel).route()
     }
 
     pub fn save_network_settings(
         &self,
         settings: &ApplicationNetworkSettings,
     ) -> Result<ApplicationNetworkSettings, ApplicationServiceError> {
-        let settings = settings.clone();
-        validate_network_settings(&settings)?;
+        validate_network_settings(settings)?;
+        let settings = settings.normalized();
         let io_guard = NETWORK_SETTINGS_IO_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -5230,7 +5895,12 @@ impl ApplicationService {
             })?;
         }
         drop(io_guard);
+        self.apply_live_network_policy();
         self.request_network_policy_apply();
+        // The idle apply may have replaced the runtime; notify the new
+        // coordinator as well so persisted network pauses re-evaluate the
+        // explicitly saved route without waiting for an ambient change.
+        self.apply_live_network_policy();
         Ok(settings)
     }
 
@@ -5299,6 +5969,12 @@ impl ApplicationService {
         let task_stem = dem_task_source_stem(&request.dataset, source_vertical_datum);
         let raw_name = format!("{task_stem}_{request_tag}.tif");
         let input_path = request.output_root.join(&raw_name);
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            request.convert,
+            request.convert,
+        );
         let mut payload = Map::new();
         payload.insert(
             "input_path".to_owned(),
@@ -5345,13 +6021,45 @@ impl ApplicationService {
         );
         payload.insert(
             "target_vertical_datum".to_owned(),
-            Value::String("WGS84_ELLIPSOID".to_owned()),
+            Value::String(export_options.target_vertical_datum(source_vertical_datum)),
         );
         payload.insert(
             "output_mode".to_owned(),
-            Value::String("sarscape".to_owned()),
+            Value::String(
+                if export_options.export_sarscape {
+                    "sarscape"
+                } else if export_options.convert_to_wgs84_ellipsoid {
+                    "ellipsoid"
+                } else {
+                    "raw"
+                }
+                .to_owned(),
+            ),
         );
-        payload.insert("convert".to_owned(), Value::Bool(request.convert));
+        payload.insert(
+            "convert".to_owned(),
+            Value::Bool(
+                export_options.convert_to_wgs84_ellipsoid || export_options.export_sarscape,
+            ),
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
+        payload.insert(
+            "planned_outputs".to_owned(),
+            Value::Array(
+                planned_outputs(export_options, &input_path, &request.output_root)
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("planned DEM outputs serialize"),
+            ),
+        );
         payload.insert(
             "source_policy".to_owned(),
             Value::String("standalone_bbox".to_owned()),
@@ -5468,6 +6176,12 @@ impl ApplicationService {
         let request_tag = dem_request_file_tag(&request.created_at, &request.task_id)?;
         let raw_name = format!("{task_stem}_{request_tag}.tif");
         let input_path = request.output_root.join(&raw_name);
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            request.convert,
+            request.convert,
+        );
         let staging_root = request
             .output_root
             .join(".eostage")
@@ -5540,13 +6254,45 @@ impl ApplicationService {
         );
         operation_payload.insert(
             "target_vertical_datum".to_owned(),
-            Value::String("WGS84_ELLIPSOID".to_owned()),
+            Value::String(export_options.target_vertical_datum(source_vertical_datum)),
         );
         operation_payload.insert(
             "output_mode".to_owned(),
-            Value::String("sarscape".to_owned()),
+            Value::String(
+                if export_options.export_sarscape {
+                    "sarscape"
+                } else if export_options.convert_to_wgs84_ellipsoid {
+                    "ellipsoid"
+                } else {
+                    "raw"
+                }
+                .to_owned(),
+            ),
         );
-        operation_payload.insert("convert".to_owned(), Value::Bool(request.convert));
+        operation_payload.insert(
+            "convert".to_owned(),
+            Value::Bool(
+                export_options.convert_to_wgs84_ellipsoid || export_options.export_sarscape,
+            ),
+        );
+        operation_payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        operation_payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
+        operation_payload.insert(
+            "planned_outputs".to_owned(),
+            Value::Array(
+                planned_outputs(export_options, &input_path, &request.output_root)
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("planned DEM outputs serialize"),
+            ),
+        );
         operation_payload.insert(
             "source_policy".to_owned(),
             Value::String("store_owned_aoi".to_owned()),
@@ -5730,6 +6476,47 @@ impl ApplicationService {
         if let Some(mode) = request.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(mode.clone()));
         }
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("sarscape"));
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
+        payload.insert(
+            "target_vertical_datum".to_owned(),
+            Value::String(
+                export_options.target_vertical_datum(
+                    request
+                        .source_vertical_datum
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned)
+                        .as_deref()
+                        .unwrap_or("EGM2008"),
+                ),
+            ),
+        );
         let operation = dem_worker_operation(&request.operation);
         let result = self
             .dem_operation_port
@@ -5958,6 +6745,31 @@ impl ApplicationService {
             });
         }
         self.region_aoi_for_task(&request.region_id)?;
+        let source_vertical_datum = request
+            .source_vertical_datum
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| standalone_dem_source_datum(&request.dataset).to_owned());
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("sarscape"));
+        let options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
         Ok(DemTaskPlan {
             request_id: request.request_id.clone(),
             task_id: request.task_id.clone(),
@@ -5969,9 +6781,12 @@ impl ApplicationService {
             operation: request.operation.clone(),
             input_path: request.input_path.clone(),
             output_root: request.output_root.clone(),
-            source_vertical_datum: request.source_vertical_datum.clone(),
-            target_vertical_datum: request.target_vertical_datum.clone(),
+            source_vertical_datum: Some(source_vertical_datum.clone()),
+            target_vertical_datum: Some(options.target_vertical_datum(&source_vertical_datum)),
             output_mode: request.output_mode.clone(),
+            convert_to_wgs84_ellipsoid: options.convert_to_wgs84_ellipsoid,
+            export_sarscape: options.export_sarscape,
+            planned_outputs: planned_outputs(options, &request.input_path, &request.output_root),
             created_at: request.created_at.clone(),
         })
     }
@@ -6001,6 +6816,8 @@ impl ApplicationService {
             source_vertical_datum: request.plan.source_vertical_datum.clone(),
             target_vertical_datum: request.plan.target_vertical_datum.clone(),
             output_mode: request.plan.output_mode.clone(),
+            convert_to_wgs84_ellipsoid: Some(request.plan.convert_to_wgs84_ellipsoid),
+            export_sarscape: Some(request.plan.export_sarscape),
             created_at: request.plan.created_at.clone(),
         })?;
         let aoi = self.region_aoi_for_task(&plan.region_id)?;
@@ -6052,6 +6869,25 @@ impl ApplicationService {
         if let Some(output_mode) = plan.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(output_mode.clone()));
         }
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(plan.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(plan.export_sarscape),
+        );
+        payload.insert(
+            "planned_outputs".to_owned(),
+            Value::Array(
+                plan.planned_outputs
+                    .iter()
+                    .map(|output| {
+                        serde_json::to_value(output).expect("planned DEM output serializes")
+                    })
+                    .collect(),
+            ),
+        );
         if plan.operation == DemTaskOperation::Convert {
             payload.insert("execute".to_owned(), Value::Bool(true));
         }
@@ -6184,6 +7020,36 @@ impl ApplicationService {
         if let Some(output_mode) = request.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(output_mode.clone()));
         }
+        // Thread the decoupled export options into the frozen task payload so
+        // native_dem_convert never fails with NATIVE_DEM_INVALID_PAYLOAD: an
+        // explicit flag wins, and a legacy output_mode / target_vertical_datum
+        // request resolves each side independently.
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("sarscape"));
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
         if aoi.bbox.len() < 4 {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason: "formal DEM conversion requires a four-coordinate AOI bbox".to_owned(),
@@ -6803,7 +7669,7 @@ impl ApplicationService {
     ) -> Result<SearchCancelOutcome, ApplicationServiceError> {
         let cancelled = self.cancel_request(request_id)?;
         let kept = if cancelled {
-            self.finalize_loading_catalogue(request_id, SearchBatchProgressState::Cancelled)?
+            self.finalize_loading_catalogue(request_id, SearchBatchProgressState::Cancelled, true)?
         } else {
             None
         };
@@ -6983,7 +7849,7 @@ impl ApplicationService {
         };
         let mut runtime = self
             .runtime
-            .lock()
+            .write()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let mut session = self
             .cdse_session
@@ -7084,14 +7950,20 @@ impl ApplicationService {
                 let result = (|| {
                     let candidate = resolve_preview_candidate(&product_key, product_class, &assets)
                         .map_err(ApplicationServiceError::Preview)?;
-                    let service = if matches!(product_class, PreviewProductClass::BhoonidhiSsarRslc)
-                    {
-                        network_routes::ServiceRoute::Bhoonidhi
-                    } else {
-                        network_routes::ServiceRoute::Ordinary
+                    let channel = match product_class {
+                        PreviewProductClass::BhoonidhiSsarRslc => {
+                            insar_core::NetworkSourceChannel::Bhoonidhi
+                        }
+                        PreviewProductClass::Sentinel1Grd
+                        | PreviewProductClass::NisarCompleteRslc => {
+                            insar_core::NetworkSourceChannel::Earthdata
+                        }
+                        PreviewProductClass::EarthSearchSentinel2Quicklook => {
+                            insar_core::NetworkSourceChannel::Mpc
+                        }
                     };
                     let client =
-                        PreviewHttpClient::with_route(self.network_policy(service).route())
+                        PreviewHttpClient::with_route(self.channel_policy(channel).route())
                             .map_err(ApplicationServiceError::Preview)?;
                     let image = client
                         .fetch(&candidate, &|| cancelled.load(Ordering::Acquire))
@@ -7571,7 +8443,7 @@ impl ApplicationService {
                 .asset_access
                 .as_ref()
                 .ok_or(ApplicationServiceError::BhoonidhiAssetEvidenceInvalid)?;
-            let network_policy = self.network_policy(network_routes::ServiceRoute::Bhoonidhi);
+            let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Bhoonidhi);
             let runtime = self.bhoonidhi_session_runtime(network_policy)?;
             let token_provider: Arc<dyn BhoonidhiAccessTokenProvider> = runtime.provider.clone();
             let resolver = BhoonidhiAssetResolver::new(
@@ -7991,7 +8863,7 @@ impl ApplicationService {
         request: &ReviewedMpcCreateAssetTaskRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
         self.ensure_running()?;
-        let network_policy = self.cdse_session_runtime()?.network_policy;
+        let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
         let evidence_port = PlanetaryComputerAssetSigner::new(network_policy)
             .map_err(ApplicationServiceError::Provider)?;
         self.create_reviewed_mpc_asset_task_with_port(request, &evidence_port)
@@ -8207,7 +9079,7 @@ impl ApplicationService {
         request: &Sentinel2CreateBandTaskRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
         self.ensure_running()?;
-        let network_policy = self.cdse_session_runtime()?.network_policy;
+        let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
         let evidence = Sentinel2BandEvidenceRuntime::new(network_policy)
             .map_err(ApplicationServiceError::Provider)?;
         self.create_sentinel2_band_task_with_port(request, &evidence)
@@ -9400,6 +10272,11 @@ impl ApplicationService {
                 reason: "Burst asset task input is invalid".to_owned(),
             });
         }
+        if request.reconstruct_safe && request.asset_policy != BurstAssetPolicy::All {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "Reconstructing standard ESA .SAFE requires paired GeoTIFF + XML assets (BurstAssetPolicy::All)".to_owned(),
+            });
+        }
 
         self.with_business_runtime(|runtime| {
             {
@@ -9442,7 +10319,18 @@ impl ApplicationService {
                     .iter()
                     .map(|item| item.item_id.clone())
                     .collect::<Vec<_>>();
-                let task_items = freeze_burst_task_items(&selected_products, request.asset_policy)?;
+                let mut task_items =
+                    freeze_burst_task_items(&selected_products, request.asset_policy)?;
+                if request.reconstruct_safe {
+                    for item in &mut task_items {
+                        item.metadata
+                            .insert("s1_reconstruct_safe".to_owned(), Value::Bool(true));
+                        if request.enforce_esd_min_bursts {
+                            item.metadata
+                                .insert("s1_enforce_esd_min_bursts".to_owned(), Value::Bool(true));
+                        }
+                    }
+                }
                 let task_item_ids = task_items
                     .iter()
                     .map(|item| item.item_id.clone())
@@ -9476,6 +10364,86 @@ impl ApplicationService {
                 .wake();
             Self::snapshot_from_runtime(runtime)
         })
+    }
+
+    /// Read-only preflight topology, ESD guardrail, and multi-date SBAS
+    /// planner for Sentinel-1 `SLC-BURST` -> `.SAFE` reconstruction.
+    ///
+    /// When `candidate_batch_bursts` is empty and `source_batch_id` is
+    /// provided, candidate bursts are loaded read-only from the frozen Store
+    /// batch so single-burst ESD warnings can suggest contiguous neighbors.
+    pub fn plan_s1_burst_safe(&self, request: &S1BurstSafePlanRequest) -> S1BurstSafePlanReport {
+        if request.candidate_batch_bursts.is_empty() {
+            if let Some(batch_id) = request
+                .source_batch_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                let loaded_candidates = self
+                    .with_business_runtime(|runtime| {
+                        let loaded = runtime.store.lock().ok().and_then(|store| {
+                            store.load_all_batch_candidates(batch_id).ok().flatten()
+                        });
+                        Ok(loaded)
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|selection| {
+                        selection
+                            .items
+                            .into_iter()
+                            .map(|item| {
+                                let meta = &item.metadata;
+                                let burst_obj = meta.get("burst").and_then(Value::as_object);
+                                let str_field = |key: &str| -> Option<String> {
+                                    burst_obj
+                                        .and_then(|b| b.get(key))
+                                        .or_else(|| meta.get(key))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                };
+                                let u64_field = |key: &str| -> Option<u64> {
+                                    burst_obj
+                                        .and_then(|b| b.get(key))
+                                        .or_else(|| meta.get(key))
+                                        .and_then(Value::as_u64)
+                                };
+                                S1BurstSafePlanBurstInput {
+                                    burst_id: str_field("full_burst_id")
+                                        .or_else(|| str_field("product_id"))
+                                        .unwrap_or(item.item_id),
+                                    acquisition_date: str_field("acquisition_datetime")
+                                        .or_else(|| str_field("acquisition_date"))
+                                        .or_else(|| str_field("start_time"))
+                                        .map(|s| s.chars().take(10).collect()),
+                                    subswath: str_field("subswath"),
+                                    polarization: str_field("polarization"),
+                                    relative_burst_id: u64_field("relative_burst_id")
+                                        .and_then(|v| u32::try_from(v).ok()),
+                                    absolute_burst_id: u64_field("absolute_burst_id"),
+                                    relative_orbit: u64_field("relative_orbit")
+                                        .or_else(|| u64_field("path_number"))
+                                        .and_then(|v| u32::try_from(v).ok()),
+                                    platform: str_field("platform"),
+                                    pass_direction: str_field("orbit_direction")
+                                        .or_else(|| str_field("pass_direction")),
+                                    mission_data_take_id: u64_field("mission_data_take_id")
+                                        .and_then(|v| u32::try_from(v).ok()),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                if let Some(candidate_batch_bursts) = loaded_candidates {
+                    let mut enriched = request.clone();
+                    enriched.candidate_batch_bursts = candidate_batch_bursts;
+                    return s1_burst_safe_plan::plan_s1_burst_safe(&enriched);
+                }
+            }
+        }
+        s1_burst_safe_plan::plan_s1_burst_safe(request)
     }
 
     /// Expand new parent Burst products using the policy already frozen into an
@@ -10017,7 +10985,7 @@ impl ApplicationService {
             };
             progress(update);
         };
-        let result = self.sar_search_and_freeze_inner(request, &publish);
+        let result = self.sar_search_and_freeze_inner(request, true, &publish);
         match &result {
             Ok(_) => publish(
                 SarSearchProgressUpdate::terminal(
@@ -10060,6 +11028,10 @@ impl ApplicationService {
     fn sar_search_and_freeze_inner<F>(
         &self,
         request: &ApplicationSarSearchAndFreezeRequest,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches, whose frozen batches stay
+        // isolated from Map Workbench's shared state.
+        activate_workbench: bool,
         progress: &F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
@@ -10136,6 +11108,7 @@ impl ApplicationService {
                     search_stats,
                     candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 );
             }
@@ -10158,6 +11131,7 @@ impl ApplicationService {
                     search_stats,
                     cached.candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 );
             }
@@ -10363,7 +11337,7 @@ impl ApplicationService {
                     &StoreSearchBatchRequest {
                         batch,
                         workbench,
-                        activate_workbench: true,
+                        activate_workbench,
                     },
                     &cache_key,
                     cache_now,
@@ -10382,6 +11356,9 @@ impl ApplicationService {
         search_stats: Option<FrozenSearchStats>,
         candidates: Vec<SnapshotItem>,
         page_size: u64,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches (session-isolated batch).
+        activate_workbench: bool,
         progress: &F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
@@ -10417,7 +11394,7 @@ impl ApplicationService {
                 .save_search_batch(&StoreSearchBatchRequest {
                     batch,
                     workbench,
-                    activate_workbench: true,
+                    activate_workbench,
                 })
                 .map_err(ApplicationServiceError::from)
         })
@@ -10428,6 +11405,9 @@ impl ApplicationService {
         request: &ApplicationSarSearchAndFreezeRequest,
         continuation_cap: u64,
         bypass_cache: bool,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches (session-isolated batch).
+        activate_workbench: bool,
         progress: &F,
     ) -> Result<unified_search::SarFirstPageOutcome, ApplicationServiceError>
     where
@@ -10513,6 +11493,7 @@ impl ApplicationService {
                     search_stats,
                     candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 )?;
                 return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
@@ -10539,6 +11520,7 @@ impl ApplicationService {
                     Some(stats),
                     cached.candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 )?;
                 return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
@@ -10660,11 +11642,6 @@ impl ApplicationService {
 
         let first_page_len = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
         let remote_total = search_stats.matched_count;
-        let oldest_dt = candidates
-            .iter()
-            .filter_map(|item| item.acquisition_datetime.as_deref())
-            .min()
-            .map(str::to_owned);
         let can_continue = continuation_cap > first_page_len
             && first_page_len >= insar_store::PROGRESSIVE_PUBLICATION_ROWS
             && (search_stats.truncated
@@ -10675,10 +11652,7 @@ impl ApplicationService {
                         .search
                         .query
                         .max_results
-                        .is_some_and(|limit| first_page_len >= limit)))
-            && oldest_dt
-                .as_deref()
-                .is_some_and(|dt| strictly_before_rfc3339(dt).is_ok());
+                        .is_some_and(|limit| first_page_len >= limit)));
 
         if !can_continue {
             let requested_limit = if has_cached_extension {
@@ -10717,7 +11691,7 @@ impl ApplicationService {
                         &StoreSearchBatchRequest {
                             batch,
                             workbench,
-                            activate_workbench: true,
+                            activate_workbench,
                         },
                         &cache_key,
                         cache_now,
@@ -10760,7 +11734,11 @@ impl ApplicationService {
                 max_candidates: continuation_cap,
             })?;
             store.append_search_batch_staging_candidates(&request.request_id, &candidates)?;
-            store.publish_search_batch_staging_progressive(&request.request_id, remote_total)?;
+            store.publish_search_batch_staging_progressive(
+                &request.request_id,
+                remote_total,
+                !activate_workbench,
+            )?;
             Ok(())
         })?;
         Ok(unified_search::SarFirstPageOutcome::StagedForContinuation(
@@ -10771,7 +11749,6 @@ impl ApplicationService {
                 base_query: request.search.query,
                 loaded_count: first_page_len,
                 remote_total,
-                oldest_dt: oldest_dt.unwrap_or_default(),
                 seen_ids,
                 stats: search_stats,
                 continuation_cap,
@@ -10783,13 +11760,11 @@ impl ApplicationService {
         &self,
         request_id: &str,
         base_query: &insar_core::SarSearchQuery,
-        older_than: &str,
-        page_limit: u64,
+        target_limit: u64,
         seen_ids: &mut std::collections::HashSet<String>,
     ) -> Result<SarContinuationPage, ApplicationServiceError> {
         let mut next_query = base_query.clone();
-        next_query.max_results = Some(page_limit);
-        next_query.end = Some(strictly_before_rfc3339(older_than)?);
+        next_query.max_results = Some(target_limit);
         let dispatcher = self.dispatcher_handle()?;
         let response = dispatcher
             .search_sar_for_application_with_progress(
@@ -10803,23 +11778,18 @@ impl ApplicationService {
         let truncated = response.stats.truncated;
         let remote_total = response.stats.total_count;
         let mut mapped_new = Vec::with_capacity(raw_len);
-        let mut next_oldest: Option<String> = None;
         for prod in response.products {
             let item = map_sar_product(prod)?;
-            if let Some(dt) = &item.acquisition_datetime {
-                if next_oldest.as_deref().is_none_or(|cur| dt.as_str() < cur) {
-                    next_oldest = Some(dt.clone());
-                }
-            }
             if seen_ids.insert(item.item_id.clone()) {
                 mapped_new.push(item);
             }
+            // Known debt: later-page evidence for an already-frozen identity does
+            // not replace the first frozen row; frozen evidence remains authoritative.
         }
         Ok((
             mapped_new,
-            next_oldest,
             remote_total,
-            truncated.unwrap_or(false) || raw_len as u64 >= page_limit,
+            truncated.unwrap_or(false) || raw_len as u64 >= target_limit,
         ))
     }
 
@@ -10848,16 +11818,21 @@ impl ApplicationService {
         batch_created_at: &str,
         stats: FrozenSearchStats,
         terminal: insar_core::SearchBatchProgressState,
+        // `true` for Manual Workbench continuations (workbench slot + view
+        // eligible); `false` for Agent continuations (session-isolated).
+        activate_workbench: bool,
     ) -> Result<(), ApplicationServiceError> {
         self.mutate_business_store(|store| {
-            let activate_slot = store
-                .load_workbench()?
-                .is_none_or(|wb| wb.batch.created_at.as_str() <= batch_created_at);
+            let activate_slot = activate_workbench
+                && store
+                    .load_workbench()?
+                    .is_none_or(|wb| wb.batch.created_at.as_str() <= batch_created_at);
             store
                 .seal_search_batch_staging_publication(
                     request_id,
                     Some(stats),
                     activate_slot,
+                    activate_workbench,
                     terminal,
                 )
                 .map_err(ApplicationServiceError::from)
@@ -10888,6 +11863,8 @@ impl ApplicationService {
 
     /// Issue #3 R2 B4: plan a route-neutral intent into the reviewed seed
     /// query, then run the unchanged catalogue path and its fallback plan.
+    /// Manual Workbench callers keep the shared workbench slot and the
+    /// per-source view pointer in sync (`activate_workbench = true`).
     pub fn catalog_intent_search_and_freeze_with_progress<F>(
         &self,
         request: &ApplicationCatalogIntentSearchAndFreezeRequest,
@@ -10896,20 +11873,32 @@ impl ApplicationService {
     where
         F: Fn(SarSearchProgressUpdate),
     {
-        self.catalog_intent_search_and_freeze_with_progress_and_options(request, false, progress)
+        self.catalog_intent_search_and_freeze_with_progress_and_options(
+            request, false, true, progress,
+        )
     }
 
+    /// `activate_workbench` is `true` for Manual Workbench searches, which
+    /// freeze a user search that activates the Workbench slot and stays
+    /// eligible for per-source view indexing; `false` for Agent searches,
+    /// whose frozen batches belong to the Agent session workspace only.
     pub fn catalog_intent_search_and_freeze_with_progress_and_options<F>(
         &self,
         request: &ApplicationCatalogIntentSearchAndFreezeRequest,
         bypass_cache: bool,
+        activate_workbench: bool,
         progress: F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
         F: Fn(SarSearchProgressUpdate),
     {
         let planned = plan_catalogue_intent_request(request)?;
-        self.catalog_search_and_freeze_with_progress_and_options(&planned, bypass_cache, progress)
+        self.catalog_search_and_freeze_with_progress_and_options(
+            &planned,
+            bypass_cache,
+            activate_workbench,
+            progress,
+        )
     }
 
     pub fn catalog_search_and_freeze_with_progress<F>(
@@ -10920,13 +11909,18 @@ impl ApplicationService {
     where
         F: Fn(SarSearchProgressUpdate),
     {
-        self.catalog_search_and_freeze_with_progress_and_options(request, false, progress)
+        self.catalog_search_and_freeze_with_progress_and_options(request, false, true, progress)
     }
 
+    /// `activate_workbench` is `true` for Manual Workbench searches, which
+    /// freeze a user search that activates the Workbench slot and stays
+    /// eligible for per-source view indexing; `false` for Agent searches,
+    /// whose frozen batches belong to the Agent session workspace only.
     pub fn catalog_search_and_freeze_with_progress_and_options<F>(
         &self,
         request: &ApplicationCatalogSearchAndFreezeRequest,
         bypass_cache: bool,
+        activate_workbench: bool,
         progress: F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
@@ -10962,7 +11956,13 @@ impl ApplicationService {
             SarSearchProgressStage::Validating,
             "正在校验目录检索条件",
         ));
-        let result = self.catalog_search_and_freeze_inner(request, bypass_cache, &publish, started);
+        let result = self.catalog_search_and_freeze_inner(
+            request,
+            bypass_cache,
+            activate_workbench,
+            &publish,
+            started,
+        );
         // #22 B slice 3(c): the terminal update of a progressively delivered
         // search names its batch and loaded count, including a cancelled or
         // failed one whose arrived rows were kept.
@@ -11020,6 +12020,10 @@ impl ApplicationService {
         &self,
         request: &ApplicationCatalogSearchAndFreezeRequest,
         bypass_cache: bool,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches, whose frozen batches stay
+        // isolated from Map Workbench's shared state.
+        activate_workbench: bool,
         progress: &F,
         started: Instant,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
@@ -11174,7 +12178,7 @@ impl ApplicationService {
                     .save_search_batch(&StoreSearchBatchRequest {
                         batch,
                         workbench,
-                        activate_workbench: true,
+                        activate_workbench,
                     })
                     .map_err(ApplicationServiceError::from)
             });
@@ -11260,6 +12264,10 @@ impl ApplicationService {
             chunk: Vec<SnapshotItem>,
             mapped_count: u64,
             progressive: &'a ProgressiveDelivery,
+            // Agent session searches freeze view-ineligible batches; their
+            // loading rows are recorded isolated so restart recovery keeps
+            // them out of Manual Map Workbench's source_views pointer.
+            isolated: bool,
         }
 
         impl StagingStreamSink<'_> {
@@ -11277,7 +12285,11 @@ impl ApplicationService {
                     if staged >= insar_store::PROGRESSIVE_PUBLICATION_ROWS {
                         let remote_total = self.progressive.remote_total();
                         self.service
-                            .publish_catalogue_progressive(&self.request.request_id, remote_total)
+                            .publish_catalogue_progressive(
+                                &self.request.request_id,
+                                remote_total,
+                                self.isolated,
+                            )
                             .map_err(application_to_provider_error)?;
                         self.progressive.mark_published(remote_total);
                     }
@@ -11409,6 +12421,10 @@ impl ApplicationService {
             chunk: Vec::with_capacity(CATALOGUE_STREAMING_CHUNK),
             mapped_count: 0,
             progressive: &progressive,
+            // Agent session searches freeze view-ineligible batches; their
+            // loading rows are recorded isolated so restart recovery keeps
+            // them out of Manual Map Workbench's source_views pointer.
+            isolated: !activate_workbench,
         };
         // Once rows are readable, a failed source ends the search with them
         // kept instead of falling back to another source.
@@ -11524,7 +12540,12 @@ impl ApplicationService {
                     ),
                     Err(error) => {
                         let error = ApplicationServiceError::Provider(error);
-                        self.stop_catalogue_staging(&request.request_id, &progressive, &error);
+                        self.stop_catalogue_staging(
+                            &request.request_id,
+                            &progressive,
+                            &error,
+                            activate_workbench,
+                        );
                         return Err(error);
                     }
                 }
@@ -11544,7 +12565,12 @@ impl ApplicationService {
                         let error = ApplicationServiceError::Provider(error);
                         // Cancel or provider failure before publication leaves no
                         // batch, rows or staging; after it the arrived rows are kept.
-                        self.stop_catalogue_staging(&request.request_id, &progressive, &error);
+                        self.stop_catalogue_staging(
+                            &request.request_id,
+                            &progressive,
+                            &error,
+                            activate_workbench,
+                        );
                         return Err(error);
                     }
                 }
@@ -11675,7 +12701,7 @@ impl ApplicationService {
                     .seal_catalog_search_batch_staging_with_cache_streaming(
                         &request.request_id,
                         Some(search_stats),
-                        true,
+                        activate_workbench,
                         &request.search,
                         &cache_key,
                         cache_now,
@@ -11690,7 +12716,12 @@ impl ApplicationService {
             // answer — no batch, rows or staging — even after rows were
             // readable; only a cancel keeps the arrived rows.
             if sar_search_error_is_cancelled(error) {
-                self.stop_catalogue_staging(&request.request_id, &progressive, error);
+                self.stop_catalogue_staging(
+                    &request.request_id,
+                    &progressive,
+                    error,
+                    activate_workbench,
+                );
             } else {
                 let _ = self.abort_catalogue_staging(&request.request_id);
             }
@@ -11945,14 +12976,21 @@ impl ApplicationService {
         request: &StoreUpdateTaskRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
         let probe = insar_download::disk_guard::default_free_space_probe();
-        self.update_download_task_with_free_space_probe(request, probe.as_ref())
+        let _ = self.apply_download_task_update_with_resume_probe(
+            request,
+            unified_tasks::ResumeProbeMode::Bounded {
+                probe,
+                timeout: insar_download::disk_guard::DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+            },
+        )?;
+        self.with_business_runtime(Self::snapshot_from_runtime)
     }
 
-    pub(crate) fn update_download_task_with_free_space_probe(
+    pub(crate) fn apply_download_task_update_with_resume_probe(
         &self,
         request: &StoreUpdateTaskRequest,
-        probe: &dyn insar_download::disk_guard::FreeSpaceProbe,
-    ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
+        probe: unified_tasks::ResumeProbeMode<'_>,
+    ) -> Result<Option<(u64, TaskLifecycleStatus)>, ApplicationServiceError> {
         let read_reacquire = || {
             self.with_business_runtime(|runtime| {
                 let store = runtime
@@ -11968,7 +13006,15 @@ impl ApplicationService {
         if reacquire {
             match read_reacquire()? {
                 ReacquireEventStatus::Committed => {
-                    return self.with_business_runtime(Self::snapshot_from_runtime)
+                    return self.with_business_runtime(|runtime| {
+                        let store = runtime
+                            .store
+                            .lock()
+                            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                        Ok(store
+                            .load_compact_task(&request.task_id)?
+                            .map(|record| (record.runtime.revision, record.runtime.status)))
+                    });
                 }
                 ReacquireEventStatus::Conflict => {
                     return Err(ApplicationServiceError::from(StoreError::AlreadyExists))
@@ -11988,11 +13034,19 @@ impl ApplicationService {
                 request.command.kind,
                 TaskStateCommandKind::ResumeTask | TaskStateCommandKind::ResumeItems
             ) {
-                self.refuse_resume_on_low_disk(&request.task_id, probe)?;
+                self.refuse_resume_on_low_disk_mode(&request.task_id, probe)?;
             }
             if let Err(error) = self.ensure_task_session_for_admission(&request.task_id) {
                 if reacquire && matches!(read_reacquire(), Ok(ReacquireEventStatus::Committed)) {
-                    return self.with_business_runtime(Self::snapshot_from_runtime);
+                    return self.with_business_runtime(|runtime| {
+                        let store = runtime
+                            .store
+                            .lock()
+                            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                        Ok(store
+                            .load_compact_task(&request.task_id)?
+                            .map(|record| (record.runtime.revision, record.runtime.status)))
+                    });
                 }
                 return Err(error);
             }
@@ -12008,34 +13062,73 @@ impl ApplicationService {
                 | TaskStateCommandKind::RetryItems
                 | TaskStateCommandKind::ReacquireItems
         );
-        self.mutate_business_store(|store| {
-            let updated = if retry_command {
-                store.update_task_and_clear_orbit_rechecks(request)?
-            } else {
-                store.update_task(request)?
-            };
-            if matches!(&request.command.kind, TaskStateCommandKind::ResumeTask)
-                && !updated.runtime.paused_item_ids.is_empty()
-            {
-                let digest = Sha256::digest(request.event_id.as_bytes());
-                let event_hash = format!("{digest:x}");
-                store.update_task(&StoreUpdateTaskRequest {
-                    task_id: request.task_id.clone(),
-                    expected_revision: updated.runtime.revision,
-                    command: StoreTaskCommand {
-                        kind: TaskStateCommandKind::ResumeItems,
-                        item_ids: updated.runtime.paused_item_ids.clone(),
-                    },
-                    event_id: format!(
-                        "resume-items-{}-{}",
-                        updated.runtime.revision,
-                        &event_hash[..16]
-                    ),
-                    occurred_at: request.occurred_at.clone(),
-                })?;
+        let outcome = self.with_business_runtime(|runtime| {
+            let result = {
+                let mut store = runtime
+                    .store
+                    .lock()
+                    .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                let mut updated = if retry_command {
+                    store.update_task_and_clear_orbit_rechecks(request)?
+                } else {
+                    store.update_task(request)?
+                };
+                if matches!(&request.command.kind, TaskStateCommandKind::ResumeTask)
+                    && !updated.runtime.paused_item_ids.is_empty()
+                {
+                    let digest = Sha256::digest(request.event_id.as_bytes());
+                    let event_hash = format!("{digest:x}");
+                    updated = store.update_task(&StoreUpdateTaskRequest {
+                        task_id: request.task_id.clone(),
+                        expected_revision: updated.runtime.revision,
+                        command: StoreTaskCommand {
+                            kind: TaskStateCommandKind::ResumeItems,
+                            item_ids: updated.runtime.paused_item_ids.clone(),
+                        },
+                        event_id: format!(
+                            "resume-items-{}-{}",
+                            updated.runtime.revision,
+                            &event_hash[..16]
+                        ),
+                        occurred_at: request.occurred_at.clone(),
+                    })?;
+                }
+                Ok::<_, ApplicationServiceError>((updated.runtime.revision, updated.runtime.status))
+            }?;
+            runtime
+                .scheduler
+                .as_ref()
+                .expect("business runtime guard established scheduler availability")
+                .wake();
+            Ok(Some(result))
+        });
+        if outcome.is_ok()
+            && matches!(
+                request.command.kind,
+                TaskStateCommandKind::CancelTask | TaskStateCommandKind::CancelItems
+            )
+        {
+            if let Ok(read_store) = self.read_store_handle() {
+                let loaded = read_store.lock().ok().and_then(|store| {
+                    let record = store.load_task_record(&request.task_id).ok().flatten();
+                    let has_active_recovery_dep = store
+                        .has_active_nisar_archived_recovery_dependent(&request.task_id)
+                        .unwrap_or(true);
+                    record.map(|rec| (rec, has_active_recovery_dep))
+                });
+                if let Some((record, has_active_recovery_dep)) = loaded {
+                    cleanup_cancelled_task_temporary_workspaces(
+                        &record,
+                        &request.command,
+                        has_active_recovery_dep,
+                    );
+                }
             }
-            Ok(())
-        })
+        }
+        if outcome.is_ok() && retry_command {
+            self.maybe_rearm_nisar_rslc_concat(&request.task_id);
+        }
+        outcome
     }
 
     pub fn update_download_task_view(
@@ -12072,11 +13165,17 @@ impl ApplicationService {
         &self,
         request: &StoreDeleteHistoryRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        self.mutate_business_store(|store| {
-            store
-                .delete_history(request)
-                .map_err(ApplicationServiceError::from)
-        })
+        let mut record_to_clean: Option<insar_store::StoredTask> = None;
+        let snapshot = self.mutate_business_store(|store| {
+            let record = store.load_task_record(&request.task_id)?;
+            store.delete_history(request)?;
+            record_to_clean = record;
+            Ok(())
+        })?;
+        if let Some(record) = record_to_clean {
+            cleanup_deleted_task_temporary_workspaces(&record);
+        }
+        Ok(snapshot)
     }
 
     pub fn download_snapshot(
@@ -12101,12 +13200,131 @@ impl ApplicationService {
     /// Stop accepting new operations, stop/join the one scheduler, and drop the
     /// one Store lease. It is intentionally idempotent.
     pub fn shutdown(&self) -> Result<(), ApplicationServiceError> {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let mut runtime = self
             .runtime
-            .lock()
+            .write()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-        self.shutting_down.store(true, Ordering::Release);
-        runtime.take();
+        let taken = runtime.take();
+        drop(runtime);
+        if let Some(mut rt) = taken {
+            if let Some(scheduler) = rt.scheduler.take() {
+                scheduler.shutdown();
+            }
+            // Drop WAL read-only connections before the writer so SQLite can
+            // cleanly checkpoint and unlink `-wal`/`-shm` sidecars on Windows.
+            rt.read_stores.clear();
+            drop(rt);
+        }
+        self.logout_provider_sessions()
+    }
+
+    /// Bounded shutdown for interactive desktop close paths: sets
+    /// `shutting_down` immediately before touching any lock, stops the
+    /// scheduler with `timeout` (detaching wedged SMB/network threads past the
+    /// deadline), and performs provider session logouts on a background thread
+    /// capped at `1.5s` so the UI never hangs.
+    pub fn shutdown_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<bool, ApplicationServiceError> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        // Signal the scheduler coordinator independently of `self.runtime` so
+        // a slow IPC holding the runtime mutex never delays stopping downloads.
+        let stop_token = self
+            .scheduler_stop
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(token) = &stop_token {
+            token.signal_stop();
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let runtime_taken = loop {
+            match self.runtime.try_write() {
+                Ok(mut guard) => break Some(guard.take()),
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    break Some(poisoned.into_inner().take());
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        if let Some(token) = &stop_token {
+                            token.signal_fast_drop();
+                        } else if let Some(token) = self
+                            .scheduler_stop
+                            .try_lock()
+                            .ok()
+                            .and_then(|guard| guard.clone())
+                        {
+                            token.signal_fast_drop();
+                        }
+                        eprintln!(
+                            "application runtime lock timed out during shutdown after {}ms; detaching",
+                            timeout.as_millis()
+                        );
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        let mut clean = runtime_taken.is_some();
+        if let Some(Some(mut rt)) = runtime_taken {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Some(scheduler) = rt.scheduler.take() {
+                clean &= scheduler.shutdown_with_timeout(remaining);
+            }
+            rt.read_stores.clear();
+            drop(rt);
+        }
+        let cdse = self
+            .cdse_session
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let usgs = self
+            .usgs_session
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let bhoonidhi = self
+            .bhoonidhi_session
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if cdse.is_some() || usgs.is_some() || bhoonidhi.is_some() {
+            let logout_budget = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(Duration::from_millis(1500));
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            if std::thread::Builder::new()
+                .name("eostage-session-logout".to_owned())
+                .spawn(move || {
+                    if let Some(session) = cdse {
+                        let _ = session.session.logout();
+                    }
+                    if let Some(runtime) = usgs {
+                        let _ = runtime.session.logout(&|| false);
+                    }
+                    if let Some(runtime) = bhoonidhi {
+                        let _ = runtime.provider.logout();
+                    }
+                    let _ = tx.send(());
+                })
+                .is_ok()
+                && rx.recv_timeout(logout_budget).is_err()
+            {
+                eprintln!(
+                    "provider logout timed out during shutdown after {}ms; detaching",
+                    logout_budget.as_millis()
+                );
+                clean = false;
+            }
+        }
+        Ok(clean)
+    }
+
+    fn logout_provider_sessions(&self) -> Result<(), ApplicationServiceError> {
         let mut session = self
             .cdse_session
             .lock()
@@ -12174,7 +13392,7 @@ impl ApplicationService {
         self.ensure_running()?;
         let runtime_observations = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
             .as_ref()
             .map(|runtime| runtime.capability_observations.clone())
@@ -12258,7 +13476,7 @@ impl ApplicationService {
         if runtime.is_none() {
             *runtime = Some(
                 UsgsM2mSessionRuntime::new(
-                    self.network_policy(network_routes::ServiceRoute::Ordinary),
+                    self.channel_policy(insar_core::NetworkSourceChannel::UsgsM2m),
                 )
                 .map_err(ApplicationServiceError::UsgsM2m)?,
             );
@@ -12273,7 +13491,7 @@ impl ApplicationService {
         match self.business_factory.as_ref() {
             Some(BusinessRuntimeFactory::Production { .. }) => {
                 self.apply_pending_network_policy();
-                let network_policy = self.cdse_session_runtime()?.network_policy;
+                let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
                 let port: Arc<dyn LiveLandsatBrowse> = Arc::new(
                     PlanetaryComputerLandsatClient::new(network_policy)
                         .map_err(ApplicationServiceError::PlanetaryComputer)?,
@@ -12311,7 +13529,7 @@ impl ApplicationService {
         match self.business_factory.as_ref() {
             Some(BusinessRuntimeFactory::Production { .. }) => {
                 self.apply_pending_network_policy();
-                let network_policy = self.cdse_session_runtime()?.network_policy;
+                let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
                 let client = PlanetaryComputerLandsatClient::new(network_policy)
                     .map_err(ApplicationServiceError::PlanetaryComputer)?;
                 Ok(Arc::new(client))
@@ -12339,7 +13557,7 @@ impl ApplicationService {
         if session.is_none() {
             *session = Some(
                 CdseSessionRuntime::new(
-                    self.network_policy(network_routes::ServiceRoute::Ordinary),
+                    self.channel_policy(insar_core::NetworkSourceChannel::Cdse),
                 )
                 .map_err(ApplicationServiceError::Cdse)?,
             );
@@ -12351,7 +13569,7 @@ impl ApplicationService {
 
     pub fn bhoonidhi_authentication_check(&self) -> Result<Value, ApplicationServiceError> {
         self.ensure_running()?;
-        let policy = self.network_policy(network_routes::ServiceRoute::Bhoonidhi);
+        let policy = self.channel_policy(insar_core::NetworkSourceChannel::Bhoonidhi);
         self.bhoonidhi_session_runtime(policy)?
             .provider
             .check_authentication()
@@ -12741,15 +13959,20 @@ impl ApplicationService {
         &self,
         store: SharedTaskStore,
     ) -> Result<ServiceRuntime, ApplicationServiceError> {
+        let read_stores = ServiceRuntime::open_read_stores(&store)?;
         let Some(factory) = self.business_factory.as_ref() else {
             return Ok(ServiceRuntime {
                 store,
+                read_stores,
+                read_cursor: std::sync::atomic::AtomicUsize::new(0),
                 dispatcher: None,
                 scheduler: None,
                 capability_observations: CapabilityRuntimeObservations::default(),
                 earthdata_sessions: None,
+                channel_policies: insar_core::ChannelProxyPolicies::default(),
             });
         };
+        let channel_policies = self.channel_proxy_policies();
         let mut earthdata_sessions: Option<Arc<dyn insar_download::EarthdataSessionOwner>> = None;
         let (dispatcher, worker): (Dispatcher, Arc<dyn DownloadWorker>) = match factory {
             BusinessRuntimeFactory::Production {
@@ -12757,16 +13980,14 @@ impl ApplicationService {
                 worker_override,
             } => {
                 let cdse = self.cdse_session_runtime()?;
-                let bhoonidhi = self.bhoonidhi_session_runtime(
-                    self.network_policy(network_routes::ServiceRoute::Bhoonidhi),
-                )?;
+                let bhoonidhi = self.bhoonidhi_session_runtime(channel_policies.bhoonidhi)?;
                 let usgs = self.usgs_m2m_session_runtime()?;
                 // A route change rebuilds this runtime, so GACOS result fetches
-                // follow the saved ordinary route from here on.
+                // follow the saved GACOS channel route from here on.
                 self.gacos_result_links
-                    .set_network_route(cdse.network_policy.route());
+                    .set_network_route(channel_policies.gacos.route());
                 let landsat_catalogue: Arc<dyn LiveCatalogSearch> = Arc::new(
-                    PlanetaryComputerLandsatClient::new(cdse.network_policy)
+                    PlanetaryComputerLandsatClient::new(channel_policies.mpc)
                         .map_err(ApplicationServiceError::PlanetaryComputer)?,
                 );
                 let bhoonidhi_catalogue: Arc<dyn LiveCatalogSearch> = Arc::new(
@@ -12777,13 +13998,12 @@ impl ApplicationService {
                     )
                     .map_err(|_| ApplicationServiceError::RuntimeInitialization)?,
                 );
-                let dispatcher =
-                    Dispatcher::try_new_for_application_with_planetary_and_bhoonidhi_catalogue(
-                        cdse.network_policy,
-                        landsat_catalogue,
-                        bhoonidhi_catalogue,
-                    )
-                    .map_err(|_| ApplicationServiceError::RuntimeInitialization)?;
+                let dispatcher = Dispatcher::try_new_for_application_with_channel_policies(
+                    channel_policies,
+                    landsat_catalogue,
+                    bhoonidhi_catalogue,
+                )
+                .map_err(|_| ApplicationServiceError::RuntimeInitialization)?;
                 let build_worker = || {
                     ProductionDownloadWorker::new_with_cdse_and_bhoonidhi_provider(
                         TransferOptions::default(),
@@ -12795,6 +14015,7 @@ impl ApplicationService {
                         Arc::clone(&bhoonidhi.admission),
                     )
                     .and_then(|worker| worker.with_usgs_session(Arc::clone(&usgs.session)))
+                    .and_then(|worker| worker.with_channel_proxy_policies(channel_policies))
                     .map_err(|_| ApplicationServiceError::RuntimeInitialization)
                 };
                 let worker: Arc<dyn DownloadWorker> = {
@@ -12864,7 +14085,7 @@ impl ApplicationService {
         let cdse_runtime = self.cdse_session_runtime().ok();
         let cdse_session_pair = cdse_runtime
             .as_ref()
-            .map(|rt| (Arc::clone(&rt.session), rt.network_policy));
+            .map(|rt| (Arc::clone(&rt.session), RwLock::new(rt.network_policy)));
         let worker: Arc<dyn DownloadWorker> = match self.dem_operation_port.as_ref() {
             Some(port) => Arc::new(NativeDemDownloadWorker {
                 base: worker,
@@ -12872,17 +14093,19 @@ impl ApplicationService {
                 store: Some(Arc::clone(&store)),
                 completed_dem_windows: Mutex::new(BTreeMap::new()),
                 transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
-                cdse_session: cdse_session_pair.clone(),
+                cdse_session: cdse_session_pair,
             }),
             None => worker,
         };
         let worker: Arc<dyn DownloadWorker> = Arc::new(Sentinel2L1cBandWorker {
             base: worker,
             cdse_session: cdse_runtime.as_ref().map(|rt| Arc::clone(&rt.session)),
-            network_policy: cdse_runtime
-                .as_ref()
-                .map(|rt| rt.network_policy)
-                .unwrap_or_else(|| self.network_policy(network_routes::ServiceRoute::Ordinary)),
+            network_policy: RwLock::new(
+                cdse_runtime
+                    .as_ref()
+                    .map(|rt| rt.network_policy)
+                    .unwrap_or(channel_policies.cdse),
+            ),
             transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
         });
         let worker: Arc<dyn DownloadWorker> =
@@ -12914,31 +14137,77 @@ impl ApplicationService {
             )
             .expect("validated persisted DEM settings"),
         );
+        scheduler.set_channel_proxy_policies(channel_policies);
+        *self
+            .scheduler_stop
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(scheduler.stop_token());
         Ok(ServiceRuntime {
             store,
+            read_stores,
+            read_cursor: std::sync::atomic::AtomicUsize::new(0),
             dispatcher: Some(Arc::new(dispatcher)),
             scheduler: Some(scheduler),
             capability_observations,
             earthdata_sessions,
+            channel_policies,
         })
     }
 
     fn store_handle(&self) -> Result<SharedTaskStore, ApplicationServiceError> {
+        self.ensure_running()?;
+        {
+            let runtime = self
+                .runtime
+                .read()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            if let Some(rt) = runtime.as_ref() {
+                return Ok(Arc::clone(&rt.store));
+            }
+        }
         self.startup()?;
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        self.ensure_running()?;
         runtime
             .as_ref()
             .map(|runtime| Arc::clone(&runtime.store))
             .ok_or(ApplicationServiceError::StoreNotReady)
     }
 
-    /// Run a bounded business operation while holding the runtime lifecycle
-    /// lock. Shutdown acquires the same lock before removing the scheduler and
-    /// Store lease, so a mutation either completes with its authoritative Store
-    /// projection or is rejected before it can obtain the Store writer.
+    /// Acquire a WAL read-only `TaskStore` handle (or fall back to the primary
+    /// handle when `:memory:` or verification-only) and release `self.runtime`
+    /// immediately so read queries never block on active writer mutations.
+    pub(crate) fn read_store_handle(&self) -> Result<SharedTaskStore, ApplicationServiceError> {
+        self.ensure_running()?;
+        {
+            let runtime = self
+                .runtime
+                .read()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            if let Some(rt) = runtime.as_ref() {
+                return Ok(rt.select_read_store());
+            }
+        }
+        self.startup()?;
+        let runtime = self
+            .runtime
+            .read()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        self.ensure_running()?;
+        runtime
+            .as_ref()
+            .map(ServiceRuntime::select_read_store)
+            .ok_or(ApplicationServiceError::StoreNotReady)
+    }
+
+    /// Run a bounded business operation while holding a shared read guard on the
+    /// runtime lifecycle `RwLock`. `shutdown` acquires an exclusive write guard
+    /// before removing the scheduler and Store lease, while concurrent reader
+    /// queries (`read_store_handle`) share the read lock without blocking on a
+    /// business mutation waiting for `runtime.store.lock()`.
     fn with_business_runtime<T>(
         &self,
         operation: impl FnOnce(&ServiceRuntime) -> Result<T, ApplicationServiceError>,
@@ -12948,10 +14217,17 @@ impl ApplicationService {
             return Err(ApplicationServiceError::BusinessRuntimeUnavailable);
         }
         self.apply_pending_network_policy();
-        self.startup()?;
+        let needs_startup = self
+            .runtime
+            .read()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .is_none();
+        if needs_startup {
+            self.startup()?;
+        }
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         self.ensure_running()?;
         let runtime = runtime
@@ -13032,10 +14308,14 @@ impl ApplicationService {
     }
 
     /// #22 B slice 3(c): make a staging request readable as a loading batch.
+    // `isolated` marks an Agent session search: its loading batch is never
+    // eligible for Manual Map Workbench's per-source view indexing, including
+    // after restart recovery.
     fn publish_catalogue_progressive(
         &self,
         request_id: &str,
         remote_total: Option<u64>,
+        isolated: bool,
     ) -> Result<(), ApplicationServiceError> {
         self.with_business_runtime(|runtime| {
             let mut store = runtime
@@ -13043,7 +14323,7 @@ impl ApplicationService {
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
             store
-                .publish_search_batch_staging_progressive(request_id, remote_total)
+                .publish_search_batch_staging_progressive(request_id, remote_total, isolated)
                 .map(|_| ())
                 .map_err(ApplicationServiceError::from)
         })
@@ -13069,10 +14349,14 @@ impl ApplicationService {
     /// Seal a loading request early, keeping its arrived rows under truthful
     /// possibly-incomplete statistics. Returns the kept batch id, or `None`
     /// when the request was not loading (already sealed or never published).
+    // `activate_workbench` is `true` for Manual Workbench early-finalized
+    // searches (workbench slot + view eligible); `false` for Agent ones
+    // (session-isolated batch).
     fn finalize_loading_catalogue(
         &self,
         request_id: &str,
         state: SearchBatchProgressState,
+        activate_workbench: bool,
     ) -> Result<Option<String>, ApplicationServiceError> {
         self.with_business_runtime(|runtime| {
             let mut store = runtime
@@ -13088,7 +14372,7 @@ impl ApplicationService {
                 "TYPED_CATALOG",
             );
             Ok(store
-                .finalize_search_batch_staging(request_id, stats, state)?
+                .finalize_search_batch_staging(request_id, stats, state, activate_workbench)?
                 .then_some(loading.batch_id))
         })
     }
@@ -13100,11 +14384,15 @@ impl ApplicationService {
     /// that seal itself fails the request is aborted, so nothing half-written
     /// stays readable; if the runtime is already gone the loading state stays
     /// and the next start marks it interrupted.
+    // `activate_workbench` is `true` for Manual Workbench searches; `false`
+    // for Agent searches, whose kept rows stay isolated from Map Workbench's
+    // shared state.
     fn stop_catalogue_staging(
         &self,
         request_id: &str,
         progressive: &ProgressiveDelivery,
         error: &ApplicationServiceError,
+        activate_workbench: bool,
     ) {
         if !progressive.is_published() {
             let _ = self.abort_catalogue_staging(request_id);
@@ -13115,7 +14403,7 @@ impl ApplicationService {
         } else {
             SearchBatchProgressState::Failed
         };
-        if let Err(error) = self.finalize_loading_catalogue(request_id, state) {
+        if let Err(error) = self.finalize_loading_catalogue(request_id, state, activate_workbench) {
             if !matches!(error, ApplicationServiceError::BusinessRuntimeUnavailable) {
                 let _ = self.abort_catalogue_staging(request_id);
             }
@@ -13134,6 +14422,27 @@ impl ApplicationService {
             store
                 .abort_search_batch_staging(request_id)
                 .map_err(ApplicationServiceError::from)
+        })
+    }
+
+    pub(crate) fn mutate_business_store_with_wake<T>(
+        &self,
+        operation: impl FnOnce(&mut TaskStore) -> Result<T, ApplicationServiceError>,
+    ) -> Result<T, ApplicationServiceError> {
+        self.with_business_runtime(|runtime| {
+            let out = {
+                let mut store = runtime
+                    .store
+                    .lock()
+                    .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                operation(&mut store)?
+            };
+            runtime
+                .scheduler
+                .as_ref()
+                .expect("business runtime guard established scheduler availability")
+                .wake();
+            Ok(out)
         })
     }
 
@@ -13161,8 +14470,8 @@ impl ApplicationService {
     fn snapshot_from_runtime(
         runtime: &ServiceRuntime,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        let store = runtime
-            .store
+        let read_store = runtime.select_read_store();
+        let store = read_store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let readiness = ServiceReadiness::store_ready(&store.health()?);
@@ -13568,21 +14877,27 @@ pub(crate) fn validate_network_settings(
     // failure rejected every such save, which the settings UI then silently
     // dropped as a generic backend error.
     if !settings.proxy_url.trim().is_empty() {
-        let url = Url::parse(settings.proxy_url.trim())
+        let trimmed = settings.proxy_url.trim();
+        let url = Url::parse(trimmed)
             .map_err(|_| invalid_request("proxy_url must contain an HTTP proxy host and port"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || url.port().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(invalid_request(
-                "proxy_url must contain only an HTTP proxy host and port",
-            ));
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(invalid_request("仅支持 http:// 或 https:// 代理协议"));
         }
+        insar_core::ManualProxy::from_url(trimmed).map_err(|_| {
+            invalid_request("proxy_url must contain only an HTTP proxy host and port")
+        })?;
+    }
+    let manual_url_empty = settings.proxy_url.trim().is_empty();
+    if (settings.global_mode == Some(insar_core::GlobalProxyMode::Manual)
+        || settings
+            .source_overrides
+            .values()
+            .any(|ov| *ov == insar_core::SourceProxyOverride::Manual))
+        && manual_url_empty
+    {
+        return Err(invalid_request(
+            "proxy_url is required when global_mode or a channel override is set to manual",
+        ));
     }
     if settings.cache_limit_mb > 1024 * 1024 {
         return Err(invalid_request("cache_limit_mb exceeds the product limit"));
@@ -14212,6 +15527,13 @@ fn dem_operation_phase(operation: &DemTaskOperation) -> &'static str {
 }
 
 fn runtime_has_active_cdse_work(runtime: &ServiceRuntime) -> Result<bool, ApplicationServiceError> {
+    if runtime
+        .scheduler
+        .as_ref()
+        .is_some_and(|scheduler| scheduler.has_running_workers())
+    {
+        return Ok(true);
+    }
     if runtime
         .dispatcher
         .as_ref()
@@ -17485,7 +18807,9 @@ fn map_bhoonidhi_catalogue_product(
         ));
     }
     if let Some(scene_identifier) = bhoonidhi_product_text(properties, "Scene_Identifier") {
-        if product.display_name != scene_identifier
+        let display_matches =
+            product.display_name == product.product_id || product.display_name == scene_identifier;
+        if !display_matches
             || bhoonidhi_product_text(properties, "scene_identifier") != Some(scene_identifier)
         {
             return Err(catalogue_provider_error(
@@ -20402,6 +21726,15 @@ fn map_sar_product(product: SarProduct) -> Result<SnapshotItem, ApplicationServi
         metadata.insert("assets".to_owned(), assets);
     }
     if let Some((burst, native_metadata)) = frozen_burst_metadata {
+        // Burst 原生标识同时投影到顶层元数据，供同幅归组等消费方直接读取
+        // （`SarBurstSelection` 嵌套结构不作为唯一真源）。
+        for (key, source_key) in [("full_burst_id", "full_burst_id"), ("burst_id", "burst_id")] {
+            if let Some(value) = burst.get(source_key).and_then(Value::as_str) {
+                if !value.is_empty() {
+                    metadata.insert(key.to_owned(), Value::String(value.to_owned()));
+                }
+            }
+        }
         metadata.insert("burst".to_owned(), burst);
         metadata.insert("native_metadata".to_owned(), native_metadata);
     }
@@ -21206,6 +22539,12 @@ mod tests {
 
         assert_eq!(frozen.metadata["burst"], expected_burst);
         assert_eq!(frozen.metadata["burst"]["full_burst_id"], "141_301495_IW3");
+        // 同幅归组消费方可直接读取的顶层 Burst 标识投影
+        assert_eq!(frozen.metadata["full_burst_id"], "141_301495_IW3");
+        assert_eq!(
+            frozen.metadata["native_metadata"]["burst"]["full_id"],
+            "141_301495_IW3"
+        );
         assert_eq!(frozen.metadata["burst"]["relative_burst_id"], 301_495);
         assert_eq!(frozen.metadata["burst"]["absolute_burst_id"], 5_714_273);
         assert_eq!(frozen.metadata["burst"]["subswath"], "IW3");
@@ -21247,6 +22586,8 @@ mod tests {
                 source_vertical_datum: None,
                 target_vertical_datum: None,
                 output_mode: None,
+                convert_to_wgs84_ellipsoid: None,
+                export_sarscape: None,
                 created_at: "2026-08-14T00:00:00Z".to_owned(),
             })
             .expect_err("missing Worker must fail closed");
@@ -21530,9 +22871,56 @@ mod tests {
     fn reviewed_cdse_odata_failures_keep_a_typed_application_error_code() {
         for code in [
             "CDSE_ODATA_TIMEOUT",
+            "CDSE_ODATA_HTTP_FAILURE",
             "CDSE_ODATA_HTTP_RATE_LIMITED",
             "CDSE_ODATA_HTTP_REDIRECT",
+            "CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED",
             "CDSE_ODATA_PAGE_INVALID",
+            "CDSE_ODATA_CURSOR_UNTRUSTED",
+            "CDSE_ODATA_WORKING_SET_INCOMPLETE",
+            "CDSE_ODATA_PAGE_BUDGET_EXCEEDED",
+            "CDSE_ODATA_RESULT_LIMIT_EXCEEDED",
+            "CDSE_ODATA_AOI_INVALID",
+            "CDSE_ODATA_AOI_TOO_COMPLEX",
+            "CDSE_ODATA_CONFIG_INVALID",
+            "CDSE_ODATA_ENDPOINT_INVALID",
+            "CDSE_ODATA_FILTER_INVALID",
+            "CDSE_ODATA_ITEM_INVALID",
+            "CDSE_ODATA_LOOPBACK_INVALID",
+            "CDSE_ODATA_QUERY_INVALID",
+            "CDSE_ODATA_ROUTE_INVALID",
+            "CDSE_STAC_BACKEND_NOT_ENABLED",
+            "CDSE_STAC_CANCELLED",
+            "CDSE_STAC_COLLECTION_UNSUPPORTED",
+            "CDSE_STAC_CURSOR_INVALID",
+            "CDSE_STAC_ENDPOINT_INVALID",
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE_STAC_TIMEOUT_INVALID",
+            "USGS_M2M_CONFIG_INVALID",
+            "USGS_M2M_AUTH_REQUIRED",
+            "USGS_M2M_AUTH_INVALID",
+            "USGS_M2M_AUTH_UNAUTHORIZED",
+            "USGS_M2M_AUTH_EXPIRED",
+            "USGS_M2M_RATE_LIMITED",
+            "USGS_M2M_REDIRECT_REJECTED",
+            "USGS_M2M_TRANSPORT_FAILED",
+            "USGS_M2M_TIMEOUT",
+            "USGS_M2M_RESPONSE_TOO_LARGE",
+            "USGS_M2M_RESPONSE_INVALID",
+            "USGS_M2M_REMOTE_ERROR",
+            "USGS_M2M_DATASET_NOT_FOUND",
+            "USGS_M2M_DATASET_AMBIGUOUS",
+            "USGS_M2M_DATASET_CONFLICT",
+            "USGS_M2M_SCENE_CONFLICT",
+            "USGS_M2M_SCENE_LIMIT_EXCEEDED",
+            "USGS_M2M_PAGINATION_INVALID",
+            "USGS_M2M_DOWNLOAD_OPTION_INVALID",
+            "USGS_M2M_DOWNLOAD_OPTION_AMBIGUOUS",
+            "USGS_M2M_DOWNLOAD_UNAVAILABLE",
+            "USGS_M2M_DOWNLOAD_INTEGRITY_MISSING",
+            "USGS_M2M_DOWNLOAD_IDENTITY_CONFLICT",
+            "USGS_M2M_DOWNLOAD_PREPARATION_INVALID",
+            "USGS_M2M_CANCELLED",
         ] {
             let error = ApplicationServiceError::Provider(
                 ContractError::new(code, "fixture", Map::new()).expect("safe fixture error"),
@@ -21703,7 +23091,14 @@ mod tests {
         let item = map_bhoonidhi_catalogue_product(product, &bhoonidhi_query())
             .expect("application mapper freezes the reviewed S-RSLC product");
         assert_eq!(item.provider_id, BHOONIDHI_PROVIDER_ID);
-        assert_eq!(item.display_name, "2026242132100_77_86");
+        assert_eq!(
+            item.display_name,
+            "NISAR_S1_PR_RSLC_029_077_D_086_2500_CRNA_A_20260830T132132_20260830T132141_P00500_N_P_I_001"
+        );
+        assert_eq!(
+            item.metadata["properties"]["Scene_Identifier"],
+            "2026242132100_77_86"
+        );
         assert_eq!(
             item.metadata["native_collection_id"],
             BHOONIDHI_NATIVE_COLLECTION_ID

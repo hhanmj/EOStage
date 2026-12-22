@@ -13,8 +13,8 @@ use insar_core::{
     NisarSubsetQualityStatusV2, NisarSubsetSourceAssetIdentityV2, NisarSubsetSourceCapabilityV2,
     NisarSubsetSourceDependencyGraphV2, NisarSubsetSourceProductIdentityV2, ProviderProduct,
     SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest, StoreSearchBatchRequest,
-    StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus, TaskStateCommandKind,
-    NISAR_SUBSET_IMPLEMENTATION_SCOPE, NISAR_SUBSET_OUTPUT_AUTHORITY,
+    StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus, TaskRuntimeSnapshot,
+    TaskStateCommandKind, NISAR_SUBSET_IMPLEMENTATION_SCOPE, NISAR_SUBSET_OUTPUT_AUTHORITY,
 };
 use insar_download::NisarSsarRslcValidationContext;
 use insar_provider::asf::nisar_subset::{
@@ -23,17 +23,24 @@ use insar_provider::asf::nisar_subset::{
     AsfNisarSubsetPreparedIntentDraftV2,
 };
 use insar_provider::catalog::{
-    BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID,
-    BHOONIDHI_PROVIDER_ID, BHOONIDHI_REQUIRED_PRODUCT_TYPE, BHOONIDHI_RESOLVER_POLICY_ID,
-    NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID,
-    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
-    NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
+    is_valid_nisar_product_specification_version, nisar_granule_crid_matches,
+    NisarRslcProductSpecificationProfileRegistry, BHOONIDHI_LOGICAL_DATASET,
+    BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID, BHOONIDHI_PROVIDER_ID,
+    BHOONIDHI_REQUIRED_PRODUCT_TYPE, BHOONIDHI_RESOLVER_POLICY_ID, NISAR_LOGICAL_DATASET,
+    NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05023_PRODUCT_SPECIFICATION_VERSION,
+    NISAR_P05036_CRID, NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
+    NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
+    NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
+    NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
 };
 use insar_store::{
     embed_nisar_subset_prepared_intent_v2_envelope, parse_nisar_subset_prepared_intent_v2_envelope,
-    NisarAppendReceiptStatus, NisarArchivedRecoveryReceiptStatus, NisarSuccessorReceiptStatus,
+    validate_nisar_subset_plan_v2_metadata, NisarAppendReceiptStatus,
+    NisarArchivedRecoveryReceiptStatus, NisarSuccessorReceiptStatus,
     StoreAppendExplicitTaskItemsRequest, StoreCreateHistoricalExplicitTaskRequest, StoreError,
     StoreNisarAppendIdentity, StoreNisarSuccessorIdentity, StoredTask, StoredWorkbench, TaskStore,
+    NISAR_SUBSET_PLAN_V2_ENVELOPE_METADATA_KEY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -59,7 +66,6 @@ pub struct NisarArchivedRecoveryContextV2 {
 }
 pub const NISAR_REMOTE_SUBSET_OFFLINE_POLICY_ID: &str = "nisar.remote-subset.offline-only.v1";
 
-const BHOONIDHI_SSAR_CRID: &str = "P00500";
 const MAX_NISAR_SUBSET_SOURCE_ITEM_ID_BYTES: usize = 1024;
 
 /// Source-free failures for the acceptance-only Frequency A/HH projection.
@@ -632,7 +638,8 @@ impl NisarRemoteSubsetCapability {
             output_authority: NISAR_SUBSET_OUTPUT_AUTHORITY.to_owned(),
             supported_product_type: NISAR_REQUIRED_PRODUCT_TYPE.to_owned(),
             supported_specification_versions: vec![
-                NISAR_P05023_PRODUCT_SPECIFICATION_VERSION.to_owned()
+                NISAR_P05023_PRODUCT_SPECIFICATION_VERSION.to_owned(),
+                NISAR_P05036_PRODUCT_SPECIFICATION_VERSION.to_owned(),
             ],
             supported_frequencies: vec!["A".to_owned(), "B".to_owned()],
             supported_polarizations,
@@ -666,6 +673,11 @@ pub struct NisarPrepareSubsetIntentV2Request {
     pub expected_workbench_revision: u64,
     pub subset_draft_geometry: serde_json::Map<String, Value>,
     pub selected_frequency: String,
+    /// All selected frequency groups (`A`/`B`); empty defaults to the single
+    /// primary frequency (backward compatible). Dual-frequency writes both
+    /// groups into the single `*_SUBSET.h5`.
+    #[serde(default)]
+    pub selected_frequencies: Vec<String>,
     pub selected_polarizations: Vec<String>,
 }
 
@@ -723,7 +735,15 @@ pub struct NisarPrepareSubsetBatchV2Request {
     pub expected_workbench_revision: u64,
     pub subset_draft_geometry: serde_json::Map<String, Value>,
     pub selected_frequency: String,
+    /// All selected frequency groups (`A`/`B`); empty defaults to the single
+    /// primary frequency. Dual-frequency writes both groups into one file.
+    #[serde(default)]
+    pub selected_frequencies: Vec<String>,
     pub selected_polarizations: Vec<String>,
+    /// Whether same-pass adjacent L1 RSLC frames should be concatenated along-track
+    /// after all constituent frame subsets complete.
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -768,6 +788,10 @@ pub struct NisarConfirmSubsetBatchTaskV2Request {
     pub layout: DownloadLayout,
     pub concurrency: u64,
     pub created_at: String,
+    /// When true, trigger post-download same-pass L1 RSLC along-track concatenation
+    /// once all constituent frame subsets succeed.
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
 }
 
 /// Append exact source scenes to an active AOI subset task. The service
@@ -1616,9 +1640,15 @@ impl ApplicationService {
                 expected_workbench_revision: request.expected_workbench_revision,
                 subset_draft_geometry: request.subset_draft_geometry.clone(),
                 selected_frequency: request.selected_frequency.clone(),
+                selected_frequencies: request.selected_frequencies.clone(),
                 selected_polarizations: request.selected_polarizations.clone(),
             };
-            let context = self.prepare_nisar_subset_context_v2(&single, false)?;
+            let mut context = self.prepare_nisar_subset_context_v2(&single, false)?;
+            context.prepared.intent = context
+                .prepared
+                .intent
+                .with_rslc_concat_mode(request.concat_adjacent_rslc_frames)
+                .map_err(map_v2_core_error)?;
             intents.push(context.prepared);
         }
         if intents.is_empty() {
@@ -1664,6 +1694,13 @@ impl ApplicationService {
                 .clone(),
             selected_frequency: frequency_name_v2(&request.prepared_intent.selected_frequency)
                 .to_owned(),
+            selected_frequencies: request
+                .prepared_intent
+                .selected_frequencies
+                .iter()
+                .map(frequency_name_v2)
+                .map(str::to_owned)
+                .collect(),
             selected_polarizations: request.prepared_intent.selected_polarizations.clone(),
         };
         let prepared = self.prepare_nisar_subset_context_v2(&prepare_request, true)?;
@@ -1681,6 +1718,18 @@ impl ApplicationService {
         task_item.metadata.insert(
             "delivery_kind".to_owned(),
             Value::String("remote_derived_subset_v2".to_owned()),
+        );
+        // Auditable execution-mode markers: the entry's EFFECTIVE execution is
+        // HTTP Range subsetting (never the source asset's complete-hdf5
+        // archive-first strategy carried in execution_policy). The worker's
+        // fail-closed gate enforces the same invariant at execution time.
+        task_item.metadata.insert(
+            "subset_execution_mode".to_owned(),
+            Value::String("http_range".to_owned()),
+        );
+        task_item.metadata.insert(
+            "nisar_subset_transfer_mode".to_owned(),
+            Value::String("remote_range".to_owned()),
         );
         embed_nisar_subset_prepared_intent_v2_envelope(
             &mut task_item.metadata,
@@ -1768,11 +1817,25 @@ impl ApplicationService {
                     .clone(),
                 selected_frequency: frequency_name_v2(&item.prepared_intent.selected_frequency)
                     .to_owned(),
+                selected_frequencies: item
+                    .prepared_intent
+                    .selected_frequencies
+                    .iter()
+                    .map(frequency_name_v2)
+                    .map(str::to_owned)
+                    .collect(),
                 selected_polarizations: item.prepared_intent.selected_polarizations.clone(),
             };
-            let prepared = self.prepare_nisar_subset_context_v2(&prepare_request, false)?;
-            if prepared.prepared.intent.canonical_intent_sha256
-                != item.prepared_intent.canonical_intent_sha256
+            let mut prepared = self.prepare_nisar_subset_context_v2(&prepare_request, false)?;
+            prepared.prepared.intent = prepared
+                .prepared
+                .intent
+                .with_rslc_concat_mode(request.concat_adjacent_rslc_frames)
+                .map_err(map_v2_core_error)?;
+            if item.prepared_intent.concat_adjacent_rslc_frames
+                != request.concat_adjacent_rslc_frames
+                || prepared.prepared.intent.canonical_intent_sha256
+                    != item.prepared_intent.canonical_intent_sha256
                 || prepared.prepared.intent != item.prepared_intent
             {
                 return Err(ApplicationServiceError::NisarSubsetV2PreparedIntentIdentityMismatch);
@@ -1792,6 +1855,23 @@ impl ApplicationService {
                 "delivery_kind".to_owned(),
                 Value::String("remote_derived_subset_v2".to_owned()),
             );
+            // Auditable execution-mode markers (see confirm_nisar_subset_task_v2):
+            // effective execution is HTTP Range subsetting, never the
+            // complete-hdf5 archive-first strategy on the copied execution_policy.
+            task_item.metadata.insert(
+                "subset_execution_mode".to_owned(),
+                Value::String("http_range".to_owned()),
+            );
+            task_item.metadata.insert(
+                "nisar_subset_transfer_mode".to_owned(),
+                Value::String("remote_range".to_owned()),
+            );
+            if request.concat_adjacent_rslc_frames {
+                task_item.metadata.insert(
+                    "nisar_rslc_concat_adjacent_frames".to_owned(),
+                    Value::Bool(true),
+                );
+            }
             embed_nisar_subset_prepared_intent_v2_envelope(
                 &mut task_item.metadata,
                 &item.prepared_intent,
@@ -1805,6 +1885,14 @@ impl ApplicationService {
             .iter()
             .map(|item| item.item_id.clone())
             .collect::<Vec<_>>();
+        let effective_concurrency = if task_items
+            .iter()
+            .any(|item| item.provider_id == BHOONIDHI_PROVIDER_ID)
+        {
+            1
+        } else {
+            request.concurrency
+        };
         let task_request = StoreCreateTaskRequest {
             task_id: request.task_id.clone(),
             batch_id: request.source_batch_id.clone(),
@@ -1815,7 +1903,7 @@ impl ApplicationService {
                 .ok_or(ApplicationServiceError::NisarSubsetV2RequestInvalid)?,
             output_root: request.output_root.clone(),
             layout: request.layout.clone(),
-            concurrency: request.concurrency,
+            concurrency: effective_concurrency,
             created_at: request.created_at.clone(),
         };
         self.with_business_runtime(|runtime| {
@@ -1823,21 +1911,51 @@ impl ApplicationService {
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-            let stored = store
-                .create_paused_task_with_explicit_items(
-                    &task_request,
-                    request.expected_workbench_revision,
-                    &source_item_ids,
-                    &task_items,
-                )
-                .map_err(map_v2_store_error)?;
-            if stored.snapshot.candidates.len() != task_items.len()
-                || stored.runtime.status != TaskLifecycleStatus::Paused
-                || !stored.runtime.task_paused
-                || !stored.runtime.queued_item_ids.is_empty()
-                || stored.runtime.paused_item_ids.len() != task_items.len()
-            {
+            let stored = match store.create_paused_task_with_explicit_items(
+                &task_request,
+                request.expected_workbench_revision,
+                &source_item_ids,
+                &task_items,
+            ) {
+                Ok(stored) => stored,
+                Err(StoreError::AlreadyExists) => {
+                    let existing = store
+                        .load_task_record(&request.task_id)
+                        .map_err(map_v2_store_error)?
+                        .ok_or(ApplicationServiceError::NisarSubsetV2TaskConflict)?;
+                    let matches_replay = existing.snapshot.task_id == task_request.task_id
+                        && existing.snapshot.batch_id == task_request.batch_id
+                        && existing.snapshot.output_root == task_request.output_root
+                        && existing.snapshot.layout == task_request.layout
+                        && existing.runtime.concurrency == task_request.concurrency
+                        && existing.snapshot.created_at == task_request.created_at
+                        && nisar_subset_candidates_match_replay(
+                            &existing.snapshot.candidates,
+                            &task_items,
+                        );
+                    if !matches_replay {
+                        return Err(ApplicationServiceError::NisarSubsetV2TaskConflict);
+                    }
+                    existing
+                }
+                Err(error) => return Err(map_v2_store_error(error)),
+            };
+            let non_paused_item_count = nisar_subset_non_paused_item_count(&stored.runtime);
+            let valid_paused = stored.runtime.status == TaskLifecycleStatus::Paused
+                && stored.runtime.task_paused
+                && stored.runtime.queued_item_ids.is_empty()
+                && stored.runtime.paused_item_ids.len() == task_items.len();
+            let valid_started_replay = matches!(
+                stored.runtime.status,
+                TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+            ) && !stored.runtime.task_paused
+                && stored.runtime.paused_item_ids.is_empty()
+                && non_paused_item_count == task_items.len();
+            if stored.snapshot.candidates.len() != task_items.len() {
                 return Err(ApplicationServiceError::NisarSubsetV2StorePersistenceFailed);
+            }
+            if !valid_paused && !valid_started_replay {
+                return Err(ApplicationServiceError::NisarSubsetV2TaskConflict);
             }
             drop(store);
             Self::snapshot_from_runtime(runtime)
@@ -1968,7 +2086,13 @@ impl ApplicationService {
         }
         self.ensure_task_session_for_admission(task_id)?;
         let probe = insar_download::disk_guard::default_free_space_probe();
-        self.refuse_resume_on_low_disk(task_id, probe.as_ref())?;
+        self.refuse_resume_on_low_disk_mode(
+            task_id,
+            crate::unified_tasks::ResumeProbeMode::Bounded {
+                probe,
+                timeout: insar_download::disk_guard::DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+            },
+        )?;
 
         self.with_business_runtime(|runtime| {
             {
@@ -2085,7 +2209,13 @@ impl ApplicationService {
         }
         self.ensure_task_session_for_admission(task_id)?;
         let probe = insar_download::disk_guard::default_free_space_probe();
-        self.refuse_resume_on_low_disk(task_id, probe.as_ref())?;
+        self.refuse_resume_on_low_disk_mode(
+            task_id,
+            crate::unified_tasks::ResumeProbeMode::Bounded {
+                probe,
+                timeout: insar_download::disk_guard::DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+            },
+        )?;
 
         self.with_business_runtime(|runtime| {
             {
@@ -2098,25 +2228,16 @@ impl ApplicationService {
                         reason: "newly confirmed task does not exist".to_owned(),
                     }
                 })?;
-                let exact_subset_identity = stored.snapshot.task_id == task_id
-                    && stored.runtime.task_id == task_id
-                    && stored.runtime.status == TaskLifecycleStatus::Paused
-                    && stored.runtime.task_paused
-                    && stored.runtime.queued_item_ids.is_empty()
-                    && stored.runtime.active_item_ids.is_empty()
-                    && !stored.snapshot.candidates.is_empty()
-                    && stored.runtime.paused_item_ids.len() == stored.snapshot.candidates.len()
-                    && stored.snapshot.candidates.iter().all(|item| {
-                        item.metadata.get("delivery_kind").and_then(Value::as_str)
-                            == Some("remote_derived_subset_v2")
-                            && item
-                                .metadata
-                                .get("source_item_id")
-                                .and_then(Value::as_str)
-                                .is_some_and(|source_item_id| source_item_id == item.item_id)
-                            && stored.runtime.paused_item_ids.contains(&item.item_id)
-                    });
-                if !exact_subset_identity {
+                if is_already_started_nisar_v2_subset_task(&stored, task_id) {
+                    drop(store);
+                    runtime
+                        .scheduler
+                        .as_ref()
+                        .ok_or(ApplicationServiceError::BusinessRuntimeUnavailable)?
+                        .wake();
+                    return Self::snapshot_from_runtime(runtime);
+                }
+                if !is_newly_confirmed_paused_nisar_v2_subset_task(&stored, task_id) {
                     return Err(ApplicationServiceError::InvalidRequest {
                         reason: "task is not the exact newly confirmed NISAR subset task"
                             .to_owned(),
@@ -2151,22 +2272,7 @@ impl ApplicationService {
                     ),
                     occurred_at,
                 })?;
-                let non_paused_item_count = started.runtime.queued_item_ids.len()
-                    + started.runtime.active_item_ids.len()
-                    + started.runtime.completed_item_ids.len()
-                    + started.runtime.failed_item_ids.len()
-                    + started.runtime.skipped_item_ids.len()
-                    + started.runtime.cancelled_item_ids.len();
-                if started.snapshot.task_id != task_id
-                    || started.runtime.task_id != task_id
-                    || started.runtime.task_paused
-                    || !started.runtime.paused_item_ids.is_empty()
-                    || non_paused_item_count != started.snapshot.candidates.len()
-                    || !matches!(
-                        started.runtime.status,
-                        TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
-                    )
-                {
+                if !is_already_started_nisar_v2_subset_task(&started, task_id) {
                     return Err(ApplicationServiceError::NisarSubsetV2StorePersistenceFailed);
                 }
             }
@@ -2259,7 +2365,15 @@ impl ApplicationService {
         }
         validate_source_projection_v2(&source_item)?;
         validate_v2_frequency_presence(&source_item, &selected_frequency)?;
+        let requested_frequencies =
+            parse_v2_frequency_set(selected_frequency.clone(), &request.selected_frequencies)?;
         let intent = if source_item.provider_id == BHOONIDHI_PROVIDER_ID {
+            if requested_frequencies
+                .iter()
+                .any(|freq| *freq != NisarSubsetFrequency::A)
+            {
+                return Err(ApplicationServiceError::NisarSubsetV2UnsupportedFrequency);
+            }
             prepare_bhoonidhi_ssar_subset_intent_v2(
                 &source_item,
                 request.subset_draft_geometry.clone(),
@@ -2272,6 +2386,7 @@ impl ApplicationService {
                 AsfNisarSubsetPreparedIntentDraftV2 {
                     requested_geometry: request.subset_draft_geometry.clone(),
                     selected_frequency,
+                    selected_frequencies: requested_frequencies,
                     selected_polarizations: request.selected_polarizations.clone(),
                 },
             )
@@ -2513,6 +2628,7 @@ fn build_nisar_append_task_items_v2(
                         .canonical_geojson
                         .clone(),
                     selected_frequency: authority.intent.selected_frequency.clone(),
+                    selected_frequencies: authority.intent.selected_frequencies.clone(),
                     selected_polarizations: authority.intent.selected_polarizations.clone(),
                 },
             )
@@ -2520,6 +2636,7 @@ fn build_nisar_append_task_items_v2(
         };
         if intent.requested_geometry != authority.intent.requested_geometry
             || intent.selected_frequency != authority.intent.selected_frequency
+            || intent.selected_frequencies != authority.intent.selected_frequencies
             || intent.selected_polarizations != authority.intent.selected_polarizations
         {
             return Err(ApplicationServiceError::NisarSubsetV2PreparedIntentIdentityMismatch);
@@ -2610,7 +2727,7 @@ fn bhoonidhi_ssar_validation_context_v2(
         return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
     }
 
-    NisarSsarRslcValidationContext::from_frozen_bhoonidhi_deferred_size(
+    let context = NisarSsarRslcValidationContext::from_frozen_bhoonidhi_deferred_size(
         provider_product_id.to_owned(),
         file_name.to_owned(),
         bhoonidhi_ssar_property_text(item, "SoftwareVersion")
@@ -2621,18 +2738,40 @@ fn bhoonidhi_ssar_validation_context_v2(
             .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?,
         provider_partial,
     )
-    .map_err(|_| ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)
+    .map_err(|_| ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    if metadata_text(item, "crid").is_some_and(|crid| crid != context.crid()) {
+        return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
+    }
+    Ok(context)
+}
+
+fn bhoonidhi_ssar_product_specification_version(
+    item: &SnapshotItem,
+    context: &NisarSsarRslcValidationContext,
+) -> Result<String, ApplicationServiceError> {
+    if let Some(spec) = metadata_text(item, "product_specification_version")
+        .or_else(|| bhoonidhi_ssar_property_text(item, "product_specification_version"))
+        .or_else(|| bhoonidhi_ssar_property_text(item, "productSpecificationVersion"))
+    {
+        if !is_valid_nisar_product_specification_version(spec) {
+            return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
+        }
+        return Ok(spec.to_owned());
+    }
+    Ok(context.product_version().to_owned())
 }
 
 pub(crate) fn validate_bhoonidhi_ssar_frozen_item(
     item: &SnapshotItem,
 ) -> Result<(), ApplicationServiceError> {
-    bhoonidhi_ssar_validation_context_v2(item).map(|_| ())
+    let context = bhoonidhi_ssar_validation_context_v2(item)?;
+    bhoonidhi_ssar_product_specification_version(item, &context).map(|_| ())
 }
 
 fn bhoonidhi_ssar_source_capability_v2(
     item: &SnapshotItem,
     context: &NisarSsarRslcValidationContext,
+    product_specification_version: &str,
 ) -> Result<NisarSubsetSourceCapabilityV2, ApplicationServiceError> {
     let asset = item
         .asset_access
@@ -2657,7 +2796,7 @@ fn bhoonidhi_ssar_source_capability_v2(
     let bytes = serde_json::to_vec(&Evidence {
         provider_product_key: &asset.reference.provider_product_key,
         stable_asset_key: &asset.reference.stable_asset_key,
-        product_version: context.product_version(),
+        product_version: product_specification_version,
         frequency: "A",
         frequencies: &frequencies,
     })
@@ -2678,6 +2817,8 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
         return Err(ApplicationServiceError::NisarSubsetV2UnsupportedFrequency);
     }
     let context = bhoonidhi_ssar_validation_context_v2(item)?;
+    let product_specification_version =
+        bhoonidhi_ssar_product_specification_version(item, &context)?;
     let asset = item
         .asset_access
         .as_ref()
@@ -2687,6 +2828,8 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
         .as_ref()
         .cloned()
         .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let source_capability =
+        bhoonidhi_ssar_source_capability_v2(item, &context, &product_specification_version)?;
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: item.provider_id.clone(),
@@ -2694,8 +2837,8 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
             collection_profile_id: BHOONIDHI_PROFILE_ID.to_owned(),
             provider_product_id: asset.reference.provider_product_id.clone(),
             provider_product_key: asset.reference.provider_product_key.clone(),
-            product_specification_version: context.product_version().to_owned(),
-            crid: BHOONIDHI_SSAR_CRID.to_owned(),
+            product_specification_version,
+            crid: context.crid().to_owned(),
             quality_status: NisarSubsetQualityStatusV2::Provisional,
         },
         source_asset_identity: NisarSubsetSourceAssetIdentityV2 {
@@ -2707,10 +2850,11 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
                 .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?,
             checksum: projected_source_checksum(asset),
         },
-        source_capability: bhoonidhi_ssar_source_capability_v2(item, &context)?,
+        source_capability,
         source_footprint,
         requested_geometry,
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations,
     })
     .map_err(map_v2_core_error)
@@ -2817,6 +2961,39 @@ fn parse_v2_frequency(value: &str) -> Result<NisarSubsetFrequency, ApplicationSe
     }
 }
 
+/// Parse the multi-select frequency set: `A`/`B` codes (and their
+/// `frequencyA`/`frequencyB` aliases), deduped in order, skipping invalid
+/// entries; falls back to the single primary frequency when empty so older
+/// single-frequency callers keep working. Dual-frequency (A+B) writes both
+/// groups into the single `*_SUBSET.h5`.
+fn parse_v2_frequency_set(
+    primary: NisarSubsetFrequency,
+    requested: &[String],
+) -> Result<Vec<NisarSubsetFrequency>, ApplicationServiceError> {
+    let mut frequencies: Vec<NisarSubsetFrequency> = Vec::new();
+    for raw in requested {
+        let normalized = raw.trim();
+        let code = if normalized.eq_ignore_ascii_case("A")
+            || normalized.eq_ignore_ascii_case("frequencyA")
+        {
+            NisarSubsetFrequency::A
+        } else if normalized.eq_ignore_ascii_case("B")
+            || normalized.eq_ignore_ascii_case("frequencyB")
+        {
+            NisarSubsetFrequency::B
+        } else {
+            continue;
+        };
+        if !frequencies.contains(&code) {
+            frequencies.push(code);
+        }
+    }
+    if frequencies.is_empty() {
+        frequencies.push(primary);
+    }
+    Ok(frequencies)
+}
+
 fn frequency_name_v2(value: &NisarSubsetFrequency) -> &'static str {
     match value {
         NisarSubsetFrequency::A => "A",
@@ -2824,7 +3001,7 @@ fn frequency_name_v2(value: &NisarSubsetFrequency) -> &'static str {
     }
 }
 
-fn validate_v2_draft_geometry(
+pub(crate) fn validate_v2_draft_geometry(
     geometry: &serde_json::Map<String, Value>,
 ) -> Result<(), ApplicationServiceError> {
     canonicalize_nisar_subset_geojson_v2(geometry, NisarSubsetGeometryRoleV2::Requested)
@@ -2832,27 +3009,49 @@ fn validate_v2_draft_geometry(
         .map_err(map_v2_core_error)
 }
 
-fn validate_source_projection_v2(
+pub(crate) fn validate_source_projection_v2(
     item: &insar_core::SnapshotItem,
 ) -> Result<(), ApplicationServiceError> {
     if item.provider_id == BHOONIDHI_PROVIDER_ID {
         bhoonidhi_ssar_validation_context_v2(item)?;
         return Ok(());
     }
-    validate_source_projection(item)
-        .map_err(|_| ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let text = |key: &str| item.metadata.get(key).and_then(Value::as_str);
     let asset = item
         .asset_access
         .as_ref()
         .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
-    if item.metadata.get("quality_status").and_then(Value::as_str) != Some("Provisional")
-        || asset.reference.provider_id != item.provider_id
-        || asset.reference.provider_product_key != item.item_id
-        || asset
-            .file_name
-            .as_deref()
-            .is_none_or(|value| !value.to_ascii_lowercase().ends_with(".h5"))
-    {
+    let crid = text("crid").ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let resolved = NisarRslcProductSpecificationProfileRegistry
+        .resolve_v2_release(
+            crid,
+            text("product_specification_version"),
+            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        )
+        .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let file_name = asset
+        .file_name
+        .as_deref()
+        .filter(|value| value.to_ascii_lowercase().ends_with(".h5"))
+        .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let common_matches = item.provider_id == NISAR_PROVIDER_ID
+        && text("processing_level") == Some(NISAR_REQUIRED_PRODUCT_TYPE)
+        && text("production_configuration") == Some("PR")
+        && asset.reference.provider_id == item.provider_id
+        && asset.reference.provider_product_key == item.item_id
+        && nisar_granule_crid_matches(file_name, &resolved.crid)
+        && nisar_granule_crid_matches(&item.display_name, &resolved.crid);
+    let provisional = text("logical_dataset") == Some(NISAR_LOGICAL_DATASET)
+        && text("collection_profile_id") == Some(NISAR_PROFILE_ID)
+        && text("quality_status") == Some(NISAR_QUALITY_STATUS)
+        && resolved.crid != NISAR_P05036_CRID
+        && asset.reference.collection_id == NISAR_NATIVE_COLLECTION_ID;
+    let validated = text("logical_dataset") == Some(NISAR_VALIDATED_LOGICAL_DATASET)
+        && text("collection_profile_id") == Some(NISAR_VALIDATED_PROFILE_ID)
+        && text("quality_status") == Some(NISAR_VALIDATED_QUALITY_STATUS)
+        && resolved.crid != NISAR_P05023_CRID
+        && asset.reference.collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID;
+    if !common_matches || (!provisional && !validated) {
         return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
     }
     Ok(())
@@ -2962,17 +3161,115 @@ fn validate_source_projection(
     item: &insar_core::SnapshotItem,
 ) -> Result<(), ApplicationServiceError> {
     let text = |key: &str| item.metadata.get(key).and_then(Value::as_str);
+    let resolved = text("crid").and_then(|crid| {
+        NisarRslcProductSpecificationProfileRegistry.resolve_v2_release(
+            crid,
+            text("product_specification_version"),
+            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        )
+    });
     if item.provider_id != NISAR_PROVIDER_ID
         || item.metadata.get("logical_dataset").and_then(Value::as_str)
             != Some(NISAR_LOGICAL_DATASET)
         || text("processing_level") != Some(NISAR_REQUIRED_PRODUCT_TYPE)
         || text("production_configuration") != Some("PR")
-        || text("crid") != Some(NISAR_P05023_CRID)
-        || text("product_specification_version") != Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION)
+        || !resolved.is_some_and(|profile| {
+            profile.crid != NISAR_P05036_CRID
+                && nisar_granule_crid_matches(&item.display_name, &profile.crid)
+        })
     {
         return Err(ApplicationServiceError::NisarSubsetSourceInvalid);
     }
     Ok(())
+}
+
+fn nisar_subset_non_paused_item_count(runtime: &TaskRuntimeSnapshot) -> usize {
+    runtime.queued_item_ids.len()
+        + runtime.active_item_ids.len()
+        + runtime.completed_item_ids.len()
+        + runtime.failed_item_ids.len()
+        + runtime.skipped_item_ids.len()
+        + runtime.cancelled_item_ids.len()
+}
+
+fn nisar_subset_candidate_matches_replay(existing: &SnapshotItem, expected: &SnapshotItem) -> bool {
+    if existing
+        .metadata
+        .contains_key(NISAR_SUBSET_PLAN_V2_ENVELOPE_METADATA_KEY)
+        && validate_nisar_subset_plan_v2_metadata(&existing.metadata).is_err()
+    {
+        return false;
+    }
+    let mut existing_normalized = existing.clone();
+    existing_normalized
+        .metadata
+        .remove(NISAR_SUBSET_PLAN_V2_ENVELOPE_METADATA_KEY);
+    if let (Some(existing_access), Some(expected_access)) = (
+        existing_normalized.asset_access.as_mut(),
+        expected.asset_access.as_ref(),
+    ) {
+        if expected_access.expected_size_bytes.is_none()
+            && existing_access
+                .expected_size_bytes
+                .is_some_and(|size| size > 0)
+        {
+            existing_access.expected_size_bytes = None;
+        }
+    }
+    existing_normalized == *expected
+}
+
+fn nisar_subset_candidates_match_replay(
+    existing: &[SnapshotItem],
+    expected: &[SnapshotItem],
+) -> bool {
+    existing.len() == expected.len()
+        && existing
+            .iter()
+            .zip(expected.iter())
+            .all(|(existing_item, expected_item)| {
+                nisar_subset_candidate_matches_replay(existing_item, expected_item)
+            })
+}
+
+fn is_exact_nisar_v2_subset_task(stored: &StoredTask, task_id: &str) -> bool {
+    stored.snapshot.task_id == task_id
+        && stored.runtime.task_id == task_id
+        && !stored.snapshot.candidates.is_empty()
+        && stored.snapshot.candidates.iter().all(|item| {
+            item.metadata.get("delivery_kind").and_then(Value::as_str)
+                == Some("remote_derived_subset_v2")
+                && item
+                    .metadata
+                    .get("source_item_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|source_item_id| source_item_id == item.item_id)
+        })
+}
+
+fn is_newly_confirmed_paused_nisar_v2_subset_task(stored: &StoredTask, task_id: &str) -> bool {
+    is_exact_nisar_v2_subset_task(stored, task_id)
+        && stored.runtime.status == TaskLifecycleStatus::Paused
+        && stored.runtime.task_paused
+        && stored.runtime.queued_item_ids.is_empty()
+        && stored.runtime.active_item_ids.is_empty()
+        && stored.runtime.paused_item_ids.len() == stored.snapshot.candidates.len()
+        && stored
+            .snapshot
+            .candidates
+            .iter()
+            .all(|item| stored.runtime.paused_item_ids.contains(&item.item_id))
+}
+
+fn is_already_started_nisar_v2_subset_task(stored: &StoredTask, task_id: &str) -> bool {
+    is_exact_nisar_v2_subset_task(stored, task_id)
+        && matches!(
+            stored.runtime.status,
+            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+        )
+        && !stored.runtime.task_paused
+        && stored.runtime.paused_item_ids.is_empty()
+        && nisar_subset_non_paused_item_count(&stored.runtime) == stored.snapshot.candidates.len()
 }
 
 #[cfg(test)]

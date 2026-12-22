@@ -5,29 +5,16 @@ import {
   EyeOff,
   Layers,
   LocateFixed,
+  MapPinned,
   Pin,
   PinOff,
   Trash2,
   X,
 } from "lucide-react";
-import {
-  CircleMarker,
-  ImageOverlay,
-  Pane,
-  Polygon,
-  Polyline,
-  TileLayer,
-  Tooltip,
-  useMap,
-} from "@/components/map/leafletBindings";
 import type { Bbox } from "@/lib/bridge";
-import type { MapLayerGroup } from "@/lib/mapLayerStore";
-import { useI18n } from "@/i18n";
+import { getCurrentLocale, translate, useI18n } from "@/i18n";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import { cn } from "@/lib/utils";
-import {
-  GEO_VECTOR_OVERLAY_STYLES,
-  convertGeoJsonToLeafletPrimitives,
-} from "@/lib/geoVectorClient";
 import {
   getGeeLayerStoreSnapshot,
   removeGeeMapLayer,
@@ -48,349 +35,9 @@ export interface MapSwipeLayerSpec {
   opacity?: number;
 }
 
-function useGeeLayerStore() {
-  return useSyncExternalStore(
-    subscribeGeeLayerStore,
-    getGeeLayerStoreSnapshot,
-    getGeeLayerStoreSnapshot
-  );
-}
-
-function previewDigest(raw?: string | null): string {
-  if (!raw) return "0";
-  let hash = 2166136261;
-  const step = Math.max(1, Math.floor(raw.length / 64));
-  for (let i = 0; i < raw.length; i += step) {
-    hash ^= raw.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `${raw.length}:${(hash >>> 0).toString(36)}`;
-}
-
-function renderLeafletRasterLayer(
-  layer: Pick<GeeMapLayerItem, "id" | "tileUrlTemplate" | "previewDataUrl"> & {
-    bbox: Bbox | [number, number, number, number];
-    opacity?: number;
-  },
-  paneName: string,
-  zIndex: number,
-) {
-  const [west, south, east, north] = Array.isArray(layer.bbox)
-    ? layer.bbox
-    : [layer.bbox.west, layer.bbox.south, layer.bbox.east, layer.bbox.north];
-  const bounds: [[number, number], [number, number]] = [
-    [south, west],
-    [north, east],
-  ];
-  const opacity = layer.opacity ?? 0.92;
-  if (layer.tileUrlTemplate) {
-    return (
-      <TileLayer
-        key={`${paneName}:tile:${layer.id}:${layer.tileUrlTemplate}`}
-        pane={paneName}
-        url={layer.tileUrlTemplate}
-        opacity={opacity}
-        zIndex={zIndex}
-        bounds={bounds}
-        maxZoom={21}
-      />
-    );
-  }
-  if (layer.previewDataUrl) {
-    return (
-      <ImageOverlay
-        key={`${paneName}:img:${layer.id}:${previewDigest(layer.previewDataUrl)}`}
-        pane={paneName}
-        url={layer.previewDataUrl}
-        bounds={bounds}
-        opacity={opacity}
-        zIndex={zIndex}
-        interactive={false}
-      />
-    );
-  }
-  return null;
-}
-
-export function GeeMapViewportAndSwipeSync({
-  swipeEnabled,
-  positionPct,
-  zoomTarget,
-  layerSignature = "",
-}: {
-  swipeEnabled: boolean;
-  positionPct: number;
-  zoomTarget: { bbox: [number, number, number, number]; nonce: number } | null;
-  layerSignature?: string;
-}) {
-  const map = useMap();
-  const lastNonceRef = useRef<number>(0);
-
-  useEffect(() => {
-    if (!map || !zoomTarget || zoomTarget.nonce === lastNonceRef.current) return;
-    lastNonceRef.current = zoomTarget.nonce;
-    const [west, south, east, north] = zoomTarget.bbox;
-    if (
-      Number.isFinite(west) &&
-      Number.isFinite(south) &&
-      Number.isFinite(east) &&
-      Number.isFinite(north) &&
-      east > west &&
-      north > south
-    ) {
-      try {
-        map.fitBounds(
-          [
-            [south, west],
-            [north, east],
-          ],
-          { padding: [28, 28], maxZoom: 14 }
-        );
-      } catch {
-        // Ignore fitBounds errors in synthetic headless test mocks
-      }
-    }
-  }, [map, zoomTarget]);
-
-  const applySwipeClip = useCallback(() => {
-    if (!map || typeof map.getPane !== "function") return;
-    const leftPane = map.getPane("gee-swipe-left-pane");
-    const rightPane = map.getPane("gee-swipe-right-pane");
-    if (!leftPane || !rightPane) return;
-    if (!swipeEnabled) {
-      leftPane.style.clip = "";
-      rightPane.style.clip = "";
-      leftPane.style.clipPath = "";
-      rightPane.style.clipPath = "";
-      return;
-    }
-    try {
-      const size = map.getSize();
-      const splitContainerX = Math.round((size.x * positionPct) / 100);
-      const nw = map.containerPointToLayerPoint([0, 0]);
-      const se = map.containerPointToLayerPoint([size.x, size.y]);
-      const splitPt = map.containerPointToLayerPoint([splitContainerX, 0]);
-      leftPane.style.clipPath = "";
-      rightPane.style.clipPath = "";
-      leftPane.style.clip = `rect(${nw.y}px, ${splitPt.x}px, ${se.y}px, ${nw.x}px)`;
-      rightPane.style.clip = `rect(${nw.y}px, ${se.x}px, ${se.y}px, ${splitPt.x}px)`;
-    } catch {
-      // Fallback CSS clipPath in DOM-only unit environments
-      leftPane.style.clip = "";
-      rightPane.style.clip = "";
-      leftPane.style.clipPath = `inset(0 ${100 - positionPct}% 0 0)`;
-      rightPane.style.clipPath = `inset(0 0 0 ${positionPct}%)`;
-    }
-  }, [map, swipeEnabled, positionPct]);
-
-  useEffect(() => {
-    applySwipeClip();
-    const raf =
-      typeof requestAnimationFrame === "function"
-        ? requestAnimationFrame(() => applySwipeClip())
-        : 0;
-    if (!map || typeof map.on !== "function") {
-      return () => {
-        if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
-      };
-    }
-    map.on("move zoom resize", applySwipeClip);
-    return () => {
-      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
-      if (typeof map.off === "function") {
-        map.off("move zoom resize", applySwipeClip);
-      }
-      if (typeof map.getPane === "function") {
-        const leftPane = map.getPane("gee-swipe-left-pane");
-        const rightPane = map.getPane("gee-swipe-right-pane");
-        if (leftPane) {
-          leftPane.style.clip = "";
-          leftPane.style.clipPath = "";
-        }
-        if (rightPane) {
-          rightPane.style.clip = "";
-          rightPane.style.clipPath = "";
-        }
-      }
-    };
-  }, [map, applySwipeClip, layerSignature]);
-
-  return null;
-}
-
-/**
- * Rendered inside `<MapContainer>` in `WorkbenchMap.tsx`.
- * Supports both GEE Layer Store layers and controlled multi-temporal swipe layers.
- * `storeBridge` carries the unified layer store's per-layer visibility / opacity /
- * z-order and group-hide flags, and disables GEE rendering entirely inside
- * isolated Agent workspaces (strict Manual vs Agent data isolation).
- */
-export function GeeMapLeafletOverlays({
-  swipeLeftLayer = null,
-  swipeRightLayer = null,
-  swipePosition = 50,
-  storeBridge,
-}: {
-  swipeLeftLayer?: MapSwipeLayerSpec | null;
-  swipeRightLayer?: MapSwipeLayerSpec | null;
-  swipePosition?: number;
-  storeBridge?: {
-    enabled: boolean;
-    layers: Record<string, { visible: boolean; opacity: number; zIndex: number | null; group?: MapLayerGroup }>;
-    groupHidden: { overlay: boolean; vector: boolean };
-  };
-} = {}) {
-  const { layers, swipe, zoomTarget } = useGeeLayerStore();
-
-  const bridge = storeBridge ?? {
-    enabled: true,
-    layers: {},
-    groupHidden: { overlay: false, vector: false },
-  };
-  if (!bridge.enabled) return null;
-
-  const bridgeFor = (layer: { id: string }) =>
-    bridge.layers[layer.id] ?? null;
-
-  const hasControlledPair = Boolean(
-    swipeLeftLayer &&
-    swipeRightLayer &&
-    swipeLeftLayer.id !== swipeRightLayer.id
-  );
-  const storeLeft = swipe.enabled
-    ? layers.find((l) => l.id === swipe.leftLayerId && l.visible && (bridgeFor(l)?.visible ?? true)) ?? null
-    : null;
-  const storeRight = swipe.enabled
-    ? layers.find((l) => l.id === swipe.rightLayerId && l.visible && (bridgeFor(l)?.visible ?? true)) ?? null
-    : null;
-  const leftLayer = hasControlledPair ? swipeLeftLayer : storeLeft;
-  const rightLayer = hasControlledPair ? swipeRightLayer : storeRight;
-  const activeSwipePair = Boolean(leftLayer && rightLayer && leftLayer.id !== rightLayer.id);
-  const positionPct = hasControlledPair
-    ? Math.min(98, Math.max(2, swipePosition))
-    : swipe.positionPct;
-
-  const groupHiddenFor = (layer: { id: string }) => {
-    const override = bridgeFor(layer);
-    if (override && override.visible === false) return true;
-    if (override?.group && bridge.groupHidden[override.group]) return true;
-    return false;
-  };
-
-  // Render bottom-to-top (oldest lower, newest higher), honoring store z-order
-  const renderOrder = (list: typeof layers) =>
-    [...list]
-      .map((layer) => ({
-        layer,
-        z: bridgeFor(layer)?.zIndex ?? 0,
-      }))
-      .sort((a, b) => a.z - b.z)
-      .map((entry) => entry.layer);
-
-  const regularLayers = renderOrder(layers)
-    .filter(
-      (layer) =>
-        layer.visible &&
-        (bridgeFor(layer)?.visible ?? true) &&
-        !groupHiddenFor(layer) &&
-        Boolean(layer.tileUrlTemplate || layer.previewDataUrl) &&
-        (!activeSwipePair || (layer.id !== leftLayer?.id && layer.id !== rightLayer?.id))
-    );
-
-  const vectorLayers = renderOrder(layers)
-    .filter((layer) =>
-      layer.visible &&
-      (bridgeFor(layer)?.visible ?? true) &&
-      !groupHiddenFor(layer) &&
-      Boolean(layer.vectorGeoJson)
-    );
-
-  return (
-    <>
-      <GeeMapViewportAndSwipeSync
-        swipeEnabled={activeSwipePair}
-        positionPct={positionPct}
-        zoomTarget={zoomTarget}
-        layerSignature={`${leftLayer?.id ?? ""}:${leftLayer?.tileUrlTemplate ?? ""}:${previewDigest(leftLayer?.previewDataUrl)}|${rightLayer?.id ?? ""}:${rightLayer?.tileUrlTemplate ?? ""}:${previewDigest(rightLayer?.previewDataUrl)}`}
-      />
-      {regularLayers.length > 0 && (
-        <Pane name="gee-stack-pane" style={{ zIndex: 625, pointerEvents: "none" }}>
-          {regularLayers.map((layer, idx) =>
-            renderLeafletRasterLayer(layer, "gee-stack-pane", 625 + idx)
-          )}
-        </Pane>
-      )}
-      {vectorLayers.length > 0 && (
-        <Pane name="geo-vector-overlay-pane" style={{ zIndex: 627 }}>
-          {vectorLayers.map((layer) => {
-            const prims = convertGeoJsonToLeafletPrimitives(layer.vectorGeoJson, layer.id);
-            const opacity = layer.opacity ?? 0.95;
-            return (
-              <React.Fragment key={`gv-layer:${layer.id}`}>
-                {prims.polygons.map((poly) => (
-                  <Polygon
-                    key={poly.key}
-                    pane="geo-vector-overlay-pane"
-                    positions={poly.positions}
-                    pathOptions={{
-                      color: GEO_VECTOR_OVERLAY_STYLES.polygonExteriorStroke,
-                      weight: 2,
-                      opacity,
-                      fill: false,
-                      fillOpacity: 0,
-                    }}
-                  >
-                    <Tooltip sticky>{poly.tooltipText}</Tooltip>
-                  </Polygon>
-                ))}
-                {prims.lines.map((line) => (
-                  <Polyline
-                    key={line.key}
-                    pane="geo-vector-overlay-pane"
-                    positions={line.positions}
-                    pathOptions={{
-                      color: GEO_VECTOR_OVERLAY_STYLES.lineStroke,
-                      weight: 2.5,
-                      opacity,
-                    }}
-                  >
-                    <Tooltip sticky>{line.tooltipText}</Tooltip>
-                  </Polyline>
-                ))}
-                {prims.points.map((pt) => (
-                  <CircleMarker
-                    key={pt.key}
-                    pane="geo-vector-overlay-pane"
-                    center={pt.center}
-                    radius={5}
-                    pathOptions={{
-                      color: GEO_VECTOR_OVERLAY_STYLES.pointStroke,
-                      weight: 2,
-                      opacity,
-                      fill: false,
-                      fillOpacity: 0,
-                    }}
-                  >
-                    <Tooltip sticky>{pt.tooltipText}</Tooltip>
-                  </CircleMarker>
-                ))}
-              </React.Fragment>
-            );
-          })}
-        </Pane>
-      )}
-      {activeSwipePair && leftLayer && (
-        <Pane name="gee-swipe-left-pane" style={{ zIndex: 628, pointerEvents: "none" }}>
-          {renderLeafletRasterLayer(leftLayer, "gee-swipe-left-pane", 628)}
-        </Pane>
-      )}
-      {activeSwipePair && rightLayer && (
-        <Pane name="gee-swipe-right-pane" style={{ zIndex: 629, pointerEvents: "none" }}>
-          {renderLeafletRasterLayer(rightLayer, "gee-swipe-right-pane", 629)}
-        </Pane>
-      )}
-    </>
-  );
+function useGeeLayerStore(workspaceId: MapWorkspaceId = "manual") {
+  const getSnap = useCallback(() => getGeeLayerStoreSnapshot(workspaceId), [workspaceId]);
+  return useSyncExternalStore(subscribeGeeLayerStore, getSnap, getSnap);
 }
 
 /**
@@ -399,7 +46,8 @@ export function GeeMapLeafletOverlays({
  */
 export function formatCleanSwipeLayerTitle(
   rawTitle: string,
-  acquisitionDate?: string | null
+  acquisitionDate?: string | null,
+  fallbackLabel?: string,
 ): string {
   let cleaned = (rawTitle ?? "").trim();
   if (!cleaned) {
@@ -418,7 +66,7 @@ export function formatCleanSwipeLayerTitle(
             ? "NISAR"
             : lowerRaw.includes("copernicus")
               ? "Sentinel"
-              : "遥感图层";
+              : fallbackLabel ?? translate(getCurrentLocale(), "mapWorkbench.gee.fallbackLayerTitle");
 
   if (cleaned.includes("::ITEM::")) {
     cleaned = cleaned.split("::ITEM::").pop()?.trim() ?? cleaned;
@@ -483,20 +131,24 @@ export function formatCleanSwipeLayerTitle(
  * Provides the Multi-Layer Stack Manager + Interactive Split-Screen Swipe Divider.
  */
 export function GeeLayerStackHud({
+  workspaceId = "manual",
   swipeLeftLayer = null,
   swipeRightLayer = null,
   swipePosition = 50,
   onSwipePositionChange,
   onClearSwipe,
+  onSetLayerAsAoi,
 }: {
+  workspaceId?: MapWorkspaceId;
   swipeLeftLayer?: MapSwipeLayerSpec | null;
   swipeRightLayer?: MapSwipeLayerSpec | null;
   swipePosition?: number;
   onSwipePositionChange?: (position: number) => void;
   onClearSwipe?: () => void;
+  onSetLayerAsAoi?: (layer: GeeMapLayerItem) => void;
 } = {}) {
   const { t } = useI18n();
-  const { layers, swipe } = useGeeLayerStore();
+  const { layers, swipe } = useGeeLayerStore(workspaceId);
   const [panelOpen, setPanelOpen] = useState(true);
   const [hasTopSplitHeader, setHasTopSplitHeader] = useState(false);
   const overlayTrackRef = useRef<HTMLDivElement | null>(null);
@@ -539,10 +191,10 @@ export function GeeLayerStackHud({
       if (hasControlledPair && onSwipePositionChange) {
         onSwipePositionChange(clamped);
       } else {
-        setGeeSwipeState({ positionPct: clamped });
+        setGeeSwipeState({ positionPct: clamped }, workspaceId);
       }
     },
-    [hasControlledPair, onSwipePositionChange],
+    [hasControlledPair, onSwipePositionChange, workspaceId],
   );
 
   const updatePctFromClientX = useCallback(
@@ -566,6 +218,9 @@ export function GeeLayerStackHud({
 
   const swipeableLayers = layers.filter(
     (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
+  );
+  const hasLocalLayers = layers.some(
+    (l) => l.sourceKind === "local_raster" || l.sourceKind === "local_vector"
   );
   const swipeBadgesTopClass =
     hasTopSplitHeader && hasControlledPin && onClearSwipe ? "top-24" : "top-14";
@@ -675,34 +330,34 @@ export function GeeLayerStackHud({
               className="min-w-0 truncate max-w-[160px]"
               title={
                 swipeLeftLayer
-                  ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate)
+                  ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
                   : undefined
               }
             >
-              左(Before):{" "}
+              {t("mapWorkbench.gee.swipeBeforePrefix")}
               {swipeLeftLayer
-                ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate)
-                : "待选右图后开启（点击可取消）"}
+                ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
+                : t("mapWorkbench.gee.swipeWaitRightHint")}
             </span>
             <span className="text-sp-text-muted">|</span>
             <span
               className="min-w-0 truncate max-w-[160px]"
               title={
                 swipeRightLayer
-                  ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate)
+                  ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
                   : undefined
               }
             >
-              右(After):{" "}
+              {t("mapWorkbench.gee.swipeAfterPrefix")}
               {swipeRightLayer
-                ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate)
-                : "待选对比景（再点已选可取消）"}
+                ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
+                : t("mapWorkbench.gee.swipeWaitCompareHint")}
             </span>
             <button
               type="button"
               data-testid="scene-swipe-clear"
               onClick={onClearSwipe}
-              aria-label="退出卷帘对比"
+              aria-label={t("mapWorkbench.gee.exitSwipeAria")}
               className="h-4 w-4 rounded-full inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
             >
               <X className="h-3 w-3" />
@@ -729,7 +384,9 @@ export function GeeLayerStackHud({
               <div className="flex items-center gap-2 text-xs font-semibold text-sp-text">
                 <Layers className="h-3.5 w-3.5 text-sp-accent" />
                 <span>
-                  {t("mapWorkbench.gee.layerStackHeading", { count: layers.length })}
+                  {hasLocalLayers
+                    ? t("mapWorkbench.gee.unifiedLayerStackHeading", { count: layers.length })
+                    : t("mapWorkbench.gee.layerStackHeading", { count: layers.length })}
                 </span>
               </div>
               <div className="flex items-center gap-1">
@@ -738,11 +395,14 @@ export function GeeLayerStackHud({
                     type="button"
                     data-testid="gee-toggle-swipe-btn"
                     onClick={() =>
-                      setGeeSwipeState({
-                        enabled: !swipe.enabled,
-                        leftLayerId: swipe.leftLayerId ?? swipeableLayers[1]?.id ?? null,
-                        rightLayerId: swipe.rightLayerId ?? swipeableLayers[0]?.id ?? null,
-                      })
+                      setGeeSwipeState(
+                        {
+                          enabled: !swipe.enabled,
+                          leftLayerId: swipe.leftLayerId ?? swipeableLayers[1]?.id ?? null,
+                          rightLayerId: swipe.rightLayerId ?? swipeableLayers[0]?.id ?? null,
+                        },
+                        workspaceId
+                      )
                     }
                     className={cn(
                       "h-6 px-2 rounded-full text-[13px] font-semibold border transition-colors cursor-pointer inline-flex items-center gap-1",
@@ -789,7 +449,9 @@ export function GeeLayerStackHud({
                             ? t("mapWorkbench.gee.hideLayerAria", { title: layer.title })
                             : t("mapWorkbench.gee.showLayerAria", { title: layer.title })
                         }
-                        onClick={() => updateGeeMapLayer(layer.id, { visible: !layer.visible })}
+                        onClick={() =>
+                          updateGeeMapLayer(layer.id, { visible: !layer.visible }, workspaceId)
+                        }
                         className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
                       >
                         {layer.visible ? (
@@ -816,7 +478,9 @@ export function GeeLayerStackHud({
                             ? t("mapWorkbench.gee.unpinLayerAria")
                             : t("mapWorkbench.gee.pinLayerAria")
                         }
-                        onClick={() => updateGeeMapLayer(layer.id, { pinned: !layer.pinned })}
+                        onClick={() =>
+                          updateGeeMapLayer(layer.id, { pinned: !layer.pinned }, workspaceId)
+                        }
                         className={cn(
                           "h-5 w-5 rounded-sp-sm inline-flex items-center justify-center hover:bg-sp-hover cursor-pointer shrink-0",
                           layer.pinned ? "text-sp-accent" : "text-sp-text-muted"
@@ -824,11 +488,28 @@ export function GeeLayerStackHud({
                       >
                         {layer.pinned ? <Pin className="h-3 w-3" /> : <PinOff className="h-3 w-3" />}
                       </button>
+                      {onSetLayerAsAoi &&
+                        Array.isArray(layer.bbox) &&
+                        layer.bbox.length === 4 &&
+                        layer.bbox.every((n) => typeof n === "number" && Number.isFinite(n)) &&
+                        layer.bbox[0] < layer.bbox[2] &&
+                        layer.bbox[1] < layer.bbox[3] && (
+                        <button
+                          type="button"
+                          data-testid={`gee-layer-set-aoi-${layer.id}`}
+                          title={t("mapWorkbench.gee.setLayerAsAoiTitle")}
+                          aria-label={t("mapWorkbench.gee.setLayerAsAoiAria", { title: layer.title })}
+                          onClick={() => onSetLayerAsAoi(layer)}
+                          className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-accent hover:bg-sp-hover cursor-pointer shrink-0"
+                        >
+                          <MapPinned className="h-3 w-3" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         title={t("mapWorkbench.gee.zoomToLayerTitle")}
                         aria-label={t("mapWorkbench.gee.zoomToLayerAria", { title: layer.title })}
-                        onClick={() => zoomToGeeBbox(layer.bbox)}
+                        onClick={() => zoomToGeeBbox(layer.bbox, workspaceId)}
                         className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
                       >
                         <LocateFixed className="h-3 w-3" />
@@ -837,7 +518,7 @@ export function GeeLayerStackHud({
                         type="button"
                         title={t("mapWorkbench.gee.removeLayerTitle")}
                         aria-label={t("mapWorkbench.gee.removeLayerAria", { title: layer.title })}
-                        onClick={() => removeGeeMapLayer(layer.id)}
+                        onClick={() => removeGeeMapLayer(layer.id, workspaceId)}
                         className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-danger-text hover:bg-sp-hover cursor-pointer shrink-0"
                       >
                         <Trash2 className="h-3 w-3" />
@@ -854,9 +535,11 @@ export function GeeLayerStackHud({
                         value={Math.round(layer.opacity * 100)}
                         aria-label={t("mapWorkbench.gee.layerOpacityAria", { title: layer.title })}
                         onChange={(e) =>
-                          updateGeeMapLayer(layer.id, {
-                            opacity: Number(e.currentTarget.value) / 100,
-                          })
+                          updateGeeMapLayer(
+                            layer.id,
+                            { opacity: Number(e.currentTarget.value) / 100 },
+                            workspaceId
+                          )
                         }
                         className="flex-1 accent-sp-accent cursor-pointer h-1.5"
                       />
@@ -871,14 +554,17 @@ export function GeeLayerStackHud({
                         <button
                           type="button"
                           onClick={() =>
-                            setGeeSwipeState({
-                              enabled: true,
-                              leftLayerId: layer.id,
-                              rightLayerId:
-                                swipe.rightLayerId && swipe.rightLayerId !== layer.id
-                                  ? swipe.rightLayerId
-                                  : swipeableLayers.find((l) => l.id !== layer.id)?.id ?? null,
-                            })
+                            setGeeSwipeState(
+                              {
+                                enabled: true,
+                                leftLayerId: layer.id,
+                                rightLayerId:
+                                  swipe.rightLayerId && swipe.rightLayerId !== layer.id
+                                    ? swipe.rightLayerId
+                                    : swipeableLayers.find((l) => l.id !== layer.id)?.id ?? null,
+                              },
+                              workspaceId
+                            )
                           }
                           className={cn(
                             "px-2 py-1 rounded-sp-sm text-[13px] border cursor-pointer",
@@ -892,14 +578,17 @@ export function GeeLayerStackHud({
                         <button
                           type="button"
                           onClick={() =>
-                            setGeeSwipeState({
-                              enabled: true,
-                              rightLayerId: layer.id,
-                              leftLayerId:
-                                swipe.leftLayerId && swipe.leftLayerId !== layer.id
-                                  ? swipe.leftLayerId
-                                  : swipeableLayers.find((l) => l.id !== layer.id)?.id ?? null,
-                            })
+                            setGeeSwipeState(
+                              {
+                                enabled: true,
+                                rightLayerId: layer.id,
+                                leftLayerId:
+                                  swipe.leftLayerId && swipe.leftLayerId !== layer.id
+                                    ? swipe.leftLayerId
+                                    : swipeableLayers.find((l) => l.id !== layer.id)?.id ?? null,
+                              },
+                              workspaceId
+                            )
                           }
                           className={cn(
                             "px-2 py-1 rounded-sp-sm text-[13px] border cursor-pointer",

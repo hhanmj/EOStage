@@ -49,17 +49,17 @@ test("Task Center and C1 Task Logic Suite", async (t) => {
   });
 
   await t.test("2. Task action availability derived strictly from TaskLifecycleStatus and outputDir", () => {
-    // queued -> pause, cancel
-    assert.deepEqual(getAvailableTaskActions("queued", false), ["pause", "cancel"]);
-    assert.deepEqual(getAvailableTaskActions("queued", true), ["pause", "cancel", "open_folder"]);
+    // queued -> pause, cancel, details, (open_folder if outputDir exists)
+    assert.deepEqual(getAvailableTaskActions("queued", false), ["pause", "cancel", "details"]);
+    assert.deepEqual(getAvailableTaskActions("queued", true), ["pause", "cancel", "details", "open_folder"]);
 
-    // running -> pause, cancel
-    assert.deepEqual(getAvailableTaskActions("running", false), ["pause", "cancel"]);
-    assert.deepEqual(getAvailableTaskActions("running", true), ["pause", "cancel", "open_folder"]);
+    // running -> pause, cancel, details, (open_folder if outputDir exists)
+    assert.deepEqual(getAvailableTaskActions("running", false), ["pause", "cancel", "details"]);
+    assert.deepEqual(getAvailableTaskActions("running", true), ["pause", "cancel", "details", "open_folder"]);
 
-    // paused -> resume, cancel
-    assert.deepEqual(getAvailableTaskActions("paused", false), ["resume", "cancel"]);
-    assert.deepEqual(getAvailableTaskActions("paused", true), ["resume", "cancel", "open_folder"]);
+    // paused -> resume, cancel, details, (open_folder if outputDir exists)
+    assert.deepEqual(getAvailableTaskActions("paused", false), ["resume", "cancel", "details"]);
+    assert.deepEqual(getAvailableTaskActions("paused", true), ["resume", "cancel", "details", "open_folder"]);
 
     // failed -> retry, retry_fallback, details, (open_folder if outputDir exists)
     assert.deepEqual(

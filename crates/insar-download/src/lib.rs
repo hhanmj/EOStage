@@ -41,10 +41,12 @@ mod local_scan;
 // B15: task-scoped, user-confirmed cleanup of renamed-aside conflict files.
 pub mod conflict_cleanup;
 mod long_path;
+mod nisar_diagnostic_text;
 mod nisar_hdf5_dimension_scales;
 mod nisar_hdf5_validation;
 #[cfg(feature = "nisar-subset-live-acceptance")]
 mod nisar_isce3_oracle;
+pub mod nisar_l2_mosaic;
 #[cfg(feature = "nisar-subset-production")]
 mod nisar_live_admission;
 #[cfg(feature = "nisar-subset-live-acceptance")]
@@ -55,6 +57,7 @@ mod nisar_output_diagnostics_v2;
 mod nisar_plan_authority;
 #[cfg(feature = "nisar-subset-production")]
 mod nisar_planning_v2;
+pub mod nisar_rslc_concat;
 mod nisar_science_root;
 mod nisar_ssar_hdf5_validation;
 mod redirect_policy;
@@ -84,11 +87,13 @@ mod pinned_directory;
 mod process_isolation_tests;
 mod production_worker;
 mod resolver_execution;
+pub mod s1_burst_safe;
 mod safe_promotion;
 #[cfg(test)]
 mod safe_promotion_qualification_tests;
 mod scheduler;
 mod segment_planner;
+mod stream_health;
 #[cfg(test)]
 mod test_suites;
 #[cfg(test)]
@@ -114,23 +119,26 @@ pub use artifact_validation::{
     NISAR_SSAR_RSLC_STRUCTURE_VALIDATOR_ID, NISAR_SSAR_RSLC_STRUCTURE_VALIDATOR_VERSION,
 };
 pub use asset_resolver::{
-    classify_asset_access, evaluate_refresh, run_shadow_isolated, run_shadow_then_legacy,
-    AssetAccessClassification, AssetResolver, AssetResolverRegistry, AuthRefreshBudget,
-    AuthRefreshPermit, BhoonidhiAssetResolver, BhoonidhiDownloadPermit, BhoonidhiDownloadProbe,
-    BhoonidhiDownloadProbeError, BhoonidhiDownloadProbeEvidence, CdseArchiveAssetResolver, Clock,
-    CredentialMaterial, CredentialProvider, CredentialProviderError,
-    EarthSearchSentinel2BandAssetResolver, EarthdataAssetResolver, LandsatM2mAssetResolver,
-    LegacyAdapter, LegacyTransferIntent, LocalFileAssetResolver,
+    acquire_bhoonidhi_execution_permit_with_shutdown, bhoonidhi_rate_limit_cooldown_remaining_secs,
+    classify_asset_access, evaluate_refresh, is_bhoonidhi_execution_permit_held,
+    run_shadow_isolated, run_shadow_then_legacy, set_bhoonidhi_rate_limit_cooldown_listener,
+    try_acquire_bhoonidhi_execution_permit, AssetAccessClassification, AssetResolver,
+    AssetResolverRegistry, AuthRefreshBudget, AuthRefreshPermit, BhoonidhiAssetResolver,
+    BhoonidhiDownloadPermit, BhoonidhiDownloadProbe, BhoonidhiDownloadProbeError,
+    BhoonidhiDownloadProbeEvidence, BhoonidhiExecutionPermit, BhoonidhiExecutionStop,
+    CdseArchiveAssetResolver, Clock, CredentialMaterial, CredentialProvider,
+    CredentialProviderError, EarthSearchSentinel2BandAssetResolver, EarthdataAssetResolver,
+    LandsatM2mAssetResolver, LegacyAdapter, LegacyTransferIntent, LocalFileAssetResolver,
     PlanetaryComputerLandsatAssetResolver, PlanetaryComputerReviewedAssetResolver, ProxyPolicy,
-    PublicHttpsAssetResolver, RefreshDecision, RefreshEvaluation, RefreshReason, RemoteValidator,
-    ReqwestBhoonidhiDownloadProbe, ResolveContext, ResolveError, ResolveErrorKind, ResolvedAsset,
-    ResolvedChecksum, ResolvedMethod, ResolverShadowDiagnostics, ResolverShadowInput,
-    ResolverShadowObservation, ResolverShadowObserver, ResolverShadowRuntime, ShadowAccessIntent,
-    ShadowAssetClass, ShadowAuthKind, ShadowCredentialShapeProvider, ShadowDestinationPolicy,
-    ShadowHostClass, ShadowMismatchCode, ShadowNetworkAccess, ShadowOutcome, ShadowPathClass,
-    ShadowProviderClass, ShadowResolveContext, SystemClock, TimeoutPolicy,
-    TransferIntentFingerprint, BHOONIDHI_DOWNLOAD_ASSET_KEY, BHOONIDHI_DOWNLOAD_ORIGIN,
-    BHOONIDHI_DOWNLOAD_PATH, BHOONIDHI_DOWNLOAD_PROBE_CONNECT_TIMEOUT,
+    PublicHttpsAssetResolver, RateLimitCooldownListener, RefreshDecision, RefreshEvaluation,
+    RefreshReason, RemoteValidator, ReqwestBhoonidhiDownloadProbe, ResolveContext, ResolveError,
+    ResolveErrorKind, ResolvedAsset, ResolvedChecksum, ResolvedMethod, ResolverShadowDiagnostics,
+    ResolverShadowInput, ResolverShadowObservation, ResolverShadowObserver, ResolverShadowRuntime,
+    ShadowAccessIntent, ShadowAssetClass, ShadowAuthKind, ShadowCredentialShapeProvider,
+    ShadowDestinationPolicy, ShadowHostClass, ShadowMismatchCode, ShadowNetworkAccess,
+    ShadowOutcome, ShadowPathClass, ShadowProviderClass, ShadowResolveContext, SystemClock,
+    TimeoutPolicy, TransferIntentFingerprint, BHOONIDHI_DOWNLOAD_ASSET_KEY,
+    BHOONIDHI_DOWNLOAD_ORIGIN, BHOONIDHI_DOWNLOAD_PATH, BHOONIDHI_DOWNLOAD_PROBE_CONNECT_TIMEOUT,
     BHOONIDHI_DOWNLOAD_PROBE_MAX_RESPONSE_BYTES, BHOONIDHI_DOWNLOAD_PROBE_RANGE,
     BHOONIDHI_DOWNLOAD_PROBE_TOTAL_TIMEOUT, BHOONIDHI_DOWNLOAD_RESOLVER_ID, BHOONIDHI_DOWNLOAD_URL,
     BHOONIDHI_MAX_CONCURRENT_DOWNLOADS, EARTH_SEARCH_SENTINEL2_L2A_BAND_RESOLVER_ID,
@@ -173,9 +181,11 @@ pub use checksum::{
 };
 pub use credentials::{
     clear_active_legacy_earthengine_entry, delete_desktop_agent_model_key,
-    desktop_agent_model_key_ready, read_active_legacy_earthengine_entry,
+    delete_desktop_web_search_api_key, desktop_agent_model_key_ready,
+    desktop_web_search_api_key_ready, read_active_legacy_earthengine_entry,
     read_local_vault_map_readonly, scrub_local_vault_services, store_desktop_agent_model_key,
-    with_desktop_agent_model_key, AGENT_MODEL_KEYRING_SERVICE,
+    store_desktop_web_search_api_key, with_desktop_agent_model_key,
+    with_desktop_web_search_api_key, AGENT_MODEL_KEYRING_SERVICE, AGENT_WEB_SEARCH_KEYRING_SERVICE,
 };
 pub use credentials::{
     clear_desktop_bhoonidhi, clear_desktop_cdse, clear_desktop_earthdata,
@@ -238,6 +248,8 @@ pub use file_core::{
     part_completed_bytes, part_path, plan_download_target, plan_sar_catalog_target, read_exact_at,
     DownloadFileError, FilePreparation, ResolvedPartContext,
 };
+// The canonical read-only structural probe (local-reuse D3), reused by the
+// application-service download precheck so integrity has one source of truth.
 pub use hdf5_plugin_isolation::{
     establish_hdf5_plugin_isolation, establish_hdf5_process_isolation,
     hdf5_plugin_isolation_established, hdf5_plugin_loading_disabled, hdf5_process_isolation_status,
@@ -246,6 +258,7 @@ pub use hdf5_plugin_isolation::{
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
 #[doc(hidden)]
 pub use hdf5_plugin_isolation::{Hdf5TestLock, Hdf5TestLockGuard, HDF5_TEST_LOCK};
+pub use local_reuse::{probe_existing_file, probe_existing_path, StructuralIntegrity};
 // Used by the live-acceptance local qualification tests in
 // nisar_subset_writer_tests.rs, which offline-nisar-subset-test-support also
 // compiles outside cfg(test); other builds with the feature leave it unused.
@@ -271,10 +284,10 @@ pub use hdf5_range_transfer::{
 };
 pub use http_transfer::{
     AcceptedPollBudget, AcceptedPollBudgetError, AuthRejection, BurstAuthEndpoints,
-    BurstSessionError, EarthdataAuthProbeOutcome, HttpTransfer, RedirectBudget,
-    ResolvedTransferResult, ResolvedTransferSession, ResponseHostClass, TransferAttemptLedger,
-    TransferAuth, TransferOptions, TransferProgress, TransferRequest, TransferRequestError,
-    TransferResult, TransferUpdate, MAX_REDIRECT_HOPS,
+    BurstPrewarmOutcome, BurstSessionError, EarthdataAuthProbeOutcome, HttpTransfer,
+    RedirectBudget, ResolvedTransferResult, ResolvedTransferSession, ResponseHostClass,
+    TransferAttemptLedger, TransferAuth, TransferOptions, TransferProgress, TransferRequest,
+    TransferRequestError, TransferResult, TransferUpdate, MAX_REDIRECT_HOPS,
 };
 #[cfg(feature = "nisar-subset-live-acceptance")]
 #[doc(hidden)]
@@ -303,6 +316,8 @@ pub use nisar_plan_authority::{
     NisarLivePlanSemanticAuthorityV1, NisarSemanticPlanAuthorityError,
     NisarSemanticPlanCanonicalSnapshotV1, NISAR_LIVE_PLAN_SEMANTIC_AUTHORITY_CONTRACT_V1,
 };
+#[cfg(feature = "nisar-subset-production")]
+pub(crate) use nisar_planning_v2::take_last_nisar_v2_planning_diagnostic;
 #[cfg(feature = "nisar-subset-production")]
 pub use nisar_planning_v2::{
     plan_and_freeze_nisar_subset_v2, plan_and_freeze_nisar_subset_v2_with_progress,
@@ -335,7 +350,8 @@ pub use nisar_subset_writer::{
 #[doc(hidden)]
 pub use production_worker::NisarSubsetV2BodyInterruptionHook;
 pub use production_worker::{
-    EarthdataSessionOwner, ProductionDownloadWorker, ProductionWorkerError,
+    nisar_subset_v2_recovery_workspace_root_for, BurstPrewarmStats, EarthdataSessionOwner,
+    ProductionDownloadWorker, ProductionWorkerError,
 };
 pub use resolver_execution::{
     classify_frozen_execution, route_frozen_execution, FrozenExecution, ResolverExecutionError,
@@ -345,14 +361,14 @@ pub use scheduler::{
     DemTaskLimits, DownloadScheduler, DownloadWork, DownloadWorker, LocalScanPhase,
     LocalScanVerdict, NisarExecutionPlanFreezeAuthority, NisarExecutionPlanFreezeError,
     NisarExecutionPlanReadyV2, NisarSourceSizeFreezeError, NisarSourceSizeReadyV2,
-    OrbitRecheckClock, SharedTaskStore, SystemOrbitRecheckClock, WorkerControl,
+    OrbitRecheckClock, SchedulerStopToken, SharedTaskStore, SystemOrbitRecheckClock, WorkerControl,
 };
 pub use segment_planner::{
     accept_ranges_supports_bytes, parse_content_range, parse_entity_tag,
-    partition_half_open_ranges, plan_segments, validate_segment_response, EntityTag,
-    FrozenChecksumAlgorithm, FrozenChecksumEvidence, IdentityConflictReason, LastModified,
-    MalformedEvidenceReason, MaximumSegmentPolicy, ParsedContentRange, RangeCapability,
-    RemoteLength, RestartReason, SegmentLevel, SegmentPartitionError, SegmentPlan,
+    partition_half_open_ranges, plan_segments, validate_probe_response, validate_segment_response,
+    EntityTag, FrozenChecksumAlgorithm, FrozenChecksumEvidence, IdentityConflictReason,
+    LastModified, MalformedEvidenceReason, MaximumSegmentPolicy, ParsedContentRange,
+    RangeCapability, RemoteLength, RestartReason, SegmentLevel, SegmentPartitionError, SegmentPlan,
     SegmentPlanContext, SegmentPlanningDecision, SegmentPlanningInput, SegmentRange,
     SegmentResponseDecision, SegmentResponseEvidence, SegmentResponseStatus, SingleStreamDecision,
     SingleStreamReason, StableObjectIdentity, TerminalResponseReason,

@@ -236,6 +236,7 @@ pub struct ResolverExecutionRuntime {
     credential_provider: Arc<dyn CredentialProvider>,
     clock: Arc<dyn Clock>,
     network_policy: ProviderNetworkPolicy,
+    channel_policies: Option<insar_core::ChannelProxyPolicies>,
     cdse_session: Option<Arc<CdseOAuthSession>>,
     usgs_session: Option<Arc<UsgsM2mSession>>,
     usgs_login_loader: Option<Arc<dyn UsgsDesktopLoginLoader>>,
@@ -244,6 +245,7 @@ pub struct ResolverExecutionRuntime {
     profiles: AsfCollectionProfileRegistry,
     policies: AssetExecutionPolicyRegistry,
     artifact_validators: ArtifactValidatorRegistry,
+    preserve_custom_registry: bool,
 }
 
 /// Loads the saved USGS M2M login material for one bounded transfer-side
@@ -327,9 +329,76 @@ fn durable_recovery_identity(
 }
 
 impl ResolverExecutionRuntime {
+    /// Rebuild provider clients which capture their route at construction.
+    /// Caller-owned sessions retain their credentials; ApplicationService
+    /// replaces the sessions themselves when no worker is running.
+    pub fn refresh_network_policy(
+        &mut self,
+        policy: ProviderNetworkPolicy,
+    ) -> Result<(), ResolveError> {
+        let bhoonidhi_policy = if policy.route() == insar_core::ProxyPolicy::Direct {
+            insar_core::ProviderNetworkPolicy::system()
+        } else {
+            policy
+        };
+        let mut policies = insar_core::ChannelProxyPolicies::uniform(policy);
+        policies.bhoonidhi = bhoonidhi_policy;
+        self.refresh_channel_proxy_policies(policies)?;
+        self.channel_policies = None;
+        Ok(())
+    }
+
+    /// Rebuild provider clients using per-channel resolved proxy policies.
+    pub fn refresh_channel_proxy_policies(
+        &mut self,
+        policies: insar_core::ChannelProxyPolicies,
+    ) -> Result<(), ResolveError> {
+        if !self.preserve_custom_registry {
+            let mut registry =
+                AssetResolverRegistry::with_standard_resolvers_for_channels(policies)?;
+            if let Some(session) = self.usgs_session.as_ref() {
+                registry.register(Arc::new(LandsatM2mAssetResolver::legacy(Arc::clone(
+                    session,
+                ))))?;
+                registry.register(Arc::new(LandsatM2mAssetResolver::new(Arc::clone(session))))?;
+            }
+            if let Some(session) = self.bhoonidhi_session.as_ref() {
+                let provider = Arc::new(
+                    BhoonidhiSessionTokenProvider::new(Arc::clone(session)).with_desktop_login(),
+                );
+                registry.register(Arc::new(BhoonidhiAssetResolver::new(
+                    provider,
+                    Arc::new(ReqwestBhoonidhiDownloadProbe::new()),
+                )))?;
+            }
+            self.resolver_registry = registry;
+        }
+        if let Some(session) = self.cdse_session.as_ref() {
+            let _ = session.refresh_network_policy(policies.cdse);
+        }
+        if let Some(session) = self.usgs_session.as_ref() {
+            let _ = session.refresh_network_policy(policies.usgs_m2m);
+        }
+        if let Some(session) = self.bhoonidhi_session.as_ref() {
+            let _ = session.refresh_network_policy(policies.bhoonidhi);
+            self.bhoonidhi_network_policy = Some(policies.bhoonidhi);
+        }
+        self.network_policy = policies.cdse;
+        self.channel_policies = Some(policies);
+        Ok(())
+    }
+
     /// Add official Landsat delivery without replacing the composed CDSE or
     /// Bhoonidhi authorities. Session installation itself performs no requests.
     pub fn with_usgs_session(mut self, session: Arc<UsgsM2mSession>) -> Result<Self, ResolveError> {
+        self.install_usgs_session(session)?;
+        Ok(self)
+    }
+
+    pub fn install_usgs_session(
+        &mut self,
+        session: Arc<UsgsM2mSession>,
+    ) -> Result<(), ResolveError> {
         if self.usgs_session.is_some() {
             return Err(ResolveError::descriptor_invalid());
         }
@@ -340,7 +409,7 @@ impl ResolverExecutionRuntime {
         self.resolver_registry
             .register(Arc::new(LandsatM2mAssetResolver::new(Arc::clone(&session))))?;
         self.usgs_session = Some(session);
-        Ok(self)
+        Ok(())
     }
 
     /// Test seam: replace the native USGS credential loader so a unit test can
@@ -578,7 +647,7 @@ impl ResolverExecutionRuntime {
         clock: Arc<dyn Clock>,
         network_policy: ProviderNetworkPolicy,
     ) -> Self {
-        Self::with_dependencies_and_sessions(
+        let mut runtime = Self::with_dependencies_and_sessions(
             resolver_registry,
             credential_provider,
             clock,
@@ -586,7 +655,9 @@ impl ResolverExecutionRuntime {
             None,
             None,
             None,
-        )
+        );
+        runtime.preserve_custom_registry = true;
+        runtime
     }
 
     /// Controlled-endpoint composition seam. It retains the caller-owned
@@ -601,7 +672,7 @@ impl ResolverExecutionRuntime {
         bhoonidhi_session: Arc<BhoonidhiSession>,
     ) -> Self {
         let network_policy = bhoonidhi_session.network_policy();
-        Self::with_dependencies_and_sessions(
+        let mut runtime = Self::with_dependencies_and_sessions(
             resolver_registry,
             credential_provider,
             clock,
@@ -609,7 +680,9 @@ impl ResolverExecutionRuntime {
             None,
             None,
             Some(Arc::clone(&bhoonidhi_session)),
-        )
+        );
+        runtime.preserve_custom_registry = true;
+        runtime
     }
 
     fn with_dependencies_and_sessions(
@@ -626,6 +699,7 @@ impl ResolverExecutionRuntime {
             credential_provider,
             clock,
             network_policy,
+            channel_policies: None,
             cdse_session,
             usgs_session,
             usgs_login_loader: None,
@@ -636,6 +710,7 @@ impl ResolverExecutionRuntime {
             profiles: AsfCollectionProfileRegistry,
             policies: AssetExecutionPolicyRegistry,
             artifact_validators: ArtifactValidatorRegistry::standard(),
+            preserve_custom_registry: false,
         }
     }
 
@@ -652,6 +727,7 @@ impl ResolverExecutionRuntime {
             credential_provider,
             clock,
             network_policy: ProviderNetworkPolicy::system(),
+            channel_policies: None,
             cdse_session: None,
             usgs_session: None,
             usgs_login_loader: None,
@@ -660,6 +736,7 @@ impl ResolverExecutionRuntime {
             profiles: AsfCollectionProfileRegistry,
             policies: AssetExecutionPolicyRegistry,
             artifact_validators,
+            preserve_custom_registry: true,
         }
     }
 
@@ -683,6 +760,30 @@ impl ResolverExecutionRuntime {
     #[doc(hidden)]
     pub const fn bhoonidhi_network_policy(&self) -> Option<ProviderNetworkPolicy> {
         self.bhoonidhi_network_policy
+    }
+
+    pub fn proxy_policy_for_auth(
+        &self,
+        auth: crate::AuthRefreshPolicyId,
+    ) -> insar_core::ProxyPolicy {
+        if let Some(policies) = self.channel_policies {
+            return match auth {
+                crate::AuthRefreshPolicyId::EarthdataStandardV1
+                | crate::AuthRefreshPolicyId::EarthdataBurstSessionV1 => policies.earthdata.route(),
+                crate::AuthRefreshPolicyId::CdseOAuthBearerV1 => policies.cdse.route(),
+                crate::AuthRefreshPolicyId::BhoonidhiOAuthBearerV1 => policies.bhoonidhi.route(),
+                crate::AuthRefreshPolicyId::UsgsM2mSignedUrlV1 => policies.usgs_m2m.route(),
+                crate::AuthRefreshPolicyId::PlanetaryComputerSasV1
+                | crate::AuthRefreshPolicyId::PublicAnonymousHttpsV1 => policies.mpc.route(),
+            };
+        }
+        if auth == crate::AuthRefreshPolicyId::BhoonidhiOAuthBearerV1 {
+            self.bhoonidhi_network_policy
+                .unwrap_or(self.network_policy)
+                .route()
+        } else {
+            self.network_policy.route()
+        }
     }
 
     #[doc(hidden)]
@@ -989,17 +1090,7 @@ impl ResolverExecutionRuntime {
             cancelled,
             self.clock.as_ref(),
         )
-        .with_proxy_policy(
-            if eligible.policy.auth_refresh_policy_id
-                == crate::AuthRefreshPolicyId::BhoonidhiOAuthBearerV1
-            {
-                self.bhoonidhi_network_policy
-                    .unwrap_or(self.network_policy)
-                    .route()
-            } else {
-                self.network_policy.route()
-            },
-        );
+        .with_proxy_policy(self.proxy_policy_for_auth(eligible.policy.auth_refresh_policy_id));
         self.resolver_registry
             .resolve_frozen(&eligible.frozen_access, &context)
             .map_err(|error| {
@@ -1035,6 +1126,11 @@ impl ResolverExecutionRuntime {
             .ensure_fresh(self.clock.as_ref())
             .map_err(ResolverExecutionError::Runtime)?;
         Ok(asset)
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    pub(crate) fn bhoonidhi_session(&self) -> Option<Arc<BhoonidhiSession>> {
+        self.bhoonidhi_session.clone()
     }
 
     /// Refresh one rejected Bhoonidhi bearer used by a NISAR exact-Range

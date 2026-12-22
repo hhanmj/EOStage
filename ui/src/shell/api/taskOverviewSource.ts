@@ -43,6 +43,7 @@ export interface TaskOverviewSourceOptions {
 export interface TaskOverviewSource {
   subscribe: (listener: TaskOverviewListener) => () => void;
   refreshNow: () => Promise<void>;
+  refreshFresh: () => Promise<ApplicationTask[]>;
   getLatest: () => ApplicationTask[] | null;
   getLastError: () => unknown;
 }
@@ -58,7 +59,7 @@ export function computeTaskOverviewSignature(
   const detailSig = tasks
     .map(
       (t) =>
-        `${t.task_id}:${t.done_bytes}:${t.total_bytes ?? ""}:${t.network_bytes_received ?? ""}:${t.updated_at ?? ""}:${t.bytes_per_second ?? ""}:${t.speed_formatted ?? ""}:${t.completed_items_count ?? ""}:${t.failed_items_count ?? ""}:${JSON.stringify(t.pause_reason ?? null)}:${JSON.stringify(t.failure ?? null)}:${typeof t.error === "string" ? t.error : t.error?.code ?? ""}`
+        `${t.task_id}:${t.done_bytes}:${t.total_bytes ?? ""}:${t.network_bytes_received ?? ""}:${t.updated_at ?? ""}:${t.bytes_per_second ?? ""}:${t.speed_formatted ?? ""}:${t.completed_items_count ?? ""}:${t.failed_items_count ?? ""}:${JSON.stringify(t.pause_reason ?? null)}:${JSON.stringify(t.failure ?? null)}:${typeof t.error === "string" ? t.error : t.error?.code ?? ""}:${t.card_summary?.stitch_outcome?.mode ?? ""}:${t.card_summary?.stitch_outcome?.status ?? ""}`
     )
     .sort()
     .join("|");
@@ -83,6 +84,7 @@ export function taskSnapshotChanged(
  * 单一任务总览订阅源 (W5-8 P0-1 / R4c-2)
  * - 只要存在至少 1 个订阅者，持续按轮询间隔拉取（窗口可见时默认 1000 ms，窗口隐藏时降频为默认 10000 ms；回到可见立即触发一次 refreshNow 并恢复 1000 ms），绝不空闲停
  * - refreshNow() 立即触发一次拉取，并对并发调用做单飞合并（最多排队 1 次尾随拉取，绝不形成循环）；拉取失败时记录 lastError 供调用方感知
+ * - refreshFresh() 绕过单飞合并直接发起一次新的后端拉取并返回新鲜数据，失败时抛出错误，绝不回退返回旧缓存
  * - 拉取异常保留上一份任务列表，绝不向轮询环外抛出未捕获错误
  * - 最后一个订阅者退订后立即清理全部定时器与可见性监听，容忍 React StrictMode 双挂载/卸载
  */
@@ -100,11 +102,13 @@ export function createTaskOverviewSource(
   const listeners = new Set<TaskOverviewListener>();
   let latest: ApplicationTask[] | null = null;
   let lastError: unknown = null;
+  let fetchSeq = 0;
+  let committedSeq = 0;
   let timerId: unknown = null;
   let activeIntervalMs: number | null = null;
   let unsubscribeVisibility: (() => void) | null = null;
-  let inFlightPromise: Promise<void> | null = null;
-  let trailingRequested = false;
+  let currentCyclePromise: Promise<void> | null = null;
+  let trailingCycleDeferred: { promise: Promise<void>; resolve: () => void } | null = null;
 
   const getDesiredIntervalMs = (): number =>
     visibility.isHidden() ? hiddenPollIntervalMs : pollIntervalMs;
@@ -142,7 +146,9 @@ export function createTaskOverviewSource(
       }
       activeIntervalMs = desiredMs;
       timerId = timers.setInterval(() => {
-        void refreshNow();
+        if (currentCyclePromise === null) {
+          void refreshNow();
+        }
       }, desiredMs);
     }
   };
@@ -157,33 +163,77 @@ export function createTaskOverviewSource(
     }
   };
 
-  const refreshNow = (): Promise<void> => {
-    if (inFlightPromise !== null) {
-      trailingRequested = true;
-      return inFlightPromise;
-    }
-
-    const runCycle = async (): Promise<void> => {
-      try {
-        do {
-          trailingRequested = false;
-          try {
-            const fresh = await fetchTasks();
-            latest = fresh;
-            lastError = null;
-            notifyListeners(fresh);
-          } catch (err) {
-            // 拉取错误保留上一份列表，不向轮询环外抛出，但记录 lastError 供显式刷新调用方感知失败
-            lastError = err ?? new Error(t("shared.taskOverviewSource.refreshFailedError"));
-          }
-        } while (trailingRequested);
-      } finally {
-        inFlightPromise = null;
+  const executeSingleFetch = async (): Promise<void> => {
+    const seq = ++fetchSeq;
+    try {
+      const fresh = await fetchTasks();
+      if (seq >= committedSeq) {
+        committedSeq = seq;
+        latest = fresh;
+        lastError = null;
+        notifyListeners(fresh);
       }
-    };
+    } catch (err) {
+      // 拉取错误保留上一份列表，不向轮询环外抛出，但记录 lastError 供显式刷新调用方感知失败
+      if (seq >= committedSeq) {
+        committedSeq = seq;
+        lastError = err ?? new Error(t("shared.taskOverviewSource.refreshFailedError"));
+      }
+    }
+  };
 
-    inFlightPromise = runCycle();
-    return inFlightPromise;
+  const startCycle = (): Promise<void> => {
+    const cycle = executeSingleFetch().finally(() => {
+      if (trailingCycleDeferred !== null) {
+        const nextDeferred = trailingCycleDeferred;
+        trailingCycleDeferred = null;
+        startCycle().finally(() => {
+          nextDeferred.resolve();
+        });
+      } else {
+        currentCyclePromise = null;
+      }
+    });
+    currentCyclePromise = cycle;
+    return cycle;
+  };
+
+  const refreshNow = (): Promise<void> => {
+    if (currentCyclePromise !== null) {
+      if (trailingCycleDeferred === null) {
+        let resolveTrailing!: () => void;
+        const promise = new Promise<void>((resolve) => {
+          resolveTrailing = resolve;
+        });
+        trailingCycleDeferred = { promise, resolve: resolveTrailing };
+      }
+      return trailingCycleDeferred.promise;
+    }
+    return startCycle();
+  };
+
+  const refreshFresh = async (): Promise<ApplicationTask[]> => {
+    const seq = ++fetchSeq;
+    try {
+      const fresh = await fetchTasks();
+      if (seq >= committedSeq) {
+        committedSeq = seq;
+        latest = fresh;
+        lastError = null;
+        notifyListeners(fresh);
+        return fresh;
+      }
+      if (lastError !== null || latest === null) {
+        throw lastError ?? new Error(t("shared.taskOverviewSource.refreshFailedError"));
+      }
+      return latest;
+    } catch (err) {
+      if (seq >= committedSeq) {
+        committedSeq = seq;
+        lastError = err ?? new Error(t("shared.taskOverviewSource.refreshFailedError"));
+      }
+      throw err;
+    }
   };
 
   const subscribe = (listener: TaskOverviewListener): (() => void) => {
@@ -203,6 +253,7 @@ export function createTaskOverviewSource(
   return {
     subscribe,
     refreshNow,
+    refreshFresh,
     getLatest: () => latest,
     getLastError: () => lastError,
   };

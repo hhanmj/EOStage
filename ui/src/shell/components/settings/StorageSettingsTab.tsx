@@ -20,6 +20,7 @@ import {
 } from "../../api/settingsStorageLogic.ts";
 import { useDelayedFlag, useFullTurnSpin } from "@/hooks/useLoadingPrimitives";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
+import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import {
   isTemporarySystemDownloadPath,
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
@@ -298,19 +299,16 @@ export const StorageSettingsTab: React.FC<StorageSettingsTabProps> = ({
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
                   <h4 className="text-[14px] font-normal text-sp-text">{t("settings.storage.title")}</h4>
                   <div className="text-[12.5px] text-sp-text-secondary">
-                    {onSaveStoragePath
-                      ? t("settings.storage.customPath")
-                      : storageRootPath?.trim()
-                        ? storageRootPath
-                            .trim()
-                            .split(/([/\\])/)
-                            .map((seg, i) => (
-                              <React.Fragment key={i}>
-                                {seg}
-                                {(seg === "/" || seg === "\\") && <wbr />}
-                              </React.Fragment>
-                            ))
-                        : t("settings.storage.unconfiguredPath")}
+                    {onSaveStoragePath ? (
+                      t("settings.storage.customPath")
+                    ) : storageRootPath?.trim() ? (
+                      <MiddleTruncateText
+                        text={storageRootPath.trim()}
+                        className="font-mono text-xs text-sp-text-secondary max-w-full"
+                      />
+                    ) : (
+                      t("settings.storage.unconfiguredPath")
+                    )}
                   </div>
                 </div>
                 {onChangeStoragePath && !onSaveStoragePath && (
@@ -453,9 +451,16 @@ export const StorageSettingsTab: React.FC<StorageSettingsTabProps> = ({
                     <div className="text-xs text-sp-text-muted">{t("settings.storage.cache.dirLabel")}</div>
                     <div
                       data-testid="cache-dir-path"
-                      className="font-mono text-xs text-sp-text-secondary break-all"
+                      className="font-mono text-xs text-sp-text-secondary min-w-0"
                     >
-                      {cacheSummary.cache_dir || "--"}
+                      {cacheSummary.cache_dir ? (
+                        <MiddleTruncateText
+                          text={cacheSummary.cache_dir}
+                          className="max-w-full"
+                        />
+                      ) : (
+                        "--"
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">

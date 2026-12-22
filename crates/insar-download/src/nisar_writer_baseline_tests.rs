@@ -516,22 +516,22 @@ pub(super) const DUAL_POL_LAYOUT: ScienceLayout = ScienceLayout {
 };
 
 /// (normalized artifact SHA-256, normalized sidecar SHA-256) measured with the
-/// whole-window writer of 656cb1ac (logs 008 and 009 of the slice-6 evidence).
+/// ISCE3-compatible single-window V2 writer and canonical `<stem>_SUBSET.h5` naming.
 pub(super) const SMALL_CHUNK_BASELINE: (&str, &str) = (
-    "b88f66142fd4b97b8bb874eec30f2a16643854a347e176ffebe30503b99177f5",
-    "8d07f99c2dc1ee20da7a32ad0412902f42b8451ffd61c1440461fa96e7bc1d2f",
+    "4a7bbe77ea450a5c556f0eb4402b0d98a4cd3c5b30903ae1d522a4120d90e880",
+    "0834b5cd24e6a23298649e8ffa099fc05e8650be0cf561171f8b0bdea7b4d7bd",
 );
 pub(super) const LARGE_CHUNK_BASELINE: (&str, &str) = (
-    "62ea8d93efb08954547032688e3a03589fa2cd572adfade7c5a1127f3e2bf3bf",
-    "b0d20b998a5cbf2ac2ad8a6a556d4e72baaf834b276e1a297afe9e87f33e02f9",
+    "62dca3db0fcc720fd836c19fdbf26729fd55ee3bb05e514cd533b67e604b792a",
+    "16cef5dc8614a6e622586d84410385554e9dcf50162a8c8926ab8f4513779ab3",
 );
 pub(super) const EDGE_CHUNK_BASELINE: (&str, &str) = (
-    "4d0b420133ac1b338773fcd0026a649293a2976291670c31d2692350b8193268",
-    "3e6926bd4adb802be8399f2664a364d82b651b1a003fefe2cea33cc0c6915286",
+    "181641b99bf2454415645fcb1a43f51e8ad4205e76bdbb876d82e50065748832",
+    "b258cfac8b3e61a65571e35098aaa5c3d219cacb3a893ba3a6d8f7f2ab1aa566",
 );
 pub(super) const DUAL_POL_BASELINE: (&str, &str) = (
-    "1bb12cf8e99b201f5a90dbc786e2b2eb57c0bcccc8e39c675a7327391aa64262",
-    "9aff4681ebda3508a4e6e8ec14a066f4dbcda51de9e0806296296acba0236e47",
+    "50a759d2a492a63c058f460d9259de2ca98965af95352e51d2aba9e0b3cb3a91",
+    "eb2f2b9653ccd7df49e91b45682daa0a6c8666fa3a53cf06720496126f71cadb",
 );
 
 pub(super) fn assert_baseline(

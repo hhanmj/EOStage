@@ -764,6 +764,7 @@ export function TransferEngineSettingsSection({
                             : locale.startsWith("ja")
                               ? "SSD ステージングフォルダを選択"
                               : "选择 SSD 高速暂存文件夹",
+                          dirInput || undefined,
                         );
                         if (picked?.ok && picked.path?.trim()) {
                           const nextPath = picked.path.trim();

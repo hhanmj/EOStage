@@ -30,6 +30,9 @@ import type {
   AgentStopAllResult,
   AgentActivityStatus,
   AgentDisabledItems,
+  AgentWebSearchSettingsSave,
+  AgentWebSearchSettingsView,
+  AgentWebSearchTestResult,
 } from "../shell/api/agentBridgeTypes.ts";
 import { t } from "../i18n/index.ts";
 import { explainMessageKey } from "../shell/api/errorExplanations.ts";
@@ -56,6 +59,8 @@ import type {
   DesktopAdminBoundarySearchRequest,
   DesktopAoiImportRequest,
   DesktopAoiNormalizeRequest,
+  DesktopInspectLocalGisFileRequest,
+  DesktopLocalGisInspectResult,
   DesktopAppendDownloadTaskRequest,
   DesktopArchiveDownloadTaskRequest,
   DesktopArchiveDownloadTaskResult,
@@ -83,11 +88,15 @@ import type {
   DesktopCredentialStatus,
   DesktopCredentialStatusResult,
   DesktopCreateDownloadTaskRequest,
+  DesktopCreateAsfFullSceneTaskRequest,
+  DesktopCreateNisarSubsetTaskFromScenesV2Request,
   DesktopCreateTaskFromWorkbenchRequest,
   DesktopAppendTaskFromWorkbenchRequest,
   DesktopAppendTaskFromSourceBatchRequest,
   DesktopBurstAppendAssetTaskRequest,
   DesktopBurstCreateAssetTaskRequest,
+  DesktopS1BurstSafePlanReport,
+  DesktopS1BurstSafePlanRequest,
   DesktopBurstCreateHistoricalAssetTaskRequest,
   DesktopCreateTaskFromHistoricalSourceBatchRequest,
   DesktopCreateLandsatBundleTaskRequest,
@@ -196,6 +205,8 @@ import type {
   DesktopTaskHistoryPageSnapshot,
   DesktopOpenTaskOutputRequest,
   DesktopOpenTaskOutputResult,
+  DesktopExportDownloadTaskManifestCsvRequest,
+  DesktopExportDownloadTaskManifestCsvResult,
   DesktopListTaskConflictFilesRequest,
   DesktopDeleteTaskConflictFilesRequest,
   DesktopTaskConflictFileListResult,
@@ -407,7 +418,7 @@ function safeProviderMessage(value: unknown, maxLength = 240): string | null {
     || /applicationservice|desktop api|worker|tauri|rust|sidecar|v3_|gui|does not expose|not implemented|task summary|task-view|snapshot|internal|ownership/i.test(value)
     || /[A-Za-z]:[\\/]/.test(value)
     || /[\\/]/.test(value)
-    || !/^[\p{L}\p{N}\s_.,:;()+=><\-，。；：！？、]+$/u.test(value)
+    || !/^[\p{L}\p{N}\s_.,:;()+=><\-，。；：！？、（）]+$/u.test(value)
   ) {
     return null;
   }
@@ -654,6 +665,8 @@ function parseEarthdataAuth(value: unknown): DesktopEarthdataAuthResult {
 type ApplicationCommand =
   | "application_list_sources"
   | "application_source_views"
+  | "application_retire_source_view"
+  | "application_record_source_view_batch"
   | "application_search_start"
   | "application_search_progress"
   | "application_search_cancel"
@@ -673,7 +686,10 @@ type ApplicationCommand =
   | "application_download_history_page"
   | "application_download_task_event_page"
   | "application_open_download_task_output"
+  | "application_export_download_task_manifest_csv"
   | "application_open_external_url"
+  | "application_open_local_file"
+  | "application_reveal_local_file"
   | "application_update_workbench_selection"
   | "application_workspace_open"
   | "application_project_create"
@@ -740,6 +756,7 @@ type ApplicationCommand =
   | "application_prepare_nisar_subset_batch_v2"
   | "application_confirm_nisar_subset_task_v2"
   | "application_confirm_nisar_subset_batch_task_v2"
+  | "application_create_nisar_subset_task_from_scenes_v2"
   | "application_append_nisar_subset_batch_task_v2"
   | "application_create_nisar_subset_successor_task_v2"
   | "application_read_nisar_archived_recovery_context_v2"
@@ -748,12 +765,14 @@ type ApplicationCommand =
   | "application_start_newly_confirmed_task"
   | "application_update_search_workbench"
   | "application_create_download_task"
+  | "application_create_asf_full_scene_task"
   | "application_append_download_task"
   | "application_create_task_from_workbench"
   | "application_append_task_from_workbench"
   | "application_append_task_from_source_batch"
   | "application_create_task_from_historical_source_batch"
   | "application_create_burst_asset_task"
+  | "application_plan_s1_burst_safe"
   | "application_append_burst_asset_task"
   | "application_create_historical_burst_asset_task"
   | "application_update_download_task"
@@ -768,6 +787,10 @@ type ApplicationCommand =
   | "application_task_retry_fallback_eligibility"
   | "check_existing_downloaded_scenes"
   | "application_open_geodata_query"
+  | "application_nisar_subset_submit_background"
+  | "application_nisar_subset_submit_background_batch"
+  | "application_nisar_write_multiframe_manifest"
+  | "application_nisar_concat_rslc_subsets"
   | "geodata_fetch_preview_data_url"
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -1574,7 +1597,9 @@ function validNisarPrepareBatchRequest(request: DesktopNisarPrepareSubsetBatchV2
       "expected_workbench_revision",
       "subset_draft_geometry",
       "selected_frequency",
+      ...(record.selected_frequencies === undefined ? [] : ["selected_frequencies"]),
       "selected_polarizations",
+      ...(record.concat_adjacent_rslc_frames === undefined ? [] : ["concat_adjacent_rslc_frames"]),
     ])
     && typeof record.source_batch_id === "string"
     && record.source_batch_id.trim().length > 0
@@ -1582,9 +1607,20 @@ function validNisarPrepareBatchRequest(request: DesktopNisarPrepareSubsetBatchV2
     && validNisarRevision(record.expected_workbench_revision)
     && boundedSafeNisarObject(record.subset_draft_geometry)
     && (record.selected_frequency === "A" || record.selected_frequency === "B")
+    && (
+      record.selected_frequencies === undefined
+      || (
+        Array.isArray(record.selected_frequencies)
+        && record.selected_frequencies.length >= 1
+        && record.selected_frequencies.length <= 2
+        && new Set(record.selected_frequencies).size === record.selected_frequencies.length
+        && record.selected_frequencies.every((item) => item === "A" || item === "B")
+      )
+    )
     && Array.isArray(record.selected_polarizations)
     && record.selected_polarizations.length > 0
     && record.selected_polarizations.every((item) => typeof item === "string" && item.trim().length > 0)
+    && (record.concat_adjacent_rslc_frames === undefined || typeof record.concat_adjacent_rslc_frames === "boolean")
     && !hasForbiddenTransportField(record)
   );
 }
@@ -1613,6 +1649,7 @@ function validNisarConfirmBatchRequest(request: DesktopNisarConfirmSubsetBatchTa
       "layout",
       "concurrency",
       "created_at",
+      ...(record.concat_adjacent_rslc_frames === undefined ? [] : ["concat_adjacent_rslc_frames"]),
     ])
     || typeof record.source_batch_id !== "string"
     || record.source_batch_id.trim().length === 0
@@ -1641,7 +1678,117 @@ function validNisarConfirmBatchRequest(request: DesktopNisarConfirmSubsetBatchTa
     || record.concurrency > 8
     || !validNisarCreatedAt(record.created_at)
   ) return false;
+  if (record.concat_adjacent_rslc_frames !== undefined && typeof record.concat_adjacent_rslc_frames !== "boolean") {
+    return false;
+  }
   return !hasForbiddenTransportField(record);
+}
+
+function validNisarCreateSubsetFromScenesRequest(
+  request: DesktopCreateNisarSubsetTaskFromScenesV2Request,
+): boolean {
+  const record = asRecord(request);
+  if (
+    !record
+    || !hasOnlyKeys(record, [
+      "task_id",
+      "resource_id",
+      "aoi_name",
+      "aoi_geojson",
+      "output_root",
+      "layout",
+      "concurrency",
+      "created_at",
+      "subset_draft_geometry",
+      "selected_frequency",
+      "selected_frequencies",
+      "selected_polarizations",
+      "items",
+      ...(record.concat_adjacent_rslc_frames === undefined ? [] : ["concat_adjacent_rslc_frames"]),
+    ])
+    || typeof record.task_id !== "string"
+    || record.task_id.trim().length === 0
+    || typeof record.resource_id !== "string"
+    || record.resource_id.trim().length === 0
+    || typeof record.aoi_name !== "string"
+    || record.aoi_name.trim().length === 0
+    || !(record.aoi_geojson == null || boundedSafeNisarObject(record.aoi_geojson))
+    || !absoluteNisarOutputRoot(record.output_root)
+    || !["direct", "sentinel1_slc", "sentinel_orbit_aux_poeorb", "sar_dataset_processing"].includes(record.layout as string)
+    || typeof record.concurrency !== "number"
+    || !Number.isSafeInteger(record.concurrency)
+    || record.concurrency < 1
+    || record.concurrency > 8
+    || !validNisarCreatedAt(record.created_at)
+    || !boundedSafeNisarObject(record.subset_draft_geometry)
+    || !["A", "B"].includes(record.selected_frequency as string)
+    || !Array.isArray(record.selected_frequencies)
+    || record.selected_frequencies.length < 1
+    || record.selected_frequencies.length > 2
+    || !record.selected_frequencies.every((value) => value === "A" || value === "B")
+    || !Array.isArray(record.selected_polarizations)
+    || record.selected_polarizations.length < 1
+    || record.selected_polarizations.length > 4
+    || !record.selected_polarizations.every((value) => typeof value === "string" && value.trim().length > 0)
+    || (record.concat_adjacent_rslc_frames !== undefined && typeof record.concat_adjacent_rslc_frames !== "boolean")
+    || !Array.isArray(record.items)
+    || record.items.length < 1
+    || record.items.length > 250
+    || !record.items.every((raw) => {
+      const item = asRecord(raw);
+      return Boolean(
+        item
+        && hasOnlyKeys(item, [
+          "item_id",
+          "download_url",
+          "file_name",
+          "file_size_bytes",
+          "acquisition_datetime",
+          "footprint_geojson",
+          "product_type",
+          "release_tier",
+          "short_name",
+          "collection_concept_id",
+          "crid",
+          "product_specification_version",
+          "frequency_a_polarization",
+          "frequency_b_polarization",
+          "checksum_algorithm",
+          "checksum_value",
+        ])
+        && typeof item.item_id === "string"
+        && item.item_id.trim().length > 0
+        && typeof item.download_url === "string"
+        && /^https:\/\//.test(item.download_url)
+        && typeof item.file_name === "string"
+        && item.file_name.endsWith(".h5")
+        && typeof item.file_size_bytes === "number"
+        && Number.isSafeInteger(item.file_size_bytes)
+        && item.file_size_bytes > 0
+        && (item.acquisition_datetime == null || typeof item.acquisition_datetime === "string")
+        && (item.footprint_geojson == null || boundedSafeNisarObject(item.footprint_geojson))
+        && item.product_type === "RSLC"
+        && typeof item.release_tier === "string"
+        && item.release_tier.trim().length > 0
+        && typeof item.short_name === "string"
+        && item.short_name.trim().length > 0
+        && (item.collection_concept_id == null || typeof item.collection_concept_id === "string")
+        && typeof item.crid === "string"
+        && item.crid.trim().length > 0
+        && (item.product_specification_version == null || typeof item.product_specification_version === "string")
+        && typeof item.frequency_a_polarization === "string"
+        && item.frequency_a_polarization.trim().length > 0
+        && (item.frequency_b_polarization == null || typeof item.frequency_b_polarization === "string")
+        && (item.checksum_algorithm == null || typeof item.checksum_algorithm === "string")
+        && (item.checksum_value == null || typeof item.checksum_value === "string")
+      );
+    })
+  ) return false;
+  try {
+    return new TextEncoder().encode(JSON.stringify(record)).byteLength <= 8 * 1024 * 1024;
+  } catch {
+    return false;
+  }
 }
 
 function validNisarAppendBatchRequest(request: DesktopNisarAppendSubsetBatchTaskV2Request): boolean {
@@ -1833,6 +1980,17 @@ function parseDemTaskPlan(value: unknown): DesktopDemTaskPlan | null {
   ) {
     return null;
   }
+  const plannedOutputs = Array.isArray(record.planned_outputs)
+    ? record.planned_outputs
+        .map((entry) => {
+          const item = asRecord(entry);
+          if (!item || typeof item.role !== "string" || typeof item.path !== "string") {
+            return null;
+          }
+          return { role: item.role, path: item.path };
+        })
+        .filter((entry): entry is { role: string; path: string } => entry !== null)
+    : undefined;
   return {
     request_id: record.request_id,
     task_id: record.task_id,
@@ -1849,6 +2007,13 @@ function parseDemTaskPlan(value: unknown): DesktopDemTaskPlan | null {
     target_vertical_datum:
       typeof record.target_vertical_datum === "string" ? record.target_vertical_datum : null,
     output_mode: typeof record.output_mode === "string" ? record.output_mode : null,
+    ...(typeof record.convert_to_wgs84_ellipsoid === "boolean"
+      ? { convert_to_wgs84_ellipsoid: record.convert_to_wgs84_ellipsoid }
+      : {}),
+    ...(typeof record.export_sarscape === "boolean"
+      ? { export_sarscape: record.export_sarscape }
+      : {}),
+    ...(plannedOutputs ? { planned_outputs: plannedOutputs } : {}),
     created_at: record.created_at,
   };
 }
@@ -2369,6 +2534,7 @@ export function createTauriDesktopShellBridge(
         taskHistoryPage: async () => applicationFailed(),
         taskEventPage: async () => applicationFailed(),
         openTaskOutput: async () => applicationFailed(),
+        exportDownloadTaskManifestCsv: async () => applicationFailed(),
         listTaskConflictFiles: async () => applicationFailed(),
         deleteTaskConflictFiles: async () => applicationFailed(),
         updateWorkbenchSelection: async () => applicationFailed(),
@@ -2377,6 +2543,7 @@ export function createTauriDesktopShellBridge(
       appendTaskFromSourceBatch: async () => applicationFailed(),
       createTaskFromHistoricalSourceBatch: async () => applicationFailed(),
       createBurstAssetTask: async () => applicationFailed(),
+      planS1BurstSafe: async () => applicationFailed(),
       appendBurstAssetTask: async () => applicationFailed(),
       createHistoricalBurstAssetTask: async () => applicationFailed(),
         workspacePrepareLocation: async () => applicationFailed(),
@@ -2438,6 +2605,7 @@ export function createTauriDesktopShellBridge(
         prepareNisarSubsetBatchV2: async () => applicationFailed(),
         confirmNisarSubsetTaskV2: async () => applicationFailed(),
         confirmNisarSubsetBatchTaskV2: async () => applicationFailed(),
+        createNisarSubsetTaskFromScenesV2: async () => applicationFailed(),
         appendNisarSubsetBatchTaskV2: async () => applicationFailed(),
         readNisarSubsetAppendContextV2: async () => applicationFailed(),
         preflightNisarSubsetAppendV2: async () => applicationFailed(),
@@ -3098,6 +3266,44 @@ export function createTauriDesktopShellBridge(
     }
   };
 
+  const exportDownloadTaskManifestCsv = async (
+    request: DesktopExportDownloadTaskManifestCsvRequest,
+  ): Promise<DesktopExportDownloadTaskManifestCsvResult> => {
+    if (
+      !validTaskHistoryTaskId(request.task_id) ||
+      typeof request.csv_content !== "string" ||
+      request.csv_content.trim().length === 0
+    ) {
+      return applicationFailed();
+    }
+    const payload: { task_id: string; csv_content: string; suggested_file_name?: string } = {
+      task_id: request.task_id,
+      csv_content: request.csv_content,
+    };
+    if (typeof request.suggested_file_name === "string" && request.suggested_file_name.trim().length > 0) {
+      payload.suggested_file_name = request.suggested_file_name;
+    }
+    try {
+      const ack = asRecord(
+        await dependencies.invoke("application_export_download_task_manifest_csv", { request: payload }),
+      );
+      if (
+        !ack ||
+        !hasOnlyKeys(ack, ["ok", "output_path", "directory"]) ||
+        ack.ok !== true ||
+        typeof ack.output_path !== "string" ||
+        ack.output_path.length === 0 ||
+        typeof ack.directory !== "string" ||
+        ack.directory.length === 0
+      ) {
+        return applicationFailed();
+      }
+      return { ok: true, output_path: ack.output_path, directory: ack.directory };
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
   const listTaskConflictFiles = async (
     request: DesktopListTaskConflictFilesRequest,
   ): Promise<DesktopTaskConflictFileListResult> => {
@@ -3165,6 +3371,7 @@ export function createTauriDesktopShellBridge(
     command:
       | "application_aoi_import"
       | "application_aoi_normalize"
+      | "application_inspect_local_gis_file"
       | "application_admin_boundary_search"
       | "application_admin_boundary_resolve"
       | "application_admin_options"
@@ -3279,6 +3486,58 @@ export function createTauriDesktopShellBridge(
       return parseSarDownloadPolicySettings(
         await dependencies.invoke("application_save_sar_download_policy_settings", { settings }),
       );
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const readLocalFilePreview = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_read_local_file_preview", { path }),
+      );
+      if (
+        record?.ok !== true ||
+        typeof record.path !== "string" ||
+        typeof record.content !== "string" ||
+        typeof record.size_bytes !== "number" ||
+        !Number.isFinite(record.size_bytes) ||
+        record.size_bytes < 0
+      ) {
+        return applicationFailed();
+      }
+      return {
+        ok: true as const,
+        path: record.path,
+        content: record.content,
+        truncated: record.truncated === true,
+        size_bytes: record.size_bytes,
+      };
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const openLocalFile = async (path: string) => {
+    try {
+      const record = asRecord(await dependencies.invoke("application_open_local_file", { path }));
+      // The native validator canonicalizes authorized aliases before
+      // returning success. Treat that host-validated canonical identity as
+      // the successful result instead of requiring the original spelling.
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? { ok: true as const, path: record.path }
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const revealLocalFile = async (path: string) => {
+    try {
+      const record = asRecord(await dependencies.invoke("application_reveal_local_file", { path }));
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? { ok: true as const, path: record.path }
+        : applicationFailed();
     } catch (error) {
       return applicationFailed(error);
     }
@@ -3433,7 +3692,7 @@ export function createTauriDesktopShellBridge(
     ) {
       return applicationFailed();
     }
-    return {
+    const parsed: DesktopNetworkSettings = {
       proxy_enabled: record.proxy_enabled,
       proxy_url: record.proxy_url,
       cache_enabled: record.cache_enabled,
@@ -3442,6 +3701,27 @@ export function createTauriDesktopShellBridge(
       tianditu_token: typeof record.tianditu_token === "string" ? record.tianditu_token : "",
       asf_ssl_verify: record.asf_ssl_verify,
     };
+    if (
+      record.global_mode === "direct" ||
+      record.global_mode === "system" ||
+      record.global_mode === "manual"
+    ) {
+      parsed.global_mode = record.global_mode;
+    }
+    if (
+      record.source_overrides &&
+      typeof record.source_overrides === "object" &&
+      !Array.isArray(record.source_overrides)
+    ) {
+      const overrides: Record<string, "follow_global" | "direct" | "system" | "manual"> = {};
+      for (const [k, v] of Object.entries(record.source_overrides as Record<string, unknown>)) {
+        if (v === "follow_global" || v === "direct" || v === "system" || v === "manual") {
+          overrides[k] = v;
+        }
+      }
+      parsed.source_overrides = overrides;
+    }
+    return parsed;
   };
 
   const getNetworkSettings = async (): Promise<DesktopNetworkSettings | DesktopApplicationError> => {
@@ -3465,6 +3745,16 @@ export function createTauriDesktopShellBridge(
         tianditu_token: typeof settings.tianditu_token === "string" ? settings.tianditu_token : "",
         asf_ssl_verify: settings.asf_ssl_verify !== false,
       };
+      if (
+        settings.global_mode === "direct" ||
+        settings.global_mode === "system" ||
+        settings.global_mode === "manual"
+      ) {
+        sanitizedSettings.global_mode = settings.global_mode;
+      }
+      if (settings.source_overrides && typeof settings.source_overrides === "object") {
+        sanitizedSettings.source_overrides = { ...settings.source_overrides };
+      }
       return parseNetworkSettings(
         await dependencies.invoke("application_save_network_settings", {
           settings: sanitizedSettings,
@@ -3976,6 +4266,24 @@ export function createTauriDesktopShellBridge(
       openGeodataQuery: async (request: any): Promise<any> => {
         return tauriInvoke("application_open_geodata_query", { request });
       },
+      nisarSubsetSubmitBackground: async (request: any): Promise<any> => {
+        return dependencies.invoke("application_nisar_subset_submit_background", { request });
+      },
+      nisarSubsetSubmitBackgroundBatch: async (request: any): Promise<any> => {
+        return dependencies.invoke("application_nisar_subset_submit_background_batch", {
+          request,
+        });
+      },
+      nisarWriteMultiframeManifest: async (request: any): Promise<any> => {
+        return dependencies.invoke("application_nisar_write_multiframe_manifest", {
+          request,
+        });
+      },
+      nisarConcatRslcSubsets: async (request: any): Promise<any> => {
+        return dependencies.invoke("application_nisar_concat_rslc_subsets", {
+          request,
+        });
+      },
       fetchGeodataPreviewDataUrl: async (
         url: string,
       ): Promise<{ ok: boolean; data_url?: string; error?: string }> => {
@@ -4019,6 +4327,18 @@ export function createTauriDesktopShellBridge(
         return (
           ((await dependencies.invoke("desktop_active_resource_set", {
             resourceId,
+          })) as string | null) ?? null
+        );
+      },
+      desktopLastDownloadDirGet: async (): Promise<string | null> => {
+        return (
+          ((await dependencies.invoke("desktop_last_download_dir_get")) as string | null) ?? null
+        );
+      },
+      desktopLastDownloadDirSet: async (path: string): Promise<string | null> => {
+        return (
+          ((await dependencies.invoke("desktop_last_download_dir_set", {
+            path,
           })) as string | null) ?? null
         );
       },
@@ -4096,8 +4416,18 @@ export function createTauriDesktopShellBridge(
           sha256: string;
           size_bytes: number;
           launched: boolean;
+          should_exit?: boolean;
           install_strategy: string;
           message_zh: string;
+        };
+      },
+      cancelAppUpdateDownload: async (request) => {
+        return (await dependencies.invoke("shell_cancel_app_update_download", {
+          request: request ?? {},
+        })) as {
+          cancelled: boolean;
+          version: string | null;
+          attempt_id?: string | null;
         };
       },
     getReadiness: async (): Promise<DesktopApplicationReadiness> => {
@@ -4140,6 +4470,9 @@ export function createTauriDesktopShellBridge(
         boundedTaskEventPage(request),
       openTaskOutput: (request: DesktopOpenTaskOutputRequest): Promise<DesktopOpenTaskOutputResult> =>
         openTaskOutput(request),
+      exportDownloadTaskManifestCsv: (
+        request: DesktopExportDownloadTaskManifestCsvRequest,
+      ): Promise<DesktopExportDownloadTaskManifestCsvResult> => exportDownloadTaskManifestCsv(request),
       listTaskConflictFiles: (
         request: DesktopListTaskConflictFilesRequest,
       ): Promise<DesktopTaskConflictFileListResult> => listTaskConflictFiles(request),
@@ -4160,6 +4493,21 @@ export function createTauriDesktopShellBridge(
       ) => boundedCoreRestore("application_create_task_from_historical_source_batch", { request }),
       createBurstAssetTask: (request: DesktopBurstCreateAssetTaskRequest) =>
         boundedCoreRestore("application_create_burst_asset_task", { request }),
+      planS1BurstSafe: async (
+        request: DesktopS1BurstSafePlanRequest,
+      ): Promise<DesktopS1BurstSafePlanReport | DesktopApplicationError> => {
+        try {
+          return (await dependencies.invoke("application_plan_s1_burst_safe", {
+            request,
+          })) as DesktopS1BurstSafePlanReport;
+        } catch (error) {
+          return {
+            ok: false,
+            code: "S1_BURST_SAFE_PLAN_FAILED",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
       appendBurstAssetTask: (request: DesktopBurstAppendAssetTaskRequest) =>
         boundedCoreRestore("application_append_burst_asset_task", { request }),
       createHistoricalBurstAssetTask: (
@@ -4250,6 +4598,10 @@ export function createTauriDesktopShellBridge(
         nativeJson("application_aoi_import", { request }),
       aoiNormalize: (request: DesktopAoiNormalizeRequest) =>
         nativeJson("application_aoi_normalize", { request }),
+      inspectLocalGisFile: (request: DesktopInspectLocalGisFileRequest) =>
+        nativeJson("application_inspect_local_gis_file", {
+          request,
+        }) as Promise<DesktopLocalGisInspectResult>,
       adminBoundarySearch: (request: DesktopAdminBoundarySearchRequest) =>
         nativeJson("application_admin_boundary_search", { request }),
       adminBoundaryResolve: (request: DesktopAdminBoundaryResolveRequest) =>
@@ -4265,6 +4617,9 @@ export function createTauriDesktopShellBridge(
       getSarDownloadPolicySettings,
       saveSarDownloadPolicySettings,
       openExternalUrl,
+      readLocalFilePreview,
+      openLocalFile,
+      revealLocalFile,
       standaloneDem,
       createStandaloneDemTask,
       importScenes,
@@ -4603,6 +4958,12 @@ export function createTauriDesktopShellBridge(
         if (!validNisarConfirmBatchRequest(request)) return nisarSubsetRequestFailed();
         return coreSnapshot("application_confirm_nisar_subset_batch_task_v2", { request });
       },
+      createNisarSubsetTaskFromScenesV2: async (
+        request: DesktopCreateNisarSubsetTaskFromScenesV2Request,
+      ): Promise<DesktopCoreRestoreSnapshot> => {
+        if (!validNisarCreateSubsetFromScenesRequest(request)) return nisarSubsetRequestFailed();
+        return coreSnapshot("application_create_nisar_subset_task_from_scenes_v2", { request });
+      },
       appendNisarSubsetBatchTaskV2: (request: DesktopNisarAppendSubsetBatchTaskV2Request) => {
         if (!validNisarAppendBatchRequest(request)) return Promise.resolve(nisarSubsetRequestFailed());
         return coreSnapshot("application_append_nisar_subset_batch_task_v2", { request });
@@ -4666,6 +5027,8 @@ export function createTauriDesktopShellBridge(
         coreSnapshot("application_update_search_workbench", { request }),
       createDownloadTask: (request: DesktopCreateDownloadTaskRequest) =>
         coreSnapshot("application_create_download_task", { request }),
+      createAsfFullSceneTask: (request: DesktopCreateAsfFullSceneTaskRequest) =>
+        dependencies.invoke("application_create_asf_full_scene_task", { request }) as Promise<import("./generated/v3-contracts.ts").TaskRef>,
       appendDownloadTask: (request: DesktopAppendDownloadTaskRequest) =>
         coreSnapshot("application_append_download_task", { request }),
       updateDownloadTask: (request: DesktopUpdateDownloadTaskRequest) =>
@@ -4695,6 +5058,19 @@ export function createTauriDesktopShellBridge(
       unified: {
         listSources: () => dependencies.invoke("application_list_sources") as Promise<SourceDescriptor[]>,
         sourceViews: () => dependencies.invoke("application_source_views") as Promise<SourceView[]>,
+        retireSourceView: (
+          resourceId: string,
+          options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
+        ) =>
+          dependencies.invoke("application_retire_source_view", {
+            resourceId,
+            ...(options?.expectedBatchId ? { expectedBatchId: options.expectedBatchId } : {}),
+            ...(options?.cutoffAt ? { cutoffAt: options.cutoffAt } : {}),
+          }) as Promise<boolean | void>,
+        recordSourceViewBatch: (request) =>
+          dependencies.invoke("application_record_source_view_batch", {
+            request,
+          }) as Promise<import("./desktopShellBridge").RecordSourceViewBatchOutcome>,
         searchStart: (request: UnifiedSearchRequest, options?: { bypassCache?: boolean }) =>
           dependencies.invoke(
             "application_search_start",
@@ -4759,6 +5135,15 @@ export function createTauriDesktopShellBridge(
           if (typeof request.include_precise_orbit === "boolean") {
             options.include_precise_orbit = request.include_precise_orbit;
           }
+          if (request.reacquire_requested === true) {
+            options.reacquire_requested = true;
+          }
+          if (request.reconstruct_safe === true) {
+            options.reconstruct_safe = true;
+          }
+          if (request.enforce_esd_min_bursts === true) {
+            options.enforce_esd_min_bursts = true;
+          }
           const raw = (await dependencies.invoke("application_create_all_match_task", {
             request: {
               batch_id: request.batch_id,
@@ -4816,11 +5201,17 @@ export function createTauriDesktopShellBridge(
         checkExistingDownloadedScenes: (
           items: import("../shell/api/types.ts").ExistingDownloadCheckItem[],
           targetDir: string | null = null,
+          options?: import("../shell/api/types.ts").ExistingDownloadPrecheckOptions,
         ) =>
           dependencies.invoke("check_existing_downloaded_scenes", {
             items,
             targetDir,
-          }) as Promise<import("../shell/api/types.ts").ExistingDownloadMatch[]>,
+            ...(options?.searchBatchId ? { searchBatchId: options.searchBatchId } : {}),
+            ...(options?.selectedIds && options.selectedIds.length > 0
+              ? { selectedIds: options.selectedIds }
+              : {}),
+            ...(options?.allMatching ? { allMatching: true } : {}),
+          }) as Promise<import("../shell/api/types.ts").ExistingDownloadPrecheckResult>,
         taskOverview: async () => {
           const raw = await dependencies.invoke("application_task_overview");
           return parseTaskOverview(raw);
@@ -4943,6 +5334,14 @@ export function createTauriDesktopShellBridge(
         dependencies.invoke("agent_disabled_items_get") as Promise<AgentDisabledItems>,
       disabledItemsSet: (items: AgentDisabledItems) =>
         dependencies.invoke("agent_disabled_items_set", { items }) as Promise<AgentDisabledItems>,
+      webSearchSettingsGet: () =>
+        dependencies.invoke("agent_web_search_settings_get") as Promise<AgentWebSearchSettingsView>,
+      webSearchSettingsSave: (settings: AgentWebSearchSettingsSave) =>
+        dependencies.invoke("agent_web_search_settings_save", {
+          settings,
+        }) as Promise<AgentWebSearchSettingsView>,
+      webSearchTest: () =>
+        dependencies.invoke("agent_web_search_test") as Promise<AgentWebSearchTestResult>,
       permissionModeGet: (sessionId: string | null) =>
         dependencies.invoke("agent_permission_mode_get", { sessionId: sessionId ?? null }) as Promise<AgentPermissionModeView>,
       permissionModeSetGlobal: (mode: AgentPermissionMode) =>
@@ -5026,7 +5425,15 @@ export function createTauriDesktopShellBridge(
           ...(translatedFilters ? { filters: translatedFilters } : {}),
         });
       },
-      pickDirectory: (title) => pick({ title, multiple: false, directory: true }),
+      pickDirectory: (title, defaultPath) => {
+        const trimmedDefault = typeof defaultPath === "string" ? defaultPath.trim() : "";
+        return pick({
+          title,
+          multiple: false,
+          directory: true,
+          ...(trimmedDefault ? { defaultPath: trimmedDefault } : {}),
+        });
+      },
     },
   };
 }

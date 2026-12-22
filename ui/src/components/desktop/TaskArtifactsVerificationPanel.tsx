@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { CheckCircle2, FolderOpen, Loader2, Pause, AlertCircle } from "lucide-react";
+import { CheckCircle2, FolderOpen, Loader2, Pause, AlertCircle, Scissors } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon } from "@/components/ui/EmptyStateVisuals";
@@ -11,14 +11,18 @@ import { formatBytes } from "@/shell/api/rowProjection";
 import {
   effectiveGroupStatus,
   groupOrbitCompanionTasks,
-  companionStatusSummaryZh,
+  isOrbitTaskRecord,
 } from "@/shell/api/orbitChildRows";
 import {
+  computeBurstDisplayCounts,
+  isSentinel1BurstTask,
+  nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
   taskDataTypeKey,
   taskDataTypeLabel,
   taskMatchesStatusFilter,
+  taskProductBadgeMeta,
 } from "./downloadFilterLogic.ts";
 
 export interface TaskOutputFolderRef {
@@ -81,12 +85,17 @@ export function TaskArtifactsVerificationPanel({
 
       <div className="space-y-2.5">
         {groups.map((group) => {
-          const { task, companions } = group;
+          const { task } = group;
           const groupStatus = effectiveGroupStatus(group);
           const outputDir = taskOutputDir(task);
           const title = normalizeTaskDisplayName(task);
           const providerLabel = normalizeTaskProviderLabel(task.provider);
-          const dataType = taskDataTypeLabel(taskDataTypeKey(task));
+          const isOrbitTask = isOrbitTaskRecord(task);
+          const isBurstTask = isSentinel1BurstTask(task);
+          const badgeLabel = isOrbitTask
+            ? taskProductBadgeMeta(task).label
+            : taskDataTypeLabel(taskDataTypeKey(task));
+          const nisarMeta = nisarTaskHierarchyMeta(task);
           const totalBytes = typeof task.total_bytes === "number" && task.total_bytes > 0 ? task.total_bytes : null;
           const pct =
             task.status === "completed"
@@ -101,17 +110,26 @@ export function TaskArtifactsVerificationPanel({
 
           const countText =
             typeof task.items_count === "number" && task.items_count > 0
-              ? `${
-                  typeof task.completed_items_count === "number"
-                    ? task.completed_items_count
-                    : task.status === "completed"
-                      ? task.items_count
-                      : 0
-                }/${task.items_count} ${
-                  task.items_unit === "files"
-                    ? t("downloads.artifacts.unitFiles")
-                    : t("downloads.artifacts.unitScenes")
-                }`
+              ? (() => {
+                  const counts = computeBurstDisplayCounts({
+                    itemsCount: task.items_count,
+                    completedItemsCount: task.completed_items_count,
+                    taskStatus: task.status,
+                    itemsUnit: task.items_unit,
+                    isOrbitTask,
+                    isBurstTask,
+                    rawSceneItems: task.scene_items,
+                    groupedSceneItems: undefined,
+                    hiddenCount: 0,
+                    burstLogicalCount: task.card_summary?.burst_logical_count ?? null,
+                    burstCompletedCount: task.card_summary?.burst_completed_count ?? null,
+                  });
+                  return `${counts.done}/${counts.total} ${
+                    counts.unit === "files"
+                      ? t("downloads.artifacts.unitFiles")
+                      : t("downloads.artifacts.unitScenes")
+                  }`;
+                })()
               : null;
 
           return (
@@ -125,17 +143,25 @@ export function TaskArtifactsVerificationPanel({
                   <span className="truncate text-sm font-semibold text-sp-text" title={title}>
                     {title}
                   </span>
-                  <span className="shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-0.5 text-xs text-sp-text-secondary">
-                    {dataType}
-                  </span>
-                  {companions.length > 0 && (
-                    <span className="shrink-0 rounded-full border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-muted">
-                      {t("downloads.artifacts.companionsSummary", {
-                        count: companions.length,
-                        status: companionStatusSummaryZh(companions),
-                      })}
+                  {nisarMeta ? (
+                    <>
+                      {nisarMeta.attributeLabel && (
+                        <span className="shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs font-semibold text-sp-text-secondary">
+                          {nisarMeta.attributeLabel}
+                        </span>
+                      )}
+                      {nisarMeta.isSubset && (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-secondary">
+                          <Scissors className="-rotate-45 h-3 w-3 shrink-0" />
+                          <span>{t("downloads.row.rangeSubsetBadge")}</span>
+                        </span>
+                      )}
+                    </>
+                  ) : badgeLabel && badgeLabel !== title ? (
+                    <span className="shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-0.5 text-xs text-sp-text-secondary">
+                      {badgeLabel}
                     </span>
-                  )}
+                  ) : null}
                 </div>
 
                 {groupStatus === "completed" ? (

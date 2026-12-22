@@ -28,10 +28,14 @@ use sha2::{Digest, Sha256};
 
 use crate::asf::sparse_grid::{self, SparseGeoGrid, Window2D};
 use crate::catalog::{
-    NISAR_BAND, NISAR_FREQUENCY_A_POLARIZATIONS, NISAR_FREQUENCY_B_POLARIZATIONS,
-    NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05023_PRODUCT_SPECIFICATION_VERSION,
-    NISAR_PRODUCTION_CONFIGURATION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS,
-    NISAR_REQUIRED_PRODUCT_TYPE, NISAR_SCIENCE_LEVEL,
+    is_valid_nisar_crid, is_valid_nisar_product_specification_version, nisar_granule_crid_matches,
+    NisarRslcProductSpecificationProfileRegistry, NISAR_BAND, NISAR_FREQUENCY_A_POLARIZATIONS,
+    NISAR_FREQUENCY_B_POLARIZATIONS, NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID,
+    NISAR_P05023_CRID, NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_P05036_CRID,
+    NISAR_PRODUCTION_CONFIGURATION, NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+    NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE,
+    NISAR_SCIENCE_LEVEL, NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
 };
 
 pub const NISAR_SUBSET_MAX_AOI_AREA_SQUARE_DEGREES: f64 = 1.0;
@@ -87,6 +91,81 @@ fn live_geolocation_product_profile(
             ))
         }
         _ => Err(not_supported("swath")),
+    }
+}
+
+fn live_geolocation_product_profile_for_identity<'a>(
+    identity: &'a NisarSubsetSourceProductIdentityV2,
+    frequency: &NisarSubsetFrequency,
+    polarization: &str,
+    swath: &str,
+) -> ProviderResult<(&'a str, &'a str)> {
+    match (
+        identity.provider_id.as_str(),
+        identity.collection_id.as_str(),
+        identity.collection_profile_id.as_str(),
+        identity.quality_status,
+    ) {
+        (
+            NISAR_PROVIDER_ID,
+            NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+            NISAR_VALIDATED_PROFILE_ID,
+            NisarSubsetQualityStatusV2::Validated,
+        ) if swath == NISAR_SUBSET_SWATH
+            && identity.crid != NISAR_P05023_CRID
+            && NisarRslcProductSpecificationProfileRegistry
+                .resolve_v2_release(
+                    &identity.crid,
+                    Some(&identity.product_specification_version),
+                    NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+                )
+                .is_some()
+            && supported_dataset_polarizations(frequency).contains(&polarization) =>
+        {
+            Ok((
+                identity.product_specification_version.as_str(),
+                identity.crid.as_str(),
+            ))
+        }
+        (
+            NISAR_PROVIDER_ID,
+            NISAR_NATIVE_COLLECTION_ID,
+            NISAR_PROFILE_ID,
+            NisarSubsetQualityStatusV2::Provisional,
+        ) if swath == NISAR_SUBSET_SWATH
+            && identity.crid != NISAR_P05036_CRID
+            && NisarRslcProductSpecificationProfileRegistry
+                .resolve_v2_release(
+                    &identity.crid,
+                    Some(&identity.product_specification_version),
+                    NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+                )
+                .is_some()
+            && supported_dataset_polarizations(frequency).contains(&polarization) =>
+        {
+            Ok((
+                identity.product_specification_version.as_str(),
+                identity.crid.as_str(),
+            ))
+        }
+        (
+            "isro.nrsc.bhoonidhi",
+            "NISAR_SSAR_RSLC",
+            "isro.nrsc.bhoonidhi.nisar.s.ssar.rslc.v1",
+            NisarSubsetQualityStatusV2::Provisional,
+        ) if swath == NISAR_SSAR_SUBSET_SWATH
+            && supported_ssar_dataset_polarizations().contains(&polarization)
+            && is_valid_nisar_crid(&identity.crid)
+            && is_valid_nisar_product_specification_version(
+                &identity.product_specification_version,
+            ) =>
+        {
+            Ok((
+                identity.product_specification_version.as_str(),
+                identity.crid.as_str(),
+            ))
+        }
+        _ => Err(not_supported("source_identity")),
     }
 }
 
@@ -170,6 +249,9 @@ pub struct NisarSubsetGeolocationEvidenceV1 {
 pub struct AsfNisarSubsetPreparedIntentDraftV2 {
     pub requested_geometry: Map<String, Value>,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency A+B; empty defaults to the
+    /// single primary frequency).
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
 }
 
@@ -179,6 +261,8 @@ pub struct AsfNisarSubsetPreparedIntentDraftV2 {
 pub struct AsfNisarSubsetPlanDraftV2 {
     pub requested_geometry: Map<String, Value>,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency; empty defaults to primary).
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub source_dependency_graph: NisarSubsetSourceDependencyGraphV2,
     pub transfer_estimate: Option<NisarSubsetByteEstimateV2>,
@@ -192,10 +276,8 @@ pub fn prepare_nisar_subset_intent_v2(
     snapshot_item: &SnapshotItem,
     draft: AsfNisarSubsetPreparedIntentDraftV2,
 ) -> ProviderResult<NisarSubsetPreparedIntentV2> {
-    validate_supported_snapshot(snapshot_item)?;
-    if metadata_text(snapshot_item, "quality_status") != Some(NISAR_QUALITY_STATUS) {
-        return Err(not_supported("quality_status"));
-    }
+    let (collection_id, collection_profile_id, crid, product_specification_version, quality_status) =
+        source_product_profile(snapshot_item)?;
     let footprint = snapshot_item
         .footprint_geojson
         .as_ref()
@@ -214,13 +296,13 @@ pub fn prepare_nisar_subset_intent_v2(
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: snapshot_item.provider_id.clone(),
-            collection_id: asset.reference.collection_id.clone(),
-            collection_profile_id: NISAR_PROFILE_ID.to_owned(),
+            collection_id: collection_id.to_owned(),
+            collection_profile_id: collection_profile_id.to_owned(),
             provider_product_id: asset.reference.provider_product_id.clone(),
             provider_product_key: asset.reference.provider_product_key.clone(),
-            product_specification_version: NISAR_P05023_PRODUCT_SPECIFICATION_VERSION.to_owned(),
-            crid: NISAR_P05023_CRID.to_owned(),
-            quality_status: NisarSubsetQualityStatusV2::Provisional,
+            product_specification_version,
+            crid,
+            quality_status,
         },
         source_asset_identity: NisarSubsetSourceAssetIdentityV2 {
             asset_key: asset.reference.asset_key.clone(),
@@ -228,10 +310,11 @@ pub fn prepare_nisar_subset_intent_v2(
             file_name,
             checksum: snapshot_checksum_v2(snapshot_item)?,
         },
-        source_capability: source_capability_v2(snapshot_item)?,
+        source_capability: source_capability_v2(snapshot_item, quality_status)?,
         source_footprint: footprint,
         requested_geometry: draft.requested_geometry,
         selected_frequency: draft.selected_frequency,
+        selected_frequencies: draft.selected_frequencies,
         selected_polarizations: draft.selected_polarizations,
     })
     .map_err(plan_v2_error)
@@ -246,6 +329,7 @@ pub fn plan_nisar_subset_v2(
     let AsfNisarSubsetPlanDraftV2 {
         requested_geometry,
         selected_frequency,
+        selected_frequencies,
         selected_polarizations,
         source_dependency_graph,
         transfer_estimate,
@@ -257,6 +341,7 @@ pub fn plan_nisar_subset_v2(
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry,
             selected_frequency,
+            selected_frequencies,
             selected_polarizations,
         },
     )?;
@@ -556,7 +641,15 @@ pub fn plan_nisar_subset(
     Ok(manifest)
 }
 
-fn validate_supported_snapshot(item: &SnapshotItem) -> ProviderResult<()> {
+fn source_product_profile(
+    item: &SnapshotItem,
+) -> ProviderResult<(
+    &'static str,
+    &'static str,
+    String,
+    String,
+    NisarSubsetQualityStatusV2,
+)> {
     if item.provider_id != NISAR_PROVIDER_ID {
         return Err(not_supported("provider"));
     }
@@ -569,22 +662,78 @@ fn validate_supported_snapshot(item: &SnapshotItem) -> ProviderResult<()> {
         .execution_policy
         .as_ref()
         .ok_or_else(|| not_supported("execution_policy"))?;
-    if asset.role != AssetRole::Primary
-        || asset.reference.provider_id != NISAR_PROVIDER_ID
-        || asset.reference.collection_id != NISAR_NATIVE_COLLECTION_ID
-        || policy.collection_profile_id.as_deref() != Some(NISAR_PROFILE_ID)
-        || metadata_text(item, "collection_profile_id") != Some(NISAR_PROFILE_ID)
-        || metadata_text(item, "band") != Some(NISAR_BAND)
-        || metadata_text(item, "processing_level") != Some(NISAR_REQUIRED_PRODUCT_TYPE)
-        || metadata_text(item, "science_level") != Some(NISAR_SCIENCE_LEVEL)
-        || metadata_text(item, "production_configuration") != Some(NISAR_PRODUCTION_CONFIGURATION)
-        || metadata_text(item, "crid") != Some(NISAR_P05023_CRID)
-        || metadata_text(item, "product_specification_version")
-            != Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION)
+    let common_matches = asset.role == AssetRole::Primary
+        && asset.reference.provider_id == NISAR_PROVIDER_ID
+        && metadata_text(item, "band") == Some(NISAR_BAND)
+        && metadata_text(item, "processing_level") == Some(NISAR_REQUIRED_PRODUCT_TYPE)
+        && metadata_text(item, "science_level") == Some(NISAR_SCIENCE_LEVEL)
+        && metadata_text(item, "production_configuration") == Some(NISAR_PRODUCTION_CONFIGURATION);
+    let crid = metadata_text(item, "crid").ok_or_else(|| not_supported("product_scope"))?;
+    let resolved = NisarRslcProductSpecificationProfileRegistry
+        .resolve_v2_release(
+            crid,
+            metadata_text(item, "product_specification_version"),
+            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        )
+        .ok_or_else(|| not_supported("product_scope"))?;
+    let file_name = asset
+        .file_name
+        .as_deref()
+        .unwrap_or(item.display_name.as_str());
+    if !nisar_granule_crid_matches(file_name, &resolved.crid)
+        || !nisar_granule_crid_matches(&item.display_name, &resolved.crid)
     {
         return Err(not_supported("product_scope"));
     }
-    Ok(())
+    let provisional = asset.reference.collection_id == NISAR_NATIVE_COLLECTION_ID
+        && policy.collection_profile_id.as_deref() == Some(NISAR_PROFILE_ID)
+        && metadata_text(item, "collection_profile_id") == Some(NISAR_PROFILE_ID)
+        && resolved.crid != NISAR_P05036_CRID;
+    let validated = asset.reference.collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID
+        && policy.collection_profile_id.as_deref() == Some(NISAR_VALIDATED_PROFILE_ID)
+        && metadata_text(item, "collection_profile_id") == Some(NISAR_VALIDATED_PROFILE_ID)
+        && resolved.crid != NISAR_P05023_CRID;
+    if !common_matches || (!provisional && !validated) {
+        return Err(not_supported("product_scope"));
+    }
+    // `logical_dataset` and `quality_status` are derived from the frozen
+    // collection profile bound above. Catalog snapshots may omit them, but a
+    // snapshot that carries one must still agree with its profile, so a
+    // mismatched label stays fail-closed.
+    let (logical_dataset, quality_status) = if provisional {
+        (NISAR_LOGICAL_DATASET, NISAR_QUALITY_STATUS)
+    } else {
+        (
+            NISAR_VALIDATED_LOGICAL_DATASET,
+            NISAR_VALIDATED_QUALITY_STATUS,
+        )
+    };
+    if metadata_text(item, "logical_dataset").is_some_and(|value| value != logical_dataset)
+        || metadata_text(item, "quality_status").is_some_and(|value| value != quality_status)
+    {
+        return Err(not_supported("product_scope"));
+    }
+    if provisional {
+        Ok((
+            NISAR_NATIVE_COLLECTION_ID,
+            NISAR_PROFILE_ID,
+            resolved.crid,
+            resolved.product_specification_version,
+            NisarSubsetQualityStatusV2::Provisional,
+        ))
+    } else {
+        Ok((
+            NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+            NISAR_VALIDATED_PROFILE_ID,
+            resolved.crid,
+            resolved.product_specification_version,
+            NisarSubsetQualityStatusV2::Validated,
+        ))
+    }
+}
+
+fn validate_supported_snapshot(item: &SnapshotItem) -> ProviderResult<()> {
+    source_product_profile(item).map(|_| ())
 }
 
 fn validate_dataset_polarization(
@@ -809,8 +958,101 @@ pub fn build_live_geolocation_evidence(
     minimum_hae_m: f64,
     maximum_hae_m: f64,
 ) -> ProviderResult<NisarSubsetGeolocationEvidenceV1> {
-    let (product_specification_version, crid) =
-        live_geolocation_product_profile(&frequency, polarization, swath)?;
+    build_live_geolocation_evidence_with_source(
+        aoi_geojson,
+        frequency,
+        polarization,
+        swath,
+        grid_zero_doppler_time,
+        grid_slant_range,
+        swath_zero_doppler_time,
+        swath_slant_range,
+        height_layers_m,
+        longitudes,
+        latitudes,
+        source_shape,
+        chunk_shape,
+        minimum_hae_m,
+        maximum_hae_m,
+        None,
+    )
+}
+
+/// Build geolocation evidence without relabeling a known Validated or
+/// Provisional source identity.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one bounded real-geolocation evidence constructor; grouping into a struct would churn the reviewed planner contract"
+)]
+pub fn build_live_geolocation_evidence_for_source(
+    aoi_geojson: &Map<String, Value>,
+    frequency: NisarSubsetFrequency,
+    polarization: &str,
+    swath: &str,
+    grid_zero_doppler_time: &[f64],
+    grid_slant_range: &[f64],
+    swath_zero_doppler_time: &[f64],
+    swath_slant_range: &[f64],
+    height_layers_m: Vec<f64>,
+    longitudes: Vec<Vec<f64>>,
+    latitudes: Vec<Vec<f64>>,
+    source_shape: [usize; 2],
+    chunk_shape: [usize; 2],
+    minimum_hae_m: f64,
+    maximum_hae_m: f64,
+    source_product_identity: &NisarSubsetSourceProductIdentityV2,
+) -> ProviderResult<NisarSubsetGeolocationEvidenceV1> {
+    build_live_geolocation_evidence_with_source(
+        aoi_geojson,
+        frequency,
+        polarization,
+        swath,
+        grid_zero_doppler_time,
+        grid_slant_range,
+        swath_zero_doppler_time,
+        swath_slant_range,
+        height_layers_m,
+        longitudes,
+        latitudes,
+        source_shape,
+        chunk_shape,
+        minimum_hae_m,
+        maximum_hae_m,
+        Some(source_product_identity),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one bounded real-geolocation evidence constructor; grouping into a struct would churn the reviewed planner contract"
+)]
+fn build_live_geolocation_evidence_with_source(
+    aoi_geojson: &Map<String, Value>,
+    frequency: NisarSubsetFrequency,
+    polarization: &str,
+    swath: &str,
+    grid_zero_doppler_time: &[f64],
+    grid_slant_range: &[f64],
+    swath_zero_doppler_time: &[f64],
+    swath_slant_range: &[f64],
+    height_layers_m: Vec<f64>,
+    longitudes: Vec<Vec<f64>>,
+    latitudes: Vec<Vec<f64>>,
+    source_shape: [usize; 2],
+    chunk_shape: [usize; 2],
+    minimum_hae_m: f64,
+    maximum_hae_m: f64,
+    source_product_identity: Option<&NisarSubsetSourceProductIdentityV2>,
+) -> ProviderResult<NisarSubsetGeolocationEvidenceV1> {
+    let (product_specification_version, crid) = match source_product_identity {
+        Some(identity) => live_geolocation_product_profile_for_identity(
+            identity,
+            &frequency,
+            polarization,
+            swath,
+        )?,
+        None => live_geolocation_product_profile(&frequency, polarization, swath)?,
+    };
     if grid_zero_doppler_time.len() < 2
         || grid_slant_range.len() < 2
         || swath_zero_doppler_time.is_empty()
@@ -1297,7 +1539,10 @@ fn snapshot_checksum_v2(item: &SnapshotItem) -> ProviderResult<Option<NisarSubse
     }
 }
 
-fn source_capability_v2(item: &SnapshotItem) -> ProviderResult<NisarSubsetSourceCapabilityV2> {
+fn source_capability_v2(
+    item: &SnapshotItem,
+    quality_status: NisarSubsetQualityStatusV2,
+) -> ProviderResult<NisarSubsetSourceCapabilityV2> {
     let asset = item
         .asset_access
         .as_ref()
@@ -1323,7 +1568,7 @@ fn source_capability_v2(item: &SnapshotItem) -> ProviderResult<NisarSubsetSource
     let evidence = json!({
         "provider_product_key": &asset.reference.provider_product_key,
         "stable_asset_key": &asset.reference.stable_asset_key,
-        "quality_status": "PROVISIONAL",
+        "quality_status": quality_status.as_str(),
         "frequencies": &frequencies,
     });
     Ok(NisarSubsetSourceCapabilityV2 {

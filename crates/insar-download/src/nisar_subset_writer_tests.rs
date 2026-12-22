@@ -263,6 +263,7 @@ pub fn ready_case_with_selection(
         false,
         false,
         |_| {},
+        |_| {},
     )
 }
 
@@ -288,6 +289,7 @@ pub fn ready_case_with_selection_and_source_mutation(
         false,
         true,
         mutate_source,
+        |_| {},
     )
 }
 
@@ -313,6 +315,7 @@ pub fn ready_case_with_selection_for_v2(
         true,
         true,
         mutate_source,
+        |_| {},
     )
 }
 
@@ -328,11 +331,43 @@ fn ready_case_with_selection_impl(
     compact_v2_inventory_ballast: bool,
     apply_source_mutation: bool,
     mutate_source: impl FnOnce(&File),
+    mutate_request: impl FnOnce(&mut insar_core::NisarSubsetRequestManifestV1),
+) -> ReadyCase {
+    ready_case_with_selection_impl_with_builder(
+        label,
+        component_count,
+        frequency,
+        polarization,
+        science_path,
+        mask_path,
+        deferred_science_layout,
+        compact_v2_inventory_ballast,
+        apply_source_mutation,
+        create_source_fixture_with_science_layout,
+        mutate_source,
+        mutate_request,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ready_case_with_selection_impl_with_builder(
+    label: &str,
+    component_count: u16,
+    frequency: NisarSubsetFrequency,
+    polarization: &str,
+    science_path: &str,
+    mask_path: &str,
+    deferred_science_layout: bool,
+    compact_v2_inventory_ballast: bool,
+    apply_source_mutation: bool,
+    source_builder: fn(&Path, bool, bool) -> super::TestSourcePin,
+    mutate_source: impl FnOnce(&File),
+    mutate_request: impl FnOnce(&mut insar_core::NisarSubsetRequestManifestV1),
 ) -> ReadyCase {
     assert!((1..=2).contains(&component_count));
     let root = TempDirectory::new(label);
     let source_path = root.0.join("source.h5");
-    let source_pin = create_source_fixture_with_science_layout(
+    let source_pin = source_builder(
         &source_path,
         deferred_science_layout,
         compact_v2_inventory_ballast,
@@ -346,6 +381,7 @@ fn ready_case_with_selection_impl(
     let source_before = fs::read(&source_path).unwrap();
     let source_size = source_before.len() as u64;
     let mut request = request(source_size, 1, &source_before);
+    mutate_request(&mut request);
     request.request.frequency = frequency.clone();
     request.request.polarization = polarization.to_owned();
     request.mapping.windows[0].frequency = frequency;
@@ -459,6 +495,79 @@ fn ready_case_with_selection_impl(
         workspace,
         metadata,
     }
+}
+
+pub(crate) fn validated_ready_case(label: &str) -> ReadyCase {
+    const VALIDATED_GRANULE: &str = "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001";
+    ready_case_with_selection_impl_with_builder(
+        label,
+        1,
+        NisarSubsetFrequency::A,
+        "HH",
+        SCIENCE_PATH,
+        MASK_PATH,
+        true,
+        true,
+        true,
+        create_validated_source_fixture_with_science_layout,
+        |_file| {},
+        |request| {
+            request.source.collection_id = "C3622236985-ASF".to_owned();
+            request.source.collection_profile_id = "asf.nisar.l.rslc.validated.v1".to_owned();
+            request.source.provider_product_id = "G4417671784-ASF".to_owned();
+            request.source.provider_product_key = insar_core::provider_product_key(
+                "asf.nasa.earthdata",
+                "C3622236985-ASF",
+                "G4417671784-ASF",
+            )
+            .unwrap();
+            request.source.stable_asset_key = insar_core::stable_asset_key(
+                &request.source.provider_product_key,
+                "science-rslc-hdf5",
+            )
+            .unwrap();
+            request.source.crid = "P05036".to_owned();
+            request.source.product_specification_version = "1.6.0".to_owned();
+            request.source.file_name = format!("{VALIDATED_GRANULE}.h5");
+        },
+    )
+}
+
+/// `validated_ready_case` over the asymmetric dual-frequency P05036 DHDH layout.
+pub(crate) fn validated_asymmetric_dual_frequency_ready_case(label: &str) -> ReadyCase {
+    const VALIDATED_GRANULE: &str = "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001";
+    ready_case_with_selection_impl_with_builder(
+        label,
+        1,
+        NisarSubsetFrequency::A,
+        "HH",
+        SCIENCE_PATH,
+        MASK_PATH,
+        true,
+        true,
+        true,
+        create_validated_asymmetric_dual_frequency_source_fixture,
+        |_file| {},
+        |request| {
+            request.source.collection_id = "C3622236985-ASF".to_owned();
+            request.source.collection_profile_id = "asf.nisar.l.rslc.validated.v1".to_owned();
+            request.source.provider_product_id = "G4417671784-ASF".to_owned();
+            request.source.provider_product_key = insar_core::provider_product_key(
+                "asf.nasa.earthdata",
+                "C3622236985-ASF",
+                "G4417671784-ASF",
+            )
+            .unwrap();
+            request.source.stable_asset_key = insar_core::stable_asset_key(
+                &request.source.provider_product_key,
+                "science-rslc-hdf5",
+            )
+            .unwrap();
+            request.source.crid = "P05036".to_owned();
+            request.source.product_specification_version = "1.6.0".to_owned();
+            request.source.file_name = format!("{VALIDATED_GRANULE}.h5");
+        },
+    )
 }
 
 #[allow(dead_code)] // Exported only to the feature-gated cross-crate acceptance test.
@@ -626,6 +735,70 @@ fn create_source_fixture_with_object_times(
     ssar: bool,
     track_object_times: bool,
 ) -> super::TestSourcePin {
+    create_source_fixture_with_identity(
+        path,
+        deferred_science_layout,
+        compact_v2_inventory_ballast,
+        ssar,
+        track_object_times,
+        None,
+        false,
+    )
+}
+
+pub(crate) fn create_validated_source_fixture_with_science_layout(
+    path: &Path,
+    deferred_science_layout: bool,
+    compact_v2_inventory_ballast: bool,
+) -> super::TestSourcePin {
+    create_source_fixture_with_identity(
+        path,
+        deferred_science_layout,
+        compact_v2_inventory_ballast,
+        false,
+        true,
+        Some((
+            "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001",
+            "1.6.0",
+            "NISAR_RSLC_1.6.0",
+        )),
+        false,
+    )
+}
+
+/// The Validated P05036 DHDH identity with an asymmetric dual-frequency layout
+/// (frequencyB is half the frequencyA width with its own slantRange) created
+/// in one pass, so every group keeps its original creation-time layout and the
+/// file can be served through the production Range route.
+pub(crate) fn create_validated_asymmetric_dual_frequency_source_fixture(
+    path: &Path,
+    deferred_science_layout: bool,
+    compact_v2_inventory_ballast: bool,
+) -> super::TestSourcePin {
+    create_source_fixture_with_identity(
+        path,
+        deferred_science_layout,
+        compact_v2_inventory_ballast,
+        false,
+        true,
+        Some((
+            "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001",
+            "1.6.0",
+            "NISAR_RSLC_1.6.0",
+        )),
+        true,
+    )
+}
+
+fn create_source_fixture_with_identity(
+    path: &Path,
+    deferred_science_layout: bool,
+    compact_v2_inventory_ballast: bool,
+    ssar: bool,
+    track_object_times: bool,
+    validated_identity: Option<(&'static str, &'static str, &'static str)>,
+    asymmetric_frequency_b: bool,
+) -> super::TestSourcePin {
     let science_root = if ssar {
         "/science/SSAR"
     } else {
@@ -639,19 +812,28 @@ fn create_source_fixture_with_object_times(
     };
     let route_ballast_polarization = if ssar { "LH" } else { "RV" };
     let radar_band = if ssar { "S" } else { "L" };
-    let product_specification_version = if ssar { "1.2.1" } else { "1.5.0" };
-    let granule_id = if ssar {
+    let product_specification_version = validated_identity
+        .map(|(_, version, _)| version)
+        .unwrap_or(if ssar { "1.2.1" } else { "1.5.0" });
+    let granule_id = validated_identity.map(|(granule, _, _)| granule).unwrap_or(if ssar {
         "NISAR_S1_PR_RSLC_029_063_D_079_2500_CRNA_A_20260829T135915_20260829T135945_P00500_M_P_I_001"
     } else {
         "NISAR_L1_PR_RSLC_026_093_D_083_2005_DHDH_A_20260726T155803_20260726T155837_P05023_N_F_J_001"
-    };
+    });
+    let convention_text = validated_identity
+        .map(|(_, _, convention)| convention)
+        .unwrap_or(if ssar {
+            "NISAR_RSLC_1.2.1"
+        } else {
+            "NISAR_RSLC_1.5.0"
+        });
     let mut builder = hdf5_fixture_file_builder();
     if !track_object_times {
         builder.with_fcpl(|fcpl| fcpl.obj_track_times(false));
     }
     let file = builder.create_excl(path).unwrap();
     let root = file.group("/").unwrap();
-    let convention = hdf5::types::FixedAscii::<32>::from_ascii("NISAR_RSLC_1.5.0").unwrap();
+    let convention = hdf5::types::FixedAscii::<32>::from_ascii(convention_text).unwrap();
     root.new_attr::<hdf5::types::FixedAscii<32>>()
         .create("Conventions")
         .unwrap()
@@ -720,15 +902,25 @@ fn create_source_fixture_with_object_times(
         &format!("{science_root}/RSLC/swaths/frequencyB"),
     )
     .unwrap();
+    // Asymmetric layout mirrors a real DHDH product (frequencyA is wider than
+    // frequencyB, each with its own slantRange): frequencyB has half the
+    // frequencyA columns.
+    let b_columns = if asymmetric_frequency_b { 2_usize } else { 4 };
+    let science_b = (0..4 * b_columns)
+        .map(|index| CFloat32 {
+            r: index as f32 + 0.25,
+            i: -(index as f32) - 0.5,
+        })
+        .collect::<Vec<_>>();
     for polarization in frequency_b_polarizations {
         let dataset = frequency_b
             .new_dataset::<CFloat32>()
-            .shape((4, 4))
+            .shape((4, b_columns))
             .chunk((2, 2))
             .create(polarization)
             .unwrap();
         if !deferred_science_layout {
-            dataset.write_raw(&science).unwrap();
+            dataset.write_raw(&science_b).unwrap();
         }
     }
     {
@@ -742,21 +934,29 @@ fn create_source_fixture_with_object_times(
             dataset.write_raw(&mask).unwrap();
         }
     }
-    super::write_vector(
-        &frequency_b,
-        "slantRange",
-        &[900_000.0_f64, 900_010.0, 900_020.0, 900_030.0],
-    )
-    .unwrap();
+    let (b_slant_range, b_valid_samples, b_slant_spacing) = if asymmetric_frequency_b {
+        (
+            vec![800_000.0_f64, 800_030.0],
+            [0_u32, 1, 0, 1, 0, 1, 0, 1],
+            30.0_f64,
+        )
+    } else {
+        (
+            vec![900_000.0_f64, 900_010.0, 900_020.0, 900_030.0],
+            [0_u32, 3, 0, 3, 0, 3, 0, 3],
+            10.0_f64,
+        )
+    };
+    super::write_vector(&frequency_b, "slantRange", &b_slant_range).unwrap();
     super::write_matrix(
         &frequency_b,
         "validSamplesSubSwath1",
         4,
         2,
-        &[0_u32, 3, 0, 3, 0, 3, 0, 3],
+        &b_valid_samples,
     )
     .unwrap();
-    super::write_scalar(&frequency_b, "slantRangeSpacing", &10.0_f64).unwrap();
+    super::write_scalar(&frequency_b, "slantRangeSpacing", &b_slant_spacing).unwrap();
     let identification = create_fixture_group(
         &file,
         track_object_times,
@@ -791,6 +991,10 @@ fn create_source_fixture_with_object_times(
         ("productSpecificationVersion", product_specification_version),
     ] {
         super::write_ascii_scalar::<32>(&identification, name, value).unwrap();
+    }
+    if asymmetric_frequency_b {
+        super::write_ascii_scalar::<32>(&identification, "productVersion", "1.0.20").unwrap();
+        super::write_ascii_scalar::<32>(&identification, "compositeReleaseId", "P05036").unwrap();
     }
     let orbit = create_fixture_group(
         &file,
@@ -977,7 +1181,11 @@ fn create_source_fixture_with_object_times(
                 frequency_b_polarizations[2]
             ),
         ] {
-            file.dataset(&path).unwrap().write_raw(&science).unwrap();
+            if path.contains("/frequencyB/") {
+                file.dataset(&path).unwrap().write_raw(&science_b).unwrap();
+            } else {
+                file.dataset(&path).unwrap().write_raw(&science).unwrap();
+            }
         }
         file.dataset(&format!(
             "{science_root}/RSLC/swaths/frequencyA/inputDataExceptionMask"
@@ -1074,6 +1282,15 @@ fn v2_prepared_intent(
     frequency: NisarSubsetFrequency,
     selected_polarizations: &[&str],
 ) -> NisarSubsetPreparedIntentV2 {
+    v2_prepared_intent_with_set(case, frequency, selected_polarizations, &[])
+}
+
+fn v2_prepared_intent_with_set(
+    case: &ReadyCase,
+    frequency: NisarSubsetFrequency,
+    selected_polarizations: &[&str],
+    selected_frequencies: &[NisarSubsetFrequency],
+) -> NisarSubsetPreparedIntentV2 {
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: "asf.nasa.earthdata".to_owned(),
@@ -1132,6 +1349,7 @@ fn v2_prepared_intent(
         .unwrap()
         .clone(),
         selected_frequency: frequency,
+        selected_frequencies: selected_frequencies.to_vec(),
         selected_polarizations: selected_polarizations
             .iter()
             .map(|polarization| (*polarization).to_owned())
@@ -2650,6 +2868,32 @@ fn official_multi_frequency_inventory_omits_unselected_science_payload() {
 }
 
 #[test]
+fn dual_frequency_v2_inventory_includes_both_science_groups() {
+    let case = ready_case("dual-frequency-v2-inventory");
+    let intent = v2_prepared_intent_with_set(
+        &case,
+        NisarSubsetFrequency::A,
+        &["HH"],
+        &[NisarSubsetFrequency::A, NisarSubsetFrequency::B],
+    );
+    let inventory = NisarSubsetVerifiedMetadataInventoryV2::from_verified_offline_metadata_hdf5(
+        &intent,
+        v2_source_validator(&case.source_path),
+        &case.source_path,
+        &|| false,
+    )
+    .unwrap();
+    assert!(inventory
+        .selected_science()
+        .iter()
+        .any(|science| science.source_path() == SCIENCE_PATH));
+    assert!(inventory
+        .selected_science()
+        .iter()
+        .any(|science| science.source_path() == B_HH_PATH));
+}
+
+#[test]
 fn selected_frequency_b_hv_writes_science_and_frequency_level_mask() {
     let case = ready_case_with_selection(
         "frequency-b-hv",
@@ -3221,13 +3465,44 @@ fn every_approved_frequency_and_polarization_writes_end_to_end() {
             B_MASK_PATH,
         ),
     ] {
-        let case = ready_case_with_selection(
+        let case = ready_case_with_selection_and_source_mutation(
             &format!("approved-polarization-{label}"),
             1,
-            frequency,
+            frequency.clone(),
             polarization,
             science_path,
             mask_path,
+            false,
+            |file| {
+                let identification = file.group("/science/LSAR/identification").unwrap();
+                let lists = identification
+                    .new_dataset::<hdf5::types::FixedAscii<2>>()
+                    .shape([2])
+                    .create("listOfFrequencies")
+                    .unwrap();
+                lists
+                    .write_raw(&[
+                        hdf5::types::FixedAscii::<2>::from_ascii("A").unwrap(),
+                        hdf5::types::FixedAscii::<2>::from_ascii("B").unwrap(),
+                    ])
+                    .unwrap();
+                for frequency in ["frequencyA", "frequencyB"] {
+                    let group = file
+                        .group(&format!("/science/LSAR/RSLC/swaths/{frequency}"))
+                        .unwrap();
+                    let lists = group
+                        .new_dataset::<hdf5::types::FixedAscii<2>>()
+                        .shape([2])
+                        .create("listOfPolarizations")
+                        .unwrap();
+                    lists
+                        .write_raw(&[
+                            hdf5::types::FixedAscii::<2>::from_ascii("HH").unwrap(),
+                            hdf5::types::FixedAscii::<2>::from_ascii("HV").unwrap(),
+                        ])
+                        .unwrap();
+                }
+            },
         );
         let output_root = case._root.0.join("output");
         let result = writer(&output_root)
@@ -3249,7 +3524,202 @@ fn every_approved_frequency_and_polarization_writes_end_to_end() {
             }
         );
         assert!(output.dataset(&derived_science).is_ok());
+        let frequency_label = match case.request.request.frequency {
+            NisarSubsetFrequency::A => "A",
+            NisarSubsetFrequency::B => "B",
+        };
+        let polarizations = output
+            .dataset(&format!(
+                "/science/LSAR/RSLC/swaths/frequency{frequency_label}/listOfPolarizations"
+            ))
+            .unwrap()
+            .read_raw::<hdf5::types::FixedAscii<2>>()
+            .unwrap();
+        assert_eq!(
+            polarizations,
+            vec![hdf5::types::FixedAscii::<2>::from_ascii(polarization).unwrap()]
+        );
+        let frequencies = output
+            .dataset("/science/LSAR/identification/listOfFrequencies")
+            .unwrap()
+            .read_raw::<hdf5::types::FixedAscii<2>>()
+            .unwrap();
+        assert_eq!(
+            frequencies,
+            vec![hdf5::types::FixedAscii::<2>::from_ascii(frequency_label).unwrap()]
+        );
     }
+}
+
+#[test]
+fn varlen_unicode_selection_lists_write_and_validate_end_to_end() {
+    for (label, frequency, polarization, science_path, mask_path) in [
+        (
+            "a-hh",
+            NisarSubsetFrequency::A,
+            "HH",
+            SCIENCE_PATH,
+            MASK_PATH,
+        ),
+        (
+            "b-vv",
+            NisarSubsetFrequency::B,
+            "VV",
+            B_VV_PATH,
+            B_MASK_PATH,
+        ),
+    ] {
+        let case = ready_case_with_selection_and_source_mutation(
+            &format!("varlen-unicode-selection-{label}"),
+            1,
+            frequency.clone(),
+            polarization,
+            science_path,
+            mask_path,
+            false,
+            |file| {
+                let identification = file.group("/science/LSAR/identification").unwrap();
+                if identification.link_exists("listOfFrequencies") {
+                    identification.unlink("listOfFrequencies").unwrap();
+                }
+                let freq_vals = ["A", "B"]
+                    .iter()
+                    .map(|value| value.parse::<hdf5::types::VarLenUnicode>().unwrap())
+                    .collect::<Vec<_>>();
+                identification
+                    .new_dataset::<hdf5::types::VarLenUnicode>()
+                    .shape([2])
+                    .create("listOfFrequencies")
+                    .unwrap()
+                    .write_raw(&freq_vals)
+                    .unwrap();
+                for freq in ["frequencyA", "frequencyB"] {
+                    let group = file
+                        .group(&format!("/science/LSAR/RSLC/swaths/{freq}"))
+                        .unwrap();
+                    if group.link_exists("listOfPolarizations") {
+                        group.unlink("listOfPolarizations").unwrap();
+                    }
+                    let pol_vals = ["HH", "HV", "VV"]
+                        .iter()
+                        .map(|value| value.parse::<hdf5::types::VarLenUnicode>().unwrap())
+                        .collect::<Vec<_>>();
+                    group
+                        .new_dataset::<hdf5::types::VarLenUnicode>()
+                        .shape([3])
+                        .create("listOfPolarizations")
+                        .unwrap()
+                        .write_raw(&pol_vals)
+                        .unwrap();
+                }
+            },
+        );
+        let output_root = case._root.0.join("output");
+        let result = writer(&output_root)
+            .write_and_validate(
+                &case.request,
+                &case.plan,
+                &case.transfer,
+                &case.workspace,
+                &case.metadata,
+                &|| false,
+            )
+            .unwrap();
+        let output = File::open(result.artifact_path()).unwrap();
+        let frequency_label = match case.request.request.frequency {
+            NisarSubsetFrequency::A => "A",
+            NisarSubsetFrequency::B => "B",
+        };
+        let polarizations = output
+            .dataset(&format!(
+                "/science/LSAR/RSLC/swaths/frequency{frequency_label}/listOfPolarizations"
+            ))
+            .unwrap()
+            .read_raw::<hdf5::types::VarLenUnicode>()
+            .unwrap();
+        assert_eq!(
+            polarizations,
+            vec![polarization.parse::<hdf5::types::VarLenUnicode>().unwrap()]
+        );
+        let frequencies = output
+            .dataset("/science/LSAR/identification/listOfFrequencies")
+            .unwrap()
+            .read_raw::<hdf5::types::VarLenUnicode>()
+            .unwrap();
+        assert_eq!(
+            frequencies,
+            vec![frequency_label
+                .parse::<hdf5::types::VarLenUnicode>()
+                .unwrap()]
+        );
+    }
+}
+
+#[test]
+fn fixed_ascii_chunked_selection_list_subsets_cleanly_for_single_polarization() {
+    let case = ready_case_with_selection_and_source_mutation(
+        "fixed-ascii-chunked-selection-list",
+        1,
+        NisarSubsetFrequency::A,
+        "HH",
+        "/science/LSAR/RSLC/swaths/frequencyA/HH",
+        "/science/LSAR/RSLC/swaths/frequencyA/inputDataExceptionMask",
+        false,
+        |file| {
+            let identification = file.group("/science/LSAR/identification").unwrap();
+            if identification.link_exists("listOfFrequencies") {
+                identification.unlink("listOfFrequencies").unwrap();
+            }
+            let freq_vals = [hdf5::types::FixedAscii::<1>::from_ascii("A").unwrap()];
+            identification
+                .new_dataset::<hdf5::types::FixedAscii<1>>()
+                .shape([1])
+                .chunk([1])
+                .create("listOfFrequencies")
+                .unwrap()
+                .write_raw(&freq_vals)
+                .unwrap();
+
+            let group = file.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            if group.link_exists("listOfPolarizations") {
+                group.unlink("listOfPolarizations").unwrap();
+            }
+            let pol_vals = ["HH", "HV"]
+                .iter()
+                .map(|v| hdf5::types::FixedAscii::<2>::from_ascii(v).unwrap())
+                .collect::<Vec<_>>();
+            group
+                .new_dataset::<hdf5::types::FixedAscii<2>>()
+                .shape([2])
+                .chunk([2])
+                .create("listOfPolarizations")
+                .unwrap()
+                .write_raw(&pol_vals)
+                .unwrap();
+        },
+    );
+    let output_root = case._root.0.join("output");
+    let result = writer(&output_root)
+        .write_and_validate(
+            &case.request,
+            &case.plan,
+            &case.transfer,
+            &case.workspace,
+            &case.metadata,
+            &|| false,
+        )
+        .expect("chunked FixedAscii selection list subsetting to 1 pol must succeed");
+    let output = File::open(result.artifact_path()).unwrap();
+    let pol_ds = output
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/listOfPolarizations")
+        .unwrap();
+    assert_eq!(pol_ds.shape(), vec![1]);
+    assert_eq!(pol_ds.chunk(), Some(vec![1]));
+    let written = pol_ds.read_raw::<hdf5::types::FixedAscii<2>>().unwrap();
+    assert_eq!(
+        written,
+        vec![hdf5::types::FixedAscii::<2>::from_ascii("HH").unwrap()]
+    );
 }
 
 #[test]
@@ -3874,7 +4344,7 @@ fn compressed_edge_block(
         Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
             "science/LSAR/RSLC/swaths/frequencyA/HH".to_owned()
         }
-        Hdf5ChunkDatatypeV1::UnsignedU8 => {
+        Hdf5ChunkDatatypeV1::UnsignedU8 | Hdf5ChunkDatatypeV1::UnsignedU16 => {
             "science/LSAR/RSLC/swaths/frequencyA/inputDataExceptionMask".to_owned()
         }
     };
@@ -5838,13 +6308,15 @@ mod local_qualification {
     }
 }
 
-/// Issue #8 slice 6: the writer streams every window, so the former 384 MiB
-/// whole-window working set no longer bounds the AOI; the shared 2 GiB output
-/// bound does, checked before any bulk read with the same stable code.
+/// Issue #8 slice 6 (updated for 16 GiB V2 cap): the writer streams every
+/// window, so the former 384 MiB whole-window working set no longer bounds the
+/// AOI; the shared 16 GiB output bound does, checked before any bulk read with
+/// the same stable code.
 #[test]
-fn v2_writer_output_bound_admits_june29_and_rejects_huge_windows_with_stable_code() {
+fn v2_writer_output_bound_admits_june29_and_above_two_gib_and_rejects_above_sixteen_gib() {
     use crate::nisar_subset_stream_v2::{
         v2_check_output_bytes, v2_derived_output_logical_bytes_of, V2DerivedWindowExtent,
+        V2_OUTPUT_LOGICAL_LIMIT_BYTES,
     };
     let window = |rows: u64, cols: u64| V2DerivedWindowExtent {
         component_id: 0,
@@ -5853,12 +6325,21 @@ fn v2_writer_output_bound_admits_june29_and_rejects_huge_windows_with_stable_cod
         line_end_exclusive: rows,
         sample_start: 0,
         sample_end_exclusive: cols,
+        mask_element_bytes: 1,
     };
     // The retained June29 window (14848 x 8192, one polarization) needed about
     // 1044 MiB of science and mask and failed the old 384 MiB capture limit.
     let june29 = v2_derived_output_logical_bytes_of([window(14_848, 8_192)]).unwrap();
     assert_eq!(june29, 14_848 * 8_192 * 9 + (14_848 + 8_192) * 8);
     assert_eq!(v2_check_output_bytes(Some(june29)), Ok(june29));
+    // A > 4 GiB single-polarization window (~5.27 GiB) is admitted under 16 GiB.
+    let over_four_gib = v2_derived_output_logical_bytes_of([window(30_720, 20_480)]).unwrap();
+    assert!(over_four_gib > 4 * 1024 * 1024 * 1024);
+    assert!(over_four_gib < V2_OUTPUT_LOGICAL_LIMIT_BYTES);
+    assert_eq!(
+        v2_check_output_bytes(Some(over_four_gib)),
+        Ok(over_four_gib)
+    );
     let refusal = v2_check_output_bytes(v2_derived_output_logical_bytes_of([window(
         100_000, 100_000,
     )]))
@@ -5912,4 +6393,836 @@ fn v2_axis_windows_never_read_the_full_source_axis_and_cancel_between_bounded_sl
         super::v2_axis_max_read_values_for_test(),
         super::V2_AXIS_READ_CHUNK_VALUES
     );
+}
+
+#[test]
+fn uint16_mask_streaming_write_and_validate_preserves_values_and_dtype() {
+    let root = TempDirectory::new("uint16-mask-writer");
+    let source_path = root.0.join("source_u16_mask.h5");
+    let output_path = root.0.join("subset_u16_mask.h5");
+    let mask_values = [
+        0x0101_u16, 0x0202, 0x0303, 0x0404, 0x0505, 0x0606, 0x0707, 0x0808, 0x0909, 0x0a0a, 0x0b0b,
+        0x0c0c, 0x0d0d, 0x0e0e, 0x0f0f, 0x1010,
+    ];
+    {
+        let file = File::create_excl(&source_path).unwrap();
+        let group = file
+            .create_group("/science/SSAR/RSLC/swaths/frequencyA")
+            .unwrap();
+        group
+            .new_dataset::<u16>()
+            .shape((4, 4))
+            .chunk((4, 4))
+            .deflate(4)
+            .create("inputDataExceptionMask")
+            .and_then(|ds| ds.write_raw(&mask_values))
+            .unwrap();
+        file.flush().unwrap();
+    }
+
+    let mask_source_dataset = "/science/SSAR/RSLC/swaths/frequencyA/inputDataExceptionMask";
+    let block = VerifiedHdf5ChunkBlockV1 {
+        dataset_path: mask_source_dataset.to_owned(),
+        component_id: 0,
+        logical_chunk: [0, 0],
+        dataset_shape: [4, 4],
+        chunk_shape: [4, 4],
+        datatype: Hdf5ChunkDatatypeV1::UnsignedU16,
+        datatype_sha256: supported_datatype_sha256(Hdf5ChunkDatatypeV1::UnsignedU16).unwrap(),
+        fill_value_definition: Hdf5FillValueDefinitionV1::Default,
+        fill_value_hex: Some("0000".to_owned()),
+        filter_pipeline: Hdf5ChunkFilterPipelineV1::ShuffleDeflate { level: 4 },
+        part_path: source_path.clone(),
+        allocation: VerifiedHdf5ChunkAllocationV1::Allocated {
+            bytes: Arc::from(vec![0_u8; 0]),
+        },
+    };
+    let material = super::DerivedWindowMaterial {
+        window: insar_core::NisarSubsetLogicalWindowV1 {
+            component_id: 0,
+            frequency: NisarSubsetFrequency::A,
+            polarization: "HH".to_owned(),
+            swath: "SSAR_RSLC".to_owned(),
+            dataset_path: "/science/SSAR/RSLC/swaths/frequencyA/HH".to_owned(),
+            source_shape: [4, 4],
+            chunk_shape: [4, 4],
+            dtype: "CFloat32".to_owned(),
+            line_start: 1,
+            line_end_exclusive: 3,
+            sample_start: 1,
+            sample_end_exclusive: 4,
+            expected_shape: [2, 3],
+            margin_lines: 0,
+            margin_samples: 0,
+            mapping_confidence: insar_core::NisarSubsetMappingConfidence::ReferenceBounded,
+            validity_mask_required: true,
+        },
+        root_path: "/science/SSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA"
+            .to_owned(),
+        science_path:
+            "/science/SSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/HH"
+                .to_owned(),
+        mask_path: Some(
+            "/science/SSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/inputDataExceptionMask"
+                .to_owned(),
+        ),
+        mask_chunk_shape: Some([2, 3]),
+        line_coordinates: vec![0.0, 1.0],
+        sample_coordinates: vec![10.0, 20.0, 30.0],
+    };
+
+    let out_file = File::create_excl(&output_path).unwrap();
+    let out_group = out_file.create_group(&material.root_path).unwrap();
+    let out_mask = out_group
+        .new_dataset::<u16>()
+        .shape((2, 3))
+        .chunk((2, 3))
+        .create("inputDataExceptionMask")
+        .unwrap();
+    let blocks = [block];
+    super::write_mask_window_streaming(&out_mask, &material, &blocks, &|| false)
+        .expect("write_mask_window_streaming must support uint16 mask chunks");
+    out_file.flush().unwrap();
+    let written: Vec<u16> = out_mask.read_raw().unwrap();
+    assert_eq!(
+        written,
+        vec![0x0606, 0x0707, 0x0808, 0x0a0a, 0x0b0b, 0x0c0c]
+    );
+
+    super::validate_mask_window_streaming(&out_mask, &material, &blocks, &|| false)
+        .expect("validate_mask_window_streaming must verify uint16 mask dataset");
+}
+
+#[test]
+fn ssar_metadata_validation_verifies_ssar_attitude_and_rejects_corruption() {
+    let mut case = ready_case("ssar-attitude-validation");
+    let ssar_path = case._root.0.join("ssar-only.h5");
+    let _ssar_pin = create_ssar_source_fixture_with_science_layout(&ssar_path, false, true);
+    for binding in &mut case.metadata.dataset_bindings {
+        binding.path = binding.path.replacen("/science/LSAR/", "/science/SSAR/", 1);
+    }
+
+    {
+        let ssar_file = File::open(&ssar_path).unwrap();
+        assert!(
+            ssar_file.group("/science/LSAR").is_err(),
+            "SSAR fixture must not contain /science/LSAR"
+        );
+        super::validate_metadata(&ssar_file, &case.metadata).expect(
+            "validate_metadata must validate /science/SSAR/RSLC/metadata/attitude dynamically",
+        );
+    }
+
+    {
+        let rw = File::open_rw(&ssar_path).unwrap();
+        let quat = rw
+            .dataset("/science/SSAR/RSLC/metadata/attitude/quaternions")
+            .unwrap();
+        quat.write_raw(&[0.5_f64, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0])
+            .unwrap();
+        rw.flush().unwrap();
+    }
+
+    let ssar_file = File::open(&ssar_path).unwrap();
+    assert!(
+        matches!(
+            super::validate_metadata(&ssar_file, &case.metadata),
+            Err(NisarSubsetWriteError::ValidationFailed)
+        ),
+        "tampering /science/SSAR/RSLC/metadata/attitude/quaternions must fail validate_metadata"
+    );
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn macos_candidate_bootstrap_retains_open_fd_across_persist_and_rejects_swapped_path() {
+    let dir = TempDirectory::new("nisar-macos-bootstrap");
+    let candidate_path = dir.0.join("candidate.part");
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    assert!(
+        bootstrap.file.is_some(),
+        "macOS bootstrap must retain its O_CREAT|O_EXCL fd across HDF5 write"
+    );
+    assert!(bootstrap.persisted);
+    fs::write(&candidate_path, b"committed-subset-bytes").unwrap();
+    let sealed = bootstrap.seal().expect("sync and seal succeed");
+    assert_eq!(sealed.identity.size, b"committed-subset-bytes".len() as u64);
+    drop(sealed);
+
+    let swapped_path = dir.0.join("swapped.part");
+    let mut swapped_bootstrap = super::V2CandidateBootstrap::create(&swapped_path).unwrap();
+    swapped_bootstrap.persist_for_write().unwrap();
+    fs::remove_file(&swapped_path).unwrap();
+    fs::write(&swapped_path, b"attacker-swapped-file").unwrap();
+    assert_eq!(
+        swapped_bootstrap.sync(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert!(matches!(
+        swapped_bootstrap.seal(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    ));
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn macos_exfat_ephemeral_inode_rule_is_gated_to_exfat_and_signed_negative_inodes() {
+    use std::os::fd::AsRawFd;
+
+    assert!(super::is_ephemeral_fskit_exfat_inode(
+        18_446_744_073_707_711_155_u64
+    ));
+    assert!(!super::is_ephemeral_fskit_exfat_inode(3_647_517_u64));
+
+    let mut exfat_stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    for (idx, byte) in b"exfat\0".iter().enumerate() {
+        exfat_stat.f_fstypename[idx] = *byte as libc::c_char;
+    }
+    assert!(super::macos_statfs_is_exfat(&exfat_stat));
+
+    let mut apfs_stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    for (idx, byte) in b"apfs\0".iter().enumerate() {
+        apfs_stat.f_fstypename[idx] = *byte as libc::c_char;
+    }
+    assert!(!super::macos_statfs_is_exfat(&apfs_stat));
+
+    let dir = TempDirectory::new("nisar-macos-non-exfat");
+    let path = dir.0.join("probe.h5");
+    let file = fs::File::create(&path).unwrap();
+    let recorded = super::CandidateFileIdentity {
+        platform: "unix".to_owned(),
+        device_id: 99,
+        file_id: 18_446_744_073_707_711_155_u64,
+        size: 0,
+    };
+    let committed = super::CandidateFileIdentity {
+        platform: "unix".to_owned(),
+        device_id: 99,
+        file_id: 3_647_517_u64,
+        size: 1024,
+    };
+    assert!(
+        !super::macos_candidate_identity_compatible(&recorded, &committed, file.as_raw_fd()),
+        "ephemeral-to-committed inode transition must be rejected on non-exfat mounts"
+    );
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn macos_ephemeral_exfat_recovery_never_deletes_unrelated_positive_inode_replacement() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = TempDirectory::new("nisar-macos-foreign-delete");
+    let target_path = dir.0.join("candidate.part");
+    let foreign_bytes = b"foreign-positive-inode-user-data";
+    fs::write(&target_path, foreign_bytes).unwrap();
+    let dev = fs::metadata(&target_path).unwrap().dev();
+
+    let ephemeral_recorded = super::CandidateFileIdentity {
+        platform: "unix".to_owned(),
+        device_id: dev,
+        file_id: 18_446_744_073_707_711_155_u64,
+        size: 0,
+    };
+
+    // Crash recovery without a live descriptor must refuse to unlink any
+    // positive-inode file on the same device when only an ephemeral inode was
+    // anchored, leaving the foreign file intact.
+    assert_eq!(
+        super::remove_candidate_if_identity_matches(&target_path, &ephemeral_recorded),
+        Ok(false)
+    );
+    assert_eq!(fs::read(&target_path).unwrap(), foreign_bytes);
+
+    // Live cleanup with an open descriptor must likewise keep the swapped
+    // foreign file intact when the open fd no longer matches `target_path`.
+    let displaced_path = dir.0.join("original.part");
+    let live_file = fs::File::create(&displaced_path).unwrap();
+    assert_eq!(
+        super::remove_candidate_if_live_descriptor_matches(
+            &target_path,
+            &ephemeral_recorded,
+            &live_file,
+        ),
+        Ok(false)
+    );
+    assert_eq!(fs::read(&target_path).unwrap(), foreign_bytes);
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn verify_for_write_and_write_v2_candidate_never_truncate_swapped_path() {
+    let dir = TempDirectory::new("nisar-macos-no-trunc-swap");
+    let candidate_path = dir.0.join("candidate.part");
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+
+    // Bootstrap HDF5 path must resolve to our descriptor (`/dev/fd/<n>`), never
+    // to the directory pathname that could be swapped concurrently.
+    let hdf5_target = bootstrap.hdf5_path();
+    assert_ne!(hdf5_target, candidate_path);
+    assert!(
+        hdf5_target
+            .to_str()
+            .is_some_and(|s| s.starts_with("/dev/fd/")),
+        "expected /dev/fd descriptor path, got {hdf5_target:?}"
+    );
+
+    let foreign_bytes = b"important-swapped-target-content";
+    fs::remove_file(&candidate_path).unwrap();
+    fs::write(&candidate_path, foreign_bytes).unwrap();
+
+    assert_eq!(
+        bootstrap.verify_for_write(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
+
+    // Calling `create_v2_candidate_hdf5_file` directly with a raw named path instead
+    // of `/dev/fd/<n>` must also fail closed without truncating `candidate_path`.
+    assert!(matches!(
+        super::create_v2_candidate_hdf5_file(&candidate_path),
+        Err(super::NisarSubsetWriteError::OutputUnsafe)
+    ));
+    assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn v2_candidate_cleanup_surfaces_and_preserves_late_swap_st_nlink_error() {
+    let dir = TempDirectory::new("nisar-macos-late-swap-cleanup-err");
+    let candidate_path = dir.0.join("candidate.part");
+    let extra_link = dir.0.join("late-swap-hardlink.part");
+
+    // 1) Explicit `finish()` surfaces `RecoveryInvalid` when `unlinkat` detects `st_nlink != 0`.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let mut cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    cleanup.bind_identity(bootstrap.identity());
+    cleanup.bind_live_file(bootstrap.try_clone_file());
+    let link_target = extra_link.clone();
+    *super::V2_BEFORE_LIVE_UNLINK_HOOK.lock().unwrap() = Some(Box::new(move |path| {
+        fs::hard_link(path, &link_target).unwrap();
+    }));
+    let finish_err = cleanup.finish().unwrap_err();
+    assert_eq!(finish_err, super::NisarSubsetWriteError::RecoveryInvalid);
+    assert!(!candidate_path.exists());
+    assert!(extra_link.exists());
+    drop(bootstrap);
+    fs::remove_file(&extra_link).unwrap();
+
+    // 2) Implicit `Drop` also preserves the `RecoveryInvalid` error rather than discarding it silently.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let observed_drop_err = Arc::new(std::sync::Mutex::new(None));
+    let mut cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    cleanup.attach_error_observer_for_test(Arc::clone(&observed_drop_err));
+    cleanup.bind_identity(bootstrap.identity());
+    cleanup.bind_live_file(bootstrap.try_clone_file());
+    let link_target = extra_link.clone();
+    *super::V2_BEFORE_LIVE_UNLINK_HOOK.lock().unwrap() = Some(Box::new(move |path| {
+        fs::hard_link(path, &link_target).unwrap();
+    }));
+    drop(cleanup);
+    assert_eq!(
+        *observed_drop_err.lock().unwrap(),
+        Some(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    drop(bootstrap);
+    fs::remove_file(&extra_link).unwrap();
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn v2_candidate_cleanup_surfaces_late_swap_recovery_invalid_over_cancellation() {
+    let dir = TempDirectory::new("nisar-macos-cancel-late-swap");
+    let candidate_path = dir.0.join("candidate.part");
+    let extra_link = dir.0.join("late-swap-hardlink.part");
+
+    // Normal cancellation with clean cleanup keeps `Cancelled`.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let mut clean_cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    clean_cleanup.bind_identity(bootstrap.identity());
+    clean_cleanup.bind_live_file(bootstrap.try_clone_file());
+    let clean_cancel = super::reconcile_v2_candidate_step_and_cleanup(
+        Err(super::NisarSubsetWriteError::Cancelled),
+        clean_cleanup,
+    )
+    .err();
+    assert_eq!(clean_cancel, Some(super::NisarSubsetWriteError::Cancelled));
+    assert!(!candidate_path.exists());
+    drop(bootstrap);
+
+    // Cancellation paired with late-swap detection (`st_nlink != 0` after `unlinkat`)
+    // must surface `RecoveryInvalid` rather than masking it as `Cancelled`.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let mut cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    cleanup.bind_identity(bootstrap.identity());
+    cleanup.bind_live_file(bootstrap.try_clone_file());
+    let link_target = extra_link.clone();
+    *super::V2_BEFORE_LIVE_UNLINK_HOOK.lock().unwrap() = Some(Box::new(move |path| {
+        fs::hard_link(path, &link_target).unwrap();
+    }));
+    let masked_check = super::reconcile_v2_candidate_step_and_cleanup(
+        Err(super::NisarSubsetWriteError::Cancelled),
+        cleanup,
+    )
+    .err();
+    assert_eq!(
+        masked_check,
+        Some(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert!(extra_link.exists());
+    drop(bootstrap);
+    fs::remove_file(&extra_link).unwrap();
+}
+
+#[cfg(all(feature = "nisar-subset-production", windows))]
+#[test]
+fn windows_pre_anchor_abrupt_exit_auto_deletes_candidate_and_pin_rejects_swap() {
+    const CHILD_ENV: &str = "EOSTAGE_TEST_WINDOWS_ABRUPT_BOOTSTRAP_PATH";
+    if let Some(child_path) = std::env::var_os(CHILD_ENV) {
+        let bootstrap = super::V2CandidateBootstrap::create(Path::new(&child_path)).unwrap();
+        // Skip Drop to simulate abrupt process termination before anchor persistence.
+        std::mem::forget(bootstrap);
+        std::process::exit(0);
+    }
+
+    let dir = TempDirectory::new("nisar-windows-abrupt-pre-anchor");
+    let candidate_path = dir.0.join("candidate.part");
+
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("nisar_subset_writer::tests::windows_pre_anchor_abrupt_exit_auto_deletes_candidate_and_pin_rejects_swap")
+        .env(CHILD_ENV, &candidate_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        !candidate_path.exists(),
+        "Windows delete-pending handle must auto-delete unanchored candidate on abrupt exit"
+    );
+
+    // Full bootstrap -> persist -> verify -> seal lifecycle succeeds without sharing violations.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    bootstrap.verify_for_write().unwrap();
+    let sealed = bootstrap.seal().unwrap();
+    drop(sealed);
+    fs::remove_file(&candidate_path).unwrap();
+
+    // Swapping the candidate between clearing delete-pending and acquiring the pin
+    // must fail closed with `RecoveryInvalid` without truncating the swapped file.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    let foreign_bytes = b"foreign-windows-swap-bytes";
+    *super::V2_WINDOWS_AFTER_CLEAR_BEFORE_PIN_HOOK
+        .lock()
+        .unwrap() = Some(Box::new(move |path| {
+        fs::remove_file(path).unwrap();
+        fs::write(path, foreign_bytes).unwrap();
+    }));
+    assert_eq!(
+        bootstrap.persist_for_write(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
+}
+
+#[test]
+fn derive_bounding_polygon_uses_actual_geolocation_axes_for_extended_lut() {
+    let mut case = ready_case("extended-geo-lut");
+    let geo_path = "/science/LSAR/RSLC/metadata/geolocationGrid";
+    let geo_time = [990.0_f64, 1000.0, 1001.5, 1011.5];
+    let geo_range = [799_970.0_f64, 800_000.0, 800_030.0, 800_060.0];
+    let mut geo_x = Vec::with_capacity(16);
+    let mut geo_y = Vec::with_capacity(16);
+    for row in 0..4 {
+        for col in 0..4 {
+            geo_x.push(35.0 + col as f64);
+            geo_y.push(8.0 + row as f64);
+        }
+    }
+    case.metadata.evidence.geolocation_shape = [1, 4, 4];
+    case.metadata.evidence.geolocation_x = geo_x;
+    case.metadata.evidence.geolocation_y = geo_y;
+    for (suffix, axis) in [("zeroDopplerTime", &geo_time), ("slantRange", &geo_range)] {
+        let target_path = format!("{geo_path}/{suffix}");
+        let binding = case
+            .metadata
+            .dataset_bindings
+            .iter_mut()
+            .find(|binding| binding.path == target_path)
+            .expect("geolocation axis binding");
+        binding.shape = vec![axis.len() as u64];
+        binding.chunk_shape = None;
+        let bytes = axis
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect::<Vec<u8>>();
+        binding.value = Some(std::sync::Arc::from(bytes));
+    }
+
+    let mut material = super::DerivedWindowMaterial {
+        window: case.request.mapping.windows[0].clone(),
+        root_path: "/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA"
+            .to_owned(),
+        science_path:
+            "/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/HH"
+                .to_owned(),
+        line_coordinates: vec![1000.0, 1000.5, 1001.0],
+        sample_coordinates: vec![800_010.0, 800_020.0, 800_030.0],
+        mask_path: None,
+        mask_chunk_shape: None,
+    };
+    material.window.source_shape = [4, 4];
+    material.window.line_start = 0;
+    material.window.line_end_exclusive = 3;
+    material.window.sample_start = 1;
+    material.window.sample_end_exclusive = 4;
+
+    let v1_poly = super::derive_bounding_polygon(&case.metadata, &[material]).unwrap();
+    let min_x = 36.0 + 1.0 / 3.0;
+    let max_x = 37.0_f64;
+    let min_y = 9.0_f64;
+    let max_y = 9.0 + 2.0 / 3.0;
+    let expected = format!(
+        "POLYGON (({min_x:.12} {min_y:.12}, {max_x:.12} {min_y:.12}, {max_x:.12} {max_y:.12}, {min_x:.12} {max_y:.12}, {min_x:.12} {min_y:.12}))"
+    );
+    assert_eq!(v1_poly, expected);
+
+    let shared_poly = super::derive_bounding_polygon_from_axes(
+        &case.metadata.evidence,
+        &case.metadata.dataset_bindings,
+        &[super::GeoWindowAxesSpan {
+            line_first: 1000.0,
+            line_last: 1001.0,
+            sample_first: 800_010.0,
+            sample_last: 800_030.0,
+        }],
+    )
+    .unwrap();
+    assert_eq!(shared_poly, expected);
+}
+
+#[test]
+fn v1_writer_widens_fixed_ascii27_identification_timestamps_to_29_without_z() {
+    let case = ready_case_with_selection_and_source_mutation(
+        "v1-fixed-ascii27-ts",
+        1,
+        NisarSubsetFrequency::A,
+        "HH",
+        SCIENCE_PATH,
+        MASK_PATH,
+        false,
+        |file| {
+            let id = file.group("/science/LSAR/identification").unwrap();
+            for (name, val) in [
+                ("zeroDopplerStartTime", "2026-07-26T15:58:03.000000Z"),
+                ("zeroDopplerEndTime", "2026-07-26T15:58:37.000000Z"),
+            ] {
+                if id.link_exists(name) {
+                    id.unlink(name).unwrap();
+                }
+                super::write_ascii_scalar::<27>(&id, name, val).unwrap();
+                let ds = id.dataset(name).unwrap();
+                let desc = hdf5::types::FixedAscii::<32>::from_ascii("UTC time").unwrap();
+                ds.new_attr::<hdf5::types::FixedAscii<32>>()
+                    .create("description")
+                    .unwrap()
+                    .write_scalar(&desc)
+                    .unwrap();
+            }
+        },
+    );
+    let output_root = case._root.0.join("output");
+    let result = writer(&output_root)
+        .write_and_validate(
+            &case.request,
+            &case.plan,
+            &case.transfer,
+            &case.workspace,
+            &case.metadata,
+            &|| false,
+        )
+        .expect("V1 writer must widen FixedAscii<27> timestamps cleanly to 29 chars without 'Z'");
+    let output = File::open(result.artifact_path()).unwrap();
+    let id = output.group("/science/LSAR/identification").unwrap();
+    for name in ["zeroDopplerStartTime", "zeroDopplerEndTime"] {
+        let ds = id.dataset(name).unwrap();
+        assert_eq!(
+            ds.dtype().unwrap().to_descriptor().unwrap(),
+            hdf5::types::TypeDescriptor::FixedAscii(29)
+        );
+        let value = super::read_fixed_ascii_dataset(&ds).unwrap();
+        assert_eq!(value.len(), 29);
+        assert!(!value.ends_with('Z'), "{name} must not end with Z: {value}");
+        assert!(ds.attr("description").is_ok());
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+#[test]
+fn v2_security_deadline_exceeded_maps_to_retryable_persistence_with_subreason() {
+    use crate::artifact_validation::{ArtifactValidationError, ArtifactValidationIssue};
+    use crate::nisar_hdf5_validation::validate_v2_derived_hdf5_security_with_deadline;
+
+    super::clear_v2_writer_validation_subreason();
+    let deadline_err = super::map_v2_security_validation_error(
+        ArtifactValidationError::structure_invalid(ArtifactValidationIssue::DeadlineExceeded),
+    );
+    assert_eq!(deadline_err, super::NisarSubsetWriteError::Persistence);
+    assert_eq!(
+        super::take_last_nisar_v2_writer_validation_subreason().as_deref(),
+        Some("security:DeadlineExceeded")
+    );
+
+    let local_read_err = super::map_v2_security_validation_error(
+        ArtifactValidationError::local_read_failed(ArtifactValidationIssue::Hdf5Open),
+    );
+    assert_eq!(local_read_err, super::NisarSubsetWriteError::Persistence);
+    assert_eq!(
+        super::take_last_nisar_v2_writer_validation_subreason().as_deref(),
+        Some("security:Hdf5Open")
+    );
+
+    let security_err = super::map_v2_security_validation_error(
+        ArtifactValidationError::structure_invalid(ArtifactValidationIssue::LinkNotHard),
+    );
+    assert_eq!(
+        security_err,
+        super::NisarSubsetWriteError::PostWriteScienceValidation
+    );
+    assert_eq!(
+        super::take_last_nisar_v2_writer_validation_subreason().as_deref(),
+        Some("security:LinkNotHard")
+    );
+
+    // Zero-deadline check against a real HDF5 file must report DeadlineExceeded
+    // (which maps to retryable Persistence, not PostWriteScienceValidation).
+    let case = validated_asymmetric_dual_frequency_ready_case("v2-security-zero-deadline");
+    let err = validate_v2_derived_hdf5_security_with_deadline(
+        &case.source_path,
+        &[],
+        std::time::Duration::ZERO,
+    )
+    .expect_err("zero deadline must expire");
+    assert_eq!(err.issue(), ArtifactValidationIssue::DeadlineExceeded);
+    assert_eq!(
+        super::map_v2_security_validation_error(err),
+        super::NisarSubsetWriteError::Persistence
+    );
+}
+
+#[cfg(feature = "nisar-subset-production")]
+#[test]
+fn v2_verify_identity_error_maps_to_recovery_invalid_and_keeps_exfat_guard_strict_on_non_exfat() {
+    let err = super::v2_verify_identity_error();
+    assert_eq!(err, super::NisarSubsetWriteError::RecoveryInvalid);
+    assert_eq!(
+        super::take_last_nisar_v2_writer_validation_subreason().as_deref(),
+        Some("identity_mismatch")
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let dir = TempDirectory::new("nisar-v2-guard-identity");
+        let path = dir.0.join("cand.h5");
+        let file = fs::File::create(&path).unwrap();
+        let exact = super::candidate_file_identity(&file).unwrap();
+        assert!(super::candidate_guard_identity_compatible(
+            &exact, &exact, &file
+        ));
+        let ephemeral = super::CandidateFileIdentity {
+            platform: "unix".to_owned(),
+            device_id: exact.device_id,
+            file_id: 18_446_744_073_707_489_407_u64,
+            size: exact.size,
+        };
+        assert!(
+            !super::candidate_guard_identity_compatible(&ephemeral, &exact, &file),
+            "ephemeral->committed transition must remain rejected on non-ExFAT mounts"
+        );
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+#[test]
+fn v2_dual_frequency_partial_edge_chunk_writes_and_validates_bit_exact() {
+    let case = validated_asymmetric_dual_frequency_ready_case("v2-dual-freq-partial-edge");
+    let source = File::open(&case.source_path).unwrap();
+    let shape = source
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
+        .unwrap()
+        .shape();
+    assert!(
+        shape[0] > 0 && shape[1] > 0,
+        "fixture must contain non-empty dual-frequency science arrays"
+    );
+    let output_root = case._root.0.join("output");
+    let result = writer(&output_root)
+        .write_and_validate(
+            &case.request,
+            &case.plan,
+            &case.transfer,
+            &case.workspace,
+            &case.metadata,
+            &|| false,
+        )
+        .expect("dual-frequency fixture must write and validate bit-exact");
+    assert!(result.artifact_path().is_file());
+    // Also verify the derived V2 security check passes with the production 60 s deadline.
+    crate::nisar_hdf5_validation::validate_v2_derived_hdf5_security(result.artifact_path(), &[])
+        .expect("derived dual-frequency candidate must pass V2 security check");
+}
+
+#[cfg(feature = "nisar-subset-production")]
+#[test]
+#[ignore = "requires INSAR_F015_RECOVERY_DIR, INSAR_F015_META_JSON, INSAR_F015_OUTPUT_DIR"]
+fn real_f015_write_and_validate_v2_on_output_dir() {
+    let recovery_dir =
+        PathBuf::from(std::env::var("INSAR_F015_RECOVERY_DIR").expect("INSAR_F015_RECOVERY_DIR"));
+    let meta_json_path =
+        PathBuf::from(std::env::var("INSAR_F015_META_JSON").expect("INSAR_F015_META_JSON"));
+    let output_dir =
+        PathBuf::from(std::env::var("INSAR_F015_OUTPUT_DIR").expect("INSAR_F015_OUTPUT_DIR"));
+    fs::create_dir_all(&output_dir).unwrap();
+
+    let pw: serde_json::Value =
+        serde_json::from_slice(&fs::read(recovery_dir.join("planning-workspace-v2.json")).unwrap())
+            .unwrap();
+    let sc: serde_json::Value =
+        serde_json::from_slice(&fs::read(recovery_dir.join("science-checkpoint-v2.json")).unwrap())
+            .unwrap();
+    let meta_json: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read(&meta_json_path).unwrap()).unwrap();
+
+    let prepared_intent = insar_store::parse_nisar_subset_prepared_intent_v2_envelope(&meta_json)
+        .unwrap()
+        .unwrap()
+        .intent()
+        .unwrap();
+    let frozen_plan = insar_store::parse_nisar_subset_plan_v2_envelope(&meta_json)
+        .unwrap()
+        .unwrap()
+        .plan()
+        .unwrap();
+    let physical_plan: crate::nisar_planning_v2::NisarSubsetPhysicalExecutionPlanV2 =
+        serde_json::from_value(pw["physical_plan"].clone()).unwrap();
+
+    let selection = super::VerifiedSubsetWriteSelection {
+        task_id: sc["task_id"].as_str().unwrap().to_owned(),
+        item_id: sc["item_id"].as_str().unwrap().to_owned(),
+        prepared_intent,
+        frozen_plan,
+        physical_plan,
+        completed_range_request_counts: Vec::new(),
+        science_checkpoint_sha256: sc["checkpoint_sha256"].as_str().unwrap().to_owned(),
+        completed_range_evidence_sha256: "0".repeat(64),
+        science_accounting: super::VerifiedScienceAccountingBindingV2 {
+            planning_request_count: sc["committed_planning_request_count"].as_u64().unwrap(),
+            planning_response_body_bytes: sc["committed_planning_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            reserved_science_request_count: sc["reserved_science_request_count"].as_u64().unwrap(),
+            reserved_science_response_body_bytes: sc["reserved_science_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            issued_science_request_count: sc["issued_science_request_count"].as_u64().unwrap(),
+            observed_science_response_body_bytes: sc["observed_science_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            committed_science_request_count: sc["committed_science_request_count"]
+                .as_u64()
+                .unwrap(),
+            committed_science_response_body_bytes: sc["committed_science_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            failed_science_request_count: sc["failed_science_request_count"].as_u64().unwrap(),
+            indeterminate_science_request_count: sc["indeterminate_science_request_count"]
+                .as_u64()
+                .unwrap(),
+            indeterminate_science_response_body_bytes: sc
+                ["indeterminate_science_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            coalesced_gap_response_body_bytes: sc["coalesced_gap_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            coalesced_follower_range_count: sc["coalesced_follower_range_count"].as_u64().unwrap(),
+            resumed_bytes: sc["resumed_bytes"].as_u64().unwrap(),
+        },
+        derived_artifact_id: "nisar-rslc-subset-f015-item105-verify".to_owned(),
+        artifact_file_name: "F015_ITEM105_VERIFY.h5".to_owned(),
+        selection_sha256: "1".repeat(64),
+    };
+
+    // Open owner's ranges.part strictly read-only.
+    let source_path = recovery_dir.join("ranges.part");
+    let descriptors = super::build_v2_window_materials(&selection).unwrap();
+    let t_meta = std::time::Instant::now();
+    let metadata = super::capture_v2_writer_metadata_closure(&selection, &source_path, &|| false)
+        .expect("F015 metadata closure capture");
+    eprintln!(
+        "F015_META_CAPTURE elapsed_ms={}",
+        t_meta.elapsed().as_millis()
+    );
+    let t_win = std::time::Instant::now();
+    let materials =
+        super::capture_v2_window_materials(&selection, &source_path, descriptors, &|| false)
+            .expect("F015 window material capture");
+    eprintln!(
+        "F015_WINDOW_CAPTURE elapsed_ms={}",
+        t_win.elapsed().as_millis()
+    );
+
+    let cand_path = output_dir.join("F015_ITEM105_VERIFY.h5.tmp");
+    let _ = fs::remove_file(&cand_path);
+    let mut bootstrap = super::V2CandidateBootstrap::create(&cand_path).unwrap();
+    eprintln!("F015_BOOTSTRAP_IDENTITY={:?}", bootstrap.identity());
+    bootstrap.persist_for_write().unwrap();
+    bootstrap.verify_for_write().unwrap();
+
+    let t_write = std::time::Instant::now();
+    super::write_v2_candidate(
+        &bootstrap.hdf5_path(),
+        &selection,
+        &metadata,
+        &materials,
+        &source_path,
+        &|| false,
+    )
+    .expect("F015 write_v2_candidate");
+    eprintln!("F015_WRITE elapsed_ms={}", t_write.elapsed().as_millis());
+
+    bootstrap.sync().expect("F015 bootstrap.sync");
+    let candidate = bootstrap.seal().expect("F015 bootstrap.seal");
+    eprintln!("F015_SEALED_IDENTITY={:?}", candidate.identity);
+
+    let t_val = std::time::Instant::now();
+    let validation = super::validate_v2_candidate(
+        &candidate,
+        &selection,
+        &metadata,
+        &materials,
+        &source_path,
+        &|| false,
+        super::WriterFailpointV2::None,
+    );
+    let val_ms = t_val.elapsed().as_millis();
+    let subreason = super::take_last_nisar_v2_writer_validation_subreason();
+    let _ = fs::remove_file(&cand_path);
+    match validation {
+        Ok(v) => {
+            eprintln!(
+                "F015_VALIDATE_OK elapsed_ms={val_ms} size={} sha256={}",
+                v.artifact_size_bytes, v.artifact_sha256
+            );
+        }
+        Err(err) => {
+            panic!("F015_VALIDATE_ERR elapsed_ms={val_ms} err={err:?} subreason={subreason:?}");
+        }
+    }
 }

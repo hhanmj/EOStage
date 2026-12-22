@@ -254,7 +254,13 @@ function installOrbitBridge({
   return { pageCalls, updates };
 }
 
-test("三景附属行紧跟所属景，单景也可展开，独立回退不缩进且不收起任务徽章", async () => {
+function orbitExpandButton(container: HTMLElement) {
+  const card = container.querySelector<HTMLElement>('[data-task-id="companion-without-source-prefix"]');
+  assert.ok(card);
+  return within(card).getByRole("button", { name: "展开分景进度" });
+}
+
+test("影像与精密轨道分别显示，轨道卡片独立展开和收起", async () => {
   const source = orbitSourceTask();
   const companion = orbitCompanionTask();
   installOrbitBridge({
@@ -264,37 +270,21 @@ test("三景附属行紧跟所属景，单景也可展开，独立回退不缩�
     ]),
   });
   const view = render(<DesktopDownloadDrawer open variant="page" tasks={[source, companion]} />);
-  const group = view.getByRole("group", { name: "Sentinel-1 批次 的任务组" });
-  assert.ok(group);
-  assert.match(group.textContent ?? "", /\(1\)|Sentinel-1 批次/);
-  assert.ok(view.getByText("(1)"));
-  fireEvent.click(view.getByRole("button", { name: "展开分景与配套数据" }));
+  assert.ok(view.container.querySelector('[data-task-id="source-image"]'));
+  assert.ok(view.getByText("(2)"));
+  fireEvent.click(orbitExpandButton(view.container));
   await settle();
   assert.equal(view.getAllByText("AUX_POEORB").length, 3);
   assert.ok(view.getByText("待补"));
   assert.ok(view.getByText(ORBIT_CHECK_TIME));
-  const listItems = view.getAllByRole("listitem");
-  assert.deepEqual(listItems.slice(0, 6).map((row) => row.querySelector('button[aria-label="AUX_POEORB，查看文件信息"]') !== null), [
-    false,
-    true,
-    false,
-    true,
-    false,
-    true,
-  ]);
-  assert.deepEqual(listItems.slice(0, 6).map((row) => row.querySelector('[title^="SCENE_"]')?.getAttribute("title") ?? null), [
-    "SCENE_A",
-    null,
-    "SCENE_B",
-    null,
-    "SCENE_C",
-    null,
-  ]);
-  const expand = view.getByRole("button", { name: "收起分景与配套数据" });
+  const listItems = within(view.getByRole("list", { name: "精密轨道" })).getAllByRole("listitem");
+  assert.equal(listItems.length, 3);
+  for (const row of listItems) assert.ok(within(row).getByRole("button", { name: "AUX_POEORB，查看文件信息" }));
+  const expand = view.getByRole("button", { name: "收起分景进度" });
   assert.equal(expand.getAttribute("aria-controls"), view.getByRole("list", { name: "精密轨道" }).id);
   fireEvent.click(expand);
   assert.equal(view.queryByText("AUX_POEORB"), null);
-  fireEvent.click(view.getByRole("button", { name: "展开分景与配套数据" }));
+  fireEvent.click(orbitExpandButton(view.container));
   await settle();
   assert.equal(view.getAllByText("AUX_POEORB").length, 3);
 
@@ -302,8 +292,6 @@ test("三景附属行紧跟所属景，单景也可展开，独立回退不缩�
   await settle();
   assert.equal(view.queryByRole("group"), null);
   assert.ok(view.getByText("排队中"));
-  fireEvent.click(view.getByRole("button", { name: "展开分景与配套数据" }));
-  await settle();
   assert.equal(view.getAllByText("AUX_POEORB").length, 3);
 });
 
@@ -321,7 +309,7 @@ test("轨道文件 tooltip 支持点击、键盘 Escape 和真实 EOF，行级�
   const sourceActions: string[] = [];
   const user = setupUser();
   const view = render(<DesktopDownloadDrawer open variant="page" tasks={[source, companion]} onTaskAction={async (id) => { sourceActions.push(id); }} />);
-  fireEvent.click(view.getByRole("button", { name: "展开分景与配套数据" }));
+  fireEvent.click(orbitExpandButton(view.container));
   await settle();
 
   const fileInfo = view.getAllByRole("button", { name: "AUX_POEORB，查看文件信息" })[0];
@@ -332,10 +320,9 @@ test("轨道文件 tooltip 支持点击、键盘 Escape 和真实 EOF，行级�
   fireEvent.keyDown(fileInfo, { key: "Escape" });
   assert.equal(document.getElementById(tooltipId), null);
   assert.equal(fileInfo.getAttribute("aria-expanded"), "false");
-  // Dual filter bars (status + dataset) both expose an "全部" pill; folded AUX_POEORB companion counts with its parent group so the dataset filter bar shows "全部1". Start keyboard tabbing from that pill preceding the task rows.
-  within(view.getByTestId("download-dataset-filter-bar")).getByRole("button", { name: "全部1" }).focus();
+  within(view.getByTestId("download-dataset-filter-bar")).getByRole("button", { name: "全部2" }).focus();
   let reachedFileInfo = false;
-  for (let index = 0; index < 8; index += 1) {
+  for (let index = 0; index < 30; index += 1) {
     await user.tab();
     if (fileInfo.matches(":focus")) {
       reachedFileInfo = true;
@@ -405,7 +392,7 @@ test("轨道明细失败可重试，空明细不等于已下载，动作失败�
     },
   } as unknown as DesktopShellBridge);
   const view = render(<DesktopDownloadDrawer open variant="page" tasks={[source, companion]} />);
-  fireEvent.click(view.getByRole("button", { name: "展开分景与配套数据" }));
+  fireEvent.click(orbitExpandButton(view.container));
   await settle();
   assert.ok(view.getByText("精密轨道明细不可用"));
   assert.equal(view.queryByText("已下载"), null);
@@ -494,7 +481,7 @@ test("S7：待补行提供「临时用 RESORB」显式手动选项，完成后�
   } as unknown as DesktopShellBridge);
 
   const view = render(<DesktopDownloadDrawer open variant="page" tasks={[source, companion]} />);
-  fireEvent.click(view.getByRole("button", { name: "展开分景与配套数据" }));
+  fireEvent.click(orbitExpandButton(view.container));
   await settle();
 
   // SCENE_A 显示 AUX_RESORB 与「已用 RESORB」状态，并提供「升级为精轨」按钮

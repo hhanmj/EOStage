@@ -115,6 +115,7 @@ impl ToolPort for OfflinePort {
             },
             observed_at: "2026-10-23T09:00:00Z".into(),
             source: "local".into(),
+            local_summary: None,
         })
     }
     fn submit(&mut self, command: &str, input: &Value) -> Result<ToolResult, ErrorClass> {
@@ -132,6 +133,7 @@ impl ToolPort for OfflinePort {
             summary: json!({"task_id":request.task_id,"status":updated.runtime.status,"revision":updated.runtime.revision}),
             observed_at: "2026-10-23T09:01:30Z".into(),
             source: "store".into(),
+            local_summary: None,
         })
     }
     fn task_state(&mut self, task_id: &str, event_id: &str) -> Result<Option<Value>, ErrorClass> {
@@ -194,6 +196,7 @@ impl ToolPort for ContextPort {
             summary: json!({"ok": true, "format": "GTiff"}),
             observed_at: "2026-12-04T00:00:00Z".into(),
             source: "native_gis".into(),
+            local_summary: None,
         })
     }
     fn submit(&mut self, _: &str, _: &Value) -> Result<ToolResult, ErrorClass> {
@@ -287,6 +290,37 @@ fn agent_read_does_not_forward_unrecognized_arguments_to_the_service() {
         0,
         "reject before crossing the host boundary"
     );
+}
+
+#[test]
+fn local_file_exports_cannot_run_as_unconfirmed_reads() {
+    let (root, _store, mut writer) = setup("export-read-denied");
+    let mut executor = Executor::new(ContextPort { seen: None });
+    for (tool_id, input) in [
+        (
+            "export_local_table",
+            json!({"filename":"rows","format":"csv","columns":["scene"],"rows":[["S1A"]]}),
+        ),
+        (
+            "write_local_document",
+            json!({"filename":"report","format":"md","content":"# Report"}),
+        ),
+        (
+            "export_spatial_vector",
+            json!({"filename":"features","format":"geojson","features":[]}),
+        ),
+    ] {
+        assert!(
+            matches!(
+                executor.call_read(tool_id, &input, &mut writer),
+                Err(ExecutionError::ToolDenied)
+            ),
+            "{tool_id} must require an approved plan, not the read path"
+        );
+    }
+    assert_eq!(executor.into_port().seen, None);
+    let trace = insar_agent::run::read_trace(&root.join("agent/runs/run-execution")).unwrap();
+    assert!(trace.is_empty(), "denied exports must not reach the port");
 }
 
 #[test]
@@ -521,6 +555,7 @@ fn non_terminal_search_progress_polls_do_not_stall_executor_while_terminal_repea
                 summary,
                 observed_at: "2026-11-11T09:50:00Z".into(),
                 source: "local".into(),
+                local_summary: None,
             })
         }
         fn submit(&mut self, _: &str, _: &Value) -> Result<ToolResult, ErrorClass> {

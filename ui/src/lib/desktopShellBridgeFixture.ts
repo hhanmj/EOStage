@@ -64,6 +64,14 @@ export function createBrowserFixtureDesktopShellBridge(
       taskHistoryPage: async () => ({ ok: true, page: { page_size: 40, has_more: false, next_cursor: null, items: [] } }),
       taskEventPage: async (request) => ({ ok: true, page: { task_id: request.task_id, revision: request.expected_revision, page_size: request.page_size, has_more: false, next_before_sequence: null, items: [] } }),
       openTaskOutput: async (request) => ({ ok: true, task_id: request.task_id, revision: request.expected_revision }),
+      exportDownloadTaskManifestCsv: async (request) => {
+        const fileName = request.suggested_file_name?.trim() || `${request.task_id}-manifest.csv`;
+        return {
+          ok: true,
+          output_path: `/fixture/downloads/${fileName}`,
+          directory: "/fixture/downloads",
+        };
+      },
       listTaskConflictFiles: async (request) => ({
         ok: true,
         list: { task_id: request.task_id, files: [], total_count: 0, total_size_bytes: 0 },
@@ -332,7 +340,7 @@ export function createBrowserFixtureDesktopShellBridge(
           supported_product_type: "RSLC",
           supported_specification_versions: ["1.5.0"],
           supported_frequencies: ["A", "B"],
-          supported_polarizations: { A: ["HH", "HV"], B: ["HH", "HV", "VV"] },
+          supported_polarizations: { A: ["HH", "HV", "VH", "VV"], B: ["HH", "HV", "VH", "VV"] },
           reason_code: "NISAR_SUBSET_NOT_ENABLED",
         },
       }),
@@ -365,6 +373,11 @@ export function createBrowserFixtureDesktopShellBridge(
         ok: false,
         error: "NISAR Remote Subset is not enabled",
         code: "NISAR_SUBSET_NOT_ENABLED",
+      }),
+      createNisarSubsetTaskFromScenesV2: async () => ({
+        ok: false,
+        error: "Browser Fixture has no application Store",
+        code: "V3_APPLICATION_UNAVAILABLE",
       }),
       appendNisarSubsetBatchTaskV2: async () => ({
         ok: false,
@@ -441,7 +454,7 @@ export function createBrowserFixtureDesktopShellBridge(
       diagnosticsRecord: async (input: any) => ({
         report_id: "diag-fixture",
         created_at: new Date().toISOString(),
-        app_version: "0.1.0-beta.1",
+        app_version: "0.1.3",
         os: "fixture",
         arch: "fixture",
         category: input?.category || "frontend_error",
@@ -465,7 +478,7 @@ export function createBrowserFixtureDesktopShellBridge(
         message_zh: "没有待上报的本地诊断记录。",
       }),
       checkAppUpdate: async () => ({
-        current_version: "0.1.0-beta.1",
+        current_version: "0.1.3",
         latest_version: null,
         has_update: false,
         release_url: "https://github.com/hhanmj/EOStage/releases",
@@ -478,11 +491,16 @@ export function createBrowserFixtureDesktopShellBridge(
         install_strategy: "open_release_page",
         checked_at: new Date().toISOString(),
         status: "up_to_date",
-        message_zh: "当前已是最新版本（0.1.0-beta.1）。",
+        message_zh: "当前已是最新版本（0.1.3）。",
       }),
       downloadAndApplyAppUpdate: async () => {
         throw new Error("Browser Fixture does not support installer downloads");
       },
+      cancelAppUpdateDownload: async () => ({
+        cancelled: false,
+        version: null,
+        attempt_id: null,
+      }),
     },
     compatibility: {
       capabilities: async () => ({
@@ -497,7 +515,7 @@ export function createBrowserFixtureDesktopShellBridge(
       }),
     },
     app: {
-      getInfo: async () => ({ name: "EOStage", version: "0.1.0-beta.1", offline: true }),
+      getInfo: async () => ({ name: "EOStage", version: "0.1.3", offline: true }),
     },
     window: {
       minimize: async () => ({ ok: true }),
@@ -516,7 +534,7 @@ export function createBrowserFixtureDesktopShellBridge(
     dialog: {
       pickOpenFile: async () => ({ ok: true, path: "" }),
       pickOpenFiles: async () => ({ ok: true, path: "", paths: [] }),
-      pickDirectory: async () => ({ ok: true, path: "" }),
+      pickDirectory: async (_title?: string, _defaultPath?: string) => ({ ok: true, path: "" }),
     },
   };
 }

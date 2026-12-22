@@ -10,6 +10,8 @@ import {
 } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
 import { I18nProvider, LOCALE_STORAGE_KEY } from "@/i18n";
+import { emitLocalDesktopHostEvent } from "@/lib/desktopHostEvents";
+import { NotificationPopover } from "./NotificationPopover";
 import { DesktopTitlebar } from "./DesktopTitlebar";
 import { AppUpdateDialog } from "./AppUpdateDialog";
 import {
@@ -28,7 +30,7 @@ test.afterEach(() => {
 
 function sampleUpdate(overrides: Partial<AppUpdateCheckResultView> = {}): AppUpdateCheckResultView {
   return {
-    current_version: "0.1.0-beta.1",
+    current_version: "0.1.3",
     latest_version: "v0.2.0",
     has_update: true,
     release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
@@ -43,7 +45,7 @@ function sampleUpdate(overrides: Partial<AppUpdateCheckResultView> = {}): AppUpd
     install_strategy: "macos_installer",
     checked_at: "2026-11-30T08:05:00Z",
     status: "update_available",
-    message_zh: "发现新版本 v0.2.0（当前 0.1.0-beta.1），可下载安装。",
+    message_zh: "发现新版本 v0.2.0（当前 0.1.3），可下载安装。",
     ...overrides,
   };
 }
@@ -130,7 +132,11 @@ test("Titlebar Update pill displays hover changelog, opens Update dialog, persis
     fireEvent.click(view.getByTestId("update-dialog-download-btn"));
   });
   await waitFor(() => assert.equal(downloadedRequests.length, 1));
-  assert.deepEqual(downloadedRequests[0], {
+  const req = downloadedRequests[0] as Record<string, unknown>;
+  assert.equal(typeof req.attempt_id, "string");
+  assert.ok((req.attempt_id as string).length > 0);
+  const { attempt_id: _ignoredAttemptId, ...restReq } = req;
+  assert.deepEqual(restReq, {
     version: "v0.2.0",
     asset_name: "EOStage_0.2.0_aarch64.dmg",
     expected_sha256: "a".repeat(64),
@@ -191,11 +197,11 @@ test("AppUpdateDialog enforces single-flight close/reopen protection, z-[2600] o
   await waitFor(() => assert.equal(calls, 1));
 
   try {
-    // While downloading, secondary button changes to "Hide to background" and Escape / X / Hide / settled backdrop all close cleanly without spawning duplicate downloads
+    // While downloading, secondary button changes to "Hide to background" and Skip remains ALWAYS clickable (cancels in-flight download + skips + closes).
     const skipBtn = view.getByTestId("update-dialog-skip-btn") as HTMLButtonElement;
     const laterBtn = view.getByTestId("update-dialog-later-btn") as HTMLButtonElement;
     const closeBtn = view.getByTestId("update-dialog-close-btn") as HTMLButtonElement;
-    assert.equal(skipBtn.disabled, true);
+    assert.equal(skipBtn.disabled, false);
     assert.equal(laterBtn.disabled, false);
     assert.equal(closeBtn.disabled, false);
     assert.equal(laterBtn.textContent, "Hide to background");
@@ -642,4 +648,381 @@ test("AppUpdateDialog standalone mode syncs completion and failure to remounted 
       false,
     );
   });
+});
+
+test("AppUpdateDialog renders theme-aware EOStage logo in Light & Dark modes and shows clean macOS DMG & Windows auto-exit feedback", async () => {
+  const root = document.documentElement;
+  root.classList.remove("dark");
+  root.removeAttribute("data-theme");
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  let nextStrategy: "macos_installer" | "windows_installer" = "macos_installer";
+  let nextShouldExit = false;
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: async (req) => ({
+        downloaded_path:
+          nextStrategy === "windows_installer"
+            ? "/tmp/updates/EOStage_0.2.0_x64-setup.exe"
+            : "/tmp/updates/EOStage_0.2.0_aarch64.dmg",
+        sha256: req.expected_sha256 ?? "a".repeat(64),
+        size_bytes: 52_000_000,
+        launched: true,
+        should_exit: nextShouldExit,
+        install_strategy: nextStrategy,
+        message_zh: "ok",
+      }),
+    },
+  });
+
+  // 1. Light mode logo + macOS DMG hint in zh-CN
+  const macView = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({
+          latest_version: "v0.1.3",
+          install_strategy: "macos_installer",
+        })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+  const logoLight = macView.getByTestId("update-dialog-logo");
+  assert.equal(logoLight.getAttribute("data-theme-mode"), "light");
+  assert.equal((logoLight as HTMLElement).style.color, "rgb(20, 20, 19)");
+
+  // Switch to Dark theme and verify SVG symbol turns crisp light ink (#F5F5F3) instead of blank dark square
+  await act(async () => {
+    root.classList.add("dark");
+  });
+  await waitFor(() => {
+    const logoDark = macView.getByTestId("update-dialog-logo");
+    assert.equal(logoDark.getAttribute("data-theme-mode"), "dark");
+    assert.equal((logoDark as HTMLElement).style.color, "rgb(245, 245, 243)");
+  });
+
+  await act(async () => {
+    fireEvent.click(macView.getByTestId("update-dialog-download-btn"));
+  });
+  await waitFor(() => {
+    const status = macView.getByTestId("update-dialog-status");
+    assert.equal(
+      status.textContent,
+      "已打开安装包，请拖入「应用程序」替换并重新启动",
+    );
+    assert.ok(!status.textContent?.includes("失败"));
+  });
+  macView.unmount();
+
+  // 2. Windows detached installer launch with should_exit=true -> green auto-exit banner, never false error
+  nextStrategy = "windows_installer";
+  nextShouldExit = true;
+  const winView = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({
+          latest_version: "v0.1.3",
+          installer_asset_name: "EOStage_0.1.3_x64-setup.exe",
+          installer_download_url:
+            "https://github.com/hhanmj/EOStage/releases/download/v0.1.3/EOStage_0.1.3_x64-setup.exe",
+          install_strategy: "windows_installer",
+        })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  await act(async () => {
+    fireEvent.click(winView.getByTestId("update-dialog-download-btn"));
+  });
+  await waitFor(() => {
+    const status = winView.getByTestId("update-dialog-status");
+    assert.ok(status.textContent?.includes("自动退出"));
+    assert.ok(!status.textContent?.includes("失败"));
+    assert.equal(
+      (winView.getByTestId("update-dialog-download-btn") as HTMLButtonElement).disabled,
+      true,
+    );
+  });
+  root.classList.remove("dark");
+});
+
+test("AppUpdateDialog supports live progress phases, background minimize with topbar/notification progress, responsive cancel/skip, idle background start, and stalled retry fallback", async () => {
+  const cancelCalls: Array<{ version?: string } | undefined> = [];
+  const skippedVersions: string[] = [];
+  const openedUrls: string[] = [];
+  let rejectDownload!: (err: Error) => void;
+  let downloadCalls = 0;
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: () => {
+        downloadCalls += 1;
+        return new Promise((_resolve, reject) => {
+          rejectDownload = reject;
+        });
+      },
+      cancelAppUpdateDownload: async (req) => {
+        cancelCalls.push(req);
+        return { cancelled: true, version: req?.version ?? null };
+      },
+      openExternalUrl: async (url: string) => {
+        openedUrls.push(url);
+        return { ok: true, url };
+      },
+    },
+  });
+
+  function ProgressHarness() {
+    const [open, setOpen] = useState(true);
+    const [busy, setBusy] = useState(false);
+    const [progress, setProgress] = useState<{
+      version: string;
+      phase: "connecting" | "downloading" | "verifying" | "installing";
+      downloaded_bytes: number;
+      total_bytes?: number | null;
+      bytes_per_second?: number | null;
+    } | null>(null);
+    const upd = sampleUpdate({ latest_version: "v0.1.3" });
+
+    return (
+      <I18nProvider>
+        <DesktopTitlebar
+          availableUpdate={upd}
+          updateInstallBusy={busy}
+          updateDownloadProgress={progress}
+          onOpenUpdateDialog={() => setOpen(true)}
+        />
+        <NotificationPopover
+          open={true}
+          onClose={() => {}}
+          availableUpdate={upd}
+          updateInstallBusy={busy}
+          updateDownloadProgress={progress}
+        />
+        <AppUpdateDialog
+          open={open}
+          update={upd}
+          downloading={busy}
+          downloadingVersion={busy ? "0.1.3" : null}
+          downloadProgress={progress}
+          onStartDownload={() => {
+            setBusy(true);
+            setProgress({
+              version: "0.1.3",
+              phase: "connecting",
+              downloaded_bytes: 0,
+              total_bytes: 35_800_000,
+              bytes_per_second: null,
+            });
+          }}
+          onCancelDownload={(ver) => {
+            cancelCalls.push({ version: ver });
+            setBusy(false);
+            setProgress(null);
+          }}
+          onClose={() => setOpen(false)}
+          onSkipVersion={(ver) => skippedVersions.push(ver)}
+        />
+        <button
+          type="button"
+          data-testid="emit-dl-progress"
+          onClick={() =>
+            setProgress({
+              version: "0.1.3",
+              phase: "downloading",
+              downloaded_bytes: 12_400_000,
+              total_bytes: 35_800_000,
+              bytes_per_second: 2_100_000,
+            })
+          }
+        >
+          dl
+        </button>
+        <button
+          type="button"
+          data-testid="emit-verify-progress"
+          onClick={() =>
+            setProgress({
+              version: "0.1.3",
+              phase: "verifying",
+              downloaded_bytes: 35_800_000,
+              total_bytes: 35_800_000,
+              bytes_per_second: null,
+            })
+          }
+        >
+          verify
+        </button>
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<ProgressHarness />);
+
+  // Dark-mode checkbox must use custom appearance-none styling rather than raw native box
+  const checkbox = view.getByTestId("update-dialog-auto-checkbox") as HTMLInputElement;
+  assert.ok(checkbox.className.includes("appearance-none"));
+
+  // 1. Clicking 后台下载 while idle starts download AND immediately closes dialog to background
+  fireEvent.click(view.getByTestId("update-dialog-later-btn"));
+  assert.equal(view.queryByTestId("app-update-dialog"), null);
+  assert.ok(view.getByTestId("titlebar-update-pill").textContent?.includes("连接中"));
+
+  // Emit downloading progress -> topbar pill & NotificationPopover show live % / MB readout
+  fireEvent.click(view.getByTestId("emit-dl-progress"));
+  assert.ok(view.getByTestId("titlebar-update-pill").textContent?.includes("35%"));
+  assert.ok(view.getByTestId("notification-update-progress") !== null);
+  assert.ok(view.getByTestId("notification-update-item").textContent?.includes("35%"));
+
+  // Reopen dialog from titlebar pill -> live progress bar & MB readout visible
+  fireEvent.click(view.getByTestId("titlebar-update-pill"));
+  await waitFor(() => assert.ok(view.getByTestId("update-dialog-progress-text").textContent?.includes("35%")));
+  assert.equal(view.getByTestId("update-dialog-progress-bar").getAttribute("data-progress-mode"), "determinate");
+
+  // Transition to verifying phase -> indeterminate bar + SHA-256 readout
+  fireEvent.click(view.getByTestId("emit-verify-progress"));
+  await waitFor(() => assert.ok(view.getByTestId("update-dialog-progress-text").textContent?.includes("SHA-256")));
+  assert.equal(view.getByTestId("update-dialog-progress-bar").getAttribute("data-progress-mode"), "indeterminate");
+  assert.ok(view.getByTestId("titlebar-update-pill").textContent?.includes("校验中"));
+
+  // 2. Clicking 后台下载 while active download is in progress immediately closes dialog without cancelling
+  const cancelsBeforeBg = cancelCalls.length;
+  fireEvent.click(view.getByTestId("update-dialog-later-btn"));
+  assert.equal(view.queryByTestId("app-update-dialog"), null);
+  assert.equal(cancelCalls.length, cancelsBeforeBg);
+
+  // 3. Reopen & click 跳过此版本 while active -> IMMEDIATELY cancels, marks skipped, and closes dialog
+  fireEvent.click(view.getByTestId("titlebar-update-pill"));
+  const skipBtn = await waitFor(() => view.getByTestId("update-dialog-skip-btn") as HTMLButtonElement);
+  assert.equal(skipBtn.disabled, false);
+  fireEvent.click(skipBtn);
+  assert.equal(view.queryByTestId("app-update-dialog"), null);
+  assert.equal(cancelCalls.length, cancelsBeforeBg + 1);
+  assert.deepEqual(skippedVersions, ["v0.1.3"]);
+  view.unmount();
+
+  // 4. Standalone mode: stalled download shows localized error + GitHub fallback link + Retry,
+  //    and live host events update standalone progress readout cleanly.
+  const standaloneView = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.1.3" })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  const standaloneDlBtn = await waitFor(
+    () => {
+      const btn = standaloneView.getByTestId("update-dialog-download-btn") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    },
+    { timeout: 3000 },
+  );
+  fireEvent.click(standaloneDlBtn);
+  await waitFor(() => assert.equal(downloadCalls, 1));
+  await act(async () => {
+    emitLocalDesktopHostEvent("app-update:download-progress", {
+      version: "0.1.3",
+      phase: "downloading",
+      downloaded_bytes: 5_242_880,
+      total_bytes: 10_485_760,
+      bytes_per_second: 1_048_576,
+    });
+  });
+  await waitFor(() => {
+    const text = standaloneView.getByTestId("update-dialog-progress-text").textContent ?? "";
+    assert.ok(text.includes("5.0 MB"), `expected 5.0 MB in readout, got: ${text}`);
+    assert.ok(text.includes("50%"), `expected 50% in readout, got: ${text}`);
+  });
+
+  await act(async () => {
+    rejectDownload(new Error("UPDATE_DOWNLOAD_STALLED: timed out"));
+  });
+  await waitFor(() => {
+    const status = standaloneView.getByTestId("update-dialog-status");
+    assert.ok(status.textContent?.includes("无响应"));
+    assert.equal(standaloneView.getByTestId("update-dialog-download-btn").textContent, "重试");
+  });
+  fireEvent.click(standaloneView.getByTestId("update-dialog-manual-download-btn"));
+  assert.deepEqual(openedUrls, ["https://github.com/hhanmj/EOStage/releases/tag/v0.2.0"]);
+});
+
+test("AppUpdateDialog renders mirror badge, failover notice, monotonic sequence filtering, and dual manual links", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  let rejectDownload!: (error: Error) => void;
+  const openedUrls: string[] = [];
+  const github = "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0";
+  const gitcode = "https://gitcode.com/hhanmj/EOStage/releases/tag/v0.2.0";
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: () => new Promise((_resolve, reject) => {
+        rejectDownload = reject;
+      }),
+      openExternalUrl: async (url: string) => {
+        openedUrls.push(url);
+        return { ok: true, url };
+      },
+    },
+  });
+  const view = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open
+        update={sampleUpdate({ github_release_url: github, gitcode_release_url: gitcode })}
+        onClose={() => {}}
+      />
+    </I18nProvider>
+  );
+  fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+  await waitFor(() => assert.equal(typeof rejectDownload, "function"));
+  const emit = async (sequence: number, mirror: string, switching_from?: string) => {
+    await act(async () => {
+      emitLocalDesktopHostEvent("app-update:download-progress", {
+        version: "0.2.0",
+        phase: "downloading",
+        downloaded_bytes: 2097152,
+        total_bytes: 10485760,
+        bytes_per_second: 1048576,
+        speed_bytes_per_sec: 2097152,
+        mirror,
+        sequence,
+        switching_from,
+        switch_reason: switching_from ? "UPDATE_DOWNLOAD_STALLED" : undefined,
+      });
+    });
+  };
+  const badge = () => view.getByTestId("update-dialog-mirror-badge").textContent ?? "";
+  await emit(2, "gitcode");
+  assert.match(badge(), /GitCode/);
+  assert.match(view.getByTestId("update-dialog-progress-text").textContent ?? "", /2[.]0 MB\/s/);
+  await emit(3, "github", "gitcode");
+  assert.match(badge(), /GitHub/);
+  assert.match(view.getByTestId("update-dialog-mirror-switch").textContent ?? "", /GitCode.*GitHub/);
+  await emit(2, "gitcode");
+  assert.match(badge(), /GitHub/);
+  await emit(4, "github");
+  assert.ok(view.queryByTestId("update-dialog-mirror-switch"));
+  await act(async () => {
+    rejectDownload(new Error("UPDATE_DOWNLOAD_HTTP: 503"));
+  });
+  fireEvent.click(view.getByTestId("update-dialog-manual-gitcode-btn"));
+  fireEvent.click(view.getByTestId("update-dialog-manual-download-btn"));
+  await waitFor(() => assert.deepEqual(openedUrls, [gitcode, github]));
 });

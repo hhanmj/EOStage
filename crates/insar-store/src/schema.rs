@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::StoreError;
 
-pub const STORE_SCHEMA_VERSION: i64 = 43;
+pub const STORE_SCHEMA_VERSION: i64 = 45;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_V1: &str = r#"
@@ -653,6 +653,104 @@ BEGIN
 END;
 "#;
 
+const SCHEMA_V45_SNAPSHOT_FREEZE_AND_CARD_SUMMARY: &str = r#"
+DROP TRIGGER IF EXISTS task_snapshots_are_frozen;
+
+CREATE TRIGGER task_snapshots_are_frozen
+BEFORE UPDATE ON task_snapshots
+WHEN NOT (
+    OLD.task_id = NEW.task_id
+    AND OLD.batch_id = NEW.batch_id
+    AND OLD.provider_id = NEW.provider_id
+    AND OLD.created_at = NEW.created_at
+    AND OLD.output_root = NEW.output_root
+    AND OLD.layout = NEW.layout
+    AND (
+        (
+            OLD.snapshot_json = NEW.snapshot_json
+            AND (
+                NEW.card_summary_json IS NULL
+                OR (
+                    length(CAST(NEW.card_summary_json AS BLOB)) <= 4096
+                    AND json_valid(NEW.card_summary_json)
+                    AND json_type(NEW.card_summary_json, '$') = 'object'
+                )
+            )
+        )
+        OR (
+            OLD.card_summary_json IS NEW.card_summary_json
+            AND json_valid(OLD.snapshot_json)
+            AND json_valid(NEW.snapshot_json)
+            AND json_extract(OLD.snapshot_json, '$.persistence_version') = 2
+            AND json_extract(NEW.snapshot_json, '$.persistence_version') = 2
+            AND json_array_length(json_extract(OLD.snapshot_json, '$.selected_products')) =
+                json_array_length(json_extract(NEW.snapshot_json, '$.selected_products'))
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM json_each(OLD.snapshot_json, '$.selected_products') AS old_item
+                    JOIN json_each(NEW.snapshot_json, '$.selected_products') AS new_item
+                        ON old_item.key = new_item.key
+                    WHERE json_type(
+                        old_item.value,
+                        '$.metadata.nisar_subset_prepared_intent_v2_envelope'
+                    ) = 'object'
+                    AND json_type(
+                        old_item.value,
+                        '$.metadata.nisar_subset_plan_v2_envelope'
+                    ) IS NULL
+                    AND json_type(
+                        new_item.value,
+                        '$.metadata.nisar_subset_plan_v2_envelope'
+                    ) = 'object'
+                    AND json_remove(
+                        OLD.snapshot_json,
+                        '$.selected_products[' || old_item.key || '].metadata.nisar_subset_plan_v2_envelope'
+                    ) = json_remove(
+                        NEW.snapshot_json,
+                        '$.selected_products[' || old_item.key || '].metadata.nisar_subset_plan_v2_envelope'
+                    )
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM json_each(OLD.snapshot_json, '$.selected_products') AS old_item
+                    JOIN json_each(NEW.snapshot_json, '$.selected_products') AS new_item
+                        ON old_item.key = new_item.key
+                    WHERE json_type(
+                        old_item.value,
+                        '$.metadata.nisar_subset_prepared_intent_v2_envelope'
+                    ) = 'object'
+                    AND json_type(old_item.value, '$.asset_access') = 'object'
+                    AND json_type(new_item.value, '$.asset_access') = 'object'
+                    AND COALESCE(
+                        json_type(old_item.value, '$.asset_access.expected_size_bytes'),
+                        'null'
+                    ) = 'null'
+                    AND json_type(
+                        new_item.value,
+                        '$.asset_access.expected_size_bytes'
+                    ) = 'integer'
+                    AND json_extract(
+                        new_item.value,
+                        '$.asset_access.expected_size_bytes'
+                    ) > 0
+                    AND json_remove(
+                        OLD.snapshot_json,
+                        '$.selected_products[' || old_item.key || '].asset_access.expected_size_bytes'
+                    ) = json_remove(
+                        NEW.snapshot_json,
+                        '$.selected_products[' || old_item.key || '].asset_access.expected_size_bytes'
+                    )
+                )
+            )
+        )
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'frozen task snapshot cannot be updated');
+END;
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreHealth {
     pub schema_version: i64,
@@ -665,6 +763,7 @@ pub struct StoreHealth {
 #[derive(Debug)]
 pub struct TaskStore {
     pub(crate) connection: Connection,
+    pub(crate) read_only: bool,
     /// #22 B slice 3(b): largest single read batch used by the streaming
     /// seal so far. Test-only evidence that the seal's in-memory candidate
     /// buffer stays bounded; never read by production paths.
@@ -673,6 +772,10 @@ pub struct TaskStore {
     /// decoded the whole snapshot blob. Test-only evidence that the seal
     /// stays streaming; never read by production paths.
     pub(crate) seal_blob_decode_count: std::sync::Mutex<u64>,
+    pub(crate) snapshot_header_cache: std::sync::Mutex<
+        std::collections::HashMap<String, crate::core_restore::CachedTaskSnapshotHeader>,
+    >,
+    pub(crate) snapshot_parse_count: std::sync::Mutex<u64>,
 }
 
 impl TaskStore {
@@ -731,9 +834,93 @@ impl TaskStore {
         verify_source_receipt_schema(&connection)?;
         Ok(Self {
             connection,
+            read_only: true,
             seal_read_batch_cursor: std::sync::Mutex::new(0),
             seal_blob_decode_count: std::sync::Mutex::new(0),
+            snapshot_header_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            snapshot_parse_count: std::sync::Mutex::new(0),
         })
+    }
+
+    /// Open a dedicated SQLite WAL read-only connection to an already-migrated
+    /// live Store file so concurrent UI read queries (`task_overview`,
+    /// `resolve_task_output_directory`, task/event/history pages) never block
+    /// on the single writer mutex during active transfers.
+    pub fn open_wal_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+            Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
+                return Err(StoreError::Empty)
+            }
+            Ok(_) => return Err(StoreError::Missing),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::Missing)
+            }
+            Err(error) => return Err(StoreError::Filesystem(error)),
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        retry_while_busy(|| {
+            connection
+                .pragma_update(None, "query_only", "ON")
+                .map_err(StoreError::from)
+        })?;
+        retry_while_busy(|| {
+            connection
+                .pragma_update(None, "foreign_keys", "ON")
+                .map_err(StoreError::from)
+        })?;
+        let current_version: i64 = retry_while_busy(|| {
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(StoreError::from)
+        })?;
+        if current_version != STORE_SCHEMA_VERSION {
+            return Err(StoreError::invalid(
+                "WAL read-only connection requires the active Store schema version",
+            ));
+        }
+        Ok(Self {
+            connection,
+            read_only: true,
+            seal_read_batch_cursor: std::sync::Mutex::new(0),
+            seal_blob_decode_count: std::sync::Mutex::new(0),
+            snapshot_header_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            snapshot_parse_count: std::sync::Mutex::new(0),
+        })
+    }
+
+    /// Attempt to open a companion WAL read-only `TaskStore` targeting the same
+    /// on-disk SQLite file as `self`. Returns `None` for `:memory:` stores,
+    /// verification-only read-only handles (which forbid `-wal`/`-shm`
+    /// sidecars), or non-WAL journals so callers cleanly fall back to the
+    /// primary handle.
+    pub fn try_open_wal_reader(&self) -> Option<Self> {
+        if self.read_only {
+            return None;
+        }
+        let raw_path = self.connection.path()?;
+        if raw_path.is_empty()
+            || raw_path == ":memory:"
+            || raw_path.starts_with("file::memory:")
+            || raw_path.contains("mode=memory")
+        {
+            return None;
+        }
+        let journal_mode: String = retry_while_busy(|| {
+            self.connection
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .map_err(StoreError::from)
+        })
+        .ok()?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return None;
+        }
+        Self::open_wal_read_only(Path::new(raw_path)).ok()
     }
 
     fn open_internal(path: &Path, allow_create: bool) -> Result<Self, StoreError> {
@@ -799,9 +986,46 @@ impl TaskStore {
         verify_source_receipt_schema(&connection)?;
         Ok(Self {
             connection,
+            read_only: false,
             seal_read_batch_cursor: std::sync::Mutex::new(0),
             seal_blob_decode_count: std::sync::Mutex::new(0),
+            snapshot_header_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            snapshot_parse_count: std::sync::Mutex::new(0),
         })
+    }
+
+    /// Number of full `snapshot_json` decodes executed by this `TaskStore` instance
+    /// during `core_restore` / history card summary backfill.
+    pub fn snapshot_parse_count(&self) -> u64 {
+        *self
+            .snapshot_parse_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn record_snapshot_parse(&self) {
+        let mut guard = self
+            .snapshot_parse_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = guard.saturating_add(1);
+    }
+
+    pub(crate) fn invalidate_snapshot_header_cache(&self, task_id: &str) {
+        let mut guard = self
+            .snapshot_header_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(task_id);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_snapshot_header_cache(&self) {
+        let mut guard = self
+            .snapshot_header_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
     }
 
     pub fn health(&self) -> Result<StoreHealth, StoreError> {
@@ -838,6 +1062,55 @@ impl TaskStore {
             .query_map([], |row| row.get(0))?
             .collect::<Result<Vec<String>, _>>()?;
         Ok(names)
+    }
+
+    /// Whether the underlying SQLite connection is currently in autocommit mode
+    /// (i.e. no explicit transaction is open on this connection).
+    pub fn is_autocommit(&self) -> bool {
+        self.connection.is_autocommit()
+    }
+
+    /// Execute `operation` inside a single SQLite `BEGIN DEFERRED` snapshot so
+    /// multi-query read projections (such as `task_overview` combining active
+    /// queue, archived history, failure summaries, and pause reasons) observe
+    /// one atomic point-in-time WAL read mark. An RAII drop guard rolls back any
+    /// unfinished transaction on error or unwind so a WAL read mark can never
+    /// leak open.
+    pub fn with_read_transaction<T>(
+        &self,
+        operation: impl FnOnce(&Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if !self.connection.is_autocommit() {
+            return operation(self);
+        }
+        struct ReadTransactionGuard<'a> {
+            connection: &'a Connection,
+            finished: bool,
+        }
+        impl Drop for ReadTransactionGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished && !self.connection.is_autocommit() {
+                    let _ = self.connection.execute_batch("ROLLBACK");
+                }
+            }
+        }
+        retry_while_busy(|| {
+            self.connection
+                .execute_batch("BEGIN DEFERRED")
+                .map_err(StoreError::from)
+        })?;
+        let mut guard = ReadTransactionGuard {
+            connection: &self.connection,
+            finished: false,
+        };
+        let output = operation(self)?;
+        retry_while_busy(|| {
+            self.connection
+                .execute_batch("COMMIT")
+                .map_err(StoreError::from)
+        })?;
+        guard.finished = true;
+        Ok(output)
     }
 }
 
@@ -1256,6 +1529,35 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         // Receipt-backed event IDs remain reserved after their events are pruned.
         transaction.execute_batch(crate::source_receipts::SCHEMA_V43_SQL)?;
         transaction.pragma_update(None, "user_version", 43)?;
+    }
+    if current_version < 44 {
+        // Search-state isolation: a progressively published loading row
+        // records whether its search is an Agent session search, so restart
+        // recovery seals interrupted Agent batches view-ineligible and Manual
+        // Workbench's `source_views` pointer never moves to them. Loading rows
+        // written before this slice default to Manual Workbench (`isolated = 0`).
+        // The guard keeps the upgrade re-entrant for a Store that already
+        // carries the column (a version downgraded and re-migrated).
+        if !column_exists(&transaction, "search_batch_progress", "isolated")? {
+            transaction.execute_batch(crate::batch_progress::SCHEMA_V44_SQL)?;
+        }
+        transaction.pragma_update(None, "user_version", 44)?;
+    }
+    if current_version < 45 {
+        // Materialized task card summary: nullable bounded JSON summary columns on
+        // active snapshots and archived history summaries, added in <1ms via ALTER
+        // TABLE without scanning or rewriting existing task blobs on startup.
+        if !column_exists(&transaction, "task_snapshots", "card_summary_json")? {
+            transaction
+                .execute_batch("ALTER TABLE task_snapshots ADD COLUMN card_summary_json TEXT;")?;
+        }
+        if !column_exists(&transaction, "task_history_summary", "card_summary_json")? {
+            transaction.execute_batch(
+                "ALTER TABLE task_history_summary ADD COLUMN card_summary_json TEXT;",
+            )?;
+        }
+        transaction.execute_batch(SCHEMA_V45_SNAPSHOT_FREEZE_AND_CARD_SUMMARY)?;
+        transaction.pragma_update(None, "user_version", 45)?;
     }
     verify_source_receipt_schema(&transaction)?;
     transaction.commit()?;

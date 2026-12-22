@@ -437,3 +437,25 @@ fn invalid_graph_reports_a_closed_policy_result_not_legacy_compatibility() {
         ResolverCutoverEligibility::Invalid(_)
     ));
 }
+
+#[test]
+fn v2_execution_policy_accepts_future_crid_and_spec_version_without_whitelist() {
+    let mut frozen: SnapshotItem = serde_json::from_str(
+        &serde_json::to_string(&item())
+            .unwrap()
+            .replace("_P05023_", "_P05099_"),
+    )
+    .unwrap();
+    frozen.metadata["properties"]["crid"] = json!("P05099");
+    frozen.metadata["properties"]["product_specification_version"] = json!("1.7.0");
+
+    let result = evaluate_resolver_cutover_eligibility(
+        &frozen,
+        &AsfCollectionProfileRegistry,
+        &AssetExecutionPolicyRegistry,
+    );
+    assert!(
+        matches!(result, ResolverCutoverEligibility::Eligible(_)),
+        "expected future CRID P05099 / spec 1.7.0 to be eligible, got {result:?}"
+    );
+}

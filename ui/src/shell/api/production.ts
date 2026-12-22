@@ -37,10 +37,14 @@ import type {
   AgentPlanResourceSummary,
 } from "./agentTypes.ts";
 import { defaultUnifiedClient } from "./unifiedClient.ts";
-import { projectSnapshotItemToSceneRow, formatBytes } from "./rowProjection.ts";
+import {
+  projectSnapshotItemToSceneRow,
+  sanitizeDownloadUrlForPersistence,
+  formatBytes,
+} from "./rowProjection.ts";
 import { projectFrozenItemToScene } from "../../lib/applicationServiceProjection.ts";
 import { isTauriDesktopHost, getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
-import { humanTaskLabel } from "./taskCardNaming.ts";
+import { humanTaskLabel, isDemTaskSummary } from "./taskCardNaming.ts";
 import { isTaskHistoryRow } from "./taskLogic.ts";
 
 export const isFixtureBackend = (): boolean => false;
@@ -58,16 +62,35 @@ export async function getSourceDescriptors(): Promise<SourceDescriptor[]> {
   return listSources();
 }
 
-export async function getSourceViews(): Promise<SourceView[]> {
+export async function getSourceViews(options?: { fresh?: boolean }): Promise<SourceView[]> {
   if (!isTauriDesktopHost()) {
     return [];
   }
-  return defaultUnifiedClient.sourceViews();
+  return defaultUnifiedClient.sourceViews(options);
 }
 
 export async function getSourceView(resourceId: string): Promise<SourceView | undefined> {
   const views = await getSourceViews();
   return views.find((v) => v.resource_id === resourceId);
+}
+
+export async function retireSourceView(
+  resourceId: string,
+  options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
+): Promise<boolean> {
+  if (!isTauriDesktopHost()) {
+    return false;
+  }
+  return defaultUnifiedClient.retireSourceView(resourceId, options);
+}
+
+export async function recordSourceViewBatch(
+  request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
+): Promise<import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchOutcome | null> {
+  if (!isTauriDesktopHost()) {
+    return null;
+  }
+  return defaultUnifiedClient.recordSourceViewBatch(request);
 }
 
 export async function searchStart(
@@ -192,6 +215,10 @@ export async function getBatchPage(
     const scene = projectSnapshotItemToSceneRow(item);
     const frozenProduct = projectFrozenItemToScene(item)?.sar_product;
     if (!frozenProduct) return scene;
+    const downloadUrl =
+      sanitizeDownloadUrlForPersistence(scene.download_url) ??
+      sanitizeDownloadUrlForPersistence(frozenProduct.download_url) ??
+      null;
     return {
       ...scene,
       platform: scene.platform || frozenProduct.platform || "",
@@ -207,6 +234,8 @@ export async function getBatchPage(
       absolute_orbit: scene.absolute_orbit ?? frozenProduct.absolute_orbit ?? null,
       file_size_remote: scene.file_size_remote ?? frozenProduct.file_size_remote ?? null,
       footprint_bbox: scene.footprint_bbox ?? frozenProduct.footprint_bbox ?? null,
+      ...(downloadUrl ? { download_url: downloadUrl } : {}),
+      has_url: Boolean(downloadUrl) || scene.has_url,
       dataset: scene.dataset || frozenProduct.dataset,
       sar_product: frozenProduct,
     };
@@ -244,7 +273,19 @@ export async function createTask(
     throw err;
   }
 
-  return defaultUnifiedClient.createTask(batchId, revision, itemIds, {
+  return defaultUnifiedClient.createTask(
+    batchId,
+    revision,
+    itemIds,
+    buildProductionCreateTaskOptions(outputRoot, options),
+  );
+}
+
+export function buildProductionCreateTaskOptions(
+  outputRoot: string,
+  options?: CreateTaskOptions,
+): CreateTaskOptions {
+  return {
     output_root: outputRoot,
     concurrency: options?.concurrency || 2,
     layout: options?.layout || "direct",
@@ -253,7 +294,10 @@ export async function createTask(
     ...(options?.include_precise_orbit === undefined
       ? {}
       : { include_precise_orbit: options.include_precise_orbit }),
-  });
+    ...(options?.reacquire_requested === true ? { reacquire_requested: true } : {}),
+    ...(options?.reconstruct_safe === true ? { reconstruct_safe: true } : {}),
+    ...(options?.enforce_esd_min_bursts === true ? { enforce_esd_min_bursts: true } : {}),
+  };
 }
 
 export async function previewAllMatchTask(
@@ -329,10 +373,7 @@ export async function getAccountStatuses(): Promise<AccountStatus[]> {
  * 因此依 dataset_id 前缀推导类目：dataset_id 以 "dem." 开头为 dem_convert，否则为 scene_download。
  */
 export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary): ApplicationTask {
-  const isDem =
-    (typeof summary.dataset_id === "string" && summary.dataset_id.startsWith("dem."))
-    || summary.operation?.kind === "dem"
-    || summary.operation?.approved_worker_operation === "dem_download";
+  const isDem = isDemTaskSummary(summary);
   const batchId = (summary.batch_id || "").trim();
   const isExpandedAssetBatch =
     batchId.startsWith("landsat-assets-batch-")
@@ -357,12 +398,13 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
   return {
     task_id: summary.task_id,
     revision: summary.revision,
+    ...(batchId ? { batch_id: batchId } : {}),
     category: isDem ? "dem_convert" : "scene_download",
     name: title,
     provider: subtitle,
     source_provider_id: summary.provider_id,
     task_type: summary.task_type,
-    dataset: summary.dataset_id ?? "—",
+    dataset: summary.dataset_id ?? "",
     status: summary.status,
     done_bytes: summary.transferred_bytes,
     total_bytes: summary.total_bytes,
@@ -374,9 +416,24 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
     ...(summary.operation?.bbox?.length === 4
       ? { bbox: summary.operation.bbox as [number, number, number, number] }
       : {}),
-    speed_formatted: summary.bytes_per_second ? `${formatBytes(summary.bytes_per_second)}/s` : undefined,
+    bytes_per_second:
+      typeof summary.bytes_per_second === "number" && Number.isFinite(summary.bytes_per_second)
+        ? Math.max(0, summary.bytes_per_second)
+        : undefined,
+    speed_formatted:
+      typeof summary.bytes_per_second === "number" &&
+      Number.isFinite(summary.bytes_per_second) &&
+      summary.bytes_per_second > 0
+        ? `${formatBytes(summary.bytes_per_second)}/s`
+        : undefined,
     items_count: summary.selected_count,
-    ...(isExpandedAssetBatch ? { items_unit: "files" as const } : {}),
+    ...(isExpandedAssetBatch ||
+    summary.auxiliary_kind === "AUX_POEORB" ||
+    summary.auxiliary_kind === "AUX_RESORB" ||
+    summary.provider_id === "sentinel1.orbit" ||
+    summary.task_id.toLowerCase().endsWith("-orbit")
+      ? { items_unit: "files" as const }
+      : {}),
     completed_items_count: summary.completed_count,
     failed_items_count: summary.failed_count,
     created_at: summary.created_at,
@@ -386,6 +443,7 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
     ...(typeof summary.output_root === "string" ? { output_dir: summary.output_root } : {}),
     source_task_id: summary.source_task_id ?? null,
     auxiliary_kind: summary.auxiliary_kind ?? null,
+    ...(summary.card_summary !== undefined ? { card_summary: summary.card_summary } : {}),
   };
 }
 

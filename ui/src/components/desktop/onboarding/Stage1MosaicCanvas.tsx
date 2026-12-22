@@ -59,13 +59,58 @@ function getImageConstructor(): typeof Image | null {
   return null;
 }
 
+async function hasVisibleStage1Pixels(source: DecodedStage1Source): Promise<boolean> {
+  if (typeof document === "undefined") return false;
+  try {
+    const sample = document.createElement("canvas");
+    sample.width = 32;
+    sample.height = 32;
+    const ctx = sample.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return false;
+    ctx.drawImage(source, 0, 0, sample.width, sample.height);
+    const pixels = ctx.getImageData(0, 0, sample.width, sample.height).data;
+    for (let i = 0; i < pixels.length; i += 4) {
+      // Transparent bitmaps and bakes containing only the #060b14 cell backdrop
+      // have no usable imagery, even when their dimensions are valid.
+      if (pixels[i + 3] > 0 && pixels[i] + pixels[i + 1] + pixels[i + 2] > 48) {
+        return true;
+      }
+    }
+  } catch (err) {
+    // Tainted cross-origin CDN images throw SecurityError on getImageData;
+    // their pixels cannot be inspected but remain drawable on the canvas.
+    if (err instanceof DOMException && err.name === "SecurityError") {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isCloseableBitmap(source: unknown): source is { close: () => void } {
+  if (!source || typeof source !== "object") return false;
+  if (typeof ImageBitmap !== "undefined" && source instanceof ImageBitmap) {
+    return true;
+  }
+  return "close" in source && typeof (source as { close?: unknown }).close === "function";
+}
+
+function closeRejectedStage1Bitmap(bitmap: { close: () => void }): void {
+  try {
+    bitmap.close();
+  } catch {
+    // A rejected or cancelled allocation must not prevent the decoded-image fallback.
+  }
+}
+
 async function bakeRoundedStage1Bitmap(
   img: HTMLImageElement,
-  role: Stage1BitmapRole
+  role: Stage1BitmapRole,
+  isCancelled: () => boolean = () => false
 ): Promise<CachedStage1Bitmap> {
   const width = img.naturalWidth;
   const height = img.naturalHeight;
-  if (width <= 0 || height <= 0 || typeof document === "undefined") {
+  if (width <= 0 || height <= 0 || typeof document === "undefined" || isCancelled()) {
     return { source: img, baked: false };
   }
 
@@ -73,9 +118,15 @@ async function bakeRoundedStage1Bitmap(
   let offCtx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null;
   try {
     if (typeof OffscreenCanvas !== "undefined") {
-      offCanvas = new OffscreenCanvas(width, height);
-      offCtx = offCanvas.getContext("2d");
-    } else {
+      try {
+        offCanvas = new OffscreenCanvas(width, height);
+        offCtx = offCanvas.getContext("2d");
+      } catch {
+        offCanvas = null;
+        offCtx = null;
+      }
+    }
+    if (!offCanvas || !offCtx) {
       const el = document.createElement("canvas");
       el.width = width;
       el.height = height;
@@ -88,12 +139,23 @@ async function bakeRoundedStage1Bitmap(
   }
 
   if (!offCanvas || !offCtx || typeof createImageBitmap !== "function") {
-    if (typeof createImageBitmap === "function") {
+    if (typeof createImageBitmap === "function" && !isCancelled()) {
       try {
         const plainBmp = await createImageBitmap(img);
-        return { source: plainBmp, baked: false };
+        if (isCancelled()) {
+          closeRejectedStage1Bitmap(plainBmp);
+          return { source: img, baked: false };
+        }
+        if (await hasVisibleStage1Pixels(plainBmp)) {
+          if (isCancelled()) {
+            closeRejectedStage1Bitmap(plainBmp);
+            return { source: img, baked: false };
+          }
+          return { source: plainBmp, baked: false };
+        }
+        closeRejectedStage1Bitmap(plainBmp);
       } catch {
-        return { source: img, baked: false };
+        // Fall through to the already decoded image.
       }
     }
     return { source: img, baked: false };
@@ -165,16 +227,145 @@ async function bakeRoundedStage1Bitmap(
       }
     }
 
-    const bmp = await createImageBitmap(offCanvas);
-    return { source: bmp, baked: true };
-  } catch {
-    try {
-      const plainBmp = await createImageBitmap(img);
-      return { source: plainBmp, baked: false };
-    } catch {
+    if (isCancelled()) {
       return { source: img, baked: false };
     }
+    const bmp = await createImageBitmap(offCanvas);
+    if (isCancelled()) {
+      closeRejectedStage1Bitmap(bmp);
+      return { source: img, baked: false };
+    }
+    if (await hasVisibleStage1Pixels(bmp)) {
+      if (isCancelled()) {
+        closeRejectedStage1Bitmap(bmp);
+        return { source: img, baked: false };
+      }
+      return { source: bmp, baked: true };
+    }
+    closeRejectedStage1Bitmap(bmp);
+  } catch {
+    // Fall through to an unbaked conversion of the decoded source.
   }
+
+  if (isCancelled()) {
+    return { source: img, baked: false };
+  }
+  try {
+    const plainBmp = await createImageBitmap(img);
+    if (isCancelled()) {
+      closeRejectedStage1Bitmap(plainBmp);
+      return { source: img, baked: false };
+    }
+    if (await hasVisibleStage1Pixels(plainBmp)) {
+      if (isCancelled()) {
+        closeRejectedStage1Bitmap(plainBmp);
+        return { source: img, baked: false };
+      }
+      return { source: plainBmp, baked: false };
+    }
+    closeRejectedStage1Bitmap(plainBmp);
+  } catch {
+    // The HTML image remains a usable canvas source.
+  }
+
+  return { source: img, baked: false };
+}
+
+const STAGE1_LOAD_ATTEMPTS = 2;
+const STAGE1_LOAD_RETRY_MS = 150;
+const STAGE1_DECODE_WAIT_MS = 1500;
+
+function loadStage1BitmapOnce(
+  url: string,
+  role: Stage1BitmapRole
+): Promise<CachedStage1Bitmap | null> {
+  const ImageCtor = getImageConstructor();
+  if (!ImageCtor) {
+    return Promise.resolve(null);
+  }
+
+  return new Promise<CachedStage1Bitmap | null>((resolve) => {
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+    let readyStarted = false;
+    let img: HTMLImageElement | null = null;
+
+    const clearSafety = () => {
+      if (safetyTimer !== null) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+    };
+
+    const finish = (entry: CachedStage1Bitmap | null) => {
+      if (settled) {
+        if (entry && isCloseableBitmap(entry.source)) {
+          closeRejectedStage1Bitmap(entry.source);
+        }
+        return;
+      }
+      settled = true;
+      clearSafety();
+      if (entry) {
+        BITMAP_CACHE.set(url, entry);
+      }
+      resolve(entry);
+    };
+
+    try {
+      img = new ImageCtor();
+      img.decoding = "async";
+
+      const finalizeReady = async () => {
+        if (settled || readyStarted || !img) return;
+        readyStarted = true;
+        // Wait for img.decode() ONLY after onload fires: calling img.decode()
+        // concurrently before onload on macOS WKWebView lets onload settle
+        // while the image is still undecoded, causing drawImage() to paint 0,0,0,0.
+        if (typeof img.decode === "function") {
+          let decodeTimer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            await Promise.race([
+              img.decode().catch(() => {}),
+              new Promise<void>((r) => {
+                decodeTimer = setTimeout(r, STAGE1_DECODE_WAIT_MS);
+              }),
+            ]);
+          } finally {
+            if (decodeTimer !== null) clearTimeout(decodeTimer);
+          }
+        }
+        if (settled) return;
+        try {
+          const entry = await bakeRoundedStage1Bitmap(img, role, () => settled);
+          finish(entry);
+        } catch {
+          finish({ source: img, baked: false });
+        }
+      };
+
+      const finalizeError = () => {
+        if (img && img.complete && img.naturalWidth > 0) {
+          finish({ source: img, baked: false });
+          return;
+        }
+        finish(null);
+      };
+
+      safetyTimer = setTimeout(finalizeError, 4000);
+      img.onload = () => {
+        void finalizeReady();
+      };
+      img.onerror = () => {
+        finish(null);
+      };
+      // Rely strictly on onload rather than calling decode() synchronously on
+      // cached images where complete/naturalWidth may be populated before onload.
+      img.src = url;
+    } catch {
+      finish(null);
+    }
+  });
 }
 
 function loadStage1Bitmap(
@@ -188,61 +379,16 @@ function loadStage1Bitmap(
   const existing = BITMAP_INFLIGHT.get(url);
   if (existing) return existing;
 
-  const ImageCtor = getImageConstructor();
-  if (!ImageCtor) {
-    return Promise.resolve(null);
-  }
-
-  const task = new Promise<CachedStage1Bitmap | null>((resolve) => {
-    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      const img = new ImageCtor();
-      img.decoding = "async";
-      let settled = false;
-      const clearSafety = () => {
-        if (safetyTimer !== null) {
-          clearTimeout(safetyTimer);
-          safetyTimer = null;
-        }
-      };
-      const finalizeReady = () => {
-        if (settled) return;
-        settled = true;
-        clearSafety();
-        void bakeRoundedStage1Bitmap(img, role)
-          .then((entry) => {
-            BITMAP_CACHE.set(url, entry);
-            resolve(entry);
-          })
-          .catch(() => {
-            const fallback = { source: img, baked: false };
-            BITMAP_CACHE.set(url, fallback);
-            resolve(fallback);
-          });
-      };
-      const finalizeError = () => {
-        if (settled) return;
-        settled = true;
-        clearSafety();
-        resolve(null);
-      };
-      safetyTimer = setTimeout(finalizeError, 4000);
-      img.onload = finalizeReady;
-      img.onerror = finalizeError;
-      img.src = url;
-      if (typeof img.decode === "function") {
-        void img.decode().then(finalizeReady).catch(() => {
-          // Wait for onload/onerror if decode rejects on incomplete state in mocks
-          if (img.complete && img.naturalWidth > 0) {
-            finalizeReady();
-          }
-        });
+  const task = (async () => {
+    for (let attempt = 0; attempt < STAGE1_LOAD_ATTEMPTS; attempt += 1) {
+      const entry = await loadStage1BitmapOnce(url, role);
+      if (entry) return entry;
+      if (attempt + 1 < STAGE1_LOAD_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, STAGE1_LOAD_RETRY_MS));
       }
-    } catch {
-      if (safetyTimer !== null) clearTimeout(safetyTimer);
-      resolve(null);
     }
-  }).finally(() => {
+    return null;
+  })().finally(() => {
     BITMAP_INFLIGHT.delete(url);
   });
 
@@ -252,17 +398,38 @@ function loadStage1Bitmap(
 
 let prewarmPromise: Promise<void> | null = null;
 
+export function resetStage1BitmapCacheForTesting(): void {
+  for (const entry of BITMAP_CACHE.values()) {
+    if (isCloseableBitmap(entry.source)) {
+      closeRejectedStage1Bitmap(entry.source);
+    }
+  }
+  BITMAP_CACHE.clear();
+  BITMAP_INFLIGHT.clear();
+  LOADED_DECKS.clear();
+  prewarmPromise = null;
+}
+
 export function prewarmStage1Deck0(): Promise<void> {
   if (prewarmPromise) return prewarmPromise;
-  prewarmPromise = Promise.all([
+  let succeeded = false;
+  const task = Promise.all([
     loadStage1Bitmap(STAGE1_HERO_TILE_SRC, "hero"),
     ...STAGE1_SPRITE_LAYERS.map((u) => loadStage1Bitmap(u, "sprite")),
-  ]).then((res) => {
-    if (res.slice(1).every(Boolean)) {
-      LOADED_DECKS.add(0);
-    }
-  });
-  return prewarmPromise;
+  ])
+    .then((res) => {
+      succeeded = res.every(Boolean);
+      if (succeeded) {
+        LOADED_DECKS.add(0);
+      }
+    })
+    .finally(() => {
+      if (!succeeded && prewarmPromise === task) {
+        prewarmPromise = null;
+      }
+    });
+  prewarmPromise = task;
+  return task;
 }
 
 if (

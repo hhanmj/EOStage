@@ -465,6 +465,16 @@ test("W5-3b (h) 错误码映射与 createTaskErrorText", async (t) => {
     assert.strictEqual(createTaskErrorText("other"), "任务创建失败");
   });
 
+  await t.test("createTaskErrorText preserves a sanitized backend reason for unknown typed codes", () => {
+    assert.strictEqual(
+      createTaskErrorText({
+        code: "NISAR_DOWNLOAD_LINK_EXPIRED",
+        message_zh: "NISAR 下载链接已过期，请重新检索后重试",
+      }),
+      "NISAR 下载链接已过期，请重新检索后重试"
+    );
+  });
+
   await t.test("createTaskOutcomeNotice: 任务创建失败呈现 danger 通知，沿用未完成任务呈现 neutral 通知，正常新建返回 null", () => {
     // 1. STORAGE_ROOT_NOT_WRITABLE 带路径
     const errWithPath = {
@@ -487,6 +497,23 @@ test("W5-3b (h) 错误码映射与 createTaskErrorText", async (t) => {
       tone: "neutral",
       text: "已有相同的未完成任务，已沿用该任务",
     });
+
+    // 3b. created = false 且 created_count = 0 (全部完整已存在，跳过重复下载)
+    assert.deepStrictEqual(
+      createTaskOutcomeNotice({
+        task_id: "noop-all-match:batch-1",
+        revision: 1,
+        status: "completed",
+        created: false,
+        created_count: 0,
+        skipped_count: 116,
+        warning: "所选影像已全部存在于目标目录，已按「跳过已有文件」策略略过，未创建下载任务",
+      }),
+      {
+        tone: "neutral",
+        text: "全部文件已完整存在，已跳过重复下载",
+      },
+    );
 
     // 4. created = true (正常新建)
     assert.strictEqual(createTaskOutcomeNotice({ created: true }), null);
@@ -681,9 +708,36 @@ test("W5-3b 源码级门禁断言", async (t) => {
 });
 
 import {
+  shouldShowStaleBatchBanner,
   staleSearchBatchAgeDays,
   staleSearchBatchAgeLabel,
+  type StaleBatchBannerState,
 } from "./manualConditionsLogic.ts";
+
+test("shouldShowStaleBatchBanner hides stale metadata while searching and for a newer displayed batch", () => {
+  const base: StaleBatchBannerState = {
+    searching: false,
+    isSearching: false,
+    deliveryLoading: false,
+    sourceViewLoading: false,
+    sourceViewError: false,
+    hasLastErrorWithBatch: false,
+    scientificMode: "sar",
+    activeResourceId: "science.sentinel-1.standard.v1",
+    activeSourceViewBatchId: "batch-old",
+    displayedBatchId: "batch-old",
+    headlineCount: 2,
+    staleAgeLabel: "9 天前",
+  };
+  assert.equal(shouldShowStaleBatchBanner(base), true);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, searching: true }), false);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, isSearching: true }), false);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, deliveryLoading: true }), false);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, displayedBatchId: "batch-new" }), false);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, displayedBatchId: null }), true);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, nonBatchScenesActive: true }), false);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, staleAgeLabel: null }), false);
+});
 
 test("staleSearchBatchAgeDays & staleSearchBatchAgeLabel detect batches older than 24h", () => {
   const now = new Date("2026-11-25T12:00:00Z");

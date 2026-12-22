@@ -1,3 +1,4 @@
+use insar_agent::host::UnifiedApplication;
 use insar_application_service::{
     ApplicationService, ApplicationServiceConfig, TaskAdmissionPreflight, UnifiedCreateTaskOptions,
     UnifiedSearchRequest,
@@ -175,6 +176,9 @@ fn search_start_works_while_task_preflight_is_waiting() {
                 layout: DownloadLayout::Direct,
                 concurrency: 1,
                 include_precise_orbit: None,
+                reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
             &preflight,
         )
@@ -523,17 +527,18 @@ fn streaming_optical_search_publishes_first_250_then_completes_up_to_2000_cap() 
 }
 
 fn wait_terminal(service: &ApplicationService, request_id: &str) -> insar_core::SearchProgress {
-    (0..200)
-        .find_map(|_| {
-            let progress = service.search_progress(request_id);
-            if progress.as_ref().is_some_and(|progress| progress.terminal) {
-                progress
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                None
-            }
-        })
-        .expect("search must terminate")
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for _ in 0..1_000 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let progress = service.search_progress(request_id);
+        if progress.as_ref().is_some_and(|progress| progress.terminal) {
+            return progress.expect("terminal progress was just observed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("search must terminate")
 }
 
 #[test]
@@ -603,6 +608,208 @@ fn source_view_keeps_successful_batch_and_persists_failure_across_restart() {
         "the failure is persisted, the old batch remains the view"
     );
     restarted.shutdown().unwrap();
+}
+
+/// A queued catalogue fixture: every provider call returns the next
+/// response in the queue, so one service can play both the Manual Workbench
+/// search (dataset X -> 250 scenes) and the Agent search (same dataset X
+/// -> 11 scenes).
+struct QueuedCatalog {
+    queries: Mutex<Vec<CatalogSearchQuery>>,
+    responses: Mutex<Vec<CatalogSearchResponse>>,
+}
+
+impl LiveCatalogSearch for QueuedCatalog {
+    fn search_catalog(
+        &self,
+        query: &CatalogSearchQuery,
+        _: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<CatalogSearchResponse> {
+        self.queries.lock().unwrap().push(query.clone());
+        let next = self.responses.lock().unwrap().remove(0);
+        Ok(next)
+    }
+}
+
+/// `2024-{month}-{day}` for a Julian day of 2024 (leap year), so every
+/// generated scene id stays consistent with its own acquisition time.
+fn julian_datetime(day: u32) -> String {
+    let month_lengths = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut remaining = day;
+    let mut month = 1;
+    for (index, &length) in month_lengths.iter().enumerate() {
+        if remaining <= length {
+            break;
+        }
+        remaining -= length;
+        month = index + 2;
+    }
+    format!("2024-{month:02}-{remaining:02}T03:07:56.017810Z")
+}
+
+fn scenes_response(scene_count: usize) -> CatalogSearchResponse {
+    let collection = json!({
+        "logical_dataset":"optical.hls.l30.v2",
+        "provider_id":"microsoft.planetary-computer",
+        "native_collection_id":"hls2-l30",
+        "collection_profile_id":"planetary-computer.hls2-l30.scene.v1",
+        "identity_rule_id":"planetary-computer.hls2.identity.v1",
+        "filename_rule_id":"planetary-computer.hls2.search-only.v1",
+        "delivery_model":"archive_first",
+        "production_enabled":true
+    });
+    let products = (0..scene_count)
+        .map(|index| {
+            let day = 117 + index as u32;
+            let scene_id = format!("HLS.L30.T49RDP.2024{day:03}T030756.v2.0");
+            json!({
+                "provider_id":"microsoft.planetary-computer",
+                "product_id": scene_id,
+                "display_name": scene_id,
+                "source_kind":"landsat",
+                "product_kind":"optical_scene",
+                "acquisition_datetime": julian_datetime(day),
+                "footprint_geojson":{"type":"Polygon","coordinates":[[[110,30],[111,30],[111,31],[110,30]]]},
+                "assets":[],
+                "properties":{"platform":"landsat_8","cloud_cover":79.0},
+                "payload":{}
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::from_value(json!({
+        "collection": collection,
+        "products": products,
+        "stats":{
+            "requested_limit":2000,
+            "matched_count":scene_count,
+            "request_count":1,
+            "transport_part_count":1,
+            "fetched_record_count":scene_count,
+            "mapped_record_count":scene_count,
+            "profile_filtered_record_count":0,
+            "exact_duplicate_record_count":0,
+            "unique_provider_product_count":scene_count,
+            "exact_matched_count":scene_count,
+            "returned_count":scene_count,
+            "remote_exhausted":true,
+            "working_set_satisfied":true,
+            "elapsed_ms":1,
+            "truncated":false
+        },
+        "item_errors":[]
+    }))
+    .unwrap()
+}
+
+/// Major-3 regression: Manual Map Workbench searches and Agent `search_start`
+/// searches on the SAME dataset must stay strictly isolated. The Manual
+/// search persists its 250-scene batch as the shared `source_views` row; the
+/// Agent search freezes its own 11-scene batch for the Agent session
+/// workspace (and downloads) while `get_source_views()` keeps returning the
+/// Manual batch untouched.
+#[test]
+fn agent_search_start_isolates_source_views_from_manual_workbench() {
+    let db = TempStore::new();
+    let catalog = Arc::new(QueuedCatalog {
+        queries: Mutex::new(Vec::new()),
+        // First provider call: Manual Workbench search (250 scenes).
+        // Second provider call: Agent search on the same dataset (11 scenes).
+        responses: Mutex::new(vec![scenes_response(250), scenes_response(11)]),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::clone(&catalog) as Arc<dyn LiveCatalogSearch>,
+        Arc::new(NoDownload),
+    ));
+
+    // Manual Workbench runs a search on dataset X: source_views records
+    // batch A (250 scenes).
+    let mut manual = request();
+    manual.request_id = "manual-hls-250".to_owned();
+    service
+        .search_start_with_options(manual, false)
+        .expect("manual search admitted");
+    let manual_terminal = wait_terminal(&service, "manual-hls-250");
+    assert_eq!(manual_terminal.stage, SearchProgressStage::Done);
+    assert_eq!(manual_terminal.items_kept, 250);
+    let manual_batch_id = manual_terminal
+        .batch_id
+        .expect("manual search names its frozen batch");
+    let manual_view = service
+        .source_views()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(
+        manual_view.batch_id.as_deref(),
+        Some(manual_batch_id.as_str())
+    );
+    assert_eq!(manual_view.item_count, 250);
+
+    // Agent search_start runs a search on the SAME dataset X: it freezes
+    // batch B (11 scenes) for the Agent session workspace, while
+    // get_source_views() STILL returns batch A (250 scenes).
+    // A wider condition than the Manual search's cached `80.0` superset, so
+    // the catalogue cache cannot answer the Agent search and it must reach
+    // the provider (the second queued response: 11 scenes).
+    let agent = insar_application_service::AgentApplication(Arc::clone(&service));
+    let filters = json!({"spacecraft":["landsat_8"],"cloud_cover_lte":90.0});
+    let started = agent
+        .application_search_start(
+            "science.hls.l30.v2",
+            &serde_json::to_value(aoi()).unwrap(),
+            "测试区（矩形）",
+            &Value::Null,
+            &filters,
+            "agent-hls-11",
+        )
+        .expect("agent search admitted");
+    assert_eq!(started["request_id"], "agent-hls-11");
+    assert_eq!(started["stage"], "done");
+    let agent_batch_id = started["batch_id"]
+        .as_str()
+        .expect("agent search returns its frozen batch_id")
+        .to_owned();
+    assert_ne!(agent_batch_id, manual_batch_id);
+
+    // The Agent batch is usable by the Agent session workspace and downloads.
+    assert_eq!(
+        service.search_batch_id("agent-hls-11").as_deref(),
+        Some(agent_batch_id.as_str())
+    );
+    let agent_page = agent
+        .application_batch_page(&agent_batch_id, 0, 1, 11, None)
+        .expect("agent batch pages through the session workspace");
+    assert_eq!(agent_page["total_count"], 11);
+
+    // Manual Workbench's source_views row is untouched by the Agent search.
+    let views = service.source_views().unwrap();
+    let view = views
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(
+        view.batch_id.as_deref(),
+        Some(manual_batch_id.as_str()),
+        "Agent search_start must not overwrite Map Workbench's source_views entry"
+    );
+    assert_eq!(view.item_count, 250);
+    assert_eq!(view.pending_request_id, None);
+    assert!(view.last_error.is_none());
+
+    // The shared workbench slot still belongs to the Manual batch.
+    let workbench_batch = service
+        .restore(true)
+        .unwrap()
+        .workbench_batch
+        .expect("manual workbench batch survives the agent search");
+    assert_eq!(workbench_batch.batch_id, manual_batch_id);
+    assert_eq!(workbench_batch.candidates.len(), 250);
+
+    assert_eq!(catalog.queries.lock().unwrap().len(), 2);
+    service.shutdown().unwrap();
 }
 
 #[test]
@@ -760,7 +967,7 @@ fn restarted_service_surfaces_interrupted_batch_in_source_views_for_optical_and_
                 .append_search_batch_staging_candidates(req_id, &items)
                 .unwrap();
             store
-                .publish_search_batch_staging_progressive(req_id, Some(500))
+                .publish_search_batch_staging_progressive(req_id, Some(500), false)
                 .unwrap();
         }
     }
@@ -806,6 +1013,247 @@ fn restarted_service_surfaces_interrupted_batch_in_source_views_for_optical_and_
     assert_eq!(progress.loaded_count, 250);
     assert_eq!(progress.remote_total, Some(500));
     service.shutdown().unwrap();
+}
+
+/// Restart recovery must preserve search-state isolation: an isolated Agent
+/// loading batch is sealed as interrupted with `view_eligible = 0`, so
+/// Manual Map Workbench's `source_views()` keeps pointing at Manual's own
+/// batch; Manual loading batches keep the existing interrupted-recovery
+/// behavior (view-eligible like any frozen user search).
+#[test]
+fn restart_recovery_keeps_isolated_agent_batch_view_ineligible() {
+    let db = TempStore::new();
+    let catalog = Arc::new(Catalog {
+        queries: Mutex::new(Vec::new()),
+        response: scenes_response(250),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::clone(&catalog) as Arc<dyn LiveCatalogSearch>,
+        Arc::new(NoDownload),
+    ));
+    // Manual Workbench runs a search on dataset X: source_views records
+    // batch A (250 scenes).
+    let mut manual = request();
+    manual.request_id = "manual-recovery-250".to_owned();
+    service
+        .search_start_with_options(manual, false)
+        .expect("manual search admitted");
+    let manual_terminal = wait_terminal(&service, "manual-recovery-250");
+    assert_eq!(manual_terminal.stage, SearchProgressStage::Done);
+    let manual_batch_id = manual_terminal
+        .batch_id
+        .expect("manual search names its frozen batch");
+    let manual_view = service
+        .source_views()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(manual_view.item_count, 250);
+    service.shutdown().unwrap();
+
+    // The process ends while an isolated Agent search on the same dataset is
+    // still loading (its published loading row is recorded isolated), exactly
+    // as the streaming publication would have left it.
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        store
+            .mark_source_view_pending(
+                "science.hls.l30.v2",
+                "agent-recovery-req",
+                "2030-11-05T00:00:00Z",
+            )
+            .unwrap();
+        let batch_header = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-agent-recovery".to_owned(),
+            provider_id: "microsoft.planetary-computer".to_owned(),
+            created_at: "2030-11-05T00:00:01Z".to_owned(),
+            aoi_name: "测试区".to_owned(),
+            aoi_geojson: Some(aoi()),
+            query: json!({
+                    "logical_dataset": "optical.hls.l30.v2",
+                    "provider_id": "microsoft.planetary-computer",
+                    "native_collection_id": "hls2-l30",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates: Vec::new(),
+        };
+        let workbench = SearchWorkbenchState {
+            batch_id: "batch-agent-recovery".to_owned(),
+            checked_item_ids: Vec::new(),
+            page_index: 0,
+            page_size: 50,
+            revision: 0,
+        };
+        store
+            .begin_search_batch_staging(&insar_store::StoreSearchBatchStagingRequest {
+                request_id: "agent-recovery-req".to_owned(),
+                batch_header,
+                workbench,
+                max_candidates: 500,
+            })
+            .unwrap();
+        let items = (0..250)
+            .map(|idx| SnapshotItem {
+                item_id: format!("batch-agent-recovery-item-{idx:03}"),
+                provider_id: "microsoft.planetary-computer".to_owned(),
+                display_name: format!("Scene {idx}"),
+                acquisition_datetime: Some("2026-10-01T00:00:00Z".to_owned()),
+                footprint_geojson: Some(aoi()),
+                metadata: Map::new(),
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            })
+            .collect::<Vec<_>>();
+        store
+            .append_search_batch_staging_candidates("agent-recovery-req", &items)
+            .unwrap();
+        store
+            .publish_search_batch_staging_progressive("agent-recovery-req", Some(500), true)
+            .unwrap();
+    }
+
+    // Restart: the new service seals every loading batch as interrupted.
+    let restarted = ApplicationService::new(ApplicationServiceConfig::business_store(&db.0));
+    // Manual Workbench's source_views still points at its own 250-scene
+    // batch: the interrupted Agent batch stays view-ineligible.
+    let views = restarted.source_views().unwrap();
+    let view = views
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(
+        view.batch_id.as_deref(),
+        Some(manual_batch_id.as_str()),
+        "restart recovery must not move Manual Workbench's source_views to the interrupted Agent batch"
+    );
+    assert_eq!(view.item_count, 250);
+    assert_eq!(view.pending_request_id, None);
+
+    // The Agent batch exists, sealed as interrupted with its arrived rows.
+    let agent_page = restarted
+        .batch_page(&insar_store::StoreBatchPageRequest {
+            batch_id: "batch-agent-recovery".to_owned(),
+            revision: 0,
+            page: 0,
+            page_size: 10,
+        })
+        .unwrap();
+    assert_eq!(
+        agent_page.state,
+        insar_core::SearchBatchProgressState::Interrupted
+    );
+    assert_eq!(agent_page.loaded_count, 250);
+    // ... and its header row stays view_eligible = 0.
+    let agent_eligible: i64 = rusqlite::Connection::open(&db.0)
+        .unwrap()
+        .query_row(
+            "SELECT view_eligible FROM search_batch_headers WHERE batch_id = ?1",
+            ["batch-agent-recovery"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        agent_eligible, 0,
+        "isolated Agent batch is never view-eligible"
+    );
+
+    // Manual loading batches keep the existing recovery behavior: seeding one
+    // and reconciling it seals it view-eligible like any frozen user search.
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        store
+            .mark_source_view_pending(
+                "science.hls.l30.v2",
+                "manual-recovery-req",
+                "2030-11-05T00:00:00Z",
+            )
+            .unwrap();
+        let batch_header = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-manual-recovery".to_owned(),
+            provider_id: "microsoft.planetary-computer".to_owned(),
+            created_at: "2030-11-05T00:00:02Z".to_owned(),
+            aoi_name: "测试区".to_owned(),
+            aoi_geojson: Some(aoi()),
+            query: json!({
+                "logical_dataset": "optical.hls.l30.v2",
+                "provider_id": "microsoft.planetary-computer",
+                "native_collection_id": "hls2-l30",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates: Vec::new(),
+        };
+        let workbench = SearchWorkbenchState {
+            batch_id: "batch-manual-recovery".to_owned(),
+            checked_item_ids: Vec::new(),
+            page_index: 0,
+            page_size: 50,
+            revision: 0,
+        };
+        store
+            .begin_search_batch_staging(&insar_store::StoreSearchBatchStagingRequest {
+                request_id: "manual-recovery-req".to_owned(),
+                batch_header,
+                workbench,
+                max_candidates: 500,
+            })
+            .unwrap();
+        let items = (0..250)
+            .map(|idx| SnapshotItem {
+                item_id: format!("batch-manual-recovery-item-{idx:03}"),
+                provider_id: "microsoft.planetary-computer".to_owned(),
+                display_name: format!("Scene {idx}"),
+                acquisition_datetime: Some("2026-10-01T00:00:00Z".to_owned()),
+                footprint_geojson: Some(aoi()),
+                metadata: Map::new(),
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            })
+            .collect::<Vec<_>>();
+        store
+            .append_search_batch_staging_candidates("manual-recovery-req", &items)
+            .unwrap();
+        store
+            .publish_search_batch_staging_progressive("manual-recovery-req", Some(500), false)
+            .unwrap();
+        assert_eq!(store.interrupt_loading_search_batches().unwrap(), 1);
+    }
+    let manual_eligible: i64 = rusqlite::Connection::open(&db.0)
+        .unwrap()
+        .query_row(
+            "SELECT view_eligible FROM search_batch_headers WHERE batch_id = ?1",
+            ["batch-manual-recovery"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        manual_eligible, 1,
+        "Manual interrupted batch stays view-eligible"
+    );
+    let manual_view = restarted
+        .source_views()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(
+        manual_view.batch_id.as_deref(),
+        Some("batch-manual-recovery"),
+        "Manual interrupted recovery still advances Manual Workbench's view"
+    );
+    restarted.shutdown().unwrap();
 }
 
 #[test]
@@ -1601,6 +2049,383 @@ fn finite_sar_unknown_total_is_marked_incomplete_and_continues_past_250_in_unifi
 }
 
 #[test]
+fn unified_sar_continuation_uses_expanding_limit_when_coverage_order_is_not_time_order() {
+    let db = TempStore::new();
+    let make_products = |count: usize, prefix: &str| -> Vec<insar_core::SarProduct> {
+        (0..count)
+            .map(|idx| {
+                let acquisition = if idx < 249 {
+                    format!("2020-01-{:02}T00:00:00Z", (idx % 28) + 1)
+                } else if idx == 249 {
+                    "2016-01-01T00:00:00Z".to_owned()
+                } else {
+                    format!("2017-{:02}-01T00:00:00Z", idx - 249)
+                };
+                serde_json::from_value(json!({
+                    "product_key": format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::{prefix}-{idx:03}"),
+                    "product_id": format!("{prefix}-{idx:03}"),
+                    "scene_id": format!("{prefix}-{idx:03}"),
+                    "provider": "asf.catalog",
+                    "dataset": "SENTINEL-1",
+                    "platform": "Sentinel-1A",
+                    "processing_level": "SLC",
+                    "beam_mode": "IW",
+                    "polarization": "VV+VH",
+                    "flight_direction": "ASCENDING",
+                    "look_direction": "RIGHT",
+                    "relative_orbit": 84,
+                    "frame": 97,
+                    "acquisition_start": acquisition,
+                    "footprint_geojson": aoi(),
+                    "file_name": format!("{prefix}-{idx:03}.zip"),
+                    "download_url": format!("https://datapool.asf.alaska.edu/{prefix}-{idx:03}.zip"),
+                    "file_size_remote": 1024
+                }))
+                .unwrap()
+            })
+            .collect()
+    };
+    let all = make_products(261, "S1A-COVERAGE");
+    let first = all[..250].to_vec();
+
+    struct CoverageOrderAsf {
+        calls: AtomicU64,
+        first: Vec<insar_core::SarProduct>,
+        all: Vec<insar_core::SarProduct>,
+    }
+    impl LiveAsfSearch for CoverageOrderAsf {
+        fn search(
+            &self,
+            _: &AsfRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<AsfRemoteSearchResponse> {
+            panic!("SAR route must use search_sar")
+        }
+
+        fn search_sar(
+            &self,
+            request: &insar_core::SarRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<insar_core::SarRemoteSearchResponse> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            let products = if call == 0 {
+                self.first.clone()
+            } else if request.query.max_results.unwrap_or(0) >= 500 {
+                self.all.clone()
+            } else {
+                self.first.clone()
+            };
+            let returned = u64::try_from(products.len()).unwrap();
+            let requested = request.query.max_results.unwrap_or(250).max(1);
+            let unique = if call == 0 { 261 } else { returned };
+            let stats: insar_core::AsfSearchStats = serde_json::from_value(json!({
+                "requested_limit": requested,
+                "query_limit": requested,
+                "candidate_count": unique,
+                "returned_count": returned,
+                "source": "ASF_BATCH",
+                "matched_count": null,
+                "fetched_record_count": unique,
+                "mapped_record_count": unique,
+                "unique_provider_product_count": unique,
+                "truncated": returned < unique
+            }))
+            .unwrap();
+            Ok(insar_core::SarRemoteSearchResponse {
+                products,
+                errors: vec![],
+                stats,
+            })
+        }
+    }
+
+    let asf = Arc::new(CoverageOrderAsf {
+        calls: AtomicU64::new(0),
+        first,
+        all,
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        asf.clone(),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let unified_req: UnifiedSearchRequest = serde_json::from_value(json!({
+        "request_id": "unified-continue-coverage-order",
+        "resource_id": "science.sentinel-1.standard.v1",
+        "aoi": aoi(),
+        "aoi_name": "测试区",
+        "time_range": {
+            "start": "2016-01-01T00:00:00Z",
+            "end": "2026-01-01T00:00:00Z"
+        },
+        "filters": {
+            "dataset": "SENTINEL-1"
+        }
+    }))
+    .unwrap();
+    service.search_start(unified_req).unwrap();
+    let terminal = wait_terminal(&service, "unified-continue-coverage-order");
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    assert_eq!(terminal.items_kept, 261, "{terminal:?}");
+    assert_eq!(asf.calls.load(Ordering::Acquire), 2);
+
+    let batch = service.restore(true).unwrap().workbench_batch.unwrap();
+    assert_eq!(batch.candidates.len(), 261);
+    let stats = batch.search_stats.unwrap();
+    assert_eq!(stats.frozen_candidate_count, 261);
+    assert!(!stats.truncated);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn unified_sar_continuation_budget_stops_pathological_provider_with_incomplete_result() {
+    let db = TempStore::new();
+    fn make_product(call: u64, idx: usize) -> insar_core::SarProduct {
+        serde_json::from_value(json!({
+            "product_key": format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::MINT-{call}-{idx}"),
+            "product_id": format!("MINT-{call}-{idx}"),
+            "scene_id": format!("MINT-{call}-{idx}"),
+            "provider": "asf.catalog",
+            "dataset": "SENTINEL-1",
+            "platform": "Sentinel-1A",
+            "processing_level": "SLC",
+            "beam_mode": "IW",
+            "polarization": "VV+VH",
+            "flight_direction": "ASCENDING",
+            "look_direction": "RIGHT",
+            "relative_orbit": 84,
+            "frame": 97,
+            "acquisition_start": "2026-01-01T00:00:00Z",
+            "footprint_geojson": aoi(),
+            "file_name": format!("MINT-{call}-{idx}.zip"),
+            "download_url": format!("https://datapool.asf.alaska.edu/MINT-{call}-{idx}.zip"),
+            "file_size_remote": 1024
+        }))
+        .unwrap()
+    }
+
+    struct MintingAsf {
+        calls: AtomicU64,
+    }
+    impl LiveAsfSearch for MintingAsf {
+        fn search(
+            &self,
+            _: &AsfRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<AsfRemoteSearchResponse> {
+            panic!("SAR route must use search_sar")
+        }
+
+        fn search_sar(
+            &self,
+            request: &insar_core::SarRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<insar_core::SarRemoteSearchResponse> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            let products = if call == 0 {
+                (0..250).map(|idx| make_product(call, idx)).collect()
+            } else {
+                vec![make_product(call, 0)]
+            };
+            let returned = u64::try_from(products.len()).unwrap();
+            let requested = request.query.max_results.unwrap_or(250).max(1);
+            let total_count = (call != 0).then_some(1);
+            let stats: insar_core::AsfSearchStats = serde_json::from_value(json!({
+                "requested_limit": requested,
+                "query_limit": requested,
+                "total_count": total_count,
+                "candidate_count": if call == 0 { 251 } else { 1 },
+                "returned_count": returned,
+                "source": "ASF_BATCH",
+                "matched_count": total_count,
+                "fetched_record_count": if call == 0 { 251 } else { 1 },
+                "mapped_record_count": if call == 0 { 251 } else { 1 },
+                "unique_provider_product_count": if call == 0 { 251 } else { 1 },
+                "truncated": true
+            }))
+            .unwrap();
+            Ok(insar_core::SarRemoteSearchResponse {
+                products,
+                errors: vec![],
+                stats,
+            })
+        }
+    }
+
+    let asf = Arc::new(MintingAsf {
+        calls: AtomicU64::new(0),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        asf.clone(),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let unified_req: UnifiedSearchRequest = serde_json::from_value(json!({
+        "request_id": "unified-continuation-budget",
+        "resource_id": "science.sentinel-1.standard.v1",
+        "aoi": aoi(),
+        "aoi_name": "测试区",
+        "time_range": {
+            "start": "2016-01-01T00:00:00Z",
+            "end": "2026-01-01T00:00:00Z"
+        },
+        "filters": {
+            "dataset": "SENTINEL-1"
+        }
+    }))
+    .unwrap();
+    service.search_start(unified_req).unwrap();
+    let terminal = wait_terminal(&service, "unified-continuation-budget");
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    assert_eq!(terminal.items_kept, 258, "{terminal:?}");
+    assert!(terminal.possibly_incomplete, "{terminal:?}");
+    assert!(terminal.message_zh.contains("可能不完整"), "{terminal:?}");
+    assert_eq!(asf.calls.load(Ordering::Acquire), 9);
+
+    let batch = service.restore(true).unwrap().workbench_batch.unwrap();
+    assert_eq!(batch.candidates.len(), 258);
+    let stats = batch.search_stats.unwrap();
+    assert_eq!(stats.frozen_candidate_count, 258);
+    assert!(stats.truncated);
+    service.shutdown().unwrap();
+}
+
+/// Regression: an expanded continuation page ranked by coverage ranking can
+/// surface identities absent from the frozen first page, so the union of
+/// frozen rows and newly ranked rows may exceed `continuation_cap`. The page
+/// must succeed cleanly at exactly `continuation_cap` rows (the staging append
+/// must not be rejected with "staging candidate limit exceeded") and must
+/// preserve the incomplete/truncated indicator for the discarded identities.
+#[test]
+fn unified_sar_continuation_bounds_expanded_page_at_cap_with_incomplete_flag() {
+    let db = TempStore::new();
+    fn make_product(call: u64, idx: usize) -> insar_core::SarProduct {
+        serde_json::from_value(json!({
+            "product_key": format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::CAP-{call}-{idx}"),
+            "product_id": format!("CAP-{call}-{idx}"),
+            "scene_id": format!("CAP-{call}-{idx}"),
+            "provider": "asf.catalog",
+            "dataset": "SENTINEL-1",
+            "platform": "Sentinel-1A",
+            "processing_level": "SLC",
+            "beam_mode": "IW",
+            "polarization": "VV+VH",
+            "flight_direction": "ASCENDING",
+            "look_direction": "RIGHT",
+            "relative_orbit": 84,
+            "frame": 97,
+            "acquisition_start": "2026-01-01T00:00:00Z",
+            "footprint_geojson": aoi(),
+            "file_name": format!("CAP-{call}-{idx}.zip"),
+            "download_url": format!("https://datapool.asf.alaska.edu/CAP-{call}-{idx}.zip"),
+            "file_size_remote": 1024
+        }))
+        .unwrap()
+    }
+
+    // First page freezes 250 rows; the expanded continuation call returns a
+    // fully disjoint ranked set of 2000 new identities, so the union
+    // (250 + 2000) exceeds `SAR_BACKGROUND_CONTINUATION_CAP` (2000).
+    struct CapOverflowAsf {
+        calls: AtomicU64,
+    }
+    impl LiveAsfSearch for CapOverflowAsf {
+        fn search(
+            &self,
+            _: &AsfRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<AsfRemoteSearchResponse> {
+            panic!("SAR route must use search_sar")
+        }
+
+        fn search_sar(
+            &self,
+            request: &insar_core::SarRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<insar_core::SarRemoteSearchResponse> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            let products: Vec<insar_core::SarProduct> = if call == 0 {
+                (0..250).map(|idx| make_product(call, idx)).collect()
+            } else {
+                (0..2000).map(|idx| make_product(call, idx)).collect()
+            };
+            let returned = u64::try_from(products.len()).unwrap();
+            let requested = request.query.max_results.unwrap_or(250).max(1);
+            let unique = if call == 0 { 250 } else { 2250 };
+            let stats: insar_core::AsfSearchStats = serde_json::from_value(json!({
+                "requested_limit": requested,
+                "query_limit": requested,
+                "candidate_count": unique,
+                "returned_count": returned,
+                "source": "ASF_BATCH",
+                "matched_count": null,
+                "fetched_record_count": unique,
+                "mapped_record_count": unique,
+                "unique_provider_product_count": unique,
+                "truncated": returned < unique
+            }))
+            .unwrap();
+            Ok(insar_core::SarRemoteSearchResponse {
+                products,
+                errors: vec![],
+                stats,
+            })
+        }
+    }
+
+    let asf = Arc::new(CapOverflowAsf {
+        calls: AtomicU64::new(0),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        asf.clone(),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let unified_req: UnifiedSearchRequest = serde_json::from_value(json!({
+        "request_id": "unified-continuation-cap-overflow",
+        "resource_id": "science.sentinel-1.standard.v1",
+        "aoi": aoi(),
+        "aoi_name": "测试区",
+        "time_range": {
+            "start": "2016-01-01T00:00:00Z",
+            "end": "2026-01-01T00:00:00Z"
+        },
+        "filters": {
+            "dataset": "SENTINEL-1"
+        }
+    }))
+    .unwrap();
+    service.search_start(unified_req).unwrap();
+    let terminal = wait_terminal(&service, "unified-continuation-cap-overflow");
+    // The overflow page must not fail the batch; it must land Done at the cap.
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    assert_eq!(terminal.error, None, "{terminal:?}");
+    assert_eq!(terminal.items_kept, 2000, "{terminal:?}");
+    assert!(terminal.possibly_incomplete, "{terminal:?}");
+    assert!(terminal.message_zh.contains("可能不完整"), "{terminal:?}");
+    assert_eq!(asf.calls.load(Ordering::Acquire), 2);
+
+    let batch = service.restore(true).unwrap().workbench_batch.unwrap();
+    assert_eq!(batch.candidates.len(), 2000);
+    let stats = batch.search_stats.unwrap();
+    assert_eq!(stats.frozen_candidate_count, 2000);
+    assert!(stats.truncated);
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn unified_sar_truncated_reuse_with_unknown_total_preserves_truncated_flag() {
     let db = TempStore::new();
     let q: insar_core::SarSearchQuery = serde_json::from_value(json!({
@@ -1719,4 +2544,422 @@ fn unified_sar_truncated_reuse_with_unknown_total_preserves_truncated_flag() {
     assert_eq!(frozen.candidates.len(), 2_000);
     assert!(frozen.search_stats.unwrap().truncated);
     service.shutdown().unwrap();
+}
+
+#[test]
+fn fourteen_day_stale_nisar_and_catalogue_source_views_refresh_and_retire_across_restarts() {
+    let db = TempStore::new();
+    let stale_at = "2026-12-04T08:00:00Z";
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        // Seed 14-day-old NISAR L-Band RSLC (Provisional) batch + source_view.
+        let nisar_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-nisar-14d".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            created_at: stale_at.to_owned(),
+            aoi_name: "派镇, 米林市, 林芝市".to_owned(),
+            aoi_geojson: Some(aoi()),
+            query: json!({
+                "logical_dataset": "sar.nisar.l.rslc.provisional.v1",
+                "provider_id": "asf.nasa.earthdata",
+                "native_collection_id": "C2853145197-ASF",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates: vec![SnapshotItem {
+                item_id: "nisar-old-14d".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: "NISAR Old 14d".to_owned(),
+                acquisition_datetime: Some("2026-11-20T00:00:00Z".to_owned()),
+                footprint_geojson: Some(aoi()),
+                metadata: Map::new(),
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+        };
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: nisar_batch,
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-nisar-14d".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 100,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })
+            .unwrap();
+        store
+            .record_source_view_success(
+                "science.nisar.l.rslc.provisional.v1",
+                "batch-nisar-14d",
+                None,
+                stale_at,
+            )
+            .unwrap();
+
+        // Seed 14-day-old HLS catalogue batch + source_view.
+        let hls_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-hls-14d".to_owned(),
+            provider_id: "microsoft.planetary-computer".to_owned(),
+            created_at: stale_at.to_owned(),
+            aoi_name: "派镇, 米林市, 林芝市".to_owned(),
+            aoi_geojson: Some(aoi()),
+            query: json!({
+                "logical_dataset": "optical.hls.l30.v2",
+                "provider_id": "microsoft.planetary-computer",
+                "native_collection_id": "hls2-l30",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates: vec![SnapshotItem {
+                item_id: "hls-old-14d".to_owned(),
+                provider_id: "microsoft.planetary-computer".to_owned(),
+                display_name: "HLS Old 14d".to_owned(),
+                acquisition_datetime: Some("2026-11-20T00:00:00Z".to_owned()),
+                footprint_geojson: Some(aoi()),
+                metadata: Map::new(),
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+        };
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: hls_batch,
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-hls-14d".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 100,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })
+            .unwrap();
+        store
+            .record_source_view_success("science.hls.l30.v2", "batch-hls-14d", None, stale_at)
+            .unwrap();
+    }
+
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+
+    // Before re-searching, genuine 14-day-old history stays visible.
+    let initial_views = service.source_views().unwrap();
+    let initial_nisar = initial_views
+        .iter()
+        .find(|v| v.resource_id == "science.nisar.l.rslc.provisional.v1")
+        .unwrap();
+    assert_eq!(initial_nisar.batch_id.as_deref(), Some("batch-nisar-14d"));
+    assert_eq!(initial_nisar.searched_at.as_deref(), Some(stale_at));
+    let initial_hls = initial_views
+        .iter()
+        .find(|v| v.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(initial_hls.batch_id.as_deref(), Some("batch-hls-14d"));
+    assert_eq!(initial_hls.searched_at.as_deref(), Some(stale_at));
+
+    // 1. Fresh unified live search with bypass_cache=true updates searched_at to now.
+    let mut fresh_hls_req = request();
+    fresh_hls_req.request_id = "fresh-hls-search-after-14d".to_owned();
+    service
+        .search_start_with_options(fresh_hls_req, true)
+        .unwrap();
+    let terminal = wait_terminal(&service, "fresh-hls-search-after-14d");
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    let refreshed_views = service.source_views().unwrap();
+    let refreshed_hls = refreshed_views
+        .iter()
+        .find(|v| v.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_ne!(refreshed_hls.batch_id.as_deref(), Some("batch-hls-14d"));
+    assert_ne!(refreshed_hls.searched_at.as_deref(), Some(stale_at));
+    assert!(refreshed_hls.searched_at.is_some());
+
+    // 2. Retiring NISAR L-Band source_view (used when Validated takes nisar_products route)
+    //    must fail closed on invalid input, decline mismatched expected batch, and cleanly clear matching stale view.
+    assert!(service.retire_source_view("   ", None, None).is_err());
+    assert!(service
+        .retire_source_view("science.nisar.l.rslc.provisional.v1", Some(" "), None)
+        .is_err());
+    assert!(service
+        .retire_source_view(
+            "science.nisar.l.rslc.provisional.v1",
+            None,
+            Some("not-rfc3339"),
+        )
+        .is_err());
+    assert!(!service
+        .retire_source_view(
+            "science.nisar.l.rslc.provisional.v1",
+            Some("wrong-batch-id"),
+            None,
+        )
+        .unwrap());
+    assert!(service
+        .retire_source_view(
+            "science.nisar.l.rslc.provisional.v1",
+            Some("batch-nisar-14d"),
+            None,
+        )
+        .unwrap());
+    let post_retire_nisar = service
+        .source_views()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.resource_id == "science.nisar.l.rslc.provisional.v1")
+        .unwrap();
+    assert_eq!(post_retire_nisar.batch_id, None);
+    assert_eq!(post_retire_nisar.searched_at, None);
+    service.shutdown().unwrap();
+
+    // 3. Reopening the service on the same SQLite database must NOT resurrect the 14-day-old NISAR batch
+    //    and must keep the refreshed HLS timestamp.
+    let restarted = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let restarted_views = restarted.source_views().unwrap();
+    let restarted_nisar = restarted_views
+        .iter()
+        .find(|v| v.resource_id == "science.nisar.l.rslc.provisional.v1")
+        .unwrap();
+    assert_eq!(restarted_nisar.batch_id, None);
+    assert_eq!(restarted_nisar.searched_at, None);
+    let restarted_hls = restarted_views
+        .iter()
+        .find(|v| v.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(restarted_hls.batch_id, refreshed_hls.batch_id);
+    assert_eq!(restarted_hls.searched_at, refreshed_hls.searched_at);
+    restarted.shutdown().unwrap();
+}
+
+#[test]
+fn record_source_view_batch_persists_nisar_lband_across_source_switch_and_restart() {
+    let db = TempStore::new();
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+
+    let mut meta = serde_json::Map::new();
+    meta.insert("release_tier".to_owned(), json!("validated"));
+    meta.insert("access_token".to_owned(), json!("must-be-stripped"));
+    meta.insert(
+        "download_url".to_owned(),
+        json!("https://user:pass@datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/scene.h5?version=1&access_token=secret&X-Amz-Signature=sig"),
+    );
+
+    // 1. Search NISAR L-Band -> persist into source_views.
+    let nisar_saved = service
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.nisar.l.rslc.provisional.v1".to_owned(),
+            aoi_name: Some("Test Region".to_owned()),
+            aoi_geojson: None,
+            query: json!({"source_kind": "nisar_products", "nisar_level": "RSLC"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            candidates: vec![insar_core::SnapshotItem {
+                item_id: "NISAR_L1_PR_RSLC_037_155_A_013_20261209".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: "NISAR_L1_PR_RSLC_037_155_A_013_20261209.h5".to_owned(),
+                acquisition_datetime: Some("2026-12-09T22:31:04Z".to_owned()),
+                footprint_geojson: None,
+                metadata: meta,
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+            remote_total: Some(1),
+            expected_batch_id: None,
+            cutoff_at: None,
+        })
+        .unwrap();
+    assert!(nisar_saved.persisted);
+    let nisar_batch_id = nisar_saved
+        .view
+        .batch_id
+        .clone()
+        .expect("batch_id must be set");
+    assert_eq!(nisar_saved.view.item_count, 1);
+
+    // 2. Switch to Sentinel-1 and record a separate view.
+    let s1_saved = service
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.sentinel-1.standard.v1".to_owned(),
+            aoi_name: Some("Test Region".to_owned()),
+            aoi_geojson: None,
+            query: json!({"source_kind": "sentinel1"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            candidates: vec![insar_core::SnapshotItem {
+                item_id: "S1A_IW_SLC_20261209".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: "S1A_IW_SLC_20261209.zip".to_owned(),
+                acquisition_datetime: Some("2026-12-09T10:00:00Z".to_owned()),
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+            remote_total: Some(1),
+            expected_batch_id: None,
+            cutoff_at: None,
+        })
+        .unwrap();
+    assert!(s1_saved.persisted);
+    assert!(s1_saved.view.batch_id.is_some());
+    service.shutdown().unwrap();
+
+    // 3. Reopen and switch back to NISAR L-Band -> exact results restore, secret stripped.
+    let restarted = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let views = restarted.source_views().unwrap();
+    let nisar_view = views
+        .iter()
+        .find(|v| v.resource_id == "science.nisar.l.rslc.provisional.v1")
+        .unwrap();
+    assert_eq!(
+        nisar_view.batch_id.as_deref(),
+        Some(nisar_batch_id.as_str())
+    );
+    assert_eq!(nisar_view.item_count, 1);
+    let page = restarted
+        .batch_page(&insar_core::StoreBatchPageRequest {
+            batch_id: nisar_batch_id.clone(),
+            revision: 0,
+            page: 0,
+            page_size: 50,
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].item_id,
+        "NISAR_L1_PR_RSLC_037_155_A_013_20261209"
+    );
+    assert!(!page.items[0].metadata.contains_key("access_token"));
+    assert_eq!(
+        page.items[0]
+            .metadata
+            .get("download_url")
+            .and_then(|v| v.as_str()),
+        Some("https://datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/scene.h5?version=1")
+    );
+    assert_eq!(
+        page.items[0]
+            .metadata
+            .get("release_tier")
+            .and_then(|v| v.as_str()),
+        Some("validated")
+    );
+
+    // 4. Empty candidate batch retires the stale view instead of persisting an empty row.
+    let retired = restarted
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.nisar.l.rslc.provisional.v1".to_owned(),
+            aoi_name: Some("Test Region".to_owned()),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            remote_total: Some(0),
+            expected_batch_id: Some(nisar_batch_id),
+            cutoff_at: None,
+        })
+        .unwrap();
+    assert!(!retired.persisted);
+    assert_eq!(retired.view.batch_id, None);
+    assert_eq!(retired.view.item_count, 0);
+
+    // 5. Reject oversized AOI GeoJSON (> 1 MiB) and invalid expected_batch_id before writing.
+    let huge_coords: Vec<serde_json::Value> = (0..60_000)
+        .map(|i| json!([i as f64 * 0.001, 30.0]))
+        .collect();
+    let mut huge_aoi = serde_json::Map::new();
+    huge_aoi.insert("type".to_owned(), json!("LineString"));
+    huge_aoi.insert(
+        "coordinates".to_owned(),
+        serde_json::Value::Array(huge_coords),
+    );
+    let huge_err = restarted
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.nisar.l.rslc.provisional.v1".to_owned(),
+            aoi_name: Some("Huge AOI".to_owned()),
+            aoi_geojson: Some(huge_aoi),
+            query: serde_json::Map::new(),
+            candidates: vec![insar_core::SnapshotItem {
+                item_id: "NISAR_L1_PR_RSLC_HUGE".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: "NISAR_L1_PR_RSLC_HUGE.h5".to_owned(),
+                acquisition_datetime: Some("2026-12-09T22:31:04Z".to_owned()),
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+            remote_total: Some(1),
+            expected_batch_id: None,
+            cutoff_at: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        huge_err,
+        insar_application_service::ApplicationServiceError::InvalidRequest { .. }
+    ));
+
+    let bad_expected = restarted
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.nisar.l.rslc.provisional.v1".to_owned(),
+            aoi_name: Some("AOI".to_owned()),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            remote_total: Some(0),
+            expected_batch_id: Some("bad\ncontrol".to_owned()),
+            cutoff_at: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        bad_expected,
+        insar_application_service::ApplicationServiceError::InvalidRequest { .. }
+    ));
+
+    restarted.shutdown().unwrap();
 }

@@ -393,6 +393,7 @@ impl TaskStore {
         }
         let task = crate::source_index::apply_task_item_rebinds(&transaction, task)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -560,6 +561,7 @@ fn prepare_manual_orbit_item_action(
                      WHERE task_id = ?2 AND revision = ?3",
                     params![runtime_json, request.task_id, expected_sql],
                 )?;
+                crate::history::clear_task_pin_in_transaction(transaction, &request.task_id)?;
             }
         }
     }

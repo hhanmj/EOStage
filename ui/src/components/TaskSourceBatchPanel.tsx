@@ -27,6 +27,7 @@ import {
 import { getPendingReacquireRecord, isStorageCorrupted as isReacquireStorageCorrupted,
   reacquireGateVersion, subscribeReacquireGate } from "@/lib/reacquireRequestGate";
 import { TaskSourceBatchResults } from "@/components/TaskSourceBatchResults";
+import { hasPreviewableQuicklook } from "@/components/desktop/taskDetailLogic";
 import { SourceMutationStatusNotice } from "@/components/SourceMutationStatusNotice";
 import { NisarArchivedRecoveryConfirmation } from "@/components/NisarArchivedRecoveryConfirmation";
 import { useSourceMutationStatus } from "@/lib/useSourceMutationStatus";
@@ -43,6 +44,11 @@ import {
   loadApplicationTaskSourceBatchPage,
   pickDirectory,
 } from "@/lib/bridge";
+import {
+  readLastDownloadDir,
+  rememberLastDownloadDir,
+  resolvePreferredDownloadDir,
+} from "@/lib/lastDownloadDir";
 import {
   createDownloadAcquisitionDraft,
   type ConfirmedDownloadTaskDraft,
@@ -115,6 +121,7 @@ export interface TaskSourceBatchPanelProps {
   sourceProviderId?: string;
   taskType?: string | null;
   outputDir?: string | null;
+  defaultOutputRoot?: string | null;
   concurrency?: number | null;
   downloadLayout?: DownloadLayout;
   newTaskConcurrency?: number;
@@ -153,6 +160,7 @@ export function TaskSourceBatchPanel({
   sourceProviderId,
   taskType,
   outputDir = null,
+  defaultOutputRoot = null,
   concurrency = null,
   downloadLayout = "direct",
   newTaskConcurrency,
@@ -180,6 +188,7 @@ export function TaskSourceBatchPanel({
     isBurst: boolean;
     epoch: number;
   } | null>(null);
+  const [successorOutputDir, setSuccessorOutputDir] = useState<string | null>(null);
   const [historicalPreview, setHistoricalPreview] = useState<{
     batchId: string;
     itemId: string;
@@ -239,6 +248,7 @@ export function TaskSourceBatchPanel({
     setMutationBusy(false);
     setMutationNotice(null);
     setMutationError(null);
+    setSuccessorOutputDir(null);
     setSuccessorConfirmation(null);
     setHistoricalPreview(null);
     sourceGeneration.current += 1;
@@ -254,9 +264,16 @@ export function TaskSourceBatchPanel({
   const isBurst = dataset === "SLC-BURST";
   const isNisar = checkIsNisar(taskType, datasetLabel, sourcePage);
   const action = taskHistoricalAction(sourcePage?.task_status ?? taskStatus);
+  const normalizedTaskType = taskType?.trim().toLowerCase() ?? null;
+  const isSupportedSentinel1TaskType =
+    normalizedTaskType === null ||
+    normalizedTaskType === "sentinel1_slc" ||
+    normalizedTaskType === "sentinel1_grd" ||
+    normalizedTaskType === "sentinel1_raw" ||
+    normalizedTaskType === "sentinel1_ocn";
   // The overview supplies a raw provider ID and task type. Unknown or
   // explicitly derived task kinds must not enter the generic task path.
-  const isSupported = taskCategory === "scene_download" && taskType === null
+  const isSupported = taskCategory === "scene_download" && isSupportedSentinel1TaskType
     && sourceProviderId === "asf.catalog" && (dataset === "SENTINEL-1" || isBurst)
     && Boolean(sourcePage) && sourcePage?.task_id === taskId
     && sourcePage.items.every((entry) => entry.item.provider_id === "asf.catalog"
@@ -287,12 +304,21 @@ export function TaskSourceBatchPanel({
     disabledReason = t("downloads.sourceBatch.sarPolicyNotReady");
   }
 
-  async function handleChooseDirectory(): Promise<string | null> {
+  async function handleChooseDirectory(currentDir?: string): Promise<string | null> {
+    const preferred =
+      (typeof currentDir === "string" ? currentDir.trim() : "") ||
+      successorOutputDir?.trim() ||
+      resolvePreferredDownloadDir({
+        explicitDir: outputDir,
+        defaultRoot: defaultOutputRoot,
+      }) ||
+      readLastDownloadDir() ||
+      undefined;
     if (onChooseNewTaskOutput) {
       return onChooseNewTaskOutput();
     }
     try {
-      const picked = await pickDirectory(t("mapWorkbench.desktop.chooseTaskOutput"));
+      const picked = await pickDirectory(t("mapWorkbench.desktop.chooseTaskOutput"), preferred);
       if (!picked.ok) return null;
       return picked.path?.trim() || null;
     } catch {
@@ -345,6 +371,12 @@ export function TaskSourceBatchPanel({
                   ? (downloadLayout as DownloadLayout)
                   : "direct"));
 
+        const initialPrefill =
+          (successorOutputDir && successorOutputDir.trim()) ||
+          resolvePreferredDownloadDir({
+            explicitDir: outputDir,
+            defaultRoot: defaultOutputRoot,
+          });
         const draft = createDownloadAcquisitionDraft({
           sourceBatchId: sourcePage.source_batch_id,
           sourceBatchRevision: sourcePage.task_revision,
@@ -357,11 +389,12 @@ export function TaskSourceBatchPanel({
               expected_source_task_revision: sourcePage.task_revision,
             },
           },
-          destinationPrefill: outputDir ?? "",
+          destinationPrefill: initialPrefill,
           layout: selectedLayout,
           taskPolicy: "manual",
           concurrency: Math.min(8, Math.max(1, Math.trunc(newTaskConcurrency ?? concurrency ?? 1) || 1)),
         });
+        setSuccessorOutputDir(initialPrefill);
         setSuccessorConfirmation({ draft, isBurst, epoch: sourceMutationEpoch(taskId) });
       } catch (draftError) {
         setMutationError(formatBridgeError(draftError));
@@ -591,8 +624,12 @@ export function TaskSourceBatchPanel({
         if (isDirectOk && membershipFound) {
           const finished = finishSourceMutation(gate, true);
           if (!finished) throw new Error(t("downloads.sourceBatch.guardUnavailable"));
+          if (confirmed.outputRoot.trim()) {
+            rememberLastDownloadDir(confirmed.outputRoot.trim());
+          }
           setHistorical((current) => updateTaskHistoricalUiState(current, { kind: "clear_selection" }));
           setMutationNotice(t("downloads.sourceBatch.membershipConfirmed", { taskId: gate.targetTaskId }));
+          setSuccessorOutputDir(null);
           setSuccessorConfirmation(null);
           await loadSourcePage(sourcePage.page_index, sourcePage.page_size);
           await Promise.resolve().then(() => onHistoricalMutationApplied?.()).catch(console.warn);
@@ -678,8 +715,15 @@ export function TaskSourceBatchPanel({
             setMutationError(t("downloads.sourceBatch.guardUnavailable"));
             return;
           }
+          if (
+            staged.frozenMutation?.kind === "successor_source_batch" ||
+            staged.frozenMutation?.kind === "burst_successor"
+          ) {
+            rememberLastDownloadDir(staged.frozenMutation.request.output_root);
+          }
           setHistorical((current) => updateTaskHistoricalUiState(current, { kind: "clear_selection" }));
           setMutationNotice(t(isNisarSourceMutation(staged) ? "downloads.sourceBatch.nisarRetryConfirmed" : "downloads.sourceBatch.membershipConfirmed", { taskId: staged.targetTaskId }));
+          setSuccessorOutputDir(null);
           setSuccessorConfirmation(null);
           await loadSourcePage(sourcePage?.page_index ?? 0, sourcePage?.page_size ?? 24);
           await Promise.resolve().then(() => onHistoricalMutationApplied?.()).catch(console.warn);
@@ -733,7 +777,14 @@ export function TaskSourceBatchPanel({
             setMutationError(t("downloads.sourceBatch.guardUnavailable"));
             return;
           }
+          if (
+            gate.frozenMutation?.kind === "successor_source_batch" ||
+            gate.frozenMutation?.kind === "burst_successor"
+          ) {
+            rememberLastDownloadDir(gate.frozenMutation.request.output_root);
+          }
           setMutationError(null);
+          setSuccessorOutputDir(null);
           setSuccessorConfirmation(null);
           setHistorical((current) => updateTaskHistoricalUiState(current, { kind: "clear_selection" }));
           void loadSourcePage(0, 24);
@@ -800,6 +851,7 @@ export function TaskSourceBatchPanel({
         </div>
       )}
 
+      {!(isNisar && !onOpenNisarWorkspace && hasPendingNisarRecovery(taskId)) && (
       <div className={historicalPreview && !compact ? "grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(280px,0.8fr)]" : ""}>
         <TaskSourceBatchResults
           page={sourcePage}
@@ -825,6 +877,7 @@ export function TaskSourceBatchPanel({
             void loadSourcePage(pageIndex, historical.pageSize);
           }}
           onSubmit={(itemIds) => void submitHistoricalSelection(itemIds)}
+          canPreviewItem={(item) => hasPreviewableQuicklook(item)}
           onPreview={(item) => {
             if (sourcePage) {
               setHistoricalPreview({
@@ -842,13 +895,19 @@ export function TaskSourceBatchPanel({
           </div>
         )}
       </div>
+      )}
 
       {successorConfirmation && (
         <DownloadDestinationConfirmation
           key={`${successorConfirmation.draft.sourceBatchId}:${successorConfirmation.draft.sourceBatchRevision}:${successorConfirmation.draft.selectedProductIds.join(",")}`}
           draft={successorConfirmation.draft}
+          defaultOutputRoot={defaultOutputRoot}
           chooseDirectory={handleChooseDirectory}
-          onCancel={() => setSuccessorConfirmation(null)}
+          onOutputRootChange={(dir) => setSuccessorOutputDir(dir)}
+          onCancel={() => {
+            setSuccessorOutputDir(null);
+            setSuccessorConfirmation(null);
+          }}
           onConfirm={onConfirmHistoricalSuccessor}
         />
       )}

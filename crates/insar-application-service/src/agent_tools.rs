@@ -24,11 +24,19 @@ use crate::{
 fn code_class(code: &str) -> ErrorClass {
     if code.contains("CREDENTIAL")
         || code.contains("UNAUTHORIZED")
+        || code.contains("FORBIDDEN")
         || code.contains("AUTH")
         || code.contains("SESSION")
     {
         ErrorClass::Authentication
-    } else if code.contains("NETWORK") || code.contains("TRANSPORT") || code.contains("TIMEOUT") {
+    } else if code.contains("NETWORK")
+        || code.contains("TRANSPORT")
+        || code.contains("TIMEOUT")
+        || code.contains("RATE_LIMITED")
+        || code.contains("HTTP_SERVER")
+        || code.contains("SERVER_ERROR")
+        || code == "CDSE_ODATA_HTTP_FAILURE"
+    {
         ErrorClass::Transient
     } else if code.contains("INVALID") || code.contains("NOT_FOUND") {
         ErrorClass::InvalidParameters
@@ -39,7 +47,29 @@ fn code_class(code: &str) -> ErrorClass {
     }
 }
 fn service_error(error: ApplicationServiceError) -> ErrorClass {
-    code_class(error.code())
+    match &error {
+        ApplicationServiceError::UsgsM2m(err) if err.code_str() == "USGS_M2M_REMOTE_ERROR" => {
+            if err.is_transient_upstream() {
+                ErrorClass::Transient
+            } else if err.is_non_retryable_client_error() {
+                ErrorClass::InvalidParameters
+            } else {
+                code_class(err.code_str())
+            }
+        }
+        ApplicationServiceError::Provider(err) if err.code == "USGS_M2M_REMOTE_ERROR" => {
+            match err
+                .debug_context
+                .get("http_status")
+                .and_then(parse_u64_value)
+            {
+                Some(500..=599) => ErrorClass::Transient,
+                Some(400 | 404) => ErrorClass::InvalidParameters,
+                _ => code_class(error.code()),
+            }
+        }
+        _ => code_class(error.code()),
+    }
 }
 fn typed_error(error: TypedError) -> ErrorClass {
     code_class(&error.code)
@@ -541,6 +571,78 @@ impl AgentApplication {
         Ok(operation(&mut guard))
     }
 
+    /// Load the frozen items of one search batch as plain JSON values for the
+    /// Agent batch export tools (zero LLM copying). The caller must have
+    /// verified session ownership first; this only reads the frozen batch.
+    pub fn load_agent_batch_items(
+        &self,
+        batch_id: &str,
+        checked_item_ids: &[String],
+    ) -> Result<Option<Vec<Value>>, ApplicationServiceError> {
+        let trimmed = batch_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let store = self.0.store_handle()?;
+        let guard = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let loaded = guard
+            .load_search_batch(trimmed)
+            .map_err(ApplicationServiceError::from)?;
+        let workbench = guard
+            .load_workbench()
+            .map_err(ApplicationServiceError::from)?;
+        let workbench = workbench.filter(|workbench| workbench.state.batch_id == trimmed);
+        let checked: std::collections::HashSet<String> = checked_item_ids
+            .iter()
+            .cloned()
+            .chain(
+                workbench
+                    .iter()
+                    .flat_map(|workbench| workbench.state.checked_item_ids.iter().cloned()),
+            )
+            .collect();
+        Ok(loaded.map(|frozen| {
+            frozen
+                .candidates
+                .into_iter()
+                .map(|item| {
+                    let mut map = Map::new();
+                    if let Some(size_bytes) = item_size_bytes(&item) {
+                        map.insert("size_bytes".to_owned(), json!(size_bytes));
+                    }
+                    if let Some(relative_orbit) = item_meta_i64(
+                        &item,
+                        &["relative_orbit", "path", "path_number", "track_number"],
+                    ) {
+                        map.insert("relative_orbit".to_owned(), json!(relative_orbit));
+                    }
+                    map.insert("item_id".to_owned(), json!(item.item_id));
+                    map.insert("scene_id".to_owned(), json!(item.item_id));
+                    map.insert("name".to_owned(), json!(item.display_name));
+                    if let Some(acquired) = item.acquisition_datetime {
+                        map.insert("acquisition_datetime".to_owned(), json!(acquired));
+                    }
+                    for (key, value) in &item.metadata {
+                        if !map.contains_key(key) {
+                            map.insert(key.clone(), value.clone());
+                        }
+                    }
+                    if let Some(footprint) = &item.footprint_geojson {
+                        map.insert("footprint".to_owned(), Value::Object(footprint.clone()));
+                    }
+                    // Wire actual checked scene IDs so selected_only filters
+                    // by the real workbench selection, not a missing flag.
+                    if checked.contains(&item.item_id) {
+                        map.insert("selected".to_owned(), json!(true));
+                    }
+                    Value::Object(map)
+                })
+                .collect()
+        }))
+    }
+
     fn task_revision(&self, task_id: &str) -> Result<u64, ErrorClass> {
         self.with_task_store(|store| store.load_task_record(task_id))
             .map_err(service_error)?
@@ -971,6 +1073,35 @@ pub(crate) fn normalize_agent_s1_capabilities(capabilities: &mut Value) {
     }
 }
 
+/// Obvious "unknown / not provided" placeholder values (trimmed,
+/// case-insensitive) that strict tool-schema filling can push into optional
+/// identity and region fields. They are treated as not provided instead of
+/// being forwarded to provider code validation (`validated_datav_adcode`),
+/// which would reject them as invalid codes. `country_code` is the one
+/// exception: a two-letter code such as Namibia's "NA" is a real ISO
+/// alpha-2 value and is preserved (see `is_plausible_country_code`).
+fn is_unknown_placeholder(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "?" | "？" | "unknown" | "none" | "null" | "all" | "n/a" | "na" | "全部" | "不限" | "无"
+    )
+}
+
+fn placeholder_to_empty(value: String) -> String {
+    if is_unknown_placeholder(&value) {
+        String::new()
+    } else {
+        value
+    }
+}
+
+/// A trimmed two-letter ASCII value is a plausible ISO 3166-1 alpha-2 country
+/// code (e.g. "NA" for Namibia) and must never be stripped as an unknown
+/// placeholder, unlike longer or non-ASCII placeholder words.
+fn is_plausible_country_code(value: &str) -> bool {
+    value.len() == 2 && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 pub(crate) fn append_agent_optical_capabilities(capabilities: &mut Value) {
     let Ok(catalog) = insar_core::SearchFilterSchemaCatalog::embedded_ref() else {
         return;
@@ -1181,7 +1312,13 @@ impl UnifiedApplication for AgentApplication {
             "request_id": request_id,
         }))
         .map_err(|_| ErrorClass::InvalidParameters)?;
-        let started = self.0.search_start(request).map_err(service_error)?;
+        // Agent search-state isolation: the frozen batch and its batch_id
+        // belong to the Agent session workspace (and downloads), while Manual
+        // Map Workbench's shared `source_views` rows stay untouched.
+        let started = self
+            .0
+            .search_start_isolated(request)
+            .map_err(service_error)?;
         if !started.terminal {
             return self.application_search_progress(&started.request_id);
         }
@@ -1432,6 +1569,27 @@ impl UnifiedApplication for AgentApplication {
     fn application_search_batch(&self, request_id: &str) -> Result<Option<String>, ErrorClass> {
         Ok(self.0.search_batch_id(request_id))
     }
+    fn application_agent_checked_item_ids(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<String>, ErrorClass> {
+        let workbench = self
+            .with_task_store(|store| store.load_workbench())
+            .map_err(service_error)?
+            .map_err(|_| ErrorClass::Unsupported)?;
+        Ok(workbench
+            .filter(|workbench| workbench.state.batch_id == batch_id)
+            .map(|workbench| workbench.state.checked_item_ids)
+            .unwrap_or_default())
+    }
+    fn application_load_agent_batch(
+        &self,
+        batch_id: &str,
+        checked_item_ids: &[String],
+    ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        self.load_agent_batch_items(batch_id, checked_item_ids)
+            .map_err(|_| ErrorClass::Unsupported)
+    }
     fn application_selection_accounts_ready(
         &self,
         batch_id: &str,
@@ -1455,37 +1613,54 @@ impl UnifiedApplication for AgentApplication {
             .and_then(Value::as_u64)
             .map(|n| (n as usize).clamp(1, 20))
             .unwrap_or(8);
+        // "NA" is Namibia's ISO alpha-2 code, not an unknown placeholder:
+        // only strip values that are placeholders and not a plausible
+        // two-letter country code.
         let country_filter = input
             .get("country_code")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| {
+                !value.is_empty()
+                    && (!is_unknown_placeholder(value) || is_plausible_country_code(value))
+            })
             .map(|value| value.to_ascii_uppercase());
         let level_filter = input
             .get("level")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_unknown_placeholder(value))
             .map(str::to_owned);
         let provider_object_filter = input
             .get("provider_object_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_unknown_placeholder(value))
             .map(str::to_owned);
         let provider_search_filter = provider_object_filter
             .as_deref()
             .and_then(Self::normalize_provider_object_identity);
         let request = AdminBoundarySearchRequest {
-            query: str_field("query"),
-            province: str_field("province"),
-            city: str_field("city"),
-            district: str_field("district"),
+            query: placeholder_to_empty(str_field("query")),
+            province: placeholder_to_empty(str_field("province")),
+            city: placeholder_to_empty(str_field("city")),
+            district: placeholder_to_empty(str_field("district")),
             provider_object_id: provider_search_filter,
             // Always ask for the bounded maximum so `selection_required`
             // reflects real ambiguity even when the caller asks for one row.
             limit: Some(20),
         };
+        // Placeholder-only input must not silently resolve to a whole-China
+        // default search; it is a concrete invalid-parameters request that
+        // the host maps to a targeted service_invalid_input hint.
+        if request.query.is_empty()
+            && request.province.is_empty()
+            && request.city.is_empty()
+            && request.district.is_empty()
+            && provider_object_filter.is_none()
+        {
+            return Err(ErrorClass::InvalidParameters);
+        }
         let response = self
             .0
             .admin_boundary_search(&request)
@@ -1934,6 +2109,103 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}{}", store_path.display(), suffix));
         }
     }
+    // ---- Major 7: Production batch loader wires real checked scene IDs ----
+
+    #[test]
+    fn load_agent_batch_items_wires_checked_item_ids() {
+        use insar_core::{
+            FrozenSearchBatch, SearchWorkbenchState, SnapshotItem, StoreSearchBatchRequest,
+        };
+        use insar_store::TaskStore;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-batch-loader-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+
+        let batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-1".to_owned(),
+            provider_id: "asf".to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            aoi_name: "test".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            search_stats: None,
+            candidates: vec![
+                SnapshotItem {
+                    item_id: "S1A".to_owned(),
+                    provider_id: "asf".to_owned(),
+                    display_name: "Scene A".to_owned(),
+                    acquisition_datetime: Some("2026-01-01T00:00:00Z".to_owned()),
+                    footprint_geojson: None,
+                    metadata: serde_json::Map::new(),
+                    payload: serde_json::from_value(json!({"file_size_remote": 123})).unwrap(),
+                    asset_access: None,
+                    execution_policy: None,
+                },
+                SnapshotItem {
+                    item_id: "S1B".to_owned(),
+                    provider_id: "asf".to_owned(),
+                    display_name: "Scene B".to_owned(),
+                    acquisition_datetime: None,
+                    footprint_geojson: None,
+                    metadata: serde_json::from_value(json!({
+                        "assets": [{"bytes": 20}, {"file_size": 22}],
+                        "path": 116
+                    }))
+                    .unwrap(),
+                    payload: serde_json::Map::new(),
+                    asset_access: None,
+                    execution_policy: None,
+                },
+            ],
+        };
+        let mut store = TaskStore::open(&db_path).unwrap();
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: batch.clone(),
+                workbench: SearchWorkbenchState {
+                    batch_id: batch.batch_id.clone(),
+                    checked_item_ids: vec!["S1A".to_owned()],
+                    page_index: 0,
+                    page_size: 24,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })
+            .unwrap();
+        drop(store);
+
+        // Exercise the production application loader and its Store workbench read.
+        let app = AgentApplication(Arc::new(ApplicationService::new(
+            crate::ApplicationServiceConfig::store(&db_path),
+        )));
+        let checked = app.application_agent_checked_item_ids("batch-1").unwrap();
+        assert_eq!(checked, vec!["S1A"]);
+        let loaded = app
+            .load_agent_batch_items("batch-1", &checked)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0]["selected"], true);
+        assert_eq!(loaded[0]["size_bytes"], 123);
+        assert_eq!(loaded[1]["size_bytes"], 42);
+        assert_eq!(loaded[1]["relative_orbit"], 116);
+        assert!(loaded[1].get("selected").is_none());
+        // The loader also resolves the persisted checked set when a caller
+        // cannot supply it, so selected_only cannot silently become empty.
+        let reloaded = app.load_agent_batch_items("batch-1", &[]).unwrap().unwrap();
+        assert_eq!(reloaded[0]["selected"], true);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// P2 (budget guarantee): the advertised batch_page cap must hold even when
     /// the base envelope is unexpectedly huge or default task rows are large.
@@ -1985,5 +2257,122 @@ mod tests {
             "rows must be stripped: {capped2}"
         );
         assert_eq!(capped2["rows_omitted_for_budget"], true, "{capped2}");
+    }
+
+    #[test]
+    fn code_class_routes_cdse_and_usgs_transient_and_forbidden_codes() {
+        for transient_code in [
+            "CDSE_ODATA_HTTP_FAILURE",
+            "CDSE_ODATA_HTTP_RATE_LIMITED",
+            "CDSE_ODATA_HTTP_SERVER",
+            "USGS_M2M_RATE_LIMITED",
+        ] {
+            assert_eq!(
+                code_class(transient_code),
+                ErrorClass::Transient,
+                "{transient_code} must classify as Transient"
+            );
+        }
+        assert_ne!(
+            code_class("USGS_M2M_REMOTE_ERROR"),
+            ErrorClass::Transient,
+            "context-free USGS_M2M_REMOTE_ERROR must not classify as Transient"
+        );
+        assert_eq!(
+            code_class("USGS_M2M_REMOTE_ERROR"),
+            ErrorClass::Business,
+            "context-free USGS_M2M_REMOTE_ERROR falls back to Business"
+        );
+        assert_eq!(
+            code_class("CDSE_ODATA_HTTP_FORBIDDEN"),
+            ErrorClass::Authentication,
+            "CDSE_ODATA_HTTP_FORBIDDEN must classify as Authentication"
+        );
+        assert_eq!(
+            code_class("CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED"),
+            ErrorClass::Authentication,
+            "CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED must classify as Authentication"
+        );
+    }
+
+    #[test]
+    fn service_error_classifies_usgs_m2m_remote_error_by_http_status_and_provider_passthrough() {
+        use insar_core::ContractError;
+        use insar_provider::usgs_m2m::{UsgsM2mEndpointClass, UsgsM2mError, UsgsM2mErrorCode};
+
+        for status in [500_u16, 502, 503, 504] {
+            let usgs_err = UsgsM2mError::new(
+                UsgsM2mErrorCode::RemoteError,
+                UsgsM2mEndpointClass::SceneSearch,
+            )
+            .with_http_status(status);
+            assert_eq!(
+                service_error(ApplicationServiceError::UsgsM2m(usgs_err)),
+                ErrorClass::Transient,
+                "UsgsM2m HTTP {status} must classify as Transient"
+            );
+
+            let provider_err = ContractError::new(
+                "USGS_M2M_REMOTE_ERROR",
+                "fixture",
+                Map::from_iter([("http_status".to_owned(), json!(status))]),
+            )
+            .expect("safe fixture error");
+            assert_eq!(
+                service_error(ApplicationServiceError::Provider(provider_err)),
+                ErrorClass::Transient,
+                "Provider USGS_M2M_REMOTE_ERROR HTTP {status} must classify as Transient"
+            );
+        }
+
+        for status in [400_u16, 404] {
+            let usgs_err = UsgsM2mError::new(
+                UsgsM2mErrorCode::RemoteError,
+                UsgsM2mEndpointClass::SceneSearch,
+            )
+            .with_http_status(status);
+            let usgs_class = service_error(ApplicationServiceError::UsgsM2m(usgs_err));
+            assert_ne!(
+                usgs_class,
+                ErrorClass::Transient,
+                "UsgsM2m HTTP {status} must never classify as Transient"
+            );
+            assert_eq!(usgs_class, ErrorClass::InvalidParameters);
+
+            let provider_err = ContractError::new(
+                "USGS_M2M_REMOTE_ERROR",
+                "fixture",
+                Map::from_iter([("http_status".to_owned(), json!(status))]),
+            )
+            .expect("safe fixture error");
+            let provider_class = service_error(ApplicationServiceError::Provider(provider_err));
+            assert_ne!(
+                provider_class,
+                ErrorClass::Transient,
+                "Provider USGS_M2M_REMOTE_ERROR HTTP {status} must never classify as Transient"
+            );
+            assert_eq!(provider_class, ErrorClass::InvalidParameters);
+        }
+
+        let provider_no_status = ContractError::new("USGS_M2M_REMOTE_ERROR", "fixture", Map::new())
+            .expect("safe fixture error");
+        assert_eq!(
+            service_error(ApplicationServiceError::Provider(provider_no_status)),
+            ErrorClass::Business
+        );
+
+        for (code, expected) in [
+            ("CDSE_ODATA_HTTP_FAILURE", ErrorClass::Transient),
+            ("USGS_M2M_RATE_LIMITED", ErrorClass::Transient),
+            ("USGS_M2M_AUTH_EXPIRED", ErrorClass::Authentication),
+            ("CDSE_STAC_QUERY_INVALID", ErrorClass::InvalidParameters),
+            ("CDSE_STAC_COLLECTION_UNSUPPORTED", ErrorClass::Unsupported),
+        ] {
+            let err = ApplicationServiceError::Provider(
+                ContractError::new(code, "fixture", Map::new()).expect("safe fixture error"),
+            );
+            assert_eq!(err.code(), code);
+            assert_eq!(service_error(err), expected);
+        }
     }
 }

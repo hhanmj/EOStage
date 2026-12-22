@@ -49,9 +49,9 @@ fn spatial_next(source: &CatalogSearchQuery, skip: u64) -> String {
 fn oversized_cdse_aoi_fills_target_after_exact_filter_and_pagination_deduplication() {
     let query = complex_query(1024);
     let before = query.clone();
-    let error = build_odata_request(&query).unwrap_err();
-    assert_eq!(error.code, "CDSE_ODATA_AOI_TOO_COMPLEX");
-    assert_eq!(error.debug_context["reason"], "encoded_query");
+    let request = build_odata_request(&query)
+        .expect("build_odata_request projects oversized AOI to conservative bbox");
+    assert!(request.path_and_query().len() < 1024);
     let accepted = located(3, 110.5, 30.1);
     let server = ScriptedServer::start(vec![
         (
@@ -154,10 +154,9 @@ fn oversized_cdse_invalid_aoi_or_cancel_does_not_make_a_rectangle_request() {
     )
     .unwrap();
     let query = complex_query(5000);
-    assert_eq!(
-        build_odata_request(&query).unwrap_err().debug_context["reason"],
-        "positions"
-    );
+    let request = build_odata_request(&query)
+        .expect("5000-position AOI must project to conservative bbox without vertex rejection");
+    assert!(request.path_and_query().len() < 1024);
     assert_eq!(
         client.search_all(&query, &|| true).unwrap_err().code,
         "CDSE_ODATA_CANCELLED"
@@ -326,11 +325,9 @@ fn oversized_cdse_polygon_and_ring_representation_limits_use_validated_compact_r
             json!({"type":"MultiPolygon","coordinates":polygons})
         };
         source.aoi_geojson = geometry.as_object().cloned();
-        let error = build_odata_request(&source).unwrap_err();
-        assert_eq!(
-            error.debug_context["reason"],
-            if many_rings { "rings" } else { "polygons" }
-        );
+        let request = build_odata_request(&source)
+            .expect("many-ring/multipolygon AOI must project to conservative bbox");
+        assert!(request.path_and_query().len() < 1024);
         let server = ScriptedServer::start(vec![(
             200,
             vec![],

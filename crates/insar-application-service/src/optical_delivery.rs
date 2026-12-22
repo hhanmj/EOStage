@@ -1173,39 +1173,40 @@ impl ApplicationService {
         if !valid_catalogue_opaque_id(task_id) {
             return Err(invalid_request("invalid task identity"));
         }
-        self.with_business_runtime(|runtime| {
-            let store = runtime
-                .store
-                .lock()
-                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-            let task = store
-                .load_task(task_id)?
-                .ok_or_else(|| invalid_request("task does not exist"))?;
-            let query = &task.snapshot.query;
-            if !matches!(
-                query.get("delivery_kind").and_then(Value::as_str),
-                Some(
-                    "landsat_c2_l2_asset_batch"
-                        | "landsat_c2_l2_bundle_batch"
-                        | "sentinel2_cdse_safe_archive_batch"
-                        | "sentinel2_l2a_analysis_band_batch"
-                        | "sentinel2_l1c_band_batch"
-                        | "hls_multiband_batch"
-                )
-            ) {
-                return Ok(None);
-            }
-            let value = serde_json::json!({
-                "requested_count": query.get("delivery_requested_count"),
-                "admitted_count": query.get("delivery_admitted_count"),
-                "rejected_count": query.get("delivery_rejected_count"),
-                "rejections": query.get("delivery_admission_rejections"),
-            });
-            let report: OpticalDeliveryAdmissionSummary = serde_json::from_value(value)
-                .map_err(|_| ApplicationServiceError::LandsatAssetEvidenceInvalid)?;
-            report.validate()?;
-            Ok(Some(report))
-        })
+        if !self.config.is_business() || self.business_factory.is_none() {
+            return Err(ApplicationServiceError::BusinessRuntimeUnavailable);
+        }
+        let read_store = self.read_store_handle()?;
+        let store = read_store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let task = store
+            .load_task(task_id)?
+            .ok_or_else(|| invalid_request("task does not exist"))?;
+        let query = &task.snapshot.query;
+        if !matches!(
+            query.get("delivery_kind").and_then(Value::as_str),
+            Some(
+                "landsat_c2_l2_asset_batch"
+                    | "landsat_c2_l2_bundle_batch"
+                    | "sentinel2_cdse_safe_archive_batch"
+                    | "sentinel2_l2a_analysis_band_batch"
+                    | "sentinel2_l1c_band_batch"
+                    | "hls_multiband_batch"
+            )
+        ) {
+            return Ok(None);
+        }
+        let value = serde_json::json!({
+            "requested_count": query.get("delivery_requested_count"),
+            "admitted_count": query.get("delivery_admitted_count"),
+            "rejected_count": query.get("delivery_rejected_count"),
+            "rejections": query.get("delivery_admission_rejections"),
+        });
+        let report: OpticalDeliveryAdmissionSummary = serde_json::from_value(value)
+            .map_err(|_| ApplicationServiceError::LandsatAssetEvidenceInvalid)?;
+        report.validate()?;
+        Ok(Some(report))
     }
 }
 

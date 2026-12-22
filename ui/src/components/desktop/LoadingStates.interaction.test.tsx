@@ -12,6 +12,7 @@ import {
 } from "../../hooks/useLoadingPrimitives";
 import { TopCenterToastHost, clearAllTopToastsForTest, emitTopToast } from "../ui/TopCenterToast";
 import { ProgressNotificationHost } from "../ui/ProgressNotification";
+import { STALE_SPEED_IDLE_MS } from "../../shell/api/taskCardLogic.ts";
 import { clearAllLongWorkForTest, completeLongWork, startLongWork } from "../../lib/longWorkRegistry";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
@@ -436,4 +437,174 @@ test("useCancellableAction tracks pending, elapsedSeconds/elapsedLabel, and abor
   });
   assert.equal(view.getByTestId("cancel-result").textContent, "idle");
   assert.deepEqual(canceledLog, ["cancelled"]);
+});
+
+test("ProgressNotificationHost shows '估算中…' instead of bogus short ETA for resumed high-byte tasks", async () => {
+  const resumedTask: ApplicationTask = {
+    task_id: "resumed-notif-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 续传任务",
+    status: "running",
+    done_bytes: Math.round(342.1 * 1024 * 1024 * 1024),
+    total_bytes: Math.round(550.4 * 1024 * 1024 * 1024),
+    bytes_per_second: 0,
+    items_count: 110,
+    completed_items_count: 63,
+    created_at: new Date(Date.now() - 86_400_000).toISOString(),
+  };
+
+  const view = render(
+    <ProgressNotificationHost
+      tasks={[resumedTask]}
+      pendingPreparations={[]}
+    />
+  );
+
+  const card = await waitFor(() => view.getByTestId("progress-notification-card"));
+  assert.ok(card.textContent?.includes("估算中…"));
+  assert.equal(card.textContent?.includes("秒剩余"), false);
+
+  view.rerender(
+    <ProgressNotificationHost
+      tasks={[{ ...resumedTask, bytes_per_second: 200294, speed_formatted: "195.6 KB/s" }]}
+      pendingPreparations={[]}
+    />
+  );
+  await waitFor(() => {
+    const text = view.getByTestId("progress-notification-card").textContent ?? "";
+    assert.ok(text.includes("195.6 KB/s"));
+    assert.ok(/约 12 天/.test(text));
+  });
+});
+
+test("ProgressNotificationHost transitions to '估算中…' on stall after +100MB/local_reuse jump and prunes removed task_ids", async () => {
+  const baseDone = Math.round(342.1 * 1024 * 1024 * 1024);
+  const totalBytes = Math.round(550.4 * 1024 * 1024 * 1024);
+  const activeTask: ApplicationTask = {
+    task_id: "stall-prune-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 断流测试",
+    status: "running",
+    done_bytes: baseDone,
+    total_bytes: totalBytes,
+    bytes_per_second: 10 * 1024 * 1024,
+    speed_formatted: "10.0 MB/s",
+    items_count: 110,
+    completed_items_count: 63,
+    created_at: new Date(Date.now() - 86_400_000).toISOString(),
+  };
+
+  const view = render(
+    <ProgressNotificationHost tasks={[activeTask]} pendingPreparations={[]} />
+  );
+
+  await waitFor(() => {
+    const text = view.getByTestId("progress-notification-card").textContent ?? "";
+    assert.ok(text.includes("10.0 MB/s"));
+    assert.ok(text.includes("剩余"));
+  });
+
+  // +5 GB local_reuse jump + 100 MB transferred, then stream stalls to bytes_per_second: 0
+  view.rerender(
+    <ProgressNotificationHost
+      tasks={[
+        {
+          ...activeTask,
+          done_bytes: baseDone + 5 * 1024 * 1024 * 1024 + 100 * 1024 * 1024,
+          bytes_per_second: 0,
+          speed_formatted: undefined,
+        },
+      ]}
+      pendingPreparations={[]}
+    />
+  );
+
+  await waitFor(() => {
+    const text = view.getByTestId("progress-notification-card").textContent ?? "";
+    assert.ok(text.includes("估算中…"));
+    assert.equal(text.includes("秒剩余"), false);
+    assert.equal(text.includes("分剩余"), false);
+  });
+
+  // Remove task completely, then re-add the same task_id (archived-then-retried)
+  view.rerender(<ProgressNotificationHost tasks={[]} pendingPreparations={[]} />);
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("progress-notification-card") === null, true);
+  });
+
+  view.rerender(
+    <ProgressNotificationHost
+      tasks={[
+        {
+          ...activeTask,
+          done_bytes: baseDone + 5 * 1024 * 1024 * 1024,
+          bytes_per_second: 0,
+          speed_formatted: undefined,
+        },
+      ]}
+      pendingPreparations={[]}
+    />
+  );
+  await waitFor(() => {
+    const text = view.getByTestId("progress-notification-card").textContent ?? "";
+    assert.ok(text.includes("估算中…"));
+    assert.equal(text.includes("剩余"), false);
+  });
+});
+
+test("ProgressNotificationHost suppresses pre-plan NISAR subset item ETA and clears stale speed when stalled", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  try {
+    const prePlanTask: ApplicationTask = {
+      task_id: "nisar-toast-preplan-eta",
+      revision: 1,
+      category: "scene_download",
+      task_type: "nisar_subset",
+      name: "NISAR S1 RSLC 裁剪",
+      provider: "ISRO Bhoonidhi",
+      dataset: "NISAR_HDF5_SUBSET",
+      status: "running",
+      done_bytes: 0,
+      total_bytes: null,
+      items_count: 2,
+      completed_items_count: 1,
+      failed_items_count: 0,
+      bytes_per_second: 0,
+      output_dir: "fixture-output",
+      created_at: new Date(Date.now() - 5_000).toISOString(),
+    };
+    const view = render(<ProgressNotificationHost tasks={[prePlanTask]} pendingPreparations={[]} />);
+    const cardText = view.getByTestId("progress-notification-card").textContent ?? "";
+    assert.ok(cardText.includes("规划裁剪中"));
+    assert.equal(cardText.includes("剩余"), false, `Pre-plan subset must not show item ETA: ${cardText}`);
+
+    view.rerender(
+      <ProgressNotificationHost
+        tasks={[
+          {
+            ...prePlanTask,
+            done_bytes: 200_000_000,
+            total_bytes: 1_000_000_000,
+            network_bytes_received: 200_000_000,
+            bytes_per_second: 2_831_155,
+            speed_formatted: "2.7 MB/s",
+          },
+        ]}
+        pendingPreparations={[]}
+      />,
+    );
+    assert.ok(
+      (view.getByTestId("progress-notification-card").textContent ?? "").includes("2.7 MB/s"),
+    );
+
+    act(() => {
+      t.mock.timers.tick(STALE_SPEED_IDLE_MS + 600);
+    });
+    const staleText = view.getByTestId("progress-notification-card").textContent ?? "";
+    assert.equal(staleText.includes("2.7 MB/s"), false, `Stale rate must clear after stall: ${staleText}`);
+  } finally {
+    t.mock.timers.reset();
+  }
 });

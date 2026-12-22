@@ -91,7 +91,7 @@ fn gacos_is_sentinel1_label(value: &str) -> bool {
         .filter(|character| character.is_ascii_alphanumeric())
         .collect::<String>()
         .to_ascii_lowercase();
-    normalized == "sentinel1"
+    matches!(normalized.as_str(), "sentinel1" | "slcburst")
 }
 
 fn gacos_snapshot_scene_id(candidate: &insar_core::SnapshotItem) -> Option<String> {
@@ -492,7 +492,7 @@ fn feature_name(feature: &Value, name_field: Option<&str>, index: usize) -> Stri
 }
 
 fn feature_collection(value: &Value) -> Result<(Value, Vec<Value>), ApplicationServiceError> {
-    let features = json_features(value);
+    let mut features = json_features(value);
     if features.is_empty() {
         return Err(invalid(
             "AOI 只接受 Polygon、MultiPolygon 或 FeatureCollection",
@@ -506,6 +506,10 @@ fn feature_collection(value: &Value) -> Result<(Value, Vec<Value>), ApplicationS
         .any(|feature| geometry_of(feature).is_none_or(|geometry| !polygonal_geometry(geometry)))
     {
         return Err(invalid("AOI 中存在无效或非面几何"));
+    }
+    for feature in &mut features {
+        insar_gis::normalize_geojson_polygon_rings(feature)
+            .map_err(|err| invalid(err.to_string()))?;
     }
     let normalized = json!({
         "type": "FeatureCollection",
@@ -589,11 +593,20 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, ApplicationServiceError> {
 }
 
 fn read_path(path: &str) -> Result<Vec<u8>, ApplicationServiceError> {
-    let metadata = std::fs::metadata(path).map_err(|_| invalid("AOI 文件不可读"))?;
-    if !metadata.is_file() || metadata.len() as usize > MAX_AOI_BYTES {
+    let file = insar_gis::open_regular_file_readonly_nofollow(Path::new(path))
+        .map_err(|_| invalid("AOI 文件不存在、为不安全链接或不可读"))?;
+    let metadata = file.metadata().map_err(|_| invalid("AOI 文件不可读"))?;
+    if !metadata.is_file() || metadata.len() > MAX_AOI_BYTES as u64 {
         return Err(invalid("AOI 文件不存在或超过应用边界"));
     }
-    std::fs::read(path).map_err(|_| invalid("AOI 文件读取失败"))
+    let mut bytes = Vec::new();
+    file.take(MAX_AOI_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid("AOI 文件读取失败"))?;
+    if bytes.len() > MAX_AOI_BYTES {
+        return Err(invalid("AOI 文件超过应用边界"));
+    }
+    Ok(bytes)
 }
 
 fn read_vector_sidecar(path: &Path) -> Result<Option<Vec<u8>>, ApplicationServiceError> {
@@ -601,23 +614,20 @@ fn read_vector_sidecar(path: &Path) -> Result<Option<Vec<u8>>, ApplicationServic
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("sidecar");
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    let file = match insar_gis::open_regular_file_readonly_nofollow(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::InvalidInput => {
+            return Err(invalid(format!(
+                "AOI 伴随文件 {display_name} 不是普通文件或为不安全链接: {err}"
+            )))
+        }
         Err(err) => {
             return Err(invalid(format!(
-                "AOI 伴随文件 {display_name} 无法读取属性: {err}"
+                "AOI 伴随文件 {display_name} 无法读取或为不安全链接: {err}"
             )))
         }
     };
-    if !metadata.is_file() || metadata.len() > MAX_AOI_BYTES as u64 {
-        return Err(invalid(format!(
-            "AOI 伴随文件 {display_name} 不是普通文件或超过 {} 字节上限",
-            MAX_AOI_BYTES
-        )));
-    }
-    let file = std::fs::File::open(path)
-        .map_err(|err| invalid(format!("AOI 伴随文件 {display_name} 无法读取: {err}")))?;
     let metadata = file
         .metadata()
         .map_err(|err| invalid(format!("AOI 伴随文件 {display_name} 无法读取属性: {err}")))?;
@@ -840,12 +850,34 @@ impl ApplicationService {
             return Err(invalid("AOI download_mode 只支持 merge 或 split"));
         }
         let normalized = json!({"type": "FeatureCollection", "features": selected});
-        let bbox = bbox_for_geojson(&normalized).ok_or_else(|| invalid("AOI 无法计算 bbox"))?;
         let geometry = geometry_for_binding(&normalized)?;
+        let (geometry, bbox) = if download_mode == "merge" {
+            let object = geometry
+                .as_object()
+                .ok_or_else(|| invalid("normalized AOI geometry is missing"))?;
+            if insar_core::validated_polygonal_geojson(object).is_some() {
+                // Preserve the exact coordinates of already-valid disjoint features.
+                let bbox = insar_core::validated_polygonal_bbox(object)
+                    .ok_or_else(|| invalid("AOI 无法计算 bbox"))?;
+                (geometry, bbox)
+            } else {
+                let canonical = insar_core::unioned_authoritative_polygonal_geojson(object)
+                    .ok_or_else(|| invalid("AOI 几何拓扑无效，无法完成布尔合并"))?;
+                let geometry = insar_core::polygonal_geojson_map(&canonical.geometry, false)
+                    .ok_or_else(|| invalid("AOI 布尔合并结果无法序列化"))?;
+                (Value::Object(geometry), canonical.bbox)
+            }
+        } else {
+            let bbox = bbox_for_geojson(&normalized).ok_or_else(|| invalid("AOI 无法计算 bbox"))?;
+            (geometry, bbox)
+        };
+        let area_km2 =
+            polygonal_area_km2(&geometry).ok_or_else(|| invalid("AOI 无法计算合并面积"))?;
         Ok(json!({
             "ok": true,
             "geojson": normalized,
             "geometry": geometry,
+            "area_km2": area_km2,
             "bbox": bbox_value(bbox),
             "feature_count": normalized["features"].as_array().map_or(0, Vec::len),
             "download_mode": download_mode,
@@ -1477,6 +1509,44 @@ impl ApplicationService {
     }
 }
 
+fn polygonal_area_km2(geometry: &Value) -> Option<f64> {
+    fn ring_area(ring: &[Value]) -> Option<f64> {
+        let mut sum = 0.0;
+        for pair in ring.windows(2) {
+            let longitude_a = pair[0].as_array()?.first()?.as_f64()?.to_radians();
+            let latitude_a = pair[0].as_array()?.get(1)?.as_f64()?.to_radians();
+            let longitude_b = pair[1].as_array()?.first()?.as_f64()?.to_radians();
+            let latitude_b = pair[1].as_array()?.get(1)?.as_f64()?.to_radians();
+            let delta_longitude = (longitude_b - longitude_a + std::f64::consts::PI)
+                .rem_euclid(2.0 * std::f64::consts::PI)
+                - std::f64::consts::PI;
+            sum += delta_longitude * (2.0 + latitude_a.sin() + latitude_b.sin());
+        }
+        Some(sum)
+    }
+
+    fn polygon_area(coordinates: &Value) -> Option<f64> {
+        let rings = coordinates.as_array()?;
+        let exterior = ring_area(rings.first()?.as_array()?)?.abs();
+        let interiors = rings.iter().skip(1).try_fold(0.0, |total, ring| {
+            Some(total + ring_area(ring.as_array()?)?.abs())
+        })?;
+        Some((exterior - interiors).max(0.0))
+    }
+
+    let polygons = match geometry.get("type")?.as_str()? {
+        "Polygon" => vec![&geometry["coordinates"]],
+        "MultiPolygon" => geometry["coordinates"].as_array()?.iter().collect(),
+        _ => return None,
+    };
+    let area = polygons
+        .into_iter()
+        .try_fold(0.0, |total, polygon| Some(total + polygon_area(polygon)?))?
+        * 6_371.008_8_f64.powi(2)
+        / 2.0;
+    area.is_finite().then_some(area)
+}
+
 fn geometry_for_binding(value: &Value) -> Result<Value, ApplicationServiceError> {
     let features = value
         .get("features")
@@ -1781,11 +1851,34 @@ mod tests {
         let valid = make_batch("asf.catalog", "SENTINEL-1", "SENTINEL-1");
         assert!(super::gacos_sentinel1_source_batch(&valid));
 
+        let valid_burst = make_batch("asf.catalog", "SLC-BURST", "SLC-BURST");
+        assert!(super::gacos_sentinel1_source_batch(&valid_burst));
+        let burst_scenes = super::gacos_scenes_from_source_batch(&valid_burst)
+            .expect("SLC-BURST scenes should extract cleanly");
+        let (burst_times, duplicates, conflicts) =
+            super::merged_gacos_scene_times(&burst_scenes, None)
+                .expect("SLC-BURST RFC3339 datetimes should parse");
+        assert_eq!(
+            burst_times,
+            vec![("2024-01-02".to_owned(), Some((3, 4)), false)]
+        );
+        assert_eq!(duplicates, 0);
+        assert_eq!(conflicts, 0);
+
+        let wrong_burst_provider = make_batch("asf.nasa.earthdata", "SLC-BURST", "SLC-BURST");
+        assert!(!super::gacos_sentinel1_source_batch(&wrong_burst_provider));
+
         let mut wrong_query = valid.clone();
         wrong_query
             .query
             .insert("dataset".to_owned(), json!("ALOS-2"));
         assert!(!super::gacos_sentinel1_source_batch(&wrong_query));
+
+        let mut wrong_nisar = valid.clone();
+        wrong_nisar
+            .query
+            .insert("dataset".to_owned(), json!("RSLC"));
+        assert!(!super::gacos_sentinel1_source_batch(&wrong_nisar));
 
         let wrong_candidate = make_batch("asf.catalog", "SENTINEL-1", "ALOS-2");
         assert!(!super::gacos_sentinel1_source_batch(&wrong_candidate));

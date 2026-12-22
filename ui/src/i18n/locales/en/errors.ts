@@ -328,6 +328,18 @@ export const errors: Messages["errors"] = {
     dlrEnmapPortalHint: "The DLR EOC public STAC catalogue is temporarily unavailable; once you identify a scene ID, sign in and download from eoweb.dlr.de.",
     tiandituTokenRequired: "Batch downloading Tianditu tiles requires your own Tianditu Key. Configure it in Settings -> Data Service Accounts and retry.",
     openTiandituAccount: "Configure Tianditu Token",
+    aoiGeometryInvalid: "The vector extent geometry is invalid. Check polygon closure, vertices, and coordinates, then try again.",
+    aoiFormatUnsupported: "Unsupported vector file format. Select a GeoJSON, JSON, Shapefile (.shp or .zip), KML, or KMZ file.",
+    aoiImportFailedFallback: "Could not import or parse this vector file. Check the file contents and try again.",
+    aoiNormalizeFailedFallback: "Could not normalize the vector extent. Check polygon topology and try again.",
+    localGisInvalidPath: "The file path is invalid.",
+    localGisBridgeUnavailable: "This desktop environment does not expose the local GIS file inspection interface.",
+    localGisInvalidResponse: "Local GIS file inspection returned an invalid response.",
+    localGisReadFailed: "Could not read the local GIS file.",
+    localGisMapPreviewUnsupported: "This file cannot be overlaid on the map directly (you can still drop it into chat for AI analysis).",
+    localGisMissingWgs84Bbox: "This file lacks a valid WGS84 geographic extent and cannot be overlaid on the map.",
+    localGisRasterPreviewMissing: "Failed to render a map preview image for this raster.",
+    localGisVectorGeometryMissing: "Failed to parse map geometry for this vector file.",
   },
   messageKeys: {
     shell: {

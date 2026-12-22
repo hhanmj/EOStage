@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -9,17 +9,18 @@ use std::time::Duration;
 use insar_core::storage_guard::{disk_low_resume_error, DiskLowPolicy};
 use insar_core::TaskPauseReason;
 use insar_core::{
-    DownloadLayout, FrozenSearchBatch, SearchBatchProgressState, SnapshotItem,
+    AccountId, DownloadLayout, FrozenSearchBatch, SearchBatchProgressState, SnapshotItem,
     StoreArchiveTaskRequest, StoreCreateTaskRequest, StoreDeleteHistoryRequest, StoreTaskCommand,
     StoreUpdateTaskRequest, TaskFailureSummary, TaskLifecycleStatus, TaskRef, TaskStateCommandKind,
     TypedError,
 };
 use insar_download::disk_guard::{
-    default_free_space_probe, disk_low_resume_reason, FreeSpaceProbe,
+    default_free_space_probe, disk_low_resume_reason, disk_low_resume_reason_bounded,
+    FreeSpaceProbe, DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
 };
 use insar_store::{
-    CompletedDownloadDestination, StoreBatchSelection, StoreTaskHistoryPage,
-    StoreTaskHistoryPageRequest, StoreTaskSummary,
+    CompletedDownloadDestination, StoreBatchSelection, StoreLocalReuseDisposition,
+    StoreTaskHistoryPage, StoreTaskHistoryPageRequest, StoreTaskItemLocalReuse, StoreTaskSummary,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,8 +29,11 @@ use uuid::Uuid;
 use crate::{hls_catalogue, ApplicationService, ApplicationServiceError};
 
 pub const ALL_MATCH_PREDICATE_VERSION_V1: u32 = 1;
-pub const MAX_ALL_MATCH_CANDIDATES: usize = 10_000;
-pub const MAX_ALL_MATCH_EXCLUSIONS: usize = 250;
+pub const MAX_EXPLICIT_TASK_ITEMS: usize = insar_store::MAX_EXPLICIT_TASK_ITEMS;
+pub const MAX_ALL_MATCH_CANDIDATES: usize = MAX_EXPLICIT_TASK_ITEMS;
+/// Exclusions may legitimately hold every precheck-skipped intact scene
+/// (the download-skip policy), so the cap matches the candidate ceiling.
+pub const MAX_ALL_MATCH_EXCLUSIONS: usize = MAX_ALL_MATCH_CANDIDATES;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +123,33 @@ pub struct UnifiedCreateTaskOptions {
     /// Burst default to on, GRD defaults to off.
     #[serde(default)]
     pub include_precise_orbit: Option<bool>,
+    /// Force-redownload policy: when the user chose "re-download all"
+    /// over intact files, every selected item is marked
+    /// `ReacquireRequested` so the local-reuse gate re-downloads instead
+    /// of silently skipping the verified files.
+    #[serde(default)]
+    pub reacquire_requested: bool,
+    /// Sentinel-1 `SLC-BURST` opt-in ESA `.SAFE` post-download synthesis.
+    #[serde(default)]
+    pub reconstruct_safe: bool,
+    /// Optional strict ESD `>= 2` burst-per-subswath enforcement.
+    #[serde(default)]
+    pub enforce_esd_min_bursts: bool,
+}
+
+fn stamp_s1_reconstruct_safe_metadata(items: &mut [SnapshotItem], enforce_esd_min_bursts: bool) {
+    for item in items {
+        item.metadata.insert(
+            "s1_reconstruct_safe".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        if enforce_esd_min_bursts {
+            item.metadata.insert(
+                "s1_enforce_esd_min_bursts".to_owned(),
+                serde_json::Value::Bool(true),
+            );
+        }
+    }
 }
 
 /// The seam W1 fills: `create_task` installs
@@ -148,6 +179,22 @@ pub(crate) fn task_error(error: ApplicationServiceError) -> TypedError {
         return disk_low_resume_error(reason);
     }
     let code = error.code();
+    if matches!(
+        &error,
+        ApplicationServiceError::AccountLoginRequired {
+            provider: "Earthdata"
+        }
+    ) {
+        return TypedError {
+            code: "EARTHDATA_ACCOUNT_LOGIN_REQUIRED".to_owned(),
+            message_zh:
+                "未配置 NASA Earthdata 账号凭据，请先在设置中登录或配置 Earthdata 账号后再重试"
+                    .to_owned(),
+            retryable: false,
+            needs_account: Some(AccountId::Earthdata),
+            needs_user_confirmation: false,
+        };
+    }
     let (message_zh, retryable) = if code.contains("CREDENTIAL")
         || code.contains("UNAUTHORIZED")
         || code.contains("AUTH")
@@ -244,6 +291,28 @@ fn companion_orbit_default_for_selection(
     contains_burst: bool,
 ) -> bool {
     contains_burst || companion_orbit_supported_count(selected_products) > 0
+}
+
+fn is_orbit_capability_unavailable(code: &str) -> bool {
+    matches!(
+        code,
+        "V3_STORE_READINESS_UNSUPPORTED" | "RESOURCE_REGISTRY_UNAVAILABLE"
+    )
+}
+
+fn companion_orbit_attach_warning(error: &ApplicationServiceError, explicit: bool) -> String {
+    let code = error.code();
+    if is_orbit_capability_unavailable(code) {
+        if explicit {
+            "精密轨道下载能力当前不可用，请稍后重试，或在选项中关闭精密轨道".to_owned()
+        } else {
+            "精密轨道暂不可用，本次未附带".to_owned()
+        }
+    } else if explicit {
+        format!("精密轨道未能自动附带（{code}），请检查场景元数据或稍后重试")
+    } else {
+        format!("精密轨道暂未附带（{code}）")
+    }
 }
 
 /// Orbit scheduled-fetch S4: combine the account preflight warning and the
@@ -497,6 +566,353 @@ pub struct ExistingDownloadCheckItem {
     pub file_name: String,
     #[serde(default)]
     pub target_relpath: Option<String>,
+    /// The authoritative size the provider froze for this file, when known.
+    /// Optional: a precheck without it still verifies real structure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bytes: Option<u64>,
+}
+
+/// Why an existing file failed the precheck (never silently skipped).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExistingDownloadProblemCode {
+    /// A ZIP without a consistent end record / central directory.
+    TruncatedZip,
+    /// A TIFF/BigTIFF with broken headers, IFDs or data ranges.
+    InvalidGeotiff,
+    /// An HDF5/NetCDF4 without a consistent superblock.
+    InvalidHdf5,
+    /// A precise-orbit file without a complete XML structure.
+    InvalidEof,
+    /// The size the provider froze does not match the bytes on disk.
+    SizeMismatch,
+    /// A zero-byte file.
+    ZeroByte,
+    /// A `.part` sibling proves the target was never finalized.
+    IncompletePart,
+    /// No structural check exists for this format; never auto-skipped.
+    UnsupportedFormat,
+}
+
+/// One verified intact file that can safely be skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingDownloadFileState {
+    pub scene_id: String,
+    pub file_name: String,
+    pub path: String,
+    pub actual_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bytes: Option<u64>,
+}
+
+/// One existing file that failed the precheck and must be re-downloaded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingDownloadFileProblem {
+    pub scene_id: String,
+    pub file_name: String,
+    pub path: String,
+    pub actual_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bytes: Option<u64>,
+    pub reason_code: ExistingDownloadProblemCode,
+}
+
+/// The structured precheck response. `existing_count` / `existing_scenes`
+/// reflect ONLY verified intact files, so a corrupted file is never
+/// silently skipped; `corrupted_or_incomplete` names what failed and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingDownloadPrecheckResult {
+    pub existing_count: usize,
+    pub existing_scenes: Vec<ExistingDownloadMatch>,
+    pub complete_existing: Vec<ExistingDownloadFileState>,
+    pub corrupted_or_incomplete: Vec<ExistingDownloadFileProblem>,
+}
+
+/// The precheck request. The legacy `scenes` payload stays intact; the
+/// optional frozen search batch resolves the authoritative file name and
+/// expected size for ALL selected scenes across ALL pages, never relying
+/// on unloaded frontend pages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingDownloadPrecheckRequest {
+    #[serde(default)]
+    pub scenes: Vec<ExistingDownloadCheckItem>,
+    #[serde(default)]
+    pub target_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_batch_id: Option<String>,
+    #[serde(default)]
+    pub selected_ids: Vec<String>,
+    #[serde(default)]
+    pub all_matching: bool,
+}
+
+/// One resolved precheck entry: the canonical identity of one scene.
+#[derive(Clone, Debug)]
+struct PrecheckEntry {
+    scene_id: String,
+    file_name: String,
+    expected_bytes: Option<u64>,
+    target_relpath: Option<PathBuf>,
+    /// Structured-layout hints frozen with the item (SarDatasetProcessing
+    /// dataset / processing level, Landsat product folder).
+    dataset: Option<String>,
+    processing_level: Option<String>,
+    subdir: Option<PathBuf>,
+}
+
+/// The per-scene accumulation of a (possibly multi-asset) precheck scan.
+#[derive(Default)]
+struct SceneAccumulator {
+    /// How many assets the scene resolved to.
+    total: usize,
+    /// The assets that passed verification.
+    complete: Vec<ExistingDownloadFileState>,
+    /// The assets that failed verification (or have `.part` residuals).
+    problems: Vec<ExistingDownloadFileProblem>,
+    /// The scene-level match, taken from the first complete asset.
+    match_: Option<ExistingDownloadMatch>,
+}
+
+/// How a named search batch resolved: its frozen candidates, or "unknown"
+/// (a synthetic id like `geodata-direct-*` that was never persisted).
+enum BatchPrecheckResolution {
+    Resolved(Vec<PrecheckEntry>),
+    UnknownBatch,
+}
+
+impl BatchPrecheckResolution {
+    fn into_resolved(self) -> Vec<PrecheckEntry> {
+        match self {
+            Self::Resolved(entries) => entries,
+            Self::UnknownBatch => Vec::new(),
+        }
+    }
+}
+
+/// The binary extensions the structural probe understands.
+fn has_probe_extension(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".tif")
+        || lower.ends_with(".tiff")
+        || lower.ends_with(".h5")
+        || lower.ends_with(".hdf5")
+        || lower.ends_with(".he5")
+        || lower.ends_with(".nc")
+        || lower.ends_with(".eof")
+        || lower.ends_with(".tar")
+}
+
+/// One downloadable asset of a frozen batch candidate: its file name and
+/// the frozen expected size when the batch carries one.
+type SnapshotAsset = (String, Option<u64>);
+
+/// ALL downloadable assets of one batch candidate, mirroring the production
+/// download preparation mappers:
+/// 1. a frozen `asset_access` name (HLS per-band items, ALOS-2, NISAR, CDSE
+///    SAFE, MPC GRD COG) is a single downloadable asset;
+/// 2. a payload / metadata `file_name` (ASF Sentinel-1 SLC/GRD `.zip`,
+///    SEASAT `.h5`, single-archive deliveries) is authoritative — those items
+///    freeze only Preview/Browse/Thumbnail browse images in
+///    `metadata["assets"]`, which are never downloaded;
+/// 3. otherwise the frozen assets manifest with non-downloadable roles
+///    (preview / browse / thumbnail) excluded — Burst GeoTIFF + XML, Landsat
+///    bundles, HLS scenes (filtered to the supported bands).
+fn snapshot_assets(item: &SnapshotItem) -> Vec<SnapshotAsset> {
+    if let Some(access) = item.asset_access.as_ref() {
+        if let Some(name) = access
+            .file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return vec![(name.to_owned(), access.expected_size_bytes)];
+        }
+    }
+    // Single-archive delivery: the frozen archive name wins over the
+    // browse/preview assets manifest.
+    for map in [&item.payload, &item.metadata] {
+        if let Some(name) = map
+            .get("file_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return vec![(name.to_owned(), snapshot_expected_bytes(item))];
+        }
+    }
+    let logical_dataset = item
+        .metadata
+        .get("logical_dataset")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let is_hls = matches!(logical_dataset, "optical.hls.l30.v2" | "optical.hls.s30.v2");
+    let is_burst = item
+        .metadata
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|dataset| dataset.eq_ignore_ascii_case("SLC-BURST"));
+    let supported_bands: &[&str] = match logical_dataset {
+        "optical.hls.l30.v2" => crate::hls_catalogue::HLS_L30_SUPPORTED_BANDS,
+        "optical.hls.s30.v2" => crate::hls_catalogue::HLS_S30_SUPPORTED_BANDS,
+        _ => &[],
+    };
+    for assets in [item.metadata.get("assets"), item.payload.get("assets")] {
+        if let Some(serde_json::Value::Array(entries)) = assets {
+            let mut names = Vec::new();
+            for entry in entries {
+                let role = entry
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                // Preview / browse / thumbnail assets are never downloaded.
+                if role == "preview" || role == "browse" || role == "thumbnail" {
+                    continue;
+                }
+                let name = match entry
+                    .get("file_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(name) => name,
+                    None => continue,
+                };
+                if is_hls {
+                    // Unsupported bands (SAA/SZA/VAA/VZA) and the thumbnail
+                    // are never downloaded for HLS scenes.
+                    let key = entry
+                        .get("asset_key")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let band = key.split(':').next().unwrap_or(key);
+                    if !supported_bands.contains(&band) {
+                        continue;
+                    }
+                }
+                // Burst advisory sizes are raw radar byte slices, never the
+                // delivered GeoTIFF size: never size-check them.
+                let size = if is_burst {
+                    None
+                } else {
+                    entry
+                        .get("size_bytes")
+                        .or_else(|| entry.get("bytes"))
+                        .or_else(|| entry.get("file_size"))
+                        .and_then(serde_json::Value::as_u64)
+                };
+                if !names.iter().any(|(known, _)| known == name) {
+                    names.push((name.to_owned(), size));
+                }
+            }
+            // A frozen assets manifest (one or several downloadable assets)
+            // is authoritative.
+            if !names.is_empty() {
+                return names;
+            }
+        }
+    }
+    // HLS scenes whose frozen manifest resolves no supported band deliver no
+    // precheck entry: the scene stays downloadable (the per-file reuse gate
+    // at download time still finds every intact band).
+    has_probe_extension(&item.display_name)
+        .then(|| item.display_name.clone())
+        .into_iter()
+        .map(|name| (name, snapshot_expected_bytes(item)))
+        .collect()
+}
+
+/// The frozen expected size of one batch candidate. The asset access size
+/// is authoritative; the payload `file_size_remote` is advisory for
+/// Sentinel-1 Burst (raw burst bytes, not the delivered GeoTIFF size), so
+/// it is never size-checked for burst items.
+fn snapshot_expected_bytes(item: &SnapshotItem) -> Option<u64> {
+    if let Some(size) = item
+        .asset_access
+        .as_ref()
+        .and_then(|access| access.expected_size_bytes)
+    {
+        return Some(size);
+    }
+    let is_burst = item
+        .metadata
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|dataset| dataset.eq_ignore_ascii_case("SLC-BURST"));
+    if !is_burst {
+        for map in [&item.payload, &item.metadata] {
+            for key in [
+                "file_size_remote",
+                "size_bytes",
+                "file_size",
+                "expected_size_bytes",
+            ] {
+                if let Some(size) = map.get(key).and_then(serde_json::Value::as_u64) {
+                    return Some(size);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The structured-layout hints frozen with one batch candidate.
+fn snapshot_layout_hints(item: &SnapshotItem) -> (Option<String>, Option<String>, Option<PathBuf>) {
+    let dataset = item
+        .metadata
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .map(|name| name.to_owned());
+    let processing_level = item
+        .metadata
+        .get("processing_level")
+        .or_else(|| item.payload.get("processing_level"))
+        .and_then(serde_json::Value::as_str)
+        .map(|name| name.to_owned());
+    let burst_dir = item
+        .metadata
+        .get("product_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| {
+            value.len() <= 128
+                && value.ends_with("-BURST")
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+        .map(str::to_owned);
+    let hls_folder = {
+        let logical_dataset = item
+            .metadata
+            .get("logical_dataset")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        matches!(logical_dataset, "optical.hls.l30.v2" | "optical.hls.s30.v2")
+            .then(|| item.display_name.trim())
+            .filter(|name| !name.is_empty())
+    };
+    let subdir = item
+        .metadata
+        .get("product_folder_name")
+        .or(item.payload.get("product_folder_name"))
+        .and_then(serde_json::Value::as_str)
+        .or(item
+            .metadata
+            .get("delivery_product_directory")
+            .and_then(serde_json::Value::as_str))
+        .or(burst_dir.as_deref())
+        .or(hls_folder)
+        .filter(|folder| !folder.trim().is_empty())
+        .map(validated_relpath)
+        .transpose()
+        .ok()
+        .flatten();
+    (dataset, processing_level, subdir)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,52 +984,203 @@ fn validated_relpath(raw: &str) -> Result<PathBuf, ApplicationServiceError> {
     Ok(rel)
 }
 
+/// The format-specific reason code for a file whose structural probe failed
+/// (or could not verify within budget — never silently skipped).
+fn structural_problem_code(file_name: &str) -> ExistingDownloadProblemCode {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        ExistingDownloadProblemCode::TruncatedZip
+    } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+        ExistingDownloadProblemCode::InvalidGeotiff
+    } else if lower.ends_with(".h5")
+        || lower.ends_with(".hdf5")
+        || lower.ends_with(".he5")
+        || lower.ends_with(".nc")
+    {
+        ExistingDownloadProblemCode::InvalidHdf5
+    } else if lower.ends_with(".eof") {
+        ExistingDownloadProblemCode::InvalidEof
+    } else {
+        ExistingDownloadProblemCode::UnsupportedFormat
+    }
+}
+
+/// Major-1: mark every selected item of a freshly created task as
+/// `ReacquireRequested`, so the local-reuse gate re-downloads intact
+/// files instead of silently skipping them ("全部重新下载").
+fn seed_reacquire_requested(
+    store: &mut insar_store::TaskStore,
+    task_id: &str,
+    item_ids: &[String],
+) -> Result<(), ApplicationServiceError> {
+    if item_ids.is_empty() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for item_id in item_ids {
+        store
+            .record_task_item_local_reuse(&StoreTaskItemLocalReuse {
+                task_id: task_id.to_owned(),
+                item_id: item_id.clone(),
+                disposition: StoreLocalReuseDisposition::ReacquireRequested,
+                size_bytes: None,
+                decided_at: now.clone(),
+            })
+            .map_err(ApplicationServiceError::from)?;
+    }
+    Ok(())
+}
+
+/// The real structural verdict of one existing file: `None` when it is
+/// intact and can safely be skipped, `Some(reason)` when it must be
+/// re-downloaded. The file name that drives the format check is the
+/// matched file's own name (a bare scene id may have matched a
+/// canonical `<scene_id>.zip`). Reads only the structures that prove
+/// completeness (local-reuse probe, the single source of truth) plus the
+/// frozen expected size when the caller knows one.
+fn classify_existing_file(
+    candidate: &Path,
+    expected_bytes: Option<u64>,
+) -> std::io::Result<Option<ExistingDownloadProblemCode>> {
+    let metadata = fs::symlink_metadata(candidate)?;
+    if !metadata.is_file() {
+        return Ok(Some(ExistingDownloadProblemCode::UnsupportedFormat));
+    }
+    let actual_bytes = metadata.len();
+    if actual_bytes == 0 {
+        return Ok(Some(ExistingDownloadProblemCode::ZeroByte));
+    }
+    let file_name = candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let file = fs::File::open(candidate)?;
+    match insar_download::probe_existing_file(&file, actual_bytes, file_name)? {
+        insar_download::StructuralIntegrity::Intact => {
+            if let Some(expected) = expected_bytes {
+                if actual_bytes != expected {
+                    return Ok(Some(ExistingDownloadProblemCode::SizeMismatch));
+                }
+            }
+            Ok(None)
+        }
+        // Corrupt, truncated, or unverifiable within budget: the exact
+        // format code names what failed; a file we could not verify is
+        // never complete.
+        insar_download::StructuralIntegrity::CorruptOrTruncated
+        | insar_download::StructuralIntegrity::OverBudget => {
+            Ok(Some(structural_problem_code(file_name)))
+        }
+        insar_download::StructuralIntegrity::UnsupportedFormat => {
+            Ok(Some(ExistingDownloadProblemCode::UnsupportedFormat))
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum ResumeProbeMode<'a> {
+    Direct(&'a dyn FreeSpaceProbe),
+    Bounded {
+        probe: std::sync::Arc<dyn FreeSpaceProbe>,
+        timeout: std::time::Duration,
+    },
+}
+
+struct ReadTaskOverviewSnapshot {
+    queue: Vec<StoreTaskSummary>,
+    history_page: StoreTaskHistoryPage,
+    failures: HashMap<String, insar_store::StoreTaskFailureSummary>,
+    pause_reasons: HashMap<String, TaskPauseReason>,
+}
+
+fn complete_task_overview_in_current_tx(
+    tx_reader: &insar_store::TaskStore,
+    queue: Vec<StoreTaskSummary>,
+) -> Result<ReadTaskOverviewSnapshot, insar_store::StoreError> {
+    let history_page = tx_reader.load_task_history_page(&StoreTaskHistoryPageRequest {
+        page_size: insar_store::DEFAULT_TASK_HISTORY_PAGE_SIZE,
+        after_archived_at_epoch_ms: None,
+        after_task_id: None,
+    })?;
+    let (task_ids, nisar_subset_ids) = queue
+        .iter()
+        .chain(history_page.items.iter().map(|item| &item.task))
+        .fold((Vec::new(), Vec::new()), |(mut all, mut nisar), task| {
+            all.push(task.task_id.clone());
+            if task.task_type.as_deref() == Some("nisar_subset") {
+                nisar.push(task.task_id.clone());
+            }
+            (all, nisar)
+        });
+    let failures = tx_reader.load_task_failure_summaries(&task_ids, &nisar_subset_ids)?;
+    let queue_ids = queue
+        .iter()
+        .map(|task| task.task_id.clone())
+        .collect::<Vec<_>>();
+    let pause_reasons = tx_reader.load_task_pause_reasons(&queue_ids)?;
+    Ok(ReadTaskOverviewSnapshot {
+        queue,
+        history_page,
+        failures,
+        pause_reasons,
+    })
+}
+
 impl ApplicationService {
     /// Only the new task overview performs automatic archival, over the legacy
     /// terminal archiver's set. The legacy core_restore(false) and history-page
     /// reads retain their original semantics.
     pub fn task_overview(&self) -> Result<TaskOverview, ApplicationServiceError> {
-        self.startup()?;
         // Status polling is the automatic safe-boundary retry for a saved
         // network-policy change. The apply path is a no-op unless a change is
         // pending and never switches an active transfer's route.
         self.apply_pending_network_policy();
-        let store = self.store_handle()?;
-        let mut store = store
-            .lock()
-            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-        let failures = store
-            .core_restore(false)?
-            .tasks
-            .into_iter()
-            .filter(|task| auto_archive_candidate(&task.status, task.task_type.as_deref()))
-            .map(|task| (task.task_id, task.revision))
-            .collect::<Vec<_>>();
-        archive_failed_candidates(failures, |request| store.archive_task(request).map(|_| ()))?;
-        let queue = store.core_restore(false)?.tasks;
-        let history_page = store.load_task_history_page(&StoreTaskHistoryPageRequest {
-            page_size: insar_store::DEFAULT_TASK_HISTORY_PAGE_SIZE,
-            after_archived_at_epoch_ms: None,
-            after_task_id: None,
-        })?;
-        let tasks = queue
-            .iter()
-            .chain(history_page.items.iter().map(|item| &item.task));
-        let (task_ids, nisar_subset_ids) =
-            tasks.fold((Vec::new(), Vec::new()), |(mut all, mut nisar), task| {
-                all.push(task.task_id.clone());
-                if task.task_type.as_deref() == Some("nisar_subset") {
-                    nisar.push(task.task_id.clone());
+        let read_store = self.read_store_handle()?;
+        let ReadTaskOverviewSnapshot {
+            queue,
+            history_page,
+            mut failures,
+            mut pause_reasons,
+        } = {
+            let reader = read_store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let initial_attempt = reader.with_read_transaction(|tx_reader| {
+                let initial_tasks = tx_reader.core_restore(false)?.tasks;
+                let archive_candidates = initial_tasks
+                    .iter()
+                    .filter(|task| auto_archive_candidate(&task.status, task.task_type.as_deref()))
+                    .map(|task| (task.task_id.clone(), task.revision))
+                    .collect::<Vec<_>>();
+                if archive_candidates.is_empty() {
+                    complete_task_overview_in_current_tx(tx_reader, initial_tasks).map(Ok)
+                } else {
+                    Ok(Err(archive_candidates))
                 }
-                (all, nisar)
-            });
-        let mut failures = store.load_task_failure_summaries(&task_ids, &nisar_subset_ids)?;
-        let queue_ids = queue
-            .iter()
-            .map(|task| task.task_id.clone())
-            .collect::<Vec<_>>();
-        let mut pause_reasons = store.load_task_pause_reasons(&queue_ids)?;
-        drop(store);
+            })?;
+            match initial_attempt {
+                Ok(snapshot) => snapshot,
+                Err(archive_candidates) => {
+                    drop(reader);
+                    let writer_handle = self.store_handle()?;
+                    {
+                        let mut writer = writer_handle
+                            .lock()
+                            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                        archive_failed_candidates(archive_candidates, |request| {
+                            writer.archive_task(request).map(|_| ())
+                        })?;
+                    }
+                    let reader = read_store
+                        .lock()
+                        .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                    reader.with_read_transaction(|tx_reader| {
+                        let queue = tx_reader.core_restore(false)?.tasks;
+                        complete_task_overview_in_current_tx(tx_reader, queue)
+                    })?
+                }
+            }
+        };
         let mut projected = serde_json::to_value(StoreTaskOverview {
             queue: &queue,
             history_page: &history_page,
@@ -642,7 +1209,32 @@ impl ApplicationService {
         action: UnifiedTaskAction,
     ) -> Result<TaskRef, TypedError> {
         let probe = default_free_space_probe();
-        self.task_action_with_free_space_probe(task_id, revision, action, probe.as_ref())
+        self.task_action_with_bounded_free_space_probe(
+            task_id,
+            revision,
+            action,
+            probe,
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+        )
+    }
+
+    /// Production `task_action` path: runs the resume free-space check via a
+    /// single-flight bounded probe so a wedged SMB/network drive fails open
+    /// instead of hanging the `Resume` IPC call indefinitely.
+    pub fn task_action_with_bounded_free_space_probe(
+        &self,
+        task_id: String,
+        revision: u64,
+        action: UnifiedTaskAction,
+        probe: std::sync::Arc<dyn FreeSpaceProbe>,
+        timeout: std::time::Duration,
+    ) -> Result<TaskRef, TypedError> {
+        self.task_action_inner(
+            task_id,
+            revision,
+            action,
+            ResumeProbeMode::Bounded { probe, timeout },
+        )
     }
 
     /// `task_action` with a substituted free-space probe (tests). A resume
@@ -654,9 +1246,19 @@ impl ApplicationService {
         action: UnifiedTaskAction,
         probe: &dyn FreeSpaceProbe,
     ) -> Result<TaskRef, TypedError> {
+        self.task_action_inner(task_id, revision, action, ResumeProbeMode::Direct(probe))
+    }
+
+    fn task_action_inner(
+        &self,
+        task_id: String,
+        revision: u64,
+        action: UnifiedTaskAction,
+        probe: ResumeProbeMode<'_>,
+    ) -> Result<TaskRef, TypedError> {
         let task = match action {
             UnifiedTaskAction::Archive => {
-                let current = self.store_handle().map_err(task_error)?;
+                let current = self.read_store_handle().map_err(task_error)?;
                 let status = current
                     .lock()
                     .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
@@ -694,7 +1296,7 @@ impl ApplicationService {
                 };
                 let mut current_rev = revision;
                 let mut last_err = None;
-                let mut completed_snapshot = None;
+                let mut completed_state = None;
                 for attempt in 0..6 {
                     let request = StoreUpdateTaskRequest {
                         task_id: task_id.clone(),
@@ -707,9 +1309,10 @@ impl ApplicationService {
                         occurred_at: chrono::Utc::now()
                             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     };
-                    match self.update_download_task_with_free_space_probe(&request, probe) {
-                        Ok(snapshot) => {
-                            completed_snapshot = Some(snapshot);
+                    match self.apply_download_task_update_with_resume_probe(&request, probe.clone())
+                    {
+                        Ok(state) => {
+                            completed_state = Some(state);
                             break;
                         }
                         Err(err)
@@ -717,17 +1320,56 @@ impl ApplicationService {
                                 && other != UnifiedTaskAction::Retry
                                 && err.code() == "V3_STORE_REVISION_CONFLICT" =>
                         {
-                            let store = self.store_handle().map_err(task_error)?;
-                            let record = store
+                            let read_store = self.read_store_handle().map_err(task_error)?;
+                            let record = read_store
                                 .lock()
                                 .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
-                                .load_task_record(&task_id)
+                                .load_compact_task(&task_id)
                                 .map_err(|error| task_error(error.into()))?;
                             let Some(record) = record else {
                                 last_err = Some(err);
                                 break;
                             };
                             let status = record.runtime.status;
+                            if other == UnifiedTaskAction::Pause
+                                && status == TaskLifecycleStatus::Paused
+                            {
+                                let network_paused = read_store
+                                    .lock()
+                                    .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
+                                    .load_network_paused_tasks()
+                                    .map_err(|error| task_error(error.into()))?
+                                    .remove(&task_id)
+                                    .is_some();
+                                if network_paused {
+                                    let store_handle = self.store_handle().map_err(task_error)?;
+                                    let mut store = store_handle
+                                        .lock()
+                                        .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?;
+                                    store
+                                        .update_task(&StoreUpdateTaskRequest {
+                                            task_id: task_id.clone(),
+                                            expected_revision: record.runtime.revision,
+                                            command: StoreTaskCommand {
+                                                kind: TaskStateCommandKind::PauseTask,
+                                                item_ids: vec![],
+                                            },
+                                            event_id: format!("manual-pause-{}", Uuid::new_v4()),
+                                            occurred_at: chrono::Utc::now().to_rfc3339_opts(
+                                                chrono::SecondsFormat::Millis,
+                                                true,
+                                            ),
+                                        })
+                                        .map_err(|error| task_error(error.into()))?;
+                                    return Ok(TaskRef {
+                                        task_id,
+                                        revision: record.runtime.revision + 1,
+                                        status,
+                                        created: false,
+                                        warning: None,
+                                    });
+                                }
+                            }
                             let already_target = matches!(
                                 (&other, &status),
                                 (UnifiedTaskAction::Pause, TaskLifecycleStatus::Paused)
@@ -768,20 +1410,15 @@ impl ApplicationService {
                         }
                     }
                 }
-                let snapshot = match completed_snapshot {
-                    Some(s) => s,
+                let (revision, status) = match completed_state {
+                    Some(Some(state)) => state,
+                    Some(None) => return Err(invalid("任务状态暂不可用")),
                     None => return Err(task_error(last_err.expect("attempt failed"))),
                 };
-                let task = snapshot
-                    .core
-                    .tasks
-                    .into_iter()
-                    .find(|task| task.task_id == task_id)
-                    .ok_or_else(|| invalid("任务状态暂不可用"))?;
                 TaskRef {
                     task_id,
-                    revision: task.revision,
-                    status: task.status,
+                    revision,
+                    status,
                     created: false,
                     warning: None,
                 }
@@ -798,12 +1435,31 @@ impl ApplicationService {
         action: UnifiedTaskItemAction,
     ) -> Result<TaskRef, TypedError> {
         let probe = default_free_space_probe();
-        self.task_item_action_with_free_space_probe(
+        self.task_item_action_with_bounded_free_space_probe(
             task_id,
             revision,
             item_id,
             action,
-            probe.as_ref(),
+            probe,
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+        )
+    }
+
+    pub fn task_item_action_with_bounded_free_space_probe(
+        &self,
+        task_id: String,
+        revision: Option<u64>,
+        item_id: String,
+        action: UnifiedTaskItemAction,
+        probe: std::sync::Arc<dyn FreeSpaceProbe>,
+        timeout: std::time::Duration,
+    ) -> Result<TaskRef, TypedError> {
+        self.task_item_action_inner(
+            task_id,
+            revision,
+            item_id,
+            action,
+            ResumeProbeMode::Bounded { probe, timeout },
         )
     }
 
@@ -815,20 +1471,36 @@ impl ApplicationService {
         action: UnifiedTaskItemAction,
         probe: &dyn FreeSpaceProbe,
     ) -> Result<TaskRef, TypedError> {
+        self.task_item_action_inner(
+            task_id,
+            revision,
+            item_id,
+            action,
+            ResumeProbeMode::Direct(probe),
+        )
+    }
+
+    fn task_item_action_inner(
+        &self,
+        task_id: String,
+        revision: Option<u64>,
+        item_id: String,
+        action: UnifiedTaskItemAction,
+        probe: ResumeProbeMode<'_>,
+    ) -> Result<TaskRef, TypedError> {
         if task_id.trim().is_empty() || item_id.trim().is_empty() {
             return Err(invalid("任务或场景标识无效"));
         }
-        self.startup().map_err(task_error)?;
         let mut current_rev_override = revision;
 
         for attempt in 0..6 {
-            let store = self.store_handle().map_err(task_error)?;
+            let store = self.read_store_handle().map_err(task_error)?;
             let (record, is_archived) = {
                 let store = store
                     .lock()
                     .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?;
                 let record = store
-                    .load_task_record(&task_id)
+                    .load_compact_task(&task_id)
                     .map_err(|error| task_error(error.into()))?
                     .ok_or_else(|| TypedError {
                         code: "V3_STORE_NOT_FOUND".to_owned(),
@@ -888,8 +1560,10 @@ impl ApplicationService {
                             needs_user_confirmation: false,
                         });
                     }
-                    self.refuse_resume_on_low_disk(&task_id, probe)
-                        .map_err(task_error)?;
+                    if runtime.task_paused {
+                        self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
+                            .map_err(task_error)?;
+                    }
                     self.ensure_task_session_for_admission(&task_id)
                         .map_err(task_error)?;
                 }
@@ -906,7 +1580,7 @@ impl ApplicationService {
                             needs_user_confirmation: false,
                         });
                     }
-                    self.refuse_resume_on_low_disk(&task_id, probe)
+                    self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
                         .map_err(task_error)?;
                     self.ensure_task_session_for_admission(&task_id)
                         .map_err(task_error)?;
@@ -941,29 +1615,39 @@ impl ApplicationService {
             };
 
             let outcome = if action == UnifiedTaskItemAction::Resume && runtime.task_paused {
-                self.mutate_business_store(|store| {
-                    store.resume_paused_task_items(&request)?;
-                    Ok(())
+                self.mutate_business_store_with_wake(|store| {
+                    let updated = store.resume_paused_task_items(&request)?;
+                    Ok(Some((updated.runtime.revision, updated.runtime.status)))
                 })
-                .map(|_| ())
             } else if action == UnifiedTaskItemAction::Retry && is_archived {
-                self.mutate_business_store(|store| {
-                    store.retry_archived_task_items(&request)?;
-                    Ok(())
-                })
-                .map(|_| ())
+                let res = self.mutate_business_store_with_wake(|store| {
+                    let updated = store.retry_archived_task_items(&request)?;
+                    Ok(Some((updated.runtime.revision, updated.runtime.status)))
+                });
+                if res.is_ok() {
+                    self.maybe_rearm_nisar_rslc_concat(&task_id);
+                }
+                res
             } else {
-                self.update_download_task_with_free_space_probe(&request, probe)
-                    .map(|_| ())
+                self.apply_download_task_update_with_resume_probe(&request, probe.clone())
             };
 
             match outcome {
-                Ok(()) => {
-                    let store = self.store_handle().map_err(task_error)?;
+                Ok(Some((updated_revision, updated_status))) => {
+                    return Ok(TaskRef {
+                        task_id,
+                        revision: updated_revision,
+                        status: updated_status,
+                        created: false,
+                        warning: None,
+                    });
+                }
+                Ok(None) => {
+                    let store = self.read_store_handle().map_err(task_error)?;
                     let updated = store
                         .lock()
                         .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
-                        .load_task_record(&task_id)
+                        .load_compact_task(&task_id)
                         .map_err(|error| task_error(error.into()))?
                         .ok_or_else(|| invalid("任务状态暂不可用"))?;
                     return Ok(TaskRef {
@@ -1114,8 +1798,7 @@ impl ApplicationService {
     }
 
     pub fn list_pinned_tasks(&self) -> Result<Vec<String>, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let store = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
@@ -1124,22 +1807,65 @@ impl ApplicationService {
             .map_err(ApplicationServiceError::from)
     }
 
+    /// Legacy seam (kept for in-process callers): the verified intact files
+    /// only, in request order. Corrupted files are never returned here; they
+    /// are reported by `check_existing_downloaded_scenes_precheck`.
     pub fn check_existing_downloaded_scenes(
         &self,
         items: Vec<ExistingDownloadCheckItem>,
         target_dir: Option<String>,
     ) -> Result<Vec<ExistingDownloadMatch>, ApplicationServiceError> {
-        if items.len() > 500 {
-            return Err(ApplicationServiceError::InvalidRequest {
-                reason: "too many scenes to check in one request".to_owned(),
+        let result =
+            self.check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+                scenes: items,
+                target_dir,
+                search_batch_id: None,
+                selected_ids: Vec::new(),
+                all_matching: false,
+            })?;
+        Ok(result.existing_scenes)
+    }
+
+    /// The download precheck (Owner real-world bug, Item 51): existence is
+    /// never decided from `meta.len() > 0` — every existing file passes the
+    /// real structural probe (ZIP end record + central directory, TIFF/BigTIFF
+    /// IFDs and data ranges, HDF5 superblock, precise-orbit XML), and a file
+    /// whose frozen search batch carries an expected size is also size-checked.
+    /// When `search_batch_id` is named, the authoritative file name and
+    /// expected size of every selected scene are resolved from the frozen
+    /// batch snapshot itself, across ALL pages, so unloaded frontend pages
+    /// can never miss a landed `.zip`.
+    ///
+    /// The check is 100% read-only: it never creates directories, temp
+    /// files, or DB writes, and never mutates a file (redline: zero side
+    /// effects before/while classifying).
+    pub fn check_existing_downloaded_scenes_precheck(
+        &self,
+        request: ExistingDownloadPrecheckRequest,
+    ) -> Result<ExistingDownloadPrecheckResult, ApplicationServiceError> {
+        let entries = self.resolve_precheck_entries(&request)?;
+        if entries.is_empty() {
+            return Ok(ExistingDownloadPrecheckResult {
+                existing_count: 0,
+                existing_scenes: Vec::new(),
+                complete_existing: Vec::new(),
+                corrupted_or_incomplete: Vec::new(),
             });
-        }
-        if items.is_empty() {
-            return Ok(Vec::new());
         }
         self.startup()?;
 
-        let completed_records: Vec<CompletedDownloadDestination> = {
+        // An explicit target_dir is the only scan root: never fall back to
+        // the configured default output root or to historical completed
+        // destinations from other folders (Blocker-2).
+        let explicit_target = request
+            .target_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        let completed_records: Vec<CompletedDownloadDestination> = if explicit_target {
+            Vec::new()
+        } else {
             let store = self.store_handle()?;
             let store = store
                 .lock()
@@ -1148,19 +1874,22 @@ impl ApplicationService {
         };
 
         let mut search_roots: Vec<PathBuf> = Vec::new();
-        if let Some(dir) = target_dir
+        if let Some(dir) = request
+            .target_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             search_roots.push(PathBuf::from(dir));
         }
-        if let Ok(settings) = self.get_sar_download_policy_settings() {
-            let configured = settings.default_output_root.trim();
-            if !configured.is_empty() {
-                let path = PathBuf::from(configured);
-                if !search_roots.iter().any(|existing| existing == &path) {
-                    search_roots.push(path);
+        if !explicit_target {
+            if let Ok(settings) = self.get_sar_download_policy_settings() {
+                let configured = settings.default_output_root.trim();
+                if !configured.is_empty() {
+                    let path = PathBuf::from(configured);
+                    if !search_roots.iter().any(|existing| existing == &path) {
+                        search_roots.push(path);
+                    }
                 }
             }
         }
@@ -1188,97 +1917,484 @@ impl ApplicationService {
             }
         }
 
-        let mut matches = Vec::new();
-        for item in items {
-            let scene_id = item.scene_id.trim();
-            let file_name = item.file_name.trim();
+        // A multi-asset scene (HLS bands, Burst files) is complete only
+        // when EVERY asset passed; accumulate per scene first, then emit.
+        let mut scenes: Vec<ExistingDownloadMatch> = Vec::new();
+        let mut complete: Vec<ExistingDownloadFileState> = Vec::new();
+        let mut problems: Vec<ExistingDownloadFileProblem> = Vec::new();
+        let mut scene_order: Vec<String> = Vec::new();
+        let mut by_scene: HashMap<String, SceneAccumulator> = HashMap::new();
+        for entry in entries {
+            let scene_id = entry.scene_id.clone();
+            let file_name = entry.file_name.clone();
+            let accumulator = by_scene.entry(scene_id.clone()).or_insert_with(|| {
+                scene_order.push(scene_id.clone());
+                SceneAccumulator::default()
+            });
+            accumulator.total += 1;
+            if let Some((candidate, task_title)) = self.find_existing_precheck_candidate(
+                &entry,
+                &canonical_roots,
+                &completed_records,
+                &store_title_by_canon_path,
+            ) {
+                let actual_bytes = fs::metadata(&candidate).map(|meta| meta.len()).unwrap_or(0);
+                let path = candidate.to_string_lossy().into_owned();
+                match classify_existing_file(&candidate, entry.expected_bytes) {
+                    Ok(None) => {
+                        accumulator.complete.push(ExistingDownloadFileState {
+                            scene_id: scene_id.clone(),
+                            file_name: file_name.clone(),
+                            path: path.clone(),
+                            actual_bytes,
+                            expected_bytes: entry.expected_bytes,
+                        });
+                        accumulator.match_.get_or_insert(ExistingDownloadMatch {
+                            scene_id: scene_id.clone(),
+                            path,
+                            size_bytes: actual_bytes,
+                            task_title,
+                        });
+                    }
+                    Ok(Some(reason)) => {
+                        accumulator.problems.push(ExistingDownloadFileProblem {
+                            scene_id: scene_id.clone(),
+                            file_name: file_name.clone(),
+                            path,
+                            actual_bytes,
+                            expected_bytes: entry.expected_bytes,
+                            reason_code: reason,
+                        });
+                    }
+                    // A file that cannot even be opened read-only is never
+                    // complete; it is re-downloaded instead of skipped.
+                    Err(_) => {
+                        accumulator.problems.push(ExistingDownloadFileProblem {
+                            scene_id: scene_id.clone(),
+                            file_name: file_name.clone(),
+                            path,
+                            actual_bytes,
+                            expected_bytes: entry.expected_bytes,
+                            reason_code: ExistingDownloadProblemCode::UnsupportedFormat,
+                        });
+                    }
+                }
+            } else if let Some((part, destination)) =
+                self.precheck_part_sibling(&entry, &canonical_roots)
+            {
+                // A `.part` sibling proves the target was never finalized:
+                // surface it as incomplete/resumable, never as complete.
+                let actual_bytes = insar_download::part_completed_bytes(&destination);
+                accumulator.problems.push(ExistingDownloadFileProblem {
+                    scene_id: scene_id.clone(),
+                    file_name: file_name.clone(),
+                    path: part.to_string_lossy().into_owned(),
+                    actual_bytes,
+                    expected_bytes: entry.expected_bytes,
+                    reason_code: ExistingDownloadProblemCode::IncompletePart,
+                });
+            }
+            // An asset with no candidate and no `.part` is simply missing:
+            // the scene stays downloadable so the per-file reuse gate
+            // re-downloads exactly the missing assets.
+        }
+        for scene_id in scene_order {
+            let accumulator = by_scene.remove(&scene_id).expect("scene order is exact");
+            if !accumulator.problems.is_empty() {
+                // Any failed asset keeps the whole scene out of
+                // complete_existing.
+                problems.extend(accumulator.problems);
+            } else if accumulator.total > 0 && accumulator.complete.len() == accumulator.total {
+                // One entry per verified complete scene: the UI counts
+                // scenes ("{count} 景"), never per-band files.
+                if let Some(state) = accumulator.complete.first() {
+                    complete.push(state.clone());
+                }
+                if let Some(scene) = accumulator.match_ {
+                    scenes.push(scene);
+                }
+            }
+        }
+
+        Ok(ExistingDownloadPrecheckResult {
+            existing_count: scenes.len(),
+            existing_scenes: scenes,
+            complete_existing: complete,
+            corrupted_or_incomplete: problems,
+        })
+    }
+
+    /// Resolve every precheck entry: the explicit legacy scenes merged with
+    /// the authoritative frozen-batch snapshot (which overrides the file
+    /// name and expected size of any scene it knows).
+    fn resolve_precheck_entries(
+        &self,
+        request: &ExistingDownloadPrecheckRequest,
+    ) -> Result<Vec<PrecheckEntry>, ApplicationServiceError> {
+        let mut entries: Vec<PrecheckEntry> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for item in &request.scenes {
+            let scene_id = item.scene_id.trim().to_owned();
+            let file_name = item.file_name.trim().to_owned();
             if scene_id.is_empty() || file_name.is_empty() {
                 continue;
             }
-            if !is_single_normal_filename(file_name) {
+            if !is_single_normal_filename(&file_name) || !is_single_normal_filename(&scene_id) {
                 return Err(ApplicationServiceError::InvalidRequest {
-                    reason: format!("invalid check file_name: {file_name}"),
+                    reason: format!("invalid check scene_id/file_name: {scene_id}/{file_name}"),
                 });
             }
-            let relpath = match item.target_relpath.as_deref().map(str::trim) {
+            if !seen.insert(scene_id.clone()) {
+                continue;
+            }
+            let target_relpath = match item.target_relpath.as_deref().map(str::trim) {
                 Some(raw) if !raw.is_empty() => Some(validated_relpath(raw)?),
                 _ => None,
             };
+            entries.push(PrecheckEntry {
+                scene_id,
+                file_name,
+                expected_bytes: item.expected_bytes,
+                target_relpath,
+                dataset: None,
+                processing_level: None,
+                subdir: None,
+            });
+        }
+        let explicit_scenes = entries.len();
+        if explicit_scenes > MAX_EXPLICIT_TASK_ITEMS {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "too many scenes to check in one request".to_owned(),
+            });
+        }
+        let mut batch_by_scene: HashMap<String, Vec<PrecheckEntry>> = HashMap::new();
+        let mut batch_resolution = BatchPrecheckResolution::Resolved(Vec::new());
+        if let Some(batch_id) = request.search_batch_id.as_deref().map(str::trim) {
+            if batch_id.is_empty() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "invalid search_batch_id".to_owned(),
+                });
+            }
+            batch_resolution = self.resolve_batch_precheck_entries(
+                batch_id,
+                &request.selected_ids,
+                request.all_matching,
+            )?;
+        }
+        if let BatchPrecheckResolution::UnknownBatch = batch_resolution {
+            if entries.is_empty() {
+                // No scenes to fall back to: the named batch is genuinely
+                // unknown and nothing else was supplied.
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "冻结检索批次不存在，请刷新后重试".to_owned(),
+                });
+            }
+            // A synthetic / non-persisted batch id (e.g. `geodata-direct-*`):
+            // fall back to the caller's scenes instead of aborting the
+            // whole precheck.
+        } else {
+            for entry in batch_resolution.into_resolved() {
+                batch_by_scene
+                    .entry(entry.scene_id.clone())
+                    .or_default()
+                    .push(entry);
+            }
+        }
+        // A batch scene's authoritative assets replace its single explicit
+        // scene entry; scenes only the batch knows keep all their assets.
+        let mut merged: Vec<PrecheckEntry> = Vec::new();
+        for entry in entries {
+            if let Some(assets) = batch_by_scene.remove(&entry.scene_id) {
+                merged.extend(assets);
+            } else {
+                merged.push(entry);
+            }
+        }
+        merged.extend(batch_by_scene.into_values().flatten());
+        // The ceiling counts unique scenes, not expanded per-asset
+        // entries: a multi-asset scene expands to several entries.
+        let unique_scenes = merged
+            .iter()
+            .map(|entry| entry.scene_id.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        if unique_scenes > MAX_ALL_MATCH_CANDIDATES {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "too many scenes to check in one request".to_owned(),
+            });
+        }
+        Ok(merged)
+    }
 
-            let mut matched: Option<ExistingDownloadMatch> = None;
-
-            // 1. Check files physically present under target_dir / default_output_root.
-            'roots: for (root, canon_root) in &canonical_roots {
-                let mut candidates = Vec::new();
-                if let Some(rel) = relpath.as_ref() {
-                    if rel.file_name() == Some(OsStr::new(file_name)) {
-                        candidates.push(root.join(rel));
-                    } else {
-                        candidates.push(root.join(rel).join(file_name));
+    /// The authoritative file names and expected sizes of a frozen batch's
+    /// selected (or, with `all_matching`, every) candidate, read directly
+    /// from the Store snapshot — never from unloaded frontend pages.
+    /// `UnknownBatch` covers a batch id that is not persisted (synthetic
+    /// `geodata-direct-*` ids): the caller falls back to its scenes.
+    fn resolve_batch_precheck_entries(
+        &self,
+        batch_id: &str,
+        selected_ids: &[String],
+        all_matching: bool,
+    ) -> Result<BatchPrecheckResolution, ApplicationServiceError> {
+        let items = {
+            let store_handle = self
+                .store_handle()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let store = store_handle
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            if all_matching {
+                // Page through the whole frozen candidate array so a
+                // multi-page selection is checked completely.
+                let mut items = Vec::new();
+                let mut page = 0_u64;
+                loop {
+                    let batch_page = match store.load_batch_candidate_page(
+                        batch_id,
+                        page,
+                        insar_store::MAX_WORKBENCH_PAGE_SIZE,
+                    ) {
+                        Ok(page) => page,
+                        // An unknown batch (or a page beyond it) is the
+                        // synthetic-id case, not a failure.
+                        Err(insar_store::StoreError::NotFound) => {
+                            return Ok(BatchPrecheckResolution::UnknownBatch)
+                        }
+                        Err(other) => return Err(ApplicationServiceError::from(other)),
+                    };
+                    let last_page = batch_page.items.is_empty()
+                        || items.len() as u64 + batch_page.items.len() as u64
+                            >= batch_page.total_count;
+                    items.extend(batch_page.items);
+                    if last_page {
+                        break;
+                    }
+                    page += 1;
+                    if items.len() > MAX_ALL_MATCH_CANDIDATES {
+                        return Err(ApplicationServiceError::InvalidRequest {
+                            reason: "too many matching scenes to check in one request".to_owned(),
+                        });
                     }
                 }
-                if let Ok(direct) =
-                    insar_download::plan_download_target(root, &DownloadLayout::Direct, file_name)
+                items
+            } else {
+                if selected_ids.len() > MAX_EXPLICIT_TASK_ITEMS {
+                    return Err(ApplicationServiceError::InvalidRequest {
+                        reason: "too many selected_ids to check in one request".to_owned(),
+                    });
+                }
+                let mut seen = HashSet::with_capacity(selected_ids.len());
+                let mut ids = Vec::with_capacity(selected_ids.len());
+                for raw in selected_ids {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed) {
+                        ids.push(trimmed.to_owned());
+                    }
+                }
+                if ids.is_empty() {
+                    return Err(ApplicationServiceError::InvalidRequest {
+                        reason: "batch precheck needs selected_ids or all_matching".to_owned(),
+                    });
+                }
+                match store
+                    .load_batch_candidate_items(batch_id, &ids)
+                    .map_err(ApplicationServiceError::from)?
                 {
-                    candidates.push(direct);
-                } else {
-                    candidates.push(root.join(file_name));
+                    Some(items) => items,
+                    None => return Ok(BatchPrecheckResolution::UnknownBatch),
                 }
-                if let Ok(subdir) = insar_download::plan_download_target(
-                    root,
-                    &DownloadLayout::Sentinel1Slc,
+            }
+        };
+        let mut entries = Vec::new();
+        for item in items {
+            let scene_id = item.item_id.trim().to_owned();
+            if scene_id.is_empty() {
+                continue;
+            }
+            // Every downloadable asset of the item (HLS bands, Burst
+            // files, Landsat bundles) is checked on its own; the scene
+            // is complete only when ALL of them are intact.
+            for (file_name, expected_bytes) in snapshot_assets(&item) {
+                if !is_single_normal_filename(&file_name) {
+                    return Err(ApplicationServiceError::InvalidRequest {
+                        reason: format!("invalid check file_name: {file_name}"),
+                    });
+                }
+                let (dataset, processing_level, subdir) = snapshot_layout_hints(&item);
+                entries.push(PrecheckEntry {
+                    scene_id: scene_id.clone(),
                     file_name,
-                ) {
-                    candidates.push(subdir);
+                    expected_bytes,
+                    target_relpath: None,
+                    dataset,
+                    processing_level,
+                    subdir,
+                });
+            }
+        }
+        Ok(BatchPrecheckResolution::Resolved(entries))
+    }
+
+    /// The first existing candidate file of one entry: physically under a
+    /// search root (relpath / Direct / Sentinel1Slc layout, plus the
+    /// canonical `<scene_id>.zip` style names for bare ids), else a Store
+    /// completed destination on disk.
+    fn find_existing_precheck_candidate(
+        &self,
+        entry: &PrecheckEntry,
+        canonical_roots: &[(PathBuf, PathBuf)],
+        completed_records: &[CompletedDownloadDestination],
+        store_title_by_canon_path: &BTreeMap<PathBuf, String>,
+    ) -> Option<(PathBuf, Option<String>)> {
+        let scene_id = entry.scene_id.as_str();
+        let file_name = entry.file_name.as_str();
+        for (root, canon_root) in canonical_roots {
+            let mut candidates = Vec::new();
+            if let Some(rel) = entry.target_relpath.as_ref() {
+                if rel.file_name() == Some(OsStr::new(file_name)) {
+                    candidates.push(root.join(rel));
+                } else {
+                    candidates.push(root.join(rel).join(file_name));
                 }
-                for candidate in candidates {
-                    if let Ok(canon) = fs::canonicalize(&candidate) {
-                        if canon.starts_with(canon_root) {
-                            if let Ok(meta) = fs::metadata(&canon) {
-                                if meta.is_file() && meta.len() > 0 {
-                                    let task_title = store_title_by_canon_path.get(&canon).cloned();
-                                    matched = Some(ExistingDownloadMatch {
-                                        scene_id: scene_id.to_owned(),
-                                        path: candidate.to_string_lossy().into_owned(),
-                                        size_bytes: meta.len(),
-                                        task_title,
-                                    });
-                                    break 'roots;
-                                }
+            }
+            if let Some(subdir) = entry.subdir.as_ref() {
+                candidates.push(root.join(subdir).join(file_name));
+            }
+            if let Ok(direct) =
+                insar_download::plan_download_target(root, &DownloadLayout::Direct, file_name)
+            {
+                candidates.push(direct);
+            } else {
+                candidates.push(root.join(file_name));
+            }
+            if let Ok(subdir) =
+                insar_download::plan_download_target(root, &DownloadLayout::Sentinel1Slc, file_name)
+            {
+                candidates.push(subdir);
+            }
+            if let Ok(orbit) = insar_download::plan_download_target(
+                root,
+                &DownloadLayout::SentinelOrbitAuxPoeorb,
+                file_name,
+            ) {
+                candidates.push(orbit);
+            }
+            // Structured "organize by product type" layout: the frozen
+            // dataset / processing level decide the subdirectory.
+            if let (Some(dataset), Some(level)) =
+                (entry.dataset.as_deref(), entry.processing_level.as_deref())
+            {
+                if let Ok(sar) =
+                    insar_download::plan_sar_catalog_target(root, dataset, level, file_name)
+                {
+                    candidates.push(sar);
+                }
+            }
+            // Robust fallback for callers that pass a bare scene_id
+            // without extension: match the canonical archive name — exact
+            // names only, so no cross-asset collisions.
+            if !has_probe_extension(file_name) {
+                for extension in [".zip", ".tif", ".h5", ".nc", ".eof", ".tar"] {
+                    let canonical = format!("{scene_id}{extension}");
+                    if canonical != file_name {
+                        candidates.push(root.join(canonical));
+                    }
+                }
+            }
+            for candidate in candidates {
+                if let Ok(canon) = fs::canonicalize(&candidate) {
+                    if canon.starts_with(canon_root) {
+                        if let Ok(meta) = fs::metadata(&canon) {
+                            if meta.is_file() {
+                                let task_title = store_title_by_canon_path.get(&canon).cloned();
+                                return Some((candidate, task_title));
                             }
                         }
                     }
                 }
             }
-
-            // 2. Fall back to Store history completed destinations on disk (e.g. saved in another folder).
-            if matched.is_none() {
-                for rec in &completed_records {
-                    let rec_name = rec.destination.file_name().and_then(|s| s.to_str());
-                    let id_match = rec.item_id == scene_id || rec_name == Some(file_name);
-                    if !id_match {
-                        continue;
-                    }
-                    if let Ok(meta) = fs::metadata(&rec.destination) {
-                        if meta.is_file() && meta.len() > 0 {
-                            matched = Some(ExistingDownloadMatch {
-                                scene_id: scene_id.to_owned(),
-                                path: rec.destination.to_string_lossy().into_owned(),
-                                size_bytes: meta.len(),
-                                task_title: rec.task_title.clone(),
-                            });
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if let Some(hit) = matched {
-                matches.push(hit);
-            }
         }
 
-        Ok(matches)
+        // Fall back to Store history completed destinations on disk
+        // (e.g. saved in another folder) — only when no explicit
+        // target_dir narrowed the scan. A probe-extension name must match
+        // the exact file name: a scene id must never satisfy a different
+        // asset of the same scene.
+        for rec in completed_records {
+            let rec_name = rec.destination.file_name().and_then(|s| s.to_str());
+            let id_match = if has_probe_extension(file_name) {
+                rec_name == Some(file_name)
+            } else {
+                rec.item_id == entry.scene_id || rec_name == Some(file_name)
+            };
+            if !id_match {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&rec.destination) {
+                if meta.is_file() {
+                    return Some((rec.destination.clone(), rec.task_title.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// The `.part` sibling of a missing target, when one proves the
+    /// download was never finalized. Returns the part path and its
+    /// final target (for the verified completed byte count).
+    fn precheck_part_sibling(
+        &self,
+        entry: &PrecheckEntry,
+        canonical_roots: &[(PathBuf, PathBuf)],
+    ) -> Option<(PathBuf, PathBuf)> {
+        for (root, _) in canonical_roots {
+            let mut destinations = Vec::new();
+            if let Some(rel) = entry.target_relpath.as_ref() {
+                destinations.push(root.join(rel));
+            }
+            if let Some(subdir) = entry.subdir.as_ref() {
+                destinations.push(root.join(subdir).join(&entry.file_name));
+            }
+            destinations.push(
+                insar_download::plan_download_target(
+                    root,
+                    &DownloadLayout::Direct,
+                    &entry.file_name,
+                )
+                .unwrap_or_else(|_| root.join(&entry.file_name)),
+            );
+            if let Ok(slc) = insar_download::plan_download_target(
+                root,
+                &DownloadLayout::Sentinel1Slc,
+                &entry.file_name,
+            ) {
+                destinations.push(slc);
+            }
+            if let Ok(orbit) = insar_download::plan_download_target(
+                root,
+                &DownloadLayout::SentinelOrbitAuxPoeorb,
+                &entry.file_name,
+            ) {
+                destinations.push(orbit);
+            }
+            if let (Some(dataset), Some(level)) =
+                (entry.dataset.as_deref(), entry.processing_level.as_deref())
+            {
+                if let Ok(sar) =
+                    insar_download::plan_sar_catalog_target(root, dataset, level, &entry.file_name)
+                {
+                    destinations.push(sar);
+                }
+            }
+            for destination in destinations {
+                let part = insar_download::part_path(&destination);
+                if fs::symlink_metadata(&part).is_ok() {
+                    return Some((part, destination));
+                }
+            }
+        }
+        None
     }
 
     /// A retry queues the task's failed and cancelled files again; with none
@@ -1287,11 +2403,11 @@ impl ApplicationService {
     /// of the store's internal invalid-snapshot code. An unknown task is left
     /// to the retry itself.
     fn refuse_retry_without_files(&self, task_id: &str, revision: u64) -> Result<(), TypedError> {
-        let store = self.store_handle().map_err(task_error)?;
+        let store = self.read_store_handle().map_err(task_error)?;
         let task = store
             .lock()
             .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
-            .load_task_record(task_id)
+            .load_compact_task(task_id)
             .map_err(|error| task_error(error.into()))?;
         let Some(task) = task else {
             return Ok(());
@@ -1326,28 +2442,37 @@ impl ApplicationService {
     /// An unknown task or an unmeasurable drive is left to the resume itself.
     /// Used by every resume entry: `update_download_task` (legacy command,
     /// unified action, Agent) and the NISAR subset resume and start commands.
+    #[cfg(test)]
     pub(crate) fn refuse_resume_on_low_disk(
         &self,
         task_id: &str,
         probe: &dyn FreeSpaceProbe,
     ) -> Result<(), ApplicationServiceError> {
-        match self.disk_low_resume_reason(task_id, probe)? {
+        self.refuse_resume_on_low_disk_mode(task_id, ResumeProbeMode::Direct(probe))
+    }
+
+    pub(crate) fn refuse_resume_on_low_disk_mode(
+        &self,
+        task_id: &str,
+        probe: ResumeProbeMode<'_>,
+    ) -> Result<(), ApplicationServiceError> {
+        match self.disk_low_resume_reason_mode(task_id, probe)? {
             Some(reason) => Err(ApplicationServiceError::DiskLow { reason }),
             None => Ok(()),
         }
     }
 
-    fn disk_low_resume_reason(
+    fn disk_low_resume_reason_mode(
         &self,
         task_id: &str,
-        probe: &dyn FreeSpaceProbe,
+        probe: ResumeProbeMode<'_>,
     ) -> Result<Option<TaskPauseReason>, ApplicationServiceError> {
         let (output_root, recorded) = {
-            let store = self.store_handle()?;
+            let store = self.read_store_handle()?;
             let store = store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-            let Some(task) = store.load_task_record(task_id)? else {
+            let Some(task) = store.load_compact_task(task_id)? else {
                 return Ok(None);
             };
             let output_root = task.snapshot.output_root;
@@ -1356,12 +2481,21 @@ impl ApplicationService {
                 .remove(task_id);
             (output_root, recorded)
         };
-        Ok(disk_low_resume_reason(
-            probe,
-            &DiskLowPolicy::default(),
-            &output_root,
-            recorded.as_ref(),
-        ))
+        Ok(match probe {
+            ResumeProbeMode::Direct(probe) => disk_low_resume_reason(
+                probe,
+                &DiskLowPolicy::default(),
+                &output_root,
+                recorded.as_ref(),
+            ),
+            ResumeProbeMode::Bounded { probe, timeout } => disk_low_resume_reason_bounded(
+                probe,
+                &DiskLowPolicy::default(),
+                &output_root,
+                recorded.as_ref(),
+                timeout,
+            ),
+        })
     }
 
     /// Admit an exact frozen selection without reading the mutable Workbench
@@ -1390,16 +2524,36 @@ impl ApplicationService {
         options: UnifiedCreateTaskOptions,
         preflight: &dyn TaskAdmissionPreflight,
     ) -> Result<TaskRef, TypedError> {
-        if batch_id.trim().is_empty()
-            || revision != 0
-            || item_ids.is_empty()
-            || item_ids.len() > 250
-            || item_ids.iter().any(|id| id.trim().is_empty())
-            || item_ids.iter().collect::<HashSet<_>>().len() != item_ids.len()
-            || options.output_root.as_os_str().is_empty()
-            || options.concurrency == 0
-        {
-            return Err(invalid("冻结批次、版本、产品或输出设置无效"));
+        if batch_id.trim().is_empty() {
+            return Err(invalid("冻结批次编号不能为空"));
+        }
+        if revision != 0 {
+            return Err(invalid("冻结批次版本已过期，请刷新检索结果后重试"));
+        }
+        if item_ids.is_empty() {
+            return Err(invalid("请至少选择 1 景影像后再创建下载任务"));
+        }
+        if item_ids.len() > MAX_EXPLICIT_TASK_ITEMS {
+            return Err(invalid(&format!(
+                "单次显式勾选数量（{} 景）超出上限（{} 景），请分批提交或使用「全选全部匹配结果」",
+                item_ids.len(),
+                MAX_EXPLICIT_TASK_ITEMS
+            )));
+        }
+        let mut seen_item_ids = HashSet::with_capacity(item_ids.len());
+        for id in &item_ids {
+            if id.trim().is_empty() {
+                return Err(invalid("所选影像中包含无效的产品编号，请重新选择"));
+            }
+            if !seen_item_ids.insert(id.as_str()) {
+                return Err(invalid("所选影像中存在重复项，请重新选择"));
+            }
+        }
+        if options.output_root.as_os_str().is_empty() {
+            return Err(invalid("请先选择有效的下载输出目录"));
+        }
+        if options.concurrency == 0 {
+            return Err(invalid("下载并发数必须大于 0"));
         }
         let store_handle = self.store_handle().map_err(task_error)?;
         // #22 B slice 2: the frozen batch header plus exactly the selected
@@ -1458,10 +2612,18 @@ impl ApplicationService {
         // scene/burst product; the verified workers download per-asset items,
         // so expand the selection through their reviewed asset authorities
         // before creating the task.
-        let burst_items =
+        let mut burst_items =
             crate::expand_unified_burst_selection(&selected_products.iter().collect::<Vec<_>>())
                 .map_err(task_error)?;
         let contains_burst = burst_items.is_some();
+        if options.reconstruct_safe {
+            if !contains_burst {
+                return Err(invalid("ESA .SAFE 重构仅适用于 Sentinel-1 SLC-BURST 产品"));
+            }
+            if let Some(items) = burst_items.as_mut() {
+                stamp_s1_reconstruct_safe_metadata(items, options.enforce_esd_min_bursts);
+            }
+        }
         // Apply a pending route change first: applied later, it would retire
         // the session the preflight or manifest fetch is about to establish.
         self.apply_pending_network_policy();
@@ -1539,7 +2701,7 @@ impl ApplicationService {
                 }
             }
         }
-        let task = self
+        let (task, reused_companion_exists) = self
             .with_business_runtime(|runtime| {
                 let mut store = runtime
                     .store
@@ -1553,26 +2715,19 @@ impl ApplicationService {
                     None => store.active_task_for_products(&batch_id, &item_ids)?,
                 };
                 if let Some(task) = existing {
-                    // Idempotent reuse (review finding 2): the first call
-                    // already created the companion or declined it. A reused
-                    // task never gains one, never errors on the orbit
-                    // options, and the ref names why no companion rides
-                    // along when none exists.
                     let companion_exists = store
                         .load_task(&format!("{}-orbit", task.snapshot.task_id))?
                         .is_some();
-                    let reuse_orbit_warning = if include_precise_orbit && !companion_exists {
-                        Some("已复用现有任务，精密轨道未附带".to_owned())
-                    } else {
-                        None
-                    };
-                    return Ok(TaskRef {
-                        task_id: task.snapshot.task_id,
-                        revision: task.runtime.revision,
-                        status: task.runtime.status,
-                        created: false,
-                        warning: join_warnings(warning, reuse_orbit_warning),
-                    });
+                    return Ok((
+                        TaskRef {
+                            task_id: task.snapshot.task_id,
+                            revision: task.runtime.revision,
+                            status: task.runtime.status,
+                            created: false,
+                            warning,
+                        },
+                        companion_exists,
+                    ));
                 }
                 let mut request = StoreCreateTaskRequest {
                     task_id: format!("task-unified-{}", Uuid::new_v4()),
@@ -1624,23 +2779,56 @@ impl ApplicationService {
                         .create_task_from_loading_admission(&batch_id, admission, &request, None)?,
                     (None, None) => store.create_task(&request)?,
                 };
+                if options.reacquire_requested {
+                    seed_reacquire_requested(
+                        &mut store,
+                        &task.snapshot.task_id,
+                        &request.selected_item_ids,
+                    )?;
+                }
                 drop(store);
                 runtime
                     .scheduler
                     .as_ref()
                     .ok_or(ApplicationServiceError::BusinessRuntimeUnavailable)?
                     .wake();
-                Ok(TaskRef {
-                    task_id: task.snapshot.task_id.clone(),
-                    status: task.runtime.status,
-                    revision: task.runtime.revision,
-                    created: true,
-                    warning,
-                })
+                Ok((
+                    TaskRef {
+                        task_id: task.snapshot.task_id.clone(),
+                        status: task.runtime.status,
+                        revision: task.runtime.revision,
+                        created: true,
+                        warning,
+                    },
+                    false,
+                ))
             })
             .map_err(task_error)?;
         if !task.created {
-            return Ok(task);
+            let reuse_orbit_warning = if include_precise_orbit && !reused_companion_exists {
+                if options.include_precise_orbit == Some(true) && supported_count > 0 {
+                    match self.create_companion_orbit_task_with_policy(&task.task_id, true) {
+                        Ok(outcome) => (outcome.skipped_unsupported > 0).then(|| {
+                            format!("{} 景暂无法附带精密轨道", outcome.skipped_unsupported)
+                        }),
+                        Err(error) => {
+                            eprintln!(
+                                "[unified_tasks] companion orbit attach on reuse skipped: code={}",
+                                error.code()
+                            );
+                            Some(companion_orbit_attach_warning(&error, true))
+                        }
+                    }
+                } else {
+                    Some("已复用现有任务，精密轨道未附带".to_owned())
+                }
+            } else {
+                None
+            };
+            return Ok(TaskRef {
+                warning: join_warnings(task.warning, reuse_orbit_warning),
+                ..task
+            });
         }
         // Orbit scheduled-fetch S4 (review finding 3): the companion builder
         // is the single source of truth. On the unified path it always skips
@@ -1669,14 +2857,10 @@ impl ApplicationService {
                             "[unified_tasks] companion orbit creation skipped: code={}",
                             error.code()
                         );
-                        if options.include_precise_orbit == Some(true) {
-                            Some(
-                                "精密轨道下载能力当前不可用，请稍后重试，或在选项中关闭精密轨道"
-                                    .to_owned(),
-                            )
-                        } else {
-                            Some("精密轨道暂不可用，本次未附带".to_owned())
-                        }
+                        Some(companion_orbit_attach_warning(
+                            &error,
+                            options.include_precise_orbit == Some(true),
+                        ))
                     }
                 };
             return Ok(TaskRef {
@@ -1749,6 +2933,34 @@ impl ApplicationService {
         let options = request.options;
         let batch_id = evaluation.preview.batch_id.clone();
 
+        // Every matched item was excluded by the skip policy (e.g. all
+        // files already intact in the target dir): nothing to download.
+        // Return a clean no-op outcome instead of an error so the UI
+        // never shows a red "selection invalid" failure for the
+        // all-intact next-day scenario (Blocker-1).
+        if evaluation.admissible_items.is_empty() && evaluation.skipped_active_items.is_empty() {
+            return Ok(BatchAllMatchTaskOutcome {
+                task: TaskRef {
+                    task_id: format!("noop-all-match:{batch_id}"),
+                    revision: evaluation.preview.revision,
+                    status: TaskLifecycleStatus::Completed,
+                    created: false,
+                    warning: Some(
+                        "所选影像已全部存在于目标目录，已按「跳过已有文件」策略略过，未创建下载任务"
+                            .to_owned(),
+                    ),
+                },
+                batch_id,
+                revision: evaluation.preview.revision,
+                membership_digest: evaluation.preview.membership_digest,
+                matched_count: evaluation.preview.matched_count,
+                created_count: 0,
+                pending_count: 0,
+                skipped_count: evaluation.preview.matched_count,
+                rejected_count: evaluation.preview.rejected_count,
+            });
+        }
+
         // Case 1: Every downloadable matched item is already covered by at least
         // one active task (`admissible_count == 0` and `skipped_active_count > 0`).
         if evaluation.admissible_items.is_empty() {
@@ -1757,11 +2969,19 @@ impl ApplicationService {
                 .iter()
                 .map(|item| item.item_id.clone())
                 .collect();
-            let burst_items = crate::expand_unified_burst_selection(
+            let mut burst_items = crate::expand_unified_burst_selection(
                 &evaluation.skipped_active_items.iter().collect::<Vec<_>>(),
             )
             .map_err(task_error)?;
             let contains_burst = burst_items.is_some();
+            if options.reconstruct_safe {
+                if !contains_burst {
+                    return Err(invalid("ESA .SAFE 重构仅适用于 Sentinel-1 SLC-BURST 产品"));
+                }
+                if let Some(items) = burst_items.as_mut() {
+                    stamp_s1_reconstruct_safe_metadata(items, options.enforce_esd_min_bursts);
+                }
+            }
             self.apply_pending_network_policy();
             let explicit_items = match burst_items {
                 Some(items) => Some(items),
@@ -1778,7 +2998,8 @@ impl ApplicationService {
                     contains_burst,
                 )
             });
-            let task = self
+            let supported_count = companion_orbit_supported_count(&evaluation.skipped_active_items);
+            let (task, companion_exists) = self
                 .with_business_runtime(|runtime| {
                     let store = runtime
                         .store
@@ -1798,20 +3019,42 @@ impl ApplicationService {
                     let companion_exists = store
                         .load_task(&format!("{}-orbit", task.snapshot.task_id))?
                         .is_some();
-                    let reuse_orbit_warning = if include_precise_orbit && !companion_exists {
-                        Some("已复用现有任务，精密轨道未附带".to_owned())
-                    } else {
-                        None
-                    };
-                    Ok(TaskRef {
-                        task_id: task.snapshot.task_id,
-                        revision: task.runtime.revision,
-                        status: task.runtime.status,
-                        created: false,
-                        warning: reuse_orbit_warning,
-                    })
+                    Ok((
+                        TaskRef {
+                            task_id: task.snapshot.task_id,
+                            revision: task.runtime.revision,
+                            status: task.runtime.status,
+                            created: false,
+                            warning: None,
+                        },
+                        companion_exists,
+                    ))
                 })
                 .map_err(task_error)?;
+            let reuse_orbit_warning = if include_precise_orbit && !companion_exists {
+                if options.include_precise_orbit == Some(true) && supported_count > 0 {
+                    match self.create_companion_orbit_task_with_policy(&task.task_id, true) {
+                        Ok(outcome) => (outcome.skipped_unsupported > 0).then(|| {
+                            format!("{} 景暂无法附带精密轨道", outcome.skipped_unsupported)
+                        }),
+                        Err(error) => {
+                            eprintln!(
+                                "[unified_tasks] companion orbit attach on all-match reuse skipped: code={}",
+                                error.code()
+                            );
+                            Some(companion_orbit_attach_warning(&error, true))
+                        }
+                    }
+                } else {
+                    Some("已复用现有任务，精密轨道未附带".to_owned())
+                }
+            } else {
+                None
+            };
+            let task = TaskRef {
+                warning: reuse_orbit_warning,
+                ..task
+            };
             return Ok(BatchAllMatchTaskOutcome {
                 task,
                 batch_id,
@@ -1831,11 +3074,19 @@ impl ApplicationService {
             .iter()
             .map(|item| item.item_id.clone())
             .collect();
-        let burst_items = crate::expand_unified_burst_selection(
+        let mut burst_items = crate::expand_unified_burst_selection(
             &evaluation.admissible_items.iter().collect::<Vec<_>>(),
         )
         .map_err(task_error)?;
         let contains_burst = burst_items.is_some();
+        if options.reconstruct_safe {
+            if !contains_burst {
+                return Err(invalid("ESA .SAFE 重构仅适用于 Sentinel-1 SLC-BURST 产品"));
+            }
+            if let Some(items) = burst_items.as_mut() {
+                stamp_s1_reconstruct_safe_metadata(items, options.enforce_esd_min_bursts);
+            }
+        }
         self.apply_pending_network_policy();
         let explicit_items = match burst_items {
             Some(items) => Some(items),
@@ -1924,6 +3175,13 @@ impl ApplicationService {
                 } else {
                     store.create_task(&create_request)?
                 };
+                if options.reacquire_requested {
+                    seed_reacquire_requested(
+                        &mut store,
+                        &task.snapshot.task_id,
+                        &create_request.selected_item_ids,
+                    )?;
+                }
                 drop(store);
                 runtime
                     .scheduler
@@ -1974,14 +3232,10 @@ impl ApplicationService {
                             "[unified_tasks] companion orbit creation skipped: code={}",
                             error.code()
                         );
-                        if options.include_precise_orbit == Some(true) {
-                            Some(
-                                "精密轨道下载能力当前不可用，请稍后重试，或在选项中关闭精密轨道"
-                                    .to_owned(),
-                            )
-                        } else {
-                            Some("精密轨道暂不可用，本次未附带".to_owned())
-                        }
+                        Some(companion_orbit_attach_warning(
+                            &error,
+                            options.include_precise_orbit == Some(true),
+                        ))
                     }
                 };
             TaskRef {
@@ -2023,7 +3277,7 @@ impl ApplicationService {
         }
         let canonical_predicate = normalize_selection_predicate(predicate)?;
         if exclusions.len() > MAX_ALL_MATCH_EXCLUSIONS {
-            return Err(invalid("全选排除项超出 250 景上限"));
+            return Err(invalid("全选排除项超出 10000 景上限"));
         }
         let mut exclusion_set = BTreeSet::new();
         for id in exclusions {
@@ -2113,42 +3367,66 @@ impl ApplicationService {
             }
         }
 
-        let mut matched_ids = Vec::new();
-        let mut admissible_items = Vec::new();
-        let mut skipped_active_items = Vec::new();
-        let mut rejected_ids = Vec::new();
+        // Classify every predicate-matched item BEFORE exclusions: the
+        // membership digest freezes the batch + predicate selection, while
+        // exclusions are a per-request skip policy (intact files the
+        // precheck verified, or items the user removed). Growing the
+        // exclusion set after the preview must therefore never read as
+        // "the selection changed" (Blocker-1).
+        let mut batch_matched_ids = Vec::new();
+        let mut batch_admissible_items = Vec::new();
+        let mut batch_skipped_active_items = Vec::new();
+        let mut batch_rejected_ids = Vec::new();
         let mut orbit_directions = BTreeSet::new();
 
         for item in items {
-            if exclusion_set.contains(item.item_id.as_str()) {
-                continue;
-            }
             if !matches_selection_predicate(&item, &canonical_predicate) {
                 continue;
             }
-            matched_ids.push(item.item_id.clone());
+            batch_matched_ids.push(item.item_id.clone());
             if let Some(dir) = extract_item_orbit_direction(&item) {
                 orbit_directions.insert(dir);
             }
             if !is_candidate_downloadable(&item) {
-                rejected_ids.push(item.item_id);
+                batch_rejected_ids.push(item.item_id.clone());
             } else if active_covered.contains(item.item_id.as_str()) {
-                skipped_active_items.push(item);
+                batch_skipped_active_items.push(item);
             } else {
-                admissible_items.push(item);
+                batch_admissible_items.push(item);
             }
         }
+
+        // The request's exclusions only narrow the final selection.
+        let matched_ids: Vec<String> = batch_matched_ids
+            .iter()
+            .filter(|id| !exclusion_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let admissible_items: Vec<SnapshotItem> = batch_admissible_items
+            .iter()
+            .filter(|item| !exclusion_set.contains(item.item_id.as_str()))
+            .cloned()
+            .collect();
+        let skipped_active_items: Vec<SnapshotItem> = batch_skipped_active_items
+            .iter()
+            .filter(|item| !exclusion_set.contains(item.item_id.as_str()))
+            .cloned()
+            .collect();
 
         let matched_count = matched_ids.len();
         let admissible_count = admissible_items.len();
         let skipped_active_count = skipped_active_items.len();
-        let rejected_count = rejected_ids.len();
-        debug_assert_eq!(
-            admissible_count + skipped_active_count + rejected_count,
-            matched_count
-        );
+        let rejected_count = batch_rejected_ids.len();
 
-        if matched_count == 0 || (admissible_count == 0 && skipped_active_count == 0) {
+        // Nothing to download only when the batch matched nothing at all,
+        // or matched nothing downloadable AND the user excluded nothing:
+        // exclusions legitimately removing the whole selection is the
+        // "all intact files skipped" outcome, not an error.
+        if batch_matched_ids.is_empty()
+            || (batch_admissible_items.is_empty()
+                && batch_skipped_active_items.is_empty()
+                && exclusions.is_empty())
+        {
             return Err(TypedError {
                 code: "V3_TASK_SELECTION_INVALID".to_owned(),
                 message_zh: "没有符合条件的可下载产品".to_owned(),
@@ -2158,10 +3436,10 @@ impl ApplicationService {
             });
         }
 
-        let size_reference_items = if !admissible_items.is_empty() {
-            &admissible_items
+        let size_reference_items = if !batch_admissible_items.is_empty() {
+            &batch_admissible_items
         } else {
-            &skipped_active_items
+            &batch_skipped_active_items
         };
         let mut known_bytes = 0_u64;
         let mut unknown_size_count = 0_usize;
@@ -2176,24 +3454,21 @@ impl ApplicationService {
             }
         }
 
-        let admissible_ids: Vec<&str> = admissible_items
-            .iter()
-            .map(|item| item.item_id.as_str())
-            .collect();
-        let skipped_active_ids: Vec<&str> = skipped_active_items
-            .iter()
-            .map(|item| item.item_id.as_str())
-            .collect();
         let digest_payload = serde_json::json!({
             "batch_id": batch_id,
             "revision": revision,
             "predicate_version": predicate_version,
             "predicate": &canonical_predicate,
-            "exclusions": &exclusion_set,
-            "matched_ids": &matched_ids,
-            "admissible_ids": &admissible_ids,
-            "skipped_active_ids": &skipped_active_ids,
-            "rejected_ids": &rejected_ids,
+            "matched_ids": &batch_matched_ids,
+            "admissible_ids": &batch_admissible_items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            "skipped_active_ids": &batch_skipped_active_items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            "rejected_ids": &batch_rejected_ids,
         });
         let digest_bytes =
             Sha256::digest(serde_json::to_vec(&digest_payload).expect("canonical JSON serializes"));
@@ -2453,6 +3728,64 @@ fn extract_item_orbit_direction(item: &SnapshotItem) -> Option<String> {
     }
 }
 
+/// Derives the canonical Sentinel-1 Burst scene identifier from frozen metadata
+/// without mutating `item.display_name` (which execution policy pins to the
+/// on-disk asset basename such as `3.tiff` / `3.xml`).
+pub(crate) fn canonical_burst_scene_name(item: &SnapshotItem) -> Option<&str> {
+    let is_burst = item
+        .metadata
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|dataset| dataset.eq_ignore_ascii_case("SLC-BURST"))
+        || item
+            .metadata
+            .get("product_family")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|family| family.eq_ignore_ascii_case("BURST"));
+    if !is_burst {
+        return None;
+    }
+    let is_bare_asset = |value: &str| {
+        let lower = value.to_ascii_lowercase();
+        let Some((stem, _ext)) = lower.rsplit_once('.') else {
+            return false;
+        };
+        (lower.ends_with(".tiff") || lower.ends_with(".tif") || lower.ends_with(".xml"))
+            && !stem.is_empty()
+            && stem.len() <= 16
+            && stem
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+    for key in ["product_id", "scene_id"] {
+        if let Some(value) = item
+            .metadata
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !is_bare_asset(value))
+        {
+            return Some(value);
+        }
+    }
+    if let Some(source_id) = item
+        .metadata
+        .get("source_item_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .and_then(|value| value.strip_prefix("ASF::SLC-BURST::"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !is_bare_asset(value))
+    {
+        return Some(source_id);
+    }
+    item.metadata
+        .get("provider_product_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !is_bare_asset(value))
+}
+
 fn matches_selection_predicate(item: &SnapshotItem, predicate: &BatchSelectionPredicate) -> bool {
     if let Some(expected_dir) = predicate.orbit_direction.as_deref() {
         if extract_item_orbit_direction(item).as_deref() != Some(expected_dir) {
@@ -2509,7 +3842,9 @@ fn matches_selection_predicate(item: &SnapshotItem, predicate: &BatchSelectionPr
         let q = query.to_ascii_lowercase();
         let in_id = item.item_id.to_ascii_lowercase().contains(&q);
         let in_name = item.display_name.to_ascii_lowercase().contains(&q);
-        if !in_id && !in_name {
+        let in_burst = canonical_burst_scene_name(item)
+            .is_some_and(|name| name.to_ascii_lowercase().contains(&q));
+        if !in_id && !in_name && !in_burst {
             return false;
         }
     }
@@ -2661,6 +3996,20 @@ mod archive_tests {
                 archive_failed_candidates([("task".to_owned(), 1)], |_| Err(error.take().unwrap()));
             assert_eq!(result.is_ok(), should_succeed);
         }
+    }
+
+    #[test]
+    fn task_error_preserves_specific_earthdata_credential_reason() {
+        let error = task_error(ApplicationServiceError::AccountLoginRequired {
+            provider: "Earthdata",
+        });
+        assert_eq!(error.code, "EARTHDATA_ACCOUNT_LOGIN_REQUIRED");
+        assert_eq!(
+            error.message_zh,
+            "未配置 NASA Earthdata 账号凭据，请先在设置中登录或配置 Earthdata 账号后再重试"
+        );
+        assert_eq!(error.needs_account, Some(insar_core::AccountId::Earthdata));
+        assert!(!error.retryable);
     }
 
     #[test]
@@ -3012,8 +4361,11 @@ mod all_match_tests {
         );
         assert_eq!(preview.orbit_directions, vec!["ascending".to_owned()]);
         // In 5..310 (305 items), multiples of 10 are 10, 20, ..., 300 -> 30 items have None size; 275 items have 1_000_000 bytes.
+        // known_bytes now sums the FULL matched selection (before exclusions),
+        // so the excluded product-4 (index 4, no size) does not shift it, while
+        // the two skipped-active items do count.
         assert_eq!(preview.unknown_size_count, 30);
-        assert_eq!(preview.known_bytes, 275 * 1_000_000);
+        assert_eq!(preview.known_bytes, 276 * 1_000_000);
 
         let outcome = app
             .create_all_match_task_with_preflight(
@@ -3025,6 +4377,9 @@ mod all_match_tests {
                     exclusions,
                     expected_membership_digest: preview.membership_digest.clone(),
                     options: UnifiedCreateTaskOptions {
+                        reacquire_requested: false,
+                        reconstruct_safe: false,
+                        enforce_esd_min_bursts: false,
                         output_root: root.join("downloads"),
                         layout: DownloadLayout::Direct,
                         concurrency: 2,
@@ -3163,6 +4518,9 @@ mod all_match_tests {
                     exclusions: Vec::new(),
                     expected_membership_digest: "stale-digest".to_owned(),
                     options: UnifiedCreateTaskOptions {
+                        reacquire_requested: false,
+                        reconstruct_safe: false,
+                        enforce_esd_min_bursts: false,
                         output_root: root.join("downloads"),
                         layout: DownloadLayout::Direct,
                         concurrency: 2,
@@ -3271,6 +4629,9 @@ mod all_match_tests {
                     exclusions: Vec::new(),
                     expected_membership_digest: preview.membership_digest,
                     options: UnifiedCreateTaskOptions {
+                        reacquire_requested: false,
+                        reconstruct_safe: false,
+                        enforce_esd_min_bursts: false,
                         output_root: root.join("downloads"),
                         layout: DownloadLayout::Direct,
                         concurrency: 2,
@@ -3295,5 +4656,1137 @@ mod all_match_tests {
 
         let _ = app.shutdown();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonical_burst_scene_name_derives_id_instead_of_bare_asset_basename() {
+        let canonical = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_ABCD-BURST";
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            "dataset".to_owned(),
+            serde_json::Value::String("SLC-BURST".to_owned()),
+        );
+        metadata.insert(
+            "product_family".to_owned(),
+            serde_json::Value::String("BURST".to_owned()),
+        );
+        metadata.insert(
+            "product_id".to_owned(),
+            serde_json::Value::String(canonical.to_owned()),
+        );
+        metadata.insert(
+            "scene_id".to_owned(),
+            serde_json::Value::String(canonical.to_owned()),
+        );
+        metadata.insert(
+            "source_item_id".to_owned(),
+            serde_json::Value::String(format!("ASF::SLC-BURST::{canonical}")),
+        );
+        metadata.insert(
+            "provider_product_id".to_owned(),
+            serde_json::Value::String("G1234567890-ASF".to_owned()),
+        );
+        let item = SnapshotItem {
+            item_id: "stable-asset-key-tiff".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: "3.tiff".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata,
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        assert_eq!(canonical_burst_scene_name(&item), Some(canonical));
+
+        let predicate = BatchSelectionPredicate {
+            text_query: Some("IW3_VV_ABCD-BURST".to_owned()),
+            ..BatchSelectionPredicate::default()
+        };
+        assert!(matches_selection_predicate(&item, &predicate));
+
+        // Legacy fallback without product_id/scene_id derives from ASF::SLC-BURST:: prefix
+        let mut legacy = item.clone();
+        legacy.metadata.remove("product_id");
+        legacy.metadata.remove("scene_id");
+        assert_eq!(canonical_burst_scene_name(&legacy), Some(canonical));
+
+        // Non-burst items return None
+        let mut non_burst = item;
+        non_burst.metadata.insert(
+            "dataset".to_owned(),
+            serde_json::Value::String("SLC".to_owned()),
+        );
+        non_burst.metadata.remove("product_family");
+        assert_eq!(canonical_burst_scene_name(&non_burst), None);
+    }
+
+    fn burst_asset_fixture(
+        parent_scene: &str,
+        file: &str,
+        media_type: &str,
+        size_bytes: Option<i64>,
+    ) -> insar_core::ProviderAsset {
+        let parent_key = format!("ASF::SLC-BURST::{parent_scene}");
+        let asset_key = format!("{parent_scene}:{file}");
+        insar_core::ProviderAsset {
+            stable_asset_key: Some(insar_core::stable_asset_key(&parent_key, &asset_key).unwrap()),
+            asset_key: Some(asset_key),
+            access_descriptor: None,
+            role: if file.ends_with(".tiff") {
+                insar_core::AssetRole::Primary
+            } else {
+                insar_core::AssetRole::Metadata
+            },
+            native_roles: vec!["USE SERVICE API".to_owned()],
+            url: Some(format!(
+                "https://sentinel1-burst.asf.alaska.edu/{parent_scene}/{file}"
+            )),
+            file_name: Some(file.to_owned()),
+            media_type: Some(media_type.to_owned()),
+            size_bytes,
+        }
+    }
+
+    fn burst_parent_fixture(index: usize) -> SnapshotItem {
+        let scene =
+            format!("S1A_IW_SLC__1SDV_20240312T000000_20240312T000027_052931_066A01_{index:04X}");
+        let assets = vec![
+            burst_asset_fixture(&scene, "measurement.tiff", "image/tiff", Some(1_024)),
+            burst_asset_fixture(&scene, "metadata.xml", "application/xml", None),
+        ];
+        SnapshotItem {
+            item_id: format!("ASF::SLC-BURST::{scene}"),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: scene.clone(),
+            acquisition_datetime: Some("2024-03-12T00:00:00Z".to_owned()),
+            footprint_geojson: None,
+            metadata: Map::from_iter([
+                (
+                    "provider".to_owned(),
+                    Value::String("asf.catalog".to_owned()),
+                ),
+                ("dataset".to_owned(), Value::String("SLC-BURST".to_owned())),
+                (
+                    "product_family".to_owned(),
+                    Value::String("BURST".to_owned()),
+                ),
+                ("scene_id".to_owned(), Value::String(scene)),
+                ("assets".to_owned(), serde_json::to_value(&assets).unwrap()),
+            ]),
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }
+    }
+
+    #[test]
+    fn explicit_selection_admits_552_slc_burst_products_and_expands_1104_assets() {
+        let root = std::env::temp_dir().join(format!("explicit-burst-552-{}", Uuid::new_v4()));
+        let output_root = root.join("浏览器下载");
+        fs::create_dir_all(&output_root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        let parents: Vec<SnapshotItem> = (0..552).map(burst_parent_fixture).collect();
+        let item_ids: Vec<String> = parents.iter().map(|item| item.item_id.clone()).collect();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-burst-552".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-19T00:00:00Z".to_owned(),
+                    aoi_name: "Test AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: parents,
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-burst-552".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 250,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let task_ref = app
+            .create_task_with_preflight(
+                "batch-burst-552".to_owned(),
+                0,
+                item_ids.clone(),
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
+                    output_root: output_root.clone(),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .expect("552 SLC-BURST explicit selection must succeed");
+
+        assert!(task_ref.created);
+        app.with_business_runtime(|runtime| {
+            let store = runtime.store.lock().unwrap();
+            let created = store.load_task(&task_ref.task_id)?.unwrap();
+            assert_eq!(created.runtime.selected_item_ids.len(), 1_104);
+            assert_eq!(created.snapshot.candidates.len(), 1_104);
+            assert_eq!(created.snapshot.output_root, output_root);
+            Ok(())
+        })
+        .unwrap();
+
+        // Precheck must also accept >500 explicit scenes without failing.
+        let check_items: Vec<ExistingDownloadCheckItem> = item_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| ExistingDownloadCheckItem {
+                scene_id: id.clone(),
+                file_name: format!("burst_{idx:04}.tiff"),
+                expected_bytes: Some(1_024),
+                target_relpath: None,
+            })
+            .collect();
+        let precheck = app
+            .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+                scenes: check_items,
+                target_dir: Some(output_root.to_string_lossy().into_owned()),
+                search_batch_id: Some("batch-burst-552".to_owned()),
+                selected_ids: item_ids,
+                all_matching: false,
+            })
+            .expect("precheck must accept 552 explicit scenes");
+        assert!(precheck.existing_scenes.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_task_validation_returns_specific_chinese_error_messages() {
+        let root = std::env::temp_dir().join(format!("explicit-val-msgs-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+        let opts = |output_root: PathBuf, concurrency: u64| UnifiedCreateTaskOptions {
+            reacquire_requested: false,
+            reconstruct_safe: false,
+            enforce_esd_min_bursts: false,
+            output_root,
+            layout: DownloadLayout::Direct,
+            concurrency,
+            include_precise_orbit: Some(false),
+        };
+
+        let err_empty_batch = app
+            .create_task_with_preflight(
+                "   ".to_owned(),
+                0,
+                vec!["p-1".to_owned()],
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_empty_batch.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(err_empty_batch.message_zh, "冻结批次编号不能为空");
+
+        let err_rev = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                1,
+                vec!["p-1".to_owned()],
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_rev.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_rev.message_zh,
+            "冻结批次版本已过期，请刷新检索结果后重试"
+        );
+
+        let err_empty_items = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                Vec::new(),
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_empty_items.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_empty_items.message_zh,
+            "请至少选择 1 景影像后再创建下载任务"
+        );
+
+        let over_cap: Vec<String> = (0..=MAX_EXPLICIT_TASK_ITEMS)
+            .map(|i| format!("p-{i}"))
+            .collect();
+        let err_over_cap = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                over_cap,
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_over_cap.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_over_cap.message_zh,
+            format!(
+                "单次显式勾选数量（{} 景）超出上限（{} 景），请分批提交或使用「全选全部匹配结果」",
+                MAX_EXPLICIT_TASK_ITEMS + 1,
+                MAX_EXPLICIT_TASK_ITEMS
+            )
+        );
+
+        let err_blank_id = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                vec!["p-1".to_owned(), "  ".to_owned()],
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_blank_id.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_blank_id.message_zh,
+            "所选影像中包含无效的产品编号，请重新选择"
+        );
+
+        let err_dup = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                vec!["p-1".to_owned(), "p-1".to_owned()],
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_dup.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(err_dup.message_zh, "所选影像中存在重复项，请重新选择");
+
+        let err_output = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                vec!["p-1".to_owned()],
+                opts(PathBuf::new(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_output.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(err_output.message_zh, "请先选择有效的下载输出目录");
+
+        let err_concurrency = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                vec!["p-1".to_owned()],
+                opts(root.clone(), 0),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_concurrency.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(err_concurrency.message_zh, "下载并发数必须大于 0");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn precheck_bounds_and_deduplicates_selected_ids_before_lookup() {
+        let root = std::env::temp_dir().join(format!("precheck-dedupe-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        let parents: Vec<SnapshotItem> = (0..3).map(burst_parent_fixture).collect();
+        let id0 = parents[0].item_id.clone();
+        let id1 = parents[1].item_id.clone();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-precheck-dedupe".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-19T00:00:00Z".to_owned(),
+                    aoi_name: "Test AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: parents,
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-precheck-dedupe".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 250,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Raw selected_ids above MAX_EXPLICIT_TASK_ITEMS must be rejected even when all entries duplicate one ID.
+        let over_cap_dupes = vec![id0.clone(); MAX_EXPLICIT_TASK_ITEMS + 1];
+        let err = app
+            .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+                scenes: Vec::new(),
+                target_dir: Some(root.to_string_lossy().into_owned()),
+                search_batch_id: Some("batch-precheck-dedupe".to_owned()),
+                selected_ids: over_cap_dupes,
+                all_matching: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+        // create_task_with_preflight must also reject MAX_EXPLICIT_TASK_ITEMS + 1 repeated IDs before lookup.
+        let err_create = app
+            .create_task_with_preflight(
+                "batch-precheck-dedupe".to_owned(),
+                0,
+                vec![id0.clone(); MAX_EXPLICIT_TASK_ITEMS + 1],
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
+                    output_root: root.clone(),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_create.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_create.message_zh,
+            format!(
+                "单次显式勾选数量（{} 景）超出上限（{} 景），请分批提交或使用「全选全部匹配结果」",
+                MAX_EXPLICIT_TASK_ITEMS + 1,
+                MAX_EXPLICIT_TASK_ITEMS
+            )
+        );
+
+        // Exactly MAX_EXPLICIT_TASK_ITEMS duplicates of id0 + id1 must resolve cleanly once per scene.
+        let mut exact_cap_dupes = vec![id0.clone(); MAX_EXPLICIT_TASK_ITEMS - 2];
+        exact_cap_dupes.push(format!("  {id1}  "));
+        exact_cap_dupes.push("   ".to_owned());
+        assert_eq!(exact_cap_dupes.len(), MAX_EXPLICIT_TASK_ITEMS);
+
+        let entries = app
+            .resolve_batch_precheck_entries("batch-precheck-dedupe", &exact_cap_dupes, false)
+            .unwrap()
+            .into_resolved();
+        let unique_scene_ids: BTreeSet<&str> = entries
+            .iter()
+            .map(|entry| entry.scene_id.as_str())
+            .collect();
+        assert_eq!(
+            unique_scene_ids,
+            BTreeSet::from([id0.as_str(), id1.as_str()])
+        );
+        // 2 burst parents x 2 assets (measurement.tiff + metadata.xml) = 4 entries total, never multiplied.
+        assert_eq!(entries.len(), 4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_selection_10000_burst_parents_expands_20000_assets_linearly() {
+        let root = std::env::temp_dir().join(format!("explicit-burst-10k-{}", Uuid::new_v4()));
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        let parents: Vec<SnapshotItem> = (0..MAX_EXPLICIT_TASK_ITEMS)
+            .map(burst_parent_fixture)
+            .collect();
+        let item_ids: Vec<String> = parents.iter().map(|item| item.item_id.clone()).collect();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-burst-10k".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-19T00:00:00Z".to_owned(),
+                    aoi_name: "Scale AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: parents,
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-burst-10k".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 250,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let task_ref = app
+            .create_task_with_preflight(
+                "batch-burst-10k".to_owned(),
+                0,
+                item_ids,
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
+                    output_root,
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .expect("10,000 SLC-BURST explicit selection must succeed");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "10,000 SLC-BURST -> 20,000 assets create_task_with_preflight elapsed: {:.3}s",
+            elapsed.as_secs_f64()
+        );
+        assert!(task_ref.created);
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "10,000-item explicit task admission should stay linear (took {:.3}s)",
+            elapsed.as_secs_f64()
+        );
+
+        app.with_business_runtime(|runtime| {
+            let store = runtime.store.lock().unwrap();
+            let created = store.load_task(&task_ref.task_id)?.unwrap();
+            assert_eq!(created.runtime.selected_item_ids.len(), 20_000);
+            assert_eq!(created.snapshot.candidates.len(), 20_000);
+            Ok(())
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wal_reader_decouples_concurrent_reads_from_held_writer_and_shutdown_releases_handles() {
+        let root = std::env::temp_dir().join(format!("wal-reader-concurrency-{}", Uuid::new_v4()));
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let db_path = root.join("tasks.sqlite3");
+        let app = Arc::new(test_service(&db_path));
+
+        let parent = burst_parent_fixture(0);
+        let parent_id = parent.item_id.clone();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-wal-concurrency".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-21T00:00:00Z".to_owned(),
+                    aoi_name: "WAL Concurrency AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![parent],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-wal-concurrency".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let task_ref = app
+            .create_task_with_preflight(
+                "batch-wal-concurrency".to_owned(),
+                0,
+                vec![parent_id],
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
+                    output_root: output_root.clone(),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .expect("task creation succeeds");
+
+        let reader_pool_count = app
+            .with_business_runtime(|runtime| Ok(runtime.read_stores.len()))
+            .unwrap();
+        assert!(
+            reader_pool_count >= 1,
+            "on-disk WAL store must provision dedicated WAL read-only handles"
+        );
+
+        // Hold `runtime.store.lock()` on a background thread to simulate an active
+        // download worker batch commit holding the writer mutex.
+        let writer_store = app.store_handle().unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let writer_thread = std::thread::spawn(move || {
+            let _writer_guard = writer_store.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer thread acquired store mutex");
+
+        // Run `resolve_task_output_directory` and `task_overview` concurrently while
+        // the writer mutex remains locked; both must finish promptly via WAL readers.
+        let (read_done_tx, read_done_rx) = std::sync::mpsc::sync_channel(1);
+        let app_for_readers = Arc::clone(&app);
+        let task_id_for_readers = task_ref.task_id.clone();
+        let expected_rev = task_ref.revision;
+        let reader_thread = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let app_dir = Arc::clone(&app_for_readers);
+            let tid_dir = task_id_for_readers.clone();
+            let dir_handle = std::thread::spawn(move || {
+                app_dir
+                    .resolve_task_output_directory(&insar_store::StoreTaskOutputDirectoryRequest {
+                        task_id: tid_dir,
+                        expected_revision: expected_rev,
+                    })
+                    .expect("resolve_task_output_directory must not block on writer mutex")
+            });
+            let overview = app_for_readers
+                .task_overview()
+                .expect("task_overview must not block on writer mutex");
+            let resolved_dir = dir_handle.join().unwrap();
+            let page = app_for_readers
+                .task_page(&insar_core::StoreTaskPageRequest {
+                    task_id: task_id_for_readers.clone(),
+                    expected_revision: expected_rev,
+                    page_index: 0,
+                    page_size: 10,
+                })
+                .expect("task_page must not block on writer mutex");
+            read_done_tx
+                .send((started.elapsed(), resolved_dir, overview, page))
+                .unwrap();
+        });
+
+        let (elapsed, resolved_dir, overview, page) = read_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("WAL read queries timed out while writer mutex was held");
+        release_tx.send(()).unwrap();
+        writer_thread.join().unwrap();
+        reader_thread.join().unwrap();
+
+        assert_eq!(resolved_dir.output_root, output_root);
+        assert!(
+            overview
+                .queue
+                .iter()
+                .any(|item| item.task_id == task_ref.task_id),
+            "WAL reader overview must observe committed active task"
+        );
+        assert_eq!(page.task_id, task_ref.task_id);
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "concurrent WAL reads should return promptly under held writer mutex (took {:?})",
+            elapsed
+        );
+
+        // Shutdown must release all WAL reader + writer file handles cleanly so
+        // immediate directory removal succeeds (critical on Windows `-wal`/`-shm`).
+        app.shutdown().expect("shutdown succeeds");
+        drop(app);
+        fs::remove_dir_all(&root)
+            .expect("tempdir removal must succeed after shutdown releases all WAL handles");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn task_overview_single_read_transaction_prevents_concurrent_archive_duplication_and_retry_omission(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!("overview-single-read-tx-{}", Uuid::new_v4()));
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let db_path = root.join("tasks.sqlite3");
+        let app = Arc::new(test_service(&db_path));
+
+        let mut rev_archive_race = 0_u64;
+        let mut rev_retry_race = 0_u64;
+        let out_for_setup = output_root.clone();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-overview-tx".to_owned(),
+                    provider_id: "asf.sentinel1".to_owned(),
+                    created_at: "2026-12-21T00:00:00Z".to_owned(),
+                    aoi_name: "Overview Snapshot AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![
+                        candidate_item(0, "ASCENDING", Some(1024), false),
+                        candidate_item(1, "ASCENDING", Some(1024), false),
+                    ],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-overview-tx".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+
+            let created_a = store.create_task(&StoreCreateTaskRequest {
+                task_id: "task-archive-race".to_owned(),
+                batch_id: "batch-overview-tx".to_owned(),
+                selected_item_ids: vec!["product-0".to_owned()],
+                checked_item_ids: vec!["product-0".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: out_for_setup.clone(),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-12-21T00:00:01Z".to_owned(),
+            })?;
+            let cancelled_a = store.update_task(&StoreUpdateTaskRequest {
+                task_id: "task-archive-race".to_owned(),
+                expected_revision: created_a.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "cancel-archive-race-init".to_owned(),
+                occurred_at: "2026-12-21T00:00:02Z".to_owned(),
+            })?;
+            rev_archive_race = cancelled_a.runtime.revision;
+
+            let created_b = store.create_task(&StoreCreateTaskRequest {
+                task_id: "task-retry-race".to_owned(),
+                batch_id: "batch-overview-tx".to_owned(),
+                selected_item_ids: vec!["product-1".to_owned()],
+                checked_item_ids: vec!["product-1".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: out_for_setup,
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-12-21T00:00:01Z".to_owned(),
+            })?;
+            let cancelled_b = store.update_task(&StoreUpdateTaskRequest {
+                task_id: "task-retry-race".to_owned(),
+                expected_revision: created_b.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "cancel-retry-race-init".to_owned(),
+                occurred_at: "2026-12-21T00:00:02Z".to_owned(),
+            })?;
+            store.archive_task(&StoreArchiveTaskRequest {
+                task_id: "task-retry-race".to_owned(),
+                expected_revision: cancelled_b.runtime.revision,
+                archived_at: "2026-12-21T00:00:03Z".to_owned(),
+            })?;
+            rev_retry_race = cancelled_b.runtime.revision;
+            Ok(())
+        })
+        .unwrap();
+
+        // 1. Deterministic WAL interleaving proof: commit concurrent archive + retry
+        // right between `core_restore(false)` and `load_task_history_page(...)`.
+        let read_store = app.read_store_handle().unwrap();
+        let writer_store = app.store_handle().unwrap();
+        assert!(
+            !Arc::ptr_eq(&read_store, &writer_store),
+            "expected dedicated WAL read-only handle"
+        );
+        {
+            let reader = read_store.lock().unwrap();
+            assert!(reader.is_autocommit());
+            let snapshot = reader
+                .with_read_transaction(|tx_reader| {
+                    assert!(!tx_reader.is_autocommit());
+                    let queue = tx_reader.core_restore(false)?.tasks;
+                    assert_eq!(
+                        queue.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+                        vec!["task-archive-race"]
+                    );
+
+                    // Writer commits archive on `task-archive-race` AND archived-item retry on
+                    // `task-retry-race` while `tx_reader` holds its pinned WAL snapshot.
+                    {
+                        let mut writer = writer_store.lock().unwrap();
+                        writer.archive_task(&StoreArchiveTaskRequest {
+                            task_id: "task-archive-race".to_owned(),
+                            expected_revision: rev_archive_race,
+                            archived_at: "2026-12-21T00:00:04Z".to_owned(),
+                        })?;
+                        let retried =
+                            writer.retry_archived_task_items(&StoreUpdateTaskRequest {
+                                task_id: "task-retry-race".to_owned(),
+                                expected_revision: rev_retry_race,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::RetryItems,
+                                    item_ids: vec!["product-1".to_owned()],
+                                },
+                                event_id: "retry-race-mid-tx".to_owned(),
+                                occurred_at: "2026-12-21T00:00:05Z".to_owned(),
+                            })?;
+                        let recancelled = writer.update_task(&StoreUpdateTaskRequest {
+                            task_id: "task-retry-race".to_owned(),
+                            expected_revision: retried.runtime.revision,
+                            command: StoreTaskCommand {
+                                kind: TaskStateCommandKind::CancelTask,
+                                item_ids: Vec::new(),
+                            },
+                            event_id: "recancel-race-mid-tx".to_owned(),
+                            occurred_at: "2026-12-21T00:00:06Z".to_owned(),
+                        })?;
+                        rev_retry_race = recancelled.runtime.revision;
+                    }
+
+                    complete_task_overview_in_current_tx(tx_reader, queue)
+                })
+                .expect("single read transaction succeeds");
+            assert!(
+                reader.is_autocommit(),
+                "with_read_transaction must close the SQLite read transaction before returning"
+            );
+
+            let queue_ids: Vec<&str> = snapshot.queue.iter().map(|t| t.task_id.as_str()).collect();
+            let history_ids: Vec<&str> = snapshot
+                .history_page
+                .items
+                .iter()
+                .map(|item| item.task.task_id.as_str())
+                .collect();
+            assert_eq!(
+                queue_ids,
+                vec!["task-archive-race"],
+                "concurrent archive must not remove or duplicate active queue snapshot"
+            );
+            assert_eq!(
+                history_ids,
+                vec!["task-retry-race"],
+                "concurrent archive must not duplicate into history and concurrent retry must not omit from history"
+            );
+
+            // Verify error path rolls back cleanly and never leaks an open WAL read transaction.
+            let rollback_err = reader
+                .with_read_transaction::<()>(|tx_reader| {
+                    let _ = tx_reader.core_restore(false)?;
+                    assert!(!tx_reader.is_autocommit());
+                    Err(insar_store::StoreError::NotFound)
+                })
+                .unwrap_err();
+            assert!(matches!(rollback_err, insar_store::StoreError::NotFound));
+            assert!(
+                reader.is_autocommit(),
+                "RAII rollback guard must end read transaction on error"
+            );
+        }
+
+        // 2. End-to-end concurrent `app.task_overview()` verification while writer cycles
+        // both tasks between archived history and active queue.
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let writer_done_flag = Arc::clone(&writer_done);
+        let writer_store_bg = Arc::clone(&writer_store);
+        let mut rev_a = rev_archive_race;
+        let mut rev_b = rev_retry_race;
+        let churn_thread = std::thread::spawn(move || {
+            for step in 0..30_u64 {
+                {
+                    let mut writer = writer_store_bg.lock().unwrap();
+                    if let Ok(Some(record_a)) = writer.load_compact_task("task-archive-race") {
+                        rev_a = record_a.runtime.revision;
+                    }
+                    if writer.is_task_archived("task-archive-race").unwrap() {
+                        let retried = writer
+                            .retry_archived_task_items(&StoreUpdateTaskRequest {
+                                task_id: "task-archive-race".to_owned(),
+                                expected_revision: rev_a,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::RetryItems,
+                                    item_ids: vec!["product-0".to_owned()],
+                                },
+                                event_id: format!("churn-retry-a-{step}"),
+                                occurred_at: "2026-12-21T00:01:00Z".to_owned(),
+                            })
+                            .unwrap();
+                        let cancelled = writer
+                            .update_task(&StoreUpdateTaskRequest {
+                                task_id: "task-archive-race".to_owned(),
+                                expected_revision: retried.runtime.revision,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::CancelTask,
+                                    item_ids: Vec::new(),
+                                },
+                                event_id: format!("churn-cancel-a-{step}"),
+                                occurred_at: "2026-12-21T00:01:01Z".to_owned(),
+                            })
+                            .unwrap();
+                        rev_a = cancelled.runtime.revision;
+                    } else {
+                        let _ = writer.archive_task(&StoreArchiveTaskRequest {
+                            task_id: "task-archive-race".to_owned(),
+                            expected_revision: rev_a,
+                            archived_at: "2026-12-21T00:01:02Z".to_owned(),
+                        });
+                    }
+
+                    if let Ok(Some(record_b)) = writer.load_compact_task("task-retry-race") {
+                        rev_b = record_b.runtime.revision;
+                    }
+                    if writer.is_task_archived("task-retry-race").unwrap() {
+                        let retried = writer
+                            .retry_archived_task_items(&StoreUpdateTaskRequest {
+                                task_id: "task-retry-race".to_owned(),
+                                expected_revision: rev_b,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::RetryItems,
+                                    item_ids: vec!["product-1".to_owned()],
+                                },
+                                event_id: format!("churn-retry-b-{step}"),
+                                occurred_at: "2026-12-21T00:01:03Z".to_owned(),
+                            })
+                            .unwrap();
+                        let cancelled = writer
+                            .update_task(&StoreUpdateTaskRequest {
+                                task_id: "task-retry-race".to_owned(),
+                                expected_revision: retried.runtime.revision,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::CancelTask,
+                                    item_ids: Vec::new(),
+                                },
+                                event_id: format!("churn-cancel-b-{step}"),
+                                occurred_at: "2026-12-21T00:01:04Z".to_owned(),
+                            })
+                            .unwrap();
+                        rev_b = cancelled.runtime.revision;
+                    } else {
+                        let _ = writer.archive_task(&StoreArchiveTaskRequest {
+                            task_id: "task-retry-race".to_owned(),
+                            expected_revision: rev_b,
+                            archived_at: "2026-12-21T00:01:05Z".to_owned(),
+                        });
+                    }
+                }
+                std::thread::yield_now();
+            }
+            writer_done_flag.store(true, Ordering::Release);
+        });
+
+        let expected_all = BTreeSet::from(["task-archive-race", "task-retry-race"]);
+        let mut observed_snapshots = 0_usize;
+        while !writer_done.load(Ordering::Acquire) || observed_snapshots < 10 {
+            let overview = app
+                .task_overview()
+                .expect("task_overview succeeds under churn");
+            let queue_set: BTreeSet<&str> =
+                overview.queue.iter().map(|t| t.task_id.as_str()).collect();
+            let history_set: BTreeSet<&str> = overview
+                .history_page
+                .items
+                .iter()
+                .map(|t| t.task_id.as_str())
+                .collect();
+            assert!(
+                queue_set.is_disjoint(&history_set),
+                "task appeared in both queue and history simultaneously: queue={queue_set:?} history={history_set:?}"
+            );
+            let combined: BTreeSet<&str> = queue_set.union(&history_set).copied().collect();
+            assert_eq!(
+                combined, expected_all,
+                "task omitted during concurrent archive/retry: queue={queue_set:?} history={history_set:?}"
+            );
+            observed_snapshots += 1;
+            if writer_done.load(Ordering::Acquire) && observed_snapshots >= 10 {
+                break;
+            }
+        }
+        churn_thread.join().unwrap();
+
+        app.shutdown().expect("shutdown succeeds");
+        drop((read_store, writer_store, app));
+        fs::remove_dir_all(&root).expect("tempdir removal succeeds");
+    }
+
+    #[test]
+    fn parked_business_mutation_waiting_on_writer_does_not_block_concurrent_wal_readers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root =
+            std::env::temp_dir().join(format!("rwlock-runtime-writer-wait-{}", Uuid::new_v4()));
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let db_path = root.join("tasks.sqlite3");
+        let app = Arc::new(test_service(&db_path));
+
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-rwlock-concurrency".to_owned(),
+                    provider_id: "asf.sentinel1".to_owned(),
+                    created_at: "2026-12-21T00:00:00Z".to_owned(),
+                    aoi_name: "RwLock Concurrency AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![candidate_item(0, "ASCENDING", Some(1024), false)],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-rwlock-concurrency".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let task_ref = app
+            .create_task_with_preflight(
+                "batch-rwlock-concurrency".to_owned(),
+                0,
+                vec!["product-0".to_owned()],
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
+                    output_root: output_root.clone(),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 1,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .expect("task creation succeeds");
+
+        // Thread 1: acquire and hold `runtime.store.lock()` (simulating an active download DB write).
+        let writer_store = app.store_handle().unwrap();
+        let (writer_locked_tx, writer_locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_writer_tx, release_writer_rx) = std::sync::mpsc::sync_channel(1);
+        let thread_1 = std::thread::spawn(move || {
+            let _writer_guard = writer_store.lock().unwrap();
+            writer_locked_tx.send(()).unwrap();
+            release_writer_rx.recv().unwrap();
+        });
+        writer_locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 1 acquired writer store.lock()");
+
+        // Thread 2: invoke a real business mutation (`task_action` -> `with_business_runtime`)
+        // that acquires `self.runtime.read()` and parks waiting on `runtime.store.lock()`.
+        let mutation_done = Arc::new(AtomicBool::new(false));
+        let mutation_done_for_t2 = Arc::clone(&mutation_done);
+        let (mutation_entering_tx, mutation_entering_rx) = std::sync::mpsc::sync_channel(1);
+        let app_for_t2 = Arc::clone(&app);
+        let task_id_for_t2 = task_ref.task_id.clone();
+        let rev_for_t2 = task_ref.revision;
+        let thread_2 = std::thread::spawn(move || {
+            mutation_entering_tx.send(()).unwrap();
+            let res = app_for_t2.task_action(task_id_for_t2, rev_for_t2, UnifiedTaskAction::Pause);
+            mutation_done_for_t2.store(true, Ordering::Release);
+            res
+        });
+        mutation_entering_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 2 entered business mutation");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !mutation_done.load(Ordering::Acquire),
+            "Thread 2 must remain parked waiting on writer store.lock()"
+        );
+
+        // Thread 3: call `task_overview()` and `resolve_task_output_directory()` via
+        // `read_store_handle()` while Thread 1 holds `store.lock()` AND Thread 2 is parked
+        // inside `with_business_runtime`.
+        let (reads_done_tx, reads_done_rx) = std::sync::mpsc::sync_channel(1);
+        let app_for_t3 = Arc::clone(&app);
+        let task_id_for_t3 = task_ref.task_id.clone();
+        let thread_3 = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let overview = app_for_t3
+                .task_overview()
+                .expect("task_overview must not block on parked with_business_runtime caller");
+            let observed_rev = overview
+                .queue
+                .iter()
+                .find(|item| item.task_id == task_id_for_t3)
+                .expect("active task present in overview queue")
+                .revision;
+            let resolved_dir = app_for_t3
+                .resolve_task_output_directory(&insar_store::StoreTaskOutputDirectoryRequest {
+                    task_id: task_id_for_t3,
+                    expected_revision: observed_rev,
+                })
+                .expect(
+                    "resolve_task_output_directory must not block on parked with_business_runtime caller",
+                );
+            reads_done_tx
+                .send((started.elapsed(), overview, resolved_dir))
+                .unwrap();
+        });
+
+        let (elapsed, overview, resolved_dir) = reads_done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("WAL reader calls timed out while Thread 2 waited on writer store.lock()");
+        assert!(
+            !mutation_done.load(Ordering::Acquire),
+            "Thread 3 finished while Thread 2 was still parked on store.lock()"
+        );
+        assert!(elapsed < Duration::from_secs(1));
+        assert_eq!(resolved_dir.output_root, output_root);
+        assert!(overview
+            .queue
+            .iter()
+            .any(|item| item.task_id == task_ref.task_id));
+
+        // Release Thread 1 -> Thread 2 completes cleanly -> shutdown releases all handles.
+        release_writer_tx.send(()).unwrap();
+        thread_1.join().unwrap();
+        thread_3.join().unwrap();
+        let paused_ref = thread_2
+            .join()
+            .unwrap()
+            .expect("parked task_action(Pause) completes cleanly once writer releases");
+        assert_eq!(paused_ref.status, TaskLifecycleStatus::Paused);
+
+        app.shutdown().expect("shutdown succeeds");
+        drop(app);
+        fs::remove_dir_all(&root)
+            .expect("tempdir removal must succeed after shutdown releases all WAL handles");
+        assert!(!root.exists());
     }
 }

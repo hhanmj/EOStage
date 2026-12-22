@@ -31,15 +31,19 @@ export type EoModalityKey =
 export const STAGE1_ASSET_VERSION = "21";
 export const GLOBE_ASSET_VERSION = "21";
 
+// Keep bundled assets relative to Vite's base so packaged WebViews do not request
+// them from the origin root when the document is loaded from a nested path.
+const STAGE1_ASSET_BASE_URL = `${import.meta.env?.BASE_URL ?? "./"}onboarding-stage1/`;
+
 export const STAGE1_SPRITE_LAYERS = [
-  `/onboarding-stage1/mosaic-layer-0.webp?v=${STAGE1_ASSET_VERSION}`,
-  `/onboarding-stage1/mosaic-layer-1.webp?v=${STAGE1_ASSET_VERSION}`,
-  `/onboarding-stage1/mosaic-layer-2.webp?v=${STAGE1_ASSET_VERSION}`,
-  `/onboarding-stage1/mosaic-layer-3.webp?v=${STAGE1_ASSET_VERSION}`,
+  `${STAGE1_ASSET_BASE_URL}mosaic-layer-0.webp?v=${STAGE1_ASSET_VERSION}`,
+  `${STAGE1_ASSET_BASE_URL}mosaic-layer-1.webp?v=${STAGE1_ASSET_VERSION}`,
+  `${STAGE1_ASSET_BASE_URL}mosaic-layer-2.webp?v=${STAGE1_ASSET_VERSION}`,
+  `${STAGE1_ASSET_BASE_URL}mosaic-layer-3.webp?v=${STAGE1_ASSET_VERSION}`,
 ] as const;
 
 export const STAGE1_HERO_SLOT_INDEX = 13;
-export const STAGE1_HERO_TILE_SRC = `/onboarding-stage1/hero-tile.webp?v=${STAGE1_ASSET_VERSION}`;
+export const STAGE1_HERO_TILE_SRC = `${STAGE1_ASSET_BASE_URL}hero-tile.webp?v=${STAGE1_ASSET_VERSION}`;
 
 export const GLOBE_ASSET_URLS = {
   day: `/onboarding-globe/earth-day-4k.webp?v=${GLOBE_ASSET_VERSION}`,

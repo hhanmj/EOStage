@@ -1,3 +1,4 @@
+import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
 import React, { useState, useEffect, useId, useMemo, useRef } from "react";
 import {
   ChevronRight,
@@ -9,13 +10,16 @@ import {
   RefreshCw,
   Info,
   FolderOpen,
-  FileText,
   Scissors,
+  Combine,
   ArrowUpToLine,
   Trash2,
+  Loader2,
 } from "lucide-react";
+import { getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
 import { useI18n, type MessageKey } from "../../i18n/index.ts";
 import { cn } from "../../lib/utils.ts";
+import { MiddleTruncateText } from "../ui/MiddleTruncateText.tsx";
 import type {
   ApplicationTask,
   TaskLifecycleStatus,
@@ -23,23 +27,34 @@ import type {
   UnifiedTaskItemAction,
 } from "../../shell/api/types.ts";
 import { formatBytes } from "../../shell/api/rowProjection.ts";
-import { useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
+import { useDelayedFlag, useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
 import { isFixtureBackend } from "../../shell/api/fixture.ts";
 import { openOutputDirectory } from "../../shell/api/index.ts";
 import {
   formatTaskTimestamp,
   getAvailableTaskActions,
+  isGacosSubmissionConfirmed,
   isGacosWebformTask,
   isTaskFallbackEligible,
   isTaskHistoryRow,
+  isTaskInQueue,
   taskOutputDir,
 } from "../../shell/api/taskLogic.ts";
 import {
-  companionStatusSummaryZh,
+  isOrbitTaskRecord,
+  orbitFileName,
   type OrbitRowAction,
 } from "../../shell/api/orbitChildRows.ts";
 import { orbitItemAction } from "../../shell/api/orbitItemAction.ts";
-import { pauseReasonLine, taskBboxCenter, taskCardSizeLine } from "../../shell/api/taskCardLogic.ts";
+import {
+  isDownloadSpeedStale,
+  isNisarSubsetTaskLike,
+  pauseReasonLine,
+  taskBboxCenter,
+  resolveTaskEffectiveTotalBytes,
+  STALE_SPEED_IDLE_MS,
+  taskCardSizeLine,
+} from "../../shell/api/taskCardLogic.ts";
 import {
   lookupSceneItemSubsetEstimate,
   lookupSubsetSizeEstimate,
@@ -47,11 +62,20 @@ import {
 import { explainErrorCode } from "../../shell/api/errorExplanations.ts";
 import { resolveAccountActionFromError } from "../../shell/api/opticalCreateError.ts";
 import { openTaskOutputErrorText, resolveTaskActionErrorText } from "../../shell/api/taskActionFlow.ts";
-import { taskPageToSceneItems } from "../../shell/api/sceneProgress.ts";
+import { formatReadableSceneId, taskPageToSceneItems } from "../../shell/api/sceneProgress.ts";
 import {
-  executeExternalGis,
+  demDeliverableRoleI18nKey,
+  extractDemDeliverables,
+  extractPathBasename,
+  middleTruncateFilename,
+} from "./taskDetailLogic.ts";
+import {
+  isTauriDesktopHost,
+  loadPaginatedTaskEvents,
   loadApplicationTaskPage,
+  revealLocalFile,
 } from "../../lib/bridge.ts";
+import { subscribeDesktopHostEvent } from "../../lib/desktopHostEvents.ts";
 import {
   detectMissingComponentsFromError,
   type RequiredRuntimeComponentId,
@@ -64,11 +88,25 @@ import {
   type TaskOutputRef,
 } from "./DesktopDownloadDrawer.tsx";
 import {
+  burstExtensionSummary,
+  computeBurstDisplayCounts,
+  eligibleMemberIdsForAction,
+  groupBurstCompanionItems,
+  isNisarRadarTask,
+  isSentinel1BurstTask,
+  nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
-  taskDataChannelLabel,
   shouldHideRedundantDatasetToken,
+  taskDataChannelLabel,
+  extractAllowlistedMultiframeCode,
+  hasCanonicalNisarStitchedOutput,
+  taskMultiframeSynthesisSummary,
   taskProductBadgeMeta,
+  taskScienceParamSummary,
+  taskStitchMeta,
+  type NisarHierarchyItemInput,
+  type TaskEventLike,
 } from "./downloadFilterLogic.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
@@ -77,38 +115,6 @@ import { CompletedTaskRasterProbe } from "./CompletedTaskRasterProbe.tsx";
 import { exportDownloadFolderCatalogFiles } from "../../lib/downloadFolderCatalog.ts";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
 
-const SCENE_ITEM_STATUS_PRIORITY: Record<string, number> = {
-  running: 0,
-  transferring: 0,
-  subsetting: 0,
-  failed: 1,
-  error: 1,
-  paused: 2,
-  queued: 3,
-  pending: 3,
-  completed: 4,
-  succeeded: 4,
-  cancelled: 5,
-  interrupted: 5,
-  skipped: 5,
-};
-
-/**
- * 纯函数：按活跃优先级稳定排序分景下载项（进行中 -> 失败 -> 已暂停 -> 排队中 -> 已完成 -> 已取消）
- */
-export function sortTaskSceneItemsByPriority<T extends { status: string }>(
-  items: readonly T[]
-): T[] {
-  return items
-    .map((item, idx) => ({
-      item,
-      idx,
-      rank: SCENE_ITEM_STATUS_PRIORITY[(item.status || "").trim().toLowerCase()] ?? 6,
-    }))
-    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
-    .map((entry) => entry.item);
-}
-
 interface OrbitTaskPage {
   taskId: string;
   revision: number;
@@ -116,9 +122,156 @@ interface OrbitTaskPage {
   failed: boolean;
 }
 
+export interface CachedTaskScenePageSnapshot {
+  taskId: string;
+  revision: number;
+  items: TaskSceneItem[];
+  hiddenCount: number;
+  updatedAtMs: number;
+}
+
+interface CachedNisarMetaSnapshot {
+  taskId: string;
+  revision: number;
+  status: TaskLifecycleStatus;
+  items: NisarHierarchyItemInput[];
+  totalCount: number | null;
+  envelope: unknown;
+}
+
+interface ScopedTaskSceneCaches {
+  scenePages: Map<string, CachedTaskScenePageSnapshot>;
+  nisarMetas: Map<string, CachedNisarMetaSnapshot>;
+  orbitPages: Map<string, OrbitTaskPage>;
+}
+
+const MAX_CACHED_TASK_SCENE_PAGES = 256;
+const NO_TASK_SCENE_BRIDGE_SCOPE: unique symbol = Symbol("no-task-scene-bridge");
+
+function createEmptyScopedTaskSceneCaches(): ScopedTaskSceneCaches {
+  return {
+    scenePages: new Map(),
+    nisarMetas: new Map(),
+    orbitPages: new Map(),
+  };
+}
+
+let scopedTaskSceneCacheByBridge = new WeakMap<object, ScopedTaskSceneCaches>();
+let fallbackTaskSceneCaches = createEmptyScopedTaskSceneCaches();
+
+function resolveTaskSceneCacheScope(): unknown {
+  try {
+    return getDesktopShellBridge();
+  } catch {
+    if (typeof window !== "undefined") {
+      const tauriInvoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+        .__TAURI_INTERNALS__?.invoke;
+      if (tauriInvoke) return tauriInvoke;
+    }
+    return NO_TASK_SCENE_BRIDGE_SCOPE;
+  }
+}
+
+function getScopedTaskSceneCaches(scope: unknown = resolveTaskSceneCacheScope()): ScopedTaskSceneCaches {
+  if ((typeof scope === "object" && scope !== null) || typeof scope === "function") {
+    const key = scope as object;
+    let bucket = scopedTaskSceneCacheByBridge.get(key);
+    if (!bucket) {
+      bucket = createEmptyScopedTaskSceneCaches();
+      scopedTaskSceneCacheByBridge.set(key, bucket);
+    }
+    return bucket;
+  }
+  return fallbackTaskSceneCaches;
+}
+
+function setBoundedCacheEntry<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > MAX_CACHED_TASK_SCENE_PAGES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+function getCachedTaskScenePage(taskId: string): CachedTaskScenePageSnapshot | null {
+  const hit = getScopedTaskSceneCaches().scenePages.get(taskId);
+  return hit ? { ...hit, items: [...hit.items] } : null;
+}
+
+function putCachedTaskScenePage(
+  entry: Omit<CachedTaskScenePageSnapshot, "updatedAtMs">,
+  scope: unknown = resolveTaskSceneCacheScope(),
+): CachedTaskScenePageSnapshot {
+  const snapshot: CachedTaskScenePageSnapshot = {
+    ...entry,
+    items: [...entry.items],
+    updatedAtMs: Date.now(),
+  };
+  if (resolveTaskSceneCacheScope() === scope) {
+    setBoundedCacheEntry(getScopedTaskSceneCaches(scope).scenePages, entry.taskId, snapshot);
+  }
+  return snapshot;
+}
+
+function evictStaleCachedTaskScenePage(
+  taskId: string,
+  failedRevision: number,
+  scope: unknown = resolveTaskSceneCacheScope(),
+): void {
+  if (resolveTaskSceneCacheScope() !== scope) return;
+  const map = getScopedTaskSceneCaches(scope).scenePages;
+  const existing = map.get(taskId);
+  if (existing && existing.revision < failedRevision) {
+    map.delete(taskId);
+  }
+}
+
+function getCachedNisarMeta(taskId: string): CachedNisarMetaSnapshot | null {
+  const hit = getScopedTaskSceneCaches().nisarMetas.get(taskId);
+  return hit ? { ...hit, items: [...hit.items] } : null;
+}
+
+function putCachedNisarMeta(
+  entry: CachedNisarMetaSnapshot,
+  scope: unknown = resolveTaskSceneCacheScope(),
+): void {
+  if (resolveTaskSceneCacheScope() !== scope) return;
+  setBoundedCacheEntry(getScopedTaskSceneCaches(scope).nisarMetas, entry.taskId, {
+    ...entry,
+    items: [...entry.items],
+  });
+}
+
+function getCachedOrbitTaskPages(tasks: ApplicationTask[]): Record<string, OrbitTaskPage> {
+  const map = getScopedTaskSceneCaches().orbitPages;
+  const hydrated: Record<string, OrbitTaskPage> = {};
+  for (const entry of tasks) {
+    const cached = map.get(entry.task_id);
+    if (cached && !cached.failed && cached.revision <= entry.revision) {
+      hydrated[entry.task_id] = { ...cached, items: [...cached.items] };
+    }
+  }
+  return hydrated;
+}
+
+export function resetDownloadTaskRowSceneCache(): void {
+  scopedTaskSceneCacheByBridge = new WeakMap<object, ScopedTaskSceneCaches>();
+  fallbackTaskSceneCaches = createEmptyScopedTaskSceneCaches();
+}
+
+export function getDownloadTaskRowSceneCacheSnapshot(
+  taskId: string,
+): CachedTaskScenePageSnapshot | null {
+  return getCachedTaskScenePage(taskId);
+}
+
 function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
   const taskSignature = tasks.map((task) => `${task.task_id}:${task.revision}`).join("|");
-  const [pages, setPages] = useState<Record<string, OrbitTaskPage>>({});
+  const [pages, setPages] = useState<Record<string, OrbitTaskPage>>(() => getCachedOrbitTaskPages(tasks));
   const [retryVersions, setRetryVersions] = useState<Record<string, number>>({});
   const latestTasks = useRef(tasks);
   latestTasks.current = tasks;
@@ -126,10 +279,32 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
   useEffect(() => {
     if (!expanded) return;
     let cancelled = false;
-    setPages({});
+    const scopeAtStart = resolveTaskSceneCacheScope();
+    setPages((current) => {
+      const validIds = new Set(tasks.map((entry) => entry.task_id));
+      let changed = false;
+      const next: Record<string, OrbitTaskPage> = {};
+      for (const [id, page] of Object.entries(current)) {
+        if (validIds.has(id)) next[id] = page;
+        else changed = true;
+      }
+      for (const entry of tasks) {
+        if (!next[entry.task_id]) {
+          const cached = getScopedTaskSceneCaches(scopeAtStart).orbitPages.get(entry.task_id);
+          if (cached && !cached.failed && cached.revision <= entry.revision) {
+            next[entry.task_id] = { ...cached, items: [...cached.items] };
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : current;
+    });
     const requests = tasks.map(async (task) => {
       const failed = async () => {
         if (!cancelled) {
+          if (resolveTaskSceneCacheScope() === scopeAtStart) {
+            getScopedTaskSceneCaches(scopeAtStart).orbitPages.delete(task.task_id);
+          }
           setPages((current) => ({
             ...current,
             [task.task_id]: { taskId: task.task_id, revision: task.revision, items: [], failed: true },
@@ -144,27 +319,35 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
           page_size: MAX_UI_TASK_PAGE_SIZE,
         });
         const current = latestTasks.current.find((entry) => entry.task_id === task.task_id);
+        if (cancelled || current?.revision !== task.revision) {
+          return;
+        }
         if (
-          cancelled ||
           !result.ok ||
           result.page.task_id !== task.task_id ||
-          result.page.revision !== task.revision ||
-          current?.revision !== task.revision
+          result.page.revision !== task.revision
         ) {
-          if (!cancelled && result.ok && current?.revision === task.revision) await failed();
+          await failed();
           return;
+        }
+        const nextPage: OrbitTaskPage = {
+          taskId: task.task_id,
+          revision: task.revision,
+          items: taskPageToSceneItems(result.page),
+          failed: false,
+        };
+        if (resolveTaskSceneCacheScope() === scopeAtStart) {
+          setBoundedCacheEntry(getScopedTaskSceneCaches(scopeAtStart).orbitPages, task.task_id, nextPage);
         }
         setPages((currentPages) => ({
           ...currentPages,
-          [task.task_id]: {
-            taskId: task.task_id,
-            revision: task.revision,
-            items: taskPageToSceneItems(result.page),
-            failed: false,
-          },
+          [task.task_id]: nextPage,
         }));
       } catch {
-        await failed();
+        const current = latestTasks.current.find((entry) => entry.task_id === task.task_id);
+        if (!cancelled && current?.revision === task.revision) {
+          await failed();
+        }
       }
     });
     void Promise.all(requests);
@@ -172,6 +355,7 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
   }, [expanded, taskSignature, retryVersions]);
 
   const retry = (taskId: string) => {
+    getScopedTaskSceneCaches().orbitPages.delete(taskId);
     setPages((current) => {
       const next = { ...current };
       delete next[taskId];
@@ -182,12 +366,12 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
   return { pages, retry };
 }
 
-function sceneStatusWord(status: TaskLifecycleStatus): MessageKey {
+function sceneStatusWord(status: TaskLifecycleStatus, finalizing = false): MessageKey {
   switch (status) {
     case "completed":
       return "downloads.status.completed";
     case "running":
-      return "downloads.status.downloading";
+      return finalizing ? "downloads.status.verifying" : "downloads.status.downloading";
     case "paused":
       return "downloads.status.paused";
     case "failed":
@@ -256,50 +440,367 @@ export function DownloadTaskRow({
   onInstallRuntimeComponents,
 }: TaskCardProps) {
   const { t } = useI18n();
-  const eta = useTaskEta(task);
+  const initialEffectiveTotalBytes = resolveTaskEffectiveTotalBytes(
+    isSentinel1BurstTask(task) && !task.card_summary?.is_burst_task
+      ? { ...task, dataset: task.dataset || "SLC-BURST" }
+      : task,
+  );
+  const eta = useTaskEta(
+    initialEffectiveTotalBytes !== null && !(typeof task.total_bytes === "number" && task.total_bytes > 0)
+      ? { ...task, total_bytes: initialEffectiveTotalBytes }
+      : task,
+  );
   const panelId = useId();
   const [actionError, setActionError] = useState<string | null>(null);
   const [itemBusyKey, setItemBusyKey] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<boolean>(false);
-  const [catalogExported, setCatalogExported] = useState<boolean>(false);
-  const [externalGisDeliverState, setExternalGisDeliverState] = useState<
-    "idle" | "busy" | "done" | "error"
-  >("idle");
-  const [externalGisDeliverMsg, setExternalGisDeliverMsg] = useState<string>("");
   const [scenePage, setScenePage] = useState<{
     taskId: string;
     revision: number;
     items: TaskSceneItem[];
     hiddenCount: number;
+  } | null>(() => getCachedTaskScenePage(task.task_id));
+  const [scenePageError, setScenePageError] = useState<{
+    taskId: string;
+    revision: number;
+    message: string;
   } | null>(null);
+  const [scenePageRetryVersion, setScenePageRetryVersion] = useState(0);
+  const [expandRevalidateSeq, setExpandRevalidateSeq] = useState(0);
+  const handledExpandRevalidateSeqRef = useRef(0);
+  const [settledExpandedPageKey, setSettledExpandedPageKey] = useState<string | null>(() => {
+    const cached = getCachedTaskScenePage(task.task_id);
+    return cached ? `${cached.taskId}:${cached.revision}` : null;
+  });
+  const [nisarMetaState, setNisarMetaState] = useState<{
+    taskId: string;
+    revision: number;
+    status: TaskLifecycleStatus;
+    items: NisarHierarchyItemInput[];
+    totalCount: number | null;
+    envelope: unknown;
+  } | null>(() => getCachedNisarMeta(task.task_id));
   const latestTaskRef = useRef(task);
   latestTaskRef.current = task;
-  const orbitTasks = independentOrbit ? [task] : companions;
+  const isOrbitTask = isOrbitTaskRecord(task);
+  const isIndependentOrbit = independentOrbit || isOrbitTask;
+  const orbitTasks = isIndependentOrbit ? [task] : companions;
   const { pages: orbitPages, retry: retryOrbitPage } = useOrbitTaskPages(expanded, orbitTasks);
   const [orbitAction, setOrbitAction] = useState<{ key: string; kind: OrbitRowAction } | null>(null);
   const [orbitActionErrors, setOrbitActionErrors] = useState<Record<string, string>>({});
   const activeTaskSnapshot = task.status === "running" || task.status === "queued" ? task : null;
 
   useEffect(() => {
+    setScenePage((prev) => (prev?.taskId === task.task_id ? prev : getCachedTaskScenePage(task.task_id)));
+    setNisarMetaState((prev) => (prev?.taskId === task.task_id ? prev : getCachedNisarMeta(task.task_id)));
+    setScenePageError((prev) => (prev?.taskId === task.task_id ? prev : null));
+  }, [task.task_id]);
+
+  useEffect(() => {
     setActionError(null);
   }, [task.status, task.revision, task.updated_at]);
-
   const hasCachedSingleScene =
-    scenePage?.taskId === task.task_id && scenePage.items.length > 0;
+    scenePage?.taskId === task.task_id &&
+    scenePage.revision === task.revision &&
+    scenePage.items.length > 0;
+  const hasLoadedNisarMeta =
+    nisarMetaState?.taskId === task.task_id &&
+    nisarMetaState.revision === task.revision &&
+    nisarMetaState.status === task.status;
+  const inlineItems: NisarHierarchyItemInput[] =
+    (task as { items?: NisarHierarchyItemInput[] | null }).items ??
+    (task.scene_items as NisarHierarchyItemInput[] | undefined) ??
+    [];
+  const inlineFirstItem: NisarHierarchyItemInput | null = inlineItems[0] ?? null;
+  const inlineFirstMetadata = inlineFirstItem?.metadata ?? null;
+  const inlineSubsetEnvelope = inlineFirstMetadata?.nisar_subset_prepared_intent_v2_envelope;
+  const isNisarTask = isNisarRadarTask(task);
+  const initialNisarMeta = isNisarTask ? nisarTaskHierarchyMeta(task, inlineItems) : null;
+  const isNisarSubsetTask =
+    isNisarTask && (isNisarSubsetTaskLike(task) || initialNisarMeta?.isSubset === true);
+  const initialScienceSummary = taskScienceParamSummary(task, {
+    items: inlineItems,
+    envelope: inlineSubsetEnvelope ?? null,
+    metadata: inlineFirstMetadata,
+  });
+  const hasInlineItemMetadata = inlineItems.some(
+    (item) => Boolean(item.metadata && typeof item.metadata === "object" && Object.keys(item.metadata).length > 0),
+  );
+  const hasCompleteSceneIds =
+    (task.items_count ?? 1) > 0 && (task.scene_ids?.length ?? 0) >= (task.items_count ?? 1);
+  const hasMissingStoreItems =
+    (task.items_count ?? 1) > 0 && inlineItems.length === 0 && (task.scene_ids?.length ?? 0) === 0;
+  const hasScenesMissingLocalItems =
+    hasMissingStoreItems ||
+    (isNisarTask &&
+      (task.items_count ?? 1) > 0 &&
+      inlineItems.length < (task.items_count ?? 1) &&
+      !hasCompleteSceneIds);
+  const needsMetadataForCompleteSceneIds =
+    hasCompleteSceneIds &&
+    !hasInlineItemMetadata &&
+    (!initialScienceSummary || (task.items_count ?? 1) > 1 || task.category === "dem_convert");
+  const hasInlineCanonicalStitchedOutput = hasCanonicalNisarStitchedOutput(inlineItems);
+  const hasInlineItemDestination = inlineItems.some(
+    (item) => typeof item.destination === "string" && item.destination.trim().length > 0,
+  );
+  const needsStitchOutputLoad =
+    task.status === "completed" &&
+    taskStitchMeta(task, inlineItems) !== null &&
+    !hasInlineCanonicalStitchedOutput &&
+    !hasInlineItemDestination;
+  const hasMaterializedSummary = task.card_summary != null;
+  const needNisarMetaAutoLoad =
+    !hasMaterializedSummary &&
+    (task.category === "scene_download" || task.category === "dem_convert") &&
+    !isOrbitTask &&
+    !hasCachedSingleScene &&
+    !hasLoadedNisarMeta &&
+    (hasScenesMissingLocalItems ||
+      needsMetadataForCompleteSceneIds ||
+      needsStitchOutputLoad ||
+      (isNisarTask &&
+        (!initialNisarMeta?.band ||
+          (!initialNisarMeta?.productType && initialNisarMeta?.productTypes.length === 0) ||
+          (isNisarSubsetTask && !inlineSubsetEnvelope && !inlineFirstMetadata))));
+  const [settledSingleSceneTaskKey, setSettledSingleSceneTaskKey] = useState<string | null>(null);
+  const singleSceneTaskKey = `${task.task_id}:${task.revision}`;
+  const isSingleSceneSettled = settledSingleSceneTaskKey === singleSceneTaskKey;
   const needSingleSceneAutoLoad =
+    !hasMaterializedSummary &&
+    !isIndependentOrbit &&
     task.category === "scene_download" &&
     task.items_count === 1 &&
     !hasCachedSingleScene &&
     (!task.scene_items || task.scene_items.length === 0) &&
     (!task.scene_ids || task.scene_ids.length === 0);
+  const showSingleSceneSkeleton = useDelayedFlag(
+    needSingleSceneAutoLoad && !isSingleSceneSettled,
+    300,
+  );
+  const needDemDeliverablesAutoLoad =
+    !hasMaterializedSummary &&
+    task.category === "dem_convert" &&
+    task.status === "completed" &&
+    !hasCachedSingleScene &&
+    (!task.scene_items || task.scene_items.length === 0);
+
+  const needExpandedLoad = expanded && !isIndependentOrbit && !hasCachedSingleScene;
+  const isCurrentScenePageError =
+    scenePageError?.taskId === task.task_id && scenePageError.revision === task.revision;
+  const retryScenePage = () => {
+    setScenePageError(null);
+    setScenePageRetryVersion((current) => current + 1);
+  };
+  const isActiveTaskForLiveRefresh =
+    task.status === "queued" ||
+    task.status === "running" ||
+    (task.status as string) === "planning";
+  const liveProgressKey = `${task.done_bytes}:${task.network_bytes_received ?? ""}:${task.bytes_per_second ?? ""}:${task.updated_at ?? ""}:${task.completed_items_count ?? ""}:${task.failed_items_count ?? ""}`;
+  const liveRefreshInFlightRef = useRef(false);
+  const livePendingFollowupRef = useRef(false);
+  const liveNextTimerRef = useRef<number | null>(null);
+  const liveSessionActiveRef = useRef(false);
+  const liveRefreshFnRef = useRef<(() => Promise<void>) | null>(null);
+  const liveScheduleFnRef = useRef<((delayMs: number) => void) | null>(null);
+  const lastLiveRefreshAtRef = useRef(0);
+  const liveRefreshGenRef = useRef(0);
+  const prevLiveProgressKeyRef = useRef(liveProgressKey);
 
   useEffect(() => {
-    if ((!expanded && !needSingleSceneAutoLoad) || task.category !== "scene_download") return;
+    const needSilentExpandRevalidate =
+      expanded &&
+      !isIndependentOrbit &&
+      expandRevalidateSeq > handledExpandRevalidateSeqRef.current;
+    if (
+      (!needExpandedLoad &&
+        !needSilentExpandRevalidate &&
+        !needSingleSceneAutoLoad &&
+        !needDemDeliverablesAutoLoad &&
+        !needNisarMetaAutoLoad) ||
+      isCurrentScenePageError ||
+      (task.category !== "scene_download" && task.category !== "dem_convert")
+    ) {
+      return;
+    }
+    if (needSilentExpandRevalidate) {
+      handledExpandRevalidateSeqRef.current = expandRevalidateSeq;
+    }
     let cancelled = false;
+    const scopeAtStart = resolveTaskSceneCacheScope();
     const taskId = task.task_id;
     const revision = task.revision;
+    const taskStatus = task.status;
+    const fetchFullPage =
+      needExpandedLoad ||
+      needSilentExpandRevalidate ||
+      needSingleSceneAutoLoad ||
+      needDemDeliverablesAutoLoad ||
+      (needNisarMetaAutoLoad && (task.items_count ?? 1) > 1);
 
     const loadScenePage = async () => {
+      const markAttemptedEmpty = () => {
+        setNisarMetaState((prev) =>
+          prev?.taskId === taskId && prev.revision === revision && prev.status === taskStatus
+            ? prev
+            : {
+                taskId,
+                revision,
+                status: taskStatus,
+                items: [],
+                totalCount: null,
+                envelope: null,
+              },
+        );
+      };
+      const recordSceneError = (message: string) => {
+        if (expanded && fetchFullPage) {
+          evictStaleCachedTaskScenePage(taskId, revision, scopeAtStart);
+          setScenePageError({ taskId, revision, message });
+        }
+      };
+      try {
+        const result = await loadApplicationTaskPage({
+          task_id: taskId,
+          expected_revision: revision,
+          page_index: 0,
+          page_size: fetchFullPage ? MAX_UI_TASK_PAGE_SIZE : 1,
+        });
+        const current = latestTaskRef.current;
+        if (cancelled || current.task_id !== taskId || current.revision !== revision) return;
+        if (!result.ok) {
+          markAttemptedEmpty();
+          const errText =
+            typeof result.error === "string" && result.error.trim().length > 0
+              ? result.error.trim()
+              : resolveTaskActionErrorText(result.error, t("downloads.row.sceneRefreshFailed"));
+          recordSceneError(errText);
+          return;
+        }
+        if (
+          result.page.task_id !== taskId ||
+          result.page.revision !== revision
+        ) {
+          markAttemptedEmpty();
+          recordSceneError(t("downloads.row.sceneRefreshFailed"));
+          return;
+        }
+        const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
+          .map((entry) => entry.item
+            ? {
+                item_id: entry.item.item_id,
+                display_name: entry.item.display_name,
+                destination: entry.destination ?? null,
+                metadata: entry.item.metadata ?? null,
+                payload: entry.item.payload ?? null,
+              }
+            : null)
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+        const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
+        const nextNisarMeta: CachedNisarMetaSnapshot = {
+          taskId,
+          revision,
+          status: taskStatus,
+          items: loadedHierarchyItems,
+          totalCount: result.page.total_count ?? null,
+          envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
+        };
+        putCachedNisarMeta(nextNisarMeta, scopeAtStart);
+        setNisarMetaState(nextNisarMeta);
+        if (fetchFullPage) {
+          const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
+            const rawItemId = result.page.items[index]?.item?.item_id;
+            return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
+          });
+          lastLiveRefreshAtRef.current = Date.now();
+          const nextScenePage = putCachedTaskScenePage(
+            {
+              taskId,
+              revision,
+              items: mappedItems,
+              hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
+            },
+            scopeAtStart,
+          );
+          setScenePageError(null);
+          setScenePage(nextScenePage);
+        }
+      } catch {
+        const current = latestTaskRef.current;
+        if (!cancelled && current.task_id === taskId && current.revision === revision) {
+          markAttemptedEmpty();
+          recordSceneError(t("downloads.row.sceneRefreshFailed"));
+        }
+      } finally {
+        if (!cancelled) {
+          setSettledSingleSceneTaskKey(`${taskId}:${revision}`);
+          if (fetchFullPage) {
+            setSettledExpandedPageKey(`${taskId}:${revision}`);
+          }
+        }
+      }
+    };
+
+    void loadScenePage();
+    return () => {
+      cancelled = true;
+    };
+  }, [needExpandedLoad, expandRevalidateSeq, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, isCurrentScenePageError, scenePageRetryVersion, expanded, isIndependentOrbit, task.task_id, task.revision, task.status, task.category, t]);
+
+  // Live child-row progress refresh: byte/planning telemetry advances
+  // download_engine_state.revision without bumping task_runtime.revision.
+  // Keep session lifecycle decoupled from `liveProgressKey` so rapid telemetry
+  // ticks NEVER cancel an in-flight `loadApplicationTaskPage` read.
+  useEffect(() => {
+    if (
+      !expanded ||
+      isIndependentOrbit ||
+      !isActiveTaskForLiveRefresh ||
+      !hasCachedSingleScene ||
+      isCurrentScenePageError ||
+      (task.category !== "scene_download" && task.category !== "dem_convert")
+    ) {
+      liveSessionActiveRef.current = false;
+      livePendingFollowupRef.current = false;
+      liveRefreshFnRef.current = null;
+      return;
+    }
+    let sessionCancelled = false;
+    liveSessionActiveRef.current = true;
+    const taskId = task.task_id;
+    const revision = task.revision;
+    const taskStatus = task.status;
+
+    const clearScheduledTimer = () => {
+      if (liveNextTimerRef.current !== null) {
+        window.clearTimeout(liveNextTimerRef.current);
+        liveNextTimerRef.current = null;
+      }
+    };
+
+    // Single coalesced scheduler shared by telemetry trailing nudges (800ms)
+    // and periodic heartbeat refreshes (1000ms), avoiding back-to-back reads.
+    const scheduleNext = (delayMs: number) => {
+      if (sessionCancelled || !liveSessionActiveRef.current) return;
+      clearScheduledTimer();
+      liveNextTimerRef.current = window.setTimeout(() => {
+        liveNextTimerRef.current = null;
+        void refreshExpandedScenePage();
+      }, Math.max(50, delayMs));
+    };
+
+    const refreshExpandedScenePage = async () => {
+      if (sessionCancelled || !liveSessionActiveRef.current) return;
+      if (liveRefreshInFlightRef.current) {
+        livePendingFollowupRef.current = true;
+        return;
+      }
+      clearScheduledTimer();
+      const scopeAtRefresh = resolveTaskSceneCacheScope();
+      const gen = ++liveRefreshGenRef.current;
+      liveRefreshInFlightRef.current = true;
+      livePendingFollowupRef.current = false;
+      lastLiveRefreshAtRef.current = Date.now();
       try {
         const result = await loadApplicationTaskPage({
           task_id: taskId,
@@ -309,39 +810,165 @@ export function DownloadTaskRow({
         });
         const current = latestTaskRef.current;
         if (
-          cancelled ||
+          sessionCancelled ||
+          !liveSessionActiveRef.current ||
+          liveRefreshGenRef.current !== gen ||
+          current.task_id !== taskId ||
+          current.revision !== revision
+        ) {
+          return;
+        }
+        if (
           !result.ok ||
           result.page.task_id !== taskId ||
-          current.task_id !== taskId ||
-          (expanded && (result.page.revision !== revision || current.revision !== revision))
-        ) return;
+          result.page.revision !== revision
+        ) {
+          evictStaleCachedTaskScenePage(taskId, revision, scopeAtRefresh);
+          setScenePageError({
+            taskId,
+            revision,
+            message: !result.ok
+              ? (typeof result.error === "string" && result.error.trim().length > 0
+                  ? result.error.trim()
+                  : resolveTaskActionErrorText(result.error, t("downloads.row.sceneRefreshFailed")))
+              : t("downloads.row.sceneRefreshFailed"),
+          });
+          return;
+        }
+        const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
+          .map((entry) => entry.item
+            ? {
+                item_id: entry.item.item_id,
+                display_name: entry.item.display_name,
+                destination: entry.destination ?? null,
+                metadata: entry.item.metadata ?? null,
+                payload: entry.item.payload ?? null,
+              }
+            : null)
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+        const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
+        const nextNisarMeta: CachedNisarMetaSnapshot = {
+          taskId,
+          revision,
+          status: taskStatus,
+          items: loadedHierarchyItems,
+          totalCount: result.page.total_count ?? null,
+          envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
+        };
+        putCachedNisarMeta(nextNisarMeta, scopeAtRefresh);
+        setNisarMetaState(nextNisarMeta);
         const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
           const rawItemId = result.page.items[index]?.item?.item_id;
           return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
         });
-        setScenePage({
-          taskId,
-          revision,
-          items: mappedItems,
-          hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
-        });
+        const nextScenePage = putCachedTaskScenePage(
+          {
+            taskId,
+            revision,
+            items: mappedItems,
+            hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
+          },
+          scopeAtRefresh,
+        );
+        setScenePageError(null);
+        setScenePage(nextScenePage);
       } catch {
-        // 展开前的场景清单继续作为静默回退。
+        const current = latestTaskRef.current;
+        if (
+          !sessionCancelled &&
+          liveSessionActiveRef.current &&
+          liveRefreshGenRef.current === gen &&
+          current.task_id === taskId &&
+          current.revision === revision
+        ) {
+          evictStaleCachedTaskScenePage(taskId, revision, scopeAtRefresh);
+          setScenePageError({
+            taskId,
+            revision,
+            message: t("downloads.row.sceneRefreshFailed"),
+          });
+        }
+      } finally {
+        if (liveRefreshGenRef.current === gen) {
+          liveRefreshInFlightRef.current = false;
+          if (!sessionCancelled && liveSessionActiveRef.current) {
+            const elapsed = Date.now() - lastLiveRefreshAtRef.current;
+            if (livePendingFollowupRef.current) {
+              livePendingFollowupRef.current = false;
+              scheduleNext(800 - elapsed);
+            } else {
+              scheduleNext(1000 - elapsed);
+            }
+          }
+        }
       }
     };
 
-    void loadScenePage();
-    return () => {
-      cancelled = true;
-    };
-  }, [expanded, needSingleSceneAutoLoad, task.task_id, task.revision, task.category, activeTaskSnapshot]);
+    liveRefreshFnRef.current = refreshExpandedScenePage;
+    liveScheduleFnRef.current = scheduleNext;
+    const initialElapsed = Date.now() - lastLiveRefreshAtRef.current;
+    scheduleNext(1000 - initialElapsed);
 
-  const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
-    ? scenePage
-    : null;
-  const rawSceneItems = currentScenePage?.items ?? task.scene_items;
+    return () => {
+      sessionCancelled = true;
+      liveSessionActiveRef.current = false;
+      livePendingFollowupRef.current = false;
+      liveRefreshFnRef.current = null;
+      liveScheduleFnRef.current = null;
+      liveRefreshGenRef.current += 1;
+      liveRefreshInFlightRef.current = false;
+      clearScheduledTimer();
+    };
+  }, [
+    expanded,
+    isActiveTaskForLiveRefresh,
+    hasCachedSingleScene,
+    isCurrentScenePageError,
+    task.task_id,
+    task.revision,
+    task.status,
+    task.category,
+    t,
+  ]);
+
+  // Telemetry nudge effect: NEVER cancels in-flight reads; marks pendingFollowup
+  // when a read is already running or coalesces into the single scheduled timer.
+  useEffect(() => {
+    const telemetryChanged = prevLiveProgressKeyRef.current !== liveProgressKey;
+    prevLiveProgressKeyRef.current = liveProgressKey;
+    if (
+      !telemetryChanged ||
+      !expanded ||
+      !isActiveTaskForLiveRefresh ||
+      !hasCachedSingleScene ||
+      !liveSessionActiveRef.current
+    ) {
+      return;
+    }
+    if (liveRefreshInFlightRef.current) {
+      livePendingFollowupRef.current = true;
+      return;
+    }
+    const elapsed = Date.now() - lastLiveRefreshAtRef.current;
+    if (elapsed >= 800) {
+      void liveRefreshFnRef.current?.();
+    } else {
+      liveScheduleFnRef.current?.(800 - elapsed);
+    }
+  }, [liveProgressKey, expanded, isActiveTaskForLiveRefresh, hasCachedSingleScene]);
+
+  const currentScenePage =
+    scenePage?.taskId === task.task_id &&
+    (scenePage.revision === task.revision ||
+      (expanded && !isCurrentScenePageError && scenePage.revision <= task.revision))
+      ? scenePage
+      : null;
+  const rawSceneItems =
+    isCurrentScenePageError && scenePage?.revision !== task.revision
+      ? undefined
+      : (currentScenePage?.items ?? task.scene_items);
   const sceneItems = useMemo(
-    () => (rawSceneItems ? sortTaskSceneItemsByPriority(rawSceneItems) : rawSceneItems),
+    () => (rawSceneItems ? groupBurstCompanionItems(rawSceneItems) : rawSceneItems),
     [rawSceneItems]
   );
   const taskEstimatedBytes = lookupSubsetSizeEstimate(task.task_id, task.scene_ids);
@@ -386,32 +1013,49 @@ export function DownloadTaskRow({
     }
   };
 
+  const renderOrbitItemRow = (companion: ApplicationTask, item: TaskSceneItem, pageRevision: number, indented: boolean) => {
+    const key = `orbit:${companion.task_id}:${item.item_id}`;
+    return (
+      <OrbitChildRow
+        key={key}
+        task={companion}
+        item={item}
+        sourcePaused={!isIndependentOrbit && task.status === "paused"}
+        indented={indented}
+        revisionChanged={pageRevision !== companion.revision}
+        action={orbitAction?.key === key ? orbitAction.kind : null}
+        error={orbitActionErrors[key] || null}
+        onAction={(target, targetItem, kind) => void runOrbitAction(target, targetItem, kind)}
+      />
+    );
+  };
+
   const orbitRowsForScene = (sceneId: string) => orbitTasks.flatMap((companion) => {
     const page = orbitPages[companion.task_id];
-    if (!page || page.failed || page.taskId !== companion.task_id || page.revision !== companion.revision) return [];
+    if (!page || page.failed || page.taskId !== companion.task_id) return [];
     return page.items
       .filter((item) => item.scene_id === sceneId)
-      .map((item) => {
-        const key = `orbit:${companion.task_id}:${item.item_id}`;
-        return (
-          <OrbitChildRow
-            key={key}
-            task={companion}
-            item={item}
-            sourcePaused={task.status === "paused"}
-            indented={!independentOrbit}
-            revisionChanged={page.revision !== companion.revision}
-            action={orbitAction?.key === key ? orbitAction.kind : null}
-            error={orbitActionErrors[key] || null}
-            onAction={(target, targetItem, kind) => void runOrbitAction(target, targetItem, kind)}
-          />
-        );
-      });
+      .map((item) => renderOrbitItemRow(companion, item, page.revision, !isIndependentOrbit));
   });
+
+  const independentOrbitRows = () => {
+    const page = orbitPages[task.task_id];
+    if (page?.failed) return [];
+    if (page && page.taskId === task.task_id) {
+      return page.items.map((item) => renderOrbitItemRow(task, item, page.revision, false));
+    }
+    if (task.scene_items && task.scene_items.length > 0) {
+      return task.scene_items.map((item) => renderOrbitItemRow(task, item, task.revision, false));
+    }
+    return [];
+  };
 
   const orbitPageMessages = () => orbitTasks.map((companion) => {
     const page = orbitPages[companion.task_id];
-    if (!page || page.revision !== companion.revision) {
+    if (!page) {
+      if (isIndependentOrbit && companion.task_id === task.task_id && task.scene_items && task.scene_items.length > 0) {
+        return null;
+      }
       return <OrbitPageMessage key={companion.task_id} failed={false} onRetry={() => retryOrbitPage(companion.task_id)} />;
     }
     if (page.failed) {
@@ -446,12 +1090,25 @@ export function DownloadTaskRow({
     item: TaskSceneItem,
     action: UnifiedTaskItemAction,
   ) => {
-    if (!onItemAction || !item.item_id || itemBusyKey) return;
-    const key = `${item.item_id}:${action}`;
+    const memberIds = eligibleMemberIdsForAction(item, action);
+    if (!onItemAction || memberIds.length === 0 || itemBusyKey) return;
+    const key = `${memberIds[0]}:${action}`;
     setItemBusyKey(key);
     setActionError(null);
     try {
-      await onItemAction(task, item, action);
+      for (const memberId of memberIds) {
+        await onItemAction(
+          task,
+          memberId === item.item_id
+            ? item
+            : {
+                ...item,
+                item_id: memberId,
+                status: item.member_statuses?.[memberId] ?? item.status,
+              },
+          action,
+        );
+      }
     } catch (err: unknown) {
       setActionError(resolveTaskActionErrorText(err, t("downloads.task.actionFailed")));
     } finally {
@@ -461,42 +1118,453 @@ export function DownloadTaskRow({
 
   const sceneCount =
     task.scene_items?.length || task.scene_ids?.length || task.items_count || 0;
-  const hasMultiScene = sceneCount >= 1 || orbitTasks.length > 0;
+  const hasMultiScene = sceneCount >= 1 || orbitTasks.length > 0 || isIndependentOrbit;
   const [detailsExpanded, setDetailsExpanded] = useState(false);
   const detailExpanded = !compact && (hasMultiScene ? expanded : detailsExpanded);
   const expandLabel = t(detailExpanded
-    ? (orbitTasks.length > 0 ? "downloads.row.collapseScenesAndCompanions" : "downloads.row.collapseScenes")
-    : (orbitTasks.length > 0 ? "downloads.row.expandScenesAndCompanions" : "downloads.row.expandScenes"));
+    ? (isIndependentOrbit ? "downloads.row.collapseScenes" : orbitTasks.length > 0 ? "downloads.row.collapseScenesAndCompanions" : "downloads.row.collapseScenes")
+    : (isIndependentOrbit ? "downloads.row.expandScenes" : orbitTasks.length > 0 ? "downloads.row.expandScenesAndCompanions" : "downloads.row.expandScenes"));
 
   const isGacosWebform = isGacosWebformTask(task);
+  const isGacosSubmitted = isGacosSubmissionConfirmed(task);
   const isHistoryRow = isTaskHistoryRow(task);
-  const displayTitle = normalizeTaskDisplayName(task);
+  const currentNisarState =
+    nisarMetaState?.taskId === task.task_id && nisarMetaState.revision === task.revision
+      ? nisarMetaState
+      : null;
+  const currentNisarItems: readonly NisarHierarchyItemInput[] =
+    currentNisarState && currentNisarState.items.length > 0
+      ? currentNisarState.items
+      : sceneItems && sceneItems.length > 0
+        ? (sceneItems as readonly NisarHierarchyItemInput[]).map((item, index) => {
+            const fallbackMeta =
+              (item as { metadata?: Record<string, unknown> | null }).metadata ??
+              (item.item_id
+                ? inlineItems.find((candidate) => candidate.item_id === item.item_id)?.metadata
+                : undefined) ??
+              (item.scene_id
+                ? inlineItems.find((candidate) => candidate.scene_id === item.scene_id)?.metadata
+                : undefined) ??
+              inlineItems[index]?.metadata ??
+              null;
+            return fallbackMeta ? { ...item, metadata: fallbackMeta } : item;
+          })
+        : inlineItems;
+  const isBurstTask = isSentinel1BurstTask(task, currentNisarItems);
+  const displayTitle = normalizeTaskDisplayName(task, currentNisarItems);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
   const dataChannelLabel = taskDataChannelLabel(task.data_channel);
   const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
-  const showDataChannel = task.data_channel !== undefined;
+  const showDataChannel =
+    typeof task.data_channel === "string" && task.data_channel.trim().length > 0;
   const isDem = task.category === "dem_convert";
-  const badgeMeta = taskProductBadgeMeta(task);
-  const dataType =
-    badgeMeta.label === "精密轨道 POEORB" && badgeMeta.label === displayTitle
-      ? t("downloads.row.companionOrbitBadge")
-      : isGacosWebform && badgeMeta.label === displayTitle
-        ? t("downloads.row.gacosTypeBadge")
-        : badgeMeta.label;
-  const cachedSingleSceneId =
-    scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
-  const singleSceneName =
-    !isGacosWebform && sceneCount === 1
-      ? sceneItems?.[0]?.scene_id || cachedSingleSceneId || task.scene_ids?.[0] || null
+  const currentNisarTotalCount =
+    currentNisarState?.totalCount ??
+    (currentScenePage ? currentScenePage.items.length + currentScenePage.hiddenCount : null) ??
+    task.items_count ??
+    null;
+  const currentNisarFirstItem = currentNisarItems[0] ?? null;
+  const nisarMeta = nisarTaskHierarchyMeta(task, currentNisarItems, {
+    loadedCount: currentNisarItems.length,
+    totalCount: currentNisarTotalCount,
+  });
+  const liveSynthSeqRef = useRef(1_000_000_000);
+  const [cooldownUntilMs, setCooldownUntilMs] = useState<number>(0);
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
+  const isBhoonidhiTask = useMemo(() => {
+    const providerText = `${task.provider ?? ""} ${task.source_provider_id ?? ""} ${task.dataset ?? ""}`.toLowerCase();
+    if (providerText.includes("bhoonidhi") || providerText.includes("isro")) return true;
+    if ((task.scene_ids ?? []).some((id) => /^NISAR_S\d*_/i.test(id || ""))) return true;
+    return currentNisarItems.some((item) => {
+      const meta = item.metadata && typeof item.metadata === "object"
+        ? (item.metadata as Record<string, unknown>)
+        : null;
+      const metaProv = typeof meta?.provider_id === "string" ? meta.provider_id.toLowerCase() : "";
+      const metaBand = typeof meta?.band === "string" ? meta.band.toUpperCase() : "";
+      return metaProv.includes("bhoonidhi") || metaProv.includes("isro") || metaBand === "S";
+    });
+  }, [task.provider, task.source_provider_id, task.dataset, task.scene_ids, currentNisarItems]);
+  const prevCooldownProgressRef = useRef({
+    status: task.status,
+    doneBytes: task.done_bytes,
+    completedCount: task.completed_items_count ?? 0,
+    failedCount: task.failed_items_count ?? 0,
+  });
+  useEffect(() => {
+    const prev = prevCooldownProgressRef.current;
+    const next = {
+      status: task.status,
+      doneBytes: task.done_bytes,
+      completedCount: task.completed_items_count ?? 0,
+      failedCount: task.failed_items_count ?? 0,
+    };
+    prevCooldownProgressRef.current = next;
+    if (!isActiveTaskForLiveRefresh) {
+      setCooldownUntilMs(0);
+      return;
+    }
+    const progressChanged =
+      prev.status !== next.status ||
+      prev.doneBytes !== next.doneBytes ||
+      prev.completedCount !== next.completedCount ||
+      prev.failedCount !== next.failedCount;
+    const flowing = typeof task.bytes_per_second === "number" && task.bytes_per_second > 0;
+    if (progressChanged || flowing) {
+      setCooldownUntilMs(0);
+    }
+  }, [
+    isActiveTaskForLiveRefresh,
+    task.status,
+    task.done_bytes,
+    task.bytes_per_second,
+    task.completed_items_count,
+    task.failed_items_count,
+  ]);
+  useEffect(() => {
+    if (!isActiveTaskForLiveRefresh) {
+      setCooldownUntilMs(0);
+      return;
+    }
+    return subscribeDesktopHostEvent<Record<string, unknown>>(
+      "download:rate-limit-cooldown",
+      (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        if (typeof payload.task_id === "string" && payload.task_id !== task.task_id) return;
+        const evProvider = typeof payload.provider_id === "string" ? payload.provider_id.toLowerCase() : "";
+        if (evProvider.includes("bhoonidhi") && !isBhoonidhiTask) return;
+        const remSecs =
+          typeof payload.remaining_seconds === "number" && Number.isFinite(payload.remaining_seconds)
+            ? payload.remaining_seconds
+            : 0;
+        if (remSecs <= 0) {
+          setCooldownUntilMs(0);
+          return;
+        }
+        const untilMs =
+          typeof payload.cooldown_until_ms === "number" && payload.cooldown_until_ms > 0
+            ? payload.cooldown_until_ms
+            : Date.now() + remSecs * 1000;
+        setCooldownNowMs(Date.now());
+        setCooldownUntilMs(untilMs);
+      },
+    );
+  }, [isActiveTaskForLiveRefresh, isBhoonidhiTask, task.task_id]);
+  useEffect(() => {
+    if (!isActiveTaskForLiveRefresh || cooldownUntilMs <= Date.now()) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setCooldownNowMs(now);
+      if (cooldownUntilMs <= now) {
+        setCooldownUntilMs(0);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isActiveTaskForLiveRefresh, cooldownUntilMs]);
+  const cooldownRemainingSecs =
+    isActiveTaskForLiveRefresh && cooldownUntilMs > cooldownNowMs
+      ? Math.max(1, Math.ceil((cooldownUntilMs - cooldownNowMs) / 1000))
+      : 0;
+  const rateLimitCooldownLine =
+    cooldownRemainingSecs > 0
+      ? t(
+          isBhoonidhiTask
+            ? "downloads.row.rateLimitCooldownIsro"
+            : "downloads.row.rateLimitCooldownGeneric",
+          { seconds: cooldownRemainingSecs },
+        )
       : null;
 
+  const [liveSynthesisEvents, setLiveSynthesisEvents] = useState<TaskEventLike[]>([]);
+  const [persistedSynthesisEvents, setPersistedSynthesisEvents] = useState<{
+    taskId: string;
+    revision: number;
+    status: "resolved" | "failed";
+    events: TaskEventLike[];
+  } | null>(null);
+  const badgeMeta = taskProductBadgeMeta(task, currentNisarItems);
+  const rowEventLikes: readonly TaskEventLike[] = useMemo(() => {
+    const persisted =
+      persistedSynthesisEvents?.taskId === task.task_id &&
+      persistedSynthesisEvents.revision === task.revision
+        ? persistedSynthesisEvents.events
+        : [];
+    return [...persisted, ...liveSynthesisEvents];
+  }, [liveSynthesisEvents, persistedSynthesisEvents, task.task_id, task.revision]);
+  const synthesisSummary = useMemo(
+    () => taskMultiframeSynthesisSummary(task, currentNisarItems, rowEventLikes),
+    [task, currentNisarItems, rowEventLikes],
+  );
+  const stitchMeta = taskStitchMeta(task, currentNisarItems, rowEventLikes);
+
+  const hasCanonicalStitchedOutput = useMemo(
+    () =>
+      hasCanonicalNisarStitchedOutput(currentNisarItems) ||
+      Boolean(task.card_summary?.stitch_outcome?.has_canonical_output),
+    [currentNisarItems, task.card_summary?.stitch_outcome?.has_canonical_output],
+  );
+
+  useEffect(() => {
+    setLiveSynthesisEvents([]);
+    return subscribeDesktopHostEvent<Record<string, unknown>>(
+      "nisar:subset-mosaic-done",
+      (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        if (payload.task_id !== task.task_id) return;
+        if (payload.warning_kind === "manifest_write_failed") return;
+        const rawMode = typeof payload.mode === "string" ? payload.mode : null;
+        const rawCode = typeof payload.code === "string" ? payload.code : null;
+        const cleanCode = extractAllowlistedMultiframeCode(rawCode);
+        const rawGroupId = typeof payload.group_id === "string" ? payload.group_id.trim() : "";
+        const isFallback = payload.fallback_separate === true;
+        const isOk = !isFallback && payload.ok === true;
+        if (!isFallback && !isOk) return;
+        liveSynthSeqRef.current += 1;
+        setLiveSynthesisEvents((prev) => [
+          ...prev,
+          {
+            sequence: liveSynthSeqRef.current,
+            group_id: rawGroupId || null,
+            ok: isOk,
+            fallback_separate: isFallback,
+            event_kind: "updated",
+            code: cleanCode,
+            payload: {
+              mode: rawMode,
+              group_id: rawGroupId || null,
+              ok: isOk,
+              fallback_separate: isFallback,
+              ...(cleanCode ? { code: cleanCode } : {}),
+            },
+          },
+        ]);
+      },
+    );
+  }, [task.task_id]);
+
+  // After restart, always verify persisted task_events once for completed
+  // stitch-flagged tasks, tasks with canonical _CONCAT/_MOSAIC filenames (a
+  // mixed-group task can have both a stitched output and a separate
+  // fallback_separate group), and completed multi-scene NISAR tasks whose
+  // stitch completion may exist only as a persisted task event.
+  const isMultiSceneTask =
+    (task.items_count ?? 0) >= 2 ||
+    (task.completed_items_count ?? 0) >= 2 ||
+    (task.scene_ids?.length ?? 0) >= 2 ||
+    currentNisarItems.length >= 2;
+  const shouldCheckPersistedFallback =
+    !hasMaterializedSummary &&
+    task.status === "completed" &&
+    (stitchMeta !== null ||
+      hasCanonicalStitchedOutput ||
+      (isNisarTask && isMultiSceneTask)) &&
+    (persistedSynthesisEvents?.taskId !== task.task_id ||
+      persistedSynthesisEvents.revision !== task.revision);
+  useEffect(() => {
+    if (!shouldCheckPersistedFallback) return;
+    let cancelled = false;
+    const taskId = task.task_id;
+    const revision = task.revision;
+    void loadPaginatedTaskEvents({
+      task_id: taskId,
+      expected_revision: revision,
+      page_size: 50,
+      isCancelled: () => cancelled,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const mapped: TaskEventLike[] = res.allItems.map((ev) => ({
+          sequence: ev.sequence,
+          item_label: ev.item_label,
+          event_kind: ev.event_kind,
+          code: ev.code,
+          message_zh: ev.message_zh,
+        }));
+        setPersistedSynthesisEvents({
+          taskId,
+          revision,
+          status: res.fullyResolved ? "resolved" : "failed",
+          events: mapped,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPersistedSynthesisEvents({
+            taskId,
+            revision,
+            status: "failed",
+            events: [],
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldCheckPersistedFallback, task.task_id, task.revision]);
+  const persistedLookupResolved =
+    persistedSynthesisEvents?.taskId === task.task_id &&
+    persistedSynthesisEvents.revision === task.revision &&
+    persistedSynthesisEvents.status === "resolved";
+  const isTerminalStitchTask =
+    task.status === "completed" ||
+    task.status === "failed" ||
+    task.status === "cancelled";
+  const csStitch = task.card_summary?.stitch_outcome ?? null;
+  const hasFallbackOnly = synthesisSummary.hasAnyFallback && !synthesisSummary.hasAnyCompleted;
+  // Fail closed for canonical stitched filenames on completed tasks: never show
+  // the stitch icon while fallback verification is pending/failed or if
+  // fallback_separate is present without a confirmed stitch completion event.
+  const showStitchBadge =
+    stitchMeta !== null &&
+    !hasFallbackOnly &&
+    (task.status === "completed"
+      ? (synthesisSummary.hasAnyCompleted && !hasFallbackOnly) ||
+        (hasMaterializedSummary &&
+          (csStitch?.status === "stitched" || csStitch?.status === "mixed")) ||
+        (hasCanonicalStitchedOutput &&
+          (persistedLookupResolved ||
+            (hasMaterializedSummary && csStitch?.status !== "fallback_separate")) &&
+          !synthesisSummary.hasAnyFallback)
+      : !isTerminalStitchTask);
+  const stitchTooltip = stitchMeta
+    ? stitchMeta.mode === "s1_burst_safe"
+      ? t("downloads.row.stitchS1BurstSafeTooltip")
+      : stitchMeta.mode === "rslc_concat"
+        ? t("downloads.row.stitchRslcConcatTooltip")
+        : t("downloads.row.stitchL2MosaicTooltip")
+    : "";
+  const subsetPlanSummary = taskScienceParamSummary(task, {
+    items: currentNisarItems,
+    envelope: currentNisarState?.envelope ?? inlineSubsetEnvelope ?? null,
+    metadata: currentNisarFirstItem?.metadata ?? null,
+  });
+  const dataType =
+    isGacosWebform && badgeMeta.label === displayTitle
+      ? t("downloads.row.gacosTypeBadge")
+      : badgeMeta.label;
+  const showProductBadge = Boolean(
+    dataType &&
+      dataType !== "—" &&
+      dataType !== displayTitle &&
+      !(isOrbitTask && displayTitle.toUpperCase().includes(dataType.toUpperCase())),
+  );
+  const cachedSingleSceneId =
+    scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
+  const materializedSingleScene =
+    !isGacosWebform ? (task.card_summary?.single_scene_name ?? null) : null;
+  const orbitItem = isOrbitTask ? orbitPages[task.task_id]?.items[0] ?? task.scene_items?.[0] : null;
+  const rawSingleSceneName =
+    !isGacosWebform && sceneCount === 1
+      ? (orbitItem && orbitFileName(orbitItem)) ||
+        materializedSingleScene ||
+        sceneItems?.[0]?.scene_id ||
+        cachedSingleSceneId ||
+        task.scene_ids?.[0] ||
+        null
+      : null;
+  const singleSceneName = rawSingleSceneName
+    ? formatReadableSceneId(rawSingleSceneName)
+    : null;
+
+  const effectiveTotalBytes = !isNisarSubsetTask
+    ? resolveTaskEffectiveTotalBytes(
+        isBurstTask && !task.card_summary?.is_burst_task
+          ? { ...task, dataset: task.dataset || "SLC-BURST" }
+          : task,
+      )
+    : typeof task.total_bytes === "number" && task.total_bytes > 0
+      ? task.total_bytes
+      : null;
   const hasTotalBytes =
-    typeof task.total_bytes === "number" &&
-    task.total_bytes > 0 &&
+    typeof effectiveTotalBytes === "number" &&
+    effectiveTotalBytes > 0 &&
     task.bytes_reported !== false;
   const percent = hasTotalBytes
-    ? Math.min(100, Math.round((task.done_bytes / task.total_bytes!) * 100))
+    ? Math.min(100, Math.round((task.done_bytes / effectiveTotalBytes!) * 100))
     : null;
+  const runningSceneItems = sceneItems?.filter((item) => item.status === "running") ?? [];
+  const hasActiveSpeed =
+    typeof task.bytes_per_second === "number" && task.bytes_per_second > 0;
+  const currentNetworkBytes =
+    typeof task.network_bytes_received === "number" &&
+    Number.isFinite(task.network_bytes_received)
+      ? Math.max(0, task.network_bytes_received)
+      : null;
+  const byteProgressRef = useRef<{
+    taskId: string;
+    doneBytes: number;
+    networkBytes: number | null;
+    lastAdvanceAtMs: number;
+  }>({
+    taskId: task.task_id,
+    doneBytes: task.done_bytes,
+    networkBytes: currentNetworkBytes,
+    lastAdvanceAtMs: Date.now(),
+  });
+  if (byteProgressRef.current.taskId !== task.task_id) {
+    byteProgressRef.current = {
+      taskId: task.task_id,
+      doneBytes: task.done_bytes,
+      networkBytes: currentNetworkBytes,
+      lastAdvanceAtMs: Date.now(),
+    };
+  } else if (
+    task.done_bytes > byteProgressRef.current.doneBytes ||
+    (currentNetworkBytes !== null &&
+      (byteProgressRef.current.networkBytes === null ||
+        currentNetworkBytes > byteProgressRef.current.networkBytes))
+  ) {
+    byteProgressRef.current = {
+      taskId: task.task_id,
+      doneBytes: task.done_bytes,
+      networkBytes: currentNetworkBytes,
+      lastAdvanceAtMs: Date.now(),
+    };
+  }
+  const [speedCheckNowMs, setSpeedCheckNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const nowMs = Date.now();
+    setSpeedCheckNowMs(nowMs);
+    if (task.status !== "running" || !hasActiveSpeed) {
+      return;
+    }
+    const elapsed = nowMs - byteProgressRef.current.lastAdvanceAtMs;
+    const delay = Math.max(50, STALE_SPEED_IDLE_MS - elapsed);
+    const timer = window.setTimeout(() => {
+      setSpeedCheckNowMs(Date.now());
+    }, delay);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [task.task_id, task.status, hasActiveSpeed, task.done_bytes, currentNetworkBytes]);
+
+  const speedIsStale = isDownloadSpeedStale({
+    isRunning: task.status === "running",
+    hasPositiveSpeed: hasActiveSpeed,
+    lastByteAdvanceAtMs: byteProgressRef.current.lastAdvanceAtMs,
+    nowMs: speedCheckNowMs,
+  });
+  const effectiveSpeedFormatted = speedIsStale ? undefined : task.speed_formatted;
+  const isTerminalTask =
+    task.status === "completed" ||
+    task.status === "failed" ||
+    task.status === "cancelled" ||
+    task.status === "interrupted";
+  const isPrePlanSubset = isNisarSubsetTask && !hasTotalBytes && !isTerminalTask;
+  const allRunningItemsFinalizing =
+    runningSceneItems.length > 0 &&
+    runningSceneItems.every(
+      (item) =>
+        typeof item.total_bytes === "number" &&
+        item.total_bytes > 0 &&
+        item.done_bytes >= item.total_bytes,
+    );
+  const isTaskFinalizing =
+    task.status === "running" &&
+    task.category !== "dem_convert" &&
+    !hasActiveSpeed &&
+    ((hasTotalBytes && task.done_bytes >= effectiveTotalBytes!) || allRunningItemsFinalizing);
 
   const progressFillClass =
     task.status === "completed"
@@ -516,7 +1584,7 @@ export function DownloadTaskRow({
       : isTaskFallbackEligible(task);
   const rawActions = getAvailableTaskActions(
     task.status,
-    outputDir !== null,
+    outputDir !== null && !isGacosWebform,
     replayableSearch,
   );
   const compactAllowed = new Set([
@@ -530,54 +1598,101 @@ export function DownloadTaskRow({
   const scopedActions = compact
     ? rawActions.filter((action) => compactAllowed.has(action))
     : rawActions;
-  const actions = isGacosWebform
+  const filteredActions = isGacosWebform
     ? scopedActions.filter(
         (action) =>
           action !== "pause" &&
           action !== "resume" &&
           action !== "retry" &&
           action !== "retry_fallback" &&
+          action !== "open_folder" &&
           !(isHistoryRow && action === "cancel")
       )
     : scopedActions;
+  const actions =
+    isGacosWebform && !filteredActions.includes("details")
+      ? [...filteredActions, "details" as const]
+      : filteredActions;
 
   // 拼接第二行摘要信息
-  const line2Parts: string[] = [];
-  if (providerLabel && !isDem) line2Parts.push(providerLabel);
-  if (task.dataset && !shouldHideRedundantDatasetToken(task.dataset)) {
-    line2Parts.push(task.dataset);
+  const line2Parts: Array<{ text: string; isSpeed?: boolean }> = [];
+  if (providerLabel && !isDem) line2Parts.push({ text: providerLabel });
+  if (
+    task.dataset &&
+    !shouldHideRedundantDatasetToken(task.dataset) &&
+    !(isBurstTask && task.dataset.trim().toUpperCase() === "SLC-BURST") &&
+    !isOrbitTask
+  ) {
+    line2Parts.push({ text: task.dataset });
   }
   if (isGacosWebform) {
-    line2Parts.push(t("downloads.row.gacosSubmittedEmail"));
+    if (isGacosSubmitted) {
+      line2Parts.push({ text: t("downloads.row.gacosSubmittedEmail") });
+    } else if (task.status === "failed") {
+      line2Parts.push({ text: t("downloads.row.gacosRequestFailed") });
+    } else {
+      line2Parts.push({ text: t("downloads.row.gacosPendingSubmission") });
+    }
   } else {
     if (typeof task.items_count === "number" && task.items_count > 0) {
-      const done =
-        typeof task.completed_items_count === "number"
-          ? task.completed_items_count
-          : task.status === "completed"
-            ? task.items_count
-            : 0;
-      line2Parts.push(
-        task.items_unit === "files"
-          ? t("downloads.row.fileCount", { done, total: task.items_count })
-          : t("downloads.row.sceneCount", { done, total: task.items_count })
-      );
+      const counts = computeBurstDisplayCounts({
+        itemsCount: task.items_count,
+        completedItemsCount: task.completed_items_count,
+        taskStatus: task.status,
+        itemsUnit: task.items_unit,
+        isOrbitTask,
+        isBurstTask,
+        rawSceneItems,
+        groupedSceneItems: sceneItems,
+        hiddenCount: currentScenePage?.hiddenCount ?? 0,
+        burstLogicalCount: task.card_summary?.burst_logical_count ?? null,
+        burstCompletedCount: task.card_summary?.burst_completed_count ?? null,
+      });
+      line2Parts.push({
+        text:
+          counts.unit === "files"
+            ? t("downloads.row.fileCount", { done: counts.done, total: counts.total })
+            : t("downloads.row.sceneCount", { done: counts.done, total: counts.total }),
+      });
     }
-    const sizeText = taskCardSizeLine(task, formatBytes);
-    const showFinalSize = !isDem || task.status === "completed";
-    if (showFinalSize && sizeText) line2Parts.push(sizeText);
-    if (typeof task.network_bytes_received === "number" || isDem) {
-      line2Parts.push(
-        t("downloads.row.networkReceived", {
+    const hasNetworkBytes =
+      typeof task.network_bytes_received === "number" || isDem;
+    const effectiveSizeTask =
+      isNisarSubsetTask && task.status === "completed" && task.done_bytes > 0
+        ? { ...task, total_bytes: task.done_bytes }
+        : isNisarSubsetTask && !(typeof task.total_bytes === "number" && task.total_bytes > 0)
+          ? { ...task, source_total_bytes: null }
+          : !isNisarSubsetTask && effectiveTotalBytes !== null && !(typeof task.total_bytes === "number" && task.total_bytes > 0)
+            ? { ...task, total_bytes: effectiveTotalBytes }
+            : task;
+    const sizeText = isPrePlanSubset
+      ? taskEstimatedBytes && taskEstimatedBytes > 0
+        ? t("shared.taskCard.planningSubsetWithEstimate", {
+            total: formatBytes(taskEstimatedBytes),
+          })
+        : hasNetworkBytes || task.done_bytes === 0
+          ? t("shared.taskCard.planningSubset")
+          : t("shared.taskCard.planningSubsetBytes", {
+              done: formatBytes(task.done_bytes),
+            })
+      : taskCardSizeLine(effectiveSizeTask, formatBytes);
+    const showFinalSize = (!isDem || task.status === "completed") && (!isOrbitTask || hasTotalBytes);
+    if (showFinalSize && sizeText) line2Parts.push({ text: sizeText });
+    if (hasNetworkBytes) {
+      line2Parts.push({
+        text: t("downloads.row.networkReceived", {
           bytes: typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--",
         }),
-      );
+      });
     }
-    if (task.status === "running") {
-      line2Parts.push(t("downloads.row.speed", { speed: task.speed_formatted ?? "--" }));
+    if (task.status === "running" && !isTaskFinalizing) {
+      line2Parts.push({
+        text: t("downloads.row.speed", { speed: effectiveSpeedFormatted ?? "--" }),
+        isSpeed: true,
+      });
     }
-    if (task.status === "running" && eta.kind !== "hidden") {
-      line2Parts.push(eta.textZh);
+    if (task.status === "running" && !isTaskFinalizing && !isPrePlanSubset && eta.kind !== "hidden") {
+      line2Parts.push({ text: formatTaskEta(eta) });
     }
   }
 
@@ -613,7 +1728,28 @@ export function DownloadTaskRow({
               type="button"
               onClick={() => {
                 if (hasMultiScene) {
-                  if (expanded) setScenePage(null);
+                  if (expanded) {
+                    setScenePageError(null);
+                  } else {
+                    const cached = getCachedTaskScenePage(task.task_id);
+                    if (
+                      cached &&
+                      (!scenePage ||
+                        scenePage.taskId !== task.task_id ||
+                        cached.revision >= scenePage.revision)
+                    ) {
+                      setScenePage(cached);
+                    }
+                    const effectiveCached =
+                      cached ?? (scenePage?.taskId === task.task_id ? scenePage : null);
+                    if (
+                      effectiveCached &&
+                      effectiveCached.items.length > 0 &&
+                      effectiveCached.revision === task.revision
+                    ) {
+                      setExpandRevalidateSeq((current) => current + 1);
+                    }
+                  }
                   setExpanded((prev) => !prev);
                 } else {
                   setDetailsExpanded((prev) => !prev);
@@ -648,24 +1784,60 @@ export function DownloadTaskRow({
               >
                 {displayTitle}
               </span>
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1 shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-muted leading-tight",
-                  badgeMeta.isSubset && "border border-sp-line text-sp-text-secondary"
-                )}
-                title={badgeMeta.isSubset ? t("downloads.row.subsetAoiDelivery", { label: dataType }) : dataType}
-              >
-                <span>{dataType}</span>
-                {badgeMeta.isSubset && (
-                  <span
-                    data-testid="subset-scissors-badge"
-                    className="inline-flex h-3.5 w-3.5 items-center justify-center bg-transparent text-sp-text-secondary"
-                    title={t("downloads.row.subsetAoiShort")}
-                  >
-                    <Scissors className="-rotate-45 h-3 w-3" />
-                  </span>
-                )}
-              </span>
+              {nisarMeta ? (
+                <>
+                  {nisarMeta.attributeLabel && (
+                    <span
+                      data-testid="nisar-attribute-badge"
+                      className="inline-flex items-center shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs font-semibold text-sp-text-secondary leading-tight"
+                      title={nisarMeta.attributeLabel}
+                    >
+                      {nisarMeta.attributeLabel}
+                    </span>
+                  )}
+                  {nisarMeta.isSubset && (
+                    <span
+                      data-testid="subset-scissors-badge"
+                      role="img"
+                      aria-label={t("downloads.row.rangeSubsetBadge")}
+                      title={t("downloads.row.rangeSubsetBadge")}
+                      className="inline-flex items-center justify-center shrink-0 border-0 bg-transparent p-0 text-sp-text-secondary"
+                    >
+                      <Scissors aria-hidden="true" className="-rotate-45 h-3.5 w-3.5 shrink-0" />
+                    </span>
+                  )}
+                </>
+              ) : showProductBadge ? (
+                <span
+                  className="inline-flex items-center gap-1 shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-muted leading-tight"
+                  title={badgeMeta.isSubset ? t("downloads.row.subsetAoiDelivery", { label: dataType }) : dataType}
+                >
+                  <span>{dataType}</span>
+                  {badgeMeta.isSubset && (
+                    <span
+                      data-testid="subset-scissors-badge"
+                      role="img"
+                      aria-label={t("downloads.row.rangeSubsetBadge")}
+                      title={t("downloads.row.rangeSubsetBadge")}
+                      className="inline-flex items-center justify-center shrink-0 border-0 bg-transparent p-0 text-sp-text-secondary"
+                    >
+                      <Scissors aria-hidden="true" className="-rotate-45 h-3.5 w-3.5 shrink-0" />
+                    </span>
+                  )}
+                </span>
+              ) : null}
+              {showStitchBadge && stitchMeta && (
+                <span
+                  data-testid="stitch-badge"
+                  data-stitch-mode={stitchMeta.mode}
+                  role="img"
+                  aria-label={stitchTooltip}
+                  title={stitchTooltip}
+                  className="inline-flex items-center justify-center shrink-0 border-0 bg-transparent p-0 text-sp-text-secondary"
+                >
+                  <Combine aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                </span>
+              )}
               {showDataChannel && (
                 <span
                   data-testid="task-data-channel-badge"
@@ -680,12 +1852,12 @@ export function DownloadTaskRow({
                   {dataChannelLabel}
                 </span>
               )}
-              {priority === "high" && (
+              {isTaskInQueue(task.status) && !isHistoryRow && priority === "high" && (
                 <span
                   data-testid="task-priority-badge"
                   className="shrink-0 rounded-sp-sm bg-sp-warning-bg px-1.5 py-0.5 text-xs font-semibold text-sp-warning-text leading-tight"
                 >
-                  置顶
+                  {t("downloads.row.pinnedBadge")}
                 </span>
               )}
             </div>
@@ -694,16 +1866,26 @@ export function DownloadTaskRow({
                 data-testid="task-header-timestamps"
                 className="shrink-0 whitespace-nowrap flex items-center gap-2 text-xs font-mono tabular-nums text-sp-text-muted"
               >
-                {createdAtLabel && <span>创建时间 {createdAtLabel}</span>}
-                {completedAtLabel && <span>结束时间 {completedAtLabel}</span>}
+                {createdAtLabel && <span>{t("downloads.row.createdAt", { time: createdAtLabel })}</span>}
+                {completedAtLabel && <span>{t("downloads.row.finishedAt", { time: completedAtLabel })}</span>}
               </div>
             )}
           </div>
 
+          {/* 行 1.5：NISAR 子集任务的脱敏计划摘要（频段/极化），可审计 */}
+          {subsetPlanSummary && (
+            <div
+              data-testid="nisar-subset-plan-summary"
+              className="text-xs text-sp-text-muted truncate"
+              title={subsetPlanSummary}
+            >
+              {subsetPlanSummary}
+            </div>
+          )}
+
           {/* 进度条：跨越主栏宽度 */}
           <div className="w-full h-1 rounded-full bg-sp-line overflow-hidden">
-            {task.status === "completed" ||
-            (isGacosWebform && (task.status === "paused" || task.status === "queued")) ? (
+            {task.status === "completed" || isGacosSubmitted ? (
               <div className="h-full w-full bg-sp-success-text rounded-full" />
             ) : hasTotalBytes && percent !== null ? (
               <div
@@ -718,51 +1900,63 @@ export function DownloadTaskRow({
             ) : null}
           </div>
 
-          {/* 单景下载直接回显影像名称 */}
-          {singleSceneName && (
+          {/* 单景下载直接回显影像名称（异步加载前预留 18px 占位行） */}
+          {singleSceneName ? (
             <div
               data-testid="single-scene-name"
-              className="font-mono text-xs text-sp-text-secondary truncate"
+              className="h-[18px] leading-[18px] font-mono text-xs text-sp-text-secondary"
               title={singleSceneName}
             >
-              影像: {singleSceneName}
+              <MiddleTruncateText text={t(isOrbitTask ? "downloads.row.singleOrbitLabel" : "downloads.row.singleSceneLabel", { name: singleSceneName })} className="w-full" title={singleSceneName} />
             </div>
-          )}
+          ) : needSingleSceneAutoLoad && !isSingleSceneSettled ? (
+            <div
+              data-testid="single-scene-name-placeholder"
+              aria-hidden="true"
+              className="h-[18px] flex items-center"
+            >
+              {showSingleSceneSkeleton ? (
+                <div className="h-3 w-48 sp-skeleton rounded-sp-sm" />
+              ) : null}
+            </div>
+          ) : null}
 
-          {/* 完整下载中心专属元信息：保存目录置顶于摘要行之前 */}
-          {!compact && outputDir && (
+          {/* 完整下载中心专属元信息：保存目录置顶于摘要行之前（GACOS 邮件交付不显示本地目录） */}
+          {!compact && !isGacosWebform && outputDir && (
             <div
               data-testid="task-page-metadata"
               className="text-xs font-mono text-sp-text-muted truncate"
               title={outputDir}
             >
-              目录 {outputDir}
+              {t("downloads.row.directoryLabel", { path: outputDir })}
             </div>
           )}
 
           {/* 行 2：规范化 provider · 完成/总 景 · 已传/总量 字节 · 实时速度 */}
           <div
             data-testid="task-summary-line"
-            className="text-xs text-sp-text-muted truncate"
+            className="text-xs text-sp-text-muted truncate tabular-nums"
           >
-            {line2Parts.join(" · ")}
+            {line2Parts.map((part, idx) => (
+              <React.Fragment key={idx}>
+                {idx > 0 && " · "}
+                {part.isSpeed ? (
+                  <span className="inline-block min-w-[9ch] tabular-nums">{part.text}</span>
+                ) : (
+                  part.text
+                )}
+              </React.Fragment>
+            ))}
           </div>
 
-          {!compact && !independentOrbit && companions.length > 0 && !expanded && (
-            <div className="flex items-center">
-              <button
-                type="button"
-                data-testid="task-companion-summary-pill"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setExpanded(true);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-full border border-sp-line bg-sp-surface-muted px-2.5 py-0.5 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors cursor-pointer"
-              >
-                <span>
-                  含 {companions.length} 项伴随精轨 · {companionStatusSummaryZh(companions)}
-                </span>
-              </button>
+          {/* 限流冷却提示行（如 ISRO Bhoonidhi HTTP 429 自动退避） */}
+          {rateLimitCooldownLine && (
+            <div
+              data-testid="rate-limit-cooldown-hint"
+              className="flex items-center gap-1 text-xs text-sp-warning-text tabular-nums"
+            >
+              <Info className="h-3 w-3 shrink-0" />
+              <span>{rateLimitCooldownLine}</span>
             </div>
           )}
 
@@ -793,7 +1987,7 @@ export function DownloadTaskRow({
               task.failure?.message_zh?.trim()
               || (firstFailureCode ? explainErrorCode(firstFailureCode) || firstFailureCode : "")
               || (typeof task.failed_items_count === "number" && task.failed_items_count > 0
-                ? `共 ${task.failed_items_count} 项下载失败，点击详情查看原因`
+                ? t("downloads.row.failedItemsSummary", { count: task.failed_items_count })
                 : "");
             const visibleError = stripInternalDiagnosticSuffix(directError || summaryError) || (directError || summaryError);
             const errorCode =
@@ -855,29 +2049,28 @@ export function DownloadTaskRow({
 
         {/* 右侧：状态徽章与 28px 图标操作按钮 */}
         <div className="flex items-center gap-1 shrink-0 ml-2">
-          {isGacosWebform &&
-          (task.status === "paused" || task.status === "queued" || task.status === "completed") ? (
+          {isGacosSubmitted ? (
             <span
               data-testid="gacos-submitted-badge"
               className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-success-bg px-2 text-xs font-medium text-sp-success-text"
             >
-              已提交申请
+              {t("shell.titlebar.taskStatus.gacosSubmitted")}
             </span>
           ) : (
-            <StatusBadge status={task.status} category={task.category} />
+            <StatusBadge
+              status={task.status}
+              category={task.category}
+              finalizing={isTaskFinalizing}
+            />
           )}
 
-          {!compact && !isGacosWebform && onTogglePriority && (
+          {!compact && isTaskInQueue(task.status) && !isHistoryRow && onTogglePriority && (
               <button
                 type="button"
                 onClick={() => void runAction(onTogglePriority)}
                 aria-pressed={priority === "high"}
-                aria-label={priority === "high" ? "取消置顶" : "置顶任务"}
-                title={
-                  priority === "high"
-                    ? "已置顶（点击取消置顶；在队列与历史列表中固定置顶显示）"
-                    : "置顶任务（在列表中置顶显示；暂停中的任务同时恢复并优先调度）"
-                }
+                aria-label={t(priority === "high" ? "downloads.row.unpinTaskAria" : "downloads.row.pinTaskAria")}
+                title={t(priority === "high" ? "downloads.row.unpinTaskTooltip" : "downloads.row.pinTaskTooltip")}
                 className={cn(
                   "sp-row-action-btn flex h-7 w-7 items-center justify-center rounded-sp-sm transition-colors duration-fast ease-sp cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
                   priority === "high"
@@ -983,8 +2176,8 @@ export function DownloadTaskRow({
               data-testid={`delete-history-task-${task.task_id}`}
               onClick={() => void runAction(onDeleteHistory)}
               className="sp-row-action-btn flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text transition-colors duration-fast ease-sp cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
-              aria-label="删除此记录"
-              title="删除此记录（仅移出历史列表，不会删除已下载的本地文件）"
+              aria-label={t("downloads.row.deleteHistoryRecordAria")}
+              title={t("downloads.row.deleteHistoryRecordTooltip")}
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -996,83 +2189,22 @@ export function DownloadTaskRow({
       {detailExpanded && (
         <div id={panelId} role="list" aria-label={t(orbitTasks.length > 0 ? "downloads.row.orbitList" : "downloads.row.sceneList")} className="mt-1 mb-2 ml-6 rounded-[10px] bg-sp-surface-muted/70 p-1.5 max-h-64 overflow-y-auto overflow-x-hidden space-y-0.5">
           <TaskConflictCleanup task={task} expanded={detailExpanded} />
-          {!isGacosWebform && task.status === "completed" && (
+          {isCurrentScenePageError && scenePageError && (
             <div
-              data-testid="download-catalog-bundle-bar"
-              className="mb-1 flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs"
+              role="alert"
+              data-testid="scene-page-refresh-error"
+              className="flex items-center justify-between gap-2 rounded-sp-sm bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text"
             >
-              <span className="text-sp-text-secondary truncate">
-                {externalGisDeliverState === "done" || externalGisDeliverState === "error"
-                  ? externalGisDeliverMsg
-                  : catalogExported
-                    ? "已导出 catalog.geojson（可直接拖入 QGIS）与 README_数据说明.md"
-                    : "导出 QGIS 目录清单文件 (catalog.geojson) 与数据说明 (README.md)"}
-              </span>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  data-testid="export-qgis-catalog-btn"
-                  onClick={() => {
-                    exportDownloadFolderCatalogFiles(task, sceneItems ?? undefined);
-                    setCatalogExported(true);
-                  }}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-0.5 text-xs font-semibold text-sp-accent hover:bg-sp-hover cursor-pointer"
-                >
-                  <FileText className="h-3 w-3" />
-                  <span>{catalogExported ? "重新导出清单" : "导出清单文件"}</span>
-                </button>
-                {(() => {
-                  const deliverDir = taskOutputDir(task);
-                  if (!deliverDir) return null;
-                  return (
-                    <button
-                      type="button"
-                      data-testid="deliver-external-gis-btn"
-                      disabled={externalGisDeliverState === "busy"}
-                      onClick={() => {
-                        setExternalGisDeliverState("busy");
-                        void executeExternalGis({
-                          toolchain: "qgis",
-                          action: "deliver_project",
-                          input_paths: [deliverDir],
-                          output_path: deliverDir,
-                          open_gui: false,
-                        })
-                          .then((res) => {
-                            if (res && res.ok) {
-                              setExternalGisDeliverState("done");
-                              setExternalGisDeliverMsg(
-                                res.project_path ||
-                                  t("shell.pluginsPage.deliverToGisDone"),
-                              );
-                            } else {
-                              setExternalGisDeliverState("error");
-                              setExternalGisDeliverMsg(
-                                t("shell.pluginsPage.deliverToGisFailed"),
-                              );
-                            }
-                          })
-                          .catch((err: unknown) => {
-                            setExternalGisDeliverState("error");
-                            setExternalGisDeliverMsg(
-                              err instanceof Error
-                                ? err.message
-                                : t("shell.pluginsPage.deliverToGisFailed"),
-                            );
-                          });
-                      }}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-0.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer disabled:opacity-50"
-                    >
-                      <FolderOpen className="h-3 w-3" />
-                      <span>
-                        {externalGisDeliverState === "done"
-                          ? t("shell.pluginsPage.deliverToGisDone")
-                          : t("shell.pluginsPage.deliverToGisBtn")}
-                      </span>
-                    </button>
-                  );
-                })()}
-              </div>
+              <span className="truncate">{scenePageError.message}</span>
+              <button
+                type="button"
+                data-testid="scene-page-retry-btn"
+                onClick={retryScenePage}
+                className="shrink-0 inline-flex items-center gap-1 rounded-sp-sm px-1.5 py-0.5 font-semibold text-sp-accent-strong hover:bg-sp-surface cursor-pointer"
+              >
+                <RefreshCw aria-hidden className="h-3 w-3" />
+                <span>{t("downloads.row.retryRefresh")}</span>
+              </button>
             </div>
           )}
           <BurstLocal2SafeActionBar task={task} compact />
@@ -1089,22 +2221,33 @@ export function DownloadTaskRow({
                 />
               );
             })()}
-          {isGacosWebform ? (
+          {isIndependentOrbit ? (
+            <>
+              {independentOrbitRows()}
+              {orbitPageMessages()}
+            </>
+          ) : isGacosWebform ? (
             <div
               data-testid="gacos-submitted-summary"
               className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed"
             >
-              已向 www.gacos.net 提交大气延迟申请，处理完成后结果将直接发送至您配置的接收邮箱。
+              {t("downloads.row.gacosSubmittedSummary")}
             </div>
           ) : sceneItems && sceneItems.length > 0 ? (
             <>
               {sceneItems.map((item) => {
-                const itemTotal =
+                const rawItemTotal =
                   typeof item.total_bytes === "number" && item.total_bytes > 0
                     ? item.total_bytes
                     : null;
+                const itemTotal =
+                  isNisarSubsetTask && item.status === "completed" && item.done_bytes > 0
+                    ? item.done_bytes
+                    : rawItemTotal;
+                const isPrePlanSubsetItem =
+                  isNisarSubsetTask && itemTotal === null && item.status !== "completed";
                 const fallbackItemEst =
-                  itemTotal === null && item.status !== "completed"
+                  !isPrePlanSubsetItem && itemTotal === null && item.status !== "completed"
                     ? (lookupSceneItemSubsetEstimate(task.task_id, item.scene_id) ??
                       (taskEstimatedBytes && sceneItems.length > 0
                         ? Math.round(taskEstimatedBytes / sceneItems.length)
@@ -1117,33 +2260,57 @@ export function DownloadTaskRow({
                     ? 100
                     : 0;
 
+                const isFinalizingItem =
+                  item.status === "running" && itemTotal !== null && item.done_bytes >= itemTotal;
+
+                const rowKey =
+                  item.is_burst_asset && item.burst_group_key
+                    ? `scene:burst:${item.burst_group_key}`
+                    : `scene:${item.item_id ?? item.scene_id}`;
                 return (
-                  <React.Fragment key={`scene:${item.item_id ?? item.scene_id}`}>
+                  <React.Fragment key={rowKey}>
                     <div
                       role="listitem"
                       className="sp-row-compact flex flex-col gap-0.5 rounded-sp-sm px-2 py-1 text-xs transition-colors duration-fast ease-sp hover:bg-sp-hover"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex min-h-6 items-center gap-2.5 min-w-0">
                         <span
                           className={cn(
                             "h-1.5 w-1.5 rounded-full shrink-0",
                             sceneStatusDotClass(item.status)
                           )}
                         />
-                        <span
-                          className="font-mono text-xs truncate flex-1 text-sp-text"
-                          title={item.scene_id}
-                        >
-                          {item.scene_id}
-                        </span>
+                        <MiddleTruncateText
+                          text={item.scene_id}
+                          className="font-mono text-xs flex-1 text-sp-text"
+                        />
+                        {(() => {
+                          const extSummary = burstExtensionSummary(item.asset_basenames);
+                          return extSummary ? (
+                            <span
+                              data-testid="burst-pair-badge"
+                              className="shrink-0 rounded-sp-xs bg-sp-surface px-1.5 py-0.5 font-mono text-xs leading-none text-sp-text-muted border border-sp-line whitespace-nowrap"
+                              title={item.asset_basenames?.join(", ")}
+                            >
+                              {extSummary}
+                            </span>
+                          ) : null;
+                        })()}
                         <div className="w-24 h-1 rounded-full bg-sp-line overflow-hidden shrink-0">
-                          <div
-                            className={cn(
-                              "h-full rounded-full transition-[width] duration-base",
-                              sceneProgressBarFill(item.status)
-                            )}
-                            style={{ width: `${itemPercent}%` }}
-                          />
+                          {item.status === "running" && !itemDenominator ? (
+                            <div
+                              data-testid="scene-indeterminate-bar"
+                              className="h-full w-1/3 bg-sp-accent rounded-full progress-indeterminate-bar"
+                            />
+                          ) : (
+                            <div
+                              className={cn(
+                                "h-full rounded-full transition-[width] duration-base",
+                                sceneProgressBarFill(item.status)
+                              )}
+                              style={{ width: `${itemPercent}%` }}
+                            />
+                          )}
                         </div>
                         <span className="font-mono tabular-nums text-xs text-sp-text-muted shrink-0 text-right min-w-[7.75rem] whitespace-nowrap">
                           {itemTotal ? (
@@ -1152,6 +2319,12 @@ export function DownloadTaskRow({
                             </>
                           ) : item.status === "completed" ? (
                             formatBytes(item.done_bytes)
+                          ) : isPrePlanSubsetItem ? (
+                            item.done_bytes > 0
+                              ? t("downloads.row.planningMetadataBytes", {
+                                  bytes: formatBytes(item.done_bytes),
+                                })
+                              : t("downloads.row.waitingPlanning")
                           ) : fallbackItemEst ? (
                             <>
                               {item.done_bytes > 0 ? `${formatBytes(item.done_bytes)} / ` : ""}
@@ -1164,79 +2337,154 @@ export function DownloadTaskRow({
                           )}
                         </span>
                         <span className="text-xs text-sp-text-muted shrink-0 w-14 text-right">
-                          {t(sceneStatusWord(item.status))}
+                          {isPrePlanSubsetItem && item.status === "running"
+                            ? t("downloads.row.planningStatus")
+                            : t(sceneStatusWord(item.status, isFinalizingItem))}
                         </span>
                         {!compact &&
                           !isGacosWebform &&
                           !independentOrbit &&
                           Boolean(item.item_id) &&
-                          Boolean(onItemAction) && (
-                            <div className="flex items-center gap-0.5 shrink-0">
-                              {(item.status === "running" || item.status === "queued") && (
-                                <button
-                                  type="button"
-                                  disabled={itemBusyKey !== null}
-                                  onClick={() => void runSceneItemAction(item, "pause")}
-                                  aria-label={`暂停 ${item.scene_id}`}
-                                  title="暂停此景下载"
-                                  className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-surface hover:text-sp-text disabled:opacity-50 cursor-pointer"
-                                >
-                                  <Pause className="h-3 w-3" />
-                                </button>
-                              )}
-                              {item.status === "paused" && (
-                                <button
-                                  type="button"
-                                  disabled={itemBusyKey !== null}
-                                  onClick={() => void runSceneItemAction(item, "resume")}
-                                  aria-label={`继续 ${item.scene_id}`}
-                                  title="继续此景下载"
-                                  className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
-                                >
-                                  <Play className="h-3 w-3" />
-                                </button>
-                              )}
-                              {(item.status === "failed" ||
-                                item.status === "cancelled" ||
-                                item.status === "interrupted") && (
-                                <button
-                                  type="button"
-                                  disabled={itemBusyKey !== null}
-                                  onClick={() => void runSceneItemAction(item, "retry")}
-                                  aria-label={`重试 ${item.scene_id}`}
-                                  title="重试此景下载"
-                                  className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-warning-text hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
-                                >
-                                  <RotateCcw className="h-3 w-3" />
-                                </button>
-                              )}
-                              {(item.status === "running" ||
-                                item.status === "queued" ||
-                                item.status === "paused") && (
-                                <button
-                                  type="button"
-                                  disabled={itemBusyKey !== null}
-                                  onClick={() => void runSceneItemAction(item, "cancel")}
-                                  aria-label={`取消 ${item.scene_id}`}
-                                  title="取消此景下载"
-                                  className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50 cursor-pointer"
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
-                              )}
-                            </div>
-                          )}
+                          Boolean(onItemAction) && (() => {
+                            const canPauseItem = eligibleMemberIdsForAction(item, "pause").length > 0;
+                            const canResumeItem = eligibleMemberIdsForAction(item, "resume").length > 0;
+                            const canRetryItem = eligibleMemberIdsForAction(item, "retry").length > 0;
+                            const canCancelItem = eligibleMemberIdsForAction(item, "cancel").length > 0;
+                            if (!canPauseItem && !canResumeItem && !canRetryItem && !canCancelItem) {
+                              return null;
+                            }
+                            return (
+                              <div className="flex items-center gap-0.5 shrink-0">
+                                {canPauseItem && (
+                                  <button
+                                    type="button"
+                                    disabled={itemBusyKey !== null}
+                                    onClick={() => void runSceneItemAction(item, "pause")}
+                                    aria-label={t("downloads.row.pauseSceneAria", { scene: item.scene_id })}
+                                    title={t("downloads.row.pauseSceneTooltip")}
+                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-surface hover:text-sp-text disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Pause className="h-3 w-3" />
+                                  </button>
+                                )}
+                                {canResumeItem && (
+                                  <button
+                                    type="button"
+                                    disabled={itemBusyKey !== null}
+                                    onClick={() => void runSceneItemAction(item, "resume")}
+                                    aria-label={t("downloads.row.resumeSceneAria", { scene: item.scene_id })}
+                                    title={t("downloads.row.resumeSceneTooltip")}
+                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Play className="h-3 w-3" />
+                                  </button>
+                                )}
+                                {canRetryItem && (
+                                  <button
+                                    type="button"
+                                    disabled={itemBusyKey !== null}
+                                    onClick={() => void runSceneItemAction(item, "retry")}
+                                    aria-label={t("downloads.row.retrySceneAria", { scene: item.scene_id })}
+                                    title={t("downloads.row.retrySceneTooltip")}
+                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-warning-text hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <RotateCcw className="h-3 w-3" />
+                                  </button>
+                                )}
+                                {canCancelItem && (
+                                  <button
+                                    type="button"
+                                    disabled={itemBusyKey !== null}
+                                    onClick={() => void runSceneItemAction(item, "cancel")}
+                                    aria-label={t("downloads.row.cancelSceneAria", { scene: item.scene_id })}
+                                    title={t("downloads.row.cancelSceneTooltip")}
+                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
                       </div>
                       {item.failure?.reason_zh && (() => {
                         const cleanReason =
                           stripInternalDiagnosticSuffix(item.failure.reason_zh) ||
                           item.failure.reason_zh;
-                        return (
+                        const isFinalizingItem =
+                  item.status === "running" && itemTotal !== null && item.done_bytes >= itemTotal;
+
+                return (
                           <div
                             className="pl-4 text-xs text-sp-danger-text truncate"
                             title={cleanReason}
                           >
                             {cleanReason}
+                          </div>
+                        );
+                      })()}
+                      {isDem && (() => {
+                        const deliverables = extractDemDeliverables(item);
+                        if (deliverables.length === 0) return null;
+                        const isFinalizingItem =
+                  item.status === "running" && itemTotal !== null && item.done_bytes >= itemTotal;
+
+                return (
+                          <div
+                            data-testid="dem-deliverables-list"
+                            className="mt-1 pl-4 flex flex-col gap-1"
+                          >
+                            {deliverables.map((deliverable) => {
+                              const roleKey = demDeliverableRoleI18nKey(deliverable.role);
+                              const roleLabel = roleKey ? t(roleKey as MessageKey) : deliverable.role;
+                              const baseName = extractPathBasename(deliverable.path) ?? deliverable.path;
+                              const isFinalizingItem =
+                  item.status === "running" && itemTotal !== null && item.done_bytes >= itemTotal;
+
+                return (
+                                <div
+                                  key={`${deliverable.role}:${deliverable.path}`}
+                                  data-testid={`dem-deliverable-row-${deliverable.role}`}
+                                  className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                                    <span className="shrink-0 rounded-sp-xs bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary">
+                                      {roleLabel}
+                                    </span>
+                                    <span
+                                      className="font-mono text-sp-text truncate"
+                                      title={deliverable.path}
+                                    >
+                                      {middleTruncateFilename(baseName)}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span className="font-mono tabular-nums text-sp-text-muted">
+                                      {formatBytes(deliverable.size_bytes)}
+                                    </span>
+                                    {onOpenFolder && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void (async () => {
+                                            if (isTauriDesktopHost()) {
+                                              const res = await revealLocalFile(deliverable.path).catch(() => ({ ok: false }));
+                                              if (res.ok) return;
+                                            }
+                                            await openFolder(onOpenFolder);
+                                          })();
+                                        }}
+                                        aria-label={t("downloads.detail.locateFile")}
+                                        title={deliverable.path}
+                                        className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                                      >
+                                        <FolderOpen className="h-3 w-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
                         );
                       })()}
@@ -1252,6 +2500,8 @@ export function DownloadTaskRow({
                 </div>
               )}
             </>
+          ) : isCurrentScenePageError ? (
+            orbitPageMessages()
           ) : task.scene_ids && task.scene_ids.length > 0 ? (
             <>
               <div className="text-xs text-sp-text-muted font-semibold pb-1 px-2">
@@ -1261,19 +2511,36 @@ export function DownloadTaskRow({
                   total: task.items_count || task.scene_ids.length,
                 })}
               </div>
-              {task.scene_ids.map((id) => (
+              {task.scene_ids.map((id) => {
+                const readableId = formatReadableSceneId(id) || id;
+                return (
                 <div key={id} className="flex h-7 items-center gap-2.5 rounded-sp-sm px-2 text-xs hover:bg-sp-hover transition-colors duration-fast ease-sp">
                   <span className="h-1.5 w-1.5 rounded-full bg-sp-text-disabled shrink-0" />
-                  <span
-                    className="font-mono text-xs truncate flex-1 text-sp-text"
-                    title={id}
-                  >
-                    {id}
-                  </span>
+                  <MiddleTruncateText
+                    text={readableId}
+                    className="font-mono text-xs flex-1 text-sp-text"
+                  />
                 </div>
-              ))}
+                );
+              })}
               {orbitPageMessages()}
             </>
+          ) : detailExpanded &&
+            !isIndependentOrbit &&
+            !isGacosWebform &&
+            !isCurrentScenePageError &&
+            (task.category === "scene_download" || task.category === "dem_convert") &&
+            (task.items_count ?? 0) > 0 &&
+            needExpandedLoad &&
+            settledExpandedPageKey !== `${task.task_id}:${task.revision}` ? (
+            <div
+              role="status"
+              data-testid="scene-page-initial-loading"
+              className="flex items-center gap-2 py-2 px-2 text-xs text-sp-text-muted"
+            >
+              <Loader2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              <span>{t("downloads.detail.loadingDetails")}</span>
+            </div>
           ) : detailExpanded ? (
             <div className="py-2 px-2 text-xs text-sp-text-muted">{t("downloads.row.emptyScenes")}</div>
           ) : orbitTasks.length > 0 ? (

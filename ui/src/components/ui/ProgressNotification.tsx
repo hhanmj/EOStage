@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowDownCircle, CheckCircle2, FolderArchive, Package, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import type { ApplicationTask } from "@/shell/api/types";
 import {
   LONG_WORK_ENTRY_DELAY_MS,
@@ -14,8 +15,10 @@ import {
 } from "@/lib/longWorkRegistry";
 import type { DesktopPendingDownloadPreparation } from "@/components/desktop/DesktopDownloadDrawer";
 import { lookupSubsetSizeEstimate } from "@/lib/subsetSizeEstimateRegistry";
+import { isDownloadSpeedStale, isNisarSubsetTaskLike } from "@/shell/api/taskCardLogic";
 import { formatBytes } from "@/shell/api/rowProjection";
 import { stripInternalDiagnosticSuffix } from "@/shell/api/resultListLogic";
+import { t } from "@/i18n";
 
 export const DOWNLOAD_TOAST_AUTO_DISMISS_MS = 2000;
 export const PROGRESS_TOAST_EXIT_MS = 260;
@@ -39,7 +42,7 @@ export interface ProgressNotificationHostProps {
   onDismissTaskNotification?: (taskId: string) => void;
   onDismissPreparation?: (id: string) => void;
   onOpenTask?: (taskId: string) => void;
-  onCancelTask?: (task: ApplicationTask) => void;
+  onCancelTask?: (task: ApplicationTask) => void | Promise<void>;
   onOpenDownloads?: () => void;
 }
 
@@ -54,7 +57,7 @@ interface ProjectedCard {
   detailLine: string;
   etaLine: string;
   reassureLine: string;
-  onCancel?: () => void;
+  onCancel?: () => void | Promise<void>;
   onDismiss?: () => void;
   onAutoDismissCleanup?: () => void;
   onOpen?: () => void;
@@ -88,15 +91,45 @@ export function ProgressNotificationHost({
   const [autoDismissedPhases, setAutoDismissedPhases] = useState<Set<string>>(() => new Set());
   const [exitingCardIds, setExitingCardIds] = useState<Set<string>>(() => new Set());
   const [pausedCardIds, setPausedCardIds] = useState<Set<string>>(() => new Set());
+  const [cancellingCardIds, setCancellingCardIds] = useState<Set<string>>(() => new Set());
   const [dragState, setDragState] = useState<{ id: string; startX: number; offsetX: number } | null>(null);
+  // Owned imperatively so rapid double-clicks within the same React render frame
+  // are rejected synchronously before React flushes cancellingCardIds state.
+  const cancellingCardIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-  // Track start times & active->terminal transitions seen in this session so historical
-  // completed tasks at boot do not flood the top-right corner, while newly finished tasks
-  // smoothly re-appear for 2s as a clickable completed/failed result notification.
-  const seenTaskStartedRef = useRef<Map<string, number>>(new Map());
-  const seenActiveTaskIdsRef = useRef<Set<string>>(new Set());
-  const completedTaskAtRef = useRef<Map<string, number>>(new Map());
-  const prepStartedAtRef = useRef<Map<string, number>>(new Map());
+  // Track start times, active->terminal transitions, and per-session ETA baselines
+  // in state synchronized via useEffect (never mutating refs during render) and prune
+  // removed tasks so archived-then-retried task_ids start with a fresh baseline.
+  type TaskEtaSessionEntry = {
+    status: string;
+    runningSinceMs: number;
+    baselineDoneBytes: number;
+    baselineCompletedItems: number;
+    lastDoneBytes: number;
+    lastNetworkBytes: number | null;
+    lastByteAdvanceAtMs: number;
+  };
+  type ProgressTrackingState = {
+    seenTaskStarted: Map<string, number>;
+    seenActiveTaskIds: Set<string>;
+    completedTaskAt: Map<string, number>;
+    prepStartedAt: Map<string, number>;
+    taskEtaSession: Map<string, TaskEtaSessionEntry>;
+  };
+  const [tracking, setTracking] = useState<ProgressTrackingState>(() => ({
+    seenTaskStarted: new Map(),
+    seenActiveTaskIds: new Set(),
+    completedTaskAt: new Map(),
+    prepStartedAt: new Map(),
+    taskEtaSession: new Map(),
+  }));
   const cardTimersRef = useRef<Map<string, CardTimerEntry>>(new Map());
   const exitTimersRef = useRef<Map<string, number>>(new Map());
   const pausedCardIdsRef = useRef<Set<string>>(pausedCardIds);
@@ -165,41 +198,149 @@ export function ProgressNotificationHost({
     [clearCardAutoTimer, clearCardExitTimer, exitAnimationMs]
   );
 
-  // Keep transition timestamps synchronized with incoming `tasks` and `pendingPreparations`
-  // so newly terminal (completed/failed) cards render immediately and start their 2s TTL.
-  {
+  // Synchronize transition timestamps & per-session ETA baselines in useEffect
+  // and prune removed task/prep IDs so StrictMode double-renders and reused task IDs stay clean.
+  useEffect(() => {
     const syncNow = Date.now();
-    const activePrepIds = new Set(pendingPreparations.map((p) => p.id));
-    for (const id of prepStartedAtRef.current.keys()) {
-      if (!activePrepIds.has(id)) {
-        prepStartedAtRef.current.delete(id);
-      }
-    }
-    for (const prep of pendingPreparations) {
-      if (!prepStartedAtRef.current.has(prep.id)) {
-        prepStartedAtRef.current.set(prep.id, syncNow);
-      }
-    }
-    for (const task of tasks) {
-      if (task.status === "running" || task.status === "queued") {
-        seenActiveTaskIdsRef.current.add(task.task_id);
-        if (!seenTaskStartedRef.current.has(task.task_id)) {
-          const createdMs = task.created_at ? Date.parse(task.created_at) : NaN;
-          seenTaskStartedRef.current.set(
-            task.task_id,
-            Number.isFinite(createdMs) ? Math.min(createdMs, syncNow) : syncNow
-          );
+    setTracking((prev) => {
+      let changed = false;
+      const prepStartedAt = new Map(prev.prepStartedAt);
+      const seenTaskStarted = new Map(prev.seenTaskStarted);
+      const seenActiveTaskIds = new Set(prev.seenActiveTaskIds);
+      const completedTaskAt = new Map(prev.completedTaskAt);
+      const taskEtaSession = new Map(prev.taskEtaSession);
+
+      const activePrepIds = new Set(pendingPreparations.map((p) => p.id));
+      for (const id of prepStartedAt.keys()) {
+        if (!activePrepIds.has(id)) {
+          prepStartedAt.delete(id);
+          changed = true;
         }
-        completedTaskAtRef.current.delete(task.task_id);
-      } else if (
-        (task.status === "completed" || task.status === "failed") &&
-        seenActiveTaskIdsRef.current.has(task.task_id) &&
-        !completedTaskAtRef.current.has(task.task_id)
-      ) {
-        completedTaskAtRef.current.set(task.task_id, syncNow);
       }
-    }
-  }
+      for (const prep of pendingPreparations) {
+        if (!prepStartedAt.has(prep.id)) {
+          prepStartedAt.set(prep.id, syncNow);
+          changed = true;
+        }
+      }
+
+      const currentTaskIds = new Set(tasks.map((t) => t.task_id));
+      for (const id of seenTaskStarted.keys()) {
+        if (!currentTaskIds.has(id)) {
+          seenTaskStarted.delete(id);
+          changed = true;
+        }
+      }
+      for (const id of seenActiveTaskIds.keys()) {
+        if (!currentTaskIds.has(id)) {
+          seenActiveTaskIds.delete(id);
+          changed = true;
+        }
+      }
+      for (const id of completedTaskAt.keys()) {
+        if (!currentTaskIds.has(id)) {
+          completedTaskAt.delete(id);
+          changed = true;
+        }
+      }
+      for (const id of taskEtaSession.keys()) {
+        if (!currentTaskIds.has(id)) {
+          taskEtaSession.delete(id);
+          changed = true;
+        }
+      }
+
+      for (const task of tasks) {
+        if (task.status === "running" || task.status === "queued") {
+          if (!seenActiveTaskIds.has(task.task_id)) {
+            seenActiveTaskIds.add(task.task_id);
+            changed = true;
+          }
+          if (!seenTaskStarted.has(task.task_id)) {
+            const createdMs = task.created_at ? Date.parse(task.created_at) : NaN;
+            seenTaskStarted.set(
+              task.task_id,
+              Number.isFinite(createdMs) ? Math.min(createdMs, syncNow) : syncNow
+            );
+            changed = true;
+          }
+          const curDoneBytes = Number.isFinite(task.done_bytes) ? Math.max(0, task.done_bytes) : 0;
+          const curNetworkBytes =
+            typeof task.network_bytes_received === "number" &&
+            Number.isFinite(task.network_bytes_received)
+              ? Math.max(0, task.network_bytes_received)
+              : null;
+          const curDoneItems =
+            typeof task.completed_items_count === "number" && Number.isFinite(task.completed_items_count)
+              ? Math.max(0, task.completed_items_count)
+              : 0;
+          const prevSession = taskEtaSession.get(task.task_id);
+          if (task.status === "running") {
+            if (
+              !prevSession ||
+              prevSession.status !== "running" ||
+              curDoneBytes < prevSession.baselineDoneBytes ||
+              curDoneItems < prevSession.baselineCompletedItems
+            ) {
+              taskEtaSession.set(task.task_id, {
+                status: "running",
+                runningSinceMs: syncNow,
+                baselineDoneBytes: curDoneBytes,
+                baselineCompletedItems: curDoneItems,
+                lastDoneBytes: curDoneBytes,
+                lastNetworkBytes: curNetworkBytes,
+                lastByteAdvanceAtMs: syncNow,
+              });
+              changed = true;
+            } else if (
+              curDoneBytes > prevSession.lastDoneBytes ||
+              (curNetworkBytes !== null &&
+                (prevSession.lastNetworkBytes === null ||
+                  curNetworkBytes > prevSession.lastNetworkBytes))
+            ) {
+              taskEtaSession.set(task.task_id, {
+                ...prevSession,
+                lastDoneBytes: curDoneBytes,
+                lastNetworkBytes: curNetworkBytes,
+                lastByteAdvanceAtMs: syncNow,
+              });
+              changed = true;
+            }
+          } else if (!prevSession || prevSession.status !== task.status) {
+            taskEtaSession.set(task.task_id, {
+              status: task.status,
+              runningSinceMs: syncNow,
+              baselineDoneBytes: curDoneBytes,
+              baselineCompletedItems: curDoneItems,
+              lastDoneBytes: curDoneBytes,
+              lastNetworkBytes: curNetworkBytes,
+              lastByteAdvanceAtMs: syncNow,
+            });
+            changed = true;
+          }
+          if (completedTaskAt.delete(task.task_id)) {
+            changed = true;
+          }
+        } else {
+          if (taskEtaSession.delete(task.task_id)) {
+            changed = true;
+          }
+          if (
+            (task.status === "completed" || task.status === "failed") &&
+            seenActiveTaskIds.has(task.task_id) &&
+            !completedTaskAt.has(task.task_id)
+          ) {
+            completedTaskAt.set(task.task_id, syncNow);
+            changed = true;
+          }
+        }
+      }
+
+      return changed
+        ? { seenTaskStarted, seenActiveTaskIds, completedTaskAt, prepStartedAt, taskEtaSession }
+        : prev;
+    });
+  }, [tasks, pendingPreparations]);
 
   const terminalFallbackTtl = useCallback(
     (status: "completed" | "failed") => {
@@ -223,9 +364,9 @@ export function ProgressNotificationHost({
       if (t.status !== "completed" && t.status !== "failed") return false;
       if (dismissedTaskIds.has(t.task_id)) return false;
       if (autoDismissedPhases.has(`task:${t.task_id}:${t.status}`)) return false;
-      const finishedAt = completedTaskAtRef.current.get(t.task_id);
+      const finishedAt = tracking.completedTaskAt.get(t.task_id);
       if (finishedAt == null) return false;
-      if (pausedCardIds.has(`task:${t.task_id}`)) return true;
+      if (pausedCardIds.has(`task:${t.task_id}`) || cancellingCardIds.has(`task:${t.task_id}`)) return true;
       return nowMs - finishedAt < terminalFallbackTtl(t.status);
     });
     const hasRunningPrep = pendingPreparations.some(
@@ -241,7 +382,7 @@ export function ProgressNotificationHost({
       if (w.status !== "completed" && w.status !== "failed") return false;
       if (autoDismissedPhases.has(`lw:${w.id}:${w.status}`)) return false;
       const finishedAt = w.finishedAtMs ?? w.updatedAtMs;
-      if (pausedCardIds.has(`lw:${w.id}`)) return true;
+      if (pausedCardIds.has(`lw:${w.id}`) || cancellingCardIds.has(`lw:${w.id}`)) return true;
       return nowMs - finishedAt < terminalFallbackTtl(w.status);
     });
     return (
@@ -259,8 +400,10 @@ export function ProgressNotificationHost({
     dismissedPrepIds,
     autoDismissedPhases,
     pausedCardIds,
+    cancellingCardIds,
     nowMs,
     terminalFallbackTtl,
+    tracking,
   ]);
 
   useEffect(() => {
@@ -280,14 +423,14 @@ export function ProgressNotificationHost({
         continue;
       }
       if (item.status === "completed" || item.status === "failed") {
-        if (pausedCardIds.has(`lw:${item.id}`)) continue;
+        if (pausedCardIds.has(`lw:${item.id}`) || cancellingCardIds.has(`lw:${item.id}`)) continue;
         const finishedAt = item.finishedAtMs ?? item.updatedAtMs;
         if (nowMs - finishedAt >= terminalFallbackTtl(item.status)) {
           dismissLongWork(item.id);
         }
       }
     }
-  }, [longWorks, nowMs, pausedCardIds, terminalFallbackTtl]);
+  }, [longWorks, nowMs, pausedCardIds, cancellingCardIds, terminalFallbackTtl]);
 
   const cards = useMemo<ProjectedCard[]>(() => {
     if (suppressAll) return [];
@@ -309,22 +452,25 @@ export function ProgressNotificationHost({
       const phaseKey = `${cardId}:${cardStatus}`;
       if (autoDismissedPhases.has(phaseKey)) continue;
 
-      const completedAt = completedTaskAtRef.current.get(task.task_id);
+      const completedAt = tracking.completedTaskAt.get(task.task_id);
       const justFinished =
         (task.status === "completed" || task.status === "failed") &&
         completedAt != null &&
-        (pausedCardIds.has(cardId) || nowMs - completedAt < terminalFallbackTtl(task.status));
+        (pausedCardIds.has(cardId) ||
+          cancellingCardIds.has(cardId) ||
+          nowMs - completedAt < terminalFallbackTtl(task.status));
       if (!isRunning && !justFinished) continue;
 
       const parsedCreated = task.created_at ? Date.parse(task.created_at) : NaN;
       const fallbackStart = Number.isFinite(parsedCreated) ? Math.min(parsedCreated, nowMs) : nowMs;
-      const startedAt = seenTaskStartedRef.current.get(task.task_id) ?? fallbackStart;
+      const startedAt = tracking.seenTaskStarted.get(task.task_id) ?? fallbackStart;
       if (isRunning && nowMs - startedAt < LONG_WORK_ENTRY_DELAY_MS) continue;
 
       const hasBytesTotal =
         typeof task.total_bytes === "number" &&
         task.total_bytes > 0 &&
         task.bytes_reported !== false;
+      const isPrePlanNisarSubset = isNisarSubsetTaskLike(task) && !hasBytesTotal;
       const estimatedBytes =
         !hasBytesTotal && task.bytes_reported !== false
           ? lookupSubsetSizeEstimate(task.task_id, task.scene_ids)
@@ -335,36 +481,58 @@ export function ProgressNotificationHost({
 
       const percent = hasBytesTotal
         ? Math.min(100, Math.round((task.done_bytes / task.total_bytes!) * 100))
-        : hasEstimatedBytes
+        : hasEstimatedBytes && !isPrePlanNisarSubset
           ? Math.min(99, Math.round((task.done_bytes / estimatedBytes!) * 100))
-          : hasItemTotal
+          : hasItemTotal && !isPrePlanNisarSubset
             ? Math.min(100, Math.round((itemsDone / task.items_count!) * 100))
             : null;
+
+      const etaSession = tracking.taskEtaSession.get(task.task_id);
+      const rawHasPositiveSpeed =
+        typeof task.bytes_per_second === "number" &&
+        Number.isFinite(task.bytes_per_second) &&
+        task.bytes_per_second > 0;
+      const speedIsStale = isDownloadSpeedStale({
+        isRunning: task.status === "running",
+        hasPositiveSpeed: rawHasPositiveSpeed,
+        lastByteAdvanceAtMs: etaSession?.lastByteAdvanceAtMs ?? nowMs,
+        nowMs,
+      });
+      const effectiveSpeedFormatted = speedIsStale ? undefined : task.speed_formatted;
+      const hasLiveRate = rawHasPositiveSpeed && !speedIsStale;
+      const etaStartedAt = hasLiveRate
+        ? startedAt
+        : (etaSession?.runningSinceMs ?? nowMs);
+      const baselineDoneBytes = etaSession?.baselineDoneBytes ?? task.done_bytes;
+      const baselineDoneItems = etaSession?.baselineCompletedItems ?? itemsDone;
 
       const eta =
         task.status === "running"
           ? hasBytesTotal
             ? estimateRemainingEta({
-                startedAtMs: startedAt,
+                startedAtMs: etaStartedAt,
                 nowMs,
                 completed: task.done_bytes,
                 total: task.total_bytes!,
-                ratePerSecond: task.bytes_per_second ?? null,
+                ratePerSecond: hasLiveRate ? task.bytes_per_second! : null,
+                baselineCompleted: baselineDoneBytes,
               })
-            : hasEstimatedBytes
+            : hasEstimatedBytes && !isPrePlanNisarSubset
               ? estimateRemainingEta({
-                  startedAtMs: startedAt,
+                  startedAtMs: etaStartedAt,
                   nowMs,
                   completed: task.done_bytes,
                   total: estimatedBytes!,
-                  ratePerSecond: task.bytes_per_second ?? null,
+                  ratePerSecond: hasLiveRate ? task.bytes_per_second! : null,
+                  baselineCompleted: baselineDoneBytes,
                 })
-              : hasItemTotal
+              : hasItemTotal && !isPrePlanNisarSubset
                 ? estimateRemainingEta({
-                    startedAtMs: startedAt,
+                    startedAtMs: etaStartedAt,
                     nowMs,
                     completed: itemsDone,
                     total: task.items_count!,
+                    baselineCompleted: baselineDoneItems,
                   })
                 : { kind: "hidden" as const, secondsLeft: null, textZh: "" }
           : { kind: "hidden" as const, secondsLeft: null, textZh: "" };
@@ -382,8 +550,12 @@ export function ProgressNotificationHost({
                 ? `等待队列调度 · 预计 ~${formatBytes(estimatedBytes!)}`
                 : "等待队列调度…"
               : percent !== null
-                ? `${percent}%${hasEstimatedBytes && !hasBytesTotal ? ` · 预计 ~${formatBytes(estimatedBytes!)}` : ""}${task.speed_formatted ? ` · ${task.speed_formatted}` : ""}`
-                : "正在准备传输通道…";
+                ? `${percent}%${hasEstimatedBytes && !hasBytesTotal ? ` · 预计 ~${formatBytes(estimatedBytes!)}` : ""}${effectiveSpeedFormatted ? ` · ${effectiveSpeedFormatted}` : ""}`
+                : isPrePlanNisarSubset
+                  ? hasEstimatedBytes
+                    ? `规划裁剪中 · 预计总传输 ~${formatBytes(estimatedBytes!)}`
+                    : "规划裁剪中…"
+                  : "正在准备传输通道…";
 
       const reassureLine =
         isRunning && percent === null && nowMs - startedAt >= LONG_WORK_REASSURE_MS
@@ -429,7 +601,7 @@ export function ProgressNotificationHost({
       const phaseKey = `${cardId}:${cardStatus}`;
       if (autoDismissedPhases.has(phaseKey)) continue;
 
-      const startedAt = prepStartedAtRef.current.get(prep.id) ?? nowMs;
+      const startedAt = tracking.prepStartedAt.get(prep.id) ?? nowMs;
       if (prep.status === "preparing" && nowMs - startedAt < LONG_WORK_ENTRY_DELAY_MS) {
         continue;
       }
@@ -483,7 +655,11 @@ export function ProgressNotificationHost({
       }
       if (item.status === "completed" || item.status === "failed") {
         const finishedAt = item.finishedAtMs ?? item.updatedAtMs;
-        if (!pausedCardIds.has(cardId) && nowMs - finishedAt >= terminalFallbackTtl(item.status)) {
+        if (
+          !pausedCardIds.has(cardId) &&
+          !cancellingCardIds.has(cardId) &&
+          nowMs - finishedAt >= terminalFallbackTtl(item.status)
+        ) {
           continue;
         }
       }
@@ -547,9 +723,11 @@ export function ProgressNotificationHost({
     longWorks,
     nowMs,
     dismissedTaskIds,
+    tracking,
     dismissedPrepIds,
     autoDismissedPhases,
     pausedCardIds,
+    cancellingCardIds,
     terminalFallbackTtl,
     onDismissTaskNotification,
     onCancelTask,
@@ -558,14 +736,8 @@ export function ProgressNotificationHost({
     onOpenDownloads,
   ]);
 
-  const pauseCardTimer = useCallback(
+  const stopCardAutoTimer = useCallback(
     (cardId: string) => {
-      setPausedCardIds((prev) => {
-        if (prev.has(cardId)) return prev;
-        const copy = new Set(prev);
-        copy.add(cardId);
-        return copy;
-      });
       clearCardExitTimer(cardId);
       setExitingCardIds((prev) => {
         if (!prev.has(cardId)) return prev;
@@ -585,6 +757,19 @@ export function ProgressNotificationHost({
     [clearCardExitTimer]
   );
 
+  const pauseCardTimer = useCallback(
+    (cardId: string) => {
+      setPausedCardIds((prev) => {
+        if (prev.has(cardId)) return prev;
+        const copy = new Set(prev);
+        copy.add(cardId);
+        return copy;
+      });
+      stopCardAutoTimer(cardId);
+    },
+    [stopCardAutoTimer]
+  );
+
   const resumeCardTimer = useCallback((cardId: string) => {
     setPausedCardIds((prev) => {
       if (!prev.has(cardId)) return prev;
@@ -593,6 +778,52 @@ export function ProgressNotificationHost({
       return copy;
     });
   }, []);
+
+  const handleCancelCard = useCallback(
+    (cardId: string, onCancel: () => void | Promise<void>) => {
+      if (cancellingCardIdsRef.current.has(cardId)) return;
+      cancellingCardIdsRef.current.add(cardId);
+      // Pause the timer via cancellation ownership without polluting
+      // hover/focus pause state so a leave/blur during cancellation is
+      // reflected cleanly once settlement completes.
+      stopCardAutoTimer(cardId);
+      setCancellingCardIds((prev) => {
+        if (prev.has(cardId)) return prev;
+        const copy = new Set(prev);
+        copy.add(cardId);
+        return copy;
+      });
+      let pending: void | Promise<void>;
+      try {
+        pending = onCancel();
+      } catch {
+        // Caller surfaces real error feedback; release guard and re-enable button.
+        cancellingCardIdsRef.current.delete(cardId);
+        setCancellingCardIds((prev) => {
+          if (!prev.has(cardId)) return prev;
+          const copy = new Set(prev);
+          copy.delete(cardId);
+          return copy;
+        });
+        return;
+      }
+      void Promise.resolve(pending)
+        .catch(() => {
+          // Caller surfaces real error feedback; release guard and re-enable button.
+        })
+        .finally(() => {
+          cancellingCardIdsRef.current.delete(cardId);
+          if (!mountedRef.current) return;
+          setCancellingCardIds((prev) => {
+            if (!prev.has(cardId)) return prev;
+            const copy = new Set(prev);
+            copy.delete(cardId);
+            return copy;
+          });
+        });
+    },
+    [stopCardAutoTimer]
+  );
 
   useEffect(() => {
     const activeMap = new Map(cards.map((c) => [c.id, c]));
@@ -648,7 +879,7 @@ export function ProgressNotificationHost({
       }
 
       const entry = cardTimersRef.current.get(card.id)!;
-      if (pausedCardIds.has(card.id) || exitingCardIds.has(card.id)) {
+      if (pausedCardIds.has(card.id) || cancellingCardIds.has(card.id) || exitingCardIds.has(card.id)) {
         continue;
       }
       if (entry.timerId === null) {
@@ -660,7 +891,7 @@ export function ProgressNotificationHost({
           if (!current || current.phaseKey !== targetPhase) return;
           current.timerId = null;
           current.startedAtMs = null;
-          if (pausedCardIdsRef.current.has(card.id)) return;
+          if (pausedCardIdsRef.current.has(card.id) || cancellingCardIdsRef.current.has(card.id)) return;
           triggerSmoothExit(card.id, () => {
             setAutoDismissedPhases((prev) => {
               if (prev.has(targetPhase)) return prev;
@@ -677,6 +908,7 @@ export function ProgressNotificationHost({
     cards,
     autoDismissMs,
     pausedCardIds,
+    cancellingCardIds,
     exitingCardIds,
     clearCardExitTimer,
     triggerSmoothExit,
@@ -690,7 +922,7 @@ export function ProgressNotificationHost({
       aria-live="polite"
       className="fixed bottom-4 right-4 z-[2550] w-[344px] max-w-[calc(100vw-2rem)] flex flex-col-reverse gap-2 pointer-events-none"
     >
-      {cards.map((card) => {
+      {cards.map((card, cardIndex) => {
         const CategoryIcon =
           card.category === "export"
             ? FolderArchive
@@ -704,7 +936,18 @@ export function ProgressNotificationHost({
         return (
           <div
             key={card.id}
-            data-testid="progress-notification-card"
+            className={cn(
+              "grid transition-[grid-template-rows,margin] duration-base ease-sp",
+              isExiting
+                ? cardIndex > 0
+                  ? "grid-rows-[0fr] -mb-2"
+                  : "grid-rows-[0fr]"
+                : "grid-rows-[1fr]"
+            )}
+          >
+            <div className={cn("min-h-0", isExiting && "overflow-hidden")}>
+              <div
+                data-testid="progress-notification-card"
             data-notification-status={card.status}
             data-exiting={isExiting ? "true" : "false"}
             onMouseEnter={() => pauseCardTimer(card.id)}
@@ -801,15 +1044,20 @@ export function ProgressNotificationHost({
                 )}
 
                 <div className="flex items-center gap-1 shrink-0">
-                  {card.status === "running" && card.onCancel && (
-                    <button
-                      type="button"
-                      onClick={card.onCancel}
-                      className="text-[12px] font-medium text-sp-text-muted hover:text-sp-text px-1.5 py-0.5 rounded hover:bg-sp-hover cursor-pointer transition-colors"
-                    >
-                      取消
-                    </button>
-                  )}
+                  {card.status === "running" && card.onCancel && (() => {
+                    const isCancelling = cancellingCardIds.has(card.id);
+                    return (
+                      <button
+                        type="button"
+                        disabled={isCancelling}
+                        aria-busy={isCancelling}
+                        onClick={() => handleCancelCard(card.id, card.onCancel!)}
+                        className="text-[12px] font-medium text-sp-text-muted hover:text-sp-text px-1.5 py-0.5 rounded hover:bg-sp-hover cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-sp-text-muted"
+                      >
+                        {isCancelling ? t("downloads.task.cancelling") : t("downloads.task.cancel")}
+                      </button>
+                    );
+                  })()}
                   {card.onDismiss && (
                     <button
                       type="button"
@@ -828,22 +1076,22 @@ export function ProgressNotificationHost({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-2 text-[12px] text-sp-text-muted">
-                <span className={cn("truncate", card.status === "failed" && "text-sp-danger-text")}>
+              <div className="flex items-center justify-between gap-2 text-[12px] text-sp-text-muted min-h-[18px]">
+                <span className={cn("truncate tabular-nums", card.status === "failed" && "text-sp-danger-text")}>
                   {card.detailLine}
                 </span>
                 {card.etaLine && (
-                  <span className="shrink-0 font-mono text-[12px] text-sp-text-secondary">
+                  <span className="shrink-0 font-mono tabular-nums text-[12px] text-sp-text-secondary">
                     {card.etaLine}
                   </span>
                 )}
               </div>
 
-              {card.reassureLine && (
+              <CollapsiblePanel open={Boolean(card.reassureLine)} duration="fast">
                 <div className="text-[12px] text-sp-text-muted">{card.reassureLine}</div>
-              )}
+              </CollapsiblePanel>
 
-              {card.status === "running" && (
+              <CollapsiblePanel open={card.status === "running"} duration="fast">
                 <div className="h-1.5 w-full rounded-full bg-sp-surface-muted/80 overflow-hidden mt-1">
                   {card.percent !== null ? (
                     <div
@@ -854,7 +1102,9 @@ export function ProgressNotificationHost({
                     <div className="h-full w-1/3 bg-sp-accent-fill rounded-full progress-indeterminate-bar" />
                   )}
                 </div>
-              )}
+              </CollapsiblePanel>
+            </div>
+          </div>
             </div>
           </div>
         );

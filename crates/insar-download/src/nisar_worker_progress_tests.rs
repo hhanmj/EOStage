@@ -1,8 +1,6 @@
-//! The task card reads an active item's latest progress row (Issue #8, slice
-//! 6): a zero-rate row means the science transfer is over and the output is
-//! being produced. The worker therefore publishes no zero-rate row before the
-//! science TransferComplete row; before it, an item without a row in this run
-//! reads as preparing or verifying.
+//! The task card reads an active item's latest progress row. The worker
+//! first publishes the real planned subset total, then transfer progress,
+//! and finally one zero-rate row when output production begins.
 use super::*;
 
 struct ProgressRecordingWorker {
@@ -37,7 +35,7 @@ impl DownloadWorker for ProgressRecordingWorker {
 }
 
 #[test]
-fn production_route_v2_publishes_no_zero_rate_row_before_the_transfer_is_complete() {
+fn production_route_v2_publishes_truthful_planned_subset_total_before_transfer() {
     let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -45,6 +43,7 @@ fn production_route_v2_publishes_no_zero_rate_row_before_the_transfer_is_complet
     let label = "route-progress-phases";
     let case = route_fixture(label, NisarSubsetFrequency::A);
     let source = fs::read(&case.source_path).unwrap();
+    let source_len = source.len() as u64;
     let intent = route_prepared_intent(&case, NisarSubsetFrequency::A, &["HH"]);
     let server = RouteRangeServer::start(source, ROUTE_ETAG, RouteServerMode::Exact);
     let work = route_ready_work(&case, &intent);
@@ -82,10 +81,21 @@ fn production_route_v2_publishes_no_zero_rate_row_before_the_transfer_is_complet
          transfer completed: {rows:?}"
     );
     assert!(active.last().unwrap().bytes_completed > 0, "{rows:?}");
+    let planned_row = active
+        .iter()
+        .find(|row| row.total_bytes.is_some())
+        .expect("the worker must publish the real planned subset bytes");
+    let planned = planned_row.total_bytes.unwrap();
+    assert!(planned > 0 && planned < source_len, "{rows:?}");
     assert!(
-        active[..active.len() - 1]
-            .iter()
-            .all(|row| row.bytes_per_second > 0.0 && row.total_bytes.is_none()),
+        planned_row.bytes_completed <= planned,
+        "the planned total must include metadata bytes already observed: {rows:?}"
+    );
+    assert!(
+        active[1..active.len() - 1].iter().all(|row| {
+            row.bytes_per_second > 0.0
+                && (row.total_bytes.is_none() || row.total_bytes == Some(planned))
+        }),
         "{rows:?}"
     );
     assert_eq!(

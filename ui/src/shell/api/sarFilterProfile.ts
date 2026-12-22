@@ -15,6 +15,7 @@ export interface SarKeyFilter {
   key: string;
   min?: number | null;
   max?: number | null;
+  supportsRange?: boolean;
   platformLimits?: Array<{ platform: string; minimum: number; maximum: number }>;
 }
 
@@ -24,7 +25,53 @@ export interface SarFrameFilter {
   exactWidth?: number | null;
   min?: number | null;
   max?: number | null;
+  supportsRange?: boolean;
   platformLimits?: Array<{ platform: string; minimum: number; maximum: number }>;
+}
+
+export type ParsedSarFilterValue =
+  | { kind: "empty" }
+  | { kind: "single"; raw: string; numeric: number }
+  | { kind: "range"; startRaw: string; endRaw: string; startNum: number; endNum: number }
+  | { kind: "invalid" };
+
+const SAR_INTEGER_PATTERN = /^-?\d+$/;
+const SAR_RANGE_PATTERN = /^(\d+)\s*[-–—~～]\s*(\d+)$/;
+
+/**
+ * 解析 SAR Path / Frame 输入：支持单个整数或范围格式（如 "1-85"、"94-98"、"0208-3458"）
+ */
+export function parseSarFilterNumberOrRange(
+  value: number | string | null | undefined,
+  options?: { allowRange?: boolean },
+): ParsedSarFilterValue {
+  if (value === undefined || value === null) return { kind: "empty" };
+  if (typeof value === "number") {
+    return Number.isInteger(value)
+      ? { kind: "single", raw: String(value), numeric: value }
+      : { kind: "invalid" };
+  }
+  const trimmed = String(value).trim();
+  if (trimmed === "") return { kind: "empty" };
+  if (SAR_INTEGER_PATTERN.test(trimmed)) {
+    const numeric = parseInt(trimmed, 10);
+    return Number.isSafeInteger(numeric)
+      ? { kind: "single", raw: trimmed, numeric }
+      : { kind: "invalid" };
+  }
+  if (options?.allowRange !== false) {
+    const match = SAR_RANGE_PATTERN.exec(trimmed);
+    if (match) {
+      const startRaw = match[1];
+      const endRaw = match[2];
+      const startNum = parseInt(startRaw, 10);
+      const endNum = parseInt(endRaw, 10);
+      if (Number.isSafeInteger(startNum) && Number.isSafeInteger(endNum)) {
+        return { kind: "range", startRaw, endRaw, startNum, endNum };
+      }
+    }
+  }
+  return { kind: "invalid" };
 }
 
 /**
@@ -34,11 +81,14 @@ export function resolveEffectiveNumericBounds(
   filter: {
     min?: number | null;
     max?: number | null;
+    supportsRange?: boolean;
     platformLimits?: Array<{ platform: string; minimum: number; maximum: number }>;
   } | null | undefined,
   selectedPlatforms: string[] = [],
-): { min: number | null; max: number | null } {
+): { min: number | null; max: number | null; supportsRange?: boolean } {
   if (!filter) return { min: null, max: null };
+  const rangeFlag =
+    filter.supportsRange !== undefined ? { supportsRange: filter.supportsRange } : {};
   let min = filter.min ?? null;
   let max = filter.max ?? null;
   const limits = filter.platformLimits;
@@ -53,9 +103,9 @@ export function resolveEffectiveNumericBounds(
         narrowMax = narrowMax === null ? l.maximum : Math.min(narrowMax, l.maximum);
       }
     }
-    return { min: narrowMin, max: narrowMax };
+    return { min: narrowMin, max: narrowMax, ...rangeFlag };
   }
-  return { min, max };
+  return { min, max, ...rangeFlag };
 }
 
 export interface FilterFieldDependency {
@@ -409,6 +459,7 @@ export function sarFilterProfile(resourceId: string): SarFilterProfile | null {
           key: "relative_orbit",
           min: sarSearch.track_filter?.minimum ?? null,
           max: sarSearch.track_filter?.maximum ?? null,
+          supportsRange: true,
           platformLimits: trackLimits,
         }
       : null;
@@ -421,6 +472,7 @@ export function sarFilterProfile(resourceId: string): SarFilterProfile | null {
             key: "path",
             min: sarSearch.track_filter?.minimum ?? null,
             max: sarSearch.track_filter?.maximum ?? null,
+            supportsRange: true,
             platformLimits: trackLimits,
           }
         : null;
@@ -435,6 +487,7 @@ export function sarFilterProfile(resourceId: string): SarFilterProfile | null {
         exactWidth: sarSearch.frame_filter.exact_width ?? null,
         min: sarSearch.frame_filter.minimum ?? null,
         max: sarSearch.frame_filter.maximum ?? null,
+        supportsRange: true,
         platformLimits: frameLimits,
       };
     }
@@ -559,6 +612,7 @@ export function sarFilterProfile(resourceId: string): SarFilterProfile | null {
             key: "relative_orbit",
             min: sarSearch.track_filter?.minimum ?? null,
             max: sarSearch.track_filter?.maximum ?? null,
+            supportsRange: false,
             platformLimits: typedTrackLimits,
           }
         : null;
@@ -568,6 +622,7 @@ export function sarFilterProfile(resourceId: string): SarFilterProfile | null {
             key: "path",
             min: sarSearch.track_filter?.minimum ?? null,
             max: sarSearch.track_filter?.maximum ?? null,
+            supportsRange: false,
             platformLimits: typedTrackLimits,
           }
         : null;
@@ -579,6 +634,7 @@ export function sarFilterProfile(resourceId: string): SarFilterProfile | null {
             exactWidth: sarSearch.frame_filter?.exact_width ?? null,
             min: sarSearch.frame_filter?.minimum ?? null,
             max: sarSearch.frame_filter?.maximum ?? null,
+            supportsRange: false,
             platformLimits: typedFrameLimits,
           }
         : null;
@@ -717,56 +773,71 @@ export function buildSarFilters(
       }
     }
 
-    if (
-      profile.relativeOrbit &&
-      input.relativeOrbit !== undefined &&
-      input.relativeOrbit !== null &&
-      input.relativeOrbit !== ""
-    ) {
-      const num =
-        typeof input.relativeOrbit === "number"
-          ? input.relativeOrbit
-          : parseInt(String(input.relativeOrbit), 10);
-      if (Number.isInteger(num)) {
-        filters.relative_orbit = num;
+    if (profile.relativeOrbit) {
+      const parsed = parseSarFilterNumberOrRange(input.relativeOrbit, {
+        allowRange: profile.relativeOrbit.supportsRange !== false,
+      });
+      if (parsed.kind === "range" && parsed.startNum <= parsed.endNum) {
+        filters.track_range = {
+          start: String(parsed.startNum),
+          end: String(parsed.endNum),
+        };
+      } else if (parsed.kind === "single") {
+        filters.relative_orbit = parsed.numeric;
       }
     }
 
-    if (
-      profile.path &&
-      input.path !== undefined &&
-      input.path !== null &&
-      input.path !== ""
-    ) {
-      const num =
-        typeof input.path === "number"
-          ? input.path
-          : parseInt(String(input.path), 10);
-      if (Number.isInteger(num)) {
-        filters.path = num;
+    if (profile.path) {
+      const parsed = parseSarFilterNumberOrRange(input.path, {
+        allowRange: profile.path.supportsRange !== false,
+      });
+      if (parsed.kind === "range" && parsed.startNum <= parsed.endNum) {
+        filters.track_range = {
+          start: String(parsed.startNum),
+          end: String(parsed.endNum),
+        };
+      } else if (parsed.kind === "single") {
+        filters.path = parsed.numeric;
       }
     }
 
-    if (
-      profile.frame &&
-      input.frame !== undefined &&
-      input.frame !== null &&
-      input.frame !== ""
-    ) {
-      if (profile.frame.key === "asf_frame") {
-        const raw = String(input.frame).trim();
-        if (profile.frame.valueType === "padded_string" && profile.frame.exactWidth) {
-          filters.asf_frame = raw.padStart(profile.frame.exactWidth, "0");
+    if (profile.frame) {
+      const parsed = parseSarFilterNumberOrRange(input.frame, {
+        allowRange: profile.frame.supportsRange !== false,
+      });
+      if (parsed.kind === "range" && parsed.startNum <= parsed.endNum) {
+        if (profile.frame.key === "asf_frame") {
+          if (profile.frame.valueType === "padded_string" && profile.frame.exactWidth) {
+            filters.frame_range = {
+              start: parsed.startRaw.padStart(profile.frame.exactWidth, "0"),
+              end: parsed.endRaw.padStart(profile.frame.exactWidth, "0"),
+            };
+          } else if (profile.frame.valueType === "padded_string") {
+            filters.frame_range = {
+              start: parsed.startRaw,
+              end: parsed.endRaw,
+            };
+          } else {
+            filters.frame_range = {
+              start: String(parsed.startNum),
+              end: String(parsed.endNum),
+            };
+          }
         } else {
-          filters.asf_frame = raw;
+          filters.frame_range = {
+            start: String(parsed.startNum),
+            end: String(parsed.endNum),
+          };
         }
-      } else {
-        const num =
-          typeof input.frame === "number"
-            ? input.frame
-            : parseInt(String(input.frame).trim(), 10);
-        if (Number.isInteger(num)) {
-          filters.frame = num;
+      } else if (parsed.kind === "single") {
+        if (profile.frame.key === "asf_frame") {
+          if (profile.frame.valueType === "padded_string" && profile.frame.exactWidth) {
+            filters.asf_frame = parsed.raw.padStart(profile.frame.exactWidth, "0");
+          } else {
+            filters.asf_frame = parsed.raw;
+          }
+        } else {
+          filters.frame = parsed.numeric;
         }
       }
     }
@@ -808,48 +879,30 @@ export function buildSarFilters(
       }
     }
 
-    if (
-      profile.relativeOrbit &&
-      input.relativeOrbit !== undefined &&
-      input.relativeOrbit !== null &&
-      input.relativeOrbit !== ""
-    ) {
-      const num =
-        typeof input.relativeOrbit === "number"
-          ? input.relativeOrbit
-          : parseInt(String(input.relativeOrbit), 10);
-      if (Number.isInteger(num)) {
-        filters[profile.relativeOrbit.key] = num;
+    if (profile.relativeOrbit) {
+      const parsed = parseSarFilterNumberOrRange(input.relativeOrbit, {
+        allowRange: false,
+      });
+      if (parsed.kind === "single") {
+        filters[profile.relativeOrbit.key] = parsed.numeric;
       }
     }
 
-    if (
-      profile.path &&
-      input.path !== undefined &&
-      input.path !== null &&
-      input.path !== ""
-    ) {
-      const num =
-        typeof input.path === "number"
-          ? input.path
-          : parseInt(String(input.path), 10);
-      if (Number.isInteger(num)) {
-        filters[profile.path.key] = num;
+    if (profile.path) {
+      const parsed = parseSarFilterNumberOrRange(input.path, {
+        allowRange: false,
+      });
+      if (parsed.kind === "single") {
+        filters[profile.path.key] = parsed.numeric;
       }
     }
 
-    if (
-      profile.frame &&
-      input.frame !== undefined &&
-      input.frame !== null &&
-      input.frame !== ""
-    ) {
-      const num =
-        typeof input.frame === "number"
-          ? input.frame
-          : parseInt(String(input.frame), 10);
-      if (Number.isInteger(num)) {
-        filters[profile.frame.key] = num;
+    if (profile.frame) {
+      const parsed = parseSarFilterNumberOrRange(input.frame, {
+        allowRange: false,
+      });
+      if (parsed.kind === "single") {
+        filters[profile.frame.key] = parsed.numeric;
       }
     }
 

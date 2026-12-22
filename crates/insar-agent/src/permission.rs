@@ -123,9 +123,19 @@ fn clean_dir_text(path: &str) -> bool {
 
 /// Tier 1 tools the gate knows (disclosed, run in every mode).
 pub const DISCLOSED_TOOLS: &[&str] = &["search_start", "working_aoi_set"];
-/// Tier 2 tools the gate knows facts for. Any other tier 1/2 tool the
-/// catalog may gain is `Step::Unmapped` and always waits for the card.
-pub const CONFIRMED_TOOLS: &[&str] = &["create_task", "task_action", "update_download_task"];
+/// Reviewed Tier 2 tools. Tools with conditional auto-approval facts use
+/// their specific `Step`; local file exports intentionally remain
+/// `Step::Unmapped` because they have no auto-approval path. Any other tier
+/// 1/2 tool the catalog may gain is also `Step::Unmapped` and always waits
+/// for the card.
+pub const CONFIRMED_TOOLS: &[&str] = &[
+    "create_task",
+    "task_action",
+    "update_download_task",
+    "export_local_table",
+    "write_local_document",
+    "export_spatial_vector",
+];
 
 /// `update_download_task` commands that only steer transfers (task- or
 /// item-level pause / resume / retry / cancel). Everything else edits the
@@ -148,15 +158,16 @@ pub const STEERING_COMMANDS: &[&str] = &[
 /// requires desktop card approval + `AgentApprovalRow` audit persistence before
 /// execution.
 pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
-    matches!(
-        tool_id,
-        "gis_local_process"
-            | "gis_external_execute"
-            | "geo_vector_prepare"
-            | "geo_vector_vectorize"
-            | "hyp3_submit_jobs"
-            | "hyp3_download_job"
-    )
+    tool_id.starts_with("mcp__")
+        || matches!(
+            tool_id,
+            "gis_local_process"
+                | "gis_external_execute"
+                | "geo_vector_prepare"
+                | "geo_vector_vectorize"
+                | "hyp3_submit_jobs"
+                | "hyp3_download_job"
+        )
 }
 
 /// A1 §3 tiers. `Forbidden` is any step whose tool is not in the catalog.
@@ -218,7 +229,7 @@ pub enum CardReason {
     /// An `update_download_task` command that edits the task ledger (marks
     /// items completed / failed / skipped, reacquires or activates items).
     LedgerEditRequiresConfirm,
-    /// A tier 1/2 tool the gate has no facts for.
+    /// A tier 1/2 tool the gate has no auto-approval facts for.
     ToolRequiresConfirm,
 }
 
@@ -255,8 +266,8 @@ pub enum Step {
         agent_task: bool,
         ledger_edit: bool,
     },
-    /// A tier 1/2 tool outside `DISCLOSED_TOOLS` and `CONFIRMED_TOOLS`:
-    /// the card in every mode.
+    /// A tier 1/2 tool without conditional auto-approval facts, including
+    /// reviewed local file exports: the card in every mode.
     Unmapped,
 }
 
@@ -380,11 +391,42 @@ pub fn decide_with_cap(
     steps: &[Step],
     estimated_bytes: Option<u64>,
 ) -> Verdict {
+    decide_with_cap_and_taint(mode, tier, steps, estimated_bytes, false)
+}
+
+/// Single confirmation gate enforcing both the `AutoApprove` byte cap and
+/// session/turn web-taint confirmation requirements.
+///
+/// Once external untrusted web content has been ingested during a turn
+/// (`web_tainted = true`), any subsequent side-effect proposal (`Tier::Confirm`
+/// or task/modification/unmapped steps) MUST require explicit desktop card
+/// confirmation regardless of `AutoApprove` or `FullAccess`.
+pub fn decide_with_cap_and_taint(
+    mode: PermissionMode,
+    tier: Tier,
+    steps: &[Step],
+    estimated_bytes: Option<u64>,
+    web_tainted: bool,
+) -> Verdict {
     let verdict = decide(mode, tier, steps);
     if matches!(verdict, Verdict::Auto)
         && mode == PermissionMode::AutoApprove
         && steps.iter().any(|s| matches!(s, Step::CreateTask { .. }))
         && estimated_bytes.is_some_and(|bytes| bytes >= AUTO_APPROVE_MAX_BYTES)
+    {
+        return Verdict::Card {
+            reasons: vec![CardReason::ToolRequiresConfirm],
+        };
+    }
+    if matches!(verdict, Verdict::Auto)
+        && web_tainted
+        && (tier == Tier::Confirm
+            || steps.iter().any(|s| {
+                matches!(
+                    s,
+                    Step::CreateTask { .. } | Step::TaskControl { .. } | Step::Unmapped
+                )
+            }))
     {
         return Verdict::Card {
             reasons: vec![CardReason::ToolRequiresConfirm],

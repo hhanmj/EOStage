@@ -9,8 +9,13 @@ import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
-import { I18nProvider } from "../../i18n";
-import { RELEASE_CHANGELOG_ENTRIES } from "@/shell/api/releaseChangelog";
+import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
+import {
+  RELEASE_CHANGELOG_CATEGORY_ORDER,
+  RELEASE_CHANGELOG_ENTRIES,
+  resolveReleaseEntrySections,
+} from "@/shell/api/releaseChangelog";
+import { NotificationPopover } from "./NotificationPopover";
 import {
   extractClipboardFiles,
   mergeUniqueComposerAttachments,
@@ -43,31 +48,13 @@ const scopedSource = (url: string) =>
 
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (
-      specifier === "react-leaflet" ||
-      specifier === "@/components/map/leafletBindings" ||
-      specifier.includes("leafletBindings")
-    ) {
-      return {
-        url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "leaflet") {
-      return {
-        url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (
       url.endsWith("/DesktopAgentWorkbench.tsx") ||
       url.endsWith("/WorkbenchMap.tsx") ||
-      url.endsWith("/ModelChannelsSettingsTab.tsx") ||
-      url.endsWith("/reactLeafletBoundaryStub.tsx") ||
-      url.endsWith("/leafletBoundaryStub.ts")
+      url.endsWith("/ModelChannelsSettingsTab.tsx")
     ) {
       return {
         format: "module",
@@ -97,15 +84,125 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     clearTestDesktopShellBridge();
   });
 
-  await suite.test("#1 releaseChangelog 仅包含真实 0.1.0-beta.1 首版说明", () => {
-    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 1);
-    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.0-beta.1");
+  await suite.test("#1 releaseChangelog 仅包含真实的 0.1.3、0.1.2、0.1.1 与 0.1.0-beta.1 版本说明，且按 问题修复 -> 新功能 -> 体验优化 渲染中英文分类", () => {
+    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 4);
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.3");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[1].version, "0.1.2");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[2].version, "0.1.1");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[3].version, "0.1.0-beta.1");
+    assert.deepEqual(RELEASE_CHANGELOG_CATEGORY_ORDER, ["fixes", "features", "improvements"]);
     assert.equal(
       RELEASE_CHANGELOG_ENTRIES.some(
-        (e) => e.version.startsWith("2026.11.") || e.version === "2.1.0" || e.version === "2.0.0"
+        (e) => e.version.startsWith("2026.11.") || e.version === "2.1.0" || e.version === "2.0.0" || e.version === "0.1.1-beta.1"
       ),
       false
     );
+
+    const latestSectionsZh = resolveReleaseEntrySections(RELEASE_CHANGELOG_ENTRIES[0], "zh-CN");
+    const latestSectionsEn = resolveReleaseEntrySections(RELEASE_CHANGELOG_ENTRIES[0], "en");
+    assert.deepEqual(
+      latestSectionsZh.map((s) => s.category),
+      ["fixes", "features", "improvements"],
+    );
+    assert.deepEqual(
+      latestSectionsEn.map((s) => s.category),
+      ["fixes", "features", "improvements"],
+    );
+
+    try {
+      // 1. zh-CN rendering inside NotificationPopover
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+      const zhView = render(
+        <I18nProvider>
+          <NotificationPopover open onClose={() => {}} initialTab="changelog" />
+        </I18nProvider>,
+      );
+      const zhList = zhView.getByTestId("notification-changelog-list");
+      const zhSections = Array.from(
+        zhView.getByTestId("changelog-sections-0.1.3").children,
+      ) as HTMLElement[];
+      assert.deepEqual(
+        zhSections.map((el) => el.getAttribute("data-testid")),
+        [
+          "changelog-section-0.1.3-fixes",
+          "changelog-section-0.1.3-features",
+          "changelog-section-0.1.3-improvements",
+        ],
+      );
+      const zhText = zhList.textContent || "";
+      const fixIdxZh = zhText.indexOf("问题修复");
+      const featIdxZh = zhText.indexOf("新功能");
+      const impIdxZh = zhText.indexOf("体验优化");
+      assert.ok(fixIdxZh >= 0 && featIdxZh > fixIdxZh && impIdxZh > featIdxZh, zhText);
+      zhSections.forEach((s, idx) => {
+        const items = Array.from(s.querySelectorAll("li")).map((li) => li.textContent?.trim() ?? "");
+        assert.ok(items.length >= 1, `zh-CN section ${idx} must have >=1 bullet`);
+        for (const item of items) {
+          assert.ok(item.length > 0, `zh-CN section ${idx} must have non-empty bullet text`);
+        }
+        assert.deepEqual(items, [...latestSectionsZh[idx].items]);
+      });
+      // Unreleased/removed entries must remain absent
+      assert.equal(zhText.includes("0.1.1-beta.1"), false);
+      assert.equal(zhText.includes("免费模型"), false);
+      assert.equal(zhText.includes("HyP3"), false);
+      // Previous 0.1.2 and 0.1.1 entries and legacy 0.1.0-beta.1 flat highlights still render cleanly
+      assert.ok(zhView.getByTestId("changelog-sections-0.1.2"));
+      assert.ok(zhView.getByTestId("changelog-sections-0.1.1"));
+      const legacyCardZh = zhView.getByTestId("changelog-entry-0.1.0-beta.1");
+      assert.ok(legacyCardZh.textContent?.includes("EOStage Beta 功能概览"));
+      const legacyItemsZh = Array.from(legacyCardZh.querySelectorAll("li")).map(
+        (li) => li.textContent?.trim() ?? "",
+      );
+      assert.equal(legacyItemsZh.length, 4);
+      assert.ok(legacyItemsZh.every((item) => item.length > 0));
+      zhView.unmount();
+
+      // 2. en rendering inside NotificationPopover
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+      const enView = render(
+        <I18nProvider>
+          <NotificationPopover open onClose={() => {}} initialTab="changelog" />
+        </I18nProvider>,
+      );
+      const enList = enView.getByTestId("notification-changelog-list");
+      const enSections = Array.from(
+        enView.getByTestId("changelog-sections-0.1.3").children,
+      ) as HTMLElement[];
+      assert.deepEqual(
+        enSections.map((el) => el.getAttribute("data-testid")),
+        [
+          "changelog-section-0.1.3-fixes",
+          "changelog-section-0.1.3-features",
+          "changelog-section-0.1.3-improvements",
+        ],
+      );
+      const enText = enList.textContent || "";
+      const fixIdxEn = enText.indexOf("Bug Fixes");
+      const featIdxEn = enText.indexOf("New Features");
+      const impIdxEn = enText.indexOf("Improvements");
+      assert.ok(fixIdxEn >= 0 && featIdxEn > fixIdxEn && impIdxEn > featIdxEn, enText);
+      enSections.forEach((s, idx) => {
+        const items = Array.from(s.querySelectorAll("li")).map((li) => li.textContent?.trim() ?? "");
+        assert.ok(items.length >= 1, `en section ${idx} must have >=1 bullet`);
+        for (const item of items) {
+          assert.ok(item.length > 0, `en section ${idx} must have non-empty bullet text`);
+        }
+        assert.deepEqual(items, [...latestSectionsEn[idx].items]);
+      });
+      assert.equal(enText.includes("0.1.1-beta.1"), false);
+      assert.equal(enText.includes("free model"), false);
+      assert.equal(enText.includes("HyP3"), false);
+      assert.ok(enView.getByTestId("changelog-sections-0.1.2"));
+      assert.ok(enView.getByTestId("changelog-sections-0.1.1"));
+      const legacyCardEn = enView.getByTestId("changelog-entry-0.1.0-beta.1");
+      assert.ok(legacyCardEn.textContent?.includes("v0.1.0-beta.1"));
+      assert.equal(legacyCardEn.querySelectorAll("li").length, 4);
+      enView.unmount();
+    } finally {
+      window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+      setCurrentLocale("zh-CN");
+    }
   });
 
   await suite.test("#3 暗黑模式勾选框与主填充前景统一使用 text-sp-accent-ink", () => {
@@ -333,7 +430,7 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     assert.ok(match2 !== null && Number.parseFloat(match2[1]) >= 8.0, `Expected >=8.0s after remount, got ${secondLabel}`);
   });
 
-  await suite.test("#10 AgentModelPicker 渠道子列表采用顶部对齐（items-start）", () => {
+  await suite.test("#10 AgentModelPicker 渠道子列表按内容高度顶部对齐（items-start）", () => {
     const view = render(
       <I18nProvider>
         <AgentModelPicker
@@ -365,10 +462,17 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     );
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
     const popover = view.getByTestId("agent-model-picker-popover");
-    assert.ok(popover.className.includes("items-start"), "Channel picker outer flex container must use items-start");
-    assert.ok(view.queryByTestId("model-picker-channels-pane") !== null);
+    // Panes keep their own content height while sharing the same top edge;
+    // neither column may stretch into a fixed-height empty void.
+    assert.ok(popover.className.includes("items-start"), "Channel picker outer flex container must top-align content-sized panes");
+    assert.equal(popover.className.includes("items-stretch"), false);
+    const channelsPane = view.getByTestId("model-picker-channels-pane");
+    const modelsPane = view.getByTestId("model-picker-models-pane");
+    assert.equal(channelsPane.style.height, "");
+    assert.equal(modelsPane.style.height, "");
+    assert.ok(channelsPane.className.includes("h-auto"));
+    assert.ok(modelsPane.className.includes("h-auto"));
   });
 
   await suite.test("#11 剪贴板防重（items/files 与内容去重）及图片大图预览灯箱（缩放/重置/切图/关闭）", async () => {
@@ -750,6 +854,45 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       view.unmount();
       assert.equal(document.body.style.cursor, "");
       assert.equal(document.body.style.userSelect, "");
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: prevInnerWidth });
+    }
+  });
+
+  await suite.test("docked agent-split grid track collapses with the side panel during drag and re-expands on pull-back", async () => {
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1440 });
+    try {
+      const view = render(
+        <I18nProvider>
+          <DesktopAgentWorkbench openSessionId="sess-grid-collapse" panelOpen={true} />
+        </I18nProvider>
+      );
+
+      const splitEl = await waitFor(() => view.container.querySelector(".agent-split") as HTMLElement);
+      const asideEl = await waitFor(() => view.container.querySelector("aside.side-panel") as HTMLElement);
+      const separator = await waitFor(() => view.container.querySelector('[role="separator"][aria-orientation="vertical"]') as HTMLElement);
+
+      assert.equal(splitEl.style.gridTemplateColumns, "minmax(0, 1fr) auto auto");
+      assert.equal(asideEl.getAttribute("data-panel-collapsed"), "false");
+      assert.notEqual(asideEl.style.width, "0px");
+
+      // Drag right past < 180px collapse threshold
+      fireEvent.pointerDown(separator, { button: 0, clientX: 800, pointerId: 21 });
+      fireEvent.pointerMove(window, { clientX: 1400, pointerId: 21 });
+
+      await waitFor(() => assert.equal(asideEl.getAttribute("data-panel-collapsed"), "true"));
+      assert.equal(splitEl.style.gridTemplateColumns, "minmax(0, 1fr) auto auto");
+      assert.equal(asideEl.style.width, "0px");
+      assert.ok(separator.className.includes("w-0"));
+
+      // Pull back >= 180px before pointerup -> re-expands smoothly
+      fireEvent.pointerMove(window, { clientX: 800, pointerId: 21 });
+      await waitFor(() => assert.equal(asideEl.getAttribute("data-panel-collapsed"), "false"));
+      assert.notEqual(asideEl.style.width, "0px");
+      assert.ok(separator.className.includes("w-2"));
+
+      fireEvent.pointerUp(window, { clientX: 800, pointerId: 21 });
     } finally {
       Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: prevInnerWidth });
     }

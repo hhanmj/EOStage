@@ -127,8 +127,12 @@ fn inspect_owner_frozen_plan_geolocation_read_only() {
             .unwrap();
         let root = science_root_for_identity(&plan.source_product_identity).unwrap();
         let file = hdf5::File::open(route_recovery_root(&work).join("ranges.part")).unwrap();
-        let geo =
-            read_physical_geolocation_inputs_v2(&file, root, &plan.selected_frequency).unwrap();
+        let geo = read_physical_geolocation_inputs_v2(
+            &file,
+            root,
+            std::slice::from_ref(&plan.selected_frequency),
+        )
+        .unwrap();
         for polarization in &plan.selected_polarizations {
             let path = root.selected_science_path(
                 match plan.selected_frequency {
@@ -146,7 +150,7 @@ fn inspect_owner_frozen_plan_geolocation_read_only() {
                 &geo.grid_zero_doppler_time,
                 &geo.grid_slant_range,
                 &geo.swath_zero_doppler_time,
-                &geo.swath_slant_range,
+                geo.swath_slant_range(&plan.selected_frequency).unwrap(),
                 geo.height_layers_m.clone(),
                 geo.longitudes.clone(),
                 geo.latitudes.clone(),

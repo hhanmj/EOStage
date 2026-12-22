@@ -1,5 +1,4 @@
 import { useState } from "react";
-import type { LeafletMouseEvent } from "leaflet";
 import {
   AlertTriangle,
   ChevronDown,
@@ -14,22 +13,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import {
-  CircleMarker,
-  ImageOverlay,
-  Pane,
-  Tooltip,
-  useMapEvents,
-} from "@/components/map/leafletBindings";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
-import { canonicalLeafletLongitude } from "@/lib/antimeridian";
-import {
-  projectBboxForMapProvider,
-  projectLatLonForMapProvider,
-  unprojectLatLonFromMapProvider,
-  type MapProviderCrs,
-} from "@/lib/mapProviderGeometry";
+import type { MapProviderCrs } from "@/lib/mapProviderGeometry";
 import {
   formatInsarMetricNumber,
   type InsarMapInspectMode,
@@ -44,7 +30,7 @@ import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 
 /**
  * Clean declarative overlay binding passed into `WorkbenchMap` so InSAR state
- * stays self-contained and ready for future global layer store / 3D globe seams.
+ * stays self-contained across MapLibre 2D flat and 3D globe projections.
  */
 export interface InsarMapOverlayBinding {
   layer: InsarMapOverlayLayer;
@@ -68,140 +54,55 @@ export interface InsarMapOverlayBinding {
   onCloseInspector?: () => void;
 }
 
-export interface InsarMapLeafletOverlaysProps {
-  layer: InsarMapOverlayLayer | null;
-  pixelData: MintpyPixelData | null;
-  inspectMode: InsarMapInspectMode;
-  drawActive: boolean;
-  providerCrs: MapProviderCrs;
-  onMapInspectClick?: (wgsLat: number, wgsLon: number) => void;
-}
-
-function InsarMapClickListener({
-  providerCrs,
-  onMapInspectClick,
-}: {
-  providerCrs: MapProviderCrs;
-  onMapInspectClick: (wgsLat: number, wgsLon: number) => void;
-}) {
-  useMapEvents({
-    click(event: LeafletMouseEvent) {
-      const canonLon = canonicalLeafletLongitude(event.latlng.lng);
-      if (canonLon === null || !Number.isFinite(event.latlng.lat)) return;
-      const wgs = unprojectLatLonFromMapProvider(event.latlng.lat, canonLon, providerCrs);
-      if (!Number.isFinite(wgs.lat) || !Number.isFinite(wgs.lon)) return;
-      onMapInspectClick(wgs.lat, wgs.lon);
-    },
-  });
-  return null;
-}
-
 /**
- * Leaflet-side InSAR velocity image overlay, reference star/queried pixel markers,
- * and click handler. Rendered strictly inside `<MapContainer>` in `WorkbenchMap`.
+ * Builds a WGS84 GeoJSON FeatureCollection for the active InSAR reference star
+ * and queried pixel crosshair so MapLibre GL JS renders them natively in 2D & 3D.
  */
-export function InsarMapLeafletOverlays({
-  layer,
-  pixelData,
-  inspectMode,
-  drawActive,
-  providerCrs,
-  onMapInspectClick,
-}: InsarMapLeafletOverlaysProps) {
-  if (!layer || !layer.visible || !layer.pngDataUrl) {
-    return null;
-  }
+export function buildInsarOverlayMarkerGeoJson(
+  layer: InsarMapOverlayLayer | null,
+  pixelData: MintpyPixelData | null,
+): Record<string, unknown> | null {
+  if (!layer || !layer.visible) return null;
+  const features: Array<Record<string, unknown>> = [];
 
-  const renderBbox = projectBboxForMapProvider(layer.boundsWgs84, providerCrs);
-  const bounds: [[number, number], [number, number]] = [
-    [renderBbox.south, renderBbox.west],
-    [renderBbox.north, renderBbox.east],
-  ];
-
-  const activeRefWgsLat =
+  const activeRefLat =
     pixelData?.status === "ok" && pixelData.compare_reference_applied && pixelData.reference_lat != null
       ? pixelData.reference_lat
       : layer.referenceLat;
-  const activeRefWgsLon =
+  const activeRefLon =
     pixelData?.status === "ok" && pixelData.compare_reference_applied && pixelData.reference_lon != null
       ? pixelData.reference_lon
       : layer.referenceLon;
-  const projectedRef =
-    activeRefWgsLat != null &&
-    activeRefWgsLon != null &&
-    Number.isFinite(activeRefWgsLat) &&
-    Number.isFinite(activeRefWgsLon)
-      ? projectLatLonForMapProvider(activeRefWgsLat, activeRefWgsLon, providerCrs)
-      : null;
+  if (
+    activeRefLat != null &&
+    activeRefLon != null &&
+    Number.isFinite(activeRefLat) &&
+    Number.isFinite(activeRefLon)
+  ) {
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [activeRefLon, activeRefLat] },
+      properties: { kind: "insar_reference", label: "Ref" },
+    });
+  }
 
-  const projectedPixel =
+  if (
     pixelData &&
     pixelData.status !== "out_of_bounds" &&
     pixelData.lat != null &&
     pixelData.lon != null &&
     Number.isFinite(pixelData.lat) &&
     Number.isFinite(pixelData.lon)
-      ? projectLatLonForMapProvider(pixelData.lat, pixelData.lon, providerCrs)
-      : null;
+  ) {
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [pixelData.lon, pixelData.lat] },
+      properties: { kind: "insar_pixel", label: "Pixel" },
+    });
+  }
 
-  return (
-    <>
-      {!drawActive && inspectMode !== "off" && onMapInspectClick && (
-        <InsarMapClickListener
-          providerCrs={providerCrs}
-          onMapInspectClick={onMapInspectClick}
-        />
-      )}
-      <Pane name="insar-velocity-overlay-pane" style={{ zIndex: 622, pointerEvents: "none" }}>
-        <ImageOverlay
-          key={`insar-vel-img:${layer.id}`}
-          pane="insar-velocity-overlay-pane"
-          url={layer.pngDataUrl}
-          bounds={bounds}
-          opacity={layer.opacity}
-          zIndex={622}
-          interactive={false}
-          className="insar-velocity-image-overlay"
-        />
-      </Pane>
-      <Pane name="insar-markers-pane" style={{ zIndex: 635 }}>
-        {projectedRef && (
-          <CircleMarker
-            key={`insar-ref:${projectedRef.lat.toFixed(5)}:${projectedRef.lon.toFixed(5)}`}
-            pane="insar-markers-pane"
-            center={[projectedRef.lat, projectedRef.lon]}
-            radius={6}
-            interactive={false}
-            pathOptions={{
-              color: MINTPY_PLOT_COLORS.referenceStarStroke,
-              weight: 2,
-              fillColor: MINTPY_PLOT_COLORS.referenceStar,
-              fillOpacity: 1,
-            }}
-          >
-            <Tooltip permanent direction="top">
-              Ref ★
-            </Tooltip>
-          </CircleMarker>
-        )}
-        {projectedPixel && (
-          <CircleMarker
-            key={`insar-px:${projectedPixel.lat.toFixed(5)}:${projectedPixel.lon.toFixed(5)}`}
-            pane="insar-markers-pane"
-            center={[projectedPixel.lat, projectedPixel.lon]}
-            radius={5}
-            interactive={false}
-            pathOptions={{
-              color: MINTPY_PLOT_COLORS.crosshairRing,
-              weight: 2,
-              fillColor: MINTPY_PLOT_COLORS.crosshair,
-              fillOpacity: 0.95,
-            }}
-          />
-        )}
-      </Pane>
-    </>
-  );
+  if (features.length === 0) return null;
+  return { type: "FeatureCollection", features };
 }
 
 export interface InsarMapHudAndInspectorProps {

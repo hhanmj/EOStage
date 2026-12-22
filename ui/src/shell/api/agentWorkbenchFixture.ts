@@ -17,6 +17,14 @@ export function createFixtureEvents__fixture(
   subscene: string | null,
   sessionId?: string | null
 ): AgentStreamEvent[] {
+  const fixtureExportDir = (() => {
+    if (typeof window === "undefined") return "/tmp/eostage-fixture-exports";
+    const hashQuery = window.location.hash.includes("?")
+      ? window.location.hash.slice(window.location.hash.indexOf("?") + 1)
+      : "";
+    const params = new URLSearchParams(hashQuery || window.location.search);
+    return params.get("fixtureExportDir") || "/tmp/eostage-fixture-exports";
+  })();
   const baseEvents: AgentStreamEvent[] = [
     {
       seq: 1,
@@ -228,6 +236,103 @@ export function createFixtureEvents__fixture(
               ],
             },
           ],
+        },
+      },
+    ];
+  }
+
+  if (subscene === "harness-tool-states") {
+    const command =
+      "managed-gis-process --input /datasets/S1A_IW_SLC__1SDV_20240401T120000_20240401T120030_053111_0662AB/CDATA/scene.safe.tiff --output /results/reprojected.tiff";
+    return [
+      {
+        seq: 1,
+        kind: "message",
+        payload: {
+          role: "user",
+          run_id: "fixture-run-01",
+          text: "请检查本机受控处理命令、通用工具和失败步骤的显示。",
+          context: null,
+        },
+      },
+      {
+        seq: 2,
+        kind: "tool_round",
+        payload: {
+          run_id: "fixture-run-01",
+          call_id: "harness-generic",
+          tool_id: "unregistered_tool",
+          status: "done",
+          started_at: "2026-12-08T10:00:00Z",
+          duration_ms: 120,
+          summary_zh: "通用工具已完成上下文读取",
+        },
+      },
+      {
+        seq: 3,
+        kind: "tool_round",
+        payload: {
+          run_id: "fixture-run-01",
+          call_id: "harness-local-command",
+          tool_id: "gis_local_process",
+          status: "running",
+          started_at: "2026-12-08T10:00:01Z",
+          input_summary: command,
+          summary_zh: "正在执行宿主受控的本机 GIS 处理命令",
+        },
+      },
+      {
+        seq: 4,
+        kind: "tool_round",
+        payload: {
+          run_id: "fixture-run-01",
+          call_id: "harness-failed",
+          tool_id: "another_unknown_tool",
+          status: "failed",
+          started_at: "2026-12-08T10:00:02Z",
+          duration_ms: 240,
+          summary_zh: "执行失败，等待查看详情",
+        },
+      },
+      {
+        seq: 5,
+        kind: "plan_card",
+        payload: {
+          run_id: "fixture-run-01",
+          plan_id: "plan-harness-tools",
+          plan_hash: "harness-tools-hash",
+          max_tier: 2,
+          steps: [
+            { tool_id: "working_aoi_get", label_zh: "读取研究区范围", tier: 0, status: "done" },
+            { tool_id: "gis_local_process", label_zh: "执行受控本机处理", tier: 1, status: "running" },
+            { tool_id: "create_task", label_zh: "创建下载任务", tier: 2, status: "pending" },
+          ],
+        },
+      },
+      {
+        seq: 6,
+        kind: "confirm_card",
+        payload: {
+          run_id: "fixture-run-01",
+          plan_id: "plan-harness-confirm",
+          plan_hash: "harness-confirm-hash",
+          snapshot: {
+            source: "Sentinel-1 SLC (ASF)",
+            range: {
+              aoi_name: "大同盆地试验区",
+              area_km2: 1240.5,
+              time_range: { start: "2024-04-01", end: "2024-04-30" },
+              product: "SLC",
+            },
+            estimated_bytes: 4404019200,
+            output_dir: "/data/sar/downloads/datong",
+            output_dir_source: "default",
+            result_count: 5,
+            already_queued_count: 0,
+            orbit_directions: ["Ascending"],
+          },
+          approval: { decision: "manual", mode: "confirm_changes", card_reasons: [] },
+          auto_executed: false,
         },
       },
     ];
@@ -649,6 +754,75 @@ export function createFixtureEvents__fixture(
         reasoning_off_refused: true,
       },
     });
+    return baseEvents;
+  }
+
+  if (subscene === "exported-files") {
+    const csvPath = `${fixtureExportDir}/scenes.csv`;
+    const markdownPath = `${fixtureExportDir}/scenes_summary.md`;
+    const xlsxPath = `${fixtureExportDir}/scenes.xlsx`;
+    baseEvents.push(
+      {
+        seq: 5,
+        kind: "tool_round",
+        payload: {
+          run_id: "fixture-run-01",
+          call_id: "fixture-export-csv",
+          tool_id: "export_local_table",
+          status: "done",
+          export_card: {
+            path: csvPath,
+            filename: "scenes.csv",
+            format: "csv",
+            row_count: 3,
+            size_bytes: 96,
+          },
+        },
+      },
+      {
+        seq: 6,
+        kind: "tool_round",
+        payload: {
+          run_id: "fixture-run-01",
+          call_id: "fixture-export-md",
+          tool_id: "write_local_document",
+          status: "done",
+          export_card: {
+            path: markdownPath,
+            filename: "scenes_summary.md",
+            format: "md",
+            row_count: 3,
+            size_bytes: 320,
+          },
+        },
+      },
+      {
+        seq: 7,
+        kind: "tool_round",
+        payload: {
+          run_id: "fixture-run-01",
+          call_id: "fixture-export-xlsx",
+          tool_id: "export_local_table",
+          status: "done",
+          export_card: {
+            path: xlsxPath,
+            filename: "scenes.xlsx",
+            format: "xlsx",
+            row_count: 3,
+            size_bytes: 4096,
+          },
+        },
+      },
+      {
+        seq: 8,
+        kind: "conclusion",
+        payload: {
+          run_id: "fixture-run-01",
+          text: "已生成 3 个导出文件，可点击文件名在侧栏预览。",
+          claims: [],
+        },
+      },
+    );
     return baseEvents;
   }
 

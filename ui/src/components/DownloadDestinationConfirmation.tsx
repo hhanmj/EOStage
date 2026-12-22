@@ -4,11 +4,14 @@ import { ChevronDown, ChevronRight, FolderOpen, Loader2 } from "lucide-react";
 import { useI18n, type MessageKey, type MessageValues } from "@/i18n";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import { OpticalPreparationStatus } from "@/components/OpticalPreparationStatus";
 import { formatByteSize } from "@/lib/formatByteSize";
-import { preflightNisarSubsetBatchV2, type Bbox, type SceneRow } from "@/lib/bridge";
+import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
+import { planApplicationS1BurstSafe, preflightNisarSubsetBatchV2, type Bbox, type SceneRow } from "@/lib/bridge";
 import {
   landsatContentSelectionLabel,
   landsatHasSurfaceTemperature,
@@ -16,8 +19,14 @@ import {
   type LandsatContentSelection,
 } from "@/lib/landsatAssetSelection";
 import { landsatAssetDisplayName, landsatAssetRoleLabel } from "@/lib/landsatAssetDetails";
-import type { AccountId } from "@/shell/api/types";
-import type { DesktopLandsatAssetDetail } from "@/lib/desktopShellBridge";
+import type {
+  AccountId,
+  ExistingDownloadFileProblem,
+  ExistingDownloadFileState,
+  ExistingDownloadPrecheckResult,
+} from "@/shell/api/types";
+import { truncateMiddle } from "@/shell/api/rowProjection";
+import type { DesktopLandsatAssetDetail, DesktopS1BurstSafePlanReport } from "@/lib/desktopShellBridge";
 import {
   SENTINEL2_L1C_BANDS,
   SENTINEL2_REFLECTANCE_BANDS,
@@ -26,11 +35,6 @@ import {
   type HlsBandPreset,
   type Sentinel2BandPreset,
 } from "@/lib/sentinel2BandSelection";
-import { setPreciseOrbitPreference } from "@/lib/preciseOrbitPreferences";
-import {
-  setSavedCompanionGacosPreference,
-  setSavedCompanionOrbitPreference,
-} from "@/lib/companionDownloadLogic";
 import {
   beginDownloadDestinationConfirmation,
   downloadDestinationConfirmationReducer,
@@ -43,6 +47,7 @@ import {
   estimateNisarSubsetBatch,
   formatNisarSubsetEstimateSummary,
 } from "@/lib/nisarSubsetEstimate";
+import { autoCompleteS1BurstSafeEsdNeighbors } from "@/lib/s1BurstSafePlanFallback";
 import { CATALOG_METADATA_REGISTRY } from "@/lib/dataSourceCatalogLogic";
 import {
   formatHumanSceneLabel,
@@ -131,7 +136,7 @@ function acquisitionSummary(
     const details: string[] = [];
     if (parameters.download_orbit === true) details.push(t("panels.downloadDestination.companionOrbit"));
     if (parameters.request_gacos === true) details.push(t("panels.downloadDestination.companionGacos"));
-    return { label: "Sentinel-1 Burst", details };
+    return { label: "Sentinel-1 SLC-BURST", details };
   }
   if (draft.acquisition.kind === "generic_sar") {
     const parameters = draft.acquisition.frozenParameters;
@@ -139,59 +144,62 @@ function acquisitionSummary(
       const details: string[] = [];
       if (parameters.dedicated_action === "xyz_tiles") {
         if (typeof parameters.tile_source_label === "string" && parameters.tile_source_label.trim()) {
-          details.push(`图源：${parameters.tile_source_label}`);
+          details.push(t("panels.downloadDestination.xyzTileSource", { label: parameters.tile_source_label }));
         }
         if (typeof parameters.zoom_label === "string" && parameters.zoom_label.trim()) {
-          details.push(`瓦片层级：${parameters.zoom_label}`);
+          details.push(t("panels.downloadDestination.xyzZoomLevel", { label: parameters.zoom_label }));
         }
         if (typeof parameters.export_format === "string" && parameters.export_format.trim()) {
-          details.push(`导出格式：${parameters.export_format}`);
+          details.push(t("panels.downloadDestination.xyzExportFormat", { format: parameters.export_format }));
         }
         if (parameters.clip_to_aoi === true) {
-          details.push("裁剪范围：按研究区多边形精确裁剪");
+          details.push(t("panels.downloadDestination.xyzClipToAoi"));
         }
         if (typeof parameters.max_qps === "number" && parameters.max_qps > 0) {
-          details.push(`请求限速：最高 ${parameters.max_qps} 张/秒`);
+          details.push(t("panels.downloadDestination.xyzMaxQps", { qps: parameters.max_qps }));
         }
         if (parameters.resume === true) {
-          details.push("断点续传：单文件直写 · 支持中断续下");
+          details.push(t("panels.downloadDestination.xyzResume"));
         }
         if (typeof parameters.output_crs === "string" && parameters.output_crs.trim()) {
-          details.push(`导出坐标系：${parameters.output_crs}`);
+          details.push(t("panels.downloadDestination.xyzOutputCrs", { crs: parameters.output_crs }));
         }
         if (typeof parameters.overlay_source === "string" && parameters.overlay_source.trim()) {
-          details.push(`叠加注记图层：${parameters.overlay_source}`);
+          details.push(t("panels.downloadDestination.xyzOverlaySource", { overlay: parameters.overlay_source }));
         }
         if (
           Array.isArray(parameters.custom_header_names) &&
           parameters.custom_header_names.length > 0
         ) {
           details.push(
-            `自定义请求头：${parameters.custom_header_names.length} 项 (${parameters.custom_header_names.join(", ")})`,
+            t("panels.downloadDestination.xyzCustomHeaders", {
+              count: parameters.custom_header_names.length,
+              names: parameters.custom_header_names.join(", "),
+            }),
           );
         }
         return { label: parameters.dataset_label, details };
       }
       if (parameters.dedicated_action === "dem_download") {
         if (typeof parameters.tile_count === "number" && parameters.tile_count > 0) {
-          details.push(`预计覆盖 ${parameters.tile_count} 块瓦片`);
+          details.push(t("panels.downloadDestination.demTileCount", { count: parameters.tile_count }));
         }
         if (typeof parameters.product_level === "string" && parameters.product_level.trim()) {
-          details.push(`高程基准：${parameters.product_level}`);
+          details.push(t("panels.downloadDestination.demElevationDatum", { datum: parameters.product_level }));
         }
         return { label: parameters.dataset_label, details };
       }
       if (parameters.dedicated_action === "orbit_download") {
         if (typeof parameters.orbit_scene_count === "number" && parameters.orbit_scene_count > 0) {
-          details.push(`待匹配景数：${parameters.orbit_scene_count} 景`);
+          details.push(t("panels.downloadDestination.orbitSceneCount", { count: parameters.orbit_scene_count }));
         }
         return { label: parameters.dataset_label, details };
       }
       if (typeof parameters.product_level === "string" && parameters.product_level.trim()) {
-        details.push(`产品级别: ${parameters.product_level}`);
+        details.push(t("panels.downloadDestination.genericProductLevel", { level: parameters.product_level }));
       }
       if (typeof parameters.estimated_total_bytes === "number" && parameters.estimated_total_bytes > 0) {
-        details.push(`预估完整体积约 ${formatByteSize(parameters.estimated_total_bytes)}`);
+        details.push(t("panels.downloadDestination.genericEstimatedSize", { size: formatByteSize(parameters.estimated_total_bytes) }));
       }
       return { label: parameters.dataset_label, details };
     }
@@ -206,12 +214,21 @@ function acquisitionSummary(
 
 export interface DownloadDestinationConfirmationProps {
   draft: DownloadAcquisitionDraft;
-  chooseDirectory: () => Promise<string | null>;
+  chooseDirectory: (currentDir?: string) => Promise<string | null>;
+  defaultOutputRoot?: string | null;
   onCancel: () => void;
   onCancelPreparation?: () => Promise<void>;
   preparationRequestId?: string;
-  onConfirm: (draft: ConfirmedDownloadTaskDraft) => Promise<void>;
+  onConfirm: (
+    draft: ConfirmedDownloadTaskDraft,
+    companions?: {
+      includeDem: boolean;
+      demConvertToWgs84Ellipsoid: boolean;
+      demExportSarscape: boolean;
+    },
+  ) => Promise<void>;
   selectedScenes?: SceneRow[];
+  candidateScenes?: readonly SceneRow[];
   aoiBbox?: Bbox | null;
   aoiGeometry?: Record<string, unknown> | null;
   activeResourceId?: string | null;
@@ -229,9 +246,15 @@ export interface DownloadDestinationConfirmationProps {
     includeOrbit: boolean;
     includeGacos: boolean;
     includeDem: boolean;
+    demConvertToWgs84Ellipsoid?: boolean;
+    demExportSarscape?: boolean;
     outputDir: string;
   }) => Promise<void>;
+  /** When true, the regular `onConfirm` branch owns deferred companion execution (non-blocking handoff). */
+  deferCompanionsToOnConfirm?: boolean;
   duplicateMatches?: { scene_id: string; path: string; size_bytes?: number }[];
+  precheckResult?: ExistingDownloadPrecheckResult | null;
+  precheckLoading?: boolean;
   duplicatePolicy?: "skip" | "overwrite";
   onDuplicatePolicyChange?: (p: "skip" | "overwrite") => void;
   onOutputRootChange?: (dir: string) => void;
@@ -239,22 +262,29 @@ export interface DownloadDestinationConfirmationProps {
 }
 
 const NISAR_POL_OPTIONS = ["HH", "HV", "VV", "VH"] as const;
+const RADIO_INPUT_CLASS =
+  "h-4 w-4 shrink-0 appearance-none rounded-full border border-sp-line bg-sp-surface checked:border-[5px] checked:border-sp-accent-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer";
 
 export function DownloadDestinationConfirmation({
   draft,
   chooseDirectory,
+  defaultOutputRoot,
   onCancel,
   onCancelPreparation,
   preparationRequestId,
   onConfirm,
   selectedScenes,
+  candidateScenes,
   aoiBbox,
   aoiGeometry,
   activeResourceId,
   onConfirmNisarSubset,
   onConfirmOpticalDelivery,
   onConfirmSarCompanions,
+  deferCompanionsToOnConfirm = false,
   duplicateMatches,
+  precheckResult,
+  precheckLoading,
   duplicatePolicy,
   onDuplicatePolicyChange,
   onOutputRootChange,
@@ -271,11 +301,184 @@ export function DownloadDestinationConfirmation({
     draft,
     beginDownloadDestinationConfirmation,
   );
+  const computeDraftIdentity = (target: DownloadAcquisitionDraft): string => {
+    let hash = 2166136261;
+    for (const id of target.selectedProductIds) {
+      for (let i = 0; i < id.length; i += 1) {
+        hash ^= id.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+    }
+    return `${target.sourceBatchId}:${target.sourceBatchRevision}:${target.selectionScope}:${target.selectedProductIds.length}:${hash >>> 0}`;
+  };
+  const userEditedOutputRootRef = useRef(false);
+  const prevDraftPrefillRef = useRef(draft.destinationPrefill);
+  const prevDraftIdentityRef = useRef(computeDraftIdentity(draft));
+  useEffect(() => {
+    const nextIdentity = computeDraftIdentity(draft);
+    if (prevDraftIdentityRef.current !== nextIdentity) {
+      prevDraftIdentityRef.current = nextIdentity;
+      userEditedOutputRootRef.current = false;
+      prevDraftPrefillRef.current = draft.destinationPrefill;
+      return;
+    }
+    if (prevDraftPrefillRef.current !== draft.destinationPrefill) {
+      if (userEditedOutputRootRef.current) {
+        prevDraftPrefillRef.current = draft.destinationPrefill;
+        return;
+      }
+      // Defer applying incoming prefill until reviewing resumes (e.g., after
+      // the native directory picker closes without a user selection).
+      if (state.status !== "reviewing") {
+        return;
+      }
+      prevDraftPrefillRef.current = draft.destinationPrefill;
+      dispatch({ type: "output_root_changed", outputRoot: draft.destinationPrefill });
+      onOutputRootChange?.(draft.destinationPrefill);
+    }
+  }, [draft, state.status, onOutputRootChange]);
+  useEffect(() => {
+    if (
+      draft.selectionScope === "all_matching" &&
+      draft.allMatchPreview &&
+      state.status !== "idle" &&
+      state.status !== "submitting" &&
+      (state.draft.allMatchPreviewLoading || state.draft.allMatchPreview !== draft.allMatchPreview)
+    ) {
+      dispatch({ type: "all_match_preview_resolved", preview: draft.allMatchPreview });
+    }
+  }, [draft.selectionScope, draft.allMatchPreview, state]);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const submittingRef = useRef(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [manifestOpen, setManifestOpen] = useState(false);
+  const [s1SafePlan, setS1SafePlan] = useState<DesktopS1BurstSafePlanReport | null>(null);
+  const isBurstAcquisition = state.status !== "idle" && state.draft.acquisition.kind === "burst";
+  const isHistoricalSuccessorDraft =
+    state.status !== "idle" &&
+    typeof state.draft.acquisition.frozenParameters.source_task_id === "string" &&
+    state.draft.acquisition.frozenParameters.source_task_id.trim().length > 0;
+  const showS1SafeReconstructToggle = isBurstAcquisition && !isHistoricalSuccessorDraft;
+  const reconstructSafe =
+    showS1SafeReconstructToggle &&
+    state.draft.acquisition.frozenParameters.reconstruct_safe === true;
+
+  const s1EsdAutoCompletion = useMemo(
+    () =>
+      autoCompleteS1BurstSafeEsdNeighbors({
+        reconstructSafe,
+        selectedScenes: effSelectedScenes,
+        selectedProductIds: state.status !== "idle" ? state.draft.selectedProductIds : draft.selectedProductIds,
+        candidateScenes: candidateScenes ?? [],
+      }),
+    [reconstructSafe, effSelectedScenes, state, draft.selectedProductIds, candidateScenes],
+  );
+  const effectiveScenesForModal = useMemo(() => {
+    if (reconstructSafe && s1EsdAutoCompletion.autoCompletedScenes.length > 0) {
+      return s1EsdAutoCompletion.effectiveScenes;
+    }
+    return effSelectedScenes;
+  }, [reconstructSafe, s1EsdAutoCompletion, effSelectedScenes]);
+  const activeDraftForDisplay = state.status !== "idle" ? state.draft : draft;
+  const allMatchPreviewLoading =
+    activeDraftForDisplay.selectionScope === "all_matching" &&
+    Boolean(activeDraftForDisplay.allMatchPreviewLoading);
+  const activeAllMatchPreview = activeDraftForDisplay.allMatchPreview ?? draft.allMatchPreview ?? null;
+  const effectiveProductCount = useMemo(() => {
+    const baseCount = activeDraftForDisplay.selectedProductCount;
+    if (reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0) {
+      return baseCount + s1EsdAutoCompletion.autoCompletedProductIds.length;
+    }
+    return baseCount;
+  }, [reconstructSafe, s1EsdAutoCompletion.autoCompletedProductIds.length, activeDraftForDisplay.selectedProductCount]);
+
+  useEffect(() => {
+    if (!showS1SafeReconstructToggle || !reconstructSafe) {
+      setS1SafePlan(null);
+      return;
+    }
+    let cancelled = false;
+    const sceneById = new Map<string, SceneRow>();
+    for (const scene of [...(candidateScenes ?? []), ...(effectiveScenesForModal ?? [])]) {
+      const pk = scene.product_key?.trim();
+      const sid = scene.scene_id?.trim();
+      if (pk) sceneById.set(pk, scene);
+      if (sid) sceneById.set(sid, scene);
+    }
+    const selectedInputs =
+      s1EsdAutoCompletion.effectiveProductIds.length > 0
+        ? s1EsdAutoCompletion.effectiveProductIds.map((id) => {
+            const scene = sceneById.get(id);
+            return scene
+              ? {
+                  burst_id: scene.scene_id,
+                  acquisition_date: scene.acquisition_datetime?.slice(0, 10) ?? null,
+                  subswath: null,
+                  polarization: scene.polarization ?? null,
+                  relative_orbit: typeof scene.relative_orbit === "number" ? scene.relative_orbit : null,
+                  platform: scene.platform ?? null,
+                  pass_direction: scene.orbit_direction ?? null,
+                }
+              : { burst_id: id };
+          })
+        : (effectiveScenesForModal ?? []).map((scene) => ({
+            burst_id: scene.scene_id,
+            acquisition_date: scene.acquisition_datetime?.slice(0, 10) ?? null,
+            subswath: null,
+            polarization: scene.polarization ?? null,
+            relative_orbit: typeof scene.relative_orbit === "number" ? scene.relative_orbit : null,
+            platform: scene.platform ?? null,
+            pass_direction: scene.orbit_direction ?? null,
+          }));
+    const candidateInputs = (candidateScenes ?? []).map((scene) => ({
+      burst_id: scene.scene_id,
+      acquisition_date: scene.acquisition_datetime?.slice(0, 10) ?? null,
+      subswath: null,
+      polarization: scene.polarization ?? null,
+      relative_orbit: typeof scene.relative_orbit === "number" ? scene.relative_orbit : null,
+      platform: scene.platform ?? null,
+      pass_direction: scene.orbit_direction ?? null,
+    }));
+    void planApplicationS1BurstSafe({
+      selected_bursts: selectedInputs,
+      ...(candidateInputs.length > 0 ? { candidate_batch_bursts: candidateInputs } : {}),
+      source_batch_id: state.draft.sourceBatchId || null,
+    })
+      .then((report) => {
+        if (!cancelled) setS1SafePlan(report);
+      })
+      .catch(() => {
+        if (!cancelled) setS1SafePlan(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showS1SafeReconstructToggle, reconstructSafe, effectiveScenesForModal, s1EsdAutoCompletion.effectiveProductIds, candidateScenes, state]);
+
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");
+  const showPrecheckLoading = useDelayedFlag(Boolean(precheckLoading), 300);
+
+  const completeExisting: ExistingDownloadFileState[] = useMemo(() => {
+    if (precheckResult) {
+      return precheckResult.complete_existing;
+    }
+    if (duplicateMatches && duplicateMatches.length > 0) {
+      return duplicateMatches.map((m) => ({
+        scene_id: m.scene_id,
+        file_name: m.path.split(/[\\/]/).pop() || m.scene_id,
+        path: m.path,
+        actual_bytes: typeof m.size_bytes === "number" ? m.size_bytes : 0,
+        expected_bytes: null,
+      }));
+    }
+    return [];
+  }, [precheckResult, duplicateMatches]);
+
+  const corruptedOrIncomplete: ExistingDownloadFileProblem[] = useMemo(
+    () => precheckResult?.corrupted_or_incomplete ?? [],
+    [precheckResult],
+  );
 
   // Unified delivery sheet controls (Item 3)
   const datasetFamily = useMemo(
@@ -301,6 +504,12 @@ export function DownloadDestinationConfirmation({
   );
   const [sarIncludeDem, setSarIncludeDem] = useState(
     draft.acquisition.frozenParameters?.request_dem === true,
+  );
+  const [demConvertToWgs84, setDemConvertToWgs84] = useState(
+    draft.acquisition.frozenParameters?.dem_convert_to_wgs84_ellipsoid !== false,
+  );
+  const [demExportSarscape, setDemExportSarscape] = useState(
+    draft.acquisition.frozenParameters?.dem_export_sarscape !== false,
   );
   const [liveNisarPreflightStatus, setLiveNisarPreflightStatus] = useState<{
     checked: boolean;
@@ -459,11 +668,13 @@ export function DownloadDestinationConfirmation({
   const useUnifiedOpticalSheet = false;
 
   async function handleChooseDirectory() {
-    if (busy) return;
+    if (busy || state.status === "idle") return;
+    const currentOutputRoot = state.outputRoot;
     dispatch({ type: "begin_directory_selection" });
     try {
-      const outputRoot = await chooseDirectory();
+      const outputRoot = await chooseDirectory(currentOutputRoot);
       if (outputRoot && isTemporarySystemDownloadPath(outputRoot)) {
+        userEditedOutputRootRef.current = true;
         dispatch({ type: "directory_selection_cancelled" });
         dispatch({ type: "output_root_changed", outputRoot });
         return;
@@ -472,6 +683,7 @@ export function DownloadDestinationConfirmation({
         ? { type: "directory_selected", outputRoot }
         : { type: "directory_selection_cancelled" });
       if (outputRoot) {
+        userEditedOutputRootRef.current = true;
         onOutputRootChange?.(outputRoot);
       }
     } catch (cause) {
@@ -483,12 +695,33 @@ export function DownloadDestinationConfirmation({
     }
   }
 
+  const confirmDisabled =
+    busy ||
+    allMatchPreviewLoading ||
+    !state.outputRoot.trim() ||
+    landsatDeliveryUnavailable ||
+    sentinel2DeliveryUnavailable ||
+    hlsDeliveryUnavailable ||
+    (useUnifiedNisarSheet && unifiedDeliveryChoice === "aoi_subset" && nisarPolarizations.length === 0);
+
   async function handleConfirm() {
-    if (state.status !== "reviewing") return;
+    if (submittingRef.current || state.status !== "reviewing" || confirmDisabled) return;
+    submittingRef.current = true;
     setCancelError(null); setCancelPending(false);
-    const submitting = downloadDestinationConfirmationReducer(state, { type: "confirm" });
-    dispatch({ type: "confirm" });
-    if (submitting.status !== "submitting") return;
+    const confirmEvent =
+      reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0
+        ? ({
+            type: "confirm",
+            autoCompletedProductIds: s1EsdAutoCompletion.autoCompletedProductIds,
+            autoCompletedScenes: s1EsdAutoCompletion.autoCompletedScenes,
+          } as const)
+        : ({ type: "confirm" } as const);
+    const submitting = downloadDestinationConfirmationReducer(state, confirmEvent);
+    dispatch(confirmEvent);
+    if (submitting.status !== "submitting") {
+      submittingRef.current = false;
+      return;
+    }
     try {
       if (useUnifiedNisarSheet && unifiedDeliveryChoice === "aoi_subset" && onConfirmNisarSubset) {
         await onConfirmNisarSubset({
@@ -499,28 +732,37 @@ export function DownloadDestinationConfirmation({
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
-          if (includeOrbit || includeGacos || sarIncludeDem) {
-            await onConfirmSarCompanions({
-              includeOrbit,
-              includeGacos,
-              includeDem: sarIncludeDem,
-              outputDir: submitting.confirmedDraft.outputRoot,
-            });
-          }
+          await onConfirmSarCompanions({
+            includeOrbit,
+            includeGacos,
+            includeDem: sarIncludeDem,
+            demConvertToWgs84Ellipsoid: demConvertToWgs84,
+            demExportSarscape,
+            outputDir: submitting.confirmedDraft.outputRoot,
+          });
         }
       } else {
-        await onConfirm(submitting.confirmedDraft);
-        if (onConfirmSarCompanions && showSentinel1Companions) {
+        await onConfirm(
+          submitting.confirmedDraft,
+          showSentinel1Companions
+            ? {
+                includeDem: sarIncludeDem,
+                demConvertToWgs84Ellipsoid: demConvertToWgs84,
+                demExportSarscape,
+              }
+            : undefined,
+        );
+        if (onConfirmSarCompanions && showSentinel1Companions && !deferCompanionsToOnConfirm) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
-          if (includeOrbit || includeGacos || sarIncludeDem) {
-            await onConfirmSarCompanions({
-              includeOrbit,
-              includeGacos,
-              includeDem: sarIncludeDem,
-              outputDir: submitting.confirmedDraft.outputRoot,
-            });
-          }
+          await onConfirmSarCompanions({
+            includeOrbit,
+            includeGacos,
+            includeDem: sarIncludeDem,
+            demConvertToWgs84Ellipsoid: demConvertToWgs84,
+            demExportSarscape,
+            outputDir: submitting.confirmedDraft.outputRoot,
+          });
         }
       }
       dispatch({ type: "submission_succeeded" });
@@ -530,6 +772,7 @@ export function DownloadDestinationConfirmation({
         message: cause instanceof Error ? cause.message : String(cause),
       });
     } finally {
+      submittingRef.current = false;
       setCancelPending(false);
     }
   }
@@ -543,9 +786,29 @@ export function DownloadDestinationConfirmation({
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape" && !busy) {
+    if (event.key === "Escape") {
       event.preventDefault();
-      onCancel();
+      if (!busy) {
+        onCancel();
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      if (event.nativeEvent?.isComposing || event.keyCode === 229) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const interactiveControl =
+        tag === "button" ||
+        tag === "a" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(target?.closest?.('[role="button"]'));
+      if (!interactiveControl && !confirmDisabled && state.status === "reviewing") {
+        event.preventDefault();
+        void handleConfirm();
+      }
       return;
     }
     if (event.key !== "Tab") return;
@@ -585,19 +848,19 @@ export function DownloadDestinationConfirmation({
           </p>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div className="min-h-0 flex-1 overflow-y-auto sp-scroll-gutter px-5 py-4">
           <div className="grid gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface-muted/60 px-3.5 py-2.5 text-xs sm:grid-cols-2">
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.product")}</span>{summary.label}</div>
-          <div><span className="text-muted-foreground">{t("panels.downloadDestination.content")}</span>{t("panels.downloadDestination.productCount", { products: draft.selectedProductCount })}</div>
+          <div><span className="text-muted-foreground">{t("panels.downloadDestination.content")}</span>{t("panels.downloadDestination.productCount", { products: effectiveProductCount })}</div>
           {summary.details.map((detail) => <div key={detail}>{detail}</div>)}
           <div>
             <span className="text-muted-foreground">{t("panels.downloadDestination.layout")}</span>
             <span
               title={
                 draft.layout === "direct"
-                  ? "文件直接保存在所选目录下，不额外新建分类子文件夹"
+                  ? t("panels.downloadDestination.layoutDirectTitle")
                   : draft.layout === "sar_dataset_processing"
-                    ? "在所选目录下按传感器/产品类型自动分文件夹归档"
+                    ? t("panels.downloadDestination.layoutStructuredTitle")
                     : undefined
               }
             >
@@ -609,52 +872,81 @@ export function DownloadDestinationConfirmation({
             </span>
           </div>
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.concurrency")}</span>{draft.concurrency}</div>
-          {draft.selectionScope === "all_matching" && draft.allMatchPreview && (
+          {activeDraftForDisplay.selectionScope === "all_matching" && (allMatchPreviewLoading || activeAllMatchPreview) && (
             <div data-testid="all-match-confirmation-summary" className="space-y-1 border-t border-border/60 pt-2 text-xs sm:col-span-2">
-              <div className="font-medium text-foreground">
-                {t("panels.downloadDestination.allMatchScopeNotice", {
-                  matched: draft.allMatchPreview.matched_count,
-                  admissible: draft.allMatchPreview.admissible_count,
-                })}
-              </div>
-              <div className="text-muted-foreground">
-                {t("panels.downloadDestination.allMatchAccountingDetail", {
-                  admissible: draft.allMatchPreview.admissible_count,
-                  skipped: draft.allMatchPreview.skipped_active_count,
-                  rejected: draft.allMatchPreview.rejected_count,
-                })}
-              </div>
-              <div className="text-muted-foreground">
-                <span>{t("panels.downloadDestination.allMatchEstimatedSize")}</span>
-                <span className="font-mono text-foreground">
-                  {draft.allMatchPreview.known_bytes > 0 && draft.allMatchPreview.unknown_size_count === 0
-                    ? formatByteSize(draft.allMatchPreview.known_bytes)
-                    : draft.allMatchPreview.known_bytes > 0
-                    ? t("panels.downloadDestination.allMatchKnownSizeWithUnknown", {
-                        knownSize: formatByteSize(draft.allMatchPreview.known_bytes),
-                        unknownCount: draft.allMatchPreview.unknown_size_count,
-                      })
-                    : t("panels.downloadDestination.allMatchSizeUnknown", {
-                        unknownCount: draft.allMatchPreview.unknown_size_count || draft.allMatchPreview.admissible_count,
-                      })}
-                </span>
-              </div>
+              {allMatchPreviewLoading && !activeAllMatchPreview ? (
+                <div data-testid="all-match-preview-loading" className="flex items-center gap-2 text-sp-text-secondary">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                  <span>{t("panels.downloadDestination.precheckScanning")}</span>
+                </div>
+              ) : activeAllMatchPreview ? (
+                <>
+                  <div className="font-medium text-foreground">
+                    {t("panels.downloadDestination.allMatchScopeNotice", {
+                      matched: activeAllMatchPreview.matched_count,
+                      admissible: activeAllMatchPreview.admissible_count,
+                    })}
+                  </div>
+                  <div className="text-muted-foreground">
+                    {t("panels.downloadDestination.allMatchAccountingDetail", {
+                      admissible: activeAllMatchPreview.admissible_count,
+                      skipped: activeAllMatchPreview.skipped_active_count,
+                      rejected: activeAllMatchPreview.rejected_count,
+                    })}
+                  </div>
+                  <div className="text-muted-foreground">
+                    <span>{t("panels.downloadDestination.allMatchEstimatedSize")}</span>
+                    <span className="font-mono text-foreground">
+                      {activeAllMatchPreview.known_bytes > 0 && activeAllMatchPreview.unknown_size_count === 0
+                        ? formatByteSize(activeAllMatchPreview.known_bytes)
+                        : activeAllMatchPreview.known_bytes > 0
+                        ? t("panels.downloadDestination.allMatchKnownSizeWithUnknown", {
+                            knownSize: formatByteSize(activeAllMatchPreview.known_bytes),
+                            unknownCount: activeAllMatchPreview.unknown_size_count,
+                          })
+                        : t("panels.downloadDestination.allMatchSizeUnknown", {
+                            unknownCount: activeAllMatchPreview.unknown_size_count || activeAllMatchPreview.admissible_count,
+                          })}
+                    </span>
+                  </div>
+                </>
+              ) : null}
             </div>
           )}
         </div>
 
         <div className="mt-4 space-y-1.5">
-          <label htmlFor="download-destination-output" className="text-sm font-medium">{t("panels.downloadDestination.destination")}</label>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="download-destination-output" className="text-sm font-medium">{t("panels.downloadDestination.destination")}</label>
+            {shouldShowResetToDefaultDir(state.outputRoot, defaultOutputRoot) && defaultOutputRoot && (
+              <button
+                type="button"
+                data-testid="reset-default-download-dir"
+                disabled={busy}
+                title={t("panels.downloadDestination.resetToDefaultTitle", { path: defaultOutputRoot.trim() })}
+                onClick={() => {
+                  const next = defaultOutputRoot.trim();
+                  userEditedOutputRootRef.current = true;
+                  dispatch({ type: "output_root_changed", outputRoot: next });
+                  onOutputRootChange?.(next);
+                }}
+                className="text-xs text-sp-text-secondary hover:text-sp-text underline-offset-2 hover:underline disabled:opacity-50 cursor-pointer"
+              >
+                {t("panels.downloadDestination.resetToDefault")}
+              </button>
+            )}
+          </div>
           <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
             <Input
               id="download-destination-output"
               value={state.outputRoot}
               onChange={(event) => {
                 const next = event.target.value;
+                userEditedOutputRootRef.current = true;
                 dispatch({ type: "output_root_changed", outputRoot: next });
                 onOutputRootChange?.(next);
               }}
-              placeholder="输入或粘贴本地目录路径，或点击右侧选择目录"
+              placeholder={t("panels.downloadDestination.outputRootPlaceholder")}
               disabled={busy}
               title={state.outputRoot}
               className="font-mono text-xs"
@@ -674,7 +966,7 @@ export function DownloadDestinationConfirmation({
           </p>
         )}
 
-        {effSelectedScenes && effSelectedScenes.length > 0 && (
+        {effectiveScenesForModal && effectiveScenesForModal.length > 0 && (
           <div className="mt-4 rounded-sp-md border border-sp-line bg-sp-surface-muted/40">
             <button
               type="button"
@@ -684,13 +976,13 @@ export function DownloadDestinationConfirmation({
             >
               <span className="inline-flex items-center gap-1.5">
                 {manifestOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                已选景清单（{effSelectedScenes.length} 景）
+                {t("panels.downloadDestination.selectedScenesManifest", { count: effectiveScenesForModal.length })}
               </span>
-              <span className="text-sp-text-muted">{manifestOpen ? "收起" : "展开明细"}</span>
+              <span className="text-sp-text-muted">{manifestOpen ? t("panels.downloadDestination.collapseDetails") : t("panels.downloadDestination.expandDetails")}</span>
             </button>
             {manifestOpen && (
               <div className="max-h-40 divide-y divide-sp-line overflow-y-auto border-t border-sp-line px-3 py-1.5 text-xs">
-                {effSelectedScenes.map((scene) => {
+                {effectiveScenesForModal.map((scene) => {
                   const displayName = formatHumanSceneLabel(scene);
                   return (
                     <div key={scene.scene_id} className="flex items-center justify-between gap-2 py-1">
@@ -711,45 +1003,62 @@ export function DownloadDestinationConfirmation({
           </div>
         )}
 
-        {duplicateMatches && duplicateMatches.length > 0 && (
+        <CollapsiblePanel open={showPrecheckLoading} duration="fast">
+          <div
+            data-testid="download-precheck-loading"
+            className="mt-4 flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface-muted/50 px-3 py-2 text-xs text-sp-text-secondary"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+            <span>{t("panels.downloadDestination.precheckScanning")}</span>
+          </div>
+        </CollapsiblePanel>
+
+        <CollapsiblePanel open={completeExisting.length > 0} duration="fast">
           <div
             data-testid="download-duplicate-policy"
-            className="mt-4 space-y-2 rounded-sp-md border border-sp-warning-border/60 bg-sp-warning-bg/20 p-3 text-xs"
+            className="mt-4 space-y-2.5 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
           >
-            <div className="font-semibold text-sp-text">
-              {t("panels.downloadDestination.existingDuplicateTitle", {
-                count: duplicateMatches.length,
-              })}
+            <div className="flex items-center gap-2 font-semibold text-sp-text">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-emerald-dot" aria-hidden="true" />
+              <span>
+                {t("panels.downloadDestination.existingCompleteTitle", {
+                  count: completeExisting.length,
+                })}
+              </span>
             </div>
-            <div className="max-h-24 space-y-1 overflow-y-auto text-sp-text-muted">
-              {duplicateMatches.map((dup) => (
-                <div key={`${dup.scene_id}:${dup.path}`} className="flex items-center justify-between gap-2 font-mono">
-                  <span className="truncate" title={dup.path}>
-                    {dup.scene_id} · {dup.path}
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
+              {completeExisting.map((item) => (
+                <div key={`${item.scene_id}:${item.path}`} className="flex items-center justify-between gap-2 font-mono">
+                  <span className="min-w-0 truncate text-sp-text-secondary" title={item.path}>
+                    {truncateMiddle(item.file_name || item.scene_id, 22, 16)}
                   </span>
-                  {typeof dup.size_bytes === "number" && dup.size_bytes > 0 && (
-                    <span className="shrink-0 tabular-nums">{formatByteSize(dup.size_bytes)}</span>
+                  {item.actual_bytes > 0 && (
+                    <span className="shrink-0 tabular-nums text-sp-text-muted">
+                      {formatByteSize(item.actual_bytes)}
+                    </span>
                   )}
                 </div>
               ))}
             </div>
-            <div className="flex flex-wrap items-center gap-4 pt-1">
-              <label className="inline-flex items-center gap-1.5 cursor-pointer text-sp-text">
+            <div className="flex flex-wrap items-center gap-4 border-t border-sp-line pt-2">
+              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
                 <input
                   type="radio"
                   name="download-duplicate-policy"
                   value="skip"
+                  className={RADIO_INPUT_CLASS}
                   checked={resolvedDuplicatePolicy === "skip"}
                   disabled={busy}
                   onChange={() => handleDuplicatePolicySelect("skip")}
                 />
-                <span>{t("panels.downloadDestination.existingDuplicateSkip")}</span>
+                <span>{t("panels.downloadDestination.existingCompleteSkip")}</span>
               </label>
-              <label className="inline-flex items-center gap-1.5 cursor-pointer text-sp-text">
+              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
                 <input
                   type="radio"
                   name="download-duplicate-policy"
                   value="overwrite"
+                  className={RADIO_INPUT_CLASS}
                   checked={resolvedDuplicatePolicy === "overwrite"}
                   disabled={busy}
                   onChange={() => handleDuplicatePolicySelect("overwrite")}
@@ -758,27 +1067,64 @@ export function DownloadDestinationConfirmation({
               </label>
             </div>
           </div>
-        )}
+        </CollapsiblePanel>
+
+        <CollapsiblePanel open={corruptedOrIncomplete.length > 0} duration="fast">
+          <div
+            data-testid="download-corrupted-precheck"
+            className="mt-3 space-y-2 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
+          >
+            <div className="flex items-center gap-2 font-semibold text-sp-text">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-amber-dot" aria-hidden="true" />
+              <span>
+                {t("panels.downloadDestination.corruptedPrecheckTitle", {
+                  count: corruptedOrIncomplete.length,
+                })}
+              </span>
+            </div>
+            <div className="text-sp-text-muted">
+              {t("panels.downloadDestination.corruptedPrecheckNote")}
+            </div>
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
+              {corruptedOrIncomplete.map((prob) => (
+                <div key={`${prob.scene_id}:${prob.path}:${prob.reason_code}`} className="flex items-center justify-between gap-2 font-mono">
+                  <span className="min-w-0 truncate text-sp-text-secondary" title={prob.path}>
+                    {truncateMiddle(prob.file_name || prob.scene_id, 22, 16)}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2 font-sans">
+                    <span className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-danger-bg px-1.5 py-0.5 text-[11px] font-medium text-sp-danger-text">
+                      {t(`panels.downloadDestination.problemReason.${prob.reason_code}` as MessageKey)}
+                    </span>
+                    <span className="font-mono tabular-nums text-sp-text-muted">
+                      {formatByteSize(prob.actual_bytes)}
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </CollapsiblePanel>
 
         {useUnifiedNisarSheet && (
           <div className="mt-4 space-y-3 border-t border-sp-line pt-3.5">
             <fieldset className="space-y-2 border-0 p-0 text-sm">
-              <legend className="mb-1.5 text-xs font-semibold text-sp-text">交付方式</legend>
+              <legend className="mb-1.5 text-xs font-semibold text-sp-text">{t("panels.downloadDestination.deliveryModeLegend")}</legend>
               <label className="flex items-start gap-2 cursor-pointer">
                 <input
                   type="radio"
                   name="unified-delivery-mode"
                   value="aoi_subset"
+                  className={RADIO_INPUT_CLASS}
                   checked={unifiedDeliveryChoice === "aoi_subset"}
                   disabled={busy}
                   onChange={() => setUnifiedDeliveryChoice("aoi_subset")}
                 />
                 <span>
-                  <span className="block font-medium">按当前研究区裁剪下载 (AOI Subset)</span>
+                  <span className="block font-medium">{t("panels.downloadDestination.aoiSubsetTitle")}</span>
                   <span className="block text-xs text-muted-foreground">
                     {datasetFamily === "nisar"
-                      ? "通过 HDF5 HTTP Range 仅拉取研究区范围内的 NISAR 频段与极化切片，显著节省传输带宽。"
-                      : "按研究区边界裁剪并下载所选 COG 波段，免去下载整景冗余数据。"}
+                      ? t("panels.downloadDestination.aoiSubsetNisarDesc")
+                      : t("panels.downloadDestination.aoiSubsetCogDesc")}
                   </span>
                 </span>
               </label>
@@ -787,16 +1133,17 @@ export function DownloadDestinationConfirmation({
                   type="radio"
                   name="unified-delivery-mode"
                   value="full_archive"
+                  className={RADIO_INPUT_CLASS}
                   checked={unifiedDeliveryChoice === "full_archive"}
                   disabled={busy}
                   onChange={() => setUnifiedDeliveryChoice("full_archive")}
                 />
                 <span>
-                  <span className="block font-medium">整景原包下载</span>
+                  <span className="block font-medium">{t("panels.downloadDestination.fullArchiveTitle")}</span>
                   <span className="block text-xs text-muted-foreground">
                     {datasetFamily === "nisar"
-                      ? "下载完整原始 NISAR HDF5 归档包。"
-                      : "下载官方完整归档包（Sentinel-2 .SAFE / Landsat .tar）。"}
+                      ? t("panels.downloadDestination.fullArchiveNisarDesc")
+                      : t("panels.downloadDestination.fullArchiveOpticalDesc")}
                   </span>
                 </span>
               </label>
@@ -805,13 +1152,14 @@ export function DownloadDestinationConfirmation({
             {useUnifiedNisarSheet && unifiedDeliveryChoice === "aoi_subset" && (
               <div className="space-y-3 rounded-sp-md border border-sp-line bg-sp-surface-muted/50 p-3 text-xs">
                 <div className="flex flex-wrap items-center gap-4">
-                  <span className="font-medium text-sp-text">频段 (Frequency)：</span>
+                  <span className="font-medium text-sp-text">{t("panels.downloadDestination.frequencyLabel")}</span>
                   {(["A", "B"] as const).map((freq) => (
                     <label key={freq} className="inline-flex items-center gap-1.5 cursor-pointer">
                       <input
                         type="radio"
                         name="nisar-frequency"
                         value={freq}
+                        className={RADIO_INPUT_CLASS}
                         checked={nisarFrequency === freq}
                         disabled={busy}
                         onChange={() => setNisarFrequency(freq)}
@@ -821,13 +1169,12 @@ export function DownloadDestinationConfirmation({
                   ))}
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
-                  <span className="font-medium text-sp-text">极化通道：</span>
+                  <span className="font-medium text-sp-text">{t("panels.downloadDestination.polarizationLabel")}</span>
                   {NISAR_POL_OPTIONS.map((pol) => {
                     const checked = nisarPolarizations.includes(pol);
                     return (
-                      <label key={pol} className="inline-flex items-center gap-1.5 cursor-pointer">
-                        <input
-                          type="checkbox"
+                      <label key={pol} className="group inline-flex items-center gap-2 cursor-pointer py-0.5">
+                        <Checkbox
                           checked={checked}
                           disabled={busy}
                           onChange={() => {
@@ -847,19 +1194,19 @@ export function DownloadDestinationConfirmation({
                 >
                   <div className="grid grid-cols-3 gap-2">
                     <div>
-                      <span className="block text-sp-text-muted">原始整景估算</span>
+                      <span className="block text-sp-text-muted">{t("panels.downloadDestination.nisarRawEstimate")}</span>
                       <span className="font-mono font-medium text-sp-text">
                         {formatByteSize(nisarSavings.rawBytes)}
                       </span>
                     </div>
                     <div>
-                      <span className="block text-sp-text-muted">AOI 裁剪后预计</span>
+                      <span className="block text-sp-text-muted">{t("panels.downloadDestination.nisarSubsetEstimate")}</span>
                       <span className="font-mono font-semibold text-sp-text">
                         {formatByteSize(nisarSavings.estimatedSubsetBytes)}
                       </span>
                     </div>
                     <div>
-                      <span className="block text-sp-text-muted">裁剪预计节省</span>
+                      <span className="block text-sp-text-muted">{t("panels.downloadDestination.nisarSavingsEstimate")}</span>
                       <span className="font-mono font-semibold text-sp-accent">
                         {nisarSavings.savingsPercent}% ({formatByteSize(nisarSavings.savedBytes)})
                       </span>
@@ -877,32 +1224,135 @@ export function DownloadDestinationConfirmation({
           </div>
         )}
 
+        {showS1SafeReconstructToggle && (
+          <div
+            data-testid="confirm-s1-safe-section"
+            className="mt-4 space-y-2 text-sm border-t border-sp-line pt-3"
+          >
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
+                data-testid="confirm-checkbox-s1-reconstruct-safe"
+                checked={reconstructSafe}
+                disabled={busy}
+                onChange={(event) => {
+                  dispatch({ type: "s1_reconstruct_safe_changed", enabled: event.target.checked });
+                }}
+              />
+              <span className="font-medium text-sp-text">
+                {t("panels.downloadDestination.s1SafeReconstructLabel")}
+              </span>
+            </label>
+            {reconstructSafe && (
+              <div className="ml-6 space-y-2 border-l border-sp-line pl-3 text-xs">
+                <div
+                  data-testid="confirm-s1-safe-paired-lock"
+                  className="text-sp-text-secondary font-medium"
+                >
+                  {t("panels.downloadDestination.s1SafePairedPolicyLocked")}
+                </div>
+                {s1SafePlan && s1SafePlan.predicted_safe_count > 0 && (
+                  <div
+                    data-testid="confirm-s1-safe-plan-summary"
+                    className="text-sp-text-secondary"
+                  >
+                    {t("panels.downloadDestination.s1SafePlanSummary", {
+                      safeCount: s1SafePlan.predicted_safe_count,
+                      burstCount: s1SafePlan.selected_burst_count,
+                      subswaths: s1SafePlan.subswaths.join("/") || "IW",
+                      polarizations: s1SafePlan.polarizations.join("/") || "VV",
+                    })}
+                  </div>
+                )}
+                {s1EsdAutoCompletion.autoCompletedGroups.length > 0 && (
+                  <div
+                    data-testid="confirm-s1-safe-esd-auto-completed"
+                    className="rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-2.5 py-2 text-sp-text space-y-1"
+                  >
+                    <div className="font-semibold text-sp-accent">
+                      {t("panels.downloadDestination.s1SafeEsdAutoCompletedTitle")}
+                    </div>
+                    {s1EsdAutoCompletion.autoCompletedGroups.map((group) => (
+                      <div
+                        key={`${group.group_key}:${group.subswath}:${group.polarization}`}
+                        className="text-sp-text-secondary"
+                      >
+                        {t("panels.downloadDestination.s1SafeEsdAutoCompletedItem", {
+                          date: group.acquisition_date,
+                          subswath: group.subswath,
+                          pol: group.polarization,
+                          count: group.added_burst_ids.length,
+                          ids: group.added_burst_ids.join(", "),
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {s1EsdAutoCompletion.unresolvedSingleBurstGroups.length > 0 && (
+                  <div
+                    data-testid="confirm-s1-safe-esd-unavailable"
+                    className="rounded-sp-sm border border-sp-line bg-sp-surface-muted/70 px-2.5 py-2 text-sp-text-secondary space-y-1"
+                  >
+                    {s1EsdAutoCompletion.unresolvedSingleBurstGroups.map((group) => (
+                      <div key={`${group.group_key}:${group.subswath}:${group.polarization}`}>
+                        {t("panels.downloadDestination.s1SafeEsdUnavailableItem", {
+                          date: group.acquisition_date,
+                          subswath: group.subswath,
+                          pol: group.polarization,
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {s1SafePlan && s1SafePlan.sbas_tracks.length > 0 && (
+                  <div
+                    data-testid="confirm-s1-safe-sbas-summary"
+                    className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-sp-text-secondary space-y-1"
+                  >
+                    <div className="font-semibold text-sp-text">
+                      {t("panels.downloadDestination.s1SafeSbasTitle")}
+                    </div>
+                    {s1SafePlan.sbas_tracks.map((track) => (
+                      <div key={`${track.track_number}:${track.subswath}:${track.polarization}`} className="space-y-0.5">
+                        <div>
+                          {t("panels.downloadDestination.s1SafeSbasTrackSummary", {
+                            subswath: track.subswath,
+                            pol: track.polarization,
+                            bursts: track.recommended_common_burst_ids.join(", ") || "—",
+                            complete: track.complete_date_count,
+                            total: track.total_dates,
+                          })}
+                        </div>
+                        {track.incomplete_dates.length > 0 && (
+                          <div className="text-sp-warning-text">
+                            {t("panels.downloadDestination.s1SafeSbasIncompleteDates", {
+                              details: track.incomplete_dates
+                                .map((d) => `${d.acquisition_date} (-${d.missing_relative_burst_ids.join(",")})`)
+                                .join("; "),
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_orbit === true && (
-          <div className="mt-4 space-y-1.5 text-sm">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+          <div className={showS1SafeReconstructToggle ? "mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3" : "mt-4 space-y-1.5 text-sm"}>
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
                 checked={state.draft.acquisition.frozenParameters.download_orbit === true}
                 disabled={busy}
                 onChange={(event) => {
                   const enabled = event.target.checked;
                   dispatch({ type: "companion_orbit_changed", enabled });
-                  const sourceKey = typeof state.draft.acquisition.frozenParameters.source_key === "string"
-                    ? state.draft.acquisition.frozenParameters.source_key
-                    : "";
-                  if (sourceKey) {
-                    setPreciseOrbitPreference(sourceKey, enabled);
-                    setSavedCompanionOrbitPreference(sourceKey, enabled);
-                  }
                 }}
               />
-              {t("panels.downloadDestination.companionOrbitOption")}
+              <span>{t("panels.downloadDestination.companionOrbitOption")}</span>
             </label>
-            {state.draft.acquisition.frozenParameters.download_orbit === true && (
-              <span className="inline-block rounded-full bg-sp-surface-muted text-sp-accent px-2 py-0.5 text-xs font-medium">
-                {t("panels.downloadDestination.defaultPreciseOrbitNotice")}
-              </span>
-            )}
             <p className="text-xs text-muted-foreground break-all">
               {t("panels.downloadDestination.sarscapeDirectory", { path: state.outputRoot.replace(/[\/]+$/, "") || t("panels.downloadDestination.selectedSlcDirectory") })}
             </p>
@@ -912,27 +1362,20 @@ export function DownloadDestinationConfirmation({
 
         {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_gacos === true && (
           <div className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
                 data-testid="confirm-checkbox-gacos"
                 checked={state.draft.acquisition.frozenParameters.request_gacos === true}
                 disabled={busy}
                 onChange={(event) => {
                   const enabled = event.target.checked;
                   dispatch({ type: "companion_gacos_changed", enabled });
-                  const sourceKey = typeof state.draft.acquisition.frozenParameters.source_key === "string"
-                    ? state.draft.acquisition.frozenParameters.source_key
-                    : "";
-                  if (sourceKey) {
-                    setSavedCompanionGacosPreference(sourceKey, enabled);
-                  }
                 }}
               />
-              <span>{t("panels.downloadDestination.companionGacos")}（大气延迟 ZTD）</span>
+              <span>{t("panels.downloadDestination.companionGacosWithZtd", { label: t("panels.downloadDestination.companionGacos") })}</span>
             </label>
             <p className="text-xs text-muted-foreground">
-              按所选影像日期与空间范围自动向 www.gacos.net 提交申请，结果生成后会发往已配置的通知邮箱，并在下载中心跟进导入。
+              {t("panels.downloadDestination.companionGacosNote")}
             </p>
           </div>
         )}
@@ -940,19 +1383,49 @@ export function DownloadDestinationConfirmation({
         {onConfirmSarCompanions && showSentinel1Companions && (
           <div
             data-testid="confirm-sar-companion-section"
-            className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3"
+            className="mt-3 space-y-2 text-sm border-t border-sp-line pt-3"
           >
-            <div className="text-xs font-semibold text-sp-text">Sentinel-1 伴随辅助数据</div>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <div className="text-xs font-semibold text-sp-text">
+              {t("panels.downloadDestination.companionSectionTitle")}
+            </div>
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
                 data-testid="confirm-checkbox-dem"
                 checked={sarIncludeDem}
                 disabled={busy}
                 onChange={(event) => setSarIncludeDem(event.target.checked)}
               />
-              <span>30m 参考 DEM</span>
+              <span className="text-sp-text">{t("panels.downloadDestination.companionDemOption")}</span>
             </label>
+            {sarIncludeDem && (
+              <div
+                data-testid="confirm-dem-subtoggles"
+                className="ml-6 flex flex-col gap-1 border-l border-sp-line pl-3 text-xs"
+              >
+                <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+                  <Checkbox
+                    data-testid="confirm-checkbox-dem-wgs84"
+                    checked={demConvertToWgs84}
+                    disabled={busy}
+                    onChange={(event) => setDemConvertToWgs84(event.target.checked)}
+                  />
+                  <span className="text-sp-text-secondary">
+                    {t("panels.downloadDestination.companionDemWgs84")}
+                  </span>
+                </label>
+                <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+                  <Checkbox
+                    data-testid="confirm-checkbox-dem-sarscape"
+                    checked={demExportSarscape}
+                    disabled={busy}
+                    onChange={(event) => setDemExportSarscape(event.target.checked)}
+                  />
+                  <span className="text-sp-text-secondary">
+                    {t("panels.downloadDestination.companionDemSarscape")}
+                  </span>
+                </label>
+              </div>
+            )}
           </div>
         )}
 
@@ -966,6 +1439,7 @@ export function DownloadDestinationConfirmation({
                     type="radio"
                     name="sentinel2-delivery-form"
                     value="safe_archive"
+                    className={RADIO_INPUT_CLASS}
                     checked={sentinel2Delivery === "safe_archive"}
                     disabled={busy || sentinel2Parameters.safe_archive_available !== true}
                     onChange={() => dispatch({ type: "sentinel2_delivery_changed", deliveryForm: "safe_archive" })}
@@ -982,6 +1456,7 @@ export function DownloadDestinationConfirmation({
                     type="radio"
                     name="sentinel2-delivery-form"
                     value="analysis_bands"
+                    className={RADIO_INPUT_CLASS}
                     checked={sentinel2Delivery === "analysis_bands"}
                     disabled={busy || sentinel2Parameters.analysis_bands_available !== true}
                     onChange={() => dispatch({ type: "sentinel2_delivery_changed", deliveryForm: "analysis_bands" })}
@@ -990,7 +1465,7 @@ export function DownloadDestinationConfirmation({
                     <span className="block font-medium">{t("panels.downloadDestination.analysisBands")}</span>
                     <span className="block text-xs text-muted-foreground">
                       {sentinel2IsL1c
-                        ? "按波段保存独立 .jp2 文件集（支持仅选所需波段）；不是完整 .SAFE 包。"
+                        ? t("panels.downloadDestination.s2L1cAnalysisBandsDesc")
                         : t("panels.downloadDestination.analysisBandsDescription")}
                     </span>
                   </span>
@@ -1006,7 +1481,7 @@ export function DownloadDestinationConfirmation({
                         onClick={() => onOpenAccountSettings("cdse")}
                         className="ml-2 inline-flex items-center font-medium text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
                       >
-                        前往配置 CDSE 账号
+                        {t("panels.downloadDestination.openCdseAccountBtn")}
                       </button>
                     )}
                   </p>
@@ -1026,7 +1501,7 @@ export function DownloadDestinationConfirmation({
                       "all_reflectance",
                       t("panels.downloadDestination.presetAllReflectance"),
                       sentinel2IsL1c
-                        ? "13 个原生分辨率波段 (.jp2，含 B10 卷云)"
+                        ? t("panels.downloadDestination.s2L1cAllReflectanceDesc")
                         : t("panels.downloadDestination.presetAllReflectanceDescription"),
                     ],
                     ["custom", t("panels.downloadDestination.presetCustom"), t("panels.downloadDestination.presetCustomDescription")],
@@ -1036,6 +1511,7 @@ export function DownloadDestinationConfirmation({
                         type="radio"
                         name="sentinel2-band-preset"
                         value={preset}
+                        className={RADIO_INPUT_CLASS}
                         checked={sentinel2BandPreset === preset}
                         disabled={busy}
                         onChange={() => dispatch({ type: "sentinel2_band_preset_changed", preset })}
@@ -1053,9 +1529,9 @@ export function DownloadDestinationConfirmation({
                   {sentinel2BandPreset === "custom" && (
                     <div className="max-h-64 space-y-0.5 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-card p-1.5">
                       {sentinel2BandCatalog.map((band) => (
-                        <label key={band.key} className="flex items-start gap-2 rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover">
-                          <input
-                            type="checkbox"
+                        <label key={band.key} className="group flex items-start gap-2.5 rounded-sp-sm px-2 py-1.5 cursor-pointer hover:bg-sp-hover">
+                          <Checkbox
+                            className="mt-0.5"
                             checked={sentinel2SelectedBandSet.has(band.key)}
                             disabled={busy}
                             onChange={() => dispatch({ type: "sentinel2_band_toggled", bandKey: band.key })}
@@ -1073,7 +1549,7 @@ export function DownloadDestinationConfirmation({
                   )}
                   <p className="text-xs text-muted-foreground">
                     {sentinel2IsL1c
-                      ? "分析波段将按原生 JP2 保存至独立产品目录。"
+                      ? t("panels.downloadDestination.s2L1cAnalysisBandsNote")
                       : t("panels.downloadDestination.analysisBandsNote")}
                   </p>
                 </fieldset>
@@ -1090,9 +1566,9 @@ export function DownloadDestinationConfirmation({
               </legend>
               {([
                 ["true_color", t("panels.downloadDestination.presetTrueColor"), "B04 + B03 + B02 (30 m COG)"],
-                ["false_color", "假彩色 (NIR)", hlsProductVal === "L30" ? "B05 + B04 + B03" : "B8A + B04 + B03"],
-                ["swir", "短波红外 (SWIR)", hlsProductVal === "L30" ? "B07 + B06 + B04" : "B12 + B11 + B04"],
-                ["all_bands", "全部官方波段与质量层", `${hlsBandCatalog.length} 个原生 30 m GeoTIFF（含 Fmask）`],
+                ["false_color", t("panels.downloadDestination.presetFalseColor"), hlsProductVal === "L30" ? "B05 + B04 + B03" : "B8A + B04 + B03"],
+                ["swir", t("panels.downloadDestination.presetSwir"), hlsProductVal === "L30" ? "B07 + B06 + B04" : "B12 + B11 + B04"],
+                ["all_bands", t("panels.downloadDestination.presetAllHlsBands"), t("panels.downloadDestination.presetAllHlsBandsDesc", { count: hlsBandCatalog.length })],
                 ["custom", t("panels.downloadDestination.presetCustom"), t("panels.downloadDestination.presetCustomDescription")],
               ] as const).map(([preset, label, description]) => (
                 <label key={preset} className="flex items-start gap-2">
@@ -1100,6 +1576,7 @@ export function DownloadDestinationConfirmation({
                     type="radio"
                     name="hls-band-preset"
                     value={preset}
+                    className={RADIO_INPUT_CLASS}
                     checked={hlsBandPreset === preset}
                     disabled={busy}
                     onChange={() => dispatch({ type: "hls_band_preset_changed", preset })}
@@ -1119,9 +1596,9 @@ export function DownloadDestinationConfirmation({
               {hlsBandPreset === "custom" && (
                 <div className="max-h-64 space-y-0.5 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-card p-1.5">
                   {hlsBandCatalog.map((band) => (
-                    <label key={band.key} className="flex items-start gap-2 rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover">
-                      <input
-                        type="checkbox"
+                    <label key={band.key} className="group flex items-start gap-2.5 rounded-sp-sm px-2 py-1.5 cursor-pointer hover:bg-sp-hover">
+                      <Checkbox
+                        className="mt-0.5"
                         checked={hlsSelectedBandSet.has(band.key)}
                         disabled={busy}
                         onChange={() => dispatch({ type: "hls_band_toggled", bandKey: band.key })}
@@ -1162,6 +1639,7 @@ export function DownloadDestinationConfirmation({
                         type="radio"
                         name="landsat-content-selection"
                         value={selection}
+                        className={RADIO_INPUT_CLASS}
                         checked={landsatContentSelection === selection}
                         disabled={disabled}
                         onChange={() => dispatch({ type: "landsat_content_changed", selection })}
@@ -1182,9 +1660,9 @@ export function DownloadDestinationConfirmation({
                 {landsatContentSelection === "custom" && landsatAssets.length > 0 && (
                   <div className="max-h-64 space-y-0.5 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-card p-1.5">
                     {landsatAssets.map((asset) => (
-                      <label key={asset.asset_key} className="flex items-start gap-2 rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover">
-                        <input
-                          type="checkbox"
+                      <label key={asset.asset_key} className="group flex items-start gap-2.5 rounded-sp-sm px-2 py-1.5 cursor-pointer hover:bg-sp-hover">
+                        <Checkbox
+                          className="mt-0.5"
                           checked={landsatSelectedAssetSet.has(asset.asset_key)}
                           disabled={busy}
                           onChange={() => dispatch({ type: "landsat_asset_toggled", assetKey: asset.asset_key })}
@@ -1222,6 +1700,7 @@ export function DownloadDestinationConfirmation({
                       type="radio"
                       name="landsat-delivery-form"
                       value="official_archive"
+                      className={RADIO_INPUT_CLASS}
                       checked={landsatDelivery === "official_archive"}
                       disabled={busy || landsatParameters.official_archive_available !== true}
                       onChange={() => dispatch({ type: "landsat_delivery_changed", deliveryForm: "official_archive" })}
@@ -1236,6 +1715,7 @@ export function DownloadDestinationConfirmation({
                       type="radio"
                       name="landsat-delivery-form"
                       value="complete_asset_set"
+                      className={RADIO_INPUT_CLASS}
                       checked={landsatDelivery === "complete_asset_set"}
                       disabled={busy || landsatParameters.complete_asset_set_available !== true}
                       onChange={() => dispatch({ type: "landsat_delivery_changed", deliveryForm: "complete_asset_set" })}
@@ -1258,7 +1738,7 @@ export function DownloadDestinationConfirmation({
                           onClick={() => onOpenAccountSettings("usgs_m2m")}
                           className="ml-2 inline-flex items-center font-medium text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
                         >
-                          前往配置 USGS M2M 账号
+                          {t("panels.downloadDestination.openUsgsAccountBtn")}
                         </button>
                       )}
                     </p>
@@ -1273,27 +1753,39 @@ export function DownloadDestinationConfirmation({
           <OpticalPreparationStatus requestId={preparationRequestId} total={state.draft.selectedProductCount} />
         )}
         {state.error && (
-          <div role="alert" className="mt-3 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-sp-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-            <span>{state.error}</span>
-            {onOpenAccountSettings
-              && state.draft.acquisition.frozenParameters?.resource_id === "auxiliary.xyz-tiles.v1"
-              && (
-                String(state.draft.acquisition.frozenParameters?.tile_source_label ?? "").startsWith("tianditu")
-                || ["tianditu_cia", "tianditu_cva"].includes(
-                  String(state.draft.acquisition.frozenParameters?.overlay_source ?? ""),
+          <div role="alert" className="mt-3 flex flex-wrap items-center justify-between gap-2 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-sp-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            <span className="min-w-0 flex-1">{state.error}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {onOpenAccountSettings
+                && state.draft.acquisition.frozenParameters?.resource_id === "auxiliary.xyz-tiles.v1"
+                && (
+                  String(state.draft.acquisition.frozenParameters?.tile_source_label ?? "").startsWith("tianditu")
+                  || ["tianditu_cia", "tianditu_cva"].includes(
+                    String(state.draft.acquisition.frozenParameters?.overlay_source ?? ""),
+                  )
                 )
-              )
-              && /天地图|Tianditu|天地図/.test(state.error) && (
-                <button
-                  type="button"
-                  data-testid="confirm-open-tianditu-account-btn"
-                  disabled={busy}
-                  onClick={() => (onOpenAccountSettings as (accountId?: string) => void)("tianditu")}
-                  className="ml-2 inline-flex items-center font-medium text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
-                >
-                  {t("errors.bridgeText.openTiandituAccount")}
-                </button>
-              )}
+                && /天地图|Tianditu|天地図/.test(state.error) && (
+                  <button
+                    type="button"
+                    data-testid="confirm-open-tianditu-account-btn"
+                    disabled={busy}
+                    onClick={() => (onOpenAccountSettings as (accountId?: string) => void)("tianditu")}
+                    className="inline-flex items-center font-medium text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                  >
+                    {t("errors.bridgeText.openTiandituAccount")}
+                  </button>
+                )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="confirm-retry-btn"
+                disabled={confirmDisabled}
+                onClick={() => void handleConfirm()}
+              >
+                {t("downloads.task.retry")}
+              </Button>
+            </div>
           </div>
         )}
         </div>
@@ -1309,14 +1801,7 @@ export function DownloadDestinationConfirmation({
           <Button
             type="button"
             aria-busy={state.status === "submitting"}
-            disabled={
-              busy
-              || !state.outputRoot.trim()
-              || landsatDeliveryUnavailable
-              || sentinel2DeliveryUnavailable
-              || hlsDeliveryUnavailable
-              || (useUnifiedNisarSheet && unifiedDeliveryChoice === "aoi_subset" && nisarPolarizations.length === 0)
-            }
+            disabled={confirmDisabled}
             onClick={() => void handleConfirm()}
             className="min-w-[120px] justify-center"
           >

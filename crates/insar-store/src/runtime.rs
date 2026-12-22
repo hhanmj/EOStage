@@ -607,6 +607,7 @@ impl TaskStore {
             )?;
         }
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -673,6 +674,7 @@ impl TaskStore {
             &request_json,
         )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -701,6 +703,7 @@ impl TaskStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = update_task_in_transaction(&transaction, request, &request_json)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -727,6 +730,7 @@ impl TaskStore {
         let task =
             update_task_in_transaction_with_options(&transaction, request, &request_json, true)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -860,6 +864,11 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::RevisionConflict);
         }
+        crate::history::clear_task_pin_if_terminal_in_transaction(
+            &transaction,
+            &task.runtime.task_id,
+            &task.runtime.status,
+        )?;
         transaction.execute(
             "INSERT INTO task_events( \
                 event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json \
@@ -875,6 +884,7 @@ impl TaskStore {
             ],
         )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -888,6 +898,37 @@ impl TaskStore {
         request: &StoreUpdateTaskRequest,
     ) -> Result<TaskRuntimeSnapshot, StoreError> {
         self.update_scheduler_runtime_inner(request, None)
+    }
+
+    /// Item 49: the one atomic scheduler deferral of an active item to the
+    /// queued state for its single end-of-batch tail retry. One IMMEDIATE
+    /// transaction re-verifies inside it that the item is still active and
+    /// no user pause is in force, then moves it Active → Queued exactly like
+    /// a user retry would — but silently: no `mark_failed` / `retry_items`
+    /// timeline events, no terminal `download_results` row for an item that
+    /// is still queued and retryable, and `download_progress` untouched so
+    /// a resumed transfer never restarts from 0 B. A concurrent pause or
+    /// cancellation wins: the deferral is refused, not forced.
+    pub fn defer_scheduler_item_for_tail_retry(
+        &mut self,
+        task_id: &str,
+        item_id: &str,
+        occurred_at: &str,
+    ) -> Result<TaskRuntimeSnapshot, StoreError> {
+        if task_id.trim().is_empty() || item_id.trim().is_empty() {
+            return Err(StoreError::invalid(
+                "tail retry deferral needs a task and an item",
+            ));
+        }
+        if occurred_at.trim().is_empty() {
+            return Err(StoreError::invalid("event timestamp is required"));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let runtime = defer_tail_retry_in_transaction(&transaction, task_id, item_id, occurred_at)?;
+        transaction.commit()?;
+        Ok(runtime)
     }
 
     /// Finish a pre-I/O migration rejection as a terminal, visible local failure.
@@ -936,6 +977,7 @@ impl TaskStore {
         let runtime =
             update_scheduler_runtime_in_transaction(&transaction, &mut request, rejection)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(runtime)
     }
 }
@@ -1052,6 +1094,8 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
     let state = selection_state_from_runtime(&runtime)?;
     let next = reduce_task_state(&state, &command)
         .map_err(|error| StoreError::invalid(format!("{}: {}", error.code, error.user_message)))?;
+    let prev_status = runtime.status.clone();
+    let prev_satisfied_count = runtime.completed_item_ids.len() + runtime.skipped_item_ids.len();
     let revision = request
         .expected_revision
         .checked_add(1)
@@ -1080,6 +1124,11 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
     if changed != 1 {
         return Err(StoreError::RevisionConflict);
     }
+    crate::history::clear_task_pin_if_terminal_in_transaction(
+        transaction,
+        &runtime.task_id,
+        &runtime.status,
+    )?;
     transaction.execute(
         "INSERT INTO task_events( \
             event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json \
@@ -1095,7 +1144,116 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
             error_json
         ],
     )?;
+    let entered_terminal = runtime.status != prev_status
+        && matches!(
+            runtime.status,
+            TaskLifecycleStatus::Completed
+                | TaskLifecycleStatus::Failed
+                | TaskLifecycleStatus::Cancelled
+        );
+    let burst_completion_changed =
+        runtime.completed_item_ids.len() + runtime.skipped_item_ids.len() != prev_satisfied_count
+            && task_has_burst_card_summary(transaction, &runtime.task_id)?;
+    if entered_terminal || burst_completion_changed {
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            transaction,
+            &runtime.task_id,
+            None,
+            None,
+        )?;
+    }
     Ok(runtime)
+}
+
+fn task_has_burst_card_summary(connection: &Connection, task_id: &str) -> Result<bool, StoreError> {
+    let flag: Option<i64> = connection
+        .query_row(
+            "SELECT json_extract(card_summary_json, '$.is_burst_task') \
+             FROM task_snapshots \
+             WHERE task_id = ?1 AND json_valid(card_summary_json)",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(flag == Some(1))
+}
+
+/// Item 49: the transaction body of `defer_scheduler_item_for_tail_retry`.
+/// Mirrors `update_scheduler_runtime_in_transaction`'s state reduction without
+/// writing any task event and without touching download rows: the deferral is
+/// engine-internal bookkeeping, not a user-visible transition.
+fn defer_tail_retry_in_transaction(
+    transaction: &Transaction<'_>,
+    task_id: &str,
+    item_id: &str,
+    occurred_at: &str,
+) -> Result<TaskRuntimeSnapshot, StoreError> {
+    reject_closed_task(transaction, task_id)?;
+    let mut runtime =
+        load_runtime_snapshot_connection(transaction, task_id)?.ok_or(StoreError::NotFound)?;
+    if runtime.task_id != task_id {
+        return Err(StoreError::invalid("runtime task ID differs"));
+    }
+    if !runtime
+        .active_item_ids
+        .iter()
+        .any(|candidate| candidate.as_str() == item_id)
+    {
+        return Err(StoreError::invalid(
+            "only an active item can be deferred for tail retry",
+        ));
+    }
+    // A concurrent user pause or item-level pause wins: never defer under
+    // an explicit user hold.
+    if runtime.task_paused
+        || runtime
+            .paused_item_ids
+            .iter()
+            .any(|candidate| candidate.as_str() == item_id)
+    {
+        return Err(StoreError::invalid(
+            "a user pause blocks tail retry deferral",
+        ));
+    }
+    // Active → Queued directly: the item keeps its .part checkpoint and its
+    // place in the queue; no terminal state and no user-visible command is
+    // involved (RetryItems would require a failed/cancelled item).
+    runtime
+        .active_item_ids
+        .retain(|candidate| candidate.as_str() != item_id);
+    runtime.queued_item_ids.push(item_id.to_owned());
+    runtime.validate().map_err(StoreError::invalid)?;
+    let revision = request_revision_safe(runtime.revision)?;
+    runtime.revision = revision;
+    runtime.updated_at = occurred_at.to_owned();
+    runtime.status = lifecycle_status(&runtime);
+    runtime.validate().map_err(StoreError::invalid)?;
+
+    let revision_sql = sqlite_integer(revision, "task revision")?;
+    let expected_sql = sqlite_integer(revision - 1, "expected task revision")?;
+    let runtime_json = serde_json::to_string(&runtime).map_err(StoreError::Corrupt)?;
+    let changed = transaction.execute(
+        "UPDATE task_runtime SET status = ?1, revision = ?2, updated_at = ?3, state_json = ?4 \
+         WHERE task_id = ?5 AND revision = ?6",
+        params![
+            lifecycle_status_name(&runtime.status),
+            revision_sql,
+            runtime.updated_at,
+            runtime_json,
+            runtime.task_id,
+            expected_sql
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict);
+    }
+    Ok(runtime)
+}
+
+fn request_revision_safe(revision: u64) -> Result<u64, StoreError> {
+    revision
+        .checked_add(1)
+        .ok_or_else(|| StoreError::invalid("task revision overflow"))
 }
 
 impl TaskStore {
@@ -1361,6 +1519,11 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::RevisionConflict);
         }
+        crate::history::clear_task_pin_if_terminal_in_transaction(
+            &transaction,
+            &next.task_id,
+            &next.status,
+        )?;
         transaction.execute(
             "INSERT INTO task_events(event_id,task_id,sequence,occurred_at,event_type,item_id,payload_json,error_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
@@ -1374,9 +1537,45 @@ impl TaskStore {
                 error_json,
             ],
         )?;
+        if matches!(
+            next.status,
+            TaskLifecycleStatus::Completed
+                | TaskLifecycleStatus::Failed
+                | TaskLifecycleStatus::Cancelled
+        ) {
+            crate::card_summary::refresh_task_card_summary_in_connection(
+                &transaction,
+                &next.task_id,
+                None,
+                None,
+            )?;
+        }
         forget_pending_cancelled_finish(&transaction, &result.task_id, &result.item_id)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&next.task_id);
         Ok(SchedulerCancelledFinish::Settled(Some(next)))
+    }
+
+    /// Lightweight scalar query returning the highest sequence among explicit
+    /// user retry/cancel events for `task_id`, without calling
+    /// `task_is_actionable` or deserializing `task_events.payload_json`.
+    pub fn latest_user_retry_event_sequence(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let sequence: Option<i64> = self.connection.query_row(
+            "SELECT MAX(sequence) FROM task_events \
+             WHERE task_id = ?1 \
+               AND event_type IN ('retry_task', 'retry_items', 'cancel_task', 'cancel_items')",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        sequence
+            .map(|value| {
+                u64::try_from(value)
+                    .map_err(|_| StoreError::invalid("negative task event sequence"))
+            })
+            .transpose()
     }
 
     pub fn list_task_events(&self, task_id: &str) -> Result<Vec<StoredTaskEvent>, StoreError> {
@@ -1472,7 +1671,16 @@ impl TaskStore {
                          THEN json_extract(result.result_json, '$.failure.code') END,
                     CASE WHEN event.event_type = 'pause_task'
                               AND json_valid(event.payload_json)
-                         THEN json_extract(event.payload_json, '$.pause_reason.kind') END
+                         THEN json_extract(event.payload_json, '$.pause_reason.kind') END,
+                    CASE WHEN event.event_type = 'pause_task'
+                              AND json_valid(event.payload_json)
+                         THEN json_extract(event.payload_json, '$.network_pause') END,
+                    CASE WHEN event.event_type = 'pause_task'
+                              AND json_valid(event.payload_json)
+                         THEN json_extract(event.payload_json, '$.network_resume_exhausted') END,
+                    CASE WHEN event.event_type = 'pause_task'
+                              AND json_valid(event.payload_json)
+                         THEN json_extract(event.payload_json, '$.network_pause_diagnostic') END
              FROM task_events event
              LEFT JOIN download_results result
                ON result.task_id = event.task_id AND result.item_id = event.item_id
@@ -1489,22 +1697,51 @@ impl TaskStore {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<bool>>(7)?,
+                    row.get::<_, Option<bool>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             })?;
         let mut items = Vec::new();
         for row in rows {
-            let (sequence, occurred_at, event_type, item_id, error_json, result_code, pause_kind) =
-                row?;
+            let (
+                sequence,
+                occurred_at,
+                event_type,
+                item_id,
+                error_json,
+                result_code,
+                pause_kind,
+                network_pause,
+                network_exhausted,
+                network_diagnostic,
+            ) = row?;
             let sequence = u64::try_from(sequence)
                 .map_err(|_| StoreError::invalid("negative task event sequence"))?;
             if !valid_bounded_scalar(&occurred_at, 30) {
                 return Err(StoreError::invalid("task event timestamp is invalid"));
             }
             let disk_low = pause_kind.as_deref() == Some("disk_low");
-            let (level, event_kind, message_zh) = if disk_low {
-                ("warning", "paused", "磁盘空间不足，任务已自动暂停")
+            let network_pause = network_pause.unwrap_or(false);
+            let network_exhausted = network_exhausted.unwrap_or(false);
+            let (level, event_kind, message_zh) = if network_pause {
+                let message = if network_exhausted {
+                    network_diagnostic.unwrap_or_else(|| {
+                        "网络自动恢复已达上限（3 次），请检查网络或代理设置后手动继续".to_owned()
+                    })
+                } else {
+                    "网络连接中断，任务已自动暂停；网络或代理切换后将自动尝试恢复".to_owned()
+                };
+                ("warning", "paused", message)
+            } else if disk_low {
+                (
+                    "warning",
+                    "paused",
+                    "磁盘空间不足，任务已自动暂停".to_owned(),
+                )
             } else {
-                public_event_description(&event_type)
+                let (level, kind, message) = public_event_description(&event_type);
+                (level, kind, message.to_owned())
             };
             let item_label = item_id.and_then(public_item_label);
             let code = error_json
@@ -1524,7 +1761,7 @@ impl TaskStore {
             let message_zh = if event_type == "mark_failed"
                 && code.as_deref() == Some(SCHEDULER_GENERATION_UNCERTAIN)
             {
-                SCHEDULER_GENERATION_UNCERTAIN_MESSAGE
+                SCHEDULER_GENERATION_UNCERTAIN_MESSAGE.to_owned()
             } else {
                 message_zh
             };
@@ -1551,6 +1788,124 @@ impl TaskStore {
             next_before_sequence,
             items,
         })
+    }
+
+    /// Persist a strictly sanitized multiframe synthesis outcome event (`nisar_multiframe_fallback`
+    /// or `nisar_multiframe_completed`) without mutating `runtime.status`.
+    ///
+    /// Only a fixed allowlisted static diagnostic code is ever stored in `error_json.code`;
+    /// raw error strings, paths, and tokens are rejected.
+    pub fn record_multiframe_synthesis_event(
+        &mut self,
+        task_id: &str,
+        mode: &str,
+        status: &str,
+        group_id: Option<&str>,
+        static_code: Option<&str>,
+        occurred_at: &str,
+    ) -> Result<bool, StoreError> {
+        if !valid_bounded_scalar(task_id, 128) || !valid_bounded_scalar(occurred_at, 30) {
+            return Err(StoreError::invalid(
+                "invalid task_id or timestamp for multiframe synthesis event",
+            ));
+        }
+        let clean_mode = match mode.trim() {
+            "rslc_along_track_concat" | "rslc_concat" => "rslc_along_track_concat",
+            "l2_mosaic" | "l2_seamless_mosaic" => "l2_mosaic",
+            "s1_burst_safe" => "s1_burst_safe",
+            _ => {
+                return Err(StoreError::invalid(
+                    "invalid mode for multiframe synthesis event",
+                ));
+            }
+        };
+        let (event_type, clean_status) = match status.trim() {
+            "fallback_separate" => {
+                if clean_mode == "s1_burst_safe" {
+                    ("s1_burst_safe_fallback", "fallback_separate")
+                } else {
+                    ("nisar_multiframe_fallback", "fallback_separate")
+                }
+            }
+            "rslc_concat_completed" => ("nisar_multiframe_completed", "rslc_concat_completed"),
+            "l2_mosaic_completed" => ("nisar_multiframe_completed", "l2_mosaic_completed"),
+            "s1_burst_safe_completed" => ("s1_burst_safe_completed", "s1_burst_safe_completed"),
+            _ => {
+                return Err(StoreError::invalid(
+                    "invalid status for multiframe synthesis event",
+                ));
+            }
+        };
+        let sanitized_code = static_code
+            .map(str::trim)
+            .filter(|code| is_allowlisted_multiframe_code(code));
+        let sanitized_group_id = group_id
+            .map(str::trim)
+            .filter(|gid| valid_multiframe_group_id(gid));
+
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        reject_tombstoned_task(&transaction, task_id)?;
+        let Some(mut runtime) = load_runtime_snapshot_connection(&transaction, task_id)? else {
+            return Ok(false);
+        };
+        let expected = runtime.revision;
+        let next_revision = expected
+            .checked_add(1)
+            .ok_or_else(|| StoreError::invalid("task revision overflow"))?;
+        runtime.revision = next_revision;
+        runtime.updated_at = occurred_at.to_owned();
+        let runtime_json = serde_json::to_string(&runtime).map_err(StoreError::Corrupt)?;
+        let revision_sql = sqlite_integer(next_revision, "task revision")?;
+        let changed = transaction.execute(
+            "UPDATE task_runtime SET revision=?1, updated_at=?2, state_json=?3 WHERE task_id=?4 AND revision=?5",
+            params![
+                revision_sql,
+                runtime.updated_at,
+                runtime_json,
+                task_id,
+                sqlite_integer(expected, "expected task revision")?
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::RevisionConflict);
+        }
+        transaction.execute(
+            "UPDATE task_history_summary SET revision=?1, updated_at=?2 WHERE task_id=?3",
+            params![revision_sql, runtime.updated_at, task_id],
+        )?;
+        let event_id = format!("{event_type}:{task_id}:{next_revision}");
+        let mut payload_obj = serde_json::Map::new();
+        payload_obj.insert("mode".to_owned(), Value::String(clean_mode.to_owned()));
+        payload_obj.insert("status".to_owned(), Value::String(clean_status.to_owned()));
+        if let Some(gid) = sanitized_group_id {
+            payload_obj.insert("group_id".to_owned(), Value::String(gid.to_owned()));
+        }
+        let payload_json = Value::Object(payload_obj).to_string();
+        let error_json = sanitized_code.map(|code| serde_json::json!({ "code": code }).to_string());
+        transaction.execute(
+            "INSERT INTO task_events(event_id,task_id,sequence,occurred_at,event_type,item_id,payload_json,error_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                event_id,
+                task_id,
+                revision_sql,
+                occurred_at,
+                event_type,
+                sanitized_group_id,
+                payload_json,
+                error_json,
+            ],
+        )?;
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            task_id,
+            None,
+            None,
+        )?;
+        transaction.commit()?;
+        self.invalidate_snapshot_header_cache(task_id);
+        Ok(true)
     }
 }
 
@@ -1884,6 +2239,9 @@ fn update_task_in_transaction_with_options(
     ) {
         next.task_paused = false;
     }
+    let prev_status = task.runtime.status.clone();
+    let prev_satisfied_count =
+        task.runtime.completed_item_ids.len() + task.runtime.skipped_item_ids.len();
     let revision = request
         .expected_revision
         .checked_add(1)
@@ -1912,6 +2270,11 @@ fn update_task_in_transaction_with_options(
     if changed != 1 {
         return Err(StoreError::RevisionConflict);
     }
+    crate::history::clear_task_pin_if_terminal_in_transaction(
+        transaction,
+        &task.runtime.task_id,
+        &task.runtime.status,
+    )?;
     transaction.execute(
         "INSERT INTO task_events( \
             event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json \
@@ -1926,6 +2289,27 @@ fn update_task_in_transaction_with_options(
             request_json
         ],
     )?;
+    let entered_terminal = task.runtime.status != prev_status
+        && matches!(
+            task.runtime.status,
+            TaskLifecycleStatus::Completed
+                | TaskLifecycleStatus::Failed
+                | TaskLifecycleStatus::Cancelled
+        );
+    let satisfaction_changed = task.runtime.completed_item_ids.len()
+        + task.runtime.skipped_item_ids.len()
+        != prev_satisfied_count;
+    if entered_terminal
+        || (satisfaction_changed
+            && task_has_burst_card_summary(transaction, &task.runtime.task_id)?)
+    {
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            transaction,
+            &task.runtime.task_id,
+            None,
+            None,
+        )?;
+    }
     if archived_retry {
         // Restore the exact frozen task and its original ID in this transaction;
         // a failed retry leaves one task in the queue until archived again.
@@ -2065,6 +2449,12 @@ pub(crate) fn append_task_membership_in_transaction(
     let explicit =
         load_explicit_task_source_item_ids(transaction, &task.runtime.task_id)?.is_some();
     crate::source_index::index_task_items(transaction, &task.snapshot, explicit, item_ids)?;
+    crate::card_summary::refresh_task_card_summary_in_connection(
+        transaction,
+        &task.runtime.task_id,
+        None,
+        None,
+    )?;
     Ok(task)
 }
 
@@ -2117,6 +2507,78 @@ fn valid_event_code(value: &str) -> bool {
         })
 }
 
+fn valid_multiframe_group_id(value: &str) -> bool {
+    valid_bounded_scalar(value, 128)
+        && !value.contains("::ITEM::")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+}
+
+fn is_allowlisted_multiframe_code(code: &str) -> bool {
+    matches!(
+        code,
+        "NISAR_RSLC_CONCAT_INSUFFICIENT_INPUTS"
+            | "NISAR_RSLC_CONCAT_UNSUPPORTED_LEVEL"
+            | "NISAR_RSLC_CONCAT_MIXED_BAND_OR_LEVEL"
+            | "NISAR_RSLC_CONCAT_PASS_MISMATCH"
+            | "NISAR_RSLC_CONCAT_NON_CONTIGUOUS_FRAMES"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_EPOCH"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_SPACING"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_PHASE"
+            | "NISAR_RSLC_CONCAT_AZIMUTH_GAP"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_RANGE_GRID"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_SCHEMA"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_ORBIT"
+            | "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE"
+            | "NISAR_RSLC_CONCAT_GRID_TOO_LARGE"
+            | "NISAR_RSLC_CONCAT_UNSAFE_PATH"
+            | "NISAR_RSLC_CONCAT_VERIFY_FAILED"
+            | "NISAR_RSLC_CONCAT_IO"
+            | "NISAR_RSLC_CONCAT_GRID_MISMATCH"
+            | "NISAR_RSLC_CONCAT_PHASE_MISMATCH"
+            | "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP"
+            | "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED"
+            | "NISAR_RSLC_CONCAT_FINALIZE_FAILED"
+            | "NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED"
+            | "NISAR_MOSAIC_INSUFFICIENT_INPUTS"
+            | "NISAR_MOSAIC_UNSUPPORTED_LEVEL"
+            | "NISAR_MOSAIC_MIXED_BAND_OR_LEVEL"
+            | "NISAR_MOSAIC_INCOMPATIBLE_CRS"
+            | "NISAR_MOSAIC_INCOMPATIBLE_SPACING"
+            | "NISAR_MOSAIC_INCOMPATIBLE_GRID_PHASE"
+            | "NISAR_MOSAIC_INVALID_AXIS"
+            | "NISAR_MOSAIC_GRID_TOO_LARGE"
+            | "NISAR_MOSAIC_UNSUPPORTED_DTYPE"
+            | "NISAR_MOSAIC_INSUFFICIENT_GUNW_TIE_POINTS"
+            | "NISAR_MOSAIC_MISSING_GUNW_QUALITY_LAYER"
+            | "NISAR_MOSAIC_DISCONNECTED_FRAME"
+            | "NISAR_MOSAIC_INCONSISTENT_RASTER_SCHEMA"
+            | "NISAR_MOSAIC_NO_COMMON_GRIDS"
+            | "NISAR_MOSAIC_UNSAFE_PATH"
+            | "NISAR_MOSAIC_IO_FAILED"
+            | "NISAR_L2_MOSAIC_GRID_MISMATCH"
+            | "NISAR_L2_MOSAIC_CROSS_UTM"
+            | "NISAR_L2_MOSAIC_INCOMPATIBLE_GRID"
+            | "NISAR_L2_MOSAIC_LOW_OVERLAP_COHERENCE"
+            | "NISAR_L2_MOSAIC_INCOMPATIBLE_SCHEMA"
+            | "NISAR_L2_MOSAIC_IO"
+            | "NISAR_L2_MOSAIC_VERIFY_FAILED"
+            | "NISAR_L2_MOSAIC_INCOMPLETE_GROUP"
+            | "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED"
+            | "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED"
+            | "S1_BURST_SAFE_MISSING_PAIR"
+            | "S1_BURST_SAFE_GAP"
+            | "S1_BURST_SAFE_OUTPUT_EXISTS"
+            | "S1_BURST_SAFE_XML_INVALID"
+            | "S1_BURST_SAFE_TIFF_INVALID"
+            | "S1_BURST_SAFE_VERIFY_FAILED"
+            | "S1_BURST_SAFE_IO"
+            | "S1_BURST_SAFE_ESD_SINGLE_BURST"
+            | "S1_BURST_SAFE_ASSEMBLY_FAILED"
+    )
+}
+
 fn public_item_label(value: String) -> Option<String> {
     if !valid_bounded_scalar(&value, 256) {
         return None;
@@ -2152,6 +2614,23 @@ fn public_event_description(event_type: &str) -> (&'static str, &'static str, &'
         "retry_task" => ("info", "retried", "任务已重试"),
         "retry_items" | "retry" | "retried" => ("info", "retried", "文件已重试"),
         "reacquire_items" => ("info", "retried", "已请求重新下载，原文件将另存保留"),
+        "nisar_multiframe_fallback" => (
+            "warning",
+            "updated",
+            "跨帧合成已自动回退为分景输出 (fallback_separate)",
+        ),
+        "nisar_multiframe_completed" => ("success", "updated", "跨帧合成已完成"),
+        "s1_burst_safe_completed" => ("success", "updated", "Sentinel-1 Burst .SAFE 重构已完成"),
+        "s1_burst_safe_fallback" => (
+            "warning",
+            "updated",
+            "Sentinel-1 Burst .SAFE 重构已回退为分景输出 (fallback_separate)",
+        ),
+        "s1_safe_deliverables_v1" => (
+            "success",
+            "updated",
+            "已记录重构的 Sentinel-1 .SAFE 输出目录",
+        ),
         "local_reuse_applied" => (
             "success",
             "completed",
@@ -2221,7 +2700,7 @@ pub(crate) fn reject_closed_task(connection: &Connection, task_id: &str) -> Resu
     }
 }
 
-fn load_runtime_snapshot_connection(
+pub(crate) fn load_runtime_snapshot_connection(
     connection: &Connection,
     task_id: &str,
 ) -> Result<Option<TaskRuntimeSnapshot>, StoreError> {
@@ -2469,6 +2948,11 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::RevisionConflict);
         }
+        crate::history::clear_task_pin_if_terminal_in_transaction(
+            &transaction,
+            &task.runtime.task_id,
+            &task.runtime.status,
+        )?;
         let payload = serde_json::json!({ "items": items.len(), "grades": grades });
         transaction.execute(
             "INSERT INTO task_events( \
@@ -2519,7 +3003,14 @@ impl TaskStore {
             }
             applied.push(item.item_id.clone());
         }
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &batch.task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&batch.task_id);
         Ok(applied)
     }
 }

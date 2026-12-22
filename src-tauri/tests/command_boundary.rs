@@ -10,8 +10,14 @@ fn vector_aoi_import_command_and_native_window_drop_are_registered() {
     let shell = include_str!("../src/lib.rs");
     let config: serde_json::Value =
         serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid Tauri config");
-    for command in ["application_aoi_import", "application_aoi_normalize"] {
-        assert!(commands.contains(&format!("pub fn {command}")));
+    for (command, signature) in [
+        ("application_aoi_import", "pub fn application_aoi_import"),
+        (
+            "application_aoi_normalize",
+            "pub async fn application_aoi_normalize",
+        ),
+    ] {
+        assert!(commands.contains(signature));
         assert!(shell.contains(&format!("commands::{command}")));
     }
     assert_eq!(config["app"]["windows"][0]["dragDropEnabled"], true);
@@ -62,6 +68,7 @@ fn blocking_search_commands_are_dispatched_off_the_tauri_main_thread() {
         "application_sar_background_count",
         "application_admin_boundary_search",
         "application_admin_boundary_resolve",
+        "application_aoi_normalize",
     ] {
         assert_eq!(
             nearest_tauri_command_attribute(commands, command),
@@ -125,8 +132,13 @@ fn task_historical_context_commands_are_typed_and_registered() {
         "application_append_task_from_source_batch",
         "application_create_task_from_historical_source_batch",
         "application_create_burst_asset_task",
+        "application_plan_s1_burst_safe",
         "application_append_burst_asset_task",
         "application_create_historical_burst_asset_task",
+        "application_scan_local_directory",
+        "application_read_local_file_preview",
+        "application_open_local_file",
+        "application_reveal_local_file",
     ] {
         assert!(
             commands.contains(&format!("pub fn {command}"))
@@ -161,6 +173,62 @@ fn sar_download_policy_commands_are_typed_and_registered() {
 }
 
 #[test]
+fn agent_local_file_tools_are_typed_and_exports_have_no_direct_registration() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    for command in [
+        "application_scan_local_directory",
+        "application_read_local_file_preview",
+        "application_open_local_file",
+        "application_reveal_local_file",
+    ] {
+        assert!(
+            commands.contains(&format!("pub async fn {command}")),
+            "{command} must expose a typed Tauri boundary"
+        );
+        assert!(
+            shell.contains(&format!("commands::{command}")),
+            "{command} must be registered in the one Tauri host"
+        );
+    }
+    for command in [
+        "application_export_local_table",
+        "application_write_local_document",
+        "application_export_spatial_vector",
+    ] {
+        assert!(
+            commands.contains(&format!("pub async fn {command}")),
+            "{command} must retain its typed implementation"
+        );
+        assert!(
+            !shell.contains(&format!("commands::{command}")),
+            "{command} must only execute through the Agent approved-plan/session boundary"
+        );
+    }
+    // The sandboxed writers never touch a shell or an interpreter.
+    for forbidden in [
+        "std::process::Command",
+        "Command::new(\"sh\")",
+        "Command::new(\"python",
+    ] {
+        let scan = commands
+            .find("pub async fn application_scan_local_directory")
+            .and_then(|start| commands.get(start..start + 900));
+        assert!(
+            !scan.is_some_and(|body| body.contains(forbidden)),
+            "scan_local_directory must stay pure std::fs: {forbidden}"
+        );
+    }
+    assert!(commands.contains("validate_local_file_action_target"));
+    // The OS open/reveal helpers live in their own module (like external_url),
+    // so the typed command adapters never own a process spawn.
+    assert!(commands.contains("crate::local_file_actions::open_local_file"));
+    assert!(commands.contains("crate::local_file_actions::reveal_local_file"));
+    assert!(commands.contains("crate::local_file_actions::read_local_file_preview"));
+    assert!(shell.contains("mod local_file_actions;"));
+}
+
+#[test]
 fn explicit_agent_workbench_batch_import_is_typed_and_registered() {
     let commands = include_str!("../src/commands.rs");
     let shell = include_str!("../src/lib.rs");
@@ -172,6 +240,28 @@ fn explicit_agent_workbench_batch_import_is_typed_and_registered() {
         nearest_tauri_command_attribute(commands, "agent_import_workbench_batch"),
         "#[tauri::command]"
     );
+}
+
+#[test]
+fn direct_nisar_subset_command_is_typed_async_and_registered() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    let application = include_str!("../src/application.rs");
+    let command = "application_create_nisar_subset_task_from_scenes_v2";
+    assert_eq!(
+        nearest_tauri_command_attribute(commands, command),
+        "#[tauri::command]"
+    );
+    let body = commands
+        .split("pub async fn application_create_nisar_subset_task_from_scenes_v2")
+        .nth(1)
+        .unwrap();
+    assert!(body.contains("validate_application_window(&window)?"));
+    assert!(body.contains("tauri::async_runtime::spawn_blocking"));
+    assert!(body.contains("NisarCreateSubsetTaskFromScenesV2Request"));
+    assert!(body.contains("map_err(application_error)"));
+    assert!(shell.contains(&format!("commands::{command}")));
+    assert!(application.contains("pub fn create_nisar_subset_task_from_scenes_v2"));
 }
 
 #[test]
@@ -187,4 +277,31 @@ fn external_urls_use_the_registered_native_os_opener() {
     assert!(external_url.contains("std::process::Command::new"));
     assert!(shell.contains("mod external_url;"));
     assert!(shell.contains("commands::application_open_external_url"));
+}
+
+#[test]
+fn windows_nsis_bundle_config_preserves_release_artifact_and_upgrade_continuity() {
+    let raw_conf = include_str!("../tauri.conf.json");
+    let config: serde_json::Value =
+        serde_json::from_str(raw_conf).expect("tauri.conf.json must remain strict RFC 8259 JSON");
+    assert_eq!(config["productName"], "EOStage");
+    assert_eq!(config["identifier"], "org.eostage.desktop");
+    // Keep bundle.publisher unset so NSIS MANUFACTURER stays stable across v0.1.2+ upgrades
+    // (`Software\eostage\EOStage`) and avoids empty `_?=` uninstall directory arguments.
+    assert!(
+        config["bundle"].get("publisher").is_none(),
+        "bundle.publisher must stay aligned with identifier-derived manufacturer for upgrade continuity"
+    );
+    let nsis = &config["bundle"]["windows"]["nsis"];
+    assert_eq!(nsis["installMode"], "currentUser");
+    assert_eq!(nsis["displayLanguageSelector"], false);
+    assert_eq!(nsis["compression"], "lzma");
+    assert_eq!(nsis["installerHooks"], "windows/nsis-hooks.nsh");
+    let langs = nsis["languages"].as_array().expect("nsis.languages array");
+    assert!(langs.iter().any(|v| v.as_str() == Some("SimpChinese")));
+    assert!(langs.iter().any(|v| v.as_str() == Some("English")));
+
+    let hooks = include_str!("../windows/nsis-hooks.nsh");
+    assert!(hooks.contains("!macro NSIS_HOOK_PREINSTALL"));
+    assert!(hooks.contains("!macroend"));
 }

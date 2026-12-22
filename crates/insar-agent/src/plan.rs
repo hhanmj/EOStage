@@ -212,6 +212,46 @@ pub fn rewrite_output_dir(intent: &Value, dir: &str) -> Result<Value, PlanError>
     Ok(rewritten)
 }
 
+/// Bake the user's confirm-card NISAR subset choice into the plan. When the
+/// approved snapshot asks for AOI subsetting (`nisar_subset: true`), every
+/// `create_task` step is marked so the desktop host routes NISAR RSLC
+/// batches to the real subset task path (prepare → confirm → start,
+/// preserving frequency, polarizations, AOI bbox and the `*_SUBSET.h5`
+/// output) instead of silently degrading into a full-scene download. This
+/// is what makes the Agent confirm card's "按 AOI 范围裁剪" checkbox
+/// actually take effect: without it, the Agent's subset estimate is real
+/// but the created task downloads tens of GB. Returns `None` when the
+/// snapshot does not ask for subsetting (no rewrite needed); composes
+/// with `rewrite_output_dir` (callers chain both rewrites).
+pub fn rewrite_nisar_subset(intent: &Value, snapshot: &Value) -> Result<Option<Value>, PlanError> {
+    if snapshot.get("nisar_subset").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let mut rewritten = intent.clone();
+    let mut marked = 0usize;
+    for step in rewritten
+        .get_mut("steps")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if step.get("tool_id").and_then(Value::as_str) == Some("create_task") {
+            let options = step
+                .pointer_mut("/input/options")
+                .and_then(Value::as_object_mut)
+                .ok_or(PlanError::Invalid("create_task options"))?;
+            options.insert("nisar_subset".into(), Value::Bool(true));
+            marked += 1;
+        }
+    }
+    if marked == 0 {
+        return Err(PlanError::Invalid(
+            "the card does not describe a create_task",
+        ));
+    }
+    Ok(Some(rewritten))
+}
+
 /// A `create_task` step that names no output directory: the card must
 /// choose one before the plan can be approved.
 pub fn missing_output_dir(intent: &Value) -> bool {
@@ -296,8 +336,8 @@ pub fn require_approved(
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_output_dir;
-    use serde_json::json;
+    use super::{rewrite_nisar_subset, rewrite_output_dir};
+    use serde_json::{json, Value};
 
     #[test]
     fn rewrite_output_dir_rejects_mixed_plan_owned_by_extension_tool() {
@@ -323,6 +363,83 @@ mod tests {
         assert!(
             rewrite_output_dir(&mixed, "/opt/eostage_test/new").is_err(),
             "mixed plan whose first Tier-2 owner is geo_vector_prepare must refuse create_task dir rewrite"
+        );
+    }
+
+    #[test]
+    fn rewrite_nisar_subset_bakes_the_card_choice_into_create_task_steps() {
+        let intent = json!({
+            "steps": [
+                {
+                    "tool_id": "create_task",
+                    "label_zh": "创建下载任务",
+                    "input": { "batch_id": "nisar-batch", "options": { "output_root": "/data/out" } },
+                }
+            ],
+            "card_snapshot": { "title": "NISAR 下载" },
+        });
+        let snapshot = json!({"nisar_subset": true});
+        let rewritten = rewrite_nisar_subset(&intent, &snapshot)
+            .expect("rewrite must succeed")
+            .expect("the card asked for subsetting");
+        let options = rewritten["steps"][0]["input"]["options"]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            options.get("nisar_subset").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            options.get("output_root").and_then(Value::as_str),
+            Some("/data/out"),
+            "existing options must be preserved"
+        );
+
+        // No flag -> no rewrite (None), plan untouched.
+        let plain = json!({"title": "card"});
+        assert!(rewrite_nisar_subset(&intent, &plain).unwrap().is_none());
+    }
+
+    #[test]
+    fn output_dir_and_nisar_subset_rewrites_compose() {
+        // M1: choosing BOTH an output dir and the NISAR subset flag must
+        // keep options.output_root and card_snapshot.output_dir — the two
+        // rewrites compose instead of the second replacing the first.
+        let intent = json!({
+            "steps": [
+                {
+                    "tool_id": "create_task",
+                    "label_zh": "创建下载任务",
+                    "input": { "batch_id": "nisar-batch", "options": { "output_root": "/data/out" } },
+                }
+            ],
+            "card_snapshot": {
+                "title": "NISAR 下载",
+                "output_dir": "/data/old",
+                "output_dir_source": "default"
+            },
+        });
+        let with_dir = rewrite_output_dir(&intent, "/data/chosen").expect("dir rewrite");
+        let composed = rewrite_nisar_subset(&with_dir, &json!({"nisar_subset": true}))
+            .expect("subset rewrite")
+            .expect("the card asked for subsetting");
+        let options = composed["steps"][0]["input"]["options"]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            options.get("output_root").and_then(Value::as_str),
+            Some("/data/chosen"),
+            "the chosen output dir must survive the subset rewrite"
+        );
+        assert_eq!(
+            options.get("nisar_subset").and_then(Value::as_bool),
+            Some(true)
+        );
+        let card = composed["card_snapshot"].as_object().unwrap();
+        assert_eq!(
+            card.get("output_dir").and_then(Value::as_str),
+            Some("/data/chosen"),
+            "card_snapshot.output_dir must be rewritten, not reverted"
         );
     }
 }

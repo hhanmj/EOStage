@@ -31,6 +31,8 @@ pub struct NisarSubsetPreparedIntentEnvelopeV2 {
     pub requested_geometry_sha256: String,
     pub effective_geometry_sha256: String,
     pub selected_frequency: NisarSubsetFrequency,
+    #[serde(default)]
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub transfer_mode: NisarSubsetTransferModeV2,
     pub derived_identity_authority: NisarSubsetDerivedIdentityAuthorityV2,
@@ -54,6 +56,7 @@ impl NisarSubsetPreparedIntentEnvelopeV2 {
             requested_geometry_sha256: intent.canonical_geometry_digest.requested_sha256.clone(),
             effective_geometry_sha256: intent.canonical_geometry_digest.effective_sha256.clone(),
             selected_frequency: intent.selected_frequency.clone(),
+            selected_frequencies: intent.selected_frequencies.clone(),
             selected_polarizations: intent.selected_polarizations.clone(),
             transfer_mode: intent.transfer_mode,
             derived_identity_authority: intent.derived_identity_authority,
@@ -92,6 +95,7 @@ impl NisarSubsetPreparedIntentEnvelopeV2 {
             || self.requested_geometry_sha256 != intent.canonical_geometry_digest.requested_sha256
             || self.effective_geometry_sha256 != intent.canonical_geometry_digest.effective_sha256
             || self.selected_frequency != intent.selected_frequency
+            || self.selected_frequencies != intent.selected_frequencies
             || self.selected_polarizations != intent.selected_polarizations
             || self.transfer_mode != intent.transfer_mode
             || self.derived_identity_authority != intent.derived_identity_authority
@@ -116,6 +120,8 @@ pub struct NisarSubsetExecutionPlanEnvelopeV2 {
     pub requested_geometry_sha256: String,
     pub effective_geometry_sha256: String,
     pub selected_frequency: NisarSubsetFrequency,
+    #[serde(default)]
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub transfer_mode: NisarSubsetTransferModeV2,
     pub derived_identity_authority: NisarSubsetDerivedIdentityAuthorityV2,
@@ -139,6 +145,7 @@ impl NisarSubsetExecutionPlanEnvelopeV2 {
             requested_geometry_sha256: plan.canonical_geometry_digest.requested_sha256.clone(),
             effective_geometry_sha256: plan.canonical_geometry_digest.effective_sha256.clone(),
             selected_frequency: plan.selected_frequency.clone(),
+            selected_frequencies: plan.selected_frequencies.clone(),
             selected_polarizations: plan.selected_polarizations.clone(),
             transfer_mode: plan.transfer_mode,
             derived_identity_authority: plan.provenance.derived_identity_authority,
@@ -177,6 +184,7 @@ impl NisarSubsetExecutionPlanEnvelopeV2 {
             || self.requested_geometry_sha256 != plan.canonical_geometry_digest.requested_sha256
             || self.effective_geometry_sha256 != plan.canonical_geometry_digest.effective_sha256
             || self.selected_frequency != plan.selected_frequency
+            || self.selected_frequencies != plan.selected_frequencies
             || self.selected_polarizations != plan.selected_polarizations
             || self.transfer_mode != plan.transfer_mode
             || self.derived_identity_authority != plan.provenance.derived_identity_authority
@@ -267,7 +275,7 @@ pub(crate) fn validate_plan_matches_prepared_intent(
     Ok(())
 }
 
-pub(crate) fn validate_nisar_subset_plan_v2_metadata(
+pub fn validate_nisar_subset_plan_v2_metadata(
     metadata: &Map<String, Value>,
 ) -> Result<(), StoreError> {
     let intent = parse_nisar_subset_prepared_intent_v2_envelope(metadata)?;

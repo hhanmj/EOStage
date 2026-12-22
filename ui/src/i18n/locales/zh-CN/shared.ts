@@ -388,16 +388,17 @@ export const shared = {
     localContent: "（本机内容）",
   },
   networkSettings: {
-    bhoonidhiName: "ISRO Bhoonidhi (NISAR S 波段)",
+    bhoonidhiName: "ISRO Bhoonidhi Portal",
     defaultExceptionBadge: "默认例外",
     emptyProxyError: "代理地址不能为空",
     credentialsForbiddenError: "为保障账户凭据安全，代理地址不能包含用户名或密码等敏感信息",
     missingPortError: "手动代理必须指定显式端口号（例如 :7890）",
+    unsupportedSchemeError: "仅支持 http:// 或 https:// 代理协议",
     invalidPortRangeError: "代理端口号必须在 1 至 65535 之间",
     invalidProxyFormatError: "代理地址格式无效，请检查主机名与端口",
     proxyModes: {
-      direct: "直连",
-      system: "自动识别系统代理（默认推荐）",
+      direct: "直连（推荐）",
+      system: "自动识别系统代理",
       manual: "手动 HTTP 代理",
     },
     sourceOverrides: {
@@ -520,6 +521,9 @@ export const shared = {
     transferredWithUnknownTotal: "已传输 {done} · 总量未知",
     estimatedTotal: "预计 ~{total}",
     transferredWithEstimatedTotal: "{done} / 预计 ~{total}",
+    planningSubset: "规划裁剪中",
+    planningSubsetBytes: "规划裁剪中 · 已读取 {done}",
+    planningSubsetWithEstimate: "规划裁剪中 · 预计总传输 ~{total}",
     failureReasonNotReturned: "失败原因未返回",
   },
   taskCardNaming: {

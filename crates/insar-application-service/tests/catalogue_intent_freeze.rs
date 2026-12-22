@@ -989,6 +989,9 @@ fn unified_create_task_expands_mpc_landsat_scene_into_reviewed_asset_items() {
                 layout: DownloadLayout::SarDatasetProcessing,
                 concurrency: 2,
                 include_precise_orbit: None,
+                reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
         )
         .expect("unified create_task must expand MPC Landsat scene into reviewed asset items");
@@ -1010,6 +1013,9 @@ fn unified_create_task_expands_mpc_landsat_scene_into_reviewed_asset_items() {
                 layout: DownloadLayout::Direct,
                 concurrency: 2,
                 include_precise_orbit: None,
+                reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
         )
         .expect("re-issuing create_task against live MPC Landsat task must reuse cleanly");
