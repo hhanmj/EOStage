@@ -41,6 +41,17 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertNotIn("## Checksums", notes)
         self.assertNotIn("下载说明", notes)
 
+    def test_previous_release_skips_unreleased_and_normalizes_tags(self):
+        for prefix in ("v", "V"):
+            history = "\n\n## [Unreleased]\nPending" + OLDER.replace("[0.1.3]", f"[{prefix}0.1.3]")
+            self.assertEqual(extract_entry(HEADER + BODY + history, "0.1.4")[2], BODY + "\n\n" + LINK)
+
+    def test_level_three_bilingual_headings(self):
+        nested = BODY.replace("## ", "### ")
+        for footer in ("", "\n\n" + LINK):
+            notes = extract_entry(HEADER + nested + footer + OLDER, "0.1.4")[2]
+            self.assertEqual(notes, BODY + "\n\n" + LINK)
+
     def test_preserve_footer_without_history(self):
         body = BODY + "\n\n" + LINK
         self.assertEqual(extract_entry(HEADER + body, "0.1.4")[2], body)

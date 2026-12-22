@@ -12,7 +12,7 @@ def normalise_version(value: str) -> str:
     version = value.strip()
     if version.startswith("refs/tags/"):
         version = version.removeprefix("refs/tags/")
-    if version.startswith("v"):
+    if version.startswith(("v", "V")):
         version = version[1:]
     return version
 
@@ -27,13 +27,21 @@ def extract_entry(text: str, version: str) -> tuple[str, str, str]:
         raise SystemExit(f"CHANGELOG.md does not contain an entry for version {version}.")
 
     start = match.end()
-    next_match = re.search(r"^## \[([^\]]+)\]", text[start:], re.MULTILINE)
+    next_match = re.search(r"^## \[", text[start:], re.MULTILINE)
     end = start + next_match.start() if next_match else len(text)
     body = text[start:end].strip()
     if not body:
         raise SystemExit(f"CHANGELOG.md entry for version {version} is empty.")
-    if re.search(r"^## ", body, re.MULTILINE):
-        previous = next_match.group(1) if next_match else None
+    if re.search(r"^## ", body, re.MULTILINE) or (
+        re.search(r"^### 概要\s*$", body, re.MULTILINE)
+        and re.search(r"^### Summary\s*$", body, re.MULTILINE)
+    ):
+        released = re.search(
+            r"^## \[([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\] - \d{4}-\d{2}-\d{2}\s*$",
+            text[end:],
+            re.MULTILINE,
+        )
+        previous = normalise_version(released.group(1)) if released else None
         body = bilingual_notes(body, version, previous)
     return version, match.group("date"), body
 
@@ -48,6 +56,10 @@ FOOTER = "[完整变更 / Full Changelog](https://github.com/hhanmj/EOStage/comp
 
 def bilingual_notes(body: str, version: str, previous: str | None) -> str:
     lines = body.splitlines()
+    if not any(line.startswith("## ") for line in lines):
+        lines = [line[1:] if line.startswith("### ") and line[1:].rstrip() in SECTIONS else line
+                 for line in lines]
+        body = "\n".join(lines)
     markers = [line.rstrip() for line in lines if line.startswith("## ") or line.rstrip() == "---"]
     if markers != SECTIONS:
         raise SystemExit(f"Invalid bilingual headings or divider for {version}. See docs/release.md.")
