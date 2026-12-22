@@ -455,10 +455,93 @@ class CheckSkillsContractTests(unittest.TestCase):
 
         legitimate = (
             "import importlib\n"
-            "import os\n"
-            "catalog = importlib.import_module('os')\n"
-            "step = getattr(catalog, 'environ', None)\n"
-            "tty = getattr(catalog, 'path')\n"
+            "import sys\n"
+            "catalog = importlib.import_module('json')"
+            "\n"
+            "step = getattr(catalog, 'dumps', None)\n"
+            "tty = getattr(catalog, 'loads')\n"
+            "version = sys.version\n"
+        )
+        self.assertEqual(self._script_errors(legitimate), [])
+
+    def test_ast_guard_blocks_indirect_subprocess_refs_sys_modules_and_chained_calls(self) -> None:
+        cases = {
+            "getattr Popen": (
+                "import subprocess\ngetattr(subprocess, 'Popen')('id', shell=True)\n",
+                "getattr indirection to banned callable 'Popen'",
+            ),
+            "getattr check_output": (
+                "import subprocess\ngetattr(subprocess, 'check_output')(['id'])\n",
+                "getattr indirection to banned callable 'check_output'",
+            ),
+            "Popen bound as value": (
+                "import subprocess\nfn = subprocess.Popen\nfn('id', shell=True)\n",
+                "forbidden reference to 'subprocess.Popen' as a value",
+            ),
+            "run alias as value": (
+                "from subprocess import run\nf = run\n",
+                "forbidden reference to 'run' as a value",
+            ),
+            "partial subprocess.run": (
+                "import functools, subprocess\n"
+                "functools.partial(subprocess.run, shell=True)('id')\n",
+                "forbidden functools.partial applied to banned callable 'subprocess.run'",
+            ),
+            "sys.modules subscript": (
+                "import sys\nsys.modules['os'].system('id')\n",
+                "forbidden sys.modules access (dynamic module registry)",
+            ),
+            "from sys import modules": (
+                "from sys import modules\n",
+                "forbidden import 'from sys import modules'",
+            ),
+            "subscript receiver call": (
+                "import subprocess as sp\nholder = [sp]\nholder[0].Popen('id', shell=True)\n",
+                "forbidden 'Popen()' call on a chained or subscripted receiver",
+            ),
+            "chained call receiver": (
+                "import sys\ntype(sys)('os').system('id')\n",
+                "forbidden 'system()' call on a chained or subscripted receiver",
+            ),
+            "call result receiver": (
+                "import os\ndef pick():\n    return os\npick().system('id')\n",
+                "forbidden 'system()' call on a chained or subscripted receiver",
+            ),
+            "import_module os": (
+                "import importlib\nimportlib.import_module('os')\n",
+                "import call 'importlib.import_module()' dynamically loads managed module 'os' ('os')",
+            ),
+            "import_module subprocess": (
+                "import importlib\nimportlib.import_module('subprocess.exec')\n",
+                "dynamically loads managed module 'subprocess' ('subprocess.exec')",
+            ),
+            "import_module sys": (
+                "from importlib import import_module\nimport_module(name='sys')\n",
+                "import call 'import_module()' dynamically loads managed module 'sys' ('sys')",
+            ),
+            "import_module builtins": (
+                "import importlib as il\nil.import_module('builtins')\n",
+                "dynamically loads managed module 'builtins' ('builtins')",
+            ),
+        }
+        for label, (source, needle) in cases.items():
+            with self.subTest(label=label):
+                joined = "\n".join(self._script_errors(source))
+                self.assertIn(needle, joined)
+
+        legitimate = (
+            "import importlib\n"
+            "import subprocess\n"
+            "import sys\n"
+            "payload = importlib.import_module('json')\n"
+            "sibling = importlib.import_module('.sibling')\n"
+            "catalog = importlib.import_module('odcatalog')\n"
+            "process = subprocess.Popen(['ls'], stdout=subprocess.PIPE, shell=False)\n"
+            "result = subprocess.run(['ls'], shell=False, capture_output=True)\n"
+            "from subprocess import check_output\n"
+            "digest = check_output(['ls'], text=True)\n"
+            "version = sys.version\n"
+            "upper = str(1).upper()\n"
         )
         self.assertEqual(self._script_errors(legitimate), [])
 

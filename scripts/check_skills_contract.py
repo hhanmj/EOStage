@@ -143,13 +143,32 @@ BANNED_OS_ATTRS = frozenset(
 )
 BANNED_PTY_ATTRS = frozenset({"spawn", "fork", "openpty"})
 BANNED_MODULES = frozenset({"ctypes", "pickle", "_pickle", "cPickle", "marshal", "shelve"})
+# Execution / reflection modules that must never be loaded dynamically through
+# importlib.import_module(): a runtime-resolved alias would bypass every
+# static attribute check (for example import_module("os").system(...)).
+DANGEROUS_DYNAMIC_IMPORT_MODULES = frozenset(
+    {"os", "subprocess", "pty", "builtins", "importlib", "operator", "functools", "sys"}
+)
 REFLECTION_BUILTINS = frozenset({"globals", "locals", "vars"})
 BANNED_REFLECTION_ATTRS = frozenset({"__builtins__", "__dict__", "__globals__"})
 BANNED_OPERATOR_ATTRS = frozenset({"attrgetter", "methodcaller"})
+# Attribute names that are unsafe when they appear on a receiver that is not a
+# bare module alias (chained calls, subscripts, call results).
+CHAINED_BANNED_ATTRS = (
+    BANNED_OS_ATTRS
+    | SUBPROCESS_SHELL_ALWAYS_FNS
+    | SUBPROCESS_SHELL_FNS
+    | BANNED_PTY_ATTRS
+    | BANNED_BUILTIN_CALLABLES
+    | BANNED_OPERATOR_ATTRS
+    | REFLECTION_BUILTINS
+    | frozenset({"import_module", "__import__"})
+)
 BANNED_ATTR_NAMES = (
     BANNED_BUILTIN_CALLABLES
     | BANNED_OS_ATTRS
     | SUBPROCESS_SHELL_ALWAYS_FNS
+    | SUBPROCESS_SHELL_FNS
     | REFLECTION_BUILTINS
     | BANNED_REFLECTION_ATTRS
     | BANNED_OPERATOR_ATTRS
@@ -480,6 +499,10 @@ def _import_module_errors(node: ast.Call, call_label: str) -> list[str]:
         return [
             f"import call '{call_label}()' targets banned module '{top}' ({module_name!r})"
         ]
+    if top in DANGEROUS_DYNAMIC_IMPORT_MODULES:
+        return [
+            f"import call '{call_label}()' dynamically loads managed module '{top}' ({module_name!r})"
+        ]
     return []
 
 
@@ -531,6 +554,7 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
     builtins_aliases: set[str] = {"builtins"}
     operator_aliases: set[str] = {"operator"}
     functools_aliases: set[str] = {"functools"}
+    sys_aliases: set[str] = {"sys"}
     direct_banned_builtins: dict[str, str] = {}
     direct_forbidden_os: set[str] = set()
     direct_subprocess_fns: set[str] = set()
@@ -564,6 +588,8 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                     operator_aliases.add(bound)
                 elif top == "functools":
                     functools_aliases.add(bound)
+                elif top == "sys":
+                    sys_aliases.add(bound)
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             top = module.split(".")[0]
@@ -599,6 +625,11 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                 elif module == "functools":
                     if alias.name == "partial":
                         direct_partial_fns.add(bound)
+                elif module == "sys":
+                    if alias.name == "modules":
+                        errors.append(
+                            f"{display_name}:{node.lineno}: forbidden import 'from sys import modules'"
+                        )
 
     has_utf8_guard = _has_utf8_console_guard(tree)
 
@@ -609,6 +640,7 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                 node.id in BANNED_BUILTIN_CALLABLES
                 or node.id in direct_banned_builtins
                 or node.id in direct_forbidden_os
+                or node.id in direct_subprocess_fns
                 or node.id in direct_subprocess_always
                 or node.id in direct_forbidden_pty
                 or node.id in direct_operator_dispatchers
@@ -624,6 +656,8 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
             if owner in os_aliases and node.attr in BANNED_OS_ATTRS:
                 return f"{owner}.{node.attr}"
             if owner in subprocess_aliases and node.attr in SUBPROCESS_SHELL_ALWAYS_FNS:
+                return f"{owner}.{node.attr}"
+            if owner in subprocess_aliases and node.attr in SUBPROCESS_SHELL_FNS:
                 return f"{owner}.{node.attr}"
             if owner in pty_aliases and node.attr in BANNED_PTY_ATTRS:
                 return f"{owner}.{node.attr}"
@@ -720,6 +754,11 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                     )
         elif isinstance(fn, ast.Attribute):
             owner = fn.value.id if isinstance(fn.value, ast.Name) else None
+            if owner is None and fn.attr in CHAINED_BANNED_ATTRS:
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden '{fn.attr}()' call on a chained or "
+                    "subscripted receiver"
+                )
             if owner in os_aliases and fn.attr in BANNED_OS_ATTRS:
                 errors.append(f"{display_name}:{node.lineno}: forbidden call '{owner}.{fn.attr}()'")
             elif owner in subprocess_aliases and fn.attr in SUBPROCESS_SHELL_ALWAYS_FNS:
@@ -794,10 +833,15 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                 errors.append(
                     f"{display_name}:{node.lineno}: forbidden reflection reference to '__builtins__'"
                 )
-        elif isinstance(node, ast.Attribute) and node.attr in BANNED_REFLECTION_ATTRS:
-            errors.append(
-                f"{display_name}:{node.lineno}: forbidden reflection attribute access '.{node.attr}'"
-            )
+        elif isinstance(node, ast.Attribute):
+            if node.attr in BANNED_REFLECTION_ATTRS:
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden reflection attribute access '.{node.attr}'"
+                )
+            elif node.attr == "modules":
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden sys.modules access (dynamic module registry)"
+                )
 
     return errors
 
