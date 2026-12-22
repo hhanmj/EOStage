@@ -153,6 +153,7 @@ export function LandsatDownloadConfirmation({
     confirmed: ConfirmedDownloadTaskDraft,
     execute: () => Promise<void>,
     requestId?: string,
+    taskId?: string,
   ) => void;
   activeResourceId?: string | null;
   selectedScenes?: SceneRow[];
@@ -443,7 +444,7 @@ export function LandsatDownloadConfirmation({
             const taskId = createClientDownloadTaskId();
             const isBatch = effectiveConfirmed.selectedProductIds.length > 1 || effectiveConfirmed.selectionScope === "checked";
             const requestId = isBatch ? `landsat-batch-${taskId}` : `landsat-single-${taskId}`;
-            onDeferToDownloadCenter(effectiveConfirmed, () => submit(effectiveConfirmed, taskId, requestId), isBatch ? requestId : undefined);
+            onDeferToDownloadCenter(effectiveConfirmed, () => submit(effectiveConfirmed, taskId, requestId), isBatch ? requestId : undefined, taskId);
             onClose();
             return;
           }

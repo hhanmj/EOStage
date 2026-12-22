@@ -3185,14 +3185,55 @@ enum BusinessRuntimeFactory {
     },
 }
 
+const WAL_READ_POOL_SIZE: usize = 2;
+
 struct ServiceRuntime {
     store: SharedTaskStore,
+    /// Dedicated SQLite WAL read-only connections so concurrent UI polls,
+    /// task detail pagination, and "Open Folder" queries never contend on the
+    /// single writer mutex during active transfers. Empty when `:memory:` or
+    /// verification-only, falling back cleanly to `store`.
+    read_stores: Vec<SharedTaskStore>,
+    read_cursor: std::sync::atomic::AtomicUsize,
     dispatcher: Option<Arc<Dispatcher>>,
     scheduler: Option<DownloadScheduler>,
     capability_observations: CapabilityRuntimeObservations,
     /// The production worker's shared Earthdata session, for task admission.
     earthdata_sessions: Option<Arc<dyn insar_download::EarthdataSessionOwner>>,
     channel_policies: insar_core::ChannelProxyPolicies,
+}
+
+impl ServiceRuntime {
+    fn open_read_stores(
+        store: &SharedTaskStore,
+    ) -> Result<Vec<SharedTaskStore>, ApplicationServiceError> {
+        let guard = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let mut readers = Vec::with_capacity(WAL_READ_POOL_SIZE);
+        for _ in 0..WAL_READ_POOL_SIZE {
+            match guard.try_open_wal_reader() {
+                Some(reader) => readers.push(Arc::new(Mutex::new(reader))),
+                None => break,
+            }
+        }
+        Ok(readers)
+    }
+
+    fn select_read_store(&self) -> SharedTaskStore {
+        if self.read_stores.is_empty() {
+            return Arc::clone(&self.store);
+        }
+        let len = self.read_stores.len();
+        let start = self.read_cursor.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let candidate = &self.read_stores[(start + offset) % len];
+            if candidate.try_lock().is_ok() {
+                return Arc::clone(candidate);
+            }
+        }
+        Arc::clone(&self.read_stores[start])
+    }
 }
 
 struct NativeDemDownloadWorker {
@@ -4136,7 +4177,7 @@ pub struct ApplicationService {
     catalogue_before_publication: Option<CataloguePublicationHook>,
     catalogue_after_publication: Option<CataloguePublicationHook>,
     nisar_rslc_concat_rearm_hook: Mutex<Option<NisarRslcConcatRearmHook>>,
-    runtime: Mutex<Option<ServiceRuntime>>,
+    runtime: RwLock<Option<ServiceRuntime>>,
     cdse_session: Mutex<Option<CdseSessionRuntime>>,
     bhoonidhi_session: Mutex<Option<BhoonidhiSessionRuntime>>,
     usgs_session: Mutex<Option<UsgsM2mSessionRuntime>>,
@@ -4164,6 +4205,7 @@ pub struct ApplicationService {
     // Couples authoritative AOI reads used for capability planning/task
     // creation with every mutation that can change the active AOI identity.
     aoi_policy_gate: Mutex<()>,
+    dem_settings_gate: Mutex<()>,
     gacos_submission_gate: Mutex<Option<Instant>>,
     gacos_result_links: Arc<gacos_result_worker::GacosResultLinkCache>,
     quicklook_cancellations: CancellationRegistry,
@@ -4241,7 +4283,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4258,6 +4300,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(
                 gacos_result_worker::GacosResultLinkCache::with_desktop_credentials(),
@@ -4567,7 +4610,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4584,6 +4627,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4623,7 +4667,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4640,6 +4684,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4757,7 +4802,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4774,6 +4819,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4812,7 +4858,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4829,6 +4875,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4867,7 +4914,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4884,6 +4931,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4922,7 +4970,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4939,6 +4987,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4977,7 +5026,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4994,6 +5043,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -5056,7 +5106,7 @@ impl ApplicationService {
             catalogue_before_publication,
             catalogue_after_publication,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -5073,6 +5123,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -5090,7 +5141,7 @@ impl ApplicationService {
         }
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         if runtime.is_some() {
             Ok(ServiceStatus::StoreReady)
@@ -5113,9 +5164,23 @@ impl ApplicationService {
             return Ok(ServiceReadiness::liveness_only());
         }
 
+        if let Some(read_store) = self
+            .runtime
+            .read()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .as_ref()
+            .map(ServiceRuntime::select_read_store)
+        {
+            let health = read_store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?
+                .health()?;
+            return Ok(ServiceReadiness::store_ready(&health));
+        }
+
         let mut runtime = self
             .runtime
-            .lock()
+            .write()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         self.ensure_running()?;
         if runtime.is_none() {
@@ -5193,10 +5258,12 @@ impl ApplicationService {
             let shared_store = Arc::new(Mutex::new(store));
             *runtime = Some(self.build_runtime(shared_store)?);
         }
-        let health = runtime
+        let read_store = runtime
             .as_ref()
             .expect("runtime initialized before health")
-            .store
+            .select_read_store();
+        drop(runtime);
+        let health = read_store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
             .health()?;
@@ -5253,11 +5320,12 @@ impl ApplicationService {
         &self,
         include_terminal: bool,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        let readiness = self.startup()?;
-        let store = self.store_handle()?;
-        let core = store
+        let store = self.read_store_handle()?;
+        let guard = store
             .lock()
-            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let readiness = ServiceReadiness::store_ready(&guard.health()?);
+        let core = guard
             .core_restore(include_terminal)
             .map_err(ApplicationServiceError::from)?;
         Ok(CoreServiceSnapshot::from_parts(readiness, core))
@@ -5268,11 +5336,11 @@ impl ApplicationService {
         &self,
         request: &StoreWorkbenchPageRequest,
     ) -> Result<ApplicationWorkbenchPage, ApplicationServiceError> {
-        let readiness = self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let guard = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let readiness = ServiceReadiness::store_ready(&guard.health()?);
         let core = guard
             .core_restore(false)
             .map_err(ApplicationServiceError::from)?;
@@ -5293,8 +5361,7 @@ impl ApplicationService {
         &self,
         request: &StoreBatchPageRequest,
     ) -> Result<StoreBatchPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5310,8 +5377,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskPageRequest,
     ) -> Result<StoreTaskPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5327,8 +5393,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskSourceBatchPageRequest,
     ) -> Result<StoreTaskSourceBatchPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5342,8 +5407,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskHistoryPageRequest,
     ) -> Result<StoreTaskHistoryPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5358,8 +5422,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskEventPageRequest,
     ) -> Result<StoreTaskEventPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5374,8 +5437,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskOutputDirectoryRequest,
     ) -> Result<StoreTaskOutputDirectory, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5649,11 +5711,16 @@ impl ApplicationService {
         settings: &DemTaskSettings,
     ) -> Result<DemTaskSettings, ApplicationServiceError> {
         validate_dem_task_settings(settings)?;
-        // Serialize publication with startup/shutdown. Startup holds this same
-        // lifecycle lock while loading the sidecar, so it cannot install stale limits.
+        // Serialize DEM settings writes against each other and with startup/shutdown.
+        // Startup/shutdown hold `self.runtime.write()`, while shared `.read()` here
+        // avoids blocking concurrent WAL reader queries if `store.lock()` is busy.
+        let _dem_gate = self
+            .dem_settings_gate
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let path = self.dem_task_settings_path()?;
         let parent = path
@@ -7782,7 +7849,7 @@ impl ApplicationService {
         };
         let mut runtime = self
             .runtime
-            .lock()
+            .write()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let mut session = self
             .cdse_session
@@ -13041,24 +13108,21 @@ impl ApplicationService {
                 TaskStateCommandKind::CancelTask | TaskStateCommandKind::CancelItems
             )
         {
-            if let Ok((Some(record), has_active_recovery_dep)) =
-                self.with_business_runtime(|runtime| {
-                    let store = runtime
-                        .store
-                        .lock()
-                        .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-                    let record = store.load_task_record(&request.task_id)?;
+            if let Ok(read_store) = self.read_store_handle() {
+                let loaded = read_store.lock().ok().and_then(|store| {
+                    let record = store.load_task_record(&request.task_id).ok().flatten();
                     let has_active_recovery_dep = store
                         .has_active_nisar_archived_recovery_dependent(&request.task_id)
                         .unwrap_or(true);
-                    Ok((record, has_active_recovery_dep))
-                })
-            {
-                cleanup_cancelled_task_temporary_workspaces(
-                    &record,
-                    &request.command,
-                    has_active_recovery_dep,
-                );
+                    record.map(|rec| (rec, has_active_recovery_dep))
+                });
+                if let Some((record, has_active_recovery_dep)) = loaded {
+                    cleanup_cancelled_task_temporary_workspaces(
+                        &record,
+                        &request.command,
+                        has_active_recovery_dep,
+                    );
+                }
             }
         }
         if outcome.is_ok() && retry_command {
@@ -13139,10 +13203,19 @@ impl ApplicationService {
         self.shutting_down.store(true, Ordering::SeqCst);
         let mut runtime = self
             .runtime
-            .lock()
+            .write()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-        runtime.take();
+        let taken = runtime.take();
         drop(runtime);
+        if let Some(mut rt) = taken {
+            if let Some(scheduler) = rt.scheduler.take() {
+                scheduler.shutdown();
+            }
+            // Drop WAL read-only connections before the writer so SQLite can
+            // cleanly checkpoint and unlink `-wal`/`-shm` sidecars on Windows.
+            rt.read_stores.clear();
+            drop(rt);
+        }
         self.logout_provider_sessions()
     }
 
@@ -13168,12 +13241,12 @@ impl ApplicationService {
         }
         let deadline = std::time::Instant::now() + timeout;
         let runtime_taken = loop {
-            match self.runtime.try_lock() {
+            match self.runtime.try_write() {
                 Ok(mut guard) => break Some(guard.take()),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                Err(TryLockError::Poisoned(poisoned)) => {
                     break Some(poisoned.into_inner().take());
                 }
-                Err(std::sync::TryLockError::WouldBlock) => {
+                Err(TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
                         if let Some(token) = &stop_token {
                             token.signal_fast_drop();
@@ -13201,6 +13274,7 @@ impl ApplicationService {
             if let Some(scheduler) = rt.scheduler.take() {
                 clean &= scheduler.shutdown_with_timeout(remaining);
             }
+            rt.read_stores.clear();
             drop(rt);
         }
         let cdse = self
@@ -13318,7 +13392,7 @@ impl ApplicationService {
         self.ensure_running()?;
         let runtime_observations = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
             .as_ref()
             .map(|runtime| runtime.capability_observations.clone())
@@ -13885,9 +13959,12 @@ impl ApplicationService {
         &self,
         store: SharedTaskStore,
     ) -> Result<ServiceRuntime, ApplicationServiceError> {
+        let read_stores = ServiceRuntime::open_read_stores(&store)?;
         let Some(factory) = self.business_factory.as_ref() else {
             return Ok(ServiceRuntime {
                 store,
+                read_stores,
+                read_cursor: std::sync::atomic::AtomicUsize::new(0),
                 dispatcher: None,
                 scheduler: None,
                 capability_observations: CapabilityRuntimeObservations::default(),
@@ -14067,6 +14144,8 @@ impl ApplicationService {
             .unwrap_or_else(|err| err.into_inner()) = Some(scheduler.stop_token());
         Ok(ServiceRuntime {
             store,
+            read_stores,
+            read_cursor: std::sync::atomic::AtomicUsize::new(0),
             dispatcher: Some(Arc::new(dispatcher)),
             scheduler: Some(scheduler),
             capability_observations,
@@ -14076,21 +14155,59 @@ impl ApplicationService {
     }
 
     fn store_handle(&self) -> Result<SharedTaskStore, ApplicationServiceError> {
+        self.ensure_running()?;
+        {
+            let runtime = self
+                .runtime
+                .read()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            if let Some(rt) = runtime.as_ref() {
+                return Ok(Arc::clone(&rt.store));
+            }
+        }
         self.startup()?;
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        self.ensure_running()?;
         runtime
             .as_ref()
             .map(|runtime| Arc::clone(&runtime.store))
             .ok_or(ApplicationServiceError::StoreNotReady)
     }
 
-    /// Run a bounded business operation while holding the runtime lifecycle
-    /// lock. Shutdown acquires the same lock before removing the scheduler and
-    /// Store lease, so a mutation either completes with its authoritative Store
-    /// projection or is rejected before it can obtain the Store writer.
+    /// Acquire a WAL read-only `TaskStore` handle (or fall back to the primary
+    /// handle when `:memory:` or verification-only) and release `self.runtime`
+    /// immediately so read queries never block on active writer mutations.
+    pub(crate) fn read_store_handle(&self) -> Result<SharedTaskStore, ApplicationServiceError> {
+        self.ensure_running()?;
+        {
+            let runtime = self
+                .runtime
+                .read()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            if let Some(rt) = runtime.as_ref() {
+                return Ok(rt.select_read_store());
+            }
+        }
+        self.startup()?;
+        let runtime = self
+            .runtime
+            .read()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        self.ensure_running()?;
+        runtime
+            .as_ref()
+            .map(ServiceRuntime::select_read_store)
+            .ok_or(ApplicationServiceError::StoreNotReady)
+    }
+
+    /// Run a bounded business operation while holding a shared read guard on the
+    /// runtime lifecycle `RwLock`. `shutdown` acquires an exclusive write guard
+    /// before removing the scheduler and Store lease, while concurrent reader
+    /// queries (`read_store_handle`) share the read lock without blocking on a
+    /// business mutation waiting for `runtime.store.lock()`.
     fn with_business_runtime<T>(
         &self,
         operation: impl FnOnce(&ServiceRuntime) -> Result<T, ApplicationServiceError>,
@@ -14100,10 +14217,17 @@ impl ApplicationService {
             return Err(ApplicationServiceError::BusinessRuntimeUnavailable);
         }
         self.apply_pending_network_policy();
-        self.startup()?;
+        let needs_startup = self
+            .runtime
+            .read()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .is_none();
+        if needs_startup {
+            self.startup()?;
+        }
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         self.ensure_running()?;
         let runtime = runtime
@@ -14301,6 +14425,27 @@ impl ApplicationService {
         })
     }
 
+    pub(crate) fn mutate_business_store_with_wake<T>(
+        &self,
+        operation: impl FnOnce(&mut TaskStore) -> Result<T, ApplicationServiceError>,
+    ) -> Result<T, ApplicationServiceError> {
+        self.with_business_runtime(|runtime| {
+            let out = {
+                let mut store = runtime
+                    .store
+                    .lock()
+                    .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                operation(&mut store)?
+            };
+            runtime
+                .scheduler
+                .as_ref()
+                .expect("business runtime guard established scheduler availability")
+                .wake();
+            Ok(out)
+        })
+    }
+
     fn mutate_business_store(
         &self,
         operation: impl FnOnce(&mut TaskStore) -> Result<(), ApplicationServiceError>,
@@ -14325,8 +14470,8 @@ impl ApplicationService {
     fn snapshot_from_runtime(
         runtime: &ServiceRuntime,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        let store = runtime
-            .store
+        let read_store = runtime.select_read_store();
+        let store = read_store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let readiness = ServiceReadiness::store_ready(&store.health()?);

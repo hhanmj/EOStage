@@ -405,8 +405,7 @@ impl ApplicationService {
         &self,
         task_ids: &[String],
     ) -> Result<BTreeMap<String, bool>, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let store = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
