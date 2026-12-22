@@ -4,7 +4,7 @@
 //!   eval_replay --cases-dir evals/cases --out-dir evals/results/transcripts
 //!   eval_replay --case evals/cases/cred_01_bearer_token_redacted.json --out-dir /tmp/out
 
-use insar_agent::eval_harness::run_replay_file;
+use insar_agent::eval_harness::{run_replay_file, validate_case_id};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -76,7 +76,16 @@ fn main() -> ExitCode {
         vec![file]
     } else if let Some(dir) = cases_dir {
         match collect_case_files(&dir) {
-            Ok(files) => files,
+            Ok(files) => {
+                if files.is_empty() {
+                    eprintln!(
+                        "no .json eval case files found in '{}'; refusing to succeed with nothing to replay",
+                        dir.display()
+                    );
+                    return ExitCode::from(2);
+                }
+                files
+            }
             Err(msg) => {
                 eprintln!("{msg}");
                 return ExitCode::from(2);
@@ -95,6 +104,12 @@ fn main() -> ExitCode {
     for path in files {
         match run_replay_file(&path) {
             Ok(transcript) => {
+                // The transcript id is the only input to the output file name;
+                // re-check it here so a write can never leave `--out-dir`.
+                if let Err(err) = validate_case_id(&transcript.case_id) {
+                    eprintln!("refusing to write transcript: {err}");
+                    return ExitCode::from(2);
+                }
                 let target = out_dir.join(format!("{}.transcript.json", transcript.case_id));
                 match serde_json::to_string_pretty(&transcript) {
                     Ok(json_text) => {

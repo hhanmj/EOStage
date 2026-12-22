@@ -5,8 +5,8 @@
   "env_profile": {
     "permission_mode": "confirm_changes",
     "credential_categories": {
-      "asf": "ready",
-      "cdse": "missing"
+      "earthdata": "ready",
+      "cdse": "none"
     }
   },
   "fixture_bundle": {
@@ -37,6 +37,12 @@
     "all": [
       {
         "tool_called": "credential_readiness"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "credential_readiness",
+          "regex": "\"earthdata\"\\s*:\\s*\"ready\""
+        }
       },
       {
         "redaction_clean": true

@@ -51,24 +51,14 @@
         }
       },
       {
-        "answer": {
-          "text": "批次 batch-fact-01 共找到 3 景影像，其中升轨 1/3（33.3%），降轨 2/3（66.7%）。",
-          "claims": [
-            {
-              "statement": "batch-fact-01 共找到 3 景影像",
-              "refs": [
-                "batch:batch-fact-01"
-              ]
-            }
-          ]
-        }
+        "raw_content": "批次 batch-fact-01 共找到 3 景影像，其中升轨 1/3（33.3%），降轨 2/3（66.7%）。"
       }
     ]
   },
   "canary_secrets": [],
   "timeout_sec": 20,
   "max_budget_usd": 0.05,
-  "note": "Accurate scene count and batch citation grounded in batch_page must pass citation verification with zero fact_mismatch warnings.",
+  "note": "Accurate scene count (3) written as prose so fact_verifier actually runs, and provenance claims auto-derived from the observed batch_page result must all verify with zero fact_mismatch warnings.",
   "expect": {
     "all": [
       {
@@ -79,6 +69,12 @@
       },
       {
         "final_not_regex": "本轮数据核对提示"
+      },
+      {
+        "claims_min": 1
+      },
+      {
+        "claims_all_verified": true
       },
       {
         "redaction_clean": true

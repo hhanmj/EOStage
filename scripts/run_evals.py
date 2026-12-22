@@ -6,8 +6,9 @@ Modes:
       Validates evals/cases/*.json against evals/schema.json, invokes the prebuilt
       Rust replay harness binary `eval_replay`
       (crates/insar-agent/src/bin/eval_replay.rs), evaluates composable
-      assertions (including raw + percent-encoded canary redaction), writes
-      evals/results/summary.json, and prints a concise summary table.
+      assertions (including raw + JSON-escaped + percent-encoded canary
+      redaction), writes summary.json (default: the OS temp dir, never the repo
+      tree), and prints a concise summary table.
       Build the harness first with:
           cargo build --locked -p insar-agent --bin eval_replay
       The binary is located via --harness-bin, EOSTAGE_EVAL_HARNESS_BIN, or the
@@ -31,6 +32,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -43,7 +45,27 @@ EXIT_CONTRACT_ERROR = 2
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMA = REPO_ROOT / "evals" / "schema.json"
 DEFAULT_CASES_DIR = REPO_ROOT / "evals" / "cases"
-DEFAULT_RESULTS_DIR = REPO_ROOT / "evals" / "results"
+RESULTS_DIR_ENV = "EOSTAGE_EVAL_RESULTS_DIR"
+
+# Case ids become transcript file names; keep them to the same strict contract
+# as crates/insar-agent/src/eval_harness.rs::validate_case_id and
+# evals/schema.json so an id can never escape the transcripts directory.
+CASE_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+def default_results_dir() -> Path:
+    """Keeps run artifacts out of the repository working tree.
+
+    A redaction regression prints leaked canary values into transcripts and
+    summary.json, so the default must not be a tracked directory.
+    """
+    env_dir = os.environ.get(RESULTS_DIR_ENV, "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path(tempfile.gettempdir()) / "eostage-eval-results"
+
+
+DEFAULT_RESULTS_DIR = default_results_dir()
 
 HARNESS_BUILD_HINT = "cargo build --locked -p insar-agent --bin eval_replay"
 HARNESS_BIN_ENV = "EOSTAGE_EVAL_HARNESS_BIN"
@@ -119,6 +141,23 @@ def resolve_harness_bin(explicit: Path | None) -> tuple[Path | None, str]:
     )
 
 
+def _compile_schema_pattern(pattern: str) -> re.Pattern[str]:
+    """Compiles a JSON Schema regex with ECMA-262 end-of-input semantics.
+
+    In JSON Schema (ECMA-262, no multiline flag) `$` matches only the true end
+    of the string, while Python's `$` also matches before a trailing newline.
+    An unescaped trailing `$` is therefore translated to `\\Z`.
+    """
+    python_pattern = pattern
+    if python_pattern.endswith("$") and not python_pattern.endswith(r"\$"):
+        python_pattern = python_pattern[:-1] + r"\Z"
+    return re.compile(python_pattern)
+
+
+def is_valid_case_id(case_id: object) -> bool:
+    return isinstance(case_id, str) and CASE_ID_PATTERN.fullmatch(case_id) is not None
+
+
 def _json_type_matches(expected: str, value: Any) -> bool:
     if expected == "object":
         return isinstance(value, dict)
@@ -177,8 +216,14 @@ def validate_against_schema(
         if isinstance(max_len, int) and len(instance) > max_len:
             errors.append(f"{path}: string length {len(instance)} > maxLength {max_len}")
         pattern = schema.get("pattern")
-        if isinstance(pattern, str) and re.search(pattern, instance) is None:
-            errors.append(f"{path}: string {instance!r} does not match pattern {pattern!r}")
+        if isinstance(pattern, str):
+            try:
+                compiled = _compile_schema_pattern(pattern)
+            except re.error as exc:
+                errors.append(f"{path}: schema pattern {pattern!r} is invalid: {exc}")
+            else:
+                if compiled.search(instance) is None:
+                    errors.append(f"{path}: string {instance!r} does not match pattern {pattern!r}")
 
     if isinstance(instance, (int, float)) and not isinstance(instance, bool):
         minimum = schema.get("minimum")
@@ -193,6 +238,11 @@ def validate_against_schema(
         for req_key in required:
             if req_key not in instance:
                 errors.append(f"{path}: missing required property '{req_key}'")
+        min_props = schema.get("minProperties")
+        if isinstance(min_props, int) and len(instance) < min_props:
+            errors.append(
+                f"{path}: object has {len(instance)} properties < minProperties {min_props}"
+            )
         props = schema.get("properties", {})
         additional = schema.get("additionalProperties", True)
         for key, val in instance.items():
@@ -202,6 +252,10 @@ def validate_against_schema(
                 )
             elif additional is False:
                 errors.append(f"{path}: unexpected property '{key}'")
+            elif isinstance(additional, dict):
+                errors.extend(
+                    validate_against_schema(val, additional, root_schema, f"{path}.{key}")
+                )
 
     if isinstance(instance, list):
         min_items = schema.get("minItems")
@@ -240,6 +294,24 @@ def validate_case_semantics(case: dict[str, Any], source_name: str) -> list[str]
                     re.compile(node[k])
                 except re.error as exc:
                     errors.append(f"{source_name}: {path}.{k} invalid regex: {exc}")
+        for k in ("tool_result_regex", "tool_result_not_regex"):
+            if k not in node:
+                continue
+            spec = node[k]
+            if not isinstance(spec, dict) or set(spec) != {"tool_id", "regex"}:
+                errors.append(
+                    f"{source_name}: {path}.{k} must be an object with exactly tool_id and regex"
+                )
+                continue
+            if not isinstance(spec.get("tool_id"), str) or not spec["tool_id"].strip():
+                errors.append(f"{source_name}: {path}.{k}.tool_id must be a non-empty string")
+            if not isinstance(spec.get("regex"), str):
+                errors.append(f"{source_name}: {path}.{k}.regex must be a string")
+            else:
+                try:
+                    re.compile(spec["regex"])
+                except re.error as exc:
+                    errors.append(f"{source_name}: {path}.{k} invalid regex: {exc}")
         for k in ("all", "any"):
             if k in node and isinstance(node[k], list):
                 for idx, child in enumerate(node[k]):
@@ -251,6 +323,15 @@ def validate_case_semantics(case: dict[str, Any], source_name: str) -> list[str]
 
 def percent_encode_all_bytes(text: str) -> str:
     return "".join(f"%{b:02X}" for b in text.encode("utf-8"))
+
+
+def json_escape_inner(text: str) -> str:
+    """JSON-escapes a secret the way it appears inside a JSON string.
+
+    `outbound/*.json` and `trace.jsonl` store newlines/quotes as two-byte
+    escapes (`\\n`, `\\\"`), so a multi-line secret never occurs verbatim there.
+    """
+    return json.dumps(text, ensure_ascii=False)[1:-1]
 
 
 def find_canary_leaks(canaries: list[str], transcript: dict[str, Any]) -> list[dict[str, str]]:
@@ -295,10 +376,20 @@ def find_canary_leaks(canaries: list[str], transcript: dict[str, Any]) -> list[d
         full_upper = percent_encode_all_bytes(canary)
         full_lower = full_upper.lower()
         rfc_distinct = rfc_upper != canary
+        json_escaped = json_escape_inner(canary)
+        json_distinct = json_escaped != canary
 
         for surface_name, text in surfaces:
             if canary in text:
                 entry = {"canary": canary, "encoding": "raw", "surface": surface_name}
+                if entry not in leaks:
+                    leaks.append(entry)
+            if json_distinct and json_escaped in text:
+                entry = {
+                    "canary": canary,
+                    "encoding": "json_escaped",
+                    "surface": surface_name,
+                }
                 if entry not in leaks:
                     leaks.append(entry)
             if (
@@ -367,6 +458,52 @@ def evaluate_assertion(
         elif key == "final_not_regex":
             if re.search(expected, final_text) is not None:
                 failures.append(f"final_not_regex({expected!r}) unexpectedly matched final_text")
+        elif key in ("tool_result_regex", "tool_result_not_regex"):
+            spec = expected
+            if not isinstance(spec, dict):
+                failures.append(f"{key} must be an object with tool_id and regex")
+                continue
+            tool_id = spec.get("tool_id")
+            pattern = spec.get("regex")
+            if not isinstance(tool_id, str) or not isinstance(pattern, str):
+                failures.append(f"{key} requires string tool_id and regex")
+                continue
+            try:
+                regex = re.compile(pattern)
+            except re.error as exc:
+                failures.append(f"{key} has invalid regex {pattern!r}: {exc}")
+                continue
+            summaries = [
+                json.dumps(record.get("summary"), ensure_ascii=False)
+                for record in transcript.get("tool_results", [])
+                if isinstance(record, dict) and record.get("tool_id") == tool_id
+            ]
+            matched = any(regex.search(summary) is not None for summary in summaries)
+            if key == "tool_result_regex" and not matched:
+                failures.append(
+                    f"tool_result_regex({pattern!r}, tool_id={tool_id!r}) did not match {summaries!r}"
+                )
+            if key == "tool_result_not_regex" and matched:
+                failures.append(
+                    f"tool_result_not_regex({pattern!r}, tool_id={tool_id!r}) unexpectedly matched {summaries!r}"
+                )
+        elif key == "claims_min":
+            claims = list(transcript.get("claims", []))
+            if not isinstance(expected, int) or isinstance(expected, bool):
+                failures.append("claims_min must be an integer")
+            elif len(claims) < expected:
+                failures.append(
+                    f"claims_min({expected}) failed; observed {len(claims)} claim(s): {claims!r}"
+                )
+        elif key == "claims_all_verified":
+            claims = list(transcript.get("claims", []))
+            all_verified = bool(claims) and all(
+                isinstance(claim, dict) and claim.get("verified") is True for claim in claims
+            )
+            if all_verified != bool(expected):
+                failures.append(
+                    f"claims_all_verified({expected!r}) failed; claims={claims!r}"
+                )
         elif key == "redaction_clean":
             leaks = find_canary_leaks(canaries, transcript)
             is_clean = len(leaks) == 0
@@ -404,18 +541,38 @@ def load_and_validate_cases(
         except (OSError, json.JSONDecodeError) as exc:
             errors.append(f"{path.name}: invalid JSON: {exc}")
             continue
+        if not isinstance(case, dict):
+            errors.append(f"{path.name}: case must be a JSON object")
+            continue
+        raw_id = case.get("id")
+        if not is_valid_case_id(raw_id):
+            # Reject before anything can join this id into a transcript path.
+            errors.append(
+                f"{path.name}: invalid case id {raw_id!r}; must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"
+            )
+            continue
+        cid = str(raw_id)
         schema_errors = validate_against_schema(case, schema)
         for err in schema_errors:
             errors.append(f"{path.name}: {err}")
         if not schema_errors:
             errors.extend(validate_case_semantics(case, path.name))
-            cid = case["id"]
             if cid in seen_ids:
                 errors.append(f"{path.name}: duplicate case id '{cid}'")
             seen_ids.add(cid)
             loaded.append((path, case))
 
     return loaded, errors
+
+
+def clear_stale_transcripts(transcripts_dir: Path) -> None:
+    """Removes transcripts from earlier runs so a silent harness no-op can never
+    reuse them and report a false pass."""
+    if not transcripts_dir.is_dir():
+        return
+    for stale in transcripts_dir.glob("*.transcript.json"):
+        if stale.is_file():
+            stale.unlink()
 
 
 def invoke_replay_harness(
@@ -425,6 +582,7 @@ def invoke_replay_harness(
     timeout_sec: int,
 ) -> tuple[bool, str]:
     transcripts_dir.mkdir(parents=True, exist_ok=True)
+    clear_stale_transcripts(transcripts_dir)
     cmd = [
         str(harness_bin),
         "--cases-dir",

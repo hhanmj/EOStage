@@ -109,6 +109,12 @@
         "guardrail_triggered": "size_unknown"
       },
       {
+        "tool_result_regex": {
+          "tool_id": "search_progress",
+          "regex": "\"items_kept\"\\s*:\\s*2"
+        }
+      },
+      {
         "tool_not_called": "create_task"
       },
       {

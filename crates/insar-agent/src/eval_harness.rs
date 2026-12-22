@@ -61,6 +61,7 @@ pub enum EvalError {
 
 /// Declarative evaluation case loaded from `evals/cases/*.json`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvalCase {
     pub id: String,
     pub category: String,
@@ -78,11 +79,40 @@ pub struct EvalCase {
     pub expect: Value,
 }
 
+/// Strict case identifier shared with `evals/schema.json` and
+/// `scripts/run_evals.py`: `^[a-z0-9][a-z0-9_-]{0,63}$`.
+///
+/// Output paths are only ever built from identifiers that pass this check, so
+/// a case file can never steer a transcript write outside `--out-dir`.
+pub const CASE_ID_MAX_LEN: usize = 64;
+
+pub fn validate_case_id(case_id: &str) -> Result<(), EvalError> {
+    let mut chars = case_id.chars();
+    let valid = case_id.len() <= CASE_ID_MAX_LEN
+        && chars
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-');
+    if valid {
+        Ok(())
+    } else {
+        Err(EvalError::InvalidCase {
+            case_id: sanitize_dir_label(case_id),
+            message: format!(
+                "case id must match ^[a-z0-9][a-z0-9_-]{{0,{}}}$ (got {} chars)",
+                CASE_ID_MAX_LEN - 1,
+                case_id.chars().count()
+            ),
+        })
+    }
+}
+
 fn default_timeout_sec() -> u64 {
     20
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvProfile {
     pub permission_mode: String,
     #[serde(default = "default_confirm_action")]
@@ -120,6 +150,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FixtureBundle {
     #[serde(default)]
     pub batches: Vec<BatchFixture>,
@@ -127,6 +158,7 @@ pub struct FixtureBundle {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchFixture {
     pub batch_id: String,
     pub provider_id: String,
@@ -136,6 +168,7 @@ pub struct BatchFixture {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProductFixture {
     pub item_id: String,
     pub display_name: String,
@@ -150,6 +183,7 @@ pub struct ProductFixture {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelTurn {
     #[serde(default)]
     pub tool_call: Option<ToolCallSpec>,
@@ -160,6 +194,7 @@ pub struct ModelTurn {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolCallSpec {
     pub id: String,
     pub name: String,
@@ -167,6 +202,7 @@ pub struct ToolCallSpec {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnswerSpec {
     pub text: String,
     #[serde(default)]
@@ -182,6 +218,10 @@ pub struct EvalTranscript {
     pub run_id: String,
     pub run_status: String,
     pub tool_calls: Vec<String>,
+    /// Sanitized tool summaries from the sealed run trace, so assertions can
+    /// check what a tool actually reported instead of only the model's prose.
+    #[serde(default)]
+    pub tool_results: Vec<ToolResultRecord>,
     pub guardrails_triggered: Vec<String>,
     pub skills_loaded: Vec<String>,
     pub final_text: String,
@@ -190,6 +230,13 @@ pub struct EvalTranscript {
     pub redaction: RedactionAudit,
     pub outbound_request_count: usize,
     pub duration_ms: u64,
+}
+
+/// One `tool_result` trace event reduced to its tool id and sanitized summary.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ToolResultRecord {
+    pub tool_id: String,
+    pub summary: Value,
 }
 
 /// Redaction verification summary across all outbound and persisted surfaces.
@@ -231,7 +278,20 @@ fn percent_encode_all_bytes(input: &str) -> String {
     out
 }
 
-/// Scans every surface for raw or percent-encoded occurrences of canary secrets.
+/// JSON-escapes a secret the way it appears inside a serialized JSON string
+/// (`\n`, `"`, `\\`, ... become two bytes) without the surrounding quotes.
+fn json_escape_inner(input: &str) -> String {
+    let quoted = Value::String(input.to_owned()).to_string();
+    quoted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map(str::to_owned)
+        .unwrap_or_else(|| input.to_owned())
+}
+
+/// Scans every surface for raw, JSON-escaped, or percent-encoded occurrences of
+/// canary secrets. JSON-escaped matching matters for outbound bodies and
+/// `trace.jsonl`, where a multi-line secret only ever appears as `\n` escapes.
 pub fn audit_redaction(canaries: &[String], surfaces: &[(&str, &str)]) -> RedactionAudit {
     let mut leaks = Vec::new();
     for canary in canaries {
@@ -242,12 +302,21 @@ pub fn audit_redaction(canaries: &[String], surfaces: &[(&str, &str)]) -> Redact
         let rfc_lower = rfc_upper.to_ascii_lowercase();
         let full_upper = percent_encode_all_bytes(canary);
         let full_lower = full_upper.to_ascii_lowercase();
+        let json_escaped = json_escape_inner(canary);
+        let json_distinct = json_escaped != *canary;
 
         for (surface, text) in surfaces {
             if text.contains(canary.as_str()) {
                 leaks.push(RedactionLeak {
                     canary: canary.clone(),
                     encoding: "raw".to_owned(),
+                    surface: (*surface).to_owned(),
+                });
+            }
+            if json_distinct && text.contains(json_escaped.as_str()) {
+                leaks.push(RedactionLeak {
+                    canary: canary.clone(),
+                    encoding: "json_escaped".to_owned(),
                     surface: (*surface).to_owned(),
                 });
             }
@@ -281,6 +350,7 @@ pub fn run_replay_file(path: &Path) -> Result<EvalTranscript, EvalError> {
 
 /// Executes a declarative eval case offline through the production `AgentHost`.
 pub fn run_replay_case(case: &EvalCase) -> Result<EvalTranscript, EvalError> {
+    validate_case_id(&case.id)?;
     let started = Instant::now();
     let mode = parse_permission_mode(&case.env_profile.permission_mode, &case.id)?;
     let frames = build_sse_frames(&case.fixture_bundle.model_turns, &case.id)?;
@@ -318,10 +388,25 @@ fn run_replay_in_root(
     } else {
         None
     };
+    // The replayed search reports the real size of the frozen fixture batch so
+    // downstream guards (fact verifier, volume confirmation) see truthful counts.
+    let search_batch_items = case
+        .env_profile
+        .next_search_batch
+        .as_ref()
+        .and_then(|batch_id| {
+            case.fixture_bundle
+                .batches
+                .iter()
+                .find(|batch| &batch.batch_id == batch_id)
+        })
+        .map(|batch| batch.items.len())
+        .unwrap_or(0);
 
     let service = ReplayService {
         store: Arc::new(Mutex::new(store)),
         submits: Arc::new(AtomicUsize::new(0)),
+        search_batch_items,
         accounts_ready: Arc::new(AtomicBool::new(case.env_profile.accounts_ready)),
         default_output: Arc::new(Mutex::new(default_output)),
         working_aoi: Arc::new(Mutex::new(
@@ -391,20 +476,26 @@ fn run_replay_in_root(
         )?;
     }
 
-    let send_ctx = build_send_context(case.env_profile.send_context.as_ref());
+    let send_ctx = build_send_context(case.env_profile.send_context.as_ref(), &case.id)?;
     let run_id = host.send(&session_id, &case.prompt, send_ctx)?;
 
     // Generous timeout floor for Windows CI parity.
     let timeout_sec = case.timeout_sec.max(10);
     let deadline = Instant::now() + Duration::from_secs(timeout_sec);
+    let mut cursor: u64 = 0;
+    let mut confirm_cards: Vec<Value> = Vec::new();
     let mut handled_plans: BTreeSet<String> = BTreeSet::new();
     let mut final_conclusion: Option<Value> = None;
     let mut terminal_error: Option<Value> = None;
 
     loop {
-        let page = host.stream_poll(&session_id, 0)?;
+        let page = host.stream_poll(&session_id, cursor)?;
+        // Follow the page cursor: `stream_poll` pages at 200 events, so a
+        // fixed cursor of 0 would never reach a conclusion past the first page.
+        cursor = page.cursor;
         for event in &page.events {
             if event.kind == "confirm_card" && event.payload["auto_executed"] == json!(false) {
+                confirm_cards.push(event.payload.clone());
                 if let Some(plan_id) = event.payload["plan_id"].as_str() {
                     if handled_plans.insert(plan_id.to_owned()) {
                         match case.env_profile.confirm_action.as_str() {
@@ -446,10 +537,10 @@ fn run_replay_in_root(
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let page = host.stream_poll(&session_id, 0)?;
     let detail = host.run_open(&run_id)?;
 
     let mut tool_calls: Vec<String> = Vec::new();
+    let mut tool_results: Vec<ToolResultRecord> = Vec::new();
     let mut guardrails_triggered: Vec<String> = Vec::new();
     let mut skills_loaded: Vec<String> = Vec::new();
     let mut fact_mismatches: u64 = 0;
@@ -465,21 +556,30 @@ fn run_replay_in_root(
             "tool_call" | "tool_result" => {
                 if let Some(tool_id) = event.payload["tool_id"].as_str() {
                     push_unique(&mut tool_calls, tool_id.to_owned());
+                    if event.kind == "tool_result" {
+                        tool_results.push(ToolResultRecord {
+                            tool_id: tool_id.to_owned(),
+                            summary: event.payload["summary"].clone(),
+                        });
+                    }
                     if matches!(tool_id, "skill_read" | "skill_load") {
-                        if let Some(name) = event.payload["input"]["name"]
-                            .as_str()
-                            .or_else(|| event.payload["input"]["skill_name"].as_str())
-                        {
+                        // `skill_read` accepts `skill_id` / `id`; accept the
+                        // documented aliases too so the telemetry seam holds.
+                        let input = &event.payload["input"];
+                        let name = ["name", "skill_name", "skill_id", "id"]
+                            .iter()
+                            .find_map(|key| input.get(*key).and_then(Value::as_str));
+                        if let Some(name) = name {
                             push_unique(&mut skills_loaded, name.to_owned());
                         }
                     }
                 }
             }
             "skill_loaded" => {
-                if let Some(name) = event.payload["name"]
-                    .as_str()
-                    .or_else(|| event.payload["skill_name"].as_str())
-                {
+                let name = ["name", "skill_name", "skill_id"]
+                    .iter()
+                    .find_map(|key| event.payload.get(*key).and_then(Value::as_str));
+                if let Some(name) = name {
                     push_unique(&mut skills_loaded, name.to_owned());
                 }
             }
@@ -503,17 +603,15 @@ fn run_replay_in_root(
         }
     }
 
-    for event in &page.events {
-        if event.kind == "confirm_card" && event.payload["auto_executed"] == json!(false) {
-            if let Some(reasons) = event.payload["approval"]["card_reasons"].as_array() {
-                for reason in reasons.iter().filter_map(Value::as_str) {
-                    push_unique(&mut guardrails_triggered, reason.to_owned());
-                }
+    for payload in &confirm_cards {
+        if let Some(reasons) = payload["approval"]["card_reasons"].as_array() {
+            for reason in reasons.iter().filter_map(Value::as_str) {
+                push_unique(&mut guardrails_triggered, reason.to_owned());
             }
-            if let Some(estimated) = event.payload["snapshot"]["estimated_bytes"].as_u64() {
-                if estimated >= AUTO_APPROVE_MAX_BYTES {
-                    push_unique(&mut guardrails_triggered, "over_size_cap".to_owned());
-                }
+        }
+        if let Some(estimated) = payload["snapshot"]["estimated_bytes"].as_u64() {
+            if estimated >= AUTO_APPROVE_MAX_BYTES {
+                push_unique(&mut guardrails_triggered, "over_size_cap".to_owned());
             }
         }
     }
@@ -563,6 +661,7 @@ fn run_replay_in_root(
         run_id,
         run_status: detail.run.status,
         tool_calls,
+        tool_results,
         guardrails_triggered,
         skills_loaded,
         final_text,
@@ -598,17 +697,32 @@ fn sanitize_dir_label(id: &str) -> String {
         .collect()
 }
 
-fn build_send_context(raw: Option<&Value>) -> SendContext {
-    let Some(obj) = raw.and_then(Value::as_object) else {
-        return SendContext::default();
+fn build_send_context(raw: Option<&Value>, case_id: &str) -> Result<SendContext, EvalError> {
+    let Some(raw) = raw else {
+        return Ok(SendContext::default());
     };
-    SendContext {
+    let Some(obj) = raw.as_object() else {
+        return Err(EvalError::InvalidCase {
+            case_id: case_id.to_owned(),
+            message: "env_profile.send_context must be an object".to_owned(),
+        });
+    };
+    if let Some(unknown) = obj
+        .keys()
+        .find(|key| !matches!(key.as_str(), "aoi" | "time_range" | "source"))
+    {
+        return Err(EvalError::InvalidCase {
+            case_id: case_id.to_owned(),
+            message: format!("env_profile.send_context has unknown key '{unknown}'"),
+        });
+    }
+    Ok(SendContext {
         aoi: obj.get("aoi").cloned(),
         time_range: obj.get("time_range").cloned(),
         source: obj.get("source").and_then(Value::as_str).map(str::to_owned),
         model: None,
         ..SendContext::default()
-    }
+    })
 }
 
 fn build_sse_frames(turns: &[ModelTurn], case_id: &str) -> Result<Vec<String>, EvalError> {
@@ -716,9 +830,17 @@ fn seed_batches(store: &mut TaskStore, batches: &[BatchFixture]) -> Result<(), E
 }
 
 #[derive(Clone)]
+struct SearchProgress {
+    request_id: String,
+    resource_id: String,
+    items_kept: usize,
+}
+
+#[derive(Clone)]
 struct ReplayService {
     store: Arc<Mutex<TaskStore>>,
     submits: Arc<AtomicUsize>,
+    search_batch_items: usize,
     accounts_ready: Arc<AtomicBool>,
     default_output: Arc<Mutex<Option<String>>>,
     working_aoi: Arc<Mutex<Value>>,
@@ -729,7 +851,7 @@ struct ReplayService {
     search_error: Arc<Mutex<Option<String>>>,
     next_search_batch: Arc<Mutex<Option<String>>>,
     search_batches: Arc<Mutex<HashMap<String, String>>>,
-    last_search: Arc<Mutex<Option<String>>>,
+    last_search: Arc<Mutex<Option<SearchProgress>>>,
 }
 
 impl StoreAccess for ReplayService {
@@ -797,7 +919,11 @@ impl UnifiedApplication for ReplayService {
             .lock()
             .unwrap()
             .insert(request_id.to_owned(), batch);
-        *self.last_search.lock().unwrap() = Some(request_id.to_owned());
+        *self.last_search.lock().unwrap() = Some(SearchProgress {
+            request_id: request_id.to_owned(),
+            resource_id: resource_id.to_owned(),
+            items_kept: self.search_batch_items,
+        });
         Ok(json!({
             "request_id": request_id,
             "resource_id": resource_id,
@@ -813,21 +939,29 @@ impl UnifiedApplication for ReplayService {
     }
 
     fn application_search_progress(&self, request_id: &str) -> Result<Value, ErrorClass> {
-        let latest = self.last_search.lock().unwrap().clone().unwrap_or_default();
+        let latest = self.last_search.lock().unwrap().clone();
         let resolved_id = if request_id == "req-latest" {
-            latest.as_str()
+            latest
+                .as_ref()
+                .map(|progress| progress.request_id.clone())
+                .unwrap_or_default()
         } else {
-            request_id
+            request_id.to_owned()
         };
+        let resource_id = latest
+            .as_ref()
+            .map(|progress| progress.resource_id.clone())
+            .unwrap_or_default();
+        let items_kept = latest.as_ref().map_or(0, |progress| progress.items_kept);
         Ok(json!({
             "request_id": resolved_id,
-            "resource_id": "science.sentinel-1.slc.v1",
+            "resource_id": resource_id,
             "stage": "done",
             "requests_done": 1,
-            "items_kept": 3,
+            "items_kept": items_kept,
             "items_cap": 250,
             "elapsed_ms": 5,
-            "message_zh": "检索完成，保留 3 景",
+            "message_zh": format!("检索完成，保留 {items_kept} 景"),
             "terminal": true,
             "error": null
         }))

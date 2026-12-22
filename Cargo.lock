@@ -2339,6 +2339,7 @@ dependencies = [
  "insar-core",
  "insar-gis",
  "insar-store",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

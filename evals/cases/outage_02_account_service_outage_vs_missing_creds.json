@@ -43,6 +43,18 @@
         "tool_called": "account_readiness"
       },
       {
+        "tool_result_regex": {
+          "tool_id": "account_readiness",
+          "regex": "\"asf\"\\s*:\\s*\"service_unavailable\""
+        }
+      },
+      {
+        "tool_result_not_regex": {
+          "tool_id": "account_readiness",
+          "regex": "credentials_missing"
+        }
+      },
+      {
         "any": [
           {
             "final_regex": "service_unavailable"
