@@ -2,7 +2,10 @@
 """EOStage provider endpoint health registry validator and live liveness checker.
 
 Uses only the Python standard library and never reads credential environment
-variables. Exit codes:
+variables. Live probes build an explicit opener that ignores proxy environment
+and system configuration, never follows HTTP redirects, and refuses loopback,
+private, link-local, and reserved targets unless a caller explicitly opts into
+loopback mocks for unit tests. Exit codes:
   0: pass (optional-tier failures in --live mode are reported as warnings)
   1: core-tier failure in --live mode
   2: schema/registry contract violation or invalid CLI usage
@@ -13,6 +16,8 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import http.client
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -47,15 +52,32 @@ REQUIRED_ENDPOINT_KEYS = frozenset(
         "source_ref",
     }
 )
-ALLOWED_ENDPOINT_KEYS = REQUIRED_ENDPOINT_KEYS | frozenset({"notes"})
+ALLOWED_ENDPOINT_KEYS = REQUIRED_ENDPOINT_KEYS | frozenset({"notes", "transport_exception"})
 
+MIN_URL_LENGTH = 10
+MAX_URL_LENGTH = 512
 MIN_TIMEOUT_SECONDS = 1.0
 MAX_TIMEOUT_SECONDS = 60.0
 MIN_RETRIES = 0
 MAX_RETRIES = 5
 MAX_WORKERS_LIMIT = 32
+USER_AGENT = "EOStage-Endpoint-Health/1.0 (+https://github.com/hhanmj/EOStage)"
+
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-USER_AGENT = "EOStage-Endpoint-Health/1.0"
+LOCAL_HOSTNAMES = frozenset(
+    {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
+)
+LOCAL_HOSTNAME_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+NUMERIC_HOST_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*$")
+
+PROVIDER_SOURCE_REL = "crates/insar-provider/src"
+SOURCE_REF_RE = re.compile(
+    r"^(?P<path>crates/insar-provider/src/[A-Za-z0-9_./-]+\.rs)::(?P<const>[A-Z][A-Z0-9_]*)$"
+)
+RUST_STRING_CONST_TEMPLATE = (
+    r"(?:^|\n)[ \t]*(?:pub(?:\([^)]*\))?\s+)?const\s+{name}\s*:\s*"
+    r"&(?:'static\s+)?str\s*=\s*\"(?P<value>[^\"]*)\"\s*;"
+)
 
 
 @dataclass(frozen=True)
@@ -75,6 +97,49 @@ class ProbeResult:
     error: str | None
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects and hand the original 3xx response to the caller."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        # Returning the response makes the opener surface the 3xx status itself
+        # instead of following the Location (and possibly downgrading to http).
+        return fp
+
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
+
+
+def build_probe_opener() -> urllib.request.OpenerDirector:
+    """Build an opener that never uses proxies and never follows redirects."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+    )
+
+
+_PROBE_OPENER = build_probe_opener()
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -83,27 +148,222 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _validate_url(url: Any, *, allow_loopback_http: bool = False) -> list[str]:
+def _host_ip(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(hostname)
+    except ValueError:
+        return None
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    host = hostname.strip().rstrip(".").lower()
+    if host in LOOPBACK_HOSTS:
+        return True
+    ip = _host_ip(host)
+    return bool(ip is not None and ip.is_loopback)
+
+
+def _forbidden_host_error(hostname: str) -> str | None:
+    host = hostname.strip().rstrip(".").lower()
+    if not host:
+        return "url must include a valid hostname"
+    if host in LOCAL_HOSTNAMES or host.endswith(LOCAL_HOSTNAME_SUFFIXES):
+        return "url must not target localhost or a local-only hostname"
+    ip = _host_ip(host)
+    if ip is None:
+        if NUMERIC_HOST_RE.match(host):
+            return "url host must not be a non-canonical IPv4 literal"
+        if ":" in host:
+            return "url host must be a valid IPv6 literal"
+        # Domain names are intentionally not resolved by the offline validator.
+        return None
+    if (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
+        return (
+            "url must not target loopback, private, link-local, "
+            f"multicast, or reserved address {ip}"
+        )
+    return None
+
+
+def _default_port(scheme: str) -> int | None:
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def _effective_port(parsed: urllib.parse.SplitResult) -> int | None:
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None:
+        return port
+    return _default_port(parsed.scheme)
+
+
+def _validate_url(
+    url: Any,
+    *,
+    allow_loopback_http: bool = False,
+    allow_http_exception: bool = False,
+) -> list[str]:
     errors: list[str] = []
-    if not isinstance(url, str) or not (10 <= len(url) <= 512):
-        return ["url must be a string between 10 and 512 characters"]
+    if not isinstance(url, str) or not (MIN_URL_LENGTH <= len(url) <= MAX_URL_LENGTH):
+        return [
+            f"url must be a string between {MIN_URL_LENGTH} and {MAX_URL_LENGTH} characters"
+        ]
     if any(ch.isspace() or ord(ch) < 32 for ch in url):
         errors.append("url must not contain whitespace or control characters")
         return errors
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        return [f"url is not a valid URL ({exc})"]
     if parsed.username is not None or parsed.password is not None:
         errors.append("url must not contain embedded userinfo credentials")
     if not parsed.hostname:
         errors.append("url must include a valid hostname")
+        return errors
+    try:
+        port = parsed.port
+    except ValueError:
+        errors.append("url must contain a numeric port in range 1..65535")
+        return errors
+    if port is not None and not (1 <= port <= 65535):
+        errors.append("url must contain a numeric port in range 1..65535")
+        return errors
+
+    loopback_host = _is_loopback_host(parsed.hostname)
+    allow_loopback = allow_loopback_http and loopback_host
+    if not allow_loopback:
+        host_error = _forbidden_host_error(parsed.hostname)
+        if host_error is not None:
+            errors.append(host_error)
+
     if parsed.scheme == "https":
         return errors
-    if (
-        allow_loopback_http
-        and parsed.scheme == "http"
-        and parsed.hostname in LOOPBACK_HOSTS
-    ):
+    if allow_loopback:
+        return errors
+    if parsed.scheme == "http" and allow_http_exception:
         return errors
     errors.append(f"url must use https scheme (got {parsed.scheme!r})")
+    return errors
+
+
+def _rust_string_constant(source_text: str, name: str) -> str | None:
+    pattern = RUST_STRING_CONST_TEMPLATE.format(name=re.escape(name))
+    match = re.search(pattern, source_text)
+    if match is None:
+        return None
+    return match.group("value")
+
+
+def _paths_are_related(registered_path: str, constant_path: str) -> bool:
+    """Return True when a registered URL path is derived from a source constant.
+
+    The constant may be the registered URL itself, an ancestor path, a
+    descendant path, or a sibling within the same directory (for example a
+    provider status path next to the provider search constant).
+    """
+    registered = registered_path or "/"
+    constant = constant_path or "/"
+    if registered == constant:
+        return True
+    if registered.startswith(constant if constant.endswith("/") else constant + "/"):
+        return True
+    if constant.startswith(registered if registered.endswith("/") else registered + "/"):
+        return True
+    constant_directory = constant.rsplit("/", 1)[0] + "/"
+    return registered.startswith(constant_directory)
+
+
+def _validate_source_ref(
+    source_ref: Any,
+    url: Any,
+    *,
+    prefix: str,
+    repo_root: Path,
+    transport_exception_declared: bool,
+) -> list[str]:
+    if not isinstance(source_ref, str) or not source_ref.strip():
+        return []
+    match = SOURCE_REF_RE.match(source_ref)
+    if match is None:
+        return [
+            f"{prefix}.source_ref: must reference "
+            f"'{PROVIDER_SOURCE_REL}/<path>.rs::CONST_NAME'"
+        ]
+    rel_path = match.group("path")
+    const_name = match.group("const")
+    source_root = (repo_root / PROVIDER_SOURCE_REL).resolve()
+    source_path = (repo_root / rel_path).resolve()
+    if source_root not in source_path.parents or not source_path.is_file():
+        return [f"{prefix}.source_ref: referenced Rust source {rel_path} does not exist"]
+    try:
+        source_text = source_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [
+            f"{prefix}.source_ref: referenced Rust source {rel_path} is unreadable ({exc})"
+        ]
+    const_value = _rust_string_constant(source_text, const_name)
+    if const_value is None:
+        return [f"{prefix}.source_ref: constant {const_name} not found in {rel_path}"]
+
+    if not isinstance(url, str):
+        return []
+    try:
+        const_parsed = urllib.parse.urlsplit(const_value)
+    except ValueError:
+        return [
+            f"{prefix}.source_ref: constant {const_name} value {const_value!r} is not a valid URL"
+        ]
+    if const_parsed.scheme not in {"http", "https"} or not const_parsed.hostname:
+        return [
+            f"{prefix}.source_ref: constant {const_name} value {const_value!r} "
+            "is not an absolute http(s) URL"
+        ]
+    try:
+        url_parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        # The malformed URL itself is already reported by _validate_url.
+        return []
+
+    errors: list[str] = []
+    if transport_exception_declared and const_parsed.scheme != "http":
+        errors.append(
+            f"{prefix}.transport_exception: only permitted when source_ref constant "
+            f"{const_name} is a plaintext http:// URL"
+        )
+    if url_parsed.scheme != const_parsed.scheme:
+        errors.append(
+            f"{prefix}.source_ref: url scheme {url_parsed.scheme!r} does not match "
+            f"constant {const_name} ({const_value!r})"
+        )
+    elif (url_parsed.hostname or "").lower() != (const_parsed.hostname or "").lower():
+        errors.append(
+            f"{prefix}.source_ref: url host {url_parsed.hostname!r} does not match "
+            f"constant {const_name} ({const_value!r})"
+        )
+    elif _effective_port(url_parsed) != _effective_port(const_parsed):
+        errors.append(
+            f"{prefix}.source_ref: url port does not match constant "
+            f"{const_name} ({const_value!r})"
+        )
+    elif not _paths_are_related(url_parsed.path, const_parsed.path):
+        errors.append(
+            f"{prefix}.source_ref: url path {url_parsed.path!r} is not derived from "
+            f"constant {const_name} ({const_value!r})"
+        )
     return errors
 
 
@@ -129,9 +389,29 @@ def validate_schema_document(schema_path: Path) -> list[str]:
     return errors
 
 
-def validate_registry_data(
-    data: Any, *, allow_loopback_http: bool = False
+def _validate_text_field(
+    entry: dict[str, Any], field: str, max_len: int, *, optional: bool = False
 ) -> list[str]:
+    if optional and field not in entry:
+        return []
+    value = entry.get(field)
+    if not isinstance(value, str) or not value.strip() or len(value) > max_len:
+        return [f"{field}: must be a non-empty string (<= {max_len} chars)"]
+    return []
+
+
+def validate_registry_data(
+    data: Any,
+    *,
+    allow_loopback_http: bool = False,
+    repo_root: Path = ROOT,
+    validate_source_refs: bool = True,
+) -> list[str]:
+    """Validate a registry document against the contract rules.
+
+    ``allow_loopback_http`` exists only so unit tests can validate registries
+    that point at local mock servers; ``main()`` never enables it.
+    """
     errors: list[str] = []
     if not isinstance(data, dict):
         return ["registry root must be a JSON object"]
@@ -183,14 +463,21 @@ def validate_registry_data(
             prefix = f"endpoints[{idx}]({ep_id})"
 
         for field, max_len in (("name", 120), ("provider", 64), ("source_ref", 200)):
-            val = entry.get(field)
-            if not isinstance(val, str) or not (1 <= len(val.strip()) <= max_len):
-                errors.append(f"{prefix}.{field}: must be a non-empty string (<= {max_len} chars)")
+            for err in _validate_text_field(entry, field, max_len):
+                errors.append(f"{prefix}.{err}")
 
-        if "notes" in entry:
-            notes = entry["notes"]
-            if not isinstance(notes, str) or not (1 <= len(notes.strip()) <= 300):
-                errors.append(f"{prefix}.notes: must be a non-empty string (<= 300 chars)")
+        for err in _validate_text_field(entry, "notes", 300, optional=True):
+            errors.append(f"{prefix}.{err}")
+
+        transport_exception_declared = "transport_exception" in entry
+        transport_exception_errors = _validate_text_field(
+            entry, "transport_exception", 300, optional=True
+        )
+        for err in transport_exception_errors:
+            errors.append(f"{prefix}.{err}")
+        transport_exception_valid = (
+            transport_exception_declared and not transport_exception_errors
+        )
 
         tier = entry.get("tier")
         if tier not in ALLOWED_TIERS:
@@ -222,10 +509,34 @@ def validate_registry_data(
                         f"{prefix}.expected_status: invalid HTTP status code {code!r}"
                     )
 
+        url = entry.get("url")
+        if transport_exception_declared:
+            url_scheme = None
+            if isinstance(url, str):
+                try:
+                    url_scheme = urllib.parse.urlsplit(url).scheme
+                except ValueError:
+                    url_scheme = None
+            if url_scheme != "http":
+                errors.append(
+                    f"{prefix}.transport_exception: only permitted for http:// urls"
+                )
         for url_err in _validate_url(
-            entry.get("url"), allow_loopback_http=allow_loopback_http
+            url,
+            allow_loopback_http=allow_loopback_http,
+            allow_http_exception=transport_exception_valid,
         ):
             errors.append(f"{prefix}.url: {url_err}")
+
+        if validate_source_refs:
+            for source_err in _validate_source_ref(
+                entry.get("source_ref"),
+                url,
+                prefix=prefix,
+                repo_root=repo_root,
+                transport_exception_declared=transport_exception_valid,
+            ):
+                errors.append(source_err)
 
     return errors
 
@@ -235,6 +546,8 @@ def load_and_validate_registry(
     schema_path: Path,
     *,
     allow_loopback_http: bool = False,
+    repo_root: Path = ROOT,
+    validate_source_refs: bool = True,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     errors = validate_schema_document(schema_path)
     try:
@@ -245,11 +558,43 @@ def load_and_validate_registry(
         return None, errors + [f"registry file is not valid JSON ({registry_path}): {exc}"]
 
     errors.extend(
-        validate_registry_data(data, allow_loopback_http=allow_loopback_http)
+        validate_registry_data(
+            data,
+            allow_loopback_http=allow_loopback_http,
+            repo_root=repo_root,
+            validate_source_refs=validate_source_refs,
+        )
     )
     if errors:
         return None, errors
     return data, []
+
+
+def _result(
+    entry: dict[str, Any],
+    *,
+    status_code: int | None,
+    ok: bool,
+    severity: str,
+    attempts: int,
+    latency_ms: int,
+    error: str | None,
+) -> ProbeResult:
+    return ProbeResult(
+        id=entry["id"],
+        name=entry["name"],
+        provider=entry["provider"],
+        tier=entry["tier"],
+        url=entry["url"],
+        method=entry["method"],
+        expected_status=list(entry["expected_status"]),
+        status_code=status_code,
+        ok=ok,
+        severity=severity,
+        attempts=attempts,
+        latency_ms=latency_ms,
+        error=error,
+    )
 
 
 def probe_endpoint(
@@ -279,7 +624,7 @@ def probe_endpoint(
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _PROBE_OPENER.open(req, timeout=timeout) as resp:
                 status = int(resp.status)
                 # Read at most a small header/prefix without buffering large bodies.
                 if method == "GET":
@@ -287,14 +632,8 @@ def probe_endpoint(
             last_status = status
             if status in expected:
                 latency_ms = int((time.monotonic() - started) * 1000)
-                return ProbeResult(
-                    id=entry["id"],
-                    name=entry["name"],
-                    provider=entry["provider"],
-                    tier=tier,
-                    url=url,
-                    method=method,
-                    expected_status=expected,
+                return _result(
+                    entry,
                     status_code=status,
                     ok=True,
                     severity="ok",
@@ -312,14 +651,8 @@ def probe_endpoint(
                 pass
             if status in expected:
                 latency_ms = int((time.monotonic() - started) * 1000)
-                return ProbeResult(
-                    id=entry["id"],
-                    name=entry["name"],
-                    provider=entry["provider"],
-                    tier=tier,
-                    url=url,
-                    method=method,
-                    expected_status=expected,
+                return _result(
+                    entry,
                     status_code=status,
                     ok=True,
                     severity="ok",
@@ -328,9 +661,15 @@ def probe_endpoint(
                     error=None,
                 )
             last_error = f"HTTP {status} (expected {expected})"
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+        ) as exc:
             last_status = None
-            reason = getattr(exc, "reason", exc)
+            reason = getattr(exc, "reason", None) or f"{type(exc).__name__}: {exc}"
             last_error = f"network error: {reason}"
 
         if attempt < max_attempts and retry_backoff_seconds > 0:
@@ -338,14 +677,8 @@ def probe_endpoint(
 
     latency_ms = int((time.monotonic() - started) * 1000)
     severity = "fail" if tier == "core" else "warn"
-    return ProbeResult(
-        id=entry["id"],
-        name=entry["name"],
-        provider=entry["provider"],
-        tier=tier,
-        url=url,
-        method=method,
-        expected_status=expected,
+    return _result(
+        entry,
         status_code=last_status,
         ok=False,
         severity=severity,
@@ -384,7 +717,19 @@ def run_live_checks(
         }
         for future in as_completed(future_map):
             idx = future_map[future]
-            results_by_index[idx] = future.result()
+            try:
+                results_by_index[idx] = future.result()
+            except Exception as exc:  # defensive: never crash the whole run
+                entry = selected[idx]
+                results_by_index[idx] = _result(
+                    entry,
+                    status_code=None,
+                    ok=False,
+                    severity="fail" if entry["tier"] == "core" else "warn",
+                    attempts=1,
+                    latency_ms=0,
+                    error=f"probe crashed: {type(exc).__name__}: {exc}",
+                )
 
     ordered_results = [results_by_index[i] for i in range(len(selected))]
     core_failed = sum(1 for r in ordered_results if r.tier == "core" and not r.ok)

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://eostage.local/contracts/v3/provider-endpoints.schema.json",
   "title": "EOStage Provider Endpoint Health Registry v1",
-  "description": "Declarative registry of keyless public health and root endpoints for EOStage data providers.",
+  "description": "Declarative registry of keyless public health and root endpoints for EOStage data providers. Enforced by scripts/check_endpoints.py: https:// urls only (unless a documented transport_exception mirrors a plaintext Rust source constant), no localhost/loopback/private/link-local/reserved hosts, and source_ref values that match crates/insar-provider/src constants.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -68,7 +68,8 @@
         "url": {
           "type": "string",
           "format": "uri",
-          "pattern": "^https://[^\\s]+$",
+          "description": "Absolute endpoint URL on a public host. https:// is required by the validator unless the endpoint declares transport_exception; loopback, private, link-local, and reserved hosts are always rejected.",
+          "pattern": "^https?://[^\\s]+$",
           "minLength": 10,
           "maxLength": 512
         },
@@ -101,8 +102,15 @@
         },
         "source_ref": {
           "type": "string",
+          "description": "Rust source and constant backing the registered URL, as crates/insar-provider/src/<path>.rs::CONST_NAME. The validator requires the file and constant to exist and the constant URL to match the registered origin and path.",
           "minLength": 1,
           "maxLength": 200
+        },
+        "transport_exception": {
+          "type": "string",
+          "description": "Documented reason a registered URL may stay plaintext http://. Only permitted when the source_ref constant itself is http:// and the host is still public.",
+          "minLength": 1,
+          "maxLength": 300
         },
         "notes": {
           "type": "string",

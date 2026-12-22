@@ -181,7 +181,7 @@
       "name": "GACOS Root",
       "provider": "gacos",
       "tier": "optional",
-      "url": "https://www.gacos.net/",
+      "url": "http://www.gacos.net/",
       "method": "GET",
       "expected_status": [
         200,
@@ -191,8 +191,9 @@
       ],
       "timeout_seconds": 20,
       "auth": "none",
+      "transport_exception": "Mirrors the plaintext http:// GACOS_WEB_ROOT constant registered by the GACOS delivery source; plaintext probes are not followed to an unverified scheme.",
       "source_ref": "crates/insar-provider/src/gacos_delivery.rs::GACOS_WEB_ROOT",
-      "notes": "HTTPS root reachability probe for Generic Atmospheric Correction Online Service."
+      "notes": "Plaintext root reachability probe for Generic Atmospheric Correction Online Service; redirects are never followed, so 301/302 is a healthy origin response."
     },
     {
       "id": "geoboundaries_api",
