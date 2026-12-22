@@ -940,10 +940,15 @@ pub enum ModelProxy<'a> {
     Manual(&'a str),
 }
 
+pub const DEFAULT_TTFB_TIMEOUT: Duration = Duration::from_secs(180);
+pub const DEFAULT_SEMANTIC_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Secrets are borrowed only for one request; never retained, serialized or placed in ModelError.
 #[derive(Clone)]
 pub struct ModelClient {
     client: Client,
+    ttfb_timeout: Duration,
+    semantic_idle_timeout: Duration,
 }
 
 impl ModelClient {
@@ -970,7 +975,29 @@ impl ModelClient {
         let client = builder
             .build()
             .map_err(|_| ModelError::new(ErrorKind::Unknown, None))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            ttfb_timeout: timeout.min(DEFAULT_TTFB_TIMEOUT),
+            semantic_idle_timeout: timeout.min(DEFAULT_SEMANTIC_IDLE_TIMEOUT),
+        })
+    }
+
+    /// Override the dual SSE semantic watchdog timers (time-to-first-semantic-byte
+    /// before any semantic delta/marker arrives, and semantic-idle timeout between
+    /// real semantic deltas).
+    pub fn with_stream_watchdogs(
+        mut self,
+        ttfb_timeout: Duration,
+        semantic_idle_timeout: Duration,
+    ) -> Self {
+        self.ttfb_timeout = ttfb_timeout;
+        self.semantic_idle_timeout = semantic_idle_timeout;
+        self
+    }
+
+    /// Returns the configured `(ttfb_timeout, semantic_idle_timeout)` watchdog pair.
+    pub fn stream_watchdogs(&self) -> (Duration, Duration) {
+        (self.ttfb_timeout, self.semantic_idle_timeout)
     }
 
     fn authenticated(
@@ -1137,6 +1164,12 @@ impl ModelClient {
                     return Ok(completion);
                 }
                 Err(err) => {
+                    if matches!(
+                        err.network_cause.as_deref(),
+                        Some("ttfb_timeout" | "semantic_idle_timeout")
+                    ) {
+                        return Err(err);
+                    }
                     let Some(delay) =
                         pre_stream_transient_retry_delay(scheme, emitted_any, err.kind, attempt)
                     else {
@@ -1206,6 +1239,19 @@ impl ModelClient {
         );
         tokio::select! {
             () = cancel.cancelled() => Err(ModelError::new(ErrorKind::Cancelled, None)),
+            () = tokio::time::sleep(self.ttfb_timeout) => {
+                let mut err = ModelError::new(ErrorKind::Transient, None).with_diagnostic(
+                    Some("request_connect"),
+                    Some("ttfb_timeout"),
+                    None,
+                    Some(&format!(
+                        "等待上游模型首包响应超过 {} 秒未返回",
+                        self.ttfb_timeout.as_secs()
+                    )),
+                );
+                err.transport_timeout = true;
+                Err(err)
+            }
             response = request.send() => response.map_err(|error| map_transport_error(error, "request_connect")),
         }
     }
@@ -1221,10 +1267,49 @@ impl ModelClient {
         let mut decoder = StreamDecoder::for_route(route).with_step(step);
         let mut stream = response.bytes_stream();
         let mut incomplete = Vec::new();
-        while let Some(chunk) = tokio::select! {
-            () = cancel.cancelled() => return Err(ModelError::new(ErrorKind::Cancelled, None)),
-            chunk = stream.next() => chunk,
-        } {
+        let mut saw_semantic = false;
+        let mut last_semantic_at = tokio::time::Instant::now();
+        loop {
+            let active_timeout = if saw_semantic {
+                self.semantic_idle_timeout
+            } else {
+                self.ttfb_timeout
+            };
+            let deadline = last_semantic_at + active_timeout;
+            let next_chunk = tokio::select! {
+                () = cancel.cancelled() => return Err(ModelError::new(ErrorKind::Cancelled, None)),
+                () = tokio::time::sleep_until(deadline) => {
+                    let (cause, detail) = if saw_semantic {
+                        (
+                            "semantic_idle_timeout",
+                            format!(
+                                "流式响应超过 {} 秒未收到有效语义输出（仅心跳或空帧不会重置超时）",
+                                self.semantic_idle_timeout.as_secs()
+                            ),
+                        )
+                    } else {
+                        (
+                            "ttfb_timeout",
+                            format!(
+                                "等待上游模型首条有效语义输出超过 {} 秒",
+                                self.ttfb_timeout.as_secs()
+                            ),
+                        )
+                    };
+                    let mut err = ModelError::new(ErrorKind::Transient, None).with_diagnostic(
+                        Some("stream_read"),
+                        Some(cause),
+                        None,
+                        Some(&detail),
+                    );
+                    err.transport_timeout = true;
+                    return Err(err);
+                }
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             let chunk = chunk.map_err(|error| map_transport_error(error, "stream_read"))?;
             if chunk.len().saturating_add(incomplete.len()) > MAX_RESPONSE_BYTES {
                 return Err(ModelError::new(ErrorKind::Capability, None));
@@ -1239,7 +1324,12 @@ impl ModelClient {
                 let text = std::str::from_utf8(&incomplete[..valid])
                     .map_err(|_| ModelError::new(ErrorKind::Capability, None))?
                     .to_owned();
+                let prev_progress = decoder.semantic_progress_count();
                 decoder.feed(&text, cancel, emit)?;
+                if decoder.semantic_progress_count() > prev_progress {
+                    saw_semantic = true;
+                    last_semantic_at = tokio::time::Instant::now();
+                }
                 incomplete.drain(..valid);
             }
         }

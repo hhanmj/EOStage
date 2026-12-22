@@ -11,8 +11,68 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+thread_local! {
+    static GEODATA_CANCEL_SCOPE: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct CancelScopeGuard {
+    prev: Option<Arc<AtomicBool>>,
+}
+
+impl CancelScopeGuard {
+    fn push(flag: Option<Arc<AtomicBool>>) -> Self {
+        let prev = GEODATA_CANCEL_SCOPE.with(|slot| slot.replace(flag));
+        Self { prev }
+    }
+}
+
+impl Drop for CancelScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        GEODATA_CANCEL_SCOPE.with(|slot| {
+            let _ = slot.replace(prev);
+        });
+    }
+}
+
+pub(crate) fn with_geodata_cancel_scope<R>(
+    flag: Option<Arc<AtomicBool>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _guard = CancelScopeGuard::push(flag);
+    f()
+}
+
+pub(crate) fn is_geodata_cancelled(explicit: Option<&AtomicBool>) -> bool {
+    if explicit.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+        return true;
+    }
+    GEODATA_CANCEL_SCOPE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(AtomicOrdering::Acquire))
+    })
+}
+
+fn sleep_cancellable(total: Duration, context_tag: &str) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        if is_geodata_cancelled(None) {
+            return Err(format!("{context_tag}: CANCELLED"));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let slice = (deadline - now).min(Duration::from_millis(50));
+        std::thread::sleep(slice);
+    }
+}
 
 #[path = "geo_vector_agent.rs"]
 pub(crate) mod geo_vector_agent;
@@ -11981,12 +12041,13 @@ pub(crate) fn read_json_response_bounded(
         .map_err(|e| format!("{context_tag}: JSON_PARSE_FAILED ({e})"))
 }
 
-fn stream_resp_into_open_file(
+fn stream_resp_into_open_file_with_cancel(
     resp: &mut reqwest::blocking::Response,
     file: &mut fs::File,
     expected_len: Option<u64>,
     max_bytes: u64,
     context_tag: &str,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<u64, String> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let started_at = std::time::Instant::now();
@@ -11994,6 +12055,9 @@ fn stream_resp_into_open_file(
     let mut buf = [0u8; 65536];
     let mut written: u64 = 0;
     loop {
+        if is_geodata_cancelled(cancel_flag) {
+            return Err(format!("{context_tag}: CANCELLED"));
+        }
         if started_at.elapsed() > max_elapsed {
             return Err(format!("{context_tag}: STREAM_TOTAL_TIMEOUT"));
         }
@@ -12030,11 +12094,24 @@ fn stream_resp_into_open_file(
 }
 
 pub(crate) fn stream_http_to_verified_open_file(
-    mut resp: reqwest::blocking::Response,
+    resp: reqwest::blocking::Response,
     staging_path: &Path,
     max_bytes: u64,
     context_tag: &str,
 ) -> Result<(fs::File, u64), String> {
+    stream_http_to_verified_open_file_with_cancel(resp, staging_path, max_bytes, context_tag, None)
+}
+
+pub(crate) fn stream_http_to_verified_open_file_with_cancel(
+    mut resp: reqwest::blocking::Response,
+    staging_path: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(fs::File, u64), String> {
+    if is_geodata_cancelled(cancel_flag) {
+        return Err(format!("{context_tag}: CANCELLED"));
+    }
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("{context_tag}: HTTP {status}"));
@@ -12080,7 +12157,14 @@ pub(crate) fn stream_http_to_verified_open_file(
             .map_err(|e| format!("{context_tag}: 创建暂存文件失败 ({e})"))?
     };
 
-    match stream_resp_into_open_file(&mut resp, &mut file, expected_len, max_bytes, context_tag) {
+    match stream_resp_into_open_file_with_cancel(
+        &mut resp,
+        &mut file,
+        expected_len,
+        max_bytes,
+        context_tag,
+        cancel_flag,
+    ) {
         Ok(written) => Ok((file, written)),
         Err(err) => {
             drop(file);
@@ -12271,12 +12355,13 @@ fn stream_http_to_file_verified(
         let _ = fs::remove_file(&tmp_path_cleanup);
     };
 
-    let written = match stream_resp_into_open_file(
+    let written = match stream_resp_into_open_file_with_cancel(
         &mut resp,
         &mut file,
         expected_len,
         max_bytes,
         context_tag,
+        None,
     ) {
         Ok(w) => w,
         Err(err) => {
@@ -17358,6 +17443,9 @@ fn execute_ssrf_guarded_request_with_headers(
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .unwrap_or_default();
     for _hop in 0..10 {
+        if is_geodata_cancelled(None) {
+            return Err(format!("{context_tag}: CANCELLED"));
+        }
         let parsed = reqwest::Url::parse(&current_url).map_err(|e| {
             let safe_url = redact_tile_url_secrets(&current_url);
             let safe_err = redact_tile_url_secrets(&e.to_string());
@@ -18349,6 +18437,16 @@ pub fn execute_open_geodata_query(
     req: &OpenGeodataQueryRequest,
 ) -> Result<Value, String> {
     execute_open_geodata_query_with_progress(app_data_dir, req, &|_| {})
+}
+
+pub fn execute_open_geodata_query_with_cancel(
+    app_data_dir: &Path,
+    req: &OpenGeodataQueryRequest,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<Value, String> {
+    with_geodata_cancel_scope(cancel_flag, || {
+        execute_open_geodata_query_with_progress(app_data_dir, req, &|_| {})
+    })
 }
 
 pub fn execute_open_geodata_query_with_progress(
@@ -23080,7 +23178,7 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                 }
                 if attempt < 3 {
-                    std::thread::sleep(Duration::from_millis(1000 * (attempt as u64 + 1)));
+                    sleep_cancellable(Duration::from_millis(1000 * (attempt as u64 + 1)), "MPC_STAC")?;
                 }
             }
             let stac_resp: Value = stac_resp_opt.ok_or(last_stac_err)?;
@@ -24525,7 +24623,7 @@ pub fn execute_open_geodata_query_with_progress(
             let mut body_opt: Option<Value> = None;
             for attempt in 0..3 {
                 if attempt > 0 {
-                    std::thread::sleep(Duration::from_millis(450 * attempt as u64));
+                    sleep_cancellable(Duration::from_millis(450 * attempt as u64), "USGS_EQ")?;
                 }
                 match client.get(&url).send() {
                     Ok(resp) if resp.status().is_success() => {
@@ -25240,7 +25338,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 Err(e) => last_dl_err = e,
                             }
                             if attempt < 2 {
-                                std::thread::sleep(Duration::from_millis(600));
+                                sleep_cancellable(Duration::from_millis(600), "LICSAR_GEOTIFF")?;
                             }
                         }
                         let Some((mut raw_file, _)) = raw_open_opt else {
@@ -26027,6 +26125,9 @@ pub fn execute_open_geodata_query_with_progress(
                     downloaded_bytes = existing;
                     downloaded_file = Some(candidate_zip.to_string_lossy().to_string());
                 } else {
+                    if is_geodata_cancelled(None) {
+                        return Err("CDSE_POD_DOWNLOAD: CANCELLED".to_owned());
+                    }
                     let (cdse_user, cdse_pass) = resolve_cdse_credentials(CDSE_AUTH_ERR)?;
                     let token_resp = client
                         .post("https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token")
@@ -26052,6 +26153,9 @@ pub fn execute_open_geodata_query_with_progress(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| CDSE_AUTH_ERR.to_owned())?;
+                    if is_geodata_cancelled(None) {
+                        return Err("CDSE_POD_DOWNLOAD: CANCELLED".to_owned());
+                    }
 
                     let dl_resp = execute_ssrf_guarded_get(
                         app_data_dir,
@@ -27930,7 +28034,7 @@ pub fn execute_open_geodata_query_with_progress(
                             continue;
                         }
                         Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 2 => {
-                            std::thread::sleep(Duration::from_secs(35));
+                            sleep_cancellable(Duration::from_secs(35), "BHOONIDHI_SEARCH")?;
                             continue;
                         }
                         Ok(r) if r.status().is_success() => {
@@ -28175,7 +28279,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 continue;
                             }
                             Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 3 => {
-                                std::thread::sleep(Duration::from_secs(35));
+                                sleep_cancellable(Duration::from_secs(35), "BHOONIDHI_SBAND")?;
                                 continue;
                             }
                             Ok(resp) if resp.status().is_success() => {
@@ -50623,5 +50727,37 @@ mod raster_probe_source_tests {
 
         let _ = service.shutdown();
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn geodata_cancel_scope_and_sleep_cancellable_abort_promptly() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel_flag);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            trigger.store(true, AtomicOrdering::Release);
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = with_geodata_cancel_scope(Some(Arc::clone(&cancel_flag)), || {
+            assert!(!is_geodata_cancelled(None));
+            let res = sleep_cancellable(Duration::from_secs(5), "TEST_CANCEL_SLEEP");
+            assert!(is_geodata_cancelled(None));
+            res
+        });
+        let _ = handle.join();
+
+        assert!(
+            matches!(outcome, Err(ref e) if e.contains("CANCELLED")),
+            "expected CANCELLED error, got {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "sleep_cancellable must exit promptly once cancel_flag is raised"
+        );
+        assert!(
+            !is_geodata_cancelled(None),
+            "cancel scope guard must restore slot"
+        );
     }
 }

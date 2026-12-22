@@ -17,11 +17,73 @@ import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import type { AgentStepDetailMode } from "@/lib/performanceAndUsagePrefs";
 import { EO_MONOCHROME_ICON_CLASS } from "./agentToolSemantics";
 
+export interface TurnWorkClockParams {
+  startedAtMs: number;
+  nowMs: number;
+  pausedAccumMs?: number;
+  pauseStartedAtMs?: number | null;
+  frozenAtMs?: number | null;
+}
+
+/**
+ * 计算排除挂起等待期（确认/问答）与取消冻结时刻后的外层有效工作时长（毫秒）。
+ */
+export function computeEffectiveWorkElapsedMs({
+  startedAtMs,
+  nowMs,
+  pausedAccumMs = 0,
+  pauseStartedAtMs = null,
+  frozenAtMs = null,
+}: TurnWorkClockParams): number {
+  if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) return 0;
+  const effectiveNow =
+    typeof frozenAtMs === "number" && Number.isFinite(frozenAtMs) && frozenAtMs > 0
+      ? frozenAtMs
+      : typeof pauseStartedAtMs === "number" &&
+          Number.isFinite(pauseStartedAtMs) &&
+          pauseStartedAtMs > 0
+        ? pauseStartedAtMs
+        : nowMs;
+  const safePaused = Number.isFinite(pausedAccumMs) ? Math.max(0, pausedAccumMs) : 0;
+  return Math.max(0, effectiveNow - startedAtMs - safePaused);
+}
+
+/**
+ * 数学不变量：内层思考展示时长严格不大于外层已工作时长（displayedThinkingMs <= displayedWorkMs）。
+ */
+export function clampThinkingDurationMs(
+  rawThinkingMs: number,
+  maxDurationMs?: number | null
+): number {
+  const safeRaw = Number.isFinite(rawThinkingMs) ? Math.max(0, rawThinkingMs) : 0;
+  if (
+    typeof maxDurationMs === "number" &&
+    Number.isFinite(maxDurationMs) &&
+    maxDurationMs >= 0
+  ) {
+    return Math.min(safeRaw, maxDurationMs);
+  }
+  return safeRaw;
+}
+
+export interface OuterWorkClockRef {
+  startedAtMs: number;
+  pausedAccumMs?: number;
+  pauseStartedAtMs?: number | null;
+  frozenAtMs?: number | null;
+}
+
 export interface AgentThinkingCardProps {
   status: "thinking" | "done" | "idle";
   thinkingText?: string | null;
   startedAtMs?: number | null;
   durationMs?: number | null;
+  /** 外层轮次是否处于活跃读秒态；为 false 时强制停止内层跳秒并收敛为静态态 */
+  outerActive?: boolean;
+  /** 外层已工作时长上界（毫秒）；传入后严格保证 displayedThinkingMs <= maxDurationMs */
+  maxDurationMs?: number | null;
+  /** 与外层共享的时钟参数，用于在活跃读秒期间逐帧保证 displayedThinkingMs <= displayedWorkMs */
+  outerWorkClock?: OuterWorkClockRef | null;
   /** 当模型未返回推理正文但有真实耗时时，是否渲染紧凑的顶部用时标题（无空展开箭头） */
   showElapsedWithoutText?: boolean;
   /** 是否嵌入在轮次统一「工作中 / 已工作」时间线内部（每个思考块可独立展开/收起，完成后按步骤设置自动收起） */
@@ -134,6 +196,9 @@ export function AgentThinkingCard({
   thinkingText,
   startedAtMs,
   durationMs,
+  outerActive,
+  maxDurationMs,
+  outerWorkClock,
   showElapsedWithoutText = false,
   embeddedInTurn = false,
   stepDetailMode = "concise",
@@ -144,16 +209,18 @@ export function AgentThinkingCard({
 }: AgentThinkingCardProps) {
   const { t } = useI18n();
   const trimmedText = typeof thinkingText === "string" ? thinkingText.trim() : "";
-  const isThinking = status === "thinking";
+  const effectiveStatus: AgentThinkingCardProps["status"] =
+    status === "thinking" && outerActive === false ? "done" : status;
+  const isThinking = effectiveStatus === "thinking";
 
   const mountStartRef = useRef<number>(Date.now());
   const wavePhaseBaseRef = useRef<number>(computeWavePhaseBaseSec());
-  const prevStatusRef = useRef<AgentThinkingCardProps["status"]>(status);
+  const prevThinkingRef = useRef<boolean>(isThinking);
   const userPinnedRef = useRef<boolean>(false);
 
   const [expanded, setExpanded] = useState<boolean>(() => {
     if (defaultExpanded !== undefined) return defaultExpanded;
-    if (status === "thinking") return true;
+    if (isThinking) return true;
     return embeddedInTurn && stepDetailMode === "detailed";
   });
   const onExpandedChangeRef = useRef(onExpandedChange);
@@ -168,16 +235,58 @@ export function AgentThinkingCard({
       ? startedAtMs
       : mountStartRef.current;
 
-  const [liveElapsedMs, setLiveElapsedMs] = useState<number>(() => {
+  const computeCapAt = (nowMs: number): number | null => {
+    let cap: number | null =
+      typeof maxDurationMs === "number" && Number.isFinite(maxDurationMs) && maxDurationMs >= 0
+        ? maxDurationMs
+        : null;
+    if (outerWorkClock && outerWorkClock.startedAtMs > 0) {
+      const outerElapsed = computeEffectiveWorkElapsedMs({
+        startedAtMs: outerWorkClock.startedAtMs,
+        nowMs,
+        pausedAccumMs: outerWorkClock.pausedAccumMs,
+        pauseStartedAtMs: outerWorkClock.pauseStartedAtMs,
+        frozenAtMs: outerWorkClock.frozenAtMs,
+      });
+      if (isThinking) {
+        cap =
+          typeof maxDurationMs === "number" && Number.isFinite(maxDurationMs) && maxDurationMs >= 0
+            ? Math.max(outerElapsed, maxDurationMs)
+            : outerElapsed;
+      } else {
+        cap = cap === null ? outerElapsed : Math.min(cap, outerElapsed);
+      }
+    }
+    return cap;
+  };
+
+  const computeNowRawThinkingMs = (nowMs: number): number => {
     if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0) {
       return durationMs;
     }
-    return Math.max(0, Date.now() - effectiveStartMs);
+    const effectiveNow =
+      outerWorkClock?.frozenAtMs && outerWorkClock.frozenAtMs > 0
+        ? outerWorkClock.frozenAtMs
+        : outerWorkClock?.pauseStartedAtMs && outerWorkClock.pauseStartedAtMs > 0
+          ? outerWorkClock.pauseStartedAtMs
+          : nowMs;
+    const pausedDeduct =
+      outerWorkClock &&
+      outerWorkClock.startedAtMs > 0 &&
+      effectiveStartMs <= outerWorkClock.startedAtMs
+        ? outerWorkClock.pausedAccumMs ?? 0
+        : 0;
+    return Math.max(0, effectiveNow - effectiveStartMs - pausedDeduct);
+  };
+
+  const [liveElapsedMs, setLiveElapsedMs] = useState<number>(() => {
+    const now = Date.now();
+    return clampThinkingDurationMs(computeNowRawThinkingMs(now), computeCapAt(now));
   });
 
   const [frozenElapsedMs, setFrozenElapsedMs] = useState<number | null>(() => {
     if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0) {
-      return durationMs;
+      return clampThinkingDurationMs(durationMs, computeCapAt(Date.now()));
     }
     return null;
   });
@@ -185,10 +294,10 @@ export function AgentThinkingCard({
   const reducedMotion = prefersReducedMotion();
 
   useEffect(() => {
-    const prev = prevStatusRef.current;
-    prevStatusRef.current = status;
+    const prev = prevThinkingRef.current;
+    prevThinkingRef.current = isThinking;
 
-    if (status === "thinking" && prev !== "thinking") {
+    if (isThinking && !prev) {
       mountStartRef.current =
         typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0
           ? startedAtMs
@@ -196,17 +305,20 @@ export function AgentThinkingCard({
       if (!userPinnedRef.current && defaultExpanded === undefined) {
         setExpanded(true);
       }
-    } else if (prev === "thinking" && status !== "thinking") {
-      const elapsed =
+    } else if (prev && !isThinking) {
+      const now = Date.now();
+      const raw =
         typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
           ? durationMs
-          : Math.max(100, Date.now() - effectiveStartMs);
-      setFrozenElapsedMs(elapsed);
+          : computeNowRawThinkingMs(now);
+      const clamped = clampThinkingDurationMs(raw, computeCapAt(now));
+      setFrozenElapsedMs(clamped);
+      setLiveElapsedMs(clamped);
       if (!userPinnedRef.current && defaultExpanded === undefined) {
         setExpanded(embeddedInTurn && stepDetailMode === "detailed");
       }
     }
-  }, [defaultExpanded, durationMs, effectiveStartMs, embeddedInTurn, startedAtMs, status, stepDetailMode]);
+  }, [defaultExpanded, durationMs, effectiveStartMs, embeddedInTurn, isThinking, maxDurationMs, outerWorkClock, startedAtMs, stepDetailMode]);
 
   useEffect(() => {
     if (embeddedInTurn && !isThinking && !userPinnedRef.current && defaultExpanded === undefined) {
@@ -216,22 +328,17 @@ export function AgentThinkingCard({
 
   useEffect(() => {
     if (!isThinking) return;
-    const currentElapsed =
-      typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
-        ? durationMs
-        : Math.max(0, Date.now() - effectiveStartMs);
+    const now0 = Date.now();
+    const currentElapsed = clampThinkingDurationMs(computeNowRawThinkingMs(now0), computeCapAt(now0));
     const tickIntervalMs = reducedMotion || currentElapsed >= 60_000 ? 500 : 100;
     const updateTick = () => {
-      if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0) {
-        setLiveElapsedMs(durationMs);
-      } else {
-        setLiveElapsedMs(Math.max(0, Date.now() - effectiveStartMs));
-      }
+      const now = Date.now();
+      setLiveElapsedMs(clampThinkingDurationMs(computeNowRawThinkingMs(now), computeCapAt(now)));
     };
     updateTick();
     const id = setInterval(updateTick, tickIntervalMs);
     return () => clearInterval(id);
-  }, [durationMs, effectiveStartMs, isThinking, reducedMotion, liveElapsedMs >= 60_000]);
+  }, [durationMs, effectiveStartMs, isThinking, maxDurationMs, outerWorkClock, reducedMotion, liveElapsedMs >= 60_000]);
 
   const latestLinePreview = useMemo(
     () => (isThinking && !expanded ? extractLatestReasoningLine(trimmedText) : null),
@@ -245,12 +352,13 @@ export function AgentThinkingCard({
     return null;
   }
 
-  const resolvedMs =
+  const rawResolvedMs =
     typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
       ? durationMs
       : isThinking
         ? liveElapsedMs
         : frozenElapsedMs ?? liveElapsedMs;
+  const resolvedMs = clampThinkingDurationMs(rawResolvedMs, computeCapAt(Date.now()));
 
   const formattedDuration = formatThinkingElapsed(resolvedMs, t, isThinking);
 
@@ -267,7 +375,8 @@ export function AgentThinkingCard({
     return (
       <div
         data-testid="agent-thinking-card"
-        data-thinking-status={status}
+        data-thinking-status={effectiveStatus}
+        data-thinking-ms={Math.round(resolvedMs)}
         data-expanded="false"
         data-reduced-motion={reducedMotion ? "true" : "false"}
         className={cn("inline-flex items-center gap-1.5 text-xs text-sp-text-muted w-fit select-none", className)}
@@ -289,7 +398,8 @@ export function AgentThinkingCard({
     return (
       <div
         data-testid="agent-thinking-card"
-        data-thinking-status={status}
+        data-thinking-status={effectiveStatus}
+        data-thinking-ms={Math.round(resolvedMs)}
         data-expanded={expanded ? "true" : "false"}
         data-reduced-motion={reducedMotion ? "true" : "false"}
         className={cn("flex flex-col gap-1 px-1.5 py-0.5 text-xs w-full select-text", className)}
@@ -345,7 +455,8 @@ export function AgentThinkingCard({
   return (
     <div
       data-testid="agent-thinking-card"
-      data-thinking-status={status}
+      data-thinking-status={effectiveStatus}
+      data-thinking-ms={Math.round(resolvedMs)}
       data-expanded={expanded ? "true" : "false"}
       data-reduced-motion={reducedMotion ? "true" : "false"}
       className={cn("flex flex-col gap-1 w-full", className)}
@@ -435,6 +546,16 @@ export function AgentThinkingCard({
 export interface UnifiedTurnProcessHeaderProps {
   turnKey: string;
   isActive: boolean;
+  /** 等待用户确认/问答挂起态：暂停活跃读秒，不将等待发呆计入工作时长 */
+  isPaused?: boolean;
+  /** 用户已点击停止：前端立即进入冻结/取消中态，计时器立刻静止 */
+  isCancelling?: boolean;
+  /** 累计挂起毫秒数（用于扣除等待发呆时长） */
+  pausedAccumMs?: number;
+  /** 当前挂起起点时间戳（毫秒） */
+  pauseStartedAtMs?: number | null;
+  /** 点击停止时的冻结时间戳（毫秒） */
+  frozenAtMs?: number | null;
   isExpanded: boolean;
   onToggle: () => void;
   onStop?: () => void;
@@ -447,13 +568,19 @@ export interface UnifiedTurnProcessHeaderProps {
 }
 
 /**
- * 轮次级统一的「思考中 / 已思考」总收纳开关：
- * - 执行中：单色 Brain 图标 + 柔和逐字波浪「思考中 · X.X 秒」+ 正在执行的工具简述，右侧提供紧凑「停止」按钮；
- * - 完成后：将思考与全部工具执行步骤一并收纳为单行「已思考 X.X 秒 · N 个步骤」，点击一键展开平铺时间线。
+ * 轮次级统一的「工作中 / 已工作」总收纳开关：
+ * - 执行中：单色 Brain 图标 + 柔和逐字波浪「工作中 · X.X 秒」+ 正在执行的工具简述；
+ * - 挂起等待确认/问答或点击停止后：立刻静止读秒，不再将发呆等待计入已工作时长；
+ * - 完成后：将思考与全部工具执行步骤一并收纳为单行「已工作 X.X 秒 · N 个步骤」，点击一键展开平铺时间线。
  */
 export function UnifiedTurnProcessHeader({
   turnKey,
   isActive,
+  isPaused = false,
+  isCancelling = false,
+  pausedAccumMs = 0,
+  pauseStartedAtMs = null,
+  frozenAtMs = null,
   isExpanded,
   onToggle,
   onStop: _onStop,
@@ -468,30 +595,50 @@ export function UnifiedTurnProcessHeader({
   const mountStartRef = useRef<number>(Date.now());
   const wavePhaseBaseRef = useRef<number>(computeWavePhaseBaseSec());
   const reducedMotion = prefersReducedMotion();
+  const effectiveActive = isActive && !isPaused && !isCancelling;
 
   const effectiveStartMs =
     typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0
       ? startedAtMs
       : mountStartRef.current;
 
+  const computeElapsedNow = () =>
+    computeEffectiveWorkElapsedMs({
+      startedAtMs: effectiveStartMs,
+      nowMs: Date.now(),
+      pausedAccumMs,
+      pauseStartedAtMs,
+      frozenAtMs,
+    });
+
   const [liveElapsedMs, setLiveElapsedMs] = useState<number>(() => {
-    if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0) {
+    if (!effectiveActive && typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0) {
       return durationMs;
     }
-    return Math.max(0, Date.now() - effectiveStartMs);
+    return computeElapsedNow();
   });
   const [livePeak, setLivePeak] = useState<{ startMs: number; peakMs: number }>(() => ({
     startMs: effectiveStartMs,
-    peakMs: isActive ? Math.max(0, Date.now() - effectiveStartMs) : 0,
+    peakMs: effectiveActive ? computeElapsedNow() : 0,
   }));
 
   const isMultiMinute = liveElapsedMs >= 60_000;
 
   useEffect(() => {
-    if (!isActive) return;
+    if (!effectiveActive) {
+      if ((isPaused && pauseStartedAtMs != null) || (isCancelling && frozenAtMs != null)) {
+        const frozen = computeElapsedNow();
+        setLiveElapsedMs(frozen);
+        setLivePeak((prev) => ({
+          startMs: effectiveStartMs,
+          peakMs: prev.startMs === effectiveStartMs ? Math.max(prev.peakMs, frozen) : frozen,
+        }));
+      }
+      return;
+    }
     const tickIntervalMs = reducedMotion || isMultiMinute ? 500 : 100;
     const updateTick = () => {
-      const next = Math.max(0, Date.now() - effectiveStartMs);
+      const next = computeElapsedNow();
       setLiveElapsedMs(next);
       setLivePeak((prev) => ({
         startMs: effectiveStartMs,
@@ -501,35 +648,43 @@ export function UnifiedTurnProcessHeader({
     updateTick();
     const id = setInterval(updateTick, tickIntervalMs);
     return () => clearInterval(id);
-  }, [effectiveStartMs, isActive, isMultiMinute, reducedMotion]);
+  }, [effectiveStartMs, effectiveActive, frozenAtMs, isCancelling, isMultiMinute, isPaused, pauseStartedAtMs, pausedAccumMs, reducedMotion]);
 
   const peakForRunMs = livePeak.startMs === effectiveStartMs ? livePeak.peakMs : 0;
-  const resolvedMs = isActive
+  const resolvedMs = effectiveActive
     ? Math.max(liveElapsedMs, peakForRunMs)
-    : typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
-      ? Math.max(durationMs, peakForRunMs)
-      : peakForRunMs > 0
-        ? peakForRunMs
-        : liveElapsedMs > 0
-          ? liveElapsedMs
-          : 0;
+    : isPaused || isCancelling
+      ? Math.max(
+          liveElapsedMs,
+          peakForRunMs,
+          typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+            ? durationMs
+            : 0
+        )
+      : typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+        ? Math.max(durationMs, peakForRunMs)
+        : peakForRunMs > 0
+          ? peakForRunMs
+          : liveElapsedMs > 0
+            ? liveElapsedMs
+            : 0;
 
-  const formattedDuration = isActive
+  const formattedDuration = effectiveActive
     ? formatThinkingElapsed(resolvedMs, t, true)
     : resolvedMs > 0
       ? formatThinkingElapsed(resolvedMs, t, false)
       : null;
 
-  const liveFullLabel = isActive
+  const liveFullLabel = effectiveActive
     ? t("agent.thinking.workingLiveDuration", {
         duration: formattedDuration ?? formatThinkingElapsed(0, t, true),
       })
     : "";
-  const dotSepIdx = isActive ? liveFullLabel.indexOf(" · ") : -1;
+  const dotSepIdx = effectiveActive ? liveFullLabel.indexOf(" · ") : -1;
   const waveHead = dotSepIdx > 0 ? liveFullLabel.slice(0, dotSepIdx) : null;
   const timerTail = dotSepIdx > 0 ? liveFullLabel.slice(dotSepIdx) : liveFullLabel;
 
-  const settledLabel = !isActive
+  const settledLabel = !effectiveActive
     ? toolStepCount > 0
       ? formattedDuration
         ? t("agent.thinking.workedDurationWithSteps", {
@@ -548,7 +703,10 @@ export function UnifiedTurnProcessHeader({
         type="button"
         data-testid="agent-turn-process-toggle"
         data-turn-key={turnKey}
-        data-turn-active={isActive ? "true" : "false"}
+        data-turn-active={effectiveActive ? "true" : "false"}
+        data-turn-paused={isPaused ? "true" : "false"}
+        data-turn-cancelling={isCancelling ? "true" : "false"}
+        data-work-ms={Math.round(resolvedMs)}
         aria-expanded={isExpanded}
         onClick={onToggle}
         className="cds-btn-squish inline-flex items-center gap-1.5 h-7 px-2 -ml-2 rounded-md text-xs text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp cursor-pointer max-w-full w-fit min-w-0 select-none"
@@ -563,7 +721,7 @@ export function UnifiedTurnProcessHeader({
         <Brain
           className={cn("h-3.5 w-3.5 shrink-0 stroke-[1.6]", EO_MONOCHROME_ICON_CLASS)}
         />
-        {isActive && (
+        {effectiveActive && (
           <span
             data-testid="turn-process-quiet-dots"
             data-glyph-mode="wave"
@@ -576,7 +734,7 @@ export function UnifiedTurnProcessHeader({
           </span>
         )}
         <span className="font-medium tabular-nums shrink-0">
-          {isActive ? (
+          {effectiveActive ? (
             waveHead ? (
               <>
                 {Array.from(waveHead).map((ch, idx) => (
@@ -606,11 +764,11 @@ export function UnifiedTurnProcessHeader({
             renderWidthLockedTimerText(settledLabel)
           )}
         </span>
-        {isActive && runningToolHint ? (
+        {effectiveActive && runningToolHint ? (
           <span className="truncate text-sp-text-muted">
             {t("agent.thinking.liveRunningTool", { tool: runningToolHint })}
           </span>
-        ) : isActive && !isExpanded && liveSummaryPreview ? (
+        ) : effectiveActive && !isExpanded && liveSummaryPreview ? (
           <span className="truncate text-sp-text-muted">{liveSummaryPreview}</span>
         ) : null}
       </button>

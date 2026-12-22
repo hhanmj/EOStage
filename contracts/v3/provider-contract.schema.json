@@ -7239,7 +7239,9 @@
       "enum": [
         "running",
         "done",
-        "failed"
+        "failed",
+        "cancelled",
+        "interrupted"
       ]
     },
     "AgentToolRoundPayload": {
