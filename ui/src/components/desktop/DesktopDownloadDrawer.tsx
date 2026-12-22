@@ -332,10 +332,15 @@ export function shouldReconcilePendingPreparation(
  * Reconciles active `preparing` placeholder cards against `tasks` with 1-to-1
  * task claiming so a single newly arrived task can never clear multiple
  * concurrent preparation cards targeting the same `(outputRoot, dataset)`.
+ *
+ * Idempotent across repeated calls with unchanged `tasks`: every newly claimed
+ * task ID is merged into surviving `preparing` cards' `baselineTaskIds`, and
+ * optional `externallyClaimedTaskIds` are excluded from claiming.
  */
 export function reconcilePendingPreparations(
   preparations: readonly DesktopPendingDownloadPreparation[],
   tasks: readonly ApplicationTask[],
+  externallyClaimedTaskIds?: ReadonlySet<string>,
 ): DesktopPendingDownloadPreparation[] {
   if (preparations.length === 0 || tasks.length === 0) {
     return preparations as DesktopPendingDownloadPreparation[];
@@ -345,7 +350,8 @@ export function reconcilePendingPreparations(
     return preparations as DesktopPendingDownloadPreparation[];
   }
 
-  const claimedTaskIds = new Set<string>();
+  const claimedTaskIds = new Set<string>(externallyClaimedTaskIds ?? []);
+  const newlyClaimedTaskIds: string[] = [];
   const reconciledPrepIds = new Set<string>();
 
   for (const prep of preparingItems) {
@@ -354,6 +360,7 @@ export function reconcilePendingPreparations(
     const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
     if (matchedTaskId) {
       claimedTaskIds.add(matchedTaskId);
+      newlyClaimedTaskIds.push(matchedTaskId);
       reconciledPrepIds.add(prep.id);
     }
   }
@@ -373,6 +380,7 @@ export function reconcilePendingPreparations(
     const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
     if (matchedTaskId) {
       claimedTaskIds.add(matchedTaskId);
+      newlyClaimedTaskIds.push(matchedTaskId);
       reconciledPrepIds.add(prep.id);
     }
   }
@@ -380,7 +388,23 @@ export function reconcilePendingPreparations(
   if (reconciledPrepIds.size === 0) {
     return preparations as DesktopPendingDownloadPreparation[];
   }
-  return preparations.filter((item) => !reconciledPrepIds.has(item.id));
+
+  return preparations
+    .filter((item) => !reconciledPrepIds.has(item.id))
+    .map((item) => {
+      if (item.status !== "preparing" || newlyClaimedTaskIds.length === 0) {
+        return item;
+      }
+      const existingBaseline = Array.isArray(item.baselineTaskIds) ? item.baselineTaskIds : [];
+      const additions = newlyClaimedTaskIds.filter((id) => !existingBaseline.includes(id));
+      if (additions.length === 0) {
+        return item;
+      }
+      return {
+        ...item,
+        baselineTaskIds: [...existingBaseline, ...additions],
+      };
+    });
 }
 
 /**

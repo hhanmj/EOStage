@@ -2873,6 +2873,48 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [batchCreating, setBatchCreating] = useState<boolean>(false);
   const [taskOutcomeNotice, setTaskOutcomeNotice] = useState<TaskOutcomeNotice | null>(null);
   const [pendingDownloadPreparations, setPendingDownloadPreparations] = useState<DesktopPendingDownloadPreparation[]>([]);
+  const claimedPreparationTaskIdsRef = React.useRef<Set<string>>(new Set());
+  const recordClaimedPreparationTaskId = useCallback((taskId: string | null | undefined) => {
+    const normalized = typeof taskId === "string" ? taskId.trim() : "";
+    if (!normalized) return;
+    const claimed = claimedPreparationTaskIdsRef.current;
+    claimed.add(normalized);
+    if (claimed.size > 200) {
+      const oldest = claimed.values().next().value;
+      if (oldest !== undefined) claimed.delete(oldest);
+    }
+  }, []);
+  const removePendingPreparation = useCallback(
+    (prepId: string, claimedTaskId?: string | null) => {
+      const explicitClaimed = typeof claimedTaskId === "string" ? claimedTaskId.trim() : "";
+      if (explicitClaimed) {
+        recordClaimedPreparationTaskId(explicitClaimed);
+      }
+      setPendingDownloadPreparations((prev) => {
+        const target = prev.find((item) => item.id === prepId);
+        const derivedClaimed =
+          explicitClaimed ||
+          (typeof target?.createdTaskId === "string" ? target.createdTaskId.trim() : "");
+        if (derivedClaimed) {
+          recordClaimedPreparationTaskId(derivedClaimed);
+        }
+        const remaining = prev.filter((item) => item.id !== prepId);
+        if (!derivedClaimed || remaining.length === 0) {
+          return remaining;
+        }
+        return remaining.map((item) => {
+          if (item.status !== "preparing") return item;
+          const existing = Array.isArray(item.baselineTaskIds) ? item.baselineTaskIds : [];
+          if (existing.includes(derivedClaimed)) return item;
+          return {
+            ...item,
+            baselineTaskIds: [...existing, derivedClaimed],
+          };
+        });
+      });
+    },
+    [recordClaimedPreparationTaskId],
+  );
   const latestC1TasksRef = React.useRef<readonly ApplicationTask[]>(c1Tasks);
   latestC1TasksRef.current = c1Tasks;
   const snapshotBaselineTaskIds = useCallback(
@@ -2881,8 +2923,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
   const hasPreparingDownloadCards = pendingDownloadPreparations.some((item) => item.status === "preparing");
   useEffect(() => {
+    if (pendingDownloadPreparations.length === 0) {
+      claimedPreparationTaskIdsRef.current.clear();
+      return;
+    }
     if (!hasPreparingDownloadCards || c1Tasks.length === 0) return;
-    setPendingDownloadPreparations((prev) => reconcilePendingPreparations(prev, c1Tasks));
+    setPendingDownloadPreparations((prev) =>
+      reconcilePendingPreparations(prev, c1Tasks, claimedPreparationTaskIdsRef.current),
+    );
   }, [c1Tasks, hasPreparingDownloadCards, pendingDownloadPreparations]);
   const batchPageInFlightRef = React.useRef<boolean>(false);
   const rowRefreshGenerationRef = React.useRef(0);
@@ -8707,7 +8755,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       finishOpticalObserver();
       if (prepId) {
-        setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+        removePendingPreparation(prepId, taskRef.task_id);
       }
       void taskOverviewSource.refreshNow().catch((refreshErr) => {
         console.warn("Refresh task overview after clearing preparation error:", refreshErr);
@@ -15104,7 +15152,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   try {
                     const taskRef = await createApplicationAsfFullSceneTask(request);
                     rememberLastDownloadDir(cleanOut);
-                    setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+                    removePendingPreparation(prepId, taskRef?.task_id || taskId);
                     void taskOverviewSource.refreshNow().catch(() => {});
                     const notice = createTaskOutcomeNotice(taskRef);
                     if (notice) setTaskOutcomeNotice(notice);
@@ -15687,7 +15735,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   if (!req.isAgentSessionBatch) {
                     rememberLastDownloadDir(confirmed.outputRoot);
                   }
-                  setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+                  removePendingPreparation(prepId, preassignedTaskId);
                   void taskOverviewSource.refreshNow().catch(() => {});
                 } catch (cause) {
                   const message =

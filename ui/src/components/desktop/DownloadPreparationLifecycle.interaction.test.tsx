@@ -1173,3 +1173,135 @@ test("Submitting a 2nd batch to the same outputRoot and dataset 2s after an exis
     assert.equal(view.container.querySelector("[data-download-preparation-card]"), null);
   });
 });
+
+test("reconcilePendingPreparations is idempotent across repeated identical polls with unchanged tasks", () => {
+  const nowMs = Date.now();
+  const prepOlder: DesktopPendingDownloadPreparation = {
+    id: "prep-wc-repeat-1",
+    title: "ESA WorldCover",
+    count: 1,
+    outputRoot: DEFAULT_OUTPUT,
+    status: "preparing",
+    createdAtMs: nowMs,
+    baselineTaskIds: [],
+    resourceId: WORLDCOVER_RESOURCE_ID,
+  };
+  const prepNewer: DesktopPendingDownloadPreparation = {
+    id: "prep-wc-repeat-2",
+    title: "ESA WorldCover",
+    count: 1,
+    outputRoot: DEFAULT_OUTPUT,
+    status: "preparing",
+    createdAtMs: nowMs + 100,
+    baselineTaskIds: [],
+    resourceId: WORLDCOVER_RESOURCE_ID,
+  };
+  const tasks: ApplicationTask[] = [
+    {
+      task_id: "task-wc-1",
+      revision: 1,
+      category: "scene_download",
+      name: "ESA WorldCover",
+      dataset: "esa_worldcover",
+      status: "completed",
+      done_bytes: 8_300_000,
+      output_dir: DEFAULT_OUTPUT,
+      created_at: new Date(nowMs + 200).toISOString(),
+    },
+  ];
+
+  // Pass 1: clears only the older preparation and persists the claimed task ID onto surviving card
+  const pass1 = reconcilePendingPreparations([prepNewer, prepOlder], tasks);
+  assert.deepEqual(
+    pass1.map((item) => item.id),
+    ["prep-wc-repeat-2"],
+  );
+  assert.ok(pass1[0].baselineTaskIds?.includes("task-wc-1"));
+
+  // Pass 2 & Pass 3 with unchanged tasks: must keep surviving card intact and reference-equal
+  const pass2 = reconcilePendingPreparations(pass1, tasks);
+  assert.equal(pass2, pass1, "pass 2 with unchanged tasks must return reference-equal surviving preparations");
+  assert.deepEqual(
+    pass2.map((item) => item.id),
+    ["prep-wc-repeat-2"],
+  );
+
+  const pass3 = reconcilePendingPreparations(pass2, tasks);
+  assert.equal(pass3, pass1, "pass 3 with unchanged tasks must remain reference-equal and never empty");
+  assert.deepEqual(
+    pass3.map((item) => item.id),
+    ["prep-wc-repeat-2"],
+  );
+});
+
+test("reconcilePendingPreparations isolates explicit and heuristic overlap across passes in any order and honors externallyClaimedTaskIds", () => {
+  const nowMs = Date.now();
+  const makePrepExplicit = (): DesktopPendingDownloadPreparation => ({
+    id: "prep-s2-explicit",
+    title: "Sentinel-2 L2A",
+    count: 2,
+    outputRoot: DEFAULT_OUTPUT,
+    status: "preparing",
+    createdAtMs: nowMs + 100,
+    createdTaskId: "task-s2-1",
+    baselineTaskIds: [],
+    resourceId: S2_RESOURCE_ID,
+  });
+  const makePrepHeuristic = (): DesktopPendingDownloadPreparation => ({
+    id: "prep-s2-heuristic",
+    title: "Sentinel-2 L2A",
+    count: 2,
+    outputRoot: DEFAULT_OUTPUT,
+    status: "preparing",
+    createdAtMs: nowMs,
+    baselineTaskIds: [],
+    resourceId: S2_RESOURCE_ID,
+  });
+  const tasks: ApplicationTask[] = [
+    {
+      task_id: "task-s2-1",
+      revision: 1,
+      category: "scene_download",
+      name: "Sentinel-2 L2A",
+      dataset: "optical.sentinel-2.l2a",
+      status: "running",
+      done_bytes: 1_000_000,
+      output_dir: DEFAULT_OUTPUT,
+      created_at: new Date(nowMs + 250).toISOString(),
+    },
+  ];
+
+  // Both orders: [prepExplicit, prepHeuristic] and [prepHeuristic, prepExplicit]
+  for (const [label, initial] of [
+    ["explicit-first", [makePrepExplicit(), makePrepHeuristic()]],
+    ["heuristic-first", [makePrepHeuristic(), makePrepExplicit()]],
+  ] as const) {
+    const pass1 = reconcilePendingPreparations(initial, tasks);
+    assert.deepEqual(
+      pass1.map((item) => item.id),
+      ["prep-s2-heuristic"],
+      `${label}: pass 1 must clear only prepExplicit even when prepHeuristic is older`,
+    );
+    assert.ok(
+      pass1[0].baselineTaskIds?.includes("task-s2-1"),
+      `${label}: surviving heuristic card must record claimed task-s2-1 in baselineTaskIds`,
+    );
+
+    const pass2 = reconcilePendingPreparations(pass1, tasks);
+    assert.equal(
+      pass2,
+      pass1,
+      `${label}: pass 2 with unchanged tasks must keep prepHeuristic intact and reference-equal`,
+    );
+  }
+
+  // External explicit claim (e.g. DesktopWorkbench removed prepExplicit before task-s2-1 arrived in c1Tasks)
+  const heuristicOnly = [makePrepHeuristic()];
+  const externallyClaimed = new Set<string>(["task-s2-1"]);
+  const afterExternalClaim = reconcilePendingPreparations(heuristicOnly, tasks, externallyClaimed);
+  assert.equal(
+    afterExternalClaim,
+    heuristicOnly,
+    "externallyClaimedTaskIds must prevent heuristic card from claiming task-s2-1",
+  );
+});
