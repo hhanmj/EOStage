@@ -298,3 +298,20 @@ fn llm_description_appends_do_not_use_for_clauses_deterministically() {
         without_boundaries.description.trim()
     );
 }
+
+#[test]
+fn generated_capability_execution_modes_match_the_rust_enum() {
+    let modes = insar_agent::catalog::CAPABILITY_EXECUTION_MODES;
+    assert_eq!(
+        modes,
+        &["sync_read", "async_job", "local_inspect", "remote_mcp"]
+    );
+    for mode in modes {
+        let parsed: insar_agent::catalog::ExecutionMode = serde_json::from_value(json!(mode))
+            .unwrap_or_else(|err| panic!("execution mode '{mode}' must map to the enum: {err}"));
+        assert_eq!(
+            serde_json::to_value(parsed).expect("enum should serialize"),
+            json!(mode)
+        );
+    }
+}

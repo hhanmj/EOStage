@@ -7,6 +7,7 @@ mod generated {
     include!("generated_catalog.rs");
 }
 
+pub const CAPABILITY_EXECUTION_MODES: &[&str] = generated::CAPABILITY_EXECUTION_MODES;
 pub const RESERVED_REDIRECT_TARGETS: &[&str] = generated::RESERVED_REDIRECT_TARGETS;
 
 #[derive(Debug, Clone, Deserialize)]
