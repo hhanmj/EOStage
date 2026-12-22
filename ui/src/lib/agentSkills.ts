@@ -163,6 +163,16 @@ export async function hydrateAllBuiltinSkillPrompts(): Promise<void> {
   await Promise.all(BUILTIN_SKILLS.map((skill) => hydrateBuiltinSkillPrompt(skill.id)));
 }
 
+/** True while any built-in SKILL.md has not been loaded into the registry yet. */
+export function hasUnhydratedBuiltinSkills(): boolean {
+  return BUILTIN_SKILLS.some((skill) => !hydratedBuiltinSkillPrompts.has(skill.id));
+}
+
+/** True when `skillId` names one of the bundled built-in skills. */
+export function isBuiltinSkillId(skillId: string): boolean {
+  return BUILTIN_SKILLS.some((skill) => skill.id === skillId);
+}
+
 function withHydratedBuiltinPrompt(skill: AgentSkill): AgentSkill {
   if (!skill.isBuiltin) return skill;
   const hydrated = hydratedBuiltinSkillPrompts.get(skill.id);

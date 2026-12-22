@@ -25,6 +25,7 @@ import {
   getEnabledAgentSkills,
   getHydratedBuiltinSkillPrompt,
   hydrateBuiltinSkillPrompt,
+  isBuiltinSkillId,
   subscribeSkillHydration,
   type AgentSkill,
 } from "@/lib/agentSkills";
@@ -32,6 +33,8 @@ import { isTauriDesktopHost } from "@/lib/desktopShellBridge";
 import { localizeAgentSkillForDisplay } from "@/lib/pluginsLocale";
 import {
   extractSelectedSkillsFromPrompt,
+  extractSkillFrontmatterIds,
+  looksLikeSkillPromptBlock,
   reconstructPromptWithSkills,
   tokenizeChatEntities,
 } from "./agent/chatEntityTokens";
@@ -309,6 +312,20 @@ export function AgentComposer({
     () => subscribeSkillHydration(() => setSkillHydrationVersion((v) => v + 1)),
     []
   );
+
+  // A restored draft can already contain a lazily embedded SKILL.md (for example
+  // after an app restart, where the payload chunk is cold again). Hydrate the
+  // built-in prompts named by its SKILL.md blocks so the draft folds back into
+  // its skill capsule instead of showing raw SKILL.md text in the textarea.
+  useEffect(() => {
+    if (!looksLikeSkillPromptBlock(value)) return;
+    for (const skillId of extractSkillFrontmatterIds(value)) {
+      if (!isBuiltinSkillId(skillId)) continue;
+      if (getHydratedBuiltinSkillPrompt(skillId)) continue;
+      void hydrateBuiltinSkillPrompt(skillId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, skillHydrationVersion]);
 
   const knownSkills = useMemo(
     () => getAgentSkills().map((s) => localizeAgentSkillForDisplay(s, locale)),

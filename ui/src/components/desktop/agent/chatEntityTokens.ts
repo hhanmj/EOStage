@@ -8,6 +8,28 @@ import type { AgentSkill } from "@/lib/agentSkills";
 
 export type ChatEntityTokenKind = "text" | "skill" | "dataset" | "aoi";
 
+/**
+ * Matches a message/draft that carries an injected built-in skill prompt block:
+ * the composer's SKILL.md block (YAML frontmatter) or the
+ * `formatSkillInjectionPrompt` prefix.
+ */
+const SKILL_PROMPT_BLOCK_RE = /(?:\[\u5de5\u4f5c\u6d41\/\u6280\u80fd: |(?:^|\n)---\r?\nname:\s*[a-z0-9-]+)/;
+const SKILL_FRONTMATTER_ID_RE = /(?:^|\n)---\r?\nname:\s*([a-z0-9][a-z0-9-]*)/g;
+
+export function looksLikeSkillPromptBlock(text: string): boolean {
+  return Boolean(text) && SKILL_PROMPT_BLOCK_RE.test(text);
+}
+
+/** Skill ids named by SKILL.md frontmatter blocks embedded in `text`. */
+export function extractSkillFrontmatterIds(text: string): string[] {
+  if (!text) return [];
+  const ids = new Set<string>();
+  for (const match of text.matchAll(SKILL_FRONTMATTER_ID_RE)) {
+    if (match[1]) ids.add(match[1]);
+  }
+  return Array.from(ids);
+}
+
 export interface ChatEntitySegment {
   kind: ChatEntityTokenKind;
   value: string;
@@ -49,12 +71,34 @@ export function tokenizeChatEntities(text: string): ChatEntitySegment[] {
 }
 
 /**
+ * Find `needle` in `text` at a block boundary (start/end or whitespace).
+ *
+ * Skill prompts are injected into drafts and then sent through code paths that
+ * trim the message (e.g. `DesktopAgentWorkbench.handleSendMessage`), which drops
+ * the SKILL.md trailing newline. Matching trimmed blocks on whitespace boundaries
+ * keeps extraction tolerant to that without weakening the exact-prefix contract.
+ */
+function findSkillBlockIndex(text: string, needle: string, fromIndex: number): number {
+  let idx = text.indexOf(needle, fromIndex);
+  while (idx !== -1) {
+    const before = idx === 0 ? "" : text[idx - 1];
+    const after = idx + needle.length >= text.length ? "" : text[idx + needle.length];
+    if ((before === "" || /\s/.test(before)) && (after === "" || /\s/.test(after))) {
+      return idx;
+    }
+    idx = text.indexOf(needle, idx + 1);
+  }
+  return -1;
+}
+
+/**
  * Extract selected skills whose prompt block appears verbatim in `rawValue`,
  * leaving clean editable user text without mutating external prompt contracts.
  *
  * A skill matches through its current `prompt` or any of its `promptAliases`, so a
  * capsule stays visible while a lazily loaded SKILL.md replaces the placeholder
- * block in the draft.
+ * block in the draft. Candidate prompts are trimmed and matched on block
+ * boundaries so a message trimmed by the send path still folds into capsules.
  */
 export function extractSelectedSkillsFromPrompt(
   rawValue: string,
@@ -65,13 +109,16 @@ export function extractSelectedSkillsFromPrompt(
   }
 
   const candidates = skills
-    .flatMap((skill) =>
-      Array.from(
-        new Set([skill.prompt, ...(skill.promptAliases ?? [])].filter(Boolean)),
-      )
-        .filter((text) => text.trim().length >= 8)
-        .map((text) => ({ text, skill })),
-    )
+    .flatMap((skill) => {
+      const variants = Array.from(
+        new Set(
+          [skill.prompt, ...(skill.promptAliases ?? [])]
+            .filter(Boolean)
+            .map((text) => text.trim()),
+        ),
+      ).filter((text) => text.length >= 8);
+      return variants.map((text) => ({ text, skill }));
+    })
     .sort((a, b) => b.text.length - a.text.length);
 
   let working = rawValue;
@@ -79,7 +126,7 @@ export function extractSelectedSkillsFromPrompt(
   const matchedSkillIds = new Set<string>();
 
   for (const { text, skill } of candidates) {
-    let idx = working.indexOf(text);
+    let idx = findSkillBlockIndex(working, text, 0);
     while (idx !== -1) {
       if (!matchedSkillIds.has(skill.id)) {
         matchedSkillIds.add(skill.id);
@@ -93,7 +140,7 @@ export function extractSelectedSkillsFromPrompt(
         trimmedBefore && trimmedAfter
           ? `${trimmedBefore}\n\n${trimmedAfter}`
           : `${trimmedBefore}${trimmedAfter}`;
-      idx = working.indexOf(text);
+      idx = findSkillBlockIndex(working, text, 0);
     }
   }
 

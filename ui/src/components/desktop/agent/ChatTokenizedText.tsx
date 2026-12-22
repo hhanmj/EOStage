@@ -7,9 +7,8 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useI18n } from "@/i18n";
 import {
-  BUILTIN_SKILLS,
   getAgentSkills,
-  getHydratedBuiltinSkillPrompt,
+  hasUnhydratedBuiltinSkills,
   hydrateAllBuiltinSkillPrompts,
   subscribeSkillHydration,
   type AgentSkill,
@@ -18,6 +17,7 @@ import { localizeAgentSkillForDisplay } from "@/lib/pluginsLocale";
 import { cn } from "@/lib/utils";
 import {
   extractSelectedSkillsFromPrompt,
+  looksLikeSkillPromptBlock,
   tokenizeChatEntities,
 } from "./chatEntityTokens";
 
@@ -26,12 +26,6 @@ export interface ChatTokenizedTextProps {
   skills?: readonly AgentSkill[];
   className?: string;
 }
-
-/**
- * A saved message carrying an injected skill prompt block, either the composer's
- * SKILL.md block (YAML frontmatter) or the `formatSkillInjectionPrompt` prefix.
- */
-const SKILL_PROMPT_BLOCK_RE = /(?:\[工作流\/技能: |(?:^|\n)---\r?\nname:\s*[a-z0-9-]+)/;
 
 export function ChatTokenizedText({
   text,
@@ -51,9 +45,9 @@ export function ChatTokenizedText({
   // demand so the bubble folds into a capsule instead of showing raw SKILL.md.
   const needsSkillHydration = useMemo(() => {
     if (skills) return false;
-    if (!SKILL_PROMPT_BLOCK_RE.test(text)) return false;
+    if (!looksLikeSkillPromptBlock(text)) return false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    return BUILTIN_SKILLS.some((skill) => !getHydratedBuiltinSkillPrompt(skill.id));
+    return hasUnhydratedBuiltinSkills();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [text, skills, hydrationVersion]);
 
