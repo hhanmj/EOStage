@@ -139,12 +139,12 @@ fn repository_bundled_skills_embed_text_files_only() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let skills_root = manifest_dir.join("../ui/public/skills");
     let mut skills = 0usize;
-    let mut entries = fs::read_dir(&skills_root)
+    let entries = fs::read_dir(&skills_root)
         .expect("read bundled skills root")
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.is_dir());
-    while let Some(skill_dir) = entries.next() {
+    for skill_dir in entries {
         skills += 1;
         let files = collect(&skill_dir);
         assert!(
