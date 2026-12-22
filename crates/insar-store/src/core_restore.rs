@@ -4858,16 +4858,17 @@ fn cached_selected_source_total_bytes(
     selected_item_ids: &[String],
 ) -> Option<u64> {
     let mut has_known_total = false;
-    let sum = selected_item_ids.iter().try_fold(0_u64, |total, item_id| {
-        match item_source_sizes.get(item_id.as_str())? {
-            Some(bytes) => {
-                has_known_total = true;
-                total.checked_add(*bytes)
+    let sum =
+        selected_item_ids.iter().try_fold(0_u64, |total, item_id| {
+            match item_source_sizes.get(item_id.as_str())? {
+                Some(bytes) => {
+                    has_known_total = true;
+                    total.checked_add(*bytes)
+                }
+                None if burst_metadata_sidecar_ids.contains(item_id.as_str()) => Some(total),
+                None => None,
             }
-            None if burst_metadata_sidecar_ids.contains(item_id.as_str()) => Some(total),
-            None => None,
-        }
-    })?;
+        })?;
     has_known_total.then_some(sum)
 }
 
