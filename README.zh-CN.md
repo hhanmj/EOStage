@@ -244,7 +244,15 @@ npm --prefix ui run tauri:dev
 }
 ```
 
-## 参与贡献与许可证
+## 参与贡献、贡献者与许可证
 
-- **参与贡献：** 提交 PR 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，外部贡献遵循 DCO 1.1（需附 `Signed-off-by`）。
+欢迎随时提交 [Bug 反馈](https://github.com/hhanmj/EOStage/issues/new?template=bug_report.yml)、[功能建议](https://github.com/hhanmj/EOStage/issues/new?template=feature_request.yml)、[新数据源提案](https://github.com/hhanmj/EOStage/issues/new?template=research_proposal.yml) 以及 Pull Request！
+
+- **参与贡献：** 提交 PR 前请先阅读 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)（[English](CONTRIBUTING.md)），外部贡献遵循 DCO 1.1（需附 `Signed-off-by`）。
+- **贡献者署名：** 结构清晰、具有实际价值并合入 `main` 的 PR 将自动获得 EOStage Contributors 署名，展示在下方贡献者墙及对应版本的 Release Notes 中。
+
+<a href="https://github.com/hhanmj/EOStage/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=hhanmj/EOStage" alt="EOStage Contributors" />
+</a>
+
 - **开源协议：** 本项目采用 **GPL-3.0-or-later** 发布，详见 [LICENSE](LICENSE) 与 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
