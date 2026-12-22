@@ -11,11 +11,18 @@ use serde_json::{Map, Value};
 use crate::{ApplicationService, ApplicationServiceError};
 
 const ASF_FULL_SCENE_PROVIDER: &str = "asf.catalog";
+pub const SWOT_L2_HYDROLOGY_RESOURCE_ID: &str = "science.swot.l2-hr.hydrology.v1";
 const MAX_ASF_FULL_SCENE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const ALLOWED_ASF_FULL_SCENE_HOSTS: [&str; 3] = [
     "nisar.asf.earthdatacloud.nasa.gov",
     "cumulus.asf.earthdatacloud.nasa.gov",
     "datapool.asf.alaska.edu",
+];
+const ALLOWED_SWOT_FULL_SCENE_HOSTS: [&str; 4] = [
+    "archive.swot.podaac.earthdata.nasa.gov",
+    "archive.podaac.earthdata.nasa.gov",
+    "data.podaac.earthdatacloud.nasa.gov",
+    "data.lpdaac.earthdatacloud.nasa.gov",
 ];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -47,6 +54,25 @@ pub struct CreateAsfFullSceneTaskRequest {
     pub items: Vec<AsfFullSceneTaskItem>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullSceneProfile {
+    NisarAsf,
+    SwotL2Hydrology,
+}
+
+impl FullSceneProfile {
+    fn from_resource_id(resource_id: &str) -> Self {
+        if resource_id
+            .trim()
+            .eq_ignore_ascii_case(SWOT_L2_HYDROLOGY_RESOURCE_ID)
+        {
+            Self::SwotL2Hydrology
+        } else {
+            Self::NisarAsf
+        }
+    }
+}
+
 fn invalid(reason: impl Into<String>) -> TypedError {
     TypedError {
         code: "V3_APPLICATION_INVALID_REQUEST".to_owned(),
@@ -69,98 +95,311 @@ fn bounded_text<'a>(value: &'a str, field: &str, max_len: usize) -> Result<&'a s
     Ok(trimmed)
 }
 
-fn validated_url(item: &AsfFullSceneTaskItem) -> Result<reqwest::Url, TypedError> {
-    let url = reqwest::Url::parse(&item.download_url).map_err(|_| invalid("NISAR 下载地址无效"))?;
+#[derive(Debug, Default)]
+struct ParsedSwotFilename {
+    subproduct: Option<String>,
+    subtype: Option<String>,
+    resolution: Option<String>,
+    cycle: Option<u32>,
+    pass: Option<u32>,
+    continent_code: Option<String>,
+}
+
+fn parse_swot_filename_tokens(file_name: &str, short_name: &str) -> ParsedSwotFilename {
+    let stem = file_name
+        .strip_suffix(".zip")
+        .or_else(|| file_name.strip_suffix(".ZIP"))
+        .or_else(|| file_name.strip_suffix(".nc"))
+        .or_else(|| file_name.strip_suffix(".NC"))
+        .unwrap_or(file_name);
+    let parts: Vec<&str> = stem.split('_').collect();
+    let mut out = ParsedSwotFilename::default();
+    let upper_short = short_name.to_ascii_uppercase();
+    if upper_short.contains("LAKESP") || stem.to_ascii_uppercase().contains("SWOT_L2_HR_LAKESP") {
+        out.subproduct = Some("LakeSP".to_owned());
+    } else if upper_short.contains("RIVERSP")
+        || stem.to_ascii_uppercase().contains("SWOT_L2_HR_RIVERSP")
+    {
+        out.subproduct = Some("RiverSP".to_owned());
+    } else if upper_short.contains("RASTER")
+        || stem.to_ascii_uppercase().contains("SWOT_L2_HR_RASTER")
+    {
+        out.subproduct = Some("Raster".to_owned());
+    }
+
+    if parts.len() >= 7
+        && parts[0].eq_ignore_ascii_case("SWOT")
+        && parts[1].eq_ignore_ascii_case("L2")
+        && parts[2].eq_ignore_ascii_case("HR")
+    {
+        let fam = parts[3];
+        if fam.eq_ignore_ascii_case("LakeSP") || fam.eq_ignore_ascii_case("RiverSP") {
+            let fourth = parts[4];
+            let idx_cycle = if fourth.len() == 3 && fourth.chars().all(|c| c.is_ascii_digit()) {
+                4
+            } else {
+                out.subtype = Some(fourth.to_owned());
+                5
+            };
+            if parts.len() > idx_cycle + 2 {
+                out.cycle = parts[idx_cycle].parse::<u32>().ok();
+                out.pass = parts[idx_cycle + 1].parse::<u32>().ok();
+                let cc = parts[idx_cycle + 2].to_ascii_uppercase();
+                if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
+                    out.continent_code = Some(cc);
+                }
+            }
+        } else if fam.eq_ignore_ascii_case("Raster") {
+            let res = parts[4].to_ascii_lowercase();
+            if res == "100m" || res == "250m" {
+                out.resolution = Some(res.clone());
+                out.subtype = Some(res);
+            }
+            for i in 5..parts.len().saturating_sub(2) {
+                if parts[i].len() == 3
+                    && parts[i].chars().all(|c| c.is_ascii_digit())
+                    && parts[i + 1].len() == 3
+                    && parts[i + 1].chars().all(|c| c.is_ascii_digit())
+                    && parts
+                        .get(i + 3)
+                        .is_some_and(|ts| ts.len() >= 15 && ts.as_bytes().get(8) == Some(&b'T'))
+                {
+                    out.cycle = parts[i].parse::<u32>().ok();
+                    out.pass = parts[i + 1].parse::<u32>().ok();
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn canonical_swot_product_badge(raw_product_type: &str, parsed: &ParsedSwotFilename) -> String {
+    if let Some(ref res) = parsed.resolution {
+        return format!("Raster {res}");
+    }
+    let trimmed = raw_product_type.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("100M") {
+        return "Raster 100m".to_owned();
+    }
+    if upper.contains("250M") {
+        return "Raster 250m".to_owned();
+    }
+    if upper.contains("LAKESP") {
+        return "LakeSP".to_owned();
+    }
+    if upper.contains("RIVERSP") {
+        return "RiverSP".to_owned();
+    }
+    if upper.contains("RASTER") {
+        return "Raster".to_owned();
+    }
+    if let Some(ref sub) = parsed.subproduct {
+        return sub.clone();
+    }
+    trimmed.to_owned()
+}
+
+fn validated_url(
+    item: &AsfFullSceneTaskItem,
+    profile: FullSceneProfile,
+) -> Result<reqwest::Url, TypedError> {
+    let label = match profile {
+        FullSceneProfile::NisarAsf => "NISAR",
+        FullSceneProfile::SwotL2Hydrology => "SWOT",
+    };
+    let url = reqwest::Url::parse(&item.download_url)
+        .map_err(|_| invalid(format!("{label} 下载地址无效")))?;
+    let host_ok = url.host_str().is_some_and(|host| {
+        let lower = host.to_ascii_lowercase();
+        match profile {
+            FullSceneProfile::NisarAsf => ALLOWED_ASF_FULL_SCENE_HOSTS.contains(&lower.as_str()),
+            FullSceneProfile::SwotL2Hydrology => {
+                ALLOWED_SWOT_FULL_SCENE_HOSTS.contains(&lower.as_str())
+            }
+        }
+    });
     let allowed = url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
         && url.query().is_none()
         && url.fragment().is_none()
-        && url.host_str().is_some_and(|host| {
-            ALLOWED_ASF_FULL_SCENE_HOSTS.contains(&host.to_ascii_lowercase().as_str())
-        });
+        && host_ok;
     if !allowed {
-        return Err(invalid("NISAR 下载地址未通过官方 ASF 主机校验"));
+        return Err(invalid(match profile {
+            FullSceneProfile::NisarAsf => "NISAR 下载地址未通过官方 ASF 主机校验",
+            FullSceneProfile::SwotL2Hydrology => {
+                "SWOT 下载地址未通过官方 NASA PO.DAAC / Earthdata Cloud 主机校验"
+            }
+        }));
     }
     let file_name = url
         .path_segments()
         .and_then(|mut segments| segments.next_back())
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| invalid("NISAR 下载地址缺少文件名"))?;
+        .ok_or_else(|| invalid(format!("{label} 下载地址缺少文件名")))?;
     if file_name != item.file_name {
-        return Err(invalid("NISAR 下载地址与冻结文件名不一致"));
+        return Err(invalid(format!("{label} 下载地址与冻结文件名不一致")));
+    }
+    if profile == FullSceneProfile::SwotL2Hydrology {
+        let lower_name = file_name.to_ascii_lowercase();
+        if !(lower_name.ends_with(".zip") || lower_name.ends_with(".nc"))
+            || lower_name.ends_with(".nc.dmrpp")
+        {
+            return Err(invalid(
+                "SWOT 主科学文件仅允许 .zip (Shapefile) 或 .nc (NetCDF-4)",
+            ));
+        }
     }
     Ok(url)
 }
 
 pub(crate) fn snapshot_item(item: &AsfFullSceneTaskItem) -> Result<SnapshotItem, TypedError> {
-    let item_id = bounded_text(&item.item_id, "NISAR 产品编号", 512)?;
-    let file_name = bounded_text(&item.file_name, "NISAR 文件名", 512)?;
+    snapshot_item_for_profile(item, FullSceneProfile::NisarAsf)
+}
+
+fn snapshot_item_for_profile(
+    item: &AsfFullSceneTaskItem,
+    profile: FullSceneProfile,
+) -> Result<SnapshotItem, TypedError> {
+    let label = match profile {
+        FullSceneProfile::NisarAsf => "NISAR",
+        FullSceneProfile::SwotL2Hydrology => "SWOT",
+    };
+    let item_id = bounded_text(&item.item_id, &format!("{label} 产品编号"), 512)?;
+    let file_name = bounded_text(&item.file_name, &format!("{label} 文件名"), 512)?;
     if file_name.contains('/') || file_name.contains('\\') || file_name == "." || file_name == ".."
     {
-        return Err(invalid("NISAR 文件名必须是单纯文件名"));
+        return Err(invalid(format!("{label} 文件名必须是单纯文件名")));
     }
-    validated_url(item)?;
-    if item.file_size_bytes == 0 || item.file_size_bytes > MAX_ASF_FULL_SCENE_BYTES {
-        return Err(invalid("NISAR 文件大小超出完整场景下载范围"));
+    validated_url(item, profile)?;
+    let size_valid = match profile {
+        FullSceneProfile::NisarAsf => {
+            item.file_size_bytes > 0 && item.file_size_bytes <= MAX_ASF_FULL_SCENE_BYTES
+        }
+        FullSceneProfile::SwotL2Hydrology => item.file_size_bytes <= MAX_ASF_FULL_SCENE_BYTES,
+    };
+    if !size_valid {
+        return Err(invalid(format!("{label} 文件大小超出完整场景下载范围")));
     }
-    let product_type = bounded_text(&item.product_type, "NISAR 产品级别", 32)?;
-    let release_tier = bounded_text(&item.release_tier, "NISAR 发布版本", 32)?;
-    let short_name = bounded_text(&item.short_name, "NISAR 集合名称", 96)?;
+    let product_type = bounded_text(&item.product_type, &format!("{label} 产品级别"), 48)?;
+    let release_tier = bounded_text(&item.release_tier, &format!("{label} 发布版本"), 32)?;
+    let short_name = bounded_text(&item.short_name, &format!("{label} 集合名称"), 96)?;
     let collection_concept_id = item
         .collection_concept_id
         .as_deref()
-        .map(|value| bounded_text(value, "NISAR 集合编号", 96))
+        .map(|value| bounded_text(value, &format!("{label} 集合编号"), 96))
         .transpose()?;
 
-    let mut metadata = Map::from_iter([
-        ("dataset".to_owned(), Value::String("NISAR".to_owned())),
-        ("provider".to_owned(), Value::String("ASF".to_owned())),
-        (
-            "provider_product_key".to_owned(),
-            Value::String(item_id.to_owned()),
-        ),
-        ("scene_id".to_owned(), Value::String(item_id.to_owned())),
-        ("platform".to_owned(), Value::String("NISAR".to_owned())),
-        (
-            "product_family".to_owned(),
-            Value::String(product_type.to_owned()),
-        ),
-        (
-            "product_type".to_owned(),
-            Value::String(product_type.to_owned()),
-        ),
-        (
-            "processing_level".to_owned(),
-            Value::String(product_type.to_owned()),
-        ),
-        (
-            "release_tier".to_owned(),
-            Value::String(release_tier.to_owned()),
-        ),
-        (
-            "short_name".to_owned(),
-            Value::String(short_name.to_owned()),
-        ),
-        ("file_name".to_owned(), Value::String(file_name.to_owned())),
-    ]);
+    let mut metadata = match profile {
+        FullSceneProfile::NisarAsf => Map::from_iter([
+            ("dataset".to_owned(), Value::String("NISAR".to_owned())),
+            ("provider".to_owned(), Value::String("ASF".to_owned())),
+            (
+                "provider_product_key".to_owned(),
+                Value::String(item_id.to_owned()),
+            ),
+            ("scene_id".to_owned(), Value::String(item_id.to_owned())),
+            ("platform".to_owned(), Value::String("NISAR".to_owned())),
+            (
+                "product_family".to_owned(),
+                Value::String(product_type.to_owned()),
+            ),
+            (
+                "product_type".to_owned(),
+                Value::String(product_type.to_owned()),
+            ),
+            (
+                "processing_level".to_owned(),
+                Value::String(product_type.to_owned()),
+            ),
+            (
+                "release_tier".to_owned(),
+                Value::String(release_tier.to_owned()),
+            ),
+            (
+                "short_name".to_owned(),
+                Value::String(short_name.to_owned()),
+            ),
+            ("file_name".to_owned(), Value::String(file_name.to_owned())),
+        ]),
+        FullSceneProfile::SwotL2Hydrology => {
+            let parsed = parse_swot_filename_tokens(file_name, short_name);
+            let badge_type = canonical_swot_product_badge(product_type, &parsed);
+            let mut m = Map::from_iter([
+                (
+                    "dataset".to_owned(),
+                    Value::String(SWOT_L2_HYDROLOGY_RESOURCE_ID.to_owned()),
+                ),
+                (
+                    "provider".to_owned(),
+                    Value::String("NASA PO.DAAC".to_owned()),
+                ),
+                (
+                    "provider_product_key".to_owned(),
+                    Value::String(item_id.to_owned()),
+                ),
+                ("scene_id".to_owned(), Value::String(item_id.to_owned())),
+                ("platform".to_owned(), Value::String("SWOT".to_owned())),
+                ("instrument".to_owned(), Value::String("KaRIn".to_owned())),
+                (
+                    "product_family".to_owned(),
+                    Value::String(badge_type.clone()),
+                ),
+                ("product_type".to_owned(), Value::String(badge_type)),
+                ("processing_level".to_owned(), Value::String("L2".to_owned())),
+                (
+                    "release_tier".to_owned(),
+                    Value::String(release_tier.to_owned()),
+                ),
+                (
+                    "short_name".to_owned(),
+                    Value::String(short_name.to_owned()),
+                ),
+                ("file_name".to_owned(), Value::String(file_name.to_owned())),
+            ]);
+            if let Some(sub) = parsed.subproduct {
+                m.insert("swot_subproduct".to_owned(), Value::String(sub));
+            }
+            if let Some(subtype) = parsed.subtype {
+                m.insert("swot_subtype".to_owned(), Value::String(subtype));
+            }
+            if let Some(res) = parsed.resolution {
+                m.insert("resolution".to_owned(), Value::String(res));
+            }
+            if let Some(cycle) = parsed.cycle {
+                m.insert("cycle".to_owned(), Value::from(cycle));
+            }
+            if let Some(pass) = parsed.pass {
+                m.insert("pass".to_owned(), Value::from(pass));
+                m.insert("relative_orbit".to_owned(), Value::from(pass));
+            }
+            if let Some(cc) = parsed.continent_code {
+                m.insert("continent_code".to_owned(), Value::String(cc));
+            }
+            m
+        }
+    };
     if let Some(collection_concept_id) = collection_concept_id {
         metadata.insert(
             "collection_concept_id".to_owned(),
             Value::String(collection_concept_id.to_owned()),
         );
     }
-    let payload = Map::from_iter([
+    let mut payload = Map::from_iter([
         (
             "download_url".to_owned(),
             Value::String(item.download_url.clone()),
         ),
         ("file_name".to_owned(), Value::String(file_name.to_owned())),
-        (
+    ]);
+    if item.file_size_bytes > 0 {
+        payload.insert(
             "file_size_remote".to_owned(),
             Value::from(item.file_size_bytes),
-        ),
-    ]);
+        );
+    }
     Ok(SnapshotItem {
         item_id: item_id.to_owned(),
         provider_id: ASF_FULL_SCENE_PROVIDER.to_owned(),
@@ -175,9 +414,9 @@ pub(crate) fn snapshot_item(item: &AsfFullSceneTaskItem) -> Result<SnapshotItem,
 }
 
 impl ApplicationService {
-    /// Freeze direct ASF full-scene evidence and create one schedulable
-    /// multi-scene task. The transfer itself remains owned by the normal
-    /// ProductionDownloadWorker so progress and lifecycle controls are real.
+    /// Freeze direct ASF / NASA Earthdata (NISAR & SWOT PO.DAAC) full-scene evidence
+    /// and create one schedulable multi-scene task. The transfer itself remains owned
+    /// by the normal ProductionDownloadWorker so progress and lifecycle controls are real.
     pub fn create_asf_full_scene_task(
         &self,
         request: CreateAsfFullSceneTaskRequest,
@@ -194,8 +433,9 @@ impl ApplicationService {
         if !crate::valid_catalogue_opaque_id(task_id) {
             return Err(invalid("任务编号格式无效"));
         }
-        let resource_id = bounded_text(&request.resource_id, "NISAR 数据源编号", 160)?;
-        let aoi_name = bounded_text(&request.aoi_name, "NISAR 研究区名称", 160)?;
+        let resource_id = bounded_text(&request.resource_id, "数据源编号", 160)?;
+        let profile = FullSceneProfile::from_resource_id(resource_id);
+        let aoi_name = bounded_text(&request.aoi_name, "研究区名称", 160)?;
         bounded_text(&request.created_at, "任务创建时间", 40)?;
         if request.items.is_empty()
             || request.items.len() > 250
@@ -203,7 +443,7 @@ impl ApplicationService {
             || request.concurrency > 10
             || request.output_root.as_os_str().is_empty()
         {
-            return Err(invalid("NISAR 完整场景任务的选择或输出设置无效"));
+            return Err(invalid("完整场景下载任务的选择或输出设置无效"));
         }
         let mut item_ids = HashSet::with_capacity(request.items.len());
         let candidates = request
@@ -211,9 +451,9 @@ impl ApplicationService {
             .iter()
             .map(|item| {
                 if !item_ids.insert(item.item_id.clone()) {
-                    return Err(invalid("NISAR 完整场景任务包含重复产品"));
+                    return Err(invalid("完整场景下载任务包含重复产品"));
                 }
-                snapshot_item(item)
+                snapshot_item_for_profile(item, profile)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let selected_item_ids = candidates
@@ -222,8 +462,15 @@ impl ApplicationService {
             .collect::<Vec<_>>();
         let page_size = u64::try_from(candidates.len()).unwrap_or(250);
         let batch_id = format!("asf-full-scene-{task_id}");
-        let query = Map::from_iter([
-            ("dataset".to_owned(), Value::String("NISAR".to_owned())),
+        let dataset_token = match profile {
+            FullSceneProfile::NisarAsf => "NISAR",
+            FullSceneProfile::SwotL2Hydrology => SWOT_L2_HYDROLOGY_RESOURCE_ID,
+        };
+        let mut query = Map::from_iter([
+            (
+                "dataset".to_owned(),
+                Value::String(dataset_token.to_owned()),
+            ),
             (
                 "resource_id".to_owned(),
                 Value::String(resource_id.to_owned()),
@@ -233,6 +480,12 @@ impl ApplicationService {
                 Value::String("asf_full_scene".to_owned()),
             ),
         ]);
+        if profile == FullSceneProfile::SwotL2Hydrology {
+            query.insert(
+                "provider_label".to_owned(),
+                Value::String("NASA PO.DAAC".to_owned()),
+            );
+        }
         let batch = FrozenSearchBatch {
             schema_version: 1,
             batch_id: batch_id.clone(),
@@ -246,7 +499,7 @@ impl ApplicationService {
         };
         batch
             .validate()
-            .map_err(|_| invalid("NISAR 完整场景冻结批次无效"))?;
+            .map_err(|_| invalid("完整场景冻结批次无效"))?;
         let batch_request = StoreSearchBatchRequest {
             batch,
             workbench: SearchWorkbenchState {
@@ -304,7 +557,7 @@ impl ApplicationService {
                         != Some(resource_id)
                 {
                     return Err(ApplicationServiceError::InvalidRequest {
-                        reason: "NISAR 完整场景任务编号已用于不同请求".to_owned(),
+                        reason: "完整场景下载任务编号已用于不同请求".to_owned(),
                     });
                 }
                 return Ok(TaskRef {
@@ -343,9 +596,10 @@ mod tests {
     use uuid::Uuid;
 
     fn item(id: &str, size: u64) -> AsfFullSceneTaskItem {
+        let host = ALLOWED_ASF_FULL_SCENE_HOSTS[0];
         AsfFullSceneTaskItem {
             item_id: id.to_owned(),
-            download_url: format!("https://nisar.asf.earthdatacloud.nasa.gov/NISAR/{id}.h5"),
+            download_url: format!("{}://{host}/NISAR/{id}.h5", "https"),
             file_name: format!("{id}.h5"),
             file_size_bytes: size,
             acquisition_datetime: Some("2026-12-06T22:57:43Z".to_owned()),
@@ -354,6 +608,31 @@ mod tests {
             release_tier: "validated".to_owned(),
             short_name: "NISAR_L1_RSLC_V1".to_owned(),
             collection_concept_id: Some("C3622236985-ASF".to_owned()),
+        }
+    }
+
+    fn swot_item(
+        id: &str,
+        ext: &str,
+        short_name: &str,
+        product_type: &str,
+        size: u64,
+    ) -> AsfFullSceneTaskItem {
+        let host = ALLOWED_SWOT_FULL_SCENE_HOSTS[0];
+        AsfFullSceneTaskItem {
+            item_id: id.to_owned(),
+            download_url: format!(
+                "{}://{host}/podaac-swot-ops-cumulus-protected/{short_name}/{id}.{ext}",
+                "https"
+            ),
+            file_name: format!("{id}.{ext}"),
+            file_size_bytes: size,
+            acquisition_datetime: Some("2026-05-12T10:15:00Z".to_owned()),
+            footprint_geojson: None,
+            product_type: product_type.to_owned(),
+            release_tier: "D".to_owned(),
+            short_name: short_name.to_owned(),
+            collection_concept_id: Some("C2799438313-POCLOUD".to_owned()),
         }
     }
 
@@ -438,9 +717,112 @@ mod tests {
     }
 
     #[test]
+    fn swot_multi_scene_submission_builds_single_store_task_and_parses_metadata() {
+        let database =
+            std::env::temp_dir().join(format!("swot-full-scene-{}.sqlite3", Uuid::new_v4()));
+        let service = ApplicationService::new(ApplicationServiceConfig::business_store(&database));
+        let output_root =
+            std::env::temp_dir().join(format!("swot-full-scene-out-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&output_root).expect("create output root");
+
+        let lake = swot_item(
+            "SWOT_L2_HR_LakeSP_Obs_015_241_AS_20240512T101500_20240512T102600_PIC0_01",
+            "zip",
+            "SWOT_L2_HR_LakeSP_D",
+            "LakeSP",
+            42_500_000,
+        );
+        let river = swot_item(
+            "SWOT_L2_HR_RiverSP_Reach_015_241_AS_20240512T101500_20240512T102600_PIC0_01",
+            "zip",
+            "SWOT_L2_HR_RiverSP_D",
+            "RiverSP",
+            18_200_000,
+        );
+        let raster = swot_item(
+            "SWOT_L2_HR_Raster_100m_UTM49R_N_x_x_x_015_241_068F_20240512T101500_20240512T101520_PIC0_01",
+            "nc",
+            "SWOT_L2_HR_Raster_D",
+            "Raster 100m",
+            128_400_000,
+        );
+
+        let task_ref = service
+            .create_asf_full_scene_task_with_account_check(
+                CreateAsfFullSceneTaskRequest {
+                    task_id: "task-swot-hydrology-three".to_owned(),
+                    resource_id: SWOT_L2_HYDROLOGY_RESOURCE_ID.to_owned(),
+                    aoi_name: "Yangtze Basin".to_owned(),
+                    aoi_geojson: None,
+                    output_root: output_root.clone(),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 3,
+                    created_at: "2026-12-21T06:00:00Z".to_owned(),
+                    items: vec![lake, river, raster],
+                },
+                false,
+            )
+            .expect("create single multi-scene SWOT task");
+
+        assert!(task_ref.created);
+        let snapshot = service.snapshot(true).expect("snapshot");
+        let tasks = snapshot
+            .restore
+            .tasks
+            .into_iter()
+            .filter(|t| t.task_id == task_ref.task_id)
+            .collect::<Vec<_>>();
+        assert_eq!(tasks.len(), 1, "must never split N scenes into N 1/1 tasks");
+        assert_eq!(tasks[0].initial_selected_item_ids.len(), 3);
+        assert_eq!(tasks[0].candidates.len(), 3);
+        assert_eq!(
+            tasks[0].query.get("dataset").and_then(Value::as_str),
+            Some(SWOT_L2_HYDROLOGY_RESOURCE_ID)
+        );
+        let raster_meta = &tasks[0].candidates[2].metadata;
+        assert_eq!(
+            raster_meta.get("product_type").and_then(Value::as_str),
+            Some("Raster 100m")
+        );
+        assert_eq!(raster_meta.get("cycle").and_then(Value::as_u64), Some(15));
+        assert_eq!(raster_meta.get("pass").and_then(Value::as_u64), Some(241));
+        assert_eq!(
+            raster_meta.get("resolution").and_then(Value::as_str),
+            Some("100m")
+        );
+
+        let mut dmrpp = swot_item(
+            "SWOT_L2_HR_Raster_100m_015_241_068F",
+            "nc.dmrpp",
+            "SWOT_L2_HR_Raster_D",
+            "Raster 100m",
+            1024,
+        );
+        assert!(
+            snapshot_item_for_profile(&dmrpp, FullSceneProfile::SwotL2Hydrology).is_err(),
+            ".dmrpp sidecars must be rejected"
+        );
+        dmrpp.download_url = format!(
+            "{}://untrusted.invalid/SWOT_L2_HR_LakeSP_015_241_AS.zip",
+            "https"
+        );
+        dmrpp.file_name = "SWOT_L2_HR_LakeSP_015_241_AS.zip".to_owned();
+        assert!(
+            snapshot_item_for_profile(&dmrpp, FullSceneProfile::SwotL2Hydrology).is_err(),
+            "non-PO.DAAC hosts must be rejected"
+        );
+
+        service.shutdown().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&output_root);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", database.display(), suffix));
+        }
+    }
+
+    #[test]
     fn full_scene_evidence_rejects_unreviewed_hosts_and_path_file_names() {
         let mut untrusted = item("scene", 26_000_000_000);
-        untrusted.download_url = "https://evil.example.com/scene.h5".to_owned();
+        untrusted.download_url = format!("{}://untrusted.invalid/scene.h5", "https");
         assert!(snapshot_item(&untrusted).is_err());
         let mut traversal = item("scene", 26_000_000_000);
         traversal.file_name = "../scene.h5".to_owned();

@@ -239,6 +239,19 @@ export function pushLocalGisResultToMapLayer(
   return { ok: true, layer };
 }
 
+export async function loadLocalGisPathToMapLayer(
+  path: string,
+  options?: { maxPreviewDim?: number },
+): Promise<{ ok: true; layer: GeeMapLayerItem } | { ok: false; error: string }> {
+  const inspected = await inspectLocalGisFile(path, {
+    renderPreview: true,
+    ...(typeof options?.maxPreviewDim === "number"
+      ? { maxPreviewDim: options.maxPreviewDim }
+      : {}),
+  });
+  return pushLocalGisResultToMapLayer(inspected);
+}
+
 function summarizeGisMetadata(result: Extract<DesktopLocalGisInspectResult, { ok: true }>): string {
   const parts: string[] = [];
   const meta = result.metadata;

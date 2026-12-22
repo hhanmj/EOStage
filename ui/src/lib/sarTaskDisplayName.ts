@@ -73,6 +73,8 @@ const REVIEWED_DATASET_NAMES: Readonly<Record<string, string>> = {
   "OPTICAL.LANDSAT.C2.L2": "Landsat C2 L2",
   "OPTICAL.HLS.L30.V2": "HLS L30",
   "OPTICAL.HLS.S30.V2": "HLS S30",
+  "SCIENCE.SWOT.L2-HR.HYDROLOGY.V1": "SWOT L2 Land Hydrology",
+  SWOT_L2_HYDROLOGY: "SWOT L2 Land Hydrology",
 };
 
 function isRemoteDerivedSubset(source: SarTaskNameSource): boolean {
@@ -205,6 +207,18 @@ function frozenProviderId(source: SarTaskNameSource): string {
 
 export function taskDeliveryProvider(source: SarTaskNameSource): TaskDeliveryProviderPresentation {
   const batchId = source.batch_id?.trim() ?? "";
+  const dsLower = (source.dataset_id || "").trim().toLowerCase();
+  const rawProviderLower = (source.operation?.source_provider?.trim() || source.provider_id?.trim() || "").toLowerCase();
+  if (
+    dsLower === "science.swot.l2-hr.hydrology.v1" ||
+    dsLower === "swot_l2_hydrology" ||
+    dsLower.includes("swot.l2") ||
+    batchId.startsWith("swot-l2-") ||
+    rawProviderLower === "nasa.podaac.earthdata" ||
+    rawProviderLower === "podaac.swot.l2-hr.hydrology.v1"
+  ) {
+    return { id: "nasa.podaac.earthdata", label: "NASA PO.DAAC", officialUrl: null };
+  }
   let providerId = "";
   if (batchId.startsWith("landsat-assets-")) providerId = "microsoft.planetary-computer";
   else if (batchId.startsWith("landsat-delivery-")) providerId = "usgs.eros.m2m";

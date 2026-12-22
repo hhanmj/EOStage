@@ -87,6 +87,7 @@ const OPTICAL_SWATH_IDS = new Set<string>([
   "science.nasa.black-marble.v1",
   "science.isro.resourcesat.liss4.v1",
   "science.isro.irs1a.liss.v1",
+  "science.swot.l2-hr.hydrology.v1",
   // Legacy / short aliases
   "optical.sentinel-3.standard",
   "optical.sentinel-3.standard.v1",
@@ -97,6 +98,7 @@ const OPTICAL_SWATH_IDS = new Set<string>([
   "nasa_black_marble",
   "bhoonidhi_resourcesat_liss4",
   "bhoonidhi_irs1a_liss",
+  "swot_l2_hydrology",
 ]);
 
 const STATIC_THEMATIC_IDS = new Set<string>([

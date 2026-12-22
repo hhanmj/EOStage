@@ -98,6 +98,8 @@ const RUNTIME_ID_TO_CATALOG_RESOURCE: Readonly<Record<string, string>> = {
   "sentinel-5p": "atmospheric.sentinel-5p.l2.v1",
   "sentinel_5p": "atmospheric.sentinel-5p.l2.v1",
   "gem_active_faults": "geodesy.gem.active-faults.v1",
+  "swot_l2_hydrology": "science.swot.l2-hr.hydrology.v1",
+  "nasa.podaac.earthdata": "science.swot.l2-hr.hydrology.v1",
 };
 
 export interface TaskClassificationInput {
@@ -138,8 +140,15 @@ export function classifyTaskDomain(
     return { domain: "other", labelKey: DOMAIN_LABEL_KEYS.other };
   }
 
-  // 1. Primary lookup against frozen catalog registry (source_provider_id -> dataset -> provider)
-  for (const candidate of [task.source_provider_id, task.dataset, task.provider]) {
+  // 1. Primary lookup against frozen catalog registry.
+  // When source_provider_id is the shared `asf.catalog` worker adapter, check explicit dataset first so
+  // non-Sentinel-1 collections (e.g. SWOT L2 Hydrology) resolve to their true catalog domain.
+  const lookupOrder =
+    (task.source_provider_id || "").trim().toLowerCase() === "asf.catalog" &&
+    lookupCatalogRecord(task.dataset)
+      ? [task.dataset, task.source_provider_id, task.provider]
+      : [task.source_provider_id, task.dataset, task.provider];
+  for (const candidate of lookupOrder) {
     const match = lookupCatalogRecord(candidate);
     if (match?.record.category) {
       const domain = CATALOG_CATEGORY_TO_DOMAIN[match.record.category];

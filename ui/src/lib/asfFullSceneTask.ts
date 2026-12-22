@@ -1,6 +1,8 @@
 import type { SceneRow } from "./bridge.ts";
 import type { DesktopAsfFullSceneTaskItem } from "./desktopShellBridge.ts";
 
+export const SWOT_L2_HYDROLOGY_RESOURCE_ID = "science.swot.l2-hr.hydrology.v1";
+
 export function asfFullSceneTaskItemFromScene(
   scene: SceneRow,
 ): DesktopAsfFullSceneTaskItem | null {
@@ -15,15 +17,33 @@ export function asfFullSceneTaskItemFromScene(
   if (!fileName) return null;
   const metadata = (scene.native_metadata ?? {}) as Record<string, unknown>;
   const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const isSwot =
+    scene.dataset === SWOT_L2_HYDROLOGY_RESOURCE_ID ||
+    text(metadata.resource_id) === SWOT_L2_HYDROLOGY_RESOURCE_ID ||
+    /^SWOT_L2_HR_/i.test(fileName);
   const productType =
     text(metadata.product_level) ||
     text(metadata.product_type) ||
+    text(metadata.subproduct) ||
     text(scene.product_type).replace(/^NISAR_/i, "");
-  const releaseTier = text(metadata.release_tier) || text(metadata.tier).toLowerCase();
-  const shortName = text(metadata.short_name) || text(metadata.collection_short_name);
+  const releaseTier =
+    text(metadata.release_tier) ||
+    text(metadata.tier).toLowerCase() ||
+    (isSwot ? "D" : "");
+  const shortName =
+    text(metadata.short_name) ||
+    text(metadata.collection_short_name) ||
+    text(metadata.collection);
   const collectionConceptId = text(metadata.collection_concept_id);
-  const fileSize = scene.file_size_remote;
-  if (!productType || !releaseTier || !shortName || typeof fileSize !== "number" || !Number.isSafeInteger(fileSize) || fileSize <= 0) {
+  const rawSize = scene.file_size_remote;
+  const fileSize =
+    isSwot && (rawSize === null || rawSize === undefined || rawSize === 0)
+      ? 0
+      : rawSize;
+  const sizeValid = isSwot
+    ? typeof fileSize === "number" && Number.isSafeInteger(fileSize) && fileSize >= 0
+    : typeof fileSize === "number" && Number.isSafeInteger(fileSize) && fileSize > 0;
+  if (!productType || !releaseTier || !shortName || !sizeValid) {
     return null;
   }
   return {

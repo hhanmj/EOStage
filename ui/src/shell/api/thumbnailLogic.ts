@@ -64,6 +64,10 @@ export const PROXYABLE_PREVIEW_HOSTS = new Set<string>([
   "sentinel-s1-l1c.s3.amazonaws.com",
   "ims.cr.usgs.gov",
   "earthexplorer.usgs.gov",
+  "archive.swot.podaac.earthdata.nasa.gov",
+  "archive.podaac.earthdata.nasa.gov",
+  "data.podaac.earthdatacloud.nasa.gov",
+  "podaac-tools.jpl.nasa.gov",
 ]);
 
 export function isProxyablePreviewUrl(url?: string | null): url is string {

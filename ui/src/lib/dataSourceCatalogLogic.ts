@@ -172,6 +172,7 @@ const CANONICAL_SHORT_NAMES: Record<string, string> = {
   "science.isro.eos04.sm.v1": "EOS-04 500 m 区域土壤湿度专题",
   "science.opera.rtc-s1.v1": "NASA OPERA RTC-S1 雷达地形校正 (COG)",
   "science.mpc.sentinel-1-rtc.v1": "MPC Sentinel-1 RTC 雷达地形校正 (COG)",
+  "science.swot.l2-hr.hydrology.v1": "SWOT L2 陆地水文 (PO.DAAC)",
 };
 
 /**

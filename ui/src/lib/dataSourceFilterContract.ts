@@ -239,6 +239,7 @@ export const DATA_SOURCE_FILTER_REGISTRY: Readonly<Record<string, DataSourceFilt
   "science.sentinel-2.l1c.v1": TEMPORAL_RANGE_AOI_SPEC,
   "science.sentinel-2.l2a.v1": TEMPORAL_RANGE_AOI_SPEC,
   "science.sentinel-3.standard.v1": TEMPORAL_RANGE_AOI_SPEC,
+  "science.swot.l2-hr.hydrology.v1": TEMPORAL_RANGE_AOI_SPEC,
   "search.optical.hls.l30.v2": TEMPORAL_RANGE_AOI_SPEC,
   "search.optical.hls.s30.v2": TEMPORAL_RANGE_AOI_SPEC,
   "search.optical.landsat.c2-l2.v1": TEMPORAL_RANGE_AOI_SPEC,

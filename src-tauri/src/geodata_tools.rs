@@ -3321,6 +3321,8 @@ pub(crate) mod gem_active_faults_catalog;
 pub(crate) mod mpc_s1_rtc_catalog;
 #[path = "opera_rtc_catalog.rs"]
 pub(crate) mod opera_rtc_catalog;
+#[path = "swot_l2_catalog.rs"]
+pub(crate) mod swot_l2_catalog;
 
 pub(crate) fn xyz_source_max_zoom(source_key: &str) -> u32 {
     if wayback::parse_wayback_version_id(source_key).is_some() {
@@ -16572,6 +16574,13 @@ const GEODATA_PREVIEW_ALLOWED_HOSTS: &[&str] = &[
     "sentinel-s1-l1c.s3.eu-central-1.amazonaws.com",
     "sentinel-s1-l1c.s3.amazonaws.com",
     "gws-access.jasmin.ac.uk",
+    "ims.cr.usgs.gov",
+    "earthexplorer.usgs.gov",
+    "archive.swot.podaac.earthdata.nasa.gov",
+    "archive.podaac.earthdata.nasa.gov",
+    "data.podaac.earthdatacloud.nasa.gov",
+    "data.lpdaac.earthdatacloud.nasa.gov",
+    "podaac-tools.jpl.nasa.gov",
 ];
 const GEODATA_PREVIEW_CACHE_MAX_ENTRIES: usize = 64;
 const GEODATA_PREVIEW_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -16669,8 +16678,36 @@ pub fn fetch_allowlisted_preview_data_url(
         10,
         None,
     )?;
-    let data_url = fetch_preview_png_data_url(&hop.client, &key)
-        .ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
+    let maybe_data_url = fetch_preview_png_data_url(&hop.client, &key).or_else(|| {
+        let host = validated.host_str().unwrap_or("").to_ascii_lowercase();
+        let is_nasa_edl_host = host.ends_with(".earthdata.nasa.gov")
+            || host.ends_with(".earthdatacloud.nasa.gov")
+            || host.ends_with(".jpl.nasa.gov");
+        if !is_nasa_edl_host {
+            return None;
+        }
+        let auth = resolve_earthdata_auth_materials("PREVIEW_EDL_AUTH_UNAVAILABLE").ok()?;
+        let resp = execute_edl_manual_get(
+            app_data_dir,
+            &key,
+            &auth,
+            "PREVIEW_EDL_AUTH_REJECTED",
+        )
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        if let Some(len) = resp.content_length() {
+            if !(16..=2_500_000).contains(&len) {
+                return None;
+            }
+        }
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(65_536);
+        resp.take(2_500_001).read_to_end(&mut bytes).ok()?;
+        preview_bytes_to_data_url(&bytes)
+    });
+    let data_url = maybe_data_url.ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
     if let Ok(mut guard) = geodata_preview_cache().lock() {
         guard.insert(key, data_url.clone());
     }
@@ -18338,6 +18375,9 @@ pub(crate) fn preflight_validate_open_geodata_request(
         }
         "gem_active_faults" => {
             gem_active_faults_catalog::validate_gem_active_faults_request_stateless(req)?;
+        }
+        "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => {
+            swot_l2_catalog::validate_swot_l2_request_stateless(req)?;
         }
         _ => {}
     }
@@ -28400,6 +28440,9 @@ pub fn execute_open_geodata_query_with_progress(
         "gem_active_faults" => {
             gem_active_faults_catalog::execute_gem_active_faults_query(app_data_dir, req)
         }
+        "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => {
+            swot_l2_catalog::execute_swot_l2_query(app_data_dir, req)
+        }
         other => Err(format!(
             "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / opera_rtc_s1 / mpc_s1_rtc / gem_active_faults / usgs_declass / bhoonidhi_eos04_mrs_l2b / bhoonidhi_resourcesat_liss4 / bhoonidhi_irs1a_liss / bhoonidhi_eos04_sm)"
         )),
@@ -31534,6 +31577,7 @@ pub fn maybe_record_geodata_download_task_on_service(
                     | "modis_ndvi" | "sentinel_5p" | "mpc_s1_rtc" => "MPC_SCIENCE",
                     "asf_cmr_science" | "opera_disp_s1" | "opera_rtc_s1" | "aria_s1_gunw"
                     | "nisar_asf_cmr" | "nisar_products" => "ASF_CMR",
+                    "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => "NASA_PODAAC_CMR",
                     "nasa_black_marble" | "black_marble" | "viirs_black_marble" => "NASA_LAADS_CMR",
                     "nasa_emit" | "emit" | "emit_l2a" | "nasa_ecostress" | "ecostress"
                     | "ecostress_l2t" => "NASA_LPDAAC_CMR",

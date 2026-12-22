@@ -96,6 +96,7 @@ mod segment_planner;
 mod stream_health;
 #[cfg(test)]
 mod test_suites;
+pub mod swot_nc_preview;
 #[cfg(test)]
 mod tls_certificate_tests;
 mod transfer_activity;
@@ -105,6 +106,10 @@ pub mod transfer_engine_prefs;
 pub mod transfer_tuning;
 // Downloader enhancement D1d: one bounded retry policy for transient requests.
 mod transient_retry;
+
+pub use swot_nc_preview::{
+    read_swot_netcdf4_raster_sample, NetcdfCoordGrid, SwotNetcdfRasterSample,
+};
 
 pub(crate) use artifact_validation::ArtifactValidatorRegistry;
 #[cfg(test)]

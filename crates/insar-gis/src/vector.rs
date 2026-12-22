@@ -1394,3 +1394,889 @@ fn dbf_value(kind: char, raw: &[u8]) -> Value {
         _ => Value::String(text),
     }
 }
+
+const MAX_MAP_VECTOR_BYTES: usize = 128 * 1024 * 1024;
+const MAX_MAP_VECTOR_UNCOMPRESSED: usize = 256 * 1024 * 1024;
+pub const MAX_MAP_VECTOR_FEATURES: usize = 25_000;
+
+/// Import a local vector dataset (`.zip` Shapefile archive, `.shp`, `.kml`, `.kmz`,
+/// `.geojson`, `.json`) for Map Workbench layer visualization, supporting Point,
+/// MultiPoint, LineString, MultiLineString, Polygon, and MultiPolygon geometries
+/// (such as SWOT L2 HR `LakeSP` polygons, `RiverSP_Reach` polylines, and `RiverSP_Node` points).
+/// Leaves `import_vector` strictly polygon-only for AOI imports.
+pub fn import_map_vector_layer(
+    file_name: &str,
+    bytes: &[u8],
+    bundle: &[(String, Vec<u8>)],
+) -> Result<Value, NativeGisError> {
+    import_map_vector_layer_with_runtime(None, file_name, bytes, bundle)
+}
+
+pub(crate) fn import_map_vector_layer_with_runtime(
+    runtime: Option<&NativeGisRuntime>,
+    file_name: &str,
+    bytes: &[u8],
+    bundle: &[(String, Vec<u8>)],
+) -> Result<Value, NativeGisError> {
+    if bytes.len() > MAX_MAP_VECTOR_BYTES {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "矢量文件超过 128 MB 地图叠加边界",
+        ));
+    }
+    let extension = Path::new(file_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (fc, total_features, truncated) = match extension.as_str() {
+        "geojson" | "json" | "geojsonl" => parse_map_geojson(bytes)?,
+        "kml" => parse_map_kml(bytes)?,
+        "kmz" => parse_map_kmz(bytes)?,
+        "shp" => {
+            let shp = if bytes.is_empty() {
+                bundle_bytes(bundle, ".shp").ok_or_else(|| {
+                    error(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        "Shapefile 主文件内容缺失",
+                    )
+                })?
+            } else {
+                bytes.to_vec()
+            };
+            let stem = Path::new(file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let dbf = bundle_bytes_for_stem(bundle, stem, ".dbf")
+                .or_else(|| bundle_bytes(bundle, ".dbf"));
+            let prj = bundle_bytes_for_stem(bundle, stem, ".prj")
+                .or_else(|| bundle_bytes(bundle, ".prj"));
+            let (mut fc, total, trunc) = parse_map_shapefile(&shp, dbf.as_deref(), None)?;
+            validate_shapefile_crs(runtime, &mut fc, prj.as_deref())?;
+            (fc, total, trunc)
+        }
+        "zip" => parse_zip_map_vector(runtime, bytes)?,
+        _ => {
+            return Err(error(
+                NativeGisErrorCode::AoiFormatUnsupported,
+                "地图矢量图层仅支持 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ",
+            ))
+        }
+    };
+    build_map_vector_preview(fc, file_name, total_features, truncated)
+}
+
+fn build_map_vector_preview(
+    geojson: Value,
+    file_name: &str,
+    total_features: usize,
+    features_truncated: bool,
+) -> Result<Value, NativeGisError> {
+    let empty = Vec::new();
+    let features = geojson
+        .get("features")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    if features.is_empty() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "矢量文件不包含可用几何要素",
+        ));
+    }
+    let mut fields = BTreeSet::new();
+    for feature in features.iter().take(256) {
+        if let Some(properties) = feature.get("properties").and_then(Value::as_object) {
+            fields.extend(properties.keys().cloned());
+        }
+    }
+    let display_field = [
+        "lake_name",
+        "river_name",
+        "reach_id",
+        "node_id",
+        "lake_id",
+        "name",
+        "名称",
+    ]
+    .into_iter()
+    .find(|field| fields.contains(*field))
+    .map(ToOwned::to_owned)
+    .or_else(|| fields.iter().next().cloned());
+
+    let mut global_min_x = f64::INFINITY;
+    let mut global_min_y = f64::INFINITY;
+    let mut global_max_x = f64::NEG_INFINITY;
+    let mut global_max_y = f64::NEG_INFINITY;
+    let mut has_pts = false;
+    for feature in features {
+        if let Some(geom) = geometry_of(feature) {
+            let mut pts = Vec::new();
+            collect_points(geom, &mut pts);
+            for (x, y) in pts {
+                if x.is_finite() && y.is_finite() {
+                    global_min_x = global_min_x.min(x);
+                    global_min_y = global_min_y.min(y);
+                    global_max_x = global_max_x.max(x);
+                    global_max_y = global_max_y.max(y);
+                    has_pts = true;
+                }
+            }
+        }
+    }
+    if !has_pts {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "矢量要素缺少有效坐标",
+        ));
+    }
+    const POINT_PAD_DEG: f64 = 0.002;
+    if global_min_x == global_max_x {
+        global_min_x = (global_min_x - POINT_PAD_DEG).max(-180.0);
+        global_max_x = (global_max_x + POINT_PAD_DEG).min(180.0);
+    }
+    if global_min_y == global_max_y {
+        global_min_y = (global_min_y - POINT_PAD_DEG).max(-90.0);
+        global_max_y = (global_max_y + POINT_PAD_DEG).min(90.0);
+    }
+    let overall_bbox = bbox_value([global_min_x, global_min_y, global_max_x, global_max_y]);
+
+    Ok(json!({
+        "ok": true,
+        "path": file_name,
+        "file_name": file_name,
+        "source_kind": "content",
+        "geojson": geojson,
+        "total_features": total_features,
+        "rendered_features": features.len(),
+        "feature_preview_limit": MAX_MAP_VECTOR_FEATURES,
+        "features_truncated": features_truncated,
+        "fields": fields.into_iter().collect::<Vec<_>>(),
+        "display_field": display_field,
+        "bbox": overall_bbox,
+        "features": [
+            {
+                "id": "0",
+                "index": 1,
+                "source_index": 0,
+                "name": file_name,
+                "area_km2": Value::Null,
+                "bbox": overall_bbox,
+                "properties": {},
+            }
+        ],
+    }))
+}
+
+fn is_valid_any_map_geometry(geom: &Value) -> bool {
+    let Some(gtype) = geom.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match gtype {
+        "Point" => geom
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .is_some_and(|c| c.len() >= 2 && finite_number(c[0].as_f64()) && finite_number(c[1].as_f64())),
+        "MultiPoint" | "LineString" => geom
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .is_some_and(|pts| {
+                let min_len = if gtype == "LineString" { 2 } else { 1 };
+                pts.len() >= min_len
+                    && pts.iter().all(|c| {
+                        c.as_array().is_some_and(|p| {
+                            p.len() >= 2
+                                && finite_number(p[0].as_f64())
+                                && finite_number(p[1].as_f64())
+                        })
+                    })
+            }),
+        "MultiLineString" => geom
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .is_some_and(|lines| {
+                !lines.is_empty()
+                    && lines.iter().all(|line| {
+                        line.as_array().is_some_and(|pts| {
+                            pts.len() >= 2
+                                && pts.iter().all(|c| {
+                                    c.as_array().is_some_and(|p| {
+                                        p.len() >= 2
+                                            && finite_number(p[0].as_f64())
+                                            && finite_number(p[1].as_f64())
+                                    })
+                                })
+                        })
+                    })
+            }),
+        "Polygon" | "MultiPolygon" | "GeometryCollection" => polygonal_geometry(geom),
+        _ => false,
+    }
+}
+
+fn parse_map_geojson(bytes: &[u8]) -> Result<(Value, usize, bool), NativeGisError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "GeoJSON 不是有效 UTF-8",
+        )
+    })?;
+    let raw: Value = serde_json::from_str(text)
+        .map_err(|_| error(NativeGisErrorCode::AoiGeometryInvalid, "GeoJSON 无法解析"))?;
+    let raw_features: Vec<Value> = match raw.get("type").and_then(Value::as_str) {
+        Some("FeatureCollection") => raw
+            .get("features")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Some("Feature") => vec![raw],
+        Some(_) if is_valid_any_map_geometry(&raw) => vec![json!({
+            "type": "Feature",
+            "properties": {},
+            "geometry": raw,
+        })],
+        _ => Vec::new(),
+    };
+    let mut valid = Vec::new();
+    let mut total = 0usize;
+    for mut feat in raw_features {
+        let _ = normalize_geojson_polygon_rings(&mut feat);
+        if feat.get("geometry").is_some_and(is_valid_any_map_geometry) {
+            total += 1;
+            if valid.len() < MAX_MAP_VECTOR_FEATURES {
+                valid.push(feat);
+            }
+        }
+    }
+    if valid.is_empty() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "GeoJSON 不包含可用几何要素",
+        ));
+    }
+    let truncated = total > valid.len();
+    Ok((
+        json!({ "type": "FeatureCollection", "features": valid }),
+        total,
+        truncated,
+    ))
+}
+
+fn parse_kml_xy_list(value: &str) -> Result<Vec<[f64; 2]>, NativeGisError> {
+    let mut coords: Vec<[f64; 2]> = Vec::new();
+    for item in value.split_whitespace() {
+        let fields: Vec<&str> = item.split(',').collect();
+        if fields.len() < 2 {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "KML coordinates 无效",
+            ));
+        }
+        let x = fields[0]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| error(NativeGisErrorCode::AoiGeometryInvalid, "KML X 坐标无效"))?;
+        let y = fields[1]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| error(NativeGisErrorCode::AoiGeometryInvalid, "KML Y 坐标无效"))?;
+        push_deduped_point(&mut coords, x, y);
+    }
+    Ok(coords)
+}
+
+fn parse_map_kml(bytes: &[u8]) -> Result<(Value, usize, bool), NativeGisError> {
+    if let Ok(poly_fc) = parse_kml(bytes) {
+        let count = poly_fc
+            .get("features")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if count > 0 {
+            return Ok((poly_fc, count, false));
+        }
+    }
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut features = Vec::new();
+    let mut total = 0usize;
+    let mut placemark_name: Option<String> = None;
+    let mut capture_name = false;
+    let mut name_text = String::new();
+    let mut geom_tag: Option<&'static str> = None;
+    let mut capture_coords = false;
+    let mut coord_text = String::new();
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(ev)) => match local_name(ev.name().as_ref()) {
+                b"Placemark" => placemark_name = None,
+                b"name" if geom_tag.is_none() => {
+                    capture_name = true;
+                    name_text.clear();
+                }
+                b"Point" => geom_tag = Some("Point"),
+                b"LineString" => geom_tag = Some("LineString"),
+                b"coordinates" if geom_tag.is_some() => {
+                    capture_coords = true;
+                    coord_text.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Text(ev)) => {
+                if capture_coords {
+                    coord_text.push_str(&String::from_utf8_lossy(ev.as_ref()));
+                } else if capture_name {
+                    name_text.push_str(&String::from_utf8_lossy(ev.as_ref()));
+                }
+            }
+            Ok(Event::CData(ev)) => {
+                if capture_coords {
+                    coord_text.push_str(&String::from_utf8_lossy(ev.as_ref()));
+                } else if capture_name {
+                    name_text.push_str(&String::from_utf8_lossy(ev.as_ref()));
+                }
+            }
+            Ok(Event::End(ev)) => match local_name(ev.name().as_ref()) {
+                b"name" if capture_name => {
+                    let trimmed = name_text.trim();
+                    if !trimmed.is_empty() {
+                        placemark_name = Some(trimmed.to_owned());
+                    }
+                    capture_name = false;
+                }
+                b"coordinates" if capture_coords => {
+                    let pts = parse_kml_xy_list(&coord_text)?;
+                    let props = placemark_name
+                        .as_ref()
+                        .map(|n| json!({ "name": n }))
+                        .unwrap_or_else(|| json!({}));
+                    match geom_tag {
+                        Some("Point") if !pts.is_empty() => {
+                            total += 1;
+                            if features.len() < MAX_MAP_VECTOR_FEATURES {
+                                features.push(json!({
+                                    "type": "Feature",
+                                    "properties": props,
+                                    "geometry": { "type": "Point", "coordinates": [pts[0][0], pts[0][1]] }
+                                }));
+                            }
+                        }
+                        Some("LineString") if pts.len() >= 2 => {
+                            total += 1;
+                            if features.len() < MAX_MAP_VECTOR_FEATURES {
+                                let line: Vec<Value> =
+                                    pts.into_iter().map(|[x, y]| json!([x, y])).collect();
+                                features.push(json!({
+                                    "type": "Feature",
+                                    "properties": props,
+                                    "geometry": { "type": "LineString", "coordinates": line }
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                    capture_coords = false;
+                }
+                b"Point" | b"LineString" => geom_tag = None,
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(_) => {
+                return Err(error(
+                    NativeGisErrorCode::AoiGeometryInvalid,
+                    "KML XML 无法解析",
+                ))
+            }
+            _ => {}
+        }
+        buffer.clear();
+    }
+    if features.is_empty() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "KML 不包含可用几何要素",
+        ));
+    }
+    let truncated = total > features.len();
+    Ok((
+        json!({ "type": "FeatureCollection", "features": features }),
+        total,
+        truncated,
+    ))
+}
+
+fn parse_map_kmz(bytes: &[u8]) -> Result<(Value, usize, bool), NativeGisError> {
+    let entries = read_zip_entries_with_limit(
+        bytes,
+        "KMZ",
+        MAX_MAP_VECTOR_BYTES,
+        MAX_MAP_VECTOR_UNCOMPRESSED,
+    )?;
+    let kml = entries
+        .iter()
+        .find(|(name, _)| {
+            Path::new(name)
+                .file_name()
+                .and_then(|v| v.to_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("doc.kml"))
+        })
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|(name, _)| name.to_ascii_lowercase().ends_with(".kml"))
+        })
+        .map(|(_, data)| data.clone())
+        .ok_or_else(|| error(NativeGisErrorCode::AoiGeometryInvalid, "KMZ 不包含 KML"))?;
+    parse_map_kml(&kml)
+}
+
+fn parse_zip_map_vector(
+    runtime: Option<&NativeGisRuntime>,
+    bytes: &[u8],
+) -> Result<(Value, usize, bool), NativeGisError> {
+    let entries = read_zip_entries_with_limit(
+        bytes,
+        "ZIP",
+        MAX_MAP_VECTOR_BYTES,
+        MAX_MAP_VECTOR_UNCOMPRESSED,
+    )?;
+    let shp_entries: Vec<&(String, Vec<u8>)> = entries
+        .iter()
+        .filter(|(name, _)| name.to_ascii_lowercase().ends_with(".shp"))
+        .collect();
+    if !shp_entries.is_empty() {
+        let multi_layer = shp_entries.len() > 1;
+        let mut combined_features: Vec<Value> = Vec::new();
+        let mut total_count = 0usize;
+        let mut truncated = false;
+        for (shp_name, shp_bytes) in shp_entries {
+            let stem = Path::new(shp_name)
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default();
+            let dbf = bundle_bytes_for_stem(&entries, stem, ".dbf")
+                .or_else(|| (!multi_layer).then(|| bundle_bytes(&entries, ".dbf")).flatten());
+            let prj = bundle_bytes_for_stem(&entries, stem, ".prj")
+                .or_else(|| bundle_bytes(&entries, ".prj"));
+            let layer_tag = multi_layer.then_some(stem);
+            let Ok((mut layer_fc, layer_total, layer_trunc)) =
+                parse_map_shapefile(shp_bytes, dbf.as_deref(), layer_tag)
+            else {
+                continue;
+            };
+            validate_shapefile_crs(runtime, &mut layer_fc, prj.as_deref())?;
+            total_count += layer_total;
+            truncated |= layer_trunc;
+            if let Some(arr) = layer_fc.get_mut("features").and_then(Value::as_array_mut) {
+                for feat in arr.drain(..) {
+                    if combined_features.len() < MAX_MAP_VECTOR_FEATURES {
+                        combined_features.push(feat);
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        if combined_features.is_empty() {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "ZIP Shapefile 不包含可用点、线或面要素",
+            ));
+        }
+        return Ok((
+            json!({ "type": "FeatureCollection", "features": combined_features }),
+            total_count,
+            truncated,
+        ));
+    }
+    if let Some((_, kml_bytes)) = entries
+        .iter()
+        .find(|(name, _)| {
+            Path::new(name)
+                .file_name()
+                .and_then(|v| v.to_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("doc.kml"))
+        })
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|(name, _)| name.to_ascii_lowercase().ends_with(".kml"))
+        })
+    {
+        return parse_map_kml(kml_bytes);
+    }
+    if let Some((_, gj_bytes)) = entries.iter().find(|(name, _)| {
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".geojson") || lower.ends_with(".json") || lower.ends_with(".geojsonl")
+    }) {
+        return parse_map_geojson(gj_bytes);
+    }
+    Err(error(
+        NativeGisErrorCode::AoiFormatUnsupported,
+        "ZIP 中不包含可用 Shapefile (.shp)、GeoJSON 或 KML 矢量文件",
+    ))
+}
+
+fn read_zip_entries_with_limit(
+    bytes: &[u8],
+    label: &str,
+    max_entry_bytes: usize,
+    max_total_uncompressed: usize,
+) -> Result<Vec<(String, Vec<u8>)>, NativeGisError> {
+    const EOCD: u32 = 0x0605_4b50;
+    const CENTRAL: u32 = 0x0201_4b50;
+    const LOCAL: u32 = 0x0403_4b50;
+    const MAX_ZIP_ENTRIES: usize = 512;
+
+    let start = bytes.len().saturating_sub(65_557);
+    let eocd = (start..bytes.len().saturating_sub(3))
+        .rev()
+        .find(|offset| read_u32(bytes, *offset) == Some(EOCD))
+        .ok_or_else(|| {
+            error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                format!("{label} 不是有效 ZIP"),
+            )
+        })?;
+    let comment_len = read_u16(bytes, eocd + 20).unwrap_or(0) as usize;
+    if eocd + 22 + comment_len != bytes.len() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            format!("{label} ZIP 结束记录不完整"),
+        ));
+    }
+    let count = (read_u16(bytes, eocd + 10).unwrap_or(0) as usize).min(MAX_ZIP_ENTRIES);
+    let central_size = read_u32(bytes, eocd + 12).unwrap_or(0) as usize;
+    let central_offset = read_u32(bytes, eocd + 16).unwrap_or(0) as usize;
+    let central_end = central_offset.saturating_add(central_size);
+    if central_end > bytes.len() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            format!("{label} ZIP 目录损坏"),
+        ));
+    }
+    let mut entries = Vec::new();
+    let mut total_uncompressed = 0usize;
+    let mut cursor = central_offset;
+    for _ in 0..count {
+        if read_u32(bytes, cursor) != Some(CENTRAL) || cursor + 46 > central_end {
+            break;
+        }
+        let method = read_u16(bytes, cursor + 10).unwrap_or(u16::MAX);
+        let compressed_size = read_u32(bytes, cursor + 20).unwrap_or(0) as usize;
+        let uncompressed_size = read_u32(bytes, cursor + 24).unwrap_or(0) as usize;
+        let name_len = read_u16(bytes, cursor + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16(bytes, cursor + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16(bytes, cursor + 32).unwrap_or(0) as usize;
+        let local_offset = read_u32(bytes, cursor + 42).unwrap_or(0) as usize;
+        let name_start = cursor + 46;
+        let name_end = name_start.saturating_add(name_len);
+        let next = name_end
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
+        if next > central_end {
+            break;
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..name_end]).to_string();
+        cursor = next;
+
+        let base_name = Path::new(&name)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("");
+        if name.ends_with('/') || name.starts_with("__MACOSX/") || base_name.starts_with("._") {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let wanted = lower.ends_with(".shp")
+            || lower.ends_with(".dbf")
+            || lower.ends_with(".prj")
+            || lower.ends_with(".cpg")
+            || lower.ends_with(".kml")
+            || lower.ends_with(".geojson")
+            || lower.ends_with(".json");
+        if !wanted {
+            continue;
+        }
+        if uncompressed_size > max_entry_bytes
+            || total_uncompressed.saturating_add(uncompressed_size) > max_total_uncompressed
+            || read_u32(bytes, local_offset) != Some(LOCAL)
+        {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                format!("{label} 矢量条目大小超限或文件损坏"),
+            ));
+        }
+        let local_name_len = read_u16(bytes, local_offset + 26).unwrap_or(0) as usize;
+        let local_extra_len = read_u16(bytes, local_offset + 28).unwrap_or(0) as usize;
+        let data_start = local_offset
+            .saturating_add(30)
+            .saturating_add(local_name_len)
+            .saturating_add(local_extra_len);
+        let data_end = data_start.saturating_add(compressed_size);
+        if data_end > bytes.len() {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                format!("{label} 条目数据损坏"),
+            ));
+        }
+        let compressed = &bytes[data_start..data_end];
+        let mut output = Vec::with_capacity(uncompressed_size);
+        match method {
+            0 => {
+                if compressed.len() != uncompressed_size || compressed.len() > max_entry_bytes {
+                    return Err(error(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("{label} 条目实际大小与声明不符或超过上限"),
+                    ));
+                }
+                output.extend_from_slice(compressed);
+            }
+            8 => {
+                DeflateDecoder::new(compressed)
+                    .take(max_entry_bytes as u64 + 1)
+                    .read_to_end(&mut output)
+                    .map_err(|_| {
+                        error(
+                            NativeGisErrorCode::AoiGeometryInvalid,
+                            format!("{label} 解压失败"),
+                        )
+                    })?;
+                if output.len() > max_entry_bytes || output.len() != uncompressed_size {
+                    return Err(error(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("{label} 条目实际解压大小与声明不符或超过上限"),
+                    ));
+                }
+            }
+            _ => {
+                return Err(error(
+                    NativeGisErrorCode::AoiFormatUnsupported,
+                    format!("{label} 使用了不支持的压缩方法"),
+                ))
+            }
+        }
+        total_uncompressed = total_uncompressed.saturating_add(output.len());
+        entries.push((name, output));
+    }
+    Ok(entries)
+}
+
+fn parse_map_shapefile(
+    shp: &[u8],
+    dbf: Option<&[u8]>,
+    layer_tag: Option<&str>,
+) -> Result<(Value, usize, bool), NativeGisError> {
+    let magic = shp
+        .get(0..4)
+        .and_then(|value| value.try_into().ok())
+        .map(i32::from_be_bytes);
+    if shp.len() < 100 || magic != Some(9994) {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "Shapefile 主文件头无效",
+        ));
+    }
+    let shape_type = read_i32_le(shp, 32).unwrap_or(-1);
+    if !matches!(
+        shape_type,
+        0 | 1 | 3 | 5 | 8 | 11 | 13 | 15 | 18 | 21 | 23 | 25 | 28
+    ) {
+        return Err(error(
+            NativeGisErrorCode::AoiFormatUnsupported,
+            format!("暂不支持该 Shapefile 几何类型 ({shape_type})"),
+        ));
+    }
+    let properties = dbf.map(parse_dbf).transpose()?.unwrap_or_default();
+    let mut features = Vec::new();
+    let mut total_valid = 0usize;
+    let mut record_index = 0usize;
+    let mut cursor = 100usize;
+    while cursor + 8 <= shp.len() {
+        let content_words = shp
+            .get(cursor + 4..cursor + 8)
+            .and_then(|value| value.try_into().ok())
+            .map(u32::from_be_bytes)
+            .unwrap_or(0) as usize;
+        let start = cursor + 8;
+        let end = start.saturating_add(content_words.saturating_mul(2));
+        if end > shp.len() {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "Shapefile 记录被截断",
+            ));
+        }
+        let content = &shp[start..end];
+        let record_type = read_i32_le(content, 0).unwrap_or(-1);
+        let current_idx = record_index;
+        record_index += 1;
+        cursor = end;
+        if record_type == 0 {
+            continue;
+        }
+        let geometry_opt = match record_type {
+            1 | 11 | 21 => parse_point_record(content)?,
+            8 | 18 | 28 => parse_multipoint_record(content)?,
+            3 | 13 | 23 => parse_polyline_record(content)?,
+            5 | 15 | 25 => parse_polygon_record(content).ok(),
+            _ => {
+                return Err(error(
+                    NativeGisErrorCode::AoiFormatUnsupported,
+                    format!("Shapefile 记录包含不支持的几何类型 ({record_type})"),
+                ))
+            }
+        };
+        let Some(geometry) = geometry_opt else {
+            continue;
+        };
+        total_valid += 1;
+        if features.len() < MAX_MAP_VECTOR_FEATURES {
+            let mut prop = properties.get(current_idx).cloned().unwrap_or_default();
+            if let Some(tag) = layer_tag {
+                prop.entry("layer".to_owned())
+                    .or_insert_with(|| Value::String(tag.to_owned()));
+            }
+            features.push(json!({
+                "type": "Feature",
+                "id": total_valid.to_string(),
+                "properties": prop,
+                "geometry": geometry,
+            }));
+        }
+    }
+    if features.is_empty() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "Shapefile 不包含可用点、线或面要素",
+        ));
+    }
+    let truncated = total_valid > features.len();
+    Ok((
+        json!({ "type": "FeatureCollection", "features": features }),
+        total_valid,
+        truncated,
+    ))
+}
+
+fn is_shapefile_nodata_coord(v: f64) -> bool {
+    !v.is_finite() || v <= -1.0e38
+}
+
+fn parse_point_record(content: &[u8]) -> Result<Option<Value>, NativeGisError> {
+    if content.len() < 20 {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "Shapefile Point 记录被截断",
+        ));
+    }
+    let x = read_f64_le(content, 4).unwrap_or(f64::NAN);
+    let y = read_f64_le(content, 12).unwrap_or(f64::NAN);
+    if is_shapefile_nodata_coord(x) || is_shapefile_nodata_coord(y) {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "type": "Point",
+        "coordinates": [normalize_zero(x), normalize_zero(y)],
+    })))
+}
+
+fn parse_multipoint_record(content: &[u8]) -> Result<Option<Value>, NativeGisError> {
+    let num_points = read_i32_le(content, 36).unwrap_or(-1);
+    if num_points <= 0 {
+        return Ok(None);
+    }
+    let count = num_points as usize;
+    let pts_start = 40usize;
+    if pts_start.saturating_add(count.saturating_mul(16)) > content.len() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "Shapefile MultiPoint 坐标被截断",
+        ));
+    }
+    let mut coords = Vec::with_capacity(count);
+    for idx in 0..count {
+        let off = pts_start + idx * 16;
+        let x = read_f64_le(content, off).unwrap_or(f64::NAN);
+        let y = read_f64_le(content, off + 8).unwrap_or(f64::NAN);
+        if is_shapefile_nodata_coord(x) || is_shapefile_nodata_coord(y) {
+            continue;
+        }
+        coords.push(json!([normalize_zero(x), normalize_zero(y)]));
+    }
+    if coords.is_empty() {
+        return Ok(None);
+    }
+    if coords.len() == 1 {
+        Ok(Some(json!({
+            "type": "Point",
+            "coordinates": coords.into_iter().next().unwrap(),
+        })))
+    } else {
+        Ok(Some(json!({
+            "type": "MultiPoint",
+            "coordinates": coords,
+        })))
+    }
+}
+
+fn parse_polyline_record(content: &[u8]) -> Result<Option<Value>, NativeGisError> {
+    let parts = read_i32_le(content, 36).unwrap_or(-1);
+    let points = read_i32_le(content, 40).unwrap_or(-1);
+    if parts <= 0 || points < 2 {
+        return Ok(None);
+    }
+    let parts = parts as usize;
+    let points = points as usize;
+    let parts_start = 44usize;
+    let points_start = parts_start.saturating_add(parts.saturating_mul(4));
+    if points_start.saturating_add(points.saturating_mul(16)) > content.len() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "Shapefile PolyLine 坐标被截断",
+        ));
+    }
+    let mut starts = Vec::with_capacity(parts);
+    for idx in 0..parts {
+        starts.push(read_i32_le(content, parts_start + idx * 4).unwrap_or(-1));
+    }
+    let mut lines: Vec<Vec<Value>> = Vec::new();
+    for idx in 0..parts {
+        let start = starts[idx];
+        let end = starts.get(idx + 1).copied().unwrap_or(points as i32);
+        if start < 0 || end <= start || end as usize > points {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "Shapefile PolyLine 分段范围无效",
+            ));
+        }
+        let mut coords: Vec<[f64; 2]> = Vec::new();
+        for pt_idx in start as usize..end as usize {
+            let off = points_start + pt_idx * 16;
+            let x = read_f64_le(content, off).unwrap_or(f64::NAN);
+            let y = read_f64_le(content, off + 8).unwrap_or(f64::NAN);
+            if is_shapefile_nodata_coord(x) || is_shapefile_nodata_coord(y) {
+                continue;
+            }
+            push_deduped_point(&mut coords, x, y);
+        }
+        if coords.len() >= 2 {
+            lines.push(coords.into_iter().map(|[x, y]| json!([x, y])).collect());
+        }
+    }
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    if lines.len() == 1 {
+        Ok(Some(json!({
+            "type": "LineString",
+            "coordinates": lines.into_iter().next().unwrap(),
+        })))
+    } else {
+        Ok(Some(json!({
+            "type": "MultiLineString",
+            "coordinates": lines,
+        })))
+    }
+}

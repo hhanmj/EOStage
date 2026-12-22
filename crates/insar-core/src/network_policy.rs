@@ -117,8 +117,19 @@ impl NetworkSourceChannel {
         match raw.trim().to_ascii_lowercase().as_str() {
             "gee" | "google_earth_engine" | "earthengine" => Some(Self::Gee),
             "bhoonidhi" | "isro" | "isro_bhoonidhi" | "nisar_s" => Some(Self::Bhoonidhi),
-            "earthdata" | "asf" | "asf_sentinel1" | "asf_nisar" | "lpdaac" | "nisar_dem_asf"
-            | "orbit" => Some(Self::Earthdata),
+            "earthdata"
+            | "asf"
+            | "asf_sentinel1"
+            | "asf_nisar"
+            | "lpdaac"
+            | "nisar_dem_asf"
+            | "orbit"
+            | "podaac"
+            | "pocloud"
+            | "swot"
+            | "swot_l2_hr"
+            | "swot_l2_hydrology"
+            | "science.swot.l2-hr.hydrology.v1" => Some(Self::Earthdata),
             "cdse" | "copernicus" => Some(Self::Cdse),
             "usgs" | "usgs_m2m" | "earthexplorer" => Some(Self::UsgsM2m),
             "dem" | "opentopography" | "cop30" | "cop90" | "nasadem" | "aw3d30" | "gem15" => {
@@ -148,6 +159,7 @@ impl NetworkSourceChannel {
         {
             Some(Self::Bhoonidhi)
         } else if dns_name_matches(&host, "earthdata.nasa.gov")
+            || dns_name_matches(&host, "earthdatacloud.nasa.gov")
             || dns_name_matches(&host, "asf.alaska.edu")
             || dns_name_matches(&host, "lpdaac.usgs.gov")
             || dns_name_matches(&host, "cmr.earthdata.nasa.gov")
