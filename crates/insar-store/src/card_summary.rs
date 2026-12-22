@@ -2754,10 +2754,7 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
                         .or_else(|| json_str(m.get("swot_subproduct")))
                 });
                 let explicit_res = meta.and_then(|m| json_str(m.get("resolution")));
-                for cand in explicit
-                    .into_iter()
-                    .chain(item_text_candidates(item, dest).into_iter())
-                {
+                for cand in explicit.into_iter().chain(item_text_candidates(item, dest)) {
                     let up = cand.to_ascii_uppercase();
                     if up.contains("RASTER_100M")
                         || up == "RASTER 100M"

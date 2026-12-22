@@ -120,13 +120,17 @@ impl SwotSubtypeFilter {
     }
 
     pub(crate) fn is_compatible_with(self, subproduct: SwotSubproductFilter) -> bool {
-        match (subproduct, self) {
-            (_, Self::All) | (SwotSubproductFilter::All, _) => true,
-            (SwotSubproductFilter::LakeSp, Self::Obs | Self::Prior | Self::Unassigned) => true,
-            (SwotSubproductFilter::RiverSp, Self::Reach | Self::Node) => true,
-            (SwotSubproductFilter::Raster, Self::Res100m | Self::Res250m) => true,
-            _ => false,
-        }
+        matches!(
+            (subproduct, self),
+            (_, Self::All)
+                | (SwotSubproductFilter::All, _)
+                | (
+                    SwotSubproductFilter::LakeSp,
+                    Self::Obs | Self::Prior | Self::Unassigned
+                )
+                | (SwotSubproductFilter::RiverSp, Self::Reach | Self::Node)
+                | (SwotSubproductFilter::Raster, Self::Res100m | Self::Res250m)
+        )
     }
 
     pub(crate) fn matches_parsed(self, subtype: Option<&str>, resolution: Option<&str>) -> bool {
@@ -1548,7 +1552,7 @@ mod tests {
         }));
         let parsed = validate_swot_l2_request_stateless(&ok_req).expect("should validate");
         assert_eq!(parsed.subproduct, SwotSubproductFilter::LakeSp);
-        assert_eq!(parsed.subtype, SwotSubtypeFilter::LakeObs);
+        assert_eq!(parsed.subtype, SwotSubtypeFilter::Obs);
         assert_eq!(parsed.cycle, Some(12));
         assert_eq!(parsed.pass, Some(245));
         assert_eq!(parsed.continent_code.as_deref(), Some("AS"));
@@ -1618,6 +1622,7 @@ mod tests {
         let meta = parse_swot_asset_metadata(
             "SWOT_L2_HR_RiverSP_Reach_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip",
             "SWOT_L2_HR_RiverSP_D",
+            &json!({}),
         );
         assert_eq!(meta.subproduct, "RiverSP");
         assert_eq!(meta.subtype.as_deref(), Some("Reach"));
@@ -1738,10 +1743,25 @@ mod tests {
             "gee_params": { "subproduct": "LakeSP", "subtype": "Obs" }
         }));
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let result = execute_swot_l2_query_with_hooks(tmp.path(), &req, &base_url, true, None)
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-swot-l2-loopback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        std::fs::write(
+            tmp.join("network-settings.json"),
+            serde_json::to_vec(&json!({ "mpc_test_base_url": format!("http://{addr}") }))
+                .expect("network settings fixture"),
+        )
+        .expect("write network settings fixture");
+        let result = execute_swot_l2_query_with_hooks(&tmp, &req, &base_url, true, None)
             .expect("loopback search should succeed");
         server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&tmp);
 
         let items = result["items"].as_array().expect("items array");
         assert_eq!(
