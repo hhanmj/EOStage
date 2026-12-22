@@ -190,7 +190,7 @@ fn negative_path_leaked_canary_makes_suite_fail() {
     let canary = "tok_FAKE/9876+eval=01".to_owned();
     let encoded = percent_encode_rfc3986(&canary);
     let audit = audit_redaction(
-        &[canary.clone()],
+        std::slice::from_ref(&canary),
         &[(
             "outbound_000",
             &format!("https://example.invalid/?k={encoded}"),

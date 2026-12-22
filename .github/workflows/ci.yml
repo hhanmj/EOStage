@@ -207,6 +207,12 @@ jobs:
           . .\scripts\initialize_windows_native_build.ps1
           cargo test --locked --workspace --doc
 
+      - name: Build GeoAgent replay harness
+        shell: powershell
+        run: |
+          . .\scripts\initialize_windows_native_build.ps1
+          cargo build --locked -p insar-agent --bin eval_replay
+
       - name: Run GeoAgent replay evaluation suite
         shell: powershell
         run: |

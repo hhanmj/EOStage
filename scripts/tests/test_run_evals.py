@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -259,6 +260,67 @@ class TestRunEvals(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc_schema, run_evals.EXIT_CONTRACT_ERROR)
+
+    def test_harness_bin_resolution_is_target_dir_aware_and_errors_clearly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target_dir = tmp_path / "shared-target"
+            debug_bin = target_dir / "debug" / run_evals.harness_bin_name()
+            debug_bin.parent.mkdir(parents=True)
+            debug_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            previous_env = os.environ.get("CARGO_TARGET_DIR")
+            previous_bin_env = os.environ.get(run_evals.HARNESS_BIN_ENV)
+            os.environ["CARGO_TARGET_DIR"] = str(target_dir)
+            os.environ.pop(run_evals.HARNESS_BIN_ENV, None)
+            try:
+                # CARGO_TARGET_DIR-aware lookup finds the debug binary.
+                resolved, error = run_evals.resolve_harness_bin(None)
+                self.assertEqual(error, "")
+                self.assertEqual(resolved, debug_bin)
+
+                # Explicit --harness-bin wins when it exists.
+                explicit = tmp_path / "explicit" / run_evals.harness_bin_name()
+                explicit.parent.mkdir(parents=True)
+                explicit.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                resolved, error = run_evals.resolve_harness_bin(explicit)
+                self.assertEqual(error, "")
+                self.assertEqual(resolved, explicit)
+
+                # Missing binary yields a clear build hint, never a silent build.
+                missing = tmp_path / "does-not-exist" / run_evals.harness_bin_name()
+                resolved, error = run_evals.resolve_harness_bin(missing)
+                self.assertIsNone(resolved)
+                self.assertIn("prebuilt eval_replay binary not found", error)
+                self.assertIn("cargo build --locked -p insar-agent --bin eval_replay", error)
+
+                debug_bin.unlink()
+                resolved, error = run_evals.resolve_harness_bin(None)
+                self.assertIsNone(resolved)
+                self.assertIn("prebuilt eval_replay binary not found", error)
+                self.assertIn(str(target_dir), error)
+            finally:
+                if previous_env is None:
+                    os.environ.pop("CARGO_TARGET_DIR", None)
+                else:
+                    os.environ["CARGO_TARGET_DIR"] = previous_env
+                if previous_bin_env is None:
+                    os.environ.pop(run_evals.HARNESS_BIN_ENV, None)
+                else:
+                    os.environ[run_evals.HARNESS_BIN_ENV] = previous_bin_env
+
+            # CLI: a missing harness binary is a contract error (exit code 2).
+            rc_missing = run_evals.main(
+                [
+                    "--mode",
+                    "replay",
+                    "--harness-bin",
+                    str(tmp_path / "missing-bin"),
+                    "--results-dir",
+                    str(tmp_path / "results"),
+                ]
+            )
+            self.assertEqual(rc_missing, run_evals.EXIT_CONTRACT_ERROR)
 
 
 if __name__ == "__main__":

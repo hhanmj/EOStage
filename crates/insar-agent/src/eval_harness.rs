@@ -371,14 +371,23 @@ fn run_replay_in_root(
         .session_id;
     host.permission_mode_set_session(&session_id, Some(mode))?;
 
-    if let Some(batch_id) = &case.env_profile.active_batch_id {
+    // Seed the session workspace so `working_aoi` references resolve against the
+    // fixture area, not the empty default. `state: "none"` means no area.
+    let working_aoi_request = case
+        .env_profile
+        .working_aoi
+        .as_ref()
+        .filter(|aoi| aoi.get("state").and_then(Value::as_str) != Some("none"))
+        .cloned();
+    if working_aoi_request.is_some() || case.env_profile.active_batch_id.is_some() {
+        let active_batch_revision = case.env_profile.active_batch_id.as_ref().map(|_| 0u64);
         host.session_set_working_aoi(
             &session_id,
+            working_aoi_request,
             None,
+            case.env_profile.active_batch_id.clone(),
             None,
-            Some(batch_id.clone()),
-            None,
-            Some(0),
+            active_batch_revision,
         )?;
     }
 
@@ -999,9 +1008,11 @@ impl Model for ReplayModel {
     ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>> {
         let frames = self.0.turns.lock().unwrap().pop_front();
         Box::pin(async move {
-            let frames = frames.ok_or_else(|| {
-                ModelError::new(insar_agent_model::ErrorKind::InvalidResponse, None)
-            })?;
+            // Running out of recorded turns means the fixture bundle never
+            // predicted this extra model call; surface it as a capability error
+            // instead of panicking so the case fails deterministically.
+            let frames = frames
+                .ok_or_else(|| ModelError::new(insar_agent_model::ErrorKind::Capability, None))?;
             replay(Protocol::ChatCompletions, &frames, cancel, |event| {
                 emit(event)
             })

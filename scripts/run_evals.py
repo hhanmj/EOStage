@@ -3,10 +3,15 @@
 
 Modes:
   --mode replay (default, zero model cost, CI gate):
-      Validates evals/cases/*.json against evals/schema.json, invokes the Rust
-      replay harness (crates/insar-agent/src/bin/eval_replay.rs), evaluates
-      composable assertions (including raw + percent-encoded canary redaction),
-      writes evals/results/summary.json, and prints a concise summary table.
+      Validates evals/cases/*.json against evals/schema.json, invokes the prebuilt
+      Rust replay harness binary `eval_replay`
+      (crates/insar-agent/src/bin/eval_replay.rs), evaluates composable
+      assertions (including raw + percent-encoded canary redaction), writes
+      evals/results/summary.json, and prints a concise summary table.
+      Build the harness first with:
+          cargo build --locked -p insar-agent --bin eval_replay
+      The binary is located via --harness-bin, EOSTAGE_EVAL_HARNESS_BIN, or the
+      Cargo target directory reported by `cargo metadata` / CARGO_TARGET_DIR.
 
   --mode live (documented stub):
       Validates cases, enforces timeout and USD budget ceilings, and requires
@@ -39,6 +44,79 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMA = REPO_ROOT / "evals" / "schema.json"
 DEFAULT_CASES_DIR = REPO_ROOT / "evals" / "cases"
 DEFAULT_RESULTS_DIR = REPO_ROOT / "evals" / "results"
+
+HARNESS_BUILD_HINT = "cargo build --locked -p insar-agent --bin eval_replay"
+HARNESS_BIN_ENV = "EOSTAGE_EVAL_HARNESS_BIN"
+
+
+def harness_bin_name() -> str:
+    return "eval_replay.exe" if os.name == "nt" else "eval_replay"
+
+
+def resolve_cargo_target_dir() -> Path:
+    """Returns the Cargo target directory without building anything.
+
+    Honors CARGO_TARGET_DIR first, then the `cargo metadata` target_directory
+    (which also picks up a target-dir configured in .cargo/config.toml), and
+    finally falls back to the repository default `target/`.
+    """
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        env_path = Path(env_target).expanduser()
+        return env_path if env_path.is_absolute() else (REPO_ROOT / env_path)
+    try:
+        proc = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode == 0:
+            target = json.loads(proc.stdout).get("target_directory")
+            if isinstance(target, str) and target:
+                return Path(target)
+    except (OSError, json.JSONDecodeError, subprocess.TimeoutExpired):
+        pass
+    return REPO_ROOT / "target"
+
+
+def resolve_harness_bin(explicit: Path | None) -> tuple[Path | None, str]:
+    """Locates the prebuilt `eval_replay` binary; never builds it implicitly.
+
+    Returns `(path, "")` when found or `(None, message)` with the searched
+    locations and the build command when missing.
+    """
+    requested = explicit
+    source = "--harness-bin"
+    if requested is None:
+        env_bin = os.environ.get(HARNESS_BIN_ENV, "").strip()
+        if env_bin:
+            requested = Path(env_bin)
+            source = HARNESS_BIN_ENV
+    if requested is not None:
+        candidate = requested if requested.is_absolute() else (REPO_ROOT / requested)
+        if candidate.is_file():
+            return candidate, ""
+        return None, (
+            f"prebuilt eval_replay binary not found at '{candidate}' (from {source}); "
+            f"build it with `{HARNESS_BUILD_HINT}` or point {source} at the binary"
+        )
+
+    target_dir = resolve_cargo_target_dir()
+    name = harness_bin_name()
+    searched = [target_dir / profile / name for profile in ("debug", "release")]
+    existing = [path for path in searched if path.is_file()]
+    if existing:
+        # Prefer the most recently built artifact so a stale profile never wins.
+        existing.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        return existing[0], ""
+    searched_text = ", ".join(f"'{path}'" for path in searched)
+    return None, (
+        f"prebuilt eval_replay binary not found (searched {searched_text}); "
+        f"build it with `{HARNESS_BUILD_HINT}` or pass --harness-bin / set {HARNESS_BIN_ENV}"
+    )
 
 
 def _json_type_matches(expected: str, value: Any) -> bool:
@@ -343,33 +421,17 @@ def load_and_validate_cases(
 def invoke_replay_harness(
     cases_dir: Path,
     transcripts_dir: Path,
-    harness_bin: Path | None,
+    harness_bin: Path,
     timeout_sec: int,
 ) -> tuple[bool, str]:
     transcripts_dir.mkdir(parents=True, exist_ok=True)
-    if harness_bin is not None:
-        cmd = [
-            str(harness_bin),
-            "--cases-dir",
-            str(cases_dir),
-            "--out-dir",
-            str(transcripts_dir),
-        ]
-    else:
-        cmd = [
-            "cargo",
-            "run",
-            "-q",
-            "-p",
-            "insar-agent",
-            "--bin",
-            "eval_replay",
-            "--",
-            "--cases-dir",
-            str(cases_dir),
-            "--out-dir",
-            str(transcripts_dir),
-        ]
+    cmd = [
+        str(harness_bin),
+        "--cases-dir",
+        str(cases_dir),
+        "--out-dir",
+        str(transcripts_dir),
+    ]
     try:
         proc = subprocess.run(
             cmd,
@@ -492,13 +554,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--transcripts-dir",
         type=Path,
         default=None,
-        help="Use pre-generated transcripts in this directory instead of invoking cargo.",
+        help="Use pre-generated transcripts in this directory instead of invoking the harness.",
     )
     parser.add_argument(
         "--harness-bin",
         type=Path,
         default=None,
-        help="Optional path to a prebuilt eval_replay binary.",
+        help=(
+            "Path to a prebuilt eval_replay binary (default: EOSTAGE_EVAL_HARNESS_BIN, "
+            "then the Cargo target dir from `cargo metadata` / CARGO_TARGET_DIR)."
+        ),
     )
     parser.add_argument(
         "--validate-only",
@@ -546,10 +611,14 @@ def main(argv: list[str] | None = None) -> int:
 
     transcripts_dir = args.transcripts_dir or (args.results_dir / "transcripts")
     if args.transcripts_dir is None:
+        harness_bin, resolve_error = resolve_harness_bin(args.harness_bin)
+        if harness_bin is None:
+            print(f"[harness error] {resolve_error}", file=sys.stderr)
+            return EXIT_CONTRACT_ERROR
         ok, err_msg = invoke_replay_harness(
             cases_dir=args.cases_dir,
             transcripts_dir=transcripts_dir,
-            harness_bin=args.harness_bin,
+            harness_bin=harness_bin,
             timeout_sec=args.harness_timeout_sec,
         )
         if not ok:
