@@ -216,7 +216,7 @@ import {
 import { DownloadDestinationConfirmation } from "@/components/DownloadDestinationConfirmation";
 import { createDownloadAcquisitionDraft, type DownloadAcquisitionDraft } from "@/lib/downloadDestinationConfirmation";
 import { DesktopBhoonidhiAccountPanel, DesktopCdseAccountPanel, DesktopEarthdataAccountPanel, DesktopUsgsAccountPanel } from "./DesktopAccountPanels";
-import { DesktopDownloadDrawer, type DesktopPendingDownloadPreparation, type DownloadTaskItem, type TaskOutputRef } from "./DesktopDownloadDrawer";
+import { DesktopDownloadDrawer, shouldReconcilePendingPreparation, type DesktopPendingDownloadPreparation, type DownloadTaskItem, type TaskOutputRef } from "./DesktopDownloadDrawer";
 import { GlobalCommandPalette } from "./GlobalCommandPalette";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
 import { defaultUnifiedClient } from "@/shell/api/unifiedClient";
@@ -2873,6 +2873,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [batchCreating, setBatchCreating] = useState<boolean>(false);
   const [taskOutcomeNotice, setTaskOutcomeNotice] = useState<TaskOutcomeNotice | null>(null);
   const [pendingDownloadPreparations, setPendingDownloadPreparations] = useState<DesktopPendingDownloadPreparation[]>([]);
+  const hasPreparingDownloadCards = pendingDownloadPreparations.some((item) => item.status === "preparing");
+  useEffect(() => {
+    if (!hasPreparingDownloadCards || c1Tasks.length === 0) return;
+    setPendingDownloadPreparations((prev) => {
+      const next = prev.filter((item) => !shouldReconcilePendingPreparation(item, c1Tasks));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [c1Tasks, hasPreparingDownloadCards, pendingDownloadPreparations]);
   const batchPageInFlightRef = React.useRef<boolean>(false);
   const rowRefreshGenerationRef = React.useRef(0);
   const pollerRef = React.useRef<UnifiedPoller | null>(null);
@@ -5748,7 +5756,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           if (lastOkRes) {
             lastXyzProducedOutputRef.current = true;
-            await taskOverviewSource.refreshNow();
+            void taskOverviewSource.refreshNow().catch(() => {});
             const preActivateCtx = isCurrentSearch() && isCurrentResultContext();
             if (preActivateCtx) {
               const keepWaybackRows =
@@ -5963,14 +5971,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               reducer: toolOpts.geeTemporalStat || "median",
             },
           });
-          if (!isCurrentSearch()) {
+          if (!isExplicitDownload && !isCurrentSearch()) {
             finishSearchBusy();
             return false;
           }
           if (res && res.ok) {
             const mapped = mapOpenGeodataResponseToScenes(effectiveResourceId, res, resolvedAoi, effectiveEndDate || "");
             if (isExplicitDownload) {
-              await taskOverviewSource.refreshNow();
+              void taskOverviewSource.refreshNow().catch(() => {});
               const savedPath = String(
                 res.downloaded_file || res.downloaded_path || res.output_path || "",
               );
@@ -5980,9 +5988,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   : null;
               const taskRecorded = realTaskId !== null;
               const activeCtx = isCurrentSearch() && isCurrentResultContext();
-              if (!hasFrozenDownload && !activeCtx) {
+              if (!isCurrentSearch() || (!hasFrozenDownload && !activeCtx)) {
+                if (!taskRecorded) {
+                  const recordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
+                  lastTriggerErrorRef.current = translate("mapWorkbench.desktop.downloadSavedButRecordFailed", {
+                    base: savedPath || "",
+                    error: recordErr,
+                  });
+                }
                 finishCurrentSearchBusy();
-                return false;
+                return Boolean(savedPath) && taskRecorded;
               }
               if (!canUpdateActiveView()) {
                 if (!taskRecorded) {
@@ -6603,9 +6618,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : {}),
           });
           if (isExplicitDownload) {
-            await taskOverviewSource.refreshNow();
+            void taskOverviewSource.refreshNow().catch(() => {});
           }
-          if (!isCurrentSearch()) {
+          if (!isExplicitDownload && !isCurrentSearch()) {
             finishSearchBusy();
             return false;
           }
@@ -6626,9 +6641,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   : null;
               const taskRecorded = realTaskId !== null;
               const activeCtx = isCurrentSearch() && isCurrentResultContext();
-              if (!hasFrozenDownload && !activeCtx) {
+              if (!isCurrentSearch() || (!hasFrozenDownload && !activeCtx)) {
+                if (!taskRecorded) {
+                  const recordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
+                  lastTriggerErrorRef.current = translate("mapWorkbench.desktop.downloadSavedButRecordFailed", {
+                    base: savedPath || "",
+                    error: recordErr,
+                  });
+                }
                 finishCurrentSearchBusy();
-                return false;
+                return Boolean(savedPath) && taskRecorded;
               }
               if (!canUpdateActiveView()) {
                 if (!taskRecorded) {
@@ -7081,11 +7103,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             sql: geeRoute.sql,
           });
           if (!isCurrentSearch()) {
+            void taskOverviewSource.refreshNow().catch(() => {});
             finishSearchBusy();
-            return false;
+            return Boolean(res?.ok) && Boolean(res?.task_recorded === true && typeof res?.task_id === "string" && res.task_id.trim());
           }
           if (res && res.ok) {
-            await taskOverviewSource.refreshNow();
+            void taskOverviewSource.refreshNow().catch(() => {});
             const activeCtx = isCurrentSearch() && isCurrentResultContext();
             const mapped = mapOpenGeodataResponseToScenes("dem.cop30.v1", res, demAoi, effectiveEndDate || "");
             const savedPath = String(
@@ -8408,22 +8431,35 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         preparationId: prepId,
       };
       setPendingDownloadPreparations((prev) => {
+        const existing = prev.find((item) => item.id === prepId);
         const preparation: DesktopPendingDownloadPreparation = {
           id: prepId,
           title: humanPreparationTitle(currentResourceId),
           count: prepCount,
           outputRoot,
           status: "preparing",
+          createdAtMs:
+            existing?.status === "preparing" && typeof existing.createdAtMs === "number"
+              ? existing.createdAtMs
+              : Date.now(),
+          sourceBatchId: batchId,
+          resourceId: currentResourceId,
           onRetry: async () => {
             await executeDownloadTask(retryRequest);
           },
         };
-        return preparationId
+        return prev.some((item) => item.id === prepId)
           ? prev.map((item) => item.id === prepId ? preparation : item)
           : [preparation, ...prev];
       });
     }
     let stopOpticalObserver: (() => void) | null = null;
+    const finishOpticalObserver = () => {
+      const stop = stopOpticalObserver;
+      stopOpticalObserver = null;
+      stop?.();
+    };
+    let prepSettledAsFailed = false;
     try {
       let taskRef: {
         task_id: string;
@@ -8448,6 +8484,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
         const randomId = globalThis.crypto?.randomUUID?.();
         const taskId = `task-ui-${randomId || `${Date.now()}-${Math.random().toString(16).slice(2)}`}`;
+        if (prepId) {
+          setPendingDownloadPreparations((prev) =>
+            prev.map((item) =>
+              item.id === prepId && item.status === "preparing"
+                ? { ...item, createdTaskId: taskId }
+                : item,
+            ),
+          );
+        }
         const requestId = isHlsResource
           ? `hls-batch-${taskId}`
           : isSentinel2L1c
@@ -8463,7 +8508,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               if (!progress) return;
               setPendingDownloadPreparations((prev) =>
                 prev.map((item) =>
-                  item.id === prepId
+                  item.id === prepId && item.status === "preparing"
                     ? {
                         ...item,
                         preparedCount: progress.prepared_count,
@@ -8554,6 +8599,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     requestId,
                     concurrency,
                   );
+        finishOpticalObserver();
         if (!opticalRes.ok || !opticalRes.task_id) {
           let cdseConfigured: boolean | undefined;
           if (isSentinel2L1c || isSentinel2L2a) {
@@ -8626,6 +8672,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (!hasTaskReceipt(taskRef)) {
         const msg = translate("mapWorkbench.results.taskReceiptUnknown");
         if (prepId) {
+          prepSettledAsFailed = true;
           setPendingDownloadPreparations((prev) =>
             prev.map((item) =>
               item.id === prepId
@@ -8639,12 +8686,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
         return { ok: false as const, errorMessage: msg };
       }
-      await taskOverviewSource.refreshNow().catch((refreshErr) => {
-        console.warn("Refresh task overview before clearing preparation error:", refreshErr);
-      });
+      finishOpticalObserver();
       if (prepId) {
         setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
       }
+      void taskOverviewSource.refreshNow().catch((refreshErr) => {
+        console.warn("Refresh task overview after clearing preparation error:", refreshErr);
+      });
       let notice = createTaskOutcomeNotice(taskRef);
       const companionWarnings: string[] = [];
       if (taskRef.warning) {
@@ -8888,6 +8936,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const actionAccountId = fallbackAccountAction.actionAccountId;
         const actionLabel = explicitActionLabel || fallbackAccountAction.actionLabel;
         if (prepId) {
+          prepSettledAsFailed = true;
           setPendingDownloadPreparations((prev) =>
             prev.map((item) =>
               item.id === prepId
@@ -8918,8 +8967,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return { ok: false as const, errorMessage: errorText };
       }
     } finally {
-      if (stopOpticalObserver) {
-        stopOpticalObserver();
+      finishOpticalObserver();
+      if (prepId && !prepSettledAsFailed && !managedByConfirmation) {
+        setPendingDownloadPreparations((prev) =>
+          prev.filter((item) => !(item.id === prepId && item.status === "preparing")),
+        );
       }
       if (generation === sourceSwitchGenerationRef.current && displayedBatchRef.current === batchId) {
         if (itemId) {
@@ -14835,6 +14887,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const prepId = `prep-xyz-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
                 const xyzCount = multiXyzSnaps?.length || targetIds.length || 1;
                 const runXyzPreparation = async () => {
+                  let prepSettledAsFailed = false;
                   setPendingDownloadPreparations((prev) => {
                     const preparation: DesktopPendingDownloadPreparation = {
                       id: prepId,
@@ -14842,6 +14895,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       count: xyzCount,
                       outputRoot: cleanOut,
                       status: "preparing",
+                      createdAtMs: Date.now(),
+                      resourceId: xyzResourceId,
                       error: undefined,
                       onRetry: () => runXyzPreparation(),
                     };
@@ -14897,6 +14952,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       const errMsg =
                         lastTriggerErrorRef.current || translate("mapWorkbench.desktop.actionFailed");
                       const accountAction = resolveAccountActionFromError(errMsg, xyzResourceId);
+                      prepSettledAsFailed = true;
                       setPendingDownloadPreparations((prev) =>
                         prev.map((item) =>
                           item.id === prepId
@@ -14921,6 +14977,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       ? cause.message
                       : formatBridgeErrorValue(cause);
                     const accountAction = resolveAccountActionFromError(cause, xyzResourceId);
+                    prepSettledAsFailed = true;
                     setPendingDownloadPreparations((prev) =>
                       prev.map((item) =>
                         item.id === prepId
@@ -14936,6 +14993,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     );
                     setTaskOutcomeNotice({ tone: "danger", text: message });
                   } finally {
+                    if (!prepSettledAsFailed) {
+                      setPendingDownloadPreparations((prev) =>
+                        prev.filter((item) => !(item.id === prepId && item.status === "preparing")),
+                      );
+                    }
                     setDownloadBusy(false);
                   }
                 };
@@ -15013,6 +15075,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const frozenResourceId = request.resource_id;
                 const preparationSourceGeneration = sourceSwitchGenerationRef.current;
                 const runAsfFullScenePreparation = async () => {
+                  let prepSettledAsFailed = false;
                   setPendingDownloadPreparations((prev) => {
                     const preparation: DesktopPendingDownloadPreparation = {
                       id: prepId,
@@ -15020,6 +15083,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       count: items.length,
                       outputRoot: cleanOut,
                       status: "preparing",
+                      createdAtMs: Date.now(),
+                      createdTaskId: taskId,
+                      resourceId: frozenResourceId,
                       error: undefined,
                       onRetry: () => runAsfFullScenePreparation(),
                     };
@@ -15032,8 +15098,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   try {
                     const taskRef = await createApplicationAsfFullSceneTask(request);
                     rememberLastDownloadDir(cleanOut);
-                    await taskOverviewSource.refreshNow().catch(() => {});
                     setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+                    void taskOverviewSource.refreshNow().catch(() => {});
                     const notice = createTaskOutcomeNotice(taskRef);
                     if (notice) setTaskOutcomeNotice(notice);
                     if (confirmed.selectionScope === "checked") {
@@ -15046,6 +15112,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   } catch (cause) {
                     const message = formatBridgeErrorValue(cause);
                     const accountAction = resolveAccountActionFromError(cause, frozenResourceId);
+                    prepSettledAsFailed = true;
                     setPendingDownloadPreparations((prev) =>
                       prev.map((item) =>
                         item.id === prepId
@@ -15067,6 +15134,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       setTaskOutcomeNotice({ tone: "danger", text: message });
                     }
                   } finally {
+                    if (!prepSettledAsFailed) {
+                      setPendingDownloadPreparations((prev) =>
+                        prev.filter((item) => !(item.id === prepId && item.status === "preparing")),
+                      );
+                    }
                     setDownloadBusy(false);
                   }
                 };
@@ -15085,15 +15157,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 frozenGeoSnapshot?.resourceId ||
                 (typeof frozen?.resource_id === "string" ? frozen.resource_id : activeResourceIdRef.current);
               const runGeodataPreparation = async () => {
+                let prepSettledAsFailed = false;
                 setPendingDownloadPreparations((prev) => {
                   const preparation: DesktopPendingDownloadPreparation = {
                     id: prepId,
-                    title: humanPreparationTitle(
-                      frozenGeoSnapshot?.resourceId || activeResourceIdRef.current,
-                    ),
+                    title: humanPreparationTitle(frozenResourceId),
                     count: targetIds.length,
                     outputRoot: cleanOut,
                     status: "preparing",
+                    createdAtMs: Date.now(),
+                    resourceId: frozenResourceId,
                     error: undefined,
                     onRetry: () => runGeodataPreparation(),
                   };
@@ -15129,7 +15202,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   if (succeededIds.length > 0) {
                     rememberLastDownloadDir(cleanOut);
                   }
-                  await taskOverviewSource.refreshNow().catch(() => {});
                   if (
                     searchRunTokenRef.current === confirmSearchToken &&
                     batchSourceGen === sourceSwitchGenerationRef.current &&
@@ -15148,6 +15220,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                         ? failureReasons.join("；")
                         : translate("mapWorkbench.desktop.actionFailed");
                     const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
+                    prepSettledAsFailed = true;
                     setPendingDownloadPreparations((prev) =>
                       prev.map((item) =>
                         item.id === prepId
@@ -15164,11 +15237,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   } else {
                     setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
                   }
+                  void taskOverviewSource.refreshNow().catch(() => {});
                 } catch (cause) {
                   const message = cause instanceof Error && cause.message.trim()
                     ? cause.message
                     : formatBridgeErrorValue(cause);
                   const accountAction = resolveAccountActionFromError(cause, frozenResourceId);
+                  prepSettledAsFailed = true;
                   setPendingDownloadPreparations((prev) =>
                     prev.map((item) =>
                       item.id === prepId
@@ -15183,6 +15258,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     ),
                   );
                 } finally {
+                  if (!prepSettledAsFailed) {
+                    setPendingDownloadPreparations((prev) =>
+                      prev.filter((item) => !(item.id === prepId && item.status === "preparing")),
+                    );
+                  }
                   setDownloadBusy(false);
                 }
               };
@@ -15345,14 +15425,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               confirmed.selectionScope === "all_matching"
                 ? (confirmed.allMatchPreview?.admissible_count ?? 1)
                 : (candidateProductIds.length || 1);
+            const initialCreatedAtMs = Date.now();
             const runDeferredConfirm = async () => {
+              let prepSettledAsFailed = false;
               setPendingDownloadPreparations((prev) => {
+                const existing = prev.find((item) => item.id === prepId);
                 const preparation: DesktopPendingDownloadPreparation = {
                   id: prepId,
                   title: humanPreparationTitle(prepResourceId),
                   count: prepCount,
                   outputRoot: confirmed.outputRoot,
                   status: "preparing",
+                  createdAtMs:
+                    existing?.status === "preparing" && typeof existing.createdAtMs === "number"
+                      ? existing.createdAtMs
+                      : Date.now(),
+                  sourceBatchId: confirmed.sourceBatchId,
+                  resourceId: prepResourceId,
                   error: undefined,
                   onRetry: () => runDeferredConfirm(),
                 };
@@ -15395,6 +15484,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     current.revision !== confirmed.sourceBatchRevision)
                 ) {
                   const expiredMsg = translate("mapWorkbench.desktop.rowSelectionExpired");
+                  prepSettledAsFailed = true;
                   setPendingDownloadPreparations((prev) =>
                     prev.map((item) =>
                       item.id === prepId
@@ -15407,6 +15497,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
                 if (confirmed.selectionScope === "exact_item" && !itemIds[0]) {
                   const expiredMsg = translate("mapWorkbench.desktop.rowSelectionExpired");
+                  prepSettledAsFailed = true;
                   setPendingDownloadPreparations((prev) =>
                     prev.map((item) =>
                       item.id === prepId
@@ -15452,6 +15543,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   preparationId: prepId,
                   managedByConfirmation: false,
                 });
+                if (!execResult.ok && !("needsAccount" in execResult && execResult.needsAccount)) {
+                  prepSettledAsFailed = true;
+                }
                 if (execResult.ok && !agentConfirmBatchMatch) {
                   rememberLastDownloadDir(confirmed.outputRoot);
                 }
@@ -15460,6 +15554,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   ? cause.message
                   : formatBridgeErrorValue(cause);
                 const accountAction = resolveAccountActionFromError(cause, prepResourceId);
+                prepSettledAsFailed = true;
                 setPendingDownloadPreparations((prev) =>
                   prev.map((item) =>
                     item.id === prepId
@@ -15474,6 +15569,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   ),
                 );
                 setTaskOutcomeNotice({ tone: "danger", text: message });
+              } finally {
+                if (!prepSettledAsFailed) {
+                  setPendingDownloadPreparations((prev) =>
+                    prev.filter((item) => !(item.id === prepId && item.status === "preparing")),
+                  );
+                }
               }
             };
             // Non-blocking handoff: close modal and open Download Center BEFORE any await (<100ms).
@@ -15486,6 +15587,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 count: prepCount,
                 outputRoot: confirmed.outputRoot,
                 status: "preparing",
+                createdAtMs: initialCreatedAtMs,
+                sourceBatchId: confirmed.sourceBatchId,
+                resourceId: prepResourceId,
                 onRetry: () => runDeferredConfirm(),
               },
               ...prev,
@@ -15568,24 +15672,29 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   count: confirmed.selectedProductIds.length || req.itemIds.length || 1,
                   outputRoot: confirmed.outputRoot,
                   status: "preparing",
+                  createdAtMs: Date.now(),
+                  sourceBatchId: req.batchContext.batch_id,
+                  resourceId: "science.landsat.c2-l2.v1",
                 },
                 ...prev,
               ]);
               setDownloadDrawerOpen(true);
               void (async () => {
+                let prepSettledAsFailed = false;
                 try {
                   await execute();
                   if (!req.isAgentSessionBatch) {
                     rememberLastDownloadDir(confirmed.outputRoot);
                   }
-                  await taskOverviewSource.refreshNow().catch(() => {});
                   setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+                  void taskOverviewSource.refreshNow().catch(() => {});
                 } catch (cause) {
                   const message =
                     cause instanceof Error && cause.message.trim()
                       ? cause.message
                       : translate("mapWorkbench.landsat.createFailed");
                   const accountAction = resolveAccountActionFromError(cause, "science.landsat.c2-l2.v1");
+                  prepSettledAsFailed = true;
                   setPendingDownloadPreparations((prev) =>
                     prev.map((item) =>
                       item.id === prepId
@@ -15600,6 +15709,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     )
                   );
                   setTaskOutcomeNotice({ tone: "danger", text: message });
+                } finally {
+                  if (!prepSettledAsFailed) {
+                    setPendingDownloadPreparations((prev) =>
+                      prev.filter((item) => !(item.id === prepId && item.status === "preparing")),
+                    );
+                  }
                 }
               })();
             }}

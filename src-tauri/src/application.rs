@@ -3721,11 +3721,13 @@ impl ApplicationServiceState {
         request: &StoreTaskOutputDirectoryRequest,
     ) -> Result<StoreTaskOutputDirectory, insar_application_service::ApplicationServiceError> {
         let resolved = self.resolve_task_output_directory(request)?;
-        std::fs::create_dir_all(&resolved.output_root).map_err(|_| {
-            insar_application_service::ApplicationServiceError::InvalidRequest {
-                reason: "task output directory could not be prepared".to_owned(),
-            }
-        })?;
+        if !resolved.output_root.is_dir() {
+            std::fs::create_dir_all(&resolved.output_root).map_err(|_| {
+                insar_application_service::ApplicationServiceError::InvalidRequest {
+                    reason: "task output directory could not be prepared".to_owned(),
+                }
+            })?;
+        }
         // 按平台选择系统文件管理器：Windows 资源管理器、macOS Finder（`open`）、
         // 其他 Unix 桌面 `xdg-open`。此前硬编码 `explorer.exe` 导致 macOS 上
         // 下载中心「打开目录」按钮全部失败。

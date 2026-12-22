@@ -842,6 +842,87 @@ impl TaskStore {
         })
     }
 
+    /// Open a dedicated SQLite WAL read-only connection to an already-migrated
+    /// live Store file so concurrent UI read queries (`task_overview`,
+    /// `resolve_task_output_directory`, task/event/history pages) never block
+    /// on the single writer mutex during active transfers.
+    pub fn open_wal_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+            Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
+                return Err(StoreError::Empty)
+            }
+            Ok(_) => return Err(StoreError::Missing),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::Missing)
+            }
+            Err(error) => return Err(StoreError::Filesystem(error)),
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        retry_while_busy(|| {
+            connection
+                .pragma_update(None, "query_only", "ON")
+                .map_err(StoreError::from)
+        })?;
+        retry_while_busy(|| {
+            connection
+                .pragma_update(None, "foreign_keys", "ON")
+                .map_err(StoreError::from)
+        })?;
+        let current_version: i64 = retry_while_busy(|| {
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(StoreError::from)
+        })?;
+        if current_version != STORE_SCHEMA_VERSION {
+            return Err(StoreError::invalid(
+                "WAL read-only connection requires the active Store schema version",
+            ));
+        }
+        Ok(Self {
+            connection,
+            read_only: true,
+            seal_read_batch_cursor: std::sync::Mutex::new(0),
+            seal_blob_decode_count: std::sync::Mutex::new(0),
+            snapshot_header_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            snapshot_parse_count: std::sync::Mutex::new(0),
+        })
+    }
+
+    /// Attempt to open a companion WAL read-only `TaskStore` targeting the same
+    /// on-disk SQLite file as `self`. Returns `None` for `:memory:` stores,
+    /// verification-only read-only handles (which forbid `-wal`/`-shm`
+    /// sidecars), or non-WAL journals so callers cleanly fall back to the
+    /// primary handle.
+    pub fn try_open_wal_reader(&self) -> Option<Self> {
+        if self.read_only {
+            return None;
+        }
+        let raw_path = self.connection.path()?;
+        if raw_path.is_empty()
+            || raw_path == ":memory:"
+            || raw_path.starts_with("file::memory:")
+            || raw_path.contains("mode=memory")
+        {
+            return None;
+        }
+        let journal_mode: String = retry_while_busy(|| {
+            self.connection
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .map_err(StoreError::from)
+        })
+        .ok()?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return None;
+        }
+        Self::open_wal_read_only(Path::new(raw_path)).ok()
+    }
+
     fn open_internal(path: &Path, allow_create: bool) -> Result<Self, StoreError> {
         if !allow_create {
             match fs::metadata(path) {

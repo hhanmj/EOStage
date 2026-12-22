@@ -732,7 +732,7 @@ impl ApplicationService {
         ) {
             return Ok(());
         }
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let items = {
             let store = store
                 .lock()

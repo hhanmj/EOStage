@@ -3185,14 +3185,55 @@ enum BusinessRuntimeFactory {
     },
 }
 
+const WAL_READ_POOL_SIZE: usize = 2;
+
 struct ServiceRuntime {
     store: SharedTaskStore,
+    /// Dedicated SQLite WAL read-only connections so concurrent UI polls,
+    /// task detail pagination, and "Open Folder" queries never contend on the
+    /// single writer mutex during active transfers. Empty when `:memory:` or
+    /// verification-only, falling back cleanly to `store`.
+    read_stores: Vec<SharedTaskStore>,
+    read_cursor: std::sync::atomic::AtomicUsize,
     dispatcher: Option<Arc<Dispatcher>>,
     scheduler: Option<DownloadScheduler>,
     capability_observations: CapabilityRuntimeObservations,
     /// The production worker's shared Earthdata session, for task admission.
     earthdata_sessions: Option<Arc<dyn insar_download::EarthdataSessionOwner>>,
     channel_policies: insar_core::ChannelProxyPolicies,
+}
+
+impl ServiceRuntime {
+    fn open_read_stores(
+        store: &SharedTaskStore,
+    ) -> Result<Vec<SharedTaskStore>, ApplicationServiceError> {
+        let guard = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let mut readers = Vec::with_capacity(WAL_READ_POOL_SIZE);
+        for _ in 0..WAL_READ_POOL_SIZE {
+            match guard.try_open_wal_reader() {
+                Some(reader) => readers.push(Arc::new(Mutex::new(reader))),
+                None => break,
+            }
+        }
+        Ok(readers)
+    }
+
+    fn select_read_store(&self) -> SharedTaskStore {
+        if self.read_stores.is_empty() {
+            return Arc::clone(&self.store);
+        }
+        let len = self.read_stores.len();
+        let start = self.read_cursor.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let candidate = &self.read_stores[(start + offset) % len];
+            if candidate.try_lock().is_ok() {
+                return Arc::clone(candidate);
+            }
+        }
+        Arc::clone(&self.read_stores[start])
+    }
 }
 
 struct NativeDemDownloadWorker {
@@ -5193,10 +5234,12 @@ impl ApplicationService {
             let shared_store = Arc::new(Mutex::new(store));
             *runtime = Some(self.build_runtime(shared_store)?);
         }
-        let health = runtime
+        let read_store = runtime
             .as_ref()
             .expect("runtime initialized before health")
-            .store
+            .select_read_store();
+        drop(runtime);
+        let health = read_store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
             .health()?;
@@ -5253,11 +5296,12 @@ impl ApplicationService {
         &self,
         include_terminal: bool,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        let readiness = self.startup()?;
-        let store = self.store_handle()?;
-        let core = store
+        let store = self.read_store_handle()?;
+        let guard = store
             .lock()
-            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let readiness = ServiceReadiness::store_ready(&guard.health()?);
+        let core = guard
             .core_restore(include_terminal)
             .map_err(ApplicationServiceError::from)?;
         Ok(CoreServiceSnapshot::from_parts(readiness, core))
@@ -5268,11 +5312,11 @@ impl ApplicationService {
         &self,
         request: &StoreWorkbenchPageRequest,
     ) -> Result<ApplicationWorkbenchPage, ApplicationServiceError> {
-        let readiness = self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let guard = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let readiness = ServiceReadiness::store_ready(&guard.health()?);
         let core = guard
             .core_restore(false)
             .map_err(ApplicationServiceError::from)?;
@@ -5293,8 +5337,7 @@ impl ApplicationService {
         &self,
         request: &StoreBatchPageRequest,
     ) -> Result<StoreBatchPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5310,8 +5353,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskPageRequest,
     ) -> Result<StoreTaskPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5327,8 +5369,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskSourceBatchPageRequest,
     ) -> Result<StoreTaskSourceBatchPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5342,8 +5383,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskHistoryPageRequest,
     ) -> Result<StoreTaskHistoryPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5358,8 +5398,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskEventPageRequest,
     ) -> Result<StoreTaskEventPage, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -5374,8 +5413,7 @@ impl ApplicationService {
         &self,
         request: &StoreTaskOutputDirectoryRequest,
     ) -> Result<StoreTaskOutputDirectory, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let result = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
@@ -13041,24 +13079,21 @@ impl ApplicationService {
                 TaskStateCommandKind::CancelTask | TaskStateCommandKind::CancelItems
             )
         {
-            if let Ok((Some(record), has_active_recovery_dep)) =
-                self.with_business_runtime(|runtime| {
-                    let store = runtime
-                        .store
-                        .lock()
-                        .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-                    let record = store.load_task_record(&request.task_id)?;
+            if let Ok(read_store) = self.read_store_handle() {
+                let loaded = read_store.lock().ok().and_then(|store| {
+                    let record = store.load_task_record(&request.task_id).ok().flatten();
                     let has_active_recovery_dep = store
                         .has_active_nisar_archived_recovery_dependent(&request.task_id)
                         .unwrap_or(true);
-                    Ok((record, has_active_recovery_dep))
-                })
-            {
-                cleanup_cancelled_task_temporary_workspaces(
-                    &record,
-                    &request.command,
-                    has_active_recovery_dep,
-                );
+                    record.map(|rec| (rec, has_active_recovery_dep))
+                });
+                if let Some((record, has_active_recovery_dep)) = loaded {
+                    cleanup_cancelled_task_temporary_workspaces(
+                        &record,
+                        &request.command,
+                        has_active_recovery_dep,
+                    );
+                }
             }
         }
         if outcome.is_ok() && retry_command {
@@ -13141,8 +13176,17 @@ impl ApplicationService {
             .runtime
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-        runtime.take();
+        let taken = runtime.take();
         drop(runtime);
+        if let Some(mut rt) = taken {
+            if let Some(scheduler) = rt.scheduler.take() {
+                scheduler.shutdown();
+            }
+            // Drop WAL read-only connections before the writer so SQLite can
+            // cleanly checkpoint and unlink `-wal`/`-shm` sidecars on Windows.
+            rt.read_stores.clear();
+            drop(rt);
+        }
         self.logout_provider_sessions()
     }
 
@@ -13201,6 +13245,7 @@ impl ApplicationService {
             if let Some(scheduler) = rt.scheduler.take() {
                 clean &= scheduler.shutdown_with_timeout(remaining);
             }
+            rt.read_stores.clear();
             drop(rt);
         }
         let cdse = self
@@ -13885,9 +13930,12 @@ impl ApplicationService {
         &self,
         store: SharedTaskStore,
     ) -> Result<ServiceRuntime, ApplicationServiceError> {
+        let read_stores = ServiceRuntime::open_read_stores(&store)?;
         let Some(factory) = self.business_factory.as_ref() else {
             return Ok(ServiceRuntime {
                 store,
+                read_stores,
+                read_cursor: std::sync::atomic::AtomicUsize::new(0),
                 dispatcher: None,
                 scheduler: None,
                 capability_observations: CapabilityRuntimeObservations::default(),
@@ -14067,6 +14115,8 @@ impl ApplicationService {
             .unwrap_or_else(|err| err.into_inner()) = Some(scheduler.stop_token());
         Ok(ServiceRuntime {
             store,
+            read_stores,
+            read_cursor: std::sync::atomic::AtomicUsize::new(0),
             dispatcher: Some(Arc::new(dispatcher)),
             scheduler: Some(scheduler),
             capability_observations,
@@ -14076,14 +14126,51 @@ impl ApplicationService {
     }
 
     fn store_handle(&self) -> Result<SharedTaskStore, ApplicationServiceError> {
+        self.ensure_running()?;
+        {
+            let runtime = self
+                .runtime
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            if let Some(rt) = runtime.as_ref() {
+                return Ok(Arc::clone(&rt.store));
+            }
+        }
         self.startup()?;
         let runtime = self
             .runtime
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        self.ensure_running()?;
         runtime
             .as_ref()
             .map(|runtime| Arc::clone(&runtime.store))
+            .ok_or(ApplicationServiceError::StoreNotReady)
+    }
+
+    /// Acquire a WAL read-only `TaskStore` handle (or fall back to the primary
+    /// handle when `:memory:` or verification-only) and release `self.runtime`
+    /// immediately so read queries never block on active writer mutations.
+    pub(crate) fn read_store_handle(&self) -> Result<SharedTaskStore, ApplicationServiceError> {
+        self.ensure_running()?;
+        {
+            let runtime = self
+                .runtime
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            if let Some(rt) = runtime.as_ref() {
+                return Ok(rt.select_read_store());
+            }
+        }
+        self.startup()?;
+        let runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        self.ensure_running()?;
+        runtime
+            .as_ref()
+            .map(ServiceRuntime::select_read_store)
             .ok_or(ApplicationServiceError::StoreNotReady)
     }
 
@@ -14100,7 +14187,14 @@ impl ApplicationService {
             return Err(ApplicationServiceError::BusinessRuntimeUnavailable);
         }
         self.apply_pending_network_policy();
-        self.startup()?;
+        let needs_startup = self
+            .runtime
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .is_none();
+        if needs_startup {
+            self.startup()?;
+        }
         let runtime = self
             .runtime
             .lock()
@@ -14301,6 +14395,27 @@ impl ApplicationService {
         })
     }
 
+    pub(crate) fn mutate_business_store_with_wake<T>(
+        &self,
+        operation: impl FnOnce(&mut TaskStore) -> Result<T, ApplicationServiceError>,
+    ) -> Result<T, ApplicationServiceError> {
+        self.with_business_runtime(|runtime| {
+            let out = {
+                let mut store = runtime
+                    .store
+                    .lock()
+                    .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                operation(&mut store)?
+            };
+            runtime
+                .scheduler
+                .as_ref()
+                .expect("business runtime guard established scheduler availability")
+                .wake();
+            Ok(out)
+        })
+    }
+
     fn mutate_business_store(
         &self,
         operation: impl FnOnce(&mut TaskStore) -> Result<(), ApplicationServiceError>,
@@ -14325,8 +14440,8 @@ impl ApplicationService {
     fn snapshot_from_runtime(
         runtime: &ServiceRuntime,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        let store = runtime
-            .store
+        let read_store = runtime.select_read_store();
+        let store = read_store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let readiness = ServiceReadiness::store_ready(&store.health()?);
