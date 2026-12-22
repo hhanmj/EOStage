@@ -74,6 +74,11 @@ export const agent: Messages["agent"] = {
     mentionDescWhuClcd: "WHU annual 30m China land cover dataset (v1.0.4)",
     mentionDescEot20: "TUM global ocean/load tide model",
     mentionDescGebco: "Global 15 arc-second land-ocean bathymetry grid",
+    expertDescCollector: "Data Collection Expert: sourcing, landing, and verifying data",
+    expertDescProcessor: "Geoprocessing Expert: projection, clipping, raster math, statistics",
+    expertDescRemoteSensing: "Remote Sensing Expert: imagery, indices, masks, time series",
+    expertDescWebgis: "WebGIS Developer: interactive map pages and front-end GIS tools",
+    expertDescCartographer: "Cartography Expert: projection, scale, color, layout, prepress",
   },
   channels: {
     idRequired: "Channel ID is required",
@@ -361,6 +366,7 @@ export const agent: Messages["agent"] = {
     webSearch: "Controlled web search",
     webFetch: "Fetch public web page",
     proposePlan: "Propose execution plan",
+    delegateExpert: "Delegate expert subtask",
   },
   thinking: {
     durationSec: "{seconds}s",

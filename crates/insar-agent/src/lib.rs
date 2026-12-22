@@ -4,6 +4,7 @@ pub mod aoi;
 pub mod catalog;
 pub mod citation;
 pub mod executor;
+pub mod experts;
 pub mod fact_verifier;
 pub mod goal_manifest;
 pub mod guardrails;

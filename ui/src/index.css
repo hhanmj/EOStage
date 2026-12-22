@@ -101,6 +101,9 @@
   --sp-token-aoi-bg: #f0fdfa;
   --sp-token-aoi-border: rgba(13, 148, 136, 0.24);
   --sp-token-aoi-ink: #0f766e;
+  --sp-token-expert-bg: #fff7ed;
+  --sp-token-expert-border: rgba(217, 119, 6, 0.26);
+  --sp-token-expert-ink: #b45309;
   --sp-sem-violet-dot: #7c3aed;
   --sp-sem-cobalt-dot: #2563eb;
   --sp-sem-teal-dot: #0d9488;
@@ -227,6 +230,9 @@
   --sp-token-aoi-bg: rgba(45, 212, 191, 0.13);
   --sp-token-aoi-border: rgba(45, 212, 191, 0.28);
   --sp-token-aoi-ink: #99f6e4;
+  --sp-token-expert-bg: rgba(251, 146, 60, 0.14);
+  --sp-token-expert-border: rgba(251, 191, 36, 0.30);
+  --sp-token-expert-ink: #fde68a;
   --sp-sem-violet-dot: #a78bfa;
   --sp-sem-cobalt-dot: #60a5fa;
   --sp-sem-teal-dot: #2dd4bf;
@@ -266,6 +272,9 @@
   --sp-token-aoi-bg: rgba(45, 212, 191, 0.13);
   --sp-token-aoi-border: rgba(45, 212, 191, 0.28);
   --sp-token-aoi-ink: #99f6e4;
+  --sp-token-expert-bg: rgba(251, 146, 60, 0.14);
+  --sp-token-expert-border: rgba(251, 191, 36, 0.30);
+  --sp-token-expert-ink: #fde68a;
   --sp-sem-violet-dot: #a78bfa;
   --sp-sem-cobalt-dot: #60a5fa;
   --sp-sem-teal-dot: #2dd4bf;
@@ -358,6 +367,9 @@
   --sp-token-aoi-bg: #f0fdfa;
   --sp-token-aoi-border: rgba(13, 148, 136, 0.24);
   --sp-token-aoi-ink: #0f766e;
+  --sp-token-expert-bg: #fff7ed;
+  --sp-token-expert-border: rgba(217, 119, 6, 0.26);
+  --sp-token-expert-ink: #b45309;
   --sp-sem-violet-dot: #7c3aed;
   --sp-sem-cobalt-dot: #2563eb;
   --sp-sem-teal-dot: #0d9488;
@@ -455,6 +467,9 @@
   --sp-token-aoi-bg: rgba(45, 212, 191, 0.13);
   --sp-token-aoi-border: rgba(45, 212, 191, 0.28);
   --sp-token-aoi-ink: #99f6e4;
+  --sp-token-expert-bg: rgba(251, 146, 60, 0.14);
+  --sp-token-expert-border: rgba(251, 191, 36, 0.30);
+  --sp-token-expert-ink: #fde68a;
   --sp-sem-violet-dot: #a78bfa;
   --sp-sem-cobalt-dot: #60a5fa;
   --sp-sem-teal-dot: #2dd4bf;
@@ -545,6 +560,9 @@
   --color-sp-token-aoi-bg: var(--sp-token-aoi-bg);
   --color-sp-token-aoi-border: var(--sp-token-aoi-border);
   --color-sp-token-aoi-ink: var(--sp-token-aoi-ink);
+  --color-sp-token-expert-bg: var(--sp-token-expert-bg);
+  --color-sp-token-expert-border: var(--sp-token-expert-border);
+  --color-sp-token-expert-ink: var(--sp-token-expert-ink);
   --color-sp-sem-violet-dot: var(--sp-sem-violet-dot);
   --color-sp-sem-cobalt-dot: var(--sp-sem-cobalt-dot);
   --color-sp-sem-teal-dot: var(--sp-sem-teal-dot);
@@ -1177,6 +1195,12 @@ select optgroup {
   border-color: var(--sp-token-aoi-border);
   background: var(--sp-token-aoi-bg);
   color: var(--sp-token-aoi-ink);
+}
+
+.sp-chat-token-chip--expert {
+  border-color: var(--sp-token-expert-border);
+  background: var(--sp-token-expert-bg);
+  color: var(--sp-token-expert-ink);
 }
 
 [data-testid="composer-skill-chips"] .sp-chat-token-chip {

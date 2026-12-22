@@ -17783,3 +17783,327 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         mcp_call.1
     );
 }
+
+// ---------------------------------------------------------------------------
+// Expert delegation (`delegate_expert` + `@专家名` summon)
+// ---------------------------------------------------------------------------
+
+/// The coordinator delegates to an expert; the expert runs in its own context
+/// (role prompt + task, no coordinator history) and its final reply comes back
+/// as the tool result. Every outbound body is archived, and usage from expert
+/// calls lands on the run trace.
+#[test]
+fn delegate_expert_runs_in_isolated_context_and_returns_report() {
+    let f = fixture("expert-basic", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "d1",
+            "delegate_expert",
+            json!({
+                "expert_id": "cartographer",
+                "task": "为四川省做一张论文配图级专题地图，说明比例尺与投影选择。",
+                "report": "1) 比例尺与投影建议\n2) 合规结论"
+            }),
+        ),
+        text_turn(json!({
+            "text": "1) 建议 1:50 万 Albers；2) 涉及国界，需送审。",
+            "claims": []
+        })),
+        text_turn(
+            json!({"text": "已收到制图专家汇报：建议 Albers，涉及国界需送审。", "claims": []}),
+        ),
+    ]);
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "请让专家帮我规划一张四川专题图",
+            SendContext::default(),
+        )
+        .unwrap();
+    let conc = f.wait_for("conclusion");
+    assert_eq!(conc.payload["run_id"], json!(run_id));
+
+    let seen = f.replay.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "coordinator, expert, coordinator-after-tool");
+    // 1) Coordinator's prompt offers delegate_expert and states the expert rules.
+    let coord_system = &seen[0][0].content;
+    assert_eq!(seen[0][0].role, "system");
+    assert!(coord_system.contains("delegate_expert"));
+    assert!(coord_system.contains("专家委派"));
+    // 2) Expert prompt: role template + expertise + every methodology bullet,
+    //    and it does NOT see the coordinator's conversation history.
+    let expert_system = &seen[1][0].content;
+    assert_eq!(seen[1][0].role, "system");
+    assert!(expert_system.contains("你是 EOStage 专家团中的「地图制图专家」"));
+    assert!(expert_system.contains("## 标准工作法"));
+    assert!(expert_system.contains("涉及国界必须合规"));
+    assert!(expert_system.contains("不要凭肉眼自评"));
+    assert!(!expert_system.contains("delegate_expert"));
+    let expert_user = &seen[1][1].content;
+    assert_eq!(seen[1][1].role, "user");
+    assert!(expert_user.contains("四川"));
+    assert!(expert_user.contains("必须汇报的内容"));
+    assert!(expert_user.contains("比例尺与投影建议"));
+    assert!(
+        !seen[1]
+            .iter()
+            .any(|m| m.content.contains("请让专家帮我规划")),
+        "expert must not see the coordinator's conversation: {:?}",
+        seen[1]
+    );
+    // 3) Coordinator sees the expert's report as the delegate_expert tool result.
+    let tool_msg = seen[2].last().unwrap();
+    assert_eq!(tool_msg.role, "tool");
+    let wrapped: Value = serde_json::from_str(&tool_msg.content).unwrap();
+    let result = &wrapped["result"];
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["expert_id"], "cartographer");
+    assert!(result["result"].as_str().unwrap().contains("Albers"));
+    assert!(result["note_zh"].as_str().unwrap().contains("propose_plan"));
+    drop(seen);
+
+    // Three outbound bodies archived: coordinator, expert, coordinator follow-up.
+    let dir = f.root.join(format!("agent/runs/{run_id}/outbound"));
+    let files: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 3, "{files:?}");
+
+    // The tool_round event names the expert and summarizes the report.
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    let round = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "tool_round" && e.payload["tool_id"] == json!("delegate_expert"))
+        .expect("delegate_expert tool_round emitted");
+    assert_eq!(round.payload["status"], json!("done"));
+    assert_eq!(round.payload["target_label"], json!("地图制图专家"));
+    assert!(round.payload["output_summary"]
+        .as_str()
+        .unwrap_or("")
+        .contains("地图制图专家"));
+}
+
+/// Expert tool access: read-only catalog tools + read-only extension tools
+/// only. Planning, file writes, downloads and delegation are refused.
+#[test]
+fn expert_tool_loop_is_read_only_and_refuses_write_or_plan_tools() {
+    let f = fixture("expert-tools", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "mcp__demo__read_only_info".into(),
+            description: "read only".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "geo_vector_vectorize".into(),
+            description: "write".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "d1",
+            "delegate_expert",
+            json!({
+                "expert_id": "processor",
+                "task": "看一下当前任务概览",
+                "report": "任务数量"
+            }),
+        ),
+        frame(json!({
+            "tool_calls": [
+                {"index": 0, "id": "e1", "function": {"name": "task_overview", "arguments": "{}"}},
+                {"index": 1, "id": "e2", "function": {"name": "propose_plan", "arguments": "{\"steps\":[]}"}},
+                {"index": 2, "id": "e3", "function": {"name": "export_local_table", "arguments": "{}"}}
+            ]
+        })),
+        text_turn(json!({"text": "任务概览已读取；写操作不归我执行。", "claims": []})),
+        text_turn(json!({"text": "处理专家已读取任务概览。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "看看任务概览", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    let seen = f.replay.seen.lock().unwrap();
+    let tools_seen = f.replay.tools_seen.lock().unwrap();
+    let expert_tools = &tools_seen[1];
+    assert!(expert_tools.contains(&"task_overview".to_owned()));
+    assert!(expert_tools.contains(&"mcp__demo__read_only_info".to_owned()));
+    for forbidden in [
+        "propose_plan",
+        "delegate_expert",
+        "export_local_table",
+        "write_local_document",
+        "export_spatial_vector",
+        "geo_vector_vectorize",
+        "create_task",
+        "task_action",
+        "working_aoi_set",
+        "search_start",
+    ] {
+        assert!(
+            !expert_tools.contains(&forbidden.to_owned()),
+            "{forbidden} must not be offered to an expert: {expert_tools:?}"
+        );
+    }
+    // Expert's second call carries tool results: task_overview payload plus
+    // refusals for the plan/write tools.
+    let expert_msgs = &seen[2];
+    let tool_msgs: Vec<Value> = expert_msgs
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| serde_json::from_str::<Value>(&m.content).unwrap())
+        .collect();
+    assert_eq!(tool_msgs.len(), 3, "{tool_msgs:?}");
+    let denied: Vec<&Value> = tool_msgs
+        .iter()
+        .filter(|m| m["result"]["ok"] == json!(false))
+        .collect();
+    assert_eq!(denied.len(), 2, "{tool_msgs:?}");
+    for d in denied {
+        assert_eq!(d["result"]["error"], json!("tool_denied"));
+        assert_eq!(d["result"]["reason"], json!("tool_not_offered"));
+    }
+    // The coordinator's final tool result is the expert report.
+    let coord_tool: Value = serde_json::from_str(&seen[3].last().unwrap().content).unwrap();
+    assert_eq!(coord_tool["result"]["ok"], true);
+    assert!(coord_tool["result"]["result"]
+        .as_str()
+        .unwrap()
+        .contains("写操作不归我执行"));
+    drop(seen);
+    drop(tools_seen);
+    let _ = run_id;
+}
+
+/// Unknown expert ids and empty tasks are refused locally, without a model call
+/// or an expert budget charge.
+#[test]
+fn delegate_expert_refuses_unknown_id_and_empty_task() {
+    let f = fixture("expert-refuse", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "d1",
+            "delegate_expert",
+            json!({"expert_id": "nope", "task": "x", "report": "y"}),
+        ),
+        tool_turn(
+            "d2",
+            "delegate_expert",
+            json!({"expert_id": "cartographer", "task": "  ", "report": "y"}),
+        ),
+        text_turn(json!({"text": "两个委派都无效。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "测试委派", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    let seen = f.replay.seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        3,
+        "no expert model call for invalid delegations"
+    );
+    let first: Value = serde_json::from_str(&seen[1].last().unwrap().content).unwrap();
+    assert_eq!(first["result"]["ok"], false);
+    assert_eq!(first["result"]["error"], json!("UNKNOWN_EXPERT"));
+    let second: Value = serde_json::from_str(&seen[2].last().unwrap().content).unwrap();
+    assert_eq!(second["result"]["ok"], false);
+    assert_eq!(second["result"]["error"], json!("TASK_REQUIRED"));
+}
+
+/// `@专家名` in the user message injects a summon block into the coordinator
+/// prompt and records the summoned ids on the run's request trace.
+#[test]
+fn at_expert_mention_attaches_summon_block_and_request_trace() {
+    let f = fixture("expert-summon", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "d1",
+            "delegate_expert",
+            json!({
+                "expert_id": "remote_sensing",
+                "task": "评估 Sentinel-1 洪涝监测方案",
+                "report": "一句话结论"
+            }),
+        ),
+        text_turn(
+            json!({"text": "建议用 Sentinel-1 VV+VH 与 Sentinel-2 NDWI 结合。", "claims": []}),
+        ),
+        text_turn(json!({"text": "遥感专家建议 S1 VV+VH 结合 S2 NDWI。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "@遥感与云计算专家 帮我评估洪涝监测方案",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+    let body = first_outbound(&f, &run_id);
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("本轮召唤的专家"));
+    assert!(system.contains("`remote_sensing` 遥感与云计算专家"));
+    assert!(system.contains("delegate_expert"));
+    let seen = f.replay.seen.lock().unwrap();
+    assert!(seen[1][0]
+        .content
+        .contains("你是 EOStage 专家团中的「遥感与云计算专家」"));
+    assert!(seen[1][0].content.contains("NDVI、NDWI、NDBI"));
+    drop(seen);
+    let request = f
+        .host
+        .run_open(&run_id)
+        .unwrap()
+        .events
+        .into_iter()
+        .find(|e| e.kind == "request")
+        .expect("request trace event");
+    assert_eq!(
+        request.payload["summoned_experts"],
+        json!(["remote_sensing"])
+    );
+}
+
+/// A summon-only mention with no delegation still works in English prompts,
+/// and an email address is not treated as a summon.
+#[test]
+fn expert_mention_ignores_emails_and_uses_english_block_for_latin_prompts() {
+    let f = fixture("expert-english", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "d1",
+            "delegate_expert",
+            json!({
+                "expert_id": "collector",
+                "task": "Find the stable download source for administrative boundaries of Sichuan.",
+                "report": "Source and limitations"
+            }),
+        ),
+        text_turn(json!({"text": "Use the official administrative boundary source; limited to China mainland.", "claims": []})),
+        text_turn(json!({"text": "Collector recommends the official boundary source.", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "@Data Collection Expert please evaluate sources; contact me@example.com",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+    let body = first_outbound(&f, &run_id);
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Experts summoned in this turn"));
+    assert!(system.contains("`collector` Data Collection Expert"));
+    let seen = f.replay.seen.lock().unwrap();
+    assert!(seen[1][0]
+        .content
+        .contains("You are \"Data Collection Expert\""));
+    assert!(seen[1][0].content.contains("Standard Working Method"));
+}
