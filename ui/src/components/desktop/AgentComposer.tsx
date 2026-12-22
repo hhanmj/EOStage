@@ -20,7 +20,12 @@ import {
   FileText,
   Layers,
 } from "lucide-react";
-import { getAgentSkills, getEnabledAgentSkills, type AgentSkill } from "@/lib/agentSkills";
+import {
+  getAgentSkills,
+  getEnabledAgentSkills,
+  loadBuiltinSkillPayload,
+  type AgentSkill,
+} from "@/lib/agentSkills";
 import { isTauriDesktopHost } from "@/lib/desktopShellBridge";
 import { localizeAgentSkillForDisplay } from "@/lib/pluginsLocale";
 import {
@@ -364,6 +369,15 @@ export function AgentComposer({
       : [...selectedSkills, skill];
     onInputChange(reconstructPromptWithSkills(cleanedDraft, nextSkills));
     setSkillPickerOpen(false);
+    if (skill.isBuiltin) {
+      void loadBuiltinSkillPayload(skill.id).then((payload) => {
+        if (!payload?.skillMd || payload.skillMd === skill.prompt) return;
+        const hydrated = nextSkills.map((s) =>
+          s.id === skill.id ? { ...s, prompt: payload.skillMd } : s
+        );
+        onInputChange(reconstructPromptWithSkills(cleanedDraft, hydrated));
+      });
+    }
     setTimeout(() => {
       if (textareaRef.current) {
         textareaRef.current.focus();

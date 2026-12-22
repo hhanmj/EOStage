@@ -13,16 +13,23 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "ui" / "public" / "skills"
 MANIFEST_PATH = SKILLS_DIR / "manifest.json"
 CATALOG_TS_PATH = ROOT / "ui" / "src" / "lib" / "geoscienceSkillsCatalog.ts"
+PAYLOADS_TS_PATH = ROOT / "ui" / "src" / "lib" / "geoscienceSkillsPayloads.ts"
 
 CATALOG_HEADER = """/**
  * geoscienceSkillsCatalog.ts
- * 自动生成自 ui/public/skills/ 下的 {count} 个真实地球科学、GIS 与 InSAR 技能包
+ * Lightweight card metadata generated from ui/public/skills/ ({count} built-in skills).
+ * Full SKILL.md and bundled file payloads are lazy-loaded on demand from geoscienceSkillsPayloads.ts.
  */
 
 export interface SkillFileEntry {{
   path: string;
   sizeBytes: number;
-  kind: "skill_md" | "license" | "reference" | "script" | "agent" | "doc";
+  kind: "skill_md" | "license" | "reference" | "script" | "asset" | "agent" | "doc";
+}}
+
+export interface GeoscienceSkillPayload {{
+  skillMd: string;
+  bundledFileContents: Record<string, string>;
 }}
 
 export interface GeoscienceSkillPackage {{
@@ -45,11 +52,50 @@ export interface GeoscienceSkillPackage {{
   fileCount: number;
   totalBytes: number;
   files: SkillFileEntry[];
-  skillMd: string;
-  bundledFileContents: Record<string, string>;
+  skillMd?: string;
+  bundledFileContents?: Record<string, string>;
 }}
 
 export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = {json_payload};
+
+let payloadModulePromise: Promise<Readonly<Record<string, GeoscienceSkillPayload>>> | null = null;
+
+async function loadAllPayloads(): Promise<Readonly<Record<string, GeoscienceSkillPayload>>> {{
+  if (!payloadModulePromise) {{
+    payloadModulePromise = import("./geoscienceSkillsPayloads").then(
+      (mod) => mod.GEOSCIENCE_SKILL_PAYLOADS,
+    );
+  }}
+  return payloadModulePromise;
+}}
+
+export async function loadGeoscienceSkillPayload(
+  skillId: string,
+): Promise<GeoscienceSkillPayload | null> {{
+  const payloads = await loadAllPayloads();
+  return payloads[skillId] ?? null;
+}}
+
+export async function loadGeoscienceSkillFile(
+  skillId: string,
+  relPath: string,
+): Promise<string | null> {{
+  const payload = await loadGeoscienceSkillPayload(skillId);
+  if (!payload) return null;
+  if (relPath === "SKILL.md") return payload.skillMd;
+  return payload.bundledFileContents[relPath] ?? null;
+}}
+"""
+
+PAYLOADS_HEADER = """/**
+ * geoscienceSkillsPayloads.ts
+ * Lazy-loaded full SKILL.md and bundled file contents for {count} built-in skills.
+ * Dynamically imported on demand by geoscienceSkillsCatalog.ts.
+ */
+
+import type {{ GeoscienceSkillPayload }} from "./geoscienceSkillsCatalog";
+
+export const GEOSCIENCE_SKILL_PAYLOADS: Readonly<Record<string, GeoscienceSkillPayload>> = {json_payload};
 """
 
 NEW_SKILL_METADATA: list[dict] = [
@@ -223,6 +269,8 @@ def classify_kind(rel_path: str) -> str:
         return "reference"
     if rel_path.startswith("scripts/"):
         return "script"
+    if rel_path.startswith("assets/"):
+        return "asset"
     if rel_path.startswith("agents/"):
         return "agent"
     if rel_path.upper().startswith("LICENSE"):
@@ -233,11 +281,23 @@ def classify_kind(rel_path: str) -> str:
 def load_existing_ts_catalog() -> dict[str, dict]:
     ts_txt = CATALOG_TS_PATH.read_text(encoding="utf-8")
     match = re.search(
-        r"GEOSCIENCE_SKILL_PACKAGES:\s*readonly\s+GeoscienceSkillPackage\[\]\s*=\s*(\[\s*\{[\s\S]*\n\]);",
+        r"GEOSCIENCE_SKILL_PACKAGES:\s*readonly\s+GeoscienceSkillPackage\[\]\s*=\s*(\[\s*\{[\s\S]*?\n\]);",
         ts_txt,
     )
     assert match is not None, "Failed to parse GEOSCIENCE_SKILL_PACKAGES from geoscienceSkillsCatalog.ts"
-    return {item["id"]: item for item in json.loads(match.group(1))}
+    catalog = {item["id"]: item for item in json.loads(match.group(1))}
+    if PAYLOADS_TS_PATH.is_file():
+        pl_txt = PAYLOADS_TS_PATH.read_text(encoding="utf-8")
+        pl_match = re.search(
+            r"GEOSCIENCE_SKILL_PAYLOADS:\s*Readonly<Record<string,\s*GeoscienceSkillPayload>>\s*=\s*(\{[\s\S]*\n\});",
+            pl_txt,
+        )
+        if pl_match:
+            for sid, payload in json.loads(pl_match.group(1)).items():
+                if sid in catalog:
+                    catalog[sid]["skillMd"] = payload.get("skillMd", "")
+                    catalog[sid]["bundledFileContents"] = payload.get("bundledFileContents", {})
+    return catalog
 
 
 def assert_clean_skill_text(label: str, text: str, check_url_query: bool = True) -> None:
@@ -364,6 +424,7 @@ def main() -> None:
     manifest["totalSkills"] = len(manifest["skills"])
 
     ts_packages: list[dict] = []
+    ts_payloads: dict[str, dict] = {}
     for entry in manifest["skills"]:
         sid = entry["id"]
         skill_dir = SKILLS_DIR / sid
@@ -375,6 +436,8 @@ def main() -> None:
             bundled = {}
             for fmeta in entry["files"]:
                 rel = fmeta["path"]
+                if rel == "SKILL.md":
+                    continue
                 if rel.endswith((".md", ".txt", ".yaml", ".py")):
                     content = (skill_dir / rel).read_text(encoding="utf-8")
                     assert_clean_skill_text(f"{sid}/{rel}", content)
@@ -387,17 +450,19 @@ def main() -> None:
                 if fmeta.get("kind") == "license" and rel not in preserved_paths:
                     preserved_paths.append(rel)
             for rel in preserved_paths:
+                if rel == "SKILL.md":
+                    continue
                 disk_file = skill_dir / rel
                 if disk_file.is_file():
                     content = disk_file.read_text(encoding="utf-8")
                     assert_clean_skill_text(f"{sid}/{rel}", content, check_url_query=False)
                     bundled[rel] = content
-            bundled["SKILL.md"] = skill_md
 
-        pkg_obj = dict(entry)
-        pkg_obj["skillMd"] = skill_md
-        pkg_obj["bundledFileContents"] = bundled
-        ts_packages.append(pkg_obj)
+        ts_packages.append(dict(entry))
+        ts_payloads[sid] = {
+            "skillMd": skill_md,
+            "bundledFileContents": bundled,
+        }
 
     MANIFEST_PATH.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     catalog_ts = CATALOG_HEADER.format(
@@ -405,7 +470,15 @@ def main() -> None:
         json_payload=json.dumps(ts_packages, ensure_ascii=False, indent=2),
     )
     CATALOG_TS_PATH.write_text(catalog_ts, encoding="utf-8")
-    print(f"Synced {len(ts_packages)} built-in skill packages to manifest.json and geoscienceSkillsCatalog.ts.")
+    payloads_ts = PAYLOADS_HEADER.format(
+        count=len(ts_payloads),
+        json_payload=json.dumps(ts_payloads, ensure_ascii=False, indent=2),
+    )
+    PAYLOADS_TS_PATH.write_text(payloads_ts, encoding="utf-8")
+    print(
+        f"Synced {len(ts_packages)} built-in skill packages to manifest.json, "
+        "geoscienceSkillsCatalog.ts (lightweight), and geoscienceSkillsPayloads.ts (lazy)."
+    )
 
 
 if __name__ == "__main__":

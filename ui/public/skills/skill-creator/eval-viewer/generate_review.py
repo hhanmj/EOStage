@@ -450,7 +450,7 @@ def main() -> None:
 
     url = f"http://localhost:{port}"
     print(f"\n  Eval Viewer")
-    print(f"  ─────────────────────────────────")
+    print("  ---------------------------------")
     print(f"  URL:       {url}")
     print(f"  Workspace: {workspace}")
     print(f"  Feedback:  {feedback_path}")

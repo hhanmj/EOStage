@@ -47,9 +47,12 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import {
   type AgentSkill,
+  type GeoscienceSkillPayload,
   type SkillDiscipline,
   type SkillFileEntry,
   getAllSkills,
+  loadBuiltinSkillFile,
+  loadBuiltinSkillPayload,
   saveCustomSkills,
   loadCustomSkills,
   exportCustomSkillsJson,
@@ -754,6 +757,9 @@ export function PluginsAndSkillsPage({
   const [inspectedSkillId, setInspectedSkillId] = useState<string | null>(null);
   const [inspectorActiveNode, setInspectorActiveNode] =
     useState<string>("__overview__");
+  const [loadedSkillPayloads, setLoadedSkillPayloads] = useState<
+    Record<string, GeoscienceSkillPayload>
+  >({});
   const [dynamicFileContent, setDynamicFileContent] = useState<
     Record<string, string>
   >({});
@@ -764,6 +770,26 @@ export function PluginsAndSkillsPage({
     const found = skills.find((s) => s.id === inspectedSkillId);
     return found ? localizeAgentSkillForDisplay(found, locale) : null;
   }, [skills, inspectedSkillId, locale]);
+
+  useEffect(() => {
+    if (!inspectedSkill?.isBuiltin) return;
+    if (loadedSkillPayloads[inspectedSkill.id]) return;
+    let cancelled = false;
+    loadBuiltinSkillPayload(inspectedSkill.id)
+      .then((payload) => {
+        if (!cancelled && payload) {
+          setLoadedSkillPayloads((prev) =>
+            prev[inspectedSkill.id]
+              ? prev
+              : { ...prev, [inspectedSkill.id]: payload },
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedSkill, loadedSkillPayloads]);
 
   const handleInspectSkill = (skill: AgentSkill) => {
     setInspectedSkillId(skill.id);
@@ -789,12 +815,27 @@ export function PluginsAndSkillsPage({
     if (skill.bundledFileContents?.[relPath] !== undefined) {
       return;
     }
+    const cachedPayload = loadedSkillPayloads[skill.id];
+    if (
+      cachedPayload &&
+      (relPath === "SKILL.md" ||
+        cachedPayload.bundledFileContents[relPath] !== undefined)
+    ) {
+      return;
+    }
     const cacheKey = `${skill.id}:${relPath}`;
     if (dynamicFileContent[cacheKey] !== undefined) {
       return;
     }
     setLoadingFilePath(relPath);
     try {
+      if (skill.isBuiltin) {
+        const lazyContent = await loadBuiltinSkillFile(skill.id, relPath);
+        if (lazyContent !== null) {
+          setDynamicFileContent((prev) => ({ ...prev, [cacheKey]: lazyContent }));
+          return;
+        }
+      }
       const resp = await fetch(`/skills/${skill.id}/${relPath}`);
       if (resp.ok) {
         const text = await resp.text();
@@ -857,12 +898,24 @@ export function PluginsAndSkillsPage({
     ) {
       return inspectedSkill.bundledFileContents[inspectorActiveNode];
     }
+    const cachedPayload = loadedSkillPayloads[inspectedSkill.id];
+    if (cachedPayload) {
+      if (inspectorActiveNode === "SKILL.md") {
+        return cachedPayload.skillMd;
+      }
+      if (cachedPayload.bundledFileContents[inspectorActiveNode] !== undefined) {
+        return cachedPayload.bundledFileContents[inspectorActiveNode];
+      }
+    }
+    const cacheKey = `${inspectedSkill.id}:${inspectorActiveNode}`;
+    if (dynamicFileContent[cacheKey] !== undefined) {
+      return dynamicFileContent[cacheKey];
+    }
     if (inspectorActiveNode === "SKILL.md") {
       return inspectedSkill.prompt;
     }
-    const cacheKey = `${inspectedSkill.id}:${inspectorActiveNode}`;
-    return dynamicFileContent[cacheKey] || "";
-  }, [inspectedSkill, inspectorActiveNode, dynamicFileContent]);
+    return "";
+  }, [inspectedSkill, inspectorActiveNode, loadedSkillPayloads, dynamicFileContent]);
 
   // 导入/导出与通过链接添加面板状态
   const [importPanelOpen, setImportPanelOpen] = useState(false);
@@ -1390,7 +1443,17 @@ export function PluginsAndSkillsPage({
 
   const handleCopyPrompt = async (skill: AgentSkill) => {
     try {
-      await navigator.clipboard.writeText(skill.prompt);
+      let text = skill.prompt;
+      if (skill.isBuiltin) {
+        const cached = loadedSkillPayloads[skill.id];
+        if (cached?.skillMd) {
+          text = cached.skillMd;
+        } else {
+          const loaded = await loadBuiltinSkillPayload(skill.id);
+          if (loaded?.skillMd) text = loaded.skillMd;
+        }
+      }
+      await navigator.clipboard.writeText(text);
       setCopiedSkillId(skill.id);
       setTimeout(() => setCopiedSkillId(null), 2000);
     } catch {
@@ -3251,7 +3314,8 @@ export function PluginsAndSkillsPage({
                             data-testid={`prompt-content-${inspectedSkill.id}`}
                             className="max-h-56 overflow-y-auto rounded-sp-sm bg-sp-card border border-sp-line p-3 font-mono text-xs text-sp-text leading-relaxed whitespace-pre-wrap select-text"
                           >
-                            {inspectedSkill.prompt}
+                            {loadedSkillPayloads[inspectedSkill.id]?.skillMd ??
+                              inspectedSkill.prompt}
                           </div>
                         </div>
                       </div>
