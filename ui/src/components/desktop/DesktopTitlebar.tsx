@@ -53,8 +53,8 @@ import {
   type AppUpdateCheckResultView,
   type AppUpdateDownloadProgress,
   formatReleaseDate,
-  formatUpdatePillLabel,
-  formatUpdateProgressReadout,
+  formatUpdatePillParts,
+  formatUpdateProgressTooltip,
   formatVersionDisplay,
   normalizeVersionTag,
   parseReleaseChangelogSections,
@@ -608,9 +608,9 @@ export function DesktopTitlebar({
                 normalizeVersionTag(availableUpdate.latest_version))
               ? updateDownloadProgress
               : null;
-          const pillText = formatUpdatePillLabel(updateInstallBusy, matchingProgress, t);
+          const pillParts = formatUpdatePillParts(updateInstallBusy, matchingProgress, t);
           const pillTooltip = updateInstallBusy
-            ? formatUpdateProgressReadout(matchingProgress, t)
+            ? formatUpdateProgressTooltip(matchingProgress, t)
             : matchingInstallStatus?.kind === "error"
               ? matchingInstallStatus.text
               : undefined;
@@ -651,7 +651,15 @@ export function DesktopTitlebar({
               ) : matchingInstallStatus?.kind === "error" ? (
                 <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
               ) : null}
-              <span>{pillText}</span>
+              <span>{pillParts.label}</span>
+              {pillParts.speed && (
+                <span
+                  data-testid="titlebar-update-pill-speed"
+                  className="shrink-0 whitespace-nowrap font-normal opacity-90 tabular-nums"
+                >
+                  {`· ${pillParts.speed}`}
+                </span>
+              )}
             </button>
 
             {updateHoverOpen && (

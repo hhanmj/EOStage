@@ -203,28 +203,46 @@ export function resolveManualDownloadLinks(
   return { gitcodeUrl, githubUrl };
 }
 
-export function formatUpdateProgressReadout(
+export interface AppUpdateProgressParts {
+  // Phase/size summary without the transfer rate, e.g. "Downloading 5.8 MB / 20.2 MB (20%)".
+  primary: string;
+  // Live transfer rate rendered as its own never-truncated element, e.g. "3.1 MB/s".
+  speed: string | null;
+}
+
+// Transfer rate is split out of the size summary so the dialog and titlebar pill can keep it
+// visible instead of letting a truncating summary line swallow the only live feedback.
+export function formatUpdateProgressSpeed(
+  progress: AppUpdateDownloadProgress | null | undefined
+): string | null {
+  if (!progress || progress.phase !== "downloading") return null;
+  const bps = progress.speed_bytes_per_sec ?? progress.bytes_per_second;
+  if (typeof bps !== "number" || !Number.isFinite(bps) || bps <= 0) return null;
+  return `${formatUpdateBytes(bps)}/s`;
+}
+
+export function formatUpdateProgressParts(
   progress: AppUpdateDownloadProgress | null | undefined,
   translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
-): string {
+): AppUpdateProgressParts {
   if (!progress) {
-    return translateFn("shell.appUpdate.downloadingBtn");
+    return { primary: translateFn("shell.appUpdate.downloadingBtn"), speed: null };
   }
   if (progress.phase === "connecting") {
-    return translateFn("shell.appUpdate.phaseConnecting");
+    return { primary: translateFn("shell.appUpdate.phaseConnecting"), speed: null };
   }
   if (progress.phase === "verifying") {
-    return translateFn("shell.appUpdate.phaseVerifying");
+    return { primary: translateFn("shell.appUpdate.phaseVerifying"), speed: null };
   }
   if (progress.phase === "installing") {
-    return translateFn("shell.appUpdate.phaseInstalling");
+    return { primary: translateFn("shell.appUpdate.phaseInstalling"), speed: null };
   }
   const done = Number.isFinite(progress.downloaded_bytes) ? Math.max(0, progress.downloaded_bytes) : 0;
   const total =
     typeof progress.total_bytes === "number" && Number.isFinite(progress.total_bytes) && progress.total_bytes > 0
       ? progress.total_bytes
       : null;
-  const base =
+  const primary =
     total !== null
       ? translateFn("shell.appUpdate.phaseDownloadingPct", {
           downloaded: formatUpdateBytes(done),
@@ -236,11 +254,25 @@ export function formatUpdateProgressReadout(
             downloaded: formatUpdateBytes(done),
           })
         : translateFn("shell.appUpdate.phaseDownloading");
-  const bps = progress.speed_bytes_per_sec ?? progress.bytes_per_second;
-  if (typeof bps === "number" && Number.isFinite(bps) && bps > 0) {
-    return `${base} · ${formatUpdateBytes(bps)}/s`;
-  }
-  return base;
+  return { primary, speed: formatUpdateProgressSpeed(progress) };
+}
+
+export function formatUpdateProgressReadout(
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  const { primary, speed } = formatUpdateProgressParts(progress, translateFn);
+  return speed ? `${primary} · ${speed}` : primary;
+}
+
+// Hover tooltip for the titlebar pill: the same readout plus the active download mirror source.
+export function formatUpdateProgressTooltip(
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  const readout = formatUpdateProgressReadout(progress, translateFn);
+  const mirror = formatUpdateMirrorLabel(progress?.mirror, translateFn);
+  return mirror ? `${readout} · ${mirror}` : readout;
 }
 
 export function formatUpdatePillLabel(
@@ -268,6 +300,23 @@ export function formatUpdatePillLabel(
     return translateFn("shell.appUpdate.pillDownloadingPct", { percent: pct });
   }
   return translateFn("shell.appUpdate.pillLabel");
+}
+
+export interface AppUpdatePillParts {
+  label: string;
+  // Live transfer rate shown next to the percentage so the pill never hides progress behind hover.
+  speed: string | null;
+}
+
+export function formatUpdatePillParts(
+  busy: boolean,
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): AppUpdatePillParts {
+  return {
+    label: formatUpdatePillLabel(busy, progress, translateFn),
+    speed: busy ? formatUpdateProgressSpeed(progress) : null,
+  };
 }
 
 function extractErrorText(err: unknown): string {
