@@ -302,23 +302,6 @@ export function formatUpdatePillLabel(
   return translateFn("shell.appUpdate.pillLabel");
 }
 
-export interface AppUpdatePillParts {
-  label: string;
-  // Live transfer rate shown next to the percentage so the pill never hides progress behind hover.
-  speed: string | null;
-}
-
-export function formatUpdatePillParts(
-  busy: boolean,
-  progress: AppUpdateDownloadProgress | null | undefined,
-  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
-): AppUpdatePillParts {
-  return {
-    label: formatUpdatePillLabel(busy, progress, translateFn),
-    speed: busy ? formatUpdateProgressSpeed(progress) : null,
-  };
-}
-
 function extractErrorText(err: unknown): string {
   if (!err) return "";
   if (typeof err === "string") return err;

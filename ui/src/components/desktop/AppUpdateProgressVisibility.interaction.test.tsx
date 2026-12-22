@@ -73,7 +73,7 @@ function assertVisibleWithoutTruncation(el: Element | null, containerTestId: str
   }
 }
 
-test("Update dialog and titlebar pill both show the live transfer rate without truncating it", () => {
+test("Update dialog shows the live transfer rate without truncating it while the titlebar pill keeps a short label", () => {
   const base = createWorkbenchTestDesktopShellBridge();
   registerTestDesktopShellBridge(base);
 
@@ -110,20 +110,20 @@ test("Update dialog and titlebar pill both show the live transfer rate without t
   assertVisibleWithoutTruncation(dialogSpeed, "update-dialog-progress");
   assertVisibleWithoutTruncation(dialogPrimary, "update-dialog-progress");
 
-  // Titlebar pill: percentage plus the same live rate, visible without hovering.
+  // Titlebar pill: short status label only (the owner asked for the original pill width back),
+  // with the live rate and mirror source available on hover.
   const pill = view.getByTestId("titlebar-update-pill");
-  assert.ok(pill.textContent?.includes("29%"));
-  const pillSpeed = view.getByTestId("titlebar-update-pill-speed");
-  assert.ok(pillSpeed.textContent?.includes("3.0 MB/s"));
-  assertVisibleWithoutTruncation(pillSpeed, "titlebar-update-pill");
+  assert.equal(pill.textContent?.trim(), "下载更新 29%");
+  assert.ok(!pill.textContent?.includes("MB/s"), "the pill must not display the transfer rate");
+  assert.equal(view.queryByTestId("titlebar-update-pill-speed"), null);
+  assertVisibleWithoutTruncation(pill, "titlebar-update-pill");
 
-  // Dialog and pill report identical numbers, and the pill tooltip carries the mirror source.
-  assert.equal(pillSpeed.textContent?.replace(/^·\s*/, ""), dialogSpeed.textContent?.replace(/^·\s*/, ""));
+  // The pill tooltip carries the same numbers as the dialog plus the mirror source.
   assert.equal(view.getByTestId("update-dialog-mirror-badge").textContent, "GitCode 国内镜像");
   const pillTooltip = pill.getAttribute("title") ?? "";
-  assert.ok(pillTooltip.includes("3.0 MB/s"));
+  assert.equal(pillTooltip, "正在下载 5.5 MB / 19.3 MB (29%) · 3.0 MB/s · GitCode 国内镜像");
+  assert.ok(pillTooltip.includes(dialogSpeed.textContent?.replace(/^·\s*/, "") ?? "\u0000"));
   assert.ok(pillTooltip.includes("29%"));
-  assert.ok(pillTooltip.includes("GitCode 国内镜像"));
   view.unmount();
 });
 
@@ -168,6 +168,6 @@ test("Non-downloading update phases keep their phase label and drop the stale tr
   assert.ok(view.getByTestId("update-dialog-progress-text").textContent?.includes("SHA-256"));
   assert.equal(view.queryByTestId("update-dialog-progress-speed"), null);
   const pillTooltip = pill.getAttribute("title") ?? "";
-  assert.ok(pillTooltip.includes("GitCode 国内镜像"));
+  assert.equal(pillTooltip, "正在校验 SHA-256… · GitCode 国内镜像");
   view.unmount();
 });

@@ -3,7 +3,6 @@ import test from "node:test";
 
 import {
   formatUpdatePillLabel,
-  formatUpdatePillParts,
   formatUpdateProgressParts,
   formatUpdateProgressReadout,
   formatUpdateProgressSpeed,
@@ -77,28 +76,26 @@ test("formatUpdateProgressSpeed only reports a rate while actually downloading",
   assert.equal(fresh.speed, null);
 });
 
-test("formatUpdatePillParts keeps the percentage and adds the same live rate as the dialog", () => {
-  const parts = formatUpdatePillParts(true, progress(), translate as never);
-  assert.equal(parts.label, "下载更新 29%");
-  assert.equal(parts.speed, "3.0 MB/s");
-  assert.equal(
-    parts.label,
-    formatUpdatePillLabel(true, progress(), translate as never)
-  );
+test("formatUpdatePillLabel stays a short status label and never carries the transfer rate", () => {
+  const label = formatUpdatePillLabel(true, progress(), translate as never);
+  assert.equal(label, "下载更新 29%");
+  assert.ok(!label.includes("MB/s"), "the pill label must stay short; the rate lives in the tooltip");
 
-  // Idle pill and unknown progress never show a rate.
-  assert.deepEqual(formatUpdatePillParts(false, progress(), translate as never), {
-    label: "更新",
-    speed: null,
-  });
-  assert.deepEqual(formatUpdatePillParts(true, null, translate as never), {
-    label: "更新",
-    speed: null,
-  });
-  assert.deepEqual(formatUpdatePillParts(true, progress({ phase: "installing" }), translate as never), {
-    label: "安装中…",
-    speed: null,
-  });
+  // Idle pill and unknown progress never show a rate either.
+  assert.equal(formatUpdatePillLabel(false, progress(), translate as never), "更新");
+  assert.equal(formatUpdatePillLabel(true, null, translate as never), "更新");
+  assert.equal(
+    formatUpdatePillLabel(true, progress({ phase: "connecting" }), translate as never),
+    "连接中…"
+  );
+  assert.equal(
+    formatUpdatePillLabel(true, progress({ phase: "verifying" }), translate as never),
+    "校验中…"
+  );
+  assert.equal(
+    formatUpdatePillLabel(true, progress({ phase: "installing" }), translate as never),
+    "安装中…"
+  );
 });
 
 test("formatUpdateProgressTooltip exposes the mirror source next to the readout", () => {
