@@ -5,6 +5,7 @@ import {
   type DesktopLocalGisInspectResult,
 } from "@/lib/desktopShellBridge";
 import { pushGeeMapLayer, type GeeMapLayerItem } from "@/lib/geeCloudSuiteClient";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 
 export const LOCAL_RASTER_EXTENSIONS: ReadonlySet<string> = new Set([
   ".tif",
@@ -186,6 +187,7 @@ function isValidBbox4(value: unknown): value is [number, number, number, number]
 
 export function pushLocalGisResultToMapLayer(
   result: DesktopLocalGisInspectResult,
+  workspaceId: MapWorkspaceId = "manual",
 ): { ok: true; layer: GeeMapLayerItem } | { ok: false; error: string } {
   if (!result.ok) {
     return { ok: false, error: result.error || t("errors.bridgeText.localGisReadFailed") };
@@ -235,6 +237,7 @@ export function pushLocalGisResultToMapLayer(
       pinned: false,
     },
     true,
+    workspaceId,
   );
   return { ok: true, layer };
 }

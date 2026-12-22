@@ -653,9 +653,12 @@ import { mergeRowStates } from "@/shell/api/rowStateSync";
 import { withCreatePending, withoutCreatePending } from "@/shell/api/creatingFeedback";
 import {
   clearUnpinnedGeeMapLayers,
+  copyWorkspaceGeeLayersToManual,
   geeCloudAnalyze,
   geeChunkedDownload,
+  migrateWorkspaceGeeLayers,
   pushGeeArtifactToMap,
+  resetWorkspaceGeeLayers,
   type GeeArtifactRecord,
 } from "@/lib/geeCloudSuiteClient";
 import type { GeeSyncedResultsPayload } from "@/components/desktop/GeeCatalogAutocomplete";
@@ -2558,6 +2561,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   useLayoutEffect(() => {
     if (newChatNonce > 0) {
       handoffOrchestrator.newChat();
+      resetWorkspaceGeeLayers("agent:draft");
       setScopedPendingHandoff(null);
       setAgentSessionWorkspace(null);
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
@@ -4443,6 +4447,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         })
       );
       if (saved === undefined) return;
+      migrateWorkspaceGeeLayers("agent:draft", `agent:${newSessionId}`);
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
       setScopedPendingHandoff((prev) =>
         imported && prev?.scopeSessionId === null
@@ -13098,6 +13103,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         };
         setSyncedAgentLayers((prev) => [...prev.filter((l) => l.id !== layerId), nextLayer]);
       }
+      copyWorkspaceGeeLayersToManual(sid ? `agent:${sid}` : "agent:draft");
       navigate("workbench");
     },
     [activeSessionTitle, agentSourceNames, locale, navigate]

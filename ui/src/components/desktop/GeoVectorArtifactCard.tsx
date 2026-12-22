@@ -15,10 +15,12 @@ import {
   type GeoVectorArtifactRecord,
   type GeoVectorFeatureCounts,
 } from "@/lib/geoVectorClient";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 
 export interface GeoVectorArtifactCardProps {
   toolId: string;
   summary: Record<string, any>;
+  mapWorkspaceId?: MapWorkspaceId;
   onViewOnMap?: () => void;
 }
 
@@ -40,6 +42,7 @@ function readFeatureCounts(
 export function GeoVectorArtifactCard({
   toolId,
   summary,
+  mapWorkspaceId = "manual",
   onViewOnMap,
 }: GeoVectorArtifactCardProps) {
   const { t } = useI18n();
@@ -178,7 +181,7 @@ export function GeoVectorArtifactCard({
       profile: artifact.target_profile || "generic",
       id: artifact.job_id,
     });
-    const ok = pushGeoVectorLayerToMap(artifact, title);
+    const ok = pushGeoVectorLayerToMap(artifact, title, mapWorkspaceId);
     if (ok) {
       setPushedToMap(true);
       onViewOnMap?.();
