@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 #[path = "credentials_legacy_search_token_tests.rs"]
@@ -2493,6 +2494,7 @@ pub fn store_desktop_earthdata_token(token: &str) -> Result<(), DesktopCredentia
     keyring_set(EARTHDATA_KEYRING_SERVICE, EARTHDATA_TOKEN_KEY, token)?;
     let _ = keyring_delete(EARTHDATA_KEYRING_SERVICE, EARTHDATA_USERNAME_KEY);
     let _ = keyring_delete(EARTHDATA_KEYRING_SERVICE, EARTHDATA_PASSWORD_KEY);
+    invalidate_credential_presence_cache();
     Ok(())
 }
 
@@ -2508,6 +2510,7 @@ pub fn store_desktop_earthdata_login(
     keyring_set(EARTHDATA_KEYRING_SERVICE, EARTHDATA_USERNAME_KEY, username)?;
     keyring_set(EARTHDATA_KEYRING_SERVICE, EARTHDATA_PASSWORD_KEY, password)?;
     let _ = keyring_delete(EARTHDATA_KEYRING_SERVICE, EARTHDATA_TOKEN_KEY);
+    invalidate_credential_presence_cache();
     Ok(())
 }
 
@@ -2521,6 +2524,7 @@ pub fn clear_desktop_earthdata() -> Result<bool, DesktopCredentialError> {
     ] {
         removed |= keyring_delete(EARTHDATA_KEYRING_SERVICE, username)?;
     }
+    invalidate_credential_presence_cache();
     Ok(removed)
 }
 
@@ -2584,6 +2588,7 @@ fn store_desktop_login_pair(
         }
         return Err(error);
     }
+    invalidate_credential_presence_cache();
     Ok(())
 }
 
@@ -2596,6 +2601,7 @@ fn clear_desktop_login_pair(
     let mut removed = false;
     removed |= keyring_delete(service, username_key)?;
     removed |= keyring_delete(service, secret_key)?;
+    invalidate_credential_presence_cache();
     Ok(removed)
 }
 
@@ -2707,6 +2713,7 @@ pub fn store_desktop_bhoonidhi_login(
         return Err(error);
     }
     mark_bhoonidhi_credential_revision()?;
+    invalidate_credential_presence_cache();
     Ok(())
 }
 
@@ -2717,6 +2724,7 @@ pub fn clear_desktop_bhoonidhi() -> Result<bool, DesktopCredentialError> {
         removed |= keyring_delete(BHOONIDHI_KEYRING_SERVICE, username)?;
     }
     mark_bhoonidhi_credential_revision()?;
+    invalidate_credential_presence_cache();
     Ok(removed)
 }
 
@@ -2743,11 +2751,15 @@ pub fn store_desktop_gacos_email(email: &str) -> Result<(), DesktopCredentialErr
     if !valid {
         return Err(DesktopCredentialError::InvalidInput);
     }
-    keyring_set(GACOS_KEYRING_SERVICE, GACOS_EMAIL_KEY, email)
+    keyring_set(GACOS_KEYRING_SERVICE, GACOS_EMAIL_KEY, email)?;
+    invalidate_credential_presence_cache();
+    Ok(())
 }
 
 pub fn clear_desktop_gacos_email() -> Result<bool, DesktopCredentialError> {
-    keyring_delete(GACOS_KEYRING_SERVICE, GACOS_EMAIL_KEY)
+    let removed = keyring_delete(GACOS_KEYRING_SERVICE, GACOS_EMAIL_KEY)?;
+    invalidate_credential_presence_cache();
+    Ok(removed)
 }
 
 fn login_pair_presence_from_probes(
@@ -3090,9 +3102,92 @@ pub fn probe_gacos_credential_presence() -> insar_core::CredentialPresenceReport
     }
 }
 
-/// Presence-only credential probe across all credentialed EOStage providers
-/// (ASF/Earthdata, CDSE, USGS M2M, Bhoonidhi, and GACOS).
-pub fn probe_all_credential_presence() -> Vec<insar_core::CredentialPresenceReport> {
+/// Process-lifetime TTL for the presence-only credential snapshot. Readiness
+/// polls call `probe_all_credential_presence` repeatedly, so the platform
+/// credential store is read at most once per TTL (or after a mutation).
+const CREDENTIAL_PRESENCE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+struct CachedCredentialPresence {
+    reports: Vec<insar_core::CredentialPresenceReport>,
+    revision: u64,
+    expires_at: Instant,
+}
+
+struct CredentialPresenceCache {
+    ttl: Duration,
+    state: Mutex<Option<CachedCredentialPresence>>,
+}
+
+impl CredentialPresenceCache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            state: Mutex::new(None),
+        }
+    }
+
+    /// Returns `(reports, probed)`. The probe closure runs only when no fresh
+    /// snapshot exists for `revision`.
+    fn snapshot(
+        &self,
+        revision: u64,
+        now: Instant,
+        probe: impl FnOnce() -> Vec<insar_core::CredentialPresenceReport>,
+    ) -> (Vec<insar_core::CredentialPresenceReport>, bool) {
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if cached.revision == revision && now < cached.expires_at {
+                    return (cached.reports.clone(), false);
+                }
+            }
+        }
+        let reports = probe();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedCredentialPresence {
+            reports: reports.clone(),
+            revision,
+            expires_at: now + self.ttl,
+        });
+        (reports, true)
+    }
+
+    fn invalidate(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+static CREDENTIAL_PRESENCE_CACHE: OnceLock<CredentialPresenceCache> = OnceLock::new();
+static CREDENTIAL_PRESENCE_REVISION: AtomicU64 = AtomicU64::new(0);
+static CREDENTIAL_PRESENCE_PROBES: AtomicU64 = AtomicU64::new(0);
+
+fn credential_presence_cache() -> &'static CredentialPresenceCache {
+    CREDENTIAL_PRESENCE_CACHE.get_or_init(|| CredentialPresenceCache::new(CREDENTIAL_PRESENCE_TTL))
+}
+
+/// Drops the cached presence snapshot so the next readiness poll re-probes the
+/// credential store. Every desktop credential mutation calls this, keeping the
+/// cache coherent after a user saves or clears a credential.
+pub fn invalidate_credential_presence_cache() {
+    CREDENTIAL_PRESENCE_REVISION.fetch_add(1, Ordering::SeqCst);
+    credential_presence_cache().invalidate();
+}
+
+/// Number of credential presence probes performed by this process. Presence
+/// metadata only; never contains credential material.
+#[doc(hidden)]
+pub fn credential_presence_probe_count() -> u64 {
+    CREDENTIAL_PRESENCE_PROBES.load(Ordering::SeqCst)
+}
+
+/// Current mutation revision of the cached presence snapshot.
+#[cfg(test)]
+fn credential_presence_cache_revision() -> u64 {
+    CREDENTIAL_PRESENCE_REVISION.load(Ordering::SeqCst)
+}
+
+fn probe_all_credential_presence_uncached() -> Vec<insar_core::CredentialPresenceReport> {
     vec![
         probe_earthdata_credential_presence(),
         probe_cdse_credential_presence(),
@@ -3100,6 +3195,23 @@ pub fn probe_all_credential_presence() -> Vec<insar_core::CredentialPresenceRepo
         probe_bhoonidhi_credential_presence(),
         probe_gacos_credential_presence(),
     ]
+}
+
+/// Presence-only credential probe across all credentialed EOStage providers
+/// (ASF/Earthdata, CDSE, USGS M2M, Bhoonidhi, and GACOS). The result is cached
+/// for the process (300s TTL, invalidated by credential mutations) so repeated
+/// readiness polls do not hit the platform credential store again.
+pub fn probe_all_credential_presence() -> Vec<insar_core::CredentialPresenceReport> {
+    let revision = CREDENTIAL_PRESENCE_REVISION.load(Ordering::SeqCst);
+    let (reports, probed) = credential_presence_cache().snapshot(
+        revision,
+        Instant::now(),
+        probe_all_credential_presence_uncached,
+    );
+    if probed {
+        CREDENTIAL_PRESENCE_PROBES.fetch_add(1, Ordering::SeqCst);
+    }
+    reports
 }
 
 /// Status for Google Earth Engine (GEE) credentials in the native desktop store.
@@ -4826,9 +4938,18 @@ mod chunked_secret_tests {
 #[cfg(test)]
 mod credential_presence_tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Serializes the presence tests that mutate the desktop credential store
+    /// or observe the process-level presence cache.
+    static PRESENCE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn credential_presence_probe_covers_all_five_providers_without_secret_leakage() {
+        let _guard = PRESENCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        invalidate_credential_presence_cache();
         let earthdata_tok = "edl-presence-synthetic-token-9988";
         let cdse_user = "cdse-presence-user@example.test";
         let cdse_pass = "CdsePresencePass!42";
@@ -4882,6 +5003,86 @@ mod credential_presence_tests {
                 "credential presence report leaked sensitive material: {secret}"
             );
         }
+    }
+
+    #[test]
+    fn credential_presence_cache_probes_once_per_ttl_and_after_invalidation() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        let cache = CredentialPresenceCache::new(Duration::from_secs(300));
+        let probes = AtomicU64::new(0);
+        let probe = || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            vec![insar_core::CredentialPresenceReport {
+                provider_id: "cdse".to_owned(),
+                auth_mode: "oauth_password".to_owned(),
+                configured: true,
+                source: insar_core::CredentialSource::Keyring,
+                missing_fields: Vec::new(),
+            }]
+        };
+        let start = Instant::now();
+
+        let (first, probed) = cache.snapshot(0, start, probe);
+        assert!(probed);
+        let (second, probed) = cache.snapshot(0, start + Duration::from_secs(1), probe);
+        assert!(!probed, "repeated readiness polls must reuse the snapshot");
+        assert_eq!(first, second);
+        let (_, probed) = cache.snapshot(0, start + Duration::from_secs(2), probe);
+        assert!(!probed);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // A credential mutation bumps the revision and must re-probe.
+        let (_, probed) = cache.snapshot(1, start + Duration::from_secs(3), probe);
+        assert!(probed, "a credential mutation invalidates the snapshot");
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        // The same revision after the 300s TTL expires re-probes.
+        let (_, probed) = cache.snapshot(1, start + Duration::from_secs(304), probe);
+        assert!(probed, "an expired snapshot re-probes");
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+        cache.invalidate();
+        let (_, probed) = cache.snapshot(1, start + Duration::from_secs(305), probe);
+        assert!(probed, "explicit invalidation re-probes");
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn repeated_presence_probes_reuse_the_process_snapshot_without_store_reads() {
+        let _guard = PRESENCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Credential mutations legitimately invalidate the snapshot. Retry
+        // until a window without a concurrent mutation is observed.
+        for _ in 0..16 {
+            invalidate_credential_presence_cache();
+            let revision = credential_presence_cache_revision();
+            let probes = credential_presence_probe_count();
+            let first = probe_all_credential_presence();
+            let probes_after_first = credential_presence_probe_count();
+            if credential_presence_cache_revision() != revision || probes_after_first != probes + 1
+            {
+                continue;
+            }
+            let mut stable = true;
+            for _ in 0..3 {
+                if probe_all_credential_presence() != first {
+                    stable = false;
+                    break;
+                }
+            }
+            if stable && credential_presence_cache_revision() == revision {
+                assert_eq!(
+                    credential_presence_probe_count(),
+                    probes_after_first,
+                    "repeated readiness polls must not read the credential store again"
+                );
+                return;
+            }
+        }
+        panic!("no stable credential revision window to observe the cached snapshot");
     }
 
     #[test]

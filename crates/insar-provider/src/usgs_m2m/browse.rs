@@ -178,6 +178,9 @@ impl fmt::Debug for UsgsM2mBrowseImage {
 pub struct UsgsM2mBrowseClient {
     client: Client,
     network_policy: ProviderNetworkPolicy,
+    /// On-failure upstream status probe seat. Production clients carry the
+    /// reviewed USGS M2M adapter; loopback fixtures stay disabled.
+    upstream_status: crate::diagnostics::UpstreamStatusProbe,
     #[cfg(test)]
     fixture_origin: Option<Url>,
 }
@@ -207,9 +210,26 @@ impl UsgsM2mBrowseClient {
         Ok(Self {
             client,
             network_policy,
+            upstream_status: crate::diagnostics::UpstreamStatusProbe::for_provider("usgs_m2m"),
             #[cfg(test)]
             fixture_origin: None,
         })
+    }
+
+    /// Injects an explicit on-failure upstream status probe seat (loopback
+    /// tests). Production clients keep the reviewed USGS M2M adapter.
+    #[doc(hidden)]
+    pub fn with_upstream_status_probe(
+        mut self,
+        probe: crate::diagnostics::UpstreamStatusProbe,
+    ) -> Self {
+        self.upstream_status = probe;
+        self
+    }
+
+    fn record_upstream_failure(&self, failure: crate::diagnostics::UpstreamFailureKind) {
+        let scrubber = crate::diagnostics::SecretScrubber::new();
+        let _ = self.upstream_status.record(failure, &scrubber);
     }
 
     pub const fn network_policy(&self) -> ProviderNetworkPolicy {
@@ -226,6 +246,8 @@ impl UsgsM2mBrowseClient {
             return Err(browse_error(UsgsM2mErrorCode::Cancelled));
         }
         let response = self.client.get(endpoint.clone()).send().map_err(|error| {
+            // Shared USGS M2M browse transport classification point.
+            self.record_upstream_failure(crate::diagnostics::classify_transport_failure(&error));
             browse_error(if error.is_timeout() {
                 UsgsM2mErrorCode::Timeout
             } else {
@@ -242,8 +264,13 @@ impl UsgsM2mBrowseClient {
             return Err(browse_error(UsgsM2mErrorCode::RedirectRejected));
         }
         if !response.status().is_success() {
-            return Err(browse_error(UsgsM2mErrorCode::RemoteError)
-                .with_http_status(response.status().as_u16()));
+            let status_code = response.status().as_u16();
+            if (500..=599).contains(&status_code) {
+                self.record_upstream_failure(crate::diagnostics::classify_status_failure(
+                    status_code,
+                ));
+            }
+            return Err(browse_error(UsgsM2mErrorCode::RemoteError).with_http_status(status_code));
         }
         let media_type = response_media_type(&response)?;
         let declared_length = response_content_length(&response)?;
@@ -304,6 +331,7 @@ impl UsgsM2mBrowseClient {
             return Err(browse_error(UsgsM2mErrorCode::ConfigInvalid));
         }
         self.fixture_origin = Some(origin);
+        self.upstream_status = crate::diagnostics::UpstreamStatusProbe::disabled();
         Ok(())
     }
 }

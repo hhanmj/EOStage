@@ -1376,3 +1376,172 @@ fn streaming_late_sort_change_fails_closed_after_flushed_pages() {
         "the flushed prefix is page 1's server order"
     );
 }
+
+mod upstream_status_tests {
+    use super::*;
+    use crate::diagnostics::test_support::{
+        lock_upstream_status_cache_for_test, LoopbackHttpServer,
+    };
+    use crate::diagnostics::{
+        cached_upstream_outage_reports, provider_error_diagnostic, ServiceHealth,
+        UpstreamAdapterConfig, UpstreamStatusProbe, MAX_BANNER_SUMMARY_CHARS,
+    };
+
+    fn adapter(provider_id: &str, probe: &LoopbackHttpServer) -> UpstreamAdapterConfig {
+        UpstreamAdapterConfig {
+            provider_id: provider_id.to_owned(),
+            probe_url: probe.url("/stac/v1/"),
+            status_page_url: "https://planetarycomputer.microsoft.com/".to_owned(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn status_reply(status: u16, value: Value) -> Reply {
+        let mut reply = Reply::json(value);
+        reply.status = status;
+        reply
+    }
+
+    #[test]
+    fn happy_path_and_expected_4xx_never_probe_upstream_status() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"none","description":"ok"}}"#,
+        );
+        let seat = UpstreamStatusProbe::with_adapter(adapter("planetary_computer", &probe));
+
+        let healthy = Server::new(vec![Reply::json(page(&["a"], None))]);
+        let healthy_client = client(&healthy).with_upstream_status_probe(seat.clone());
+        let response = healthy_client
+            .search(&query(Some(1)), &|| false)
+            .expect("2xx succeeds");
+        assert_eq!(response.products.len(), 1);
+        assert_eq!(probe.hits(), 0);
+
+        let missing = Server::new(vec![status_reply(404, json!({"code":"NotFound"}))]);
+        let rejecting = client(&missing).with_upstream_status_probe(seat);
+        let error = rejecting
+            .search(&query(Some(1)), &|| false)
+            .expect_err("404 fails closed");
+        assert_eq!(error.code, "STAC_ITEM_NOT_FOUND");
+        assert_eq!(probe.hits(), 0);
+        assert!(cached_upstream_outage_reports().is_empty());
+    }
+
+    #[test]
+    fn planetary_computer_503_failure_probes_once_caches_and_attaches_scrubbed_report() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let leaked = "MpcProbeSecret#19";
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            json!({
+                "status": {
+                    "indicator": "major",
+                    "description": format!("STAC outage - Authorization: Bearer {leaked}")
+                }
+            })
+            .to_string(),
+        );
+        let primary = Server::new(vec![
+            status_reply(503, json!({"message":"busy"})),
+            status_reply(503, json!({"message":"busy"})),
+        ]);
+        let failing_client = client(&primary).with_upstream_status_probe(
+            UpstreamStatusProbe::with_adapter(adapter("planetary_computer", &probe)),
+        );
+
+        let error = failing_client
+            .search(&query(Some(1)), &|| false)
+            .expect_err("5xx fails closed");
+        assert_eq!(error.code, "STAC_SERVER_ERROR");
+        assert_eq!(probe.hits(), 1);
+
+        let second = failing_client
+            .search(&query(Some(1)), &|| false)
+            .expect_err("still failing");
+        assert_eq!(second.code, "STAC_SERVER_ERROR");
+        assert_eq!(probe.hits(), 1);
+
+        let cached = cached_upstream_outage_reports();
+        let report = cached
+            .iter()
+            .find(|report| report.provider_id == "planetary_computer")
+            .expect("planetary_computer outage report cached");
+        assert_eq!(report.status, ServiceHealth::Outage);
+        let banner = report.banner_summary.as_deref().expect("banner summary");
+        assert!(!banner.contains(leaked), "{banner}");
+        assert!(banner.contains("[REDACTED]"), "{banner}");
+        assert!(banner.chars().count() <= MAX_BANNER_SUMMARY_CHARS);
+
+        let diagnostic = provider_error_diagnostic(error.clone(), "microsoft.planetary-computer");
+        assert_eq!(
+            diagnostic
+                .diagnostic
+                .as_ref()
+                .and_then(|context| context.upstream_outage.as_ref()),
+            Some(report)
+        );
+        let base_json = serde_json::to_string(&error).unwrap();
+        let envelope_json = serde_json::to_string(&diagnostic).unwrap();
+        assert_eq!(
+            serde_json::to_value(&diagnostic.error).unwrap(),
+            serde_json::to_value(&error).unwrap()
+        );
+        assert!(
+            envelope_json.starts_with(&format!(
+                "{},\"diagnostic\":{{",
+                base_json.strip_suffix('}').unwrap()
+            )),
+            "unexpected additive envelope: {envelope_json}"
+        );
+    }
+
+    #[test]
+    fn earth_search_timeout_failure_probes_once_and_records_timeout_kind() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"minor","description":"slow Earth Search"}}"#,
+        );
+        let mut slow = Reply::json(page(&["a"], None));
+        slow.header_delay = Duration::from_millis(600);
+        let primary = Server::new(vec![slow]);
+        let limits = StacTransportLimits {
+            request_timeout: Duration::from_millis(120),
+            overall_timeout: Duration::from_secs(2),
+            max_pages: 2,
+            max_records: 100,
+            max_page_bytes: 64 * 1024,
+            max_total_bytes: 256 * 1024,
+        };
+        let transport = StacTransport::new(
+            route(),
+            binding(),
+            Url::parse(&primary.origin).unwrap(),
+            limits,
+        )
+        .unwrap()
+        .with_upstream_status_probe(UpstreamStatusProbe::with_adapter(adapter(
+            "earth_search",
+            &probe,
+        )));
+
+        let error = transport
+            .search(&query(Some(1)), &|| false)
+            .expect_err("timeout fails closed");
+        assert_eq!(error.code, "STAC_TIMEOUT");
+        assert_eq!(probe.hits(), 1);
+
+        let cached = cached_upstream_outage_reports();
+        let report = cached
+            .iter()
+            .find(|report| report.provider_id == "earth_search")
+            .expect("earth_search outage report cached");
+        assert_eq!(report.status, ServiceHealth::Degraded);
+        assert_eq!(report.banner_summary.as_deref(), Some("slow Earth Search"));
+    }
+}

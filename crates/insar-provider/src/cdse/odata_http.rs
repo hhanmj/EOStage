@@ -45,6 +45,29 @@ pub(crate) struct ODataHttpEngine {
     network_policy: ProviderNetworkPolicy,
     route_use: RouteUse,
     timeout: Duration,
+    /// On-failure upstream status probe seat. The production catalogue client
+    /// carries the reviewed CDSE adapter; loopback test engines stay disabled
+    /// unless a test injects a loopback adapter explicitly.
+    upstream_status: crate::diagnostics::UpstreamStatusProbe,
+}
+
+/// Classifies a CDSE OData transport failure error into the shared on-failure
+/// probe gate. Timeouts and transport failures qualify; cancellations and
+/// bounded body/shape errors do not.
+fn classify_odata_transport_failure(
+    error: &ContractError,
+) -> crate::diagnostics::UpstreamFailureKind {
+    use crate::diagnostics::UpstreamFailureKind;
+    match error.code.as_str() {
+        "CDSE_ODATA_TIMEOUT" => UpstreamFailureKind::Timeout,
+        "CDSE_ODATA_HTTP_FAILURE"
+            if error.debug_context.get("reason").and_then(Value::as_str) == Some("transport") =>
+        {
+            UpstreamFailureKind::DnsFailure
+        }
+        "CDSE_ODATA_CANCELLED" => UpstreamFailureKind::Cancelled,
+        _ => UpstreamFailureKind::Other,
+    }
 }
 
 pub(crate) fn odata_error(code: &str, message: &str, reason: &str) -> ContractError {
@@ -166,7 +189,24 @@ impl ODataHttpEngine {
             network_policy,
             route_use,
             timeout,
+            upstream_status: crate::diagnostics::UpstreamStatusProbe::disabled(),
         })
+    }
+
+    /// Injects an explicit on-failure upstream status probe seat (production
+    /// wiring or loopback tests).
+    #[doc(hidden)]
+    pub(crate) fn with_upstream_status_probe(
+        mut self,
+        probe: crate::diagnostics::UpstreamStatusProbe,
+    ) -> Self {
+        self.upstream_status = probe;
+        self
+    }
+
+    fn record_upstream_failure(&self, failure: crate::diagnostics::UpstreamFailureKind) {
+        let scrubber = crate::diagnostics::SecretScrubber::new();
+        let _ = self.upstream_status.record(failure, &scrubber);
     }
 
     pub(crate) const fn network_policy(&self) -> ProviderNetworkPolicy {
@@ -1508,12 +1548,19 @@ impl ODataHttpEngine {
         timeout: Duration,
         max_response_bytes: u64,
     ) -> ProviderResult<RawHttpResponse> {
-        self.runtime.block_on(self.fetch_response_async(
+        let result = self.runtime.block_on(self.fetch_response_async(
             url,
             cancelled,
             timeout,
             max_response_bytes,
-        ))
+        ));
+        if let Err(error) = &result {
+            // Shared CDSE transport classification point for on-failure
+            // upstream status probing. The probe runs here, outside the async
+            // runtime context, because it uses the blocking HTTP client.
+            self.record_upstream_failure(classify_odata_transport_failure(error));
+        }
+        result
     }
 
     async fn fetch_response_async(
@@ -1623,6 +1670,10 @@ impl ODataHttpEngine {
     }
 
     fn status_error_contract(&self, status_code: u16, retry_after: Option<u64>) -> ContractError {
+        if (500..=599).contains(&status_code) {
+            // Shared CDSE HTTP 5xx classification point for on-failure probing.
+            self.record_upstream_failure(crate::diagnostics::classify_status_failure(status_code));
+        }
         let code = match status_code {
             300..=399 => "CDSE_ODATA_HTTP_REDIRECT",
             401 => "CDSE_ODATA_HTTP_UNAUTHORIZED",
@@ -2214,5 +2265,198 @@ mod tests {
                 "resume must start at consumed offset 3 (match3), never 4 (has_third_page={has_third_page})"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod upstream_status_tests {
+    use super::*;
+    use crate::diagnostics::test_support::{
+        lock_upstream_status_cache_for_test, LoopbackHttpServer,
+    };
+    use crate::diagnostics::{
+        cached_upstream_outage_reports, provider_error_diagnostic, ServiceHealth,
+        UpstreamAdapterConfig, UpstreamStatusProbe, MAX_BANNER_SUMMARY_CHARS,
+    };
+
+    fn query() -> CatalogSearchQuery {
+        serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-2",
+            "aoi_geojson": {
+                "type": "Polygon",
+                "coordinates": [[[110.0, 30.0], [111.0, 30.0], [111.0, 31.0], [110.0, 30.0]]]
+            },
+            "cursor": null,
+            "result_limit": 2,
+            "filters": {
+                "product_type": "S2MSI2A",
+                "datetime": {
+                    "start": "2026-01-01T00:00:00Z",
+                    "end": "2026-01-02T00:00:00Z"
+                }
+            }
+        }))
+        .expect("valid OData test query")
+    }
+
+    fn adapter(probe: &LoopbackHttpServer) -> UpstreamAdapterConfig {
+        UpstreamAdapterConfig {
+            provider_id: "cdse".to_owned(),
+            probe_url: probe.url("/odata/v1/"),
+            status_page_url: "https://dataspace.copernicus.eu/".to_owned(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn engine(
+        primary: &LoopbackHttpServer,
+        probe: &UpstreamStatusProbe,
+        timeout: Duration,
+    ) -> ODataHttpEngine {
+        let endpoint =
+            Url::parse(&format!("{}/odata/v1/", primary.origin())).expect("loopback endpoint");
+        ODataHttpEngine::new(endpoint, timeout, ProviderNetworkPolicy::direct())
+            .expect("engine")
+            .with_upstream_status_probe(probe.clone())
+    }
+
+    #[test]
+    fn happy_path_and_expected_4xx_never_probe_upstream_status() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"none","description":"ok"}}"#,
+        );
+        let healthy =
+            LoopbackHttpServer::spawn(200, "application/json", r#"{"@odata.count":0,"value":[]}"#);
+        let client = engine(
+            &healthy,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_secs(5),
+        );
+        let page = client
+            .search_page(&query(), &|| false)
+            .expect("2xx succeeds");
+        assert!(page.products.is_empty());
+        assert_eq!(probe.hits(), 0);
+
+        let missing = LoopbackHttpServer::spawn(404, "application/json", r#"{"error":"nope"}"#);
+        let rejecting = engine(
+            &missing,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_secs(5),
+        );
+        let error = rejecting
+            .search_page(&query(), &|| false)
+            .expect_err("404 fails closed");
+        assert_eq!(error.code, "CDSE_ODATA_HTTP_NOT_FOUND");
+        assert_eq!(probe.hits(), 0);
+        assert!(cached_upstream_outage_reports().is_empty());
+    }
+
+    #[test]
+    fn http_503_failure_probes_once_caches_and_attaches_the_scrubbed_report() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let leaked = "CdseProbeSecret#77";
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            json!({
+                "status": {
+                    "indicator": "major",
+                    "description": format!("OData outage - Authorization: Bearer {leaked}")
+                }
+            })
+            .to_string(),
+        );
+        let primary = LoopbackHttpServer::spawn(503, "application/json", r#"{"error":"busy"}"#);
+        let client = engine(
+            &primary,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_secs(5),
+        );
+
+        let error = client
+            .search_page(&query(), &|| false)
+            .expect_err("5xx fails closed");
+        assert_eq!(error.code, "CDSE_ODATA_HTTP_SERVER");
+        assert_eq!(probe.hits(), 1);
+
+        let second = client
+            .search_page(&query(), &|| false)
+            .expect_err("still failing");
+        assert_eq!(second.code, "CDSE_ODATA_HTTP_SERVER");
+        assert_eq!(probe.hits(), 1);
+
+        let cached = cached_upstream_outage_reports();
+        let report = cached
+            .iter()
+            .find(|report| report.provider_id == "cdse")
+            .expect("cdse outage report cached");
+        assert_eq!(report.status, ServiceHealth::Outage);
+        let banner = report.banner_summary.as_deref().expect("banner summary");
+        assert!(!banner.contains(leaked), "{banner}");
+        assert!(banner.contains("[REDACTED]"), "{banner}");
+        assert!(banner.chars().count() <= MAX_BANNER_SUMMARY_CHARS);
+
+        let diagnostic = provider_error_diagnostic(error.clone(), "cdse");
+        assert_eq!(
+            diagnostic
+                .diagnostic
+                .as_ref()
+                .and_then(|context| context.upstream_outage.as_ref()),
+            Some(report)
+        );
+        let base_json = serde_json::to_string(&error).unwrap();
+        let envelope_json = serde_json::to_string(&diagnostic).unwrap();
+        assert_eq!(
+            serde_json::to_value(&diagnostic.error).unwrap(),
+            serde_json::to_value(&error).unwrap()
+        );
+        assert!(
+            envelope_json.starts_with(&format!(
+                "{},\"diagnostic\":{{",
+                base_json.strip_suffix('}').unwrap()
+            )),
+            "unexpected additive envelope: {envelope_json}"
+        );
+    }
+
+    #[test]
+    fn timeout_failure_probes_once_and_records_timeout_kind() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"minor","description":"slow OData"}}"#,
+        );
+        let primary = LoopbackHttpServer::spawn_delayed(
+            Duration::from_millis(600),
+            200,
+            "application/json",
+            r#"{"@odata.count":0,"value":[]}"#,
+        );
+        let client = engine(
+            &primary,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_millis(120),
+        );
+
+        let error = client
+            .search_page(&query(), &|| false)
+            .expect_err("timeout fails closed");
+        assert_eq!(error.code, "CDSE_ODATA_TIMEOUT");
+        assert_eq!(probe.hits(), 1);
+
+        let cached = cached_upstream_outage_reports();
+        let report = cached
+            .iter()
+            .find(|report| report.provider_id == "cdse")
+            .expect("cdse outage report cached");
+        assert_eq!(report.status, ServiceHealth::Degraded);
+        assert_eq!(report.banner_summary.as_deref(), Some("slow OData"));
     }
 }

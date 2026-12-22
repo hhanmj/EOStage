@@ -59,6 +59,10 @@ pub(crate) struct StacTransport {
     binding: StacCollectionBinding,
     socket: Url,
     limits: StacTransportLimits,
+    /// On-failure upstream status probe seat. Production transports carry the
+    /// reviewed adapter for their catalog route; loopback test transports stay
+    /// disabled unless a test injects a loopback adapter explicitly.
+    upstream_status: crate::diagnostics::UpstreamStatusProbe,
     /// Request newest-first on dated searches; see `stac_sorts_newest_first`.
     newest_first: bool,
     /// Optional STAC Item Search `fields.exclude` projection applied to POST
@@ -127,6 +131,17 @@ impl StacLoopbackClient {
         })
     }
 
+    /// Injects an explicit on-failure upstream status probe seat (loopback
+    /// tests).
+    #[doc(hidden)]
+    pub fn with_upstream_status_probe(
+        mut self,
+        probe: crate::diagnostics::UpstreamStatusProbe,
+    ) -> Self {
+        self.transport.upstream_status = probe;
+        self
+    }
+
     pub fn search(
         &self,
         query: &CatalogSearchQuery,
@@ -143,13 +158,32 @@ impl StacTransport {
         socket: Url,
         limits: StacTransportLimits,
     ) -> ProviderResult<Self> {
-        Self::new_with_network_policy(
+        let mut transport = Self::new_with_network_policy(
             route,
             binding,
             socket,
             limits,
             ProviderNetworkPolicy::direct(),
-        )
+        )?;
+        // Loopback/fixture transports never probe a remote status adapter.
+        transport.upstream_status = crate::diagnostics::UpstreamStatusProbe::disabled();
+        Ok(transport)
+    }
+
+    /// Injects an explicit on-failure upstream status probe seat (loopback
+    /// tests). Production transports keep the reviewed route adapter.
+    #[cfg(test)]
+    pub(crate) fn with_upstream_status_probe(
+        mut self,
+        probe: crate::diagnostics::UpstreamStatusProbe,
+    ) -> Self {
+        self.upstream_status = probe;
+        self
+    }
+
+    fn record_upstream_failure(&self, failure: crate::diagnostics::UpstreamFailureKind) {
+        let scrubber = crate::diagnostics::SecretScrubber::new();
+        let _ = self.upstream_status.record(failure, &scrubber);
     }
 
     pub(crate) fn new_with_network_policy(
@@ -183,6 +217,10 @@ impl StacTransport {
         let client = builder
             .build()
             .map_err(|_| network_error("client_construction"))?;
+        let upstream_status =
+            crate::diagnostics::canonical_upstream_provider_id(&route.provider_id)
+                .map(crate::diagnostics::UpstreamStatusProbe::for_provider)
+                .unwrap_or_else(crate::diagnostics::UpstreamStatusProbe::disabled);
         Ok(Self {
             client,
             newest_first: stac_sorts_newest_first(&route.provider_id),
@@ -190,6 +228,7 @@ impl StacTransport {
             binding,
             socket,
             limits,
+            upstream_status,
             excluded_item_fields: Vec::new(),
         })
     }
@@ -749,6 +788,9 @@ impl StacTransport {
             .send();
         check_stop(cancelled, deadline)?;
         let mut response = sent.map_err(|err| {
+            // Shared STAC (Planetary Computer / Earth Search) transport
+            // classification point for on-failure upstream status probing.
+            self.record_upstream_failure(crate::diagnostics::classify_transport_failure(&err));
             if err.is_timeout() {
                 timeout_error("request_deadline")
             } else {
@@ -757,6 +799,10 @@ impl StacTransport {
         })?;
         let status = response.status().as_u16();
         if status != 200 {
+            if (500..=599).contains(&status) {
+                // Shared STAC HTTP 5xx classification point for probing.
+                self.record_upstream_failure(crate::diagnostics::classify_status_failure(status));
+            }
             return Err(status_error(status));
         }
         let content_type = response
@@ -804,6 +850,7 @@ impl StacTransport {
                 if err.kind() == std::io::ErrorKind::TimedOut
                     || request_started.elapsed() >= timeout
                 {
+                    self.record_upstream_failure(crate::diagnostics::UpstreamFailureKind::Timeout);
                     timeout_error("body_deadline")
                 } else {
                     network_error("body_read")

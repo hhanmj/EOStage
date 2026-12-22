@@ -145,3 +145,63 @@ fn task_event_and_output_authorities_cross_only_narrow_service_routes() {
     assert_eq!(output.code(), "V3_STORE_NOT_FOUND");
     cleanup(&path);
 }
+
+#[test]
+fn readiness_exposes_cached_presence_and_upstream_status_without_reprobing() {
+    let path = temp_store_path("readiness-diagnostics");
+    let service = ApplicationService::new(ApplicationServiceConfig::store(&path));
+    service.startup().expect("store starts");
+
+    let probe_baseline = insar_download::credential_presence_probe_count();
+    let first = service.core_restore(false).expect("core restore");
+    let presence = first
+        .readiness
+        .credential_presence
+        .clone()
+        .expect("credential presence is exposed on readiness");
+    assert_eq!(presence.len(), 5);
+    let providers: Vec<&str> = presence
+        .iter()
+        .map(|report| report.provider_id.as_str())
+        .collect();
+    assert_eq!(
+        providers,
+        vec!["asf_earthdata", "cdse", "usgs_m2m", "bhoonidhi", "gacos"]
+    );
+    for _ in 0..3 {
+        let repeated = service.core_restore(false).expect("repeated core restore");
+        assert_eq!(
+            repeated.readiness.credential_presence,
+            Some(presence.clone())
+        );
+    }
+    assert_eq!(
+        insar_download::credential_presence_probe_count(),
+        probe_baseline,
+        "repeated readiness polls must reuse the cached credential presence"
+    );
+
+    insar_provider::diagnostics::global_upstream_status_cache().insert(
+        insar_core::UpstreamOutageReport {
+            provider_id: "asf".to_owned(),
+            status: insar_core::ServiceHealth::Outage,
+            banner_summary: Some("Scheduled maintenance".to_owned()),
+            status_page_url: "https://search.asf.alaska.edu/".to_owned(),
+            checked_at_utc: "2026-12-22T00:00:00Z".to_owned(),
+            probe_error: Some("HTTP 503".to_owned()),
+        },
+    );
+    let restored = service.core_restore(false).expect("core restore");
+    let serialized = serde_json::to_value(&restored.readiness).expect("readiness serializes");
+    assert_eq!(serialized["upstream_status"][0]["provider_id"], "asf");
+    assert_eq!(
+        serialized["upstream_status"][0]["banner_summary"],
+        "Scheduled maintenance"
+    );
+    assert_eq!(
+        serialized["credential_presence"][0]["provider_id"],
+        "asf_earthdata"
+    );
+    insar_provider::diagnostics::global_upstream_status_cache().clear();
+    cleanup(&path);
+}

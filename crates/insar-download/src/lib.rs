@@ -190,9 +190,10 @@ pub use credentials::{
 pub use credentials::{
     clear_desktop_bhoonidhi, clear_desktop_cdse, clear_desktop_earthdata,
     clear_desktop_gacos_email, clear_desktop_opentopography_key, clear_desktop_usgs,
-    desktop_bhoonidhi_status, desktop_cdse_status, desktop_earthdata_readiness,
-    desktop_earthdata_status, desktop_gacos_status, desktop_opentopography_status,
-    desktop_usgs_status, probe_all_credential_presence, probe_bhoonidhi_credential_presence,
+    credential_presence_probe_count, desktop_bhoonidhi_status, desktop_cdse_status,
+    desktop_earthdata_readiness, desktop_earthdata_status, desktop_gacos_status,
+    desktop_opentopography_status, desktop_usgs_status, invalidate_credential_presence_cache,
+    probe_all_credential_presence, probe_bhoonidhi_credential_presence,
     probe_cdse_credential_presence, probe_earthdata_credential_presence,
     probe_gacos_credential_presence, probe_usgs_m2m_credential_presence,
     read_desktop_credential_for_edit, resolve_desktop_bhoonidhi_login, resolve_desktop_cdse_login,

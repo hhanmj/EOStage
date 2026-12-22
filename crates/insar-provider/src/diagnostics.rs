@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use chrono::{SecondsFormat, Utc};
 use zeroize::Zeroize;
 
+use insar_core::ContractError;
 pub use insar_core::{
-    CredentialPresenceReport, CredentialSource, ServiceHealth, UpstreamOutageReport,
-    MAX_BANNER_SUMMARY_CHARS,
+    CredentialPresenceReport, CredentialSource, DiagnosticContractError, ErrorDiagnosticContext,
+    ServiceHealth, UpstreamOutageReport, MAX_BANNER_SUMMARY_CHARS,
 };
 
 /// Default process-level TTL for cached upstream outage probes (5 minutes).
@@ -430,11 +431,15 @@ pub struct UpstreamAdapterConfig {
     pub timeout: Duration,
 }
 
-/// Returns the default keyless status-probe adapter configuration for a
-/// supported upstream provider.
-pub fn default_upstream_adapter_config(provider_id: &str) -> Option<UpstreamAdapterConfig> {
+/// Returns the canonical status-adapter id for a supported upstream provider
+/// name or alias.
+pub fn canonical_upstream_provider_id(provider_id: &str) -> Option<&'static str> {
+    adapter_target(provider_id).map(|(canonical_id, _, _)| canonical_id)
+}
+
+fn adapter_target(provider_id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     let normalized = provider_id.trim().to_ascii_lowercase();
-    let (canonical_id, probe_url, status_page_url) = match normalized.as_str() {
+    let target = match normalized.as_str() {
         "asf" | "earthdata" | "asf_earthdata" => (
             "asf",
             "https://api.daac.asf.alaska.edu/services/search/param",
@@ -450,18 +455,25 @@ pub fn default_upstream_adapter_config(provider_id: &str) -> Option<UpstreamAdap
             crate::usgs_m2m::USGS_M2M_STABLE_ORIGIN,
             "https://earthexplorer.usgs.gov/",
         ),
-        "planetary_computer" | "mpc" => (
+        "planetary_computer" | "mpc" | "microsoft.planetary-computer" => (
             "planetary_computer",
             crate::catalog::MPC_REVIEWED_STAC_ENDPOINT,
             "https://planetarycomputer.microsoft.com/",
         ),
-        "earth_search" | "earth_search_stac" => (
+        "earth_search" | "earth_search_stac" | "element84.earth-search" => (
             "earth_search",
             "https://earth-search.aws.element84.com/v1/",
             "https://earth-search.aws.element84.com/v1/",
         ),
         _ => return None,
     };
+    Some(target)
+}
+
+/// Returns the default keyless status-probe adapter configuration for a
+/// supported upstream provider.
+pub fn default_upstream_adapter_config(provider_id: &str) -> Option<UpstreamAdapterConfig> {
+    let (canonical_id, probe_url, status_page_url) = adapter_target(provider_id)?;
     Some(UpstreamAdapterConfig {
         provider_id: canonical_id.to_owned(),
         probe_url: probe_url.to_owned(),
@@ -583,6 +595,144 @@ pub fn probe_upstream_on_failure_with_config(
     let report = execute_keyless_status_probe(config, scrubber);
     cache.insert(report.clone());
     Some(report)
+}
+
+/// Classifies a transport failure (`reqwest::Error`) into the shared
+/// on-failure probe gate. Only timeouts, DNS/TLS connection failures and
+/// redirect/body transport errors are classified; happy-path responses never
+/// reach this function.
+pub fn classify_transport_failure(error: &reqwest::Error) -> UpstreamFailureKind {
+    if error.is_timeout() {
+        return UpstreamFailureKind::Timeout;
+    }
+    if error.is_connect() {
+        let chain = transport_error_chain(error);
+        let lower = chain.to_ascii_lowercase();
+        if lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("certificate")
+            || lower.contains("handshake")
+        {
+            return UpstreamFailureKind::TlsFailure;
+        }
+        // `is_connect` covers DNS resolution and TCP connection refusal; both
+        // qualify as an upstream reachability failure.
+        return UpstreamFailureKind::DnsFailure;
+    }
+    UpstreamFailureKind::Other
+}
+
+fn transport_error_chain(error: &reqwest::Error) -> String {
+    let mut chain = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        chain.push(' ');
+        chain.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    chain
+}
+
+/// Classifies an HTTP failure status into the shared on-failure probe gate.
+/// Only 5xx responses qualify; expected 4xx answers never probe.
+pub const fn classify_status_failure(status: u16) -> UpstreamFailureKind {
+    match status {
+        500..=599 => UpstreamFailureKind::Http5xx(status),
+        400..=499 => UpstreamFailureKind::Http4xx(status),
+        _ => UpstreamFailureKind::Other,
+    }
+}
+
+/// Shared provider-failure wiring point. Runs the keyless upstream status
+/// probe through the process-level 300s TTL cache ONLY for a qualifying
+/// failure, and returns the resulting sanitized report.
+///
+/// A disabled probe seat (`adapter == None`) and every non-qualifying failure
+/// return `None` without performing any I/O, so happy-path requests and
+/// expected 4xx answers pay nothing.
+pub fn record_upstream_failure(
+    adapter: Option<&UpstreamAdapterConfig>,
+    failure: UpstreamFailureKind,
+    scrubber: &SecretScrubber,
+) -> Option<UpstreamOutageReport> {
+    let adapter = adapter?;
+    probe_upstream_on_failure_with_config(
+        adapter,
+        failure,
+        global_upstream_status_cache(),
+        scrubber,
+    )
+}
+
+/// The fresh cached upstream outage report for a provider (300s TTL), if any.
+/// Strictly read-only: performs no network or credential I/O.
+pub fn upstream_outage_report_for(provider_id: &str) -> Option<UpstreamOutageReport> {
+    let canonical = canonical_upstream_provider_id(provider_id)?;
+    global_upstream_status_cache().get_fresh(canonical)
+}
+
+/// Attaches the fresh cached `UpstreamOutageReport` for `provider_id` to a
+/// provider error's additive diagnostic context. The wrapped `ContractError`
+/// keeps its exact serialization; only the optional `diagnostic` envelope is
+/// added, and only when a report is cached. Without a cached report the
+/// returned value serializes byte-identically to `error`.
+pub fn provider_error_diagnostic(
+    error: ContractError,
+    provider_id: &str,
+) -> DiagnosticContractError {
+    match upstream_outage_report_for(provider_id) {
+        Some(report) => error.into_diagnostic().with_upstream_outage(report),
+        None => error.into_diagnostic(),
+    }
+}
+
+/// Per-client seat for on-failure upstream status probing.
+///
+/// Production clients carry the default adapter for their provider; test
+/// constructors leave it disabled, and loopback tests inject a loopback
+/// adapter so no request ever reaches a real network host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpstreamStatusProbe {
+    adapter: Option<UpstreamAdapterConfig>,
+}
+
+impl UpstreamStatusProbe {
+    /// A seat that never probes (test/default construction).
+    pub const fn disabled() -> Self {
+        Self { adapter: None }
+    }
+
+    /// The production seat for `provider_id`, or disabled when the provider
+    /// has no reviewed status adapter.
+    pub fn for_provider(provider_id: &str) -> Self {
+        Self {
+            adapter: default_upstream_adapter_config(provider_id),
+        }
+    }
+
+    /// A seat bound to an explicit adapter (loopback tests).
+    pub fn with_adapter(adapter: UpstreamAdapterConfig) -> Self {
+        Self {
+            adapter: Some(adapter),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.adapter.is_some()
+    }
+
+    pub fn adapter(&self) -> Option<&UpstreamAdapterConfig> {
+        self.adapter.as_ref()
+    }
+
+    /// Records a failure through the shared gate and process-level TTL cache.
+    pub fn record(
+        &self,
+        failure: UpstreamFailureKind,
+        scrubber: &SecretScrubber,
+    ) -> Option<UpstreamOutageReport> {
+        record_upstream_failure(self.adapter.as_ref(), failure, scrubber)
+    }
 }
 
 fn execute_keyless_status_probe(
@@ -792,6 +942,203 @@ fn extract_html_summary(html: &str) -> Option<String> {
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
+/// Loopback test support shared by the provider modules that wire on-failure
+/// upstream diagnostics. Loopback only: no test reaches a remote host.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    /// Serializes the tests that touch the process-level upstream status cache
+    /// and clears it before the guarded test starts.
+    pub(crate) fn lock_upstream_status_cache_for_test() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let guard = LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::diagnostics::global_upstream_status_cache().clear();
+        guard
+    }
+
+    pub(crate) type LoopbackReply = (u16, &'static str, String);
+    pub(crate) type LoopbackHandler = Arc<dyn Fn(&str) -> LoopbackReply + Send + Sync>;
+
+    /// Minimal HTTP/1.1 loopback server for provider primary requests and for
+    /// the keyless status probe. It keeps accepting until dropped so a probe
+    /// and the provider retries can share one origin.
+    pub(crate) struct LoopbackHttpServer {
+        origin: String,
+        hits: Arc<AtomicUsize>,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl LoopbackHttpServer {
+        pub(crate) fn spawn(
+            status: u16,
+            content_type: &'static str,
+            body: impl Into<String>,
+        ) -> Self {
+            let body = body.into();
+            Self::spawn_with(move |_| (status, content_type, body.clone()))
+        }
+
+        pub(crate) fn spawn_delayed(
+            delay: Duration,
+            status: u16,
+            content_type: &'static str,
+            body: impl Into<String>,
+        ) -> Self {
+            let body = body.into();
+            Self::spawn_with(move |_| {
+                thread::sleep(delay);
+                (status, content_type, body.clone())
+            })
+        }
+
+        pub(crate) fn spawn_with<F>(handler: F) -> Self
+        where
+            F: Fn(&str) -> LoopbackReply + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let hits = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let handler: LoopbackHandler = Arc::new(handler);
+            let handle = {
+                let hits = Arc::clone(&hits);
+                let requests = Arc::clone(&requests);
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let hits = Arc::clone(&hits);
+                                let requests = Arc::clone(&requests);
+                                let handler = Arc::clone(&handler);
+                                thread::spawn(move || {
+                                    serve_loopback(stream, &handler, &hits, &requests);
+                                });
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+            };
+            Self {
+                origin: format!("http://{addr}"),
+                hits,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        /// Origin with no trailing slash, for `loopback_for_tests` helpers.
+        pub(crate) fn origin(&self) -> &str {
+            &self.origin
+        }
+
+        pub(crate) fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.origin)
+        }
+
+        pub(crate) fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn requests(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl Drop for LoopbackHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_loopback(
+        mut stream: TcpStream,
+        handler: &LoopbackHandler,
+        hits: &AtomicUsize,
+        requests: &Mutex<Vec<String>>,
+    ) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut collected = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    collected.extend_from_slice(&chunk[..count]);
+                    if collected.windows(4).any(|window| window == b"\r\n\r\n")
+                        || collected.len() >= 16 * 1024
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&collected).into_owned();
+        let target = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_owned();
+        requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(text);
+        hits.fetch_add(1, Ordering::SeqCst);
+        let (status, content_type, body) = handler(&target);
+        let response = format!(
+            "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            status_reason(status),
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn status_reason(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            _ => "Status",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,6 +1263,89 @@ mod tests {
             "asf"
         );
         assert!(default_upstream_adapter_config("unknown_provider").is_none());
+    }
+
+    #[test]
+    fn failure_classification_and_probe_seats_gate_happy_paths_to_zero_io() {
+        assert_eq!(
+            classify_status_failure(503),
+            UpstreamFailureKind::Http5xx(503)
+        );
+        assert_eq!(
+            classify_status_failure(404),
+            UpstreamFailureKind::Http4xx(404)
+        );
+        assert_eq!(classify_status_failure(200), UpstreamFailureKind::Other);
+        assert!(!classify_status_failure(200).should_probe_upstream_status());
+        assert!(!classify_status_failure(401).should_probe_upstream_status());
+
+        // A disabled seat and a missing adapter never probe and never touch
+        // the process-level cache.
+        global_upstream_status_cache().clear();
+        let scrubber = SecretScrubber::new();
+        let seat = UpstreamStatusProbe::disabled();
+        assert!(!seat.is_enabled());
+        assert!(seat
+            .record(UpstreamFailureKind::Http5xx(503), &scrubber)
+            .is_none());
+        assert!(record_upstream_failure(None, UpstreamFailureKind::Timeout, &scrubber).is_none());
+        assert!(global_upstream_status_cache().snapshot_fresh().is_empty());
+
+        // Canonical ids cover provider aliases and route profile ids.
+        assert_eq!(canonical_upstream_provider_id("earthdata"), Some("asf"));
+        assert_eq!(
+            canonical_upstream_provider_id("microsoft.planetary-computer"),
+            Some("planetary_computer")
+        );
+        assert_eq!(
+            canonical_upstream_provider_id("element84.earth-search"),
+            Some("earth_search")
+        );
+        assert_eq!(canonical_upstream_provider_id("unknown"), None);
+        assert!(!UpstreamStatusProbe::for_provider("unknown").is_enabled());
+    }
+
+    #[test]
+    fn provider_error_diagnostic_attaches_cached_report_and_keeps_base_serialization() {
+        global_upstream_status_cache().clear();
+        let error =
+            ContractError::new("ASF_TIMEOUT", "timeout", serde_json::Map::new()).expect("bounded");
+        let plain = provider_error_diagnostic(error.clone(), "asf");
+        assert!(plain.diagnostic.is_none());
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            serde_json::to_string(&error).unwrap()
+        );
+
+        let report = UpstreamOutageReport {
+            provider_id: "asf".to_owned(),
+            status: ServiceHealth::Outage,
+            banner_summary: Some("Scheduled maintenance".to_owned()),
+            status_page_url: "https://search.asf.alaska.edu/".to_owned(),
+            checked_at_utc: "2026-12-22T00:00:00Z".to_owned(),
+            probe_error: Some("HTTP 503".to_owned()),
+        };
+        global_upstream_status_cache().insert(report.clone());
+        assert_eq!(
+            upstream_outage_report_for("earthdata"),
+            Some(report.clone())
+        );
+
+        let attached = provider_error_diagnostic(error.clone(), "earthdata");
+        assert_eq!(
+            attached
+                .diagnostic
+                .as_ref()
+                .and_then(|context| context.upstream_outage.as_ref()),
+            Some(&report)
+        );
+        let base = serde_json::to_string(&error).unwrap();
+        let envelope = serde_json::to_string(&attached).unwrap();
+        assert!(envelope.starts_with(&format!(
+            "{},\"diagnostic\":{{",
+            base.strip_suffix('}').unwrap()
+        )));
+        global_upstream_status_cache().clear();
     }
 
     #[test]

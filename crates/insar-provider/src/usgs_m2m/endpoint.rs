@@ -184,6 +184,10 @@ pub(crate) struct ReqwestUsgsM2mEndpoint {
     network_policy: std::sync::RwLock<ProviderNetworkPolicy>,
     origin_policy: OriginPolicy,
     timeout: Duration,
+    /// On-failure upstream status probe seat. Production endpoints carry the
+    /// reviewed USGS M2M adapter; loopback endpoints stay disabled unless a
+    /// test injects a loopback adapter explicitly.
+    upstream_status: crate::diagnostics::UpstreamStatusProbe,
 }
 
 #[derive(Clone, Copy)]
@@ -232,7 +236,33 @@ impl ReqwestUsgsM2mEndpoint {
             network_policy: std::sync::RwLock::new(network_policy),
             origin_policy: OriginPolicy::Production,
             timeout,
+            upstream_status: crate::diagnostics::UpstreamStatusProbe::for_provider("usgs_m2m"),
         })
+    }
+
+    /// Injects an explicit on-failure upstream status probe seat (loopback
+    /// tests). Production endpoints keep the reviewed USGS M2M adapter.
+    #[cfg(test)]
+    pub(crate) fn with_upstream_status_probe(
+        mut self,
+        probe: crate::diagnostics::UpstreamStatusProbe,
+    ) -> Self {
+        self.upstream_status = probe;
+        self
+    }
+
+    /// Shared USGS M2M failure classification point: a qualifying transport or
+    /// 5xx failure records the on-failure upstream status probe (300s TTL).
+    fn record_upstream_failure(
+        &self,
+        failure: crate::diagnostics::UpstreamFailureKind,
+        api_key: Option<&UsgsM2mApiKey>,
+    ) {
+        let mut scrubber = crate::diagnostics::SecretScrubber::new();
+        if let Some(api_key) = api_key {
+            scrubber.add_secret(api_key.expose());
+        }
+        let _ = self.upstream_status.record(failure, &scrubber);
     }
 
     #[cfg(test)]
@@ -265,6 +295,7 @@ impl ReqwestUsgsM2mEndpoint {
             network_policy: std::sync::RwLock::new(ProviderNetworkPolicy::direct()),
             origin_policy: OriginPolicy::Loopback,
             timeout,
+            upstream_status: crate::diagnostics::UpstreamStatusProbe::disabled(),
         })
     }
 
@@ -318,6 +349,12 @@ impl ReqwestUsgsM2mEndpoint {
             request = request.header(USGS_M2M_AUTH_HEADER, api_key.expose());
         }
         let response = request.send().map_err(|error| {
+            // Shared USGS M2M transport classification point for on-failure
+            // upstream status probing.
+            self.record_upstream_failure(
+                crate::diagnostics::classify_transport_failure(&error),
+                api_key,
+            );
             let (message, redacted) = sanitize_external_error_message(&error.to_string());
             UsgsM2mError::new(
                 if error.is_timeout() {
@@ -350,6 +387,13 @@ impl ReqwestUsgsM2mEndpoint {
 
         let limit = endpoint.response_limit();
         if status != StatusCode::OK {
+            if (500..=599).contains(&status.as_u16()) {
+                // Shared USGS M2M HTTP 5xx classification point for probing.
+                self.record_upstream_failure(
+                    crate::diagnostics::classify_status_failure(status.as_u16()),
+                    None,
+                );
+            }
             let fallback = status_error(endpoint, status, retry_after);
             if !has_json_content_type(&response)
                 || response
@@ -1753,5 +1797,200 @@ mod tests {
         assert_eq!(err.code(), UsgsM2mErrorCode::RateLimited);
         assert_eq!(err.retry_after_seconds(), None);
         rate_429_oversized.server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod upstream_status_tests {
+    use super::*;
+    use crate::diagnostics::test_support::{
+        lock_upstream_status_cache_for_test, LoopbackHttpServer,
+    };
+    use crate::diagnostics::{
+        cached_upstream_outage_reports, provider_error_diagnostic, ServiceHealth,
+        UpstreamAdapterConfig, UpstreamStatusProbe, MAX_BANNER_SUMMARY_CHARS,
+    };
+
+    fn adapter(probe: &LoopbackHttpServer) -> UpstreamAdapterConfig {
+        UpstreamAdapterConfig {
+            provider_id: "usgs_m2m".to_owned(),
+            probe_url: probe.url("/api/api/json/stable/"),
+            status_page_url: "https://earthexplorer.usgs.gov/".to_owned(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn login_material() -> UsgsM2mLoginMaterial {
+        UsgsM2mLoginMaterial::new(
+            "fixture-ers-user",
+            super::super::session::UsgsM2mApplicationToken::new("fixture-application-token")
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn success_envelope() -> String {
+        r#"{"requestId":17,"version":"stable","data":"fixture-runtime-api-key","errorCode":null,"errorMessage":null}"#.to_owned()
+    }
+
+    fn client(
+        primary: &LoopbackHttpServer,
+        probe: &UpstreamStatusProbe,
+        timeout: Duration,
+    ) -> ReqwestUsgsM2mEndpoint {
+        let origin =
+            Url::parse(&format!("{}/api/api/json/stable/", primary.origin())).expect("origin");
+        ReqwestUsgsM2mEndpoint::new_for_loopback(origin, timeout)
+            .expect("loopback endpoint")
+            .with_upstream_status_probe(probe.clone())
+    }
+
+    #[test]
+    fn happy_path_and_expected_4xx_never_probe_upstream_status() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"none","description":"ok"}}"#,
+        );
+        let healthy = LoopbackHttpServer::spawn(200, "application/json", success_envelope());
+        let endpoint = client(
+            &healthy,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_secs(2),
+        );
+        endpoint
+            .login_token(&login_material(), &|| false)
+            .expect("2xx succeeds");
+        assert_eq!(probe.hits(), 0);
+
+        let rejected = LoopbackHttpServer::spawn(
+            400,
+            "application/json",
+            r#"{"requestId":1,"version":"stable","data":null,"errorCode":null,"errorMessage":null}"#,
+        );
+        let rejecting = client(
+            &rejected,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_secs(2),
+        );
+        let error = rejecting
+            .login_token(&login_material(), &|| false)
+            .expect_err("4xx fails closed");
+        assert_eq!(error.code(), UsgsM2mErrorCode::RemoteError);
+        assert_eq!(error.http_status(), Some(400));
+        assert_eq!(probe.hits(), 0);
+        assert!(cached_upstream_outage_reports().is_empty());
+    }
+
+    #[test]
+    fn http_503_failure_probes_once_caches_and_attaches_the_scrubbed_report() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let leaked = "UsgsProbeSecret#88";
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            serde_json::json!({
+                "status": {
+                    "indicator": "major",
+                    "description": format!("M2M outage - Authorization: Bearer {leaked}")
+                }
+            })
+            .to_string(),
+        );
+        let primary = LoopbackHttpServer::spawn(
+            503,
+            "application/json",
+            r#"{"requestId":1,"version":"stable","data":null,"errorCode":null,"errorMessage":null}"#,
+        );
+        let endpoint = client(
+            &primary,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_secs(2),
+        );
+
+        let error = endpoint
+            .login_token(&login_material(), &|| false)
+            .expect_err("5xx fails closed");
+        assert_eq!(error.code(), UsgsM2mErrorCode::RemoteError);
+        assert_eq!(error.http_status(), Some(503));
+        assert_eq!(probe.hits(), 1);
+
+        let second = endpoint
+            .login_token(&login_material(), &|| false)
+            .expect_err("still failing");
+        assert_eq!(second.code(), UsgsM2mErrorCode::RemoteError);
+        assert_eq!(probe.hits(), 1);
+
+        let cached = cached_upstream_outage_reports();
+        let report = cached
+            .iter()
+            .find(|report| report.provider_id == "usgs_m2m")
+            .expect("usgs_m2m outage report cached");
+        assert_eq!(report.status, ServiceHealth::Outage);
+        let banner = report.banner_summary.as_deref().expect("banner summary");
+        assert!(!banner.contains(leaked), "{banner}");
+        assert!(banner.contains("[REDACTED]"), "{banner}");
+        assert!(banner.chars().count() <= MAX_BANNER_SUMMARY_CHARS);
+
+        let contract =
+            insar_core::ContractError::new(error.code().as_str(), "M2M request failed", Map::new())
+                .expect("bounded contract error");
+        let diagnostic = provider_error_diagnostic(contract.clone(), "usgs_m2m");
+        assert_eq!(
+            diagnostic
+                .diagnostic
+                .as_ref()
+                .and_then(|context| context.upstream_outage.as_ref()),
+            Some(report)
+        );
+        let base_json = serde_json::to_string(&contract).unwrap();
+        let envelope_json = serde_json::to_string(&diagnostic).unwrap();
+        assert_eq!(
+            serde_json::to_value(&diagnostic.error).unwrap(),
+            serde_json::to_value(&contract).unwrap()
+        );
+        assert!(
+            envelope_json.starts_with(&format!(
+                "{},\"diagnostic\":{{",
+                base_json.strip_suffix('}').unwrap()
+            )),
+            "unexpected additive envelope: {envelope_json}"
+        );
+    }
+
+    #[test]
+    fn timeout_failure_probes_once_and_records_timeout_kind() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"minor","description":"slow M2M"}}"#,
+        );
+        let primary = LoopbackHttpServer::spawn_delayed(
+            Duration::from_millis(600),
+            200,
+            "application/json",
+            success_envelope(),
+        );
+        let endpoint = client(
+            &primary,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_millis(120),
+        );
+
+        let error = endpoint
+            .login_token(&login_material(), &|| false)
+            .expect_err("timeout fails closed");
+        assert_eq!(error.code(), UsgsM2mErrorCode::Timeout);
+        assert_eq!(probe.hits(), 1);
+
+        let cached = cached_upstream_outage_reports();
+        let report = cached
+            .iter()
+            .find(|report| report.provider_id == "usgs_m2m")
+            .expect("usgs_m2m outage report cached");
+        assert_eq!(report.status, ServiceHealth::Degraded);
+        assert_eq!(report.banner_summary.as_deref(), Some("slow M2M"));
     }
 }
