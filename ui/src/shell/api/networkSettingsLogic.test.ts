@@ -201,6 +201,10 @@ test("GEM-15 routes to gee, FABDEM & Active Faults route to public_data, and tra
   assert.equal(isNetworkTransportFailure({ message: "tcp connect error: Connection reset by peer" }), true);
   assert.equal(isNetworkTransportFailure({ message: "TLS handshake failed: unexpected EOF" }), true);
   assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "连接超时" }), true);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "未找到该场景当前可用的官方下载地址" }), false);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "当前产品类型不支持实时下载解析" }), false);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "CMR 返回的下载元数据无效" }), false);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "redirect host not in allowlist" }), false);
 
   assert.equal(isNetworkTransportFailure({ codes: ["DL004"], message: "HTTP 401 Unauthorized" }), false);
   assert.equal(isNetworkTransportFailure({ codes: ["DL003"], message: "磁盘空间不足" }), false);
