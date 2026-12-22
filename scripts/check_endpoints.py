@@ -5,7 +5,9 @@ Uses only the Python standard library and never reads credential environment
 variables. Live probes build an explicit opener that ignores proxy environment
 and system configuration, never follows HTTP redirects, and refuses loopback,
 private, link-local, and reserved targets unless a caller explicitly opts into
-loopback mocks for unit tests. Exit codes:
+loopback mocks for unit tests. Offline validation never resolves hostnames;
+live probes resolve each hostname before every connection attempt and refuse
+to connect when any resolved address is non-public. Exit codes:
   0: pass (optional-tier failures in --live mode are reported as warnings)
   1: core-tier failure in --live mode
   2: schema/registry contract violation or invalid CLI usage
@@ -21,6 +23,7 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+import socket
 import sys
 import time
 from typing import Any
@@ -163,6 +166,25 @@ def _is_loopback_host(hostname: str) -> bool:
     return bool(ip is not None and ip.is_loopback)
 
 
+def _is_non_public_address(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    # Unwrap IPv4-mapped IPv6 addresses explicitly so older interpreters do
+    # not treat ::ffff:127.0.0.1 or ::ffff:169.254.169.254 as global.
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return bool(
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+    )
+
+
 def _forbidden_host_error(hostname: str) -> str | None:
     host = hostname.strip().rstrip(".").lower()
     if not host:
@@ -177,20 +199,70 @@ def _forbidden_host_error(hostname: str) -> str | None:
             return "url host must be a valid IPv6 literal"
         # Domain names are intentionally not resolved by the offline validator.
         return None
-    if (
-        ip.is_loopback
-        or ip.is_private
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-        or not ip.is_global
-    ):
+    if _is_non_public_address(ip):
         return (
             "url must not target loopback, private, link-local, "
             f"multicast, or reserved address {ip}"
         )
     return None
+
+
+class _TargetRefusedError(Exception):
+    """A live probe target resolved to a non-public address and must not be contacted."""
+
+
+def _validate_live_target(url: str, *, allow_loopback_targets: bool = False) -> None:
+    """Resolve a live probe host and refuse non-public destinations.
+
+    Offline validation stays DNS-free; live probes call this before every
+    connection attempt so a hosts-file entry or a rebinding DNS answer cannot
+    redirect a probe to a loopback, private, link-local, or reserved address.
+    Raises ``_TargetRefusedError`` for forbidden destinations and
+    ``OSError``/``ValueError`` for unresolvable or malformed targets.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise ValueError(f"invalid url ({exc})") from exc
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"unsupported url scheme {parsed.scheme!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("url must include a valid hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("url must contain a numeric port in range 1..65535") from exc
+    if port is None:
+        port = _default_port(parsed.scheme)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise OSError(f"dns resolution failed for {host}: {exc}") from exc
+
+    addresses: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        address = sockaddr[0] if isinstance(sockaddr, tuple) and sockaddr else None
+        if not isinstance(address, str) or not address:
+            raise OSError(f"dns resolution returned an unusable address for {host}")
+        addresses.append(address)
+    if not addresses:
+        raise OSError(f"dns resolution returned no addresses for {host}")
+
+    for address in dict.fromkeys(addresses):
+        ip = _host_ip(address.split("%", 1)[0])
+        if ip is None:
+            raise OSError(
+                f"dns resolution returned an unusable address {address!r} for {host}"
+            )
+        if allow_loopback_targets and ip.is_loopback:
+            continue
+        if _is_non_public_address(ip):
+            raise _TargetRefusedError(
+                f"refused: {host} resolved to non-public address {address}; "
+                "loopback, private, link-local, and reserved targets are not probed"
+            )
 
 
 def _default_port(scheme: str) -> int | None:
@@ -480,11 +552,11 @@ def validate_registry_data(
         )
 
         tier = entry.get("tier")
-        if tier not in ALLOWED_TIERS:
+        if not isinstance(tier, str) or tier not in ALLOWED_TIERS:
             errors.append(f"{prefix}.tier: must be one of {sorted(ALLOWED_TIERS)}")
 
         method = entry.get("method")
-        if method not in ALLOWED_METHODS:
+        if not isinstance(method, str) or method not in ALLOWED_METHODS:
             errors.append(f"{prefix}.method: must be one of {sorted(ALLOWED_METHODS)}")
 
         auth = entry.get("auth")
@@ -501,13 +573,19 @@ def validate_registry_data(
         if not isinstance(expected, list) or not (1 <= len(expected) <= 10):
             errors.append(f"{prefix}.expected_status: must be an array of 1..10 HTTP status codes")
         else:
-            if len(set(expected)) != len(expected):
-                errors.append(f"{prefix}.expected_status: must not contain duplicate status codes")
+            # Type-check every element before any hash-based duplicate check.
+            valid_codes: list[int] = []
             for code in expected:
                 if not _is_int(code) or not (100 <= code <= 599):
                     errors.append(
                         f"{prefix}.expected_status: invalid HTTP status code {code!r}"
                     )
+                else:
+                    valid_codes.append(code)
+            if len(set(valid_codes)) != len(valid_codes):
+                errors.append(
+                    f"{prefix}.expected_status: must not contain duplicate status codes"
+                )
 
         url = entry.get("url")
         if transport_exception_declared:
@@ -602,6 +680,7 @@ def probe_endpoint(
     *,
     retries: int = 2,
     retry_backoff_seconds: float = 0.5,
+    allow_loopback_targets: bool = False,
 ) -> ProbeResult:
     url: str = entry["url"]
     method: str = entry["method"]
@@ -615,15 +694,19 @@ def probe_endpoint(
     started = time.monotonic()
 
     for attempt in range(1, max_attempts + 1):
-        req = urllib.request.Request(
-            url,
-            method=method,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "*/*",
-            },
-        )
         try:
+            # Resolve and vet the destination before every connection attempt so
+            # a hosts-file entry or rebinding DNS answer cannot reach internal
+            # addresses. ``allow_loopback_targets`` is a unit-test-only escape.
+            _validate_live_target(url, allow_loopback_targets=allow_loopback_targets)
+            req = urllib.request.Request(
+                url,
+                method=method,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "*/*",
+                },
+            )
             with _PROBE_OPENER.open(req, timeout=timeout) as resp:
                 status = int(resp.status)
                 # Read at most a small header/prefix without buffering large bodies.
@@ -642,6 +725,18 @@ def probe_endpoint(
                     error=None,
                 )
             last_error = f"unexpected HTTP status {status} (expected {expected})"
+        except _TargetRefusedError as exc:
+            # Refused destinations are never contacted and never retried.
+            latency_ms = int((time.monotonic() - started) * 1000)
+            return _result(
+                entry,
+                status_code=None,
+                ok=False,
+                severity="fail" if tier == "core" else "warn",
+                attempts=attempt,
+                latency_ms=latency_ms,
+                error=str(exc),
+            )
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
             last_status = status
@@ -695,6 +790,7 @@ def run_live_checks(
     retries: int = 2,
     max_workers: int = 8,
     retry_backoff_seconds: float = 0.5,
+    allow_loopback_targets: bool = False,
 ) -> tuple[dict[str, Any], int]:
     endpoints = registry["endpoints"]
     if tier == "core":
@@ -712,6 +808,7 @@ def run_live_checks(
                 ep,
                 retries=retries,
                 retry_backoff_seconds=retry_backoff_seconds,
+                allow_loopback_targets=allow_loopback_targets,
             ): idx
             for idx, ep in enumerate(selected)
         }

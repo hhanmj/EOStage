@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -135,6 +138,15 @@ def _endpoint(
     }
     entry.update(overrides)
     return entry
+
+
+def _addr_info(*addresses: str) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+    """Build socket.getaddrinfo-shaped answers for the given IP addresses."""
+    infos: list[tuple[int, int, int, str, tuple[str, int]]] = []
+    for address in addresses:
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        infos.append((family, socket.SOCK_STREAM, 6, "", (address, 443)))
+    return infos
 
 
 class EndpointHealthTests(unittest.TestCase):
@@ -624,7 +636,11 @@ class EndpointHealthTests(unittest.TestCase):
                 [],
             )
             report, rc = check_endpoints.run_live_checks(
-                registry, tier="all", retries=2, retry_backoff_seconds=0.0
+                registry,
+                tier="all",
+                retries=2,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertEqual(rc, 0)
             self.assertEqual(report["summary"]["passed"], 4)
@@ -659,7 +675,11 @@ class EndpointHealthTests(unittest.TestCase):
                 ]
             )
             report, rc = check_endpoints.run_live_checks(
-                registry, tier="all", retries=0, retry_backoff_seconds=0.0
+                registry,
+                tier="all",
+                retries=0,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertEqual(rc, 0)
             statuses = {r["id"]: r["status_code"] for r in report["results"]}
@@ -677,7 +697,11 @@ class EndpointHealthTests(unittest.TestCase):
                 ]
             )
             strict_report, strict_rc = check_endpoints.run_live_checks(
-                strict, tier="all", retries=0, retry_backoff_seconds=0.0
+                strict,
+                tier="all",
+                retries=0,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertEqual(strict_rc, 1)
             self.assertEqual(strict_report["results"][0]["status_code"], 302)
@@ -713,7 +737,10 @@ class EndpointHealthTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env):
                 registry = _sample_registry([_endpoint("core_ok", srv.url("/ok"))])
                 result = check_endpoints.probe_endpoint(
-                    registry["endpoints"][0], retries=0, retry_backoff_seconds=0.0
+                    registry["endpoints"][0],
+                    retries=0,
+                    retry_backoff_seconds=0.0,
+                    allow_loopback_targets=True,
                 )
             self.assertTrue(result.ok, result.error)
             self.assertEqual(result.status_code, 200)
@@ -728,7 +755,10 @@ class EndpointHealthTests(unittest.TestCase):
         with _MockEndpointServer({"/ok": [200]}) as srv:
             entry = _endpoint("core_ok", srv.url("/ok"))
             result = check_endpoints.probe_endpoint(
-                entry, retries=0, retry_backoff_seconds=0.0
+                entry,
+                retries=0,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertTrue(result.ok, result.error)
             headers = srv.request_headers.get("/ok", {})
@@ -744,7 +774,11 @@ class EndpointHealthTests(unittest.TestCase):
                 ]
             )
             report, rc = check_endpoints.run_live_checks(
-                optional_registry, tier="all", retries=1, retry_backoff_seconds=0.0
+                optional_registry,
+                tier="all",
+                retries=1,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertEqual(rc, 0)
             self.assertEqual(report["summary"]["optional_warned"], 1)
@@ -759,7 +793,11 @@ class EndpointHealthTests(unittest.TestCase):
                 [_endpoint("core_garbage", srv.url("/garbage"), tier="core")]
             )
             core_report, core_rc = check_endpoints.run_live_checks(
-                core_registry, tier="all", retries=0, retry_backoff_seconds=0.0
+                core_registry,
+                tier="all",
+                retries=0,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertEqual(core_rc, 1)
             self.assertEqual(core_report["results"][0]["severity"], "fail")
@@ -776,6 +814,185 @@ class EndpointHealthTests(unittest.TestCase):
         self.assertEqual(result.severity, "warn")
         self.assertIsNone(result.status_code)
         self.assertIn("network error", result.error)
+
+    def test_live_probe_refuses_hostname_resolving_to_non_public_address(self) -> None:
+        # The reviewer's scenario: a valid registry URL whose hostname resolves
+        # to a loopback HTTP server must be refused before any request is sent.
+        with _MockEndpointServer({"/ok": [200]}) as srv:
+            entry = _endpoint(
+                "gacos_live",
+                "https://gacos.invalid/",
+                tier="core",
+                expected_status=[200],
+                source_ref="tests/mock",
+            )
+            with mock.patch.object(
+                check_endpoints.socket,
+                "getaddrinfo",
+                return_value=_addr_info("127.0.0.1"),
+            ):
+                result = check_endpoints.probe_endpoint(
+                    entry, retries=2, retry_backoff_seconds=0.0
+                )
+            self.assertFalse(result.ok)
+            self.assertEqual(result.severity, "fail")
+            self.assertIsNone(result.status_code)
+            self.assertEqual(result.attempts, 1)
+            self.assertIn("refused", result.error or "")
+            self.assertIn("127.0.0.1", result.error or "")
+            self.assertEqual(srv.total_requests(), 0)
+
+        # Any non-public answer in the resolution result refuses the target,
+        # including mixed public/private and IPv4-mapped IPv6 answers.
+        for answer in (
+            ("93.184.216.34", "10.0.0.5"),
+            ("93.184.216.34", "169.254.169.254"),
+            ("93.184.216.34", "::ffff:127.0.0.1"),
+            ("100.64.0.1",),
+        ):
+            with self.subTest(answer=answer):
+                entry = _endpoint("dns_rebind", "https://blocked.invalid/", tier="optional")
+                with mock.patch.object(
+                    check_endpoints.socket,
+                    "getaddrinfo",
+                    return_value=_addr_info(*answer),
+                ):
+                    result = check_endpoints.probe_endpoint(
+                        entry, retries=0, retry_backoff_seconds=0.0
+                    )
+                self.assertFalse(result.ok)
+                self.assertEqual(result.severity, "warn")
+                self.assertIn("refused", result.error or "")
+
+        # Exit-code semantics: optional refusals warn (exit 0), core refusals fail (exit 1).
+        registry = _sample_registry(
+            [
+                _endpoint("opt_refused", "https://blocked.invalid/", tier="optional"),
+            ]
+        )
+        with mock.patch.object(
+            check_endpoints.socket,
+            "getaddrinfo",
+            return_value=_addr_info("127.0.0.1"),
+        ):
+            report, rc = check_endpoints.run_live_checks(
+                registry, tier="all", retries=0, retry_backoff_seconds=0.0
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["summary"]["optional_warned"], 1)
+        self.assertEqual(report["results"][0]["severity"], "warn")
+        self.assertIn("refused", report["results"][0]["error"])
+
+        core_registry = _sample_registry(
+            [_endpoint("core_refused", "https://blocked.invalid/", tier="core")]
+        )
+        with mock.patch.object(
+            check_endpoints.socket,
+            "getaddrinfo",
+            return_value=_addr_info("127.0.0.1"),
+        ):
+            core_report, core_rc = check_endpoints.run_live_checks(
+                core_registry, tier="all", retries=0, retry_backoff_seconds=0.0
+            )
+        self.assertEqual(core_rc, 1)
+        self.assertEqual(core_report["summary"]["core_failed"], 1)
+        self.assertIn("refused", core_report["results"][0]["error"])
+
+        # A public answer is not refused and proceeds to the connection stage.
+        entry = _endpoint("public_dns", "https://public.invalid/ok")
+        with mock.patch.object(
+            check_endpoints.socket,
+            "getaddrinfo",
+            return_value=_addr_info("93.184.216.34"),
+        ), mock.patch.object(
+            check_endpoints._PROBE_OPENER,
+            "open",
+            side_effect=check_endpoints.urllib.error.URLError(
+                "connection disabled in test"
+            ),
+        ) as open_mock:
+            result = check_endpoints.probe_endpoint(
+                entry, retries=0, retry_backoff_seconds=0.0
+            )
+        self.assertEqual(open_mock.call_count, 1)
+        self.assertFalse(result.ok)
+        self.assertIn("network error", result.error or "")
+        self.assertNotIn("refused", result.error or "")
+
+    def test_live_probe_reports_dns_resolution_failure(self) -> None:
+        entry = _endpoint("dns_down", "https://unresolvable.invalid/", tier="optional")
+        with mock.patch.object(
+            check_endpoints.socket,
+            "getaddrinfo",
+            side_effect=socket.gaierror("name resolution failed"),
+        ):
+            result = check_endpoints.probe_endpoint(
+                entry, retries=1, retry_backoff_seconds=0.0
+            )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.severity, "warn")
+        self.assertEqual(result.attempts, 2)
+        self.assertIn("dns resolution failed", result.error or "")
+        self.assertIn("network error", result.error or "")
+
+    def test_offline_validation_never_resolves_hostnames(self) -> None:
+        with mock.patch.object(
+            check_endpoints.socket,
+            "getaddrinfo",
+            side_effect=AssertionError("offline validation must stay DNS-free"),
+        ):
+            rc = check_endpoints.main(["--offline-validate"])
+        self.assertEqual(rc, 0)
+
+    def test_offline_validate_rejects_malformed_json_value_types(self) -> None:
+        base_url = _url("https", "example.invalid", "/health")
+        cases: dict[str, tuple[str, dict[str, object]]] = {
+            "tier_list": ("tier", {"tier": []}),
+            "tier_dict": ("tier", {"tier": {"core": True}}),
+            "method_dict": ("method", {"method": {}}),
+            "method_list": ("method", {"method": ["GET"]}),
+            "expected_status_dict_element": ("expected_status", {"expected_status": [{}]}),
+            "expected_status_nested_list": ("expected_status", {"expected_status": [[200]]}),
+            "expected_status_not_list": ("expected_status", {"expected_status": "200"}),
+            "url_object": ("url", {"url": {}}),
+            "name_list": ("name", {"name": []}),
+            "source_ref_dict": ("source_ref", {"source_ref": {}}),
+            "timeout_list": ("timeout_seconds", {"timeout_seconds": []}),
+            "timeout_string": ("timeout_seconds", {"timeout_seconds": "15"}),
+            "timeout_bool": ("timeout_seconds", {"timeout_seconds": True}),
+            "notes_list": ("notes", {"notes": []}),
+            "auth_list": ("auth", {"auth": ["none"]}),
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name, (field, overrides) in cases.items():
+                with self.subTest(case=name):
+                    entry = _endpoint("typed_case", base_url, tier="optional")
+                    entry.update(overrides)
+                    payload = _sample_registry([entry])
+                    errors = check_endpoints.validate_registry_data(payload)
+                    self.assertTrue(errors, name)
+                    self.assertTrue(
+                        any(f".{field}:" in err for err in errors), (name, errors)
+                    )
+                    reg_path = Path(tmpdir) / f"{name}.json"
+                    reg_path.write_text(json.dumps(payload), encoding="utf-8")
+                    with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                        rc = check_endpoints.main(
+                            ["--offline-validate", "--registry", str(reg_path)]
+                        )
+                        live_rc = check_endpoints.main(
+                            [
+                                "--live",
+                                "--retries",
+                                "0",
+                                "--registry",
+                                str(reg_path),
+                            ]
+                        )
+                    self.assertEqual(rc, 2, name)
+                    self.assertEqual(live_rc, 2, name)
+                    self.assertIn("CONTRACT ERROR:", stderr.getvalue())
+                    self.assertNotIn("Traceback", stderr.getvalue())
 
     def test_run_live_checks_contains_unexpected_probe_crash(self) -> None:
         registry = _sample_registry(
@@ -806,7 +1023,11 @@ class EndpointHealthTests(unittest.TestCase):
         with _MockEndpointServer(routes) as srv:
             registry = _sample_registry([_endpoint("flaky_core", srv.url("/flaky"))])
             report, rc = check_endpoints.run_live_checks(
-                registry, tier="core", retries=2, retry_backoff_seconds=0.0
+                registry,
+                tier="core",
+                retries=2,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertEqual(rc, 0)
             self.assertEqual(srv.request_counts["/flaky"], 3)
@@ -825,7 +1046,11 @@ class EndpointHealthTests(unittest.TestCase):
                 ]
             )
             report, rc = check_endpoints.run_live_checks(
-                registry, tier="all", retries=1, retry_backoff_seconds=0.0
+                registry,
+                tier="all",
+                retries=1,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertEqual(rc, 1)
             self.assertEqual(report["summary"]["core_failed"], 1)
@@ -845,7 +1070,11 @@ class EndpointHealthTests(unittest.TestCase):
                 ]
             )
             report, rc = check_endpoints.run_live_checks(
-                registry, tier="all", retries=1, retry_backoff_seconds=0.0
+                registry,
+                tier="all",
+                retries=1,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertEqual(rc, 0)
             self.assertEqual(report["summary"]["core_failed"], 0)
@@ -868,7 +1097,11 @@ class EndpointHealthTests(unittest.TestCase):
                 ]
             )
             report, rc = check_endpoints.run_live_checks(
-                registry, tier="core", retries=0, retry_backoff_seconds=0.0
+                registry,
+                tier="core",
+                retries=0,
+                retry_backoff_seconds=0.0,
+                allow_loopback_targets=True,
             )
             self.assertEqual(rc, 0)
             self.assertEqual(report["summary"]["total"], 1)
@@ -885,13 +1118,23 @@ class EndpointHealthTests(unittest.TestCase):
             )
             json_path = Path(tmpdir) / "report" / "endpoint-health-report.json"
             markdown_path = Path(tmpdir) / "report" / "endpoint-health-summary.md"
-            # Loopback mock endpoints are rejected by the CLI validator, so the
-            # test-only registry is injected at the loader seam.
-            with mock.patch.object(
-                check_endpoints,
-                "load_and_validate_registry",
-                return_value=(registry, []),
-            ):
+            # Loopback mock endpoints are rejected by both the CLI validator and
+            # the live DNS guard, so this CLI wiring test injects the test-only
+            # registry at the loader seam and disables the live target resolver.
+            patch_stack = contextlib.ExitStack()
+            with patch_stack:
+                patch_stack.enter_context(
+                    mock.patch.object(
+                        check_endpoints,
+                        "load_and_validate_registry",
+                        return_value=(registry, []),
+                    )
+                )
+                patch_stack.enter_context(
+                    mock.patch.object(
+                        check_endpoints, "_validate_live_target", return_value=None
+                    )
+                )
                 rc = check_endpoints.main(
                     [
                         "--live",
@@ -924,6 +1167,8 @@ class EndpointHealthTests(unittest.TestCase):
                 check_endpoints,
                 "load_and_validate_registry",
                 return_value=(core_failure, []),
+            ), mock.patch.object(
+                check_endpoints, "_validate_live_target", return_value=None
             ):
                 failing_rc = check_endpoints.main(
                     [
