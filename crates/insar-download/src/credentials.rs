@@ -2750,6 +2750,358 @@ pub fn clear_desktop_gacos_email() -> Result<bool, DesktopCredentialError> {
     keyring_delete(GACOS_KEYRING_SERVICE, GACOS_EMAIL_KEY)
 }
 
+fn login_pair_presence_from_probes(
+    provider_id: &str,
+    auth_mode: &str,
+    isolated_empty: bool,
+    has_username: Result<bool, DesktopCredentialError>,
+    has_secret: Result<bool, DesktopCredentialError>,
+    secret_field: &'static str,
+) -> insar_core::CredentialPresenceReport {
+    if isolated_empty {
+        return insar_core::CredentialPresenceReport {
+            provider_id: provider_id.to_owned(),
+            auth_mode: auth_mode.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::None,
+            missing_fields: vec!["username", secret_field],
+        };
+    }
+    match (has_username, has_secret) {
+        (Ok(true), Ok(true)) => insar_core::CredentialPresenceReport {
+            provider_id: provider_id.to_owned(),
+            auth_mode: auth_mode.to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Keyring,
+            missing_fields: Vec::new(),
+        },
+        (Ok(true), Ok(false)) => insar_core::CredentialPresenceReport {
+            provider_id: provider_id.to_owned(),
+            auth_mode: auth_mode.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::Keyring,
+            missing_fields: vec![secret_field],
+        },
+        (Ok(false), Ok(true)) => insar_core::CredentialPresenceReport {
+            provider_id: provider_id.to_owned(),
+            auth_mode: auth_mode.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::Keyring,
+            missing_fields: vec!["username"],
+        },
+        (Ok(false), Ok(false)) => insar_core::CredentialPresenceReport {
+            provider_id: provider_id.to_owned(),
+            auth_mode: auth_mode.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::None,
+            missing_fields: vec!["username", secret_field],
+        },
+        _ => insar_core::CredentialPresenceReport {
+            provider_id: provider_id.to_owned(),
+            auth_mode: auth_mode.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::Unavailable,
+            missing_fields: Vec::new(),
+        },
+    }
+}
+
+fn probe_login_pair_presence(
+    provider_id: &str,
+    auth_mode: &str,
+    service: &str,
+    username_key: &str,
+    secret_key: &str,
+    secret_field: &'static str,
+) -> insar_core::CredentialPresenceReport {
+    if is_isolated_empty_keychain_mode() {
+        return login_pair_presence_from_probes(
+            provider_id,
+            auth_mode,
+            true,
+            Ok(false),
+            Ok(false),
+            secret_field,
+        );
+    }
+    let Ok(_guard) = desktop_login_pair_read_guard() else {
+        return insar_core::CredentialPresenceReport {
+            provider_id: provider_id.to_owned(),
+            auth_mode: auth_mode.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::Unavailable,
+            missing_fields: Vec::new(),
+        };
+    };
+    let has_username = keyring_get(service, username_key).map(|value| value.is_some());
+    let has_secret = keyring_get(service, secret_key).map(|value| value.is_some());
+    login_pair_presence_from_probes(
+        provider_id,
+        auth_mode,
+        false,
+        has_username,
+        has_secret,
+        secret_field,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn earthdata_presence_from_probes(
+    isolated_empty: bool,
+    keyring_token: Result<bool, DesktopCredentialError>,
+    keyring_username: Result<bool, DesktopCredentialError>,
+    keyring_password: Result<bool, DesktopCredentialError>,
+    env_token: bool,
+    env_username: bool,
+    env_password: bool,
+    has_netrc: bool,
+) -> insar_core::CredentialPresenceReport {
+    const PROVIDER_ID: &str = "asf_earthdata";
+    if isolated_empty {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: "none".to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::None,
+            missing_fields: vec!["username", "password"],
+        };
+    }
+    if matches!(keyring_token, Ok(true)) {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: "bearer_token".to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Keyring,
+            missing_fields: Vec::new(),
+        };
+    }
+    if matches!((&keyring_username, &keyring_password), (Ok(true), Ok(true))) {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: "username_password".to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Keyring,
+            missing_fields: Vec::new(),
+        };
+    }
+    if env_token {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: "bearer_token".to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Environment,
+            missing_fields: Vec::new(),
+        };
+    }
+    if env_username && env_password {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: "username_password".to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Environment,
+            missing_fields: Vec::new(),
+        };
+    }
+    if has_netrc {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: "netrc".to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Netrc,
+            missing_fields: Vec::new(),
+        };
+    }
+    match (&keyring_username, &keyring_password) {
+        (Ok(true), Ok(false)) => {
+            return insar_core::CredentialPresenceReport {
+                provider_id: PROVIDER_ID.to_owned(),
+                auth_mode: "username_password".to_owned(),
+                configured: false,
+                source: insar_core::CredentialSource::Keyring,
+                missing_fields: vec!["password"],
+            }
+        }
+        (Ok(false), Ok(true)) => {
+            return insar_core::CredentialPresenceReport {
+                provider_id: PROVIDER_ID.to_owned(),
+                auth_mode: "username_password".to_owned(),
+                configured: false,
+                source: insar_core::CredentialSource::Keyring,
+                missing_fields: vec!["username"],
+            }
+        }
+        _ => {}
+    }
+    if env_username != env_password {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: "username_password".to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::Environment,
+            missing_fields: if env_username {
+                vec!["password"]
+            } else {
+                vec!["username"]
+            },
+        };
+    }
+    if keyring_token.is_err() || keyring_username.is_err() || keyring_password.is_err() {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: "none".to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::Unavailable,
+            missing_fields: Vec::new(),
+        };
+    }
+    insar_core::CredentialPresenceReport {
+        provider_id: PROVIDER_ID.to_owned(),
+        auth_mode: "none".to_owned(),
+        configured: false,
+        source: insar_core::CredentialSource::None,
+        missing_fields: vec!["username", "password"],
+    }
+}
+
+/// Presence-only credential probe for ASF/Earthdata. Secret values are never
+/// placed into the returned report.
+pub fn probe_earthdata_credential_presence() -> insar_core::CredentialPresenceReport {
+    if is_isolated_empty_keychain_mode() {
+        return earthdata_presence_from_probes(
+            true,
+            Ok(false),
+            Ok(false),
+            Ok(false),
+            false,
+            false,
+            false,
+            false,
+        );
+    }
+    let (keyring_token, keyring_username, keyring_password) = match desktop_login_pair_read_guard()
+    {
+        Ok(_guard) => (
+            keyring_get(EARTHDATA_KEYRING_SERVICE, EARTHDATA_TOKEN_KEY)
+                .map(|value| value.is_some()),
+            keyring_get(EARTHDATA_KEYRING_SERVICE, EARTHDATA_USERNAME_KEY)
+                .map(|value| value.is_some()),
+            keyring_get(EARTHDATA_KEYRING_SERVICE, EARTHDATA_PASSWORD_KEY)
+                .map(|value| value.is_some()),
+        ),
+        Err(_) => (
+            Err(DesktopCredentialError::StoreUnavailable),
+            Err(DesktopCredentialError::StoreUnavailable),
+            Err(DesktopCredentialError::StoreUnavailable),
+        ),
+    };
+    let env_token = std::env::var(TOKEN_ENV)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    let env_username = std::env::var(USERNAME_ENV)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    let env_password = std::env::var(PASSWORD_ENV)
+        .ok()
+        .is_some_and(|value| !value.is_empty());
+    let has_netrc = netrc_material(&default_netrc_paths()).is_ok();
+    earthdata_presence_from_probes(
+        false,
+        keyring_token,
+        keyring_username,
+        keyring_password,
+        env_token,
+        env_username,
+        env_password,
+        has_netrc,
+    )
+}
+
+/// Presence-only credential probe for CDSE.
+pub fn probe_cdse_credential_presence() -> insar_core::CredentialPresenceReport {
+    probe_login_pair_presence(
+        "cdse",
+        "oauth_password",
+        CDSE_KEYRING_SERVICE,
+        CDSE_USERNAME_KEY,
+        CDSE_PASSWORD_KEY,
+        "password",
+    )
+}
+
+/// Presence-only credential probe for USGS M2M.
+pub fn probe_usgs_m2m_credential_presence() -> insar_core::CredentialPresenceReport {
+    probe_login_pair_presence(
+        "usgs_m2m",
+        "application_token",
+        USGS_KEYRING_SERVICE,
+        USGS_USERNAME_KEY,
+        USGS_APPLICATION_TOKEN_KEY,
+        "application_token",
+    )
+}
+
+/// Presence-only credential probe for Bhoonidhi.
+pub fn probe_bhoonidhi_credential_presence() -> insar_core::CredentialPresenceReport {
+    probe_login_pair_presence(
+        "bhoonidhi",
+        "oauth_password",
+        BHOONIDHI_KEYRING_SERVICE,
+        BHOONIDHI_USERNAME_KEY,
+        BHOONIDHI_PASSWORD_KEY,
+        "password",
+    )
+}
+
+/// Presence-only credential probe for GACOS.
+pub fn probe_gacos_credential_presence() -> insar_core::CredentialPresenceReport {
+    const PROVIDER_ID: &str = "gacos";
+    const AUTH_MODE: &str = "email";
+    if is_isolated_empty_keychain_mode() {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::None,
+            missing_fields: vec!["email"],
+        };
+    }
+    match keyring_get(GACOS_KEYRING_SERVICE, GACOS_EMAIL_KEY).map(|value| value.is_some()) {
+        Ok(true) => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Keyring,
+            missing_fields: Vec::new(),
+        },
+        Ok(false) => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::None,
+            missing_fields: vec!["email"],
+        },
+        Err(_) => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::Unavailable,
+            missing_fields: Vec::new(),
+        },
+    }
+}
+
+/// Presence-only credential probe across all credentialed EOStage providers
+/// (ASF/Earthdata, CDSE, USGS M2M, Bhoonidhi, and GACOS).
+pub fn probe_all_credential_presence() -> Vec<insar_core::CredentialPresenceReport> {
+    vec![
+        probe_earthdata_credential_presence(),
+        probe_cdse_credential_presence(),
+        probe_usgs_m2m_credential_presence(),
+        probe_bhoonidhi_credential_presence(),
+        probe_gacos_credential_presence(),
+    ]
+}
+
 /// Status for Google Earth Engine (GEE) credentials in the native desktop store.
 /// Returns "login:<project_id>", "login:<project_id>:<masked_email>",
 /// "none", "incomplete", or "unavailable".
@@ -4468,5 +4820,154 @@ mod chunked_secret_tests {
             assert!(!reason.contains("Windows"), "unexpected reason: {reason}");
             assert!(!reason.contains("macOS"), "unexpected reason: {reason}");
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_presence_tests {
+    use super::*;
+
+    #[test]
+    fn credential_presence_probe_covers_all_five_providers_without_secret_leakage() {
+        let earthdata_tok = "edl-presence-synthetic-token-9988";
+        let cdse_user = "cdse-presence-user@example.test";
+        let cdse_pass = "CdsePresencePass!42";
+        let usgs_user = "usgs_presence_user";
+        let usgs_tok = "UsgsPresenceAppToken#77";
+        let bhoo_user = "bhoo_presence_user";
+        let bhoo_pass = "BhooPresencePass$88";
+        let gacos_mail = "gacos-presence@example.test";
+
+        store_desktop_earthdata_token(earthdata_tok).expect("store earthdata token");
+        store_desktop_cdse_login(cdse_user, cdse_pass).expect("store cdse login");
+        store_desktop_usgs_login(usgs_user, usgs_tok).expect("store usgs login");
+        store_desktop_bhoonidhi_login(bhoo_user, bhoo_pass).expect("store bhoonidhi login");
+        store_desktop_gacos_email(gacos_mail).expect("store gacos email");
+
+        let reports = probe_all_credential_presence();
+        let serialized = serde_json::to_string(&reports).expect("serialize presence reports");
+
+        let _ = clear_desktop_earthdata();
+        let _ = clear_desktop_cdse();
+        let _ = clear_desktop_usgs();
+        let _ = clear_desktop_bhoonidhi();
+        let _ = clear_desktop_gacos_email();
+
+        let provider_ids: Vec<&str> = reports.iter().map(|r| r.provider_id.as_str()).collect();
+        assert_eq!(
+            provider_ids,
+            vec!["asf_earthdata", "cdse", "usgs_m2m", "bhoonidhi", "gacos"]
+        );
+        for report in &reports {
+            assert!(
+                report.configured,
+                "expected configured for {}",
+                report.provider_id
+            );
+            assert_eq!(report.source, insar_core::CredentialSource::Keyring);
+            assert!(report.missing_fields.is_empty());
+        }
+        for secret in [
+            earthdata_tok,
+            cdse_user,
+            cdse_pass,
+            usgs_user,
+            usgs_tok,
+            bhoo_user,
+            bhoo_pass,
+            gacos_mail,
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "credential presence report leaked sensitive material: {secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_presence_probe_reports_missing_partial_env_netrc_and_isolated() {
+        let isolated = earthdata_presence_from_probes(
+            true,
+            Ok(true),
+            Ok(true),
+            Ok(true),
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(!isolated.configured);
+        assert_eq!(isolated.source, insar_core::CredentialSource::None);
+        assert_eq!(isolated.missing_fields, vec!["username", "password"]);
+
+        let env_tok = earthdata_presence_from_probes(
+            false,
+            Ok(false),
+            Ok(false),
+            Ok(false),
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(env_tok.configured);
+        assert_eq!(env_tok.auth_mode, "bearer_token");
+        assert_eq!(env_tok.source, insar_core::CredentialSource::Environment);
+        assert!(env_tok.missing_fields.is_empty());
+
+        let netrc = earthdata_presence_from_probes(
+            false,
+            Ok(false),
+            Ok(false),
+            Ok(false),
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(netrc.configured);
+        assert_eq!(netrc.auth_mode, "netrc");
+        assert_eq!(netrc.source, insar_core::CredentialSource::Netrc);
+
+        let partial_edl = earthdata_presence_from_probes(
+            false,
+            Ok(false),
+            Ok(true),
+            Ok(false),
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!partial_edl.configured);
+        assert_eq!(partial_edl.source, insar_core::CredentialSource::Keyring);
+        assert_eq!(partial_edl.missing_fields, vec!["password"]);
+
+        let partial_usgs = login_pair_presence_from_probes(
+            "usgs_m2m",
+            "application_token",
+            false,
+            Ok(true),
+            Ok(false),
+            "application_token",
+        );
+        assert!(!partial_usgs.configured);
+        assert_eq!(partial_usgs.source, insar_core::CredentialSource::Keyring);
+        assert_eq!(partial_usgs.missing_fields, vec!["application_token"]);
+
+        let unavailable_cdse = login_pair_presence_from_probes(
+            "cdse",
+            "oauth_password",
+            false,
+            Err(DesktopCredentialError::StoreUnavailable),
+            Ok(false),
+            "password",
+        );
+        assert!(!unavailable_cdse.configured);
+        assert_eq!(
+            unavailable_cdse.source,
+            insar_core::CredentialSource::Unavailable
+        );
+        assert!(unavailable_cdse.missing_fields.is_empty());
     }
 }
