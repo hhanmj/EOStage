@@ -102,6 +102,11 @@ jobs:
 
       - run: python3 -m unittest scripts/test_extract_changelog_for_release.py
 
+      - name: Validate provider endpoint health registry and run unit tests
+        run: |
+          python3 scripts/check_endpoints.py --offline-validate
+          python3 -m unittest discover -s scripts/tests
+
       - name: Set up Node
         if: needs.changes.outputs.docs_only != 'true'
         uses: actions/setup-node@v4
