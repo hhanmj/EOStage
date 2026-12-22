@@ -153,7 +153,7 @@ class EndpointHealthTests(unittest.TestCase):
             "asf_search_api",
             "nasa_cmr",
             "asf_s1_orbits",
-            "cdse_odata_metadata",
+            "cdse_odata_products",
             "planetary_computer_stac",
             "earth_search_stac",
             "usgs_m2m_stable",
@@ -168,6 +168,59 @@ class EndpointHealthTests(unittest.TestCase):
             "aliyun_datav_boundary",
         ):
             self.assertIn(required_optional, ids)
+
+    def test_registry_entries_pin_live_probe_urls_and_expected_status(self) -> None:
+        """Pin the Round-2 audit findings so live probe drift fails offline."""
+        registry = json.loads(
+            check_endpoints.DEFAULT_REGISTRY_PATH.read_text(encoding="utf-8")
+        )
+        entries = {ep["id"]: ep for ep in registry["endpoints"]}
+        pinned = {
+            "asf_search_api": (
+                "https://api.daac.asf.alaska.edu/services/search/param"
+                "?dataset=SENTINEL-1&maxResults=1&output=count",
+                [200],
+                "crates/insar-provider/src/asf/client.rs::ASF_SEARCH_URL",
+            ),
+            "nasa_cmr": (
+                "https://cmr.earthdata.nasa.gov/search/granules.json"
+                "?provider=ASF&page_size=1",
+                [200],
+                "crates/insar-provider/src/asf/client.rs::CMR_GRANULES_URL",
+            ),
+            "cdse_odata_products": (
+                "https://catalogue.dataspace.copernicus.eu/odata/v1/Products?$top=1",
+                [200],
+                "crates/insar-provider/src/cdse/catalog_client.rs"
+                "::CDSE_ODATA_CATALOGUE_BASE",
+            ),
+            "usgs_m2m_stable": (
+                "https://m2m.cr.usgs.gov/api/api/json/stable/",
+                [200, 401, 403, 404, 405],
+                "crates/insar-provider/src/usgs_m2m/endpoint.rs"
+                "::USGS_M2M_STABLE_ORIGIN",
+            ),
+            "isro_bhoonidhi_stac": (
+                "https://bhoonidhi-api.nrsc.gov.in/",
+                [200, 301, 302, 401, 403, 404],
+                "crates/insar-provider/src/bhoonidhi/mod.rs::BHOONIDHI_API_BASE_URL",
+            ),
+        }
+        for ep_id, (url, expected_status, source_ref) in pinned.items():
+            with self.subTest(entry=ep_id):
+                entry = entries.get(ep_id)
+                self.assertIsNotNone(entry, f"missing registry entry {ep_id}")
+                assert entry is not None
+                self.assertEqual(entry["url"], url)
+                self.assertEqual(entry["expected_status"], expected_status)
+                self.assertEqual(entry["source_ref"], source_ref)
+        self.assertNotIn("cdse_odata_metadata", entries)
+        # The Products route must stay derivable from CDSE_ODATA_CATALOGUE_BASE.
+        self.assertTrue(
+            check_endpoints._paths_are_related("/odata/v1/Products", "/odata/v1/")
+        )
+        # Every pinned URL must still satisfy the contract and source_ref checks.
+        self.assertEqual(check_endpoints.validate_registry_data(registry), [])
 
     def test_script_never_reads_environment_variables(self) -> None:
         source = (SCRIPTS_DIR / "check_endpoints.py").read_text(encoding="utf-8")

@@ -7,7 +7,7 @@
       "name": "ASF Search API",
       "provider": "asf",
       "tier": "core",
-      "url": "https://api.daac.asf.alaska.edu/services/search/param?maxResults=1&output=count",
+      "url": "https://api.daac.asf.alaska.edu/services/search/param?dataset=SENTINEL-1&maxResults=1&output=count",
       "method": "GET",
       "expected_status": [
         200
@@ -15,14 +15,14 @@
       "timeout_seconds": 15,
       "auth": "none",
       "source_ref": "crates/insar-provider/src/asf/client.rs::ASF_SEARCH_URL",
-      "notes": "Keyless count query against ASF metadata search endpoint."
+      "notes": "Keyless Sentinel-1 count query against ASF metadata search endpoint; ASF requires a searchable filter such as dataset."
     },
     {
       "id": "nasa_cmr",
       "name": "NASA CMR Granules API",
       "provider": "nasa_cmr",
       "tier": "core",
-      "url": "https://cmr.earthdata.nasa.gov/search/granules.json?page_size=1",
+      "url": "https://cmr.earthdata.nasa.gov/search/granules.json?provider=ASF&page_size=1",
       "method": "GET",
       "expected_status": [
         200
@@ -30,7 +30,7 @@
       "timeout_seconds": 15,
       "auth": "none",
       "source_ref": "crates/insar-provider/src/asf/client.rs::CMR_GRANULES_URL",
-      "notes": "Keyless single-granule probe for NASA Common Metadata Repository."
+      "notes": "Keyless single-granule probe for NASA Common Metadata Repository scoped to the ASF provider; CMR rejects unscoped granule queries."
     },
     {
       "id": "asf_s1_orbits",
@@ -50,11 +50,11 @@
       "notes": "Scene orbit prefix requires a scene identifier; 200/403/404 confirms TLS and origin liveness."
     },
     {
-      "id": "cdse_odata_metadata",
-      "name": "CDSE OData $metadata",
+      "id": "cdse_odata_products",
+      "name": "CDSE OData Products",
       "provider": "cdse",
       "tier": "core",
-      "url": "https://catalogue.dataspace.copernicus.eu/odata/v1/$metadata",
+      "url": "https://catalogue.dataspace.copernicus.eu/odata/v1/Products?$top=1",
       "method": "GET",
       "expected_status": [
         200
@@ -62,7 +62,7 @@
       "timeout_seconds": 15,
       "auth": "none",
       "source_ref": "crates/insar-provider/src/cdse/catalog_client.rs::CDSE_ODATA_CATALOGUE_BASE",
-      "notes": "Public OData service metadata document for Copernicus Data Space Ecosystem."
+      "notes": "Keyless single-product probe against the Copernicus Data Space Ecosystem OData Products collection; CDSE does not serve an OData $metadata document."
     },
     {
       "id": "planetary_computer_stac",
@@ -105,12 +105,13 @@
         200,
         401,
         403,
+        404,
         405
       ],
       "timeout_seconds": 15,
       "auth": "none",
       "source_ref": "crates/insar-provider/src/usgs_m2m/endpoint.rs::USGS_M2M_STABLE_ORIGIN",
-      "notes": "Keyless origin reachability probe; API expects authenticated POST calls so 401/403/405 indicate a live origin."
+      "notes": "Keyless origin reachability probe; the bare root answers 404 Invalid Endpoint and API calls expect authenticated POST, so 401/403/404/405 all indicate a live origin."
     },
     {
       "id": "cdse_stac",
@@ -151,6 +152,8 @@
       "method": "GET",
       "expected_status": [
         200,
+        301,
+        302,
         401,
         403,
         404
@@ -158,7 +161,7 @@
       "timeout_seconds": 20,
       "auth": "none",
       "source_ref": "crates/insar-provider/src/bhoonidhi/mod.rs::BHOONIDHI_API_BASE_URL",
-      "notes": "Keyless root reachability probe for ISRO NRSC Bhoonidhi API."
+      "notes": "Keyless root reachability probe for ISRO NRSC Bhoonidhi API; the gateway answers 301 to the canonical host and redirects are never followed."
     },
     {
       "id": "gdacs_geojson_api",
