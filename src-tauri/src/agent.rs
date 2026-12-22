@@ -6954,16 +6954,74 @@ mod tests {
         dir
     }
 
+    /// Canonical identity of a path that may not exist yet: the longest
+    /// existing ancestor is canonicalized (resolving `/var` aliases, Windows
+    /// `\\?\C:\...` verbatim prefixes and symlinks) and the literal tail is
+    /// re-attached, so comparisons are spelling-independent.
+    fn canonical_identity(path: &std::path::Path) -> std::path::PathBuf {
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = path;
+        loop {
+            if let Ok(canonical) = std::fs::canonicalize(cursor) {
+                let mut joined = canonical;
+                for part in tail.iter().rev() {
+                    joined.push(part);
+                }
+                return joined;
+            }
+            let Some(name) = cursor.file_name() else {
+                return path.to_path_buf();
+            };
+            let Some(parent) = cursor.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                return path.to_path_buf();
+            };
+            tail.push(name.to_os_string());
+            cursor = parent;
+        }
+    }
+
+    fn same_canonical_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+        canonical_identity(left) == canonical_identity(right)
+    }
+
+    fn canonical_path_starts_with(child: &std::path::Path, root: &std::path::Path) -> bool {
+        canonical_identity(child).starts_with(canonical_identity(root))
+    }
+
+    /// Best-effort directory symlink/junction. Returns `false` when the host
+    /// refuses (on Windows symlink creation needs Developer Mode or an elevated
+    /// token), so capability-dependent cases can be skipped explicitly instead
+    /// of silently disappearing behind `#[cfg(unix)]`.
+    fn try_symlink_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
     #[test]
     fn local_burst_safe_agent_fence_fails_closed_without_default_output_root() {
         let root = unique_local_burst_test_dir("fence-none");
         let app_data_dir = root.join("app-data");
-        let outside = root.join("user-folder/bursts");
+        let outside = root.join("user-folder").join("bursts");
         std::fs::create_dir_all(&app_data_dir).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
 
-        let app_data_canonical = std::fs::canonicalize(&app_data_dir).unwrap();
-        let outside_canonical = std::fs::canonicalize(&outside).unwrap();
+        // The fence takes the literal absolute paths a caller passes. On Windows
+        // `std::fs::canonicalize` returns a `\\?\C:\...` verbatim path, which
+        // the shared local-file sandbox deliberately refuses (it only accepts
+        // drive-letter rooted paths), so inputs stay literal and path identity is
+        // compared canonically below instead of by string equality.
+        let outside_input = outside.to_string_lossy().into_owned();
 
         // No default output root configured: the fence still applies instead of
         // admitting every directory on the machine.
@@ -6971,7 +7029,7 @@ mod tests {
             let err = validate_local_burst_safe_agent_input(
                 &app_data_dir,
                 configured_root,
-                &json!({"input_dir": outside_canonical.to_string_lossy()}),
+                &json!({"input_dir": outside_input}),
                 false,
             )
             .expect_err("input outside the authorized workspace must be denied");
@@ -6981,32 +7039,72 @@ mod tests {
         // app_data_dir stays authorized, so a plan inside it still works.
         let inside = app_data_dir.join("bursts");
         std::fs::create_dir_all(&inside).unwrap();
-        let inside_canonical = std::fs::canonicalize(&inside).unwrap();
+        let inside_input = inside.to_string_lossy().into_owned();
         let (resolved_input, resolved_output) = validate_local_burst_safe_agent_input(
             &app_data_dir,
             None,
-            &json!({"input_dir": inside_canonical.to_string_lossy()}),
+            &json!({"input_dir": inside_input}),
             false,
         )
         .expect("app_data_dir stays inside the authorized workspace");
-        assert_eq!(resolved_input, inside_canonical);
-        assert_eq!(resolved_output, inside_canonical);
+        assert!(
+            same_canonical_path(&resolved_input, &inside),
+            "unexpected resolved input: {resolved_input:?}"
+        );
+        assert!(
+            same_canonical_path(&resolved_output, &inside),
+            "unexpected resolved output: {resolved_output:?}"
+        );
 
-        // An output_dir that does not exist yet must not escape app_data_dir via
-        // `..`-free traversal or a symlinked ancestor.
+        // A not-yet-existing output_dir keeps its literal tail and stays inside
+        // the authorized workspace.
+        let nested_new_output = inside.join("nested").join("new-output");
+        assert!(!nested_new_output.exists());
+        let (_, resolved_new_output) = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            None,
+            &json!({
+                "input_dir": inside_input,
+                "output_dir": nested_new_output.to_string_lossy(),
+            }),
+            true,
+        )
+        .expect("a not-yet-existing output_dir inside app_data_dir is authorized");
+        assert!(
+            canonical_path_starts_with(&resolved_new_output, &inside),
+            "unexpected nested output: {resolved_new_output:?}"
+        );
+
+        // ...while a not-yet-existing output_dir outside the workspace is denied
+        // even though its leaf cannot be canonicalized.
+        let outside_new_output = root.join("outside-new-output");
+        assert!(!outside_new_output.exists());
+        let err = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            None,
+            &json!({
+                "input_dir": inside_input,
+                "output_dir": outside_new_output.to_string_lossy(),
+            }),
+            true,
+        )
+        .expect_err("a not-yet-existing output_dir outside the workspace must be denied");
+        assert!(err.contains("LOCAL_BURST_SAFE_PATH_DENIED"), "{err}");
+
+        // A symlinked ancestor must not smuggle a missing output_dir outside the
+        // workspace. Directory symlinks need extra privileges on Windows, so this
+        // single case is skipped only when the host refuses to create the link.
         let escape_via_symlink = root.join("link-to-outside");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, &escape_via_symlink).unwrap();
-        #[cfg(not(unix))]
-        let _ = &escape_via_symlink;
-        #[cfg(unix)]
-        {
+        if try_symlink_dir(&outside, &escape_via_symlink) {
             let err = validate_local_burst_safe_agent_input(
                 &app_data_dir,
                 None,
                 &json!({
-                    "input_dir": inside_canonical.to_string_lossy(),
-                    "output_dir": escape_via_symlink.join("nested/new-output").to_string_lossy(),
+                    "input_dir": inside_input,
+                    "output_dir": escape_via_symlink
+                        .join("nested")
+                        .join("new-output")
+                        .to_string_lossy(),
                 }),
                 true,
             )
@@ -7016,22 +7114,27 @@ mod tests {
 
         // A configured default output root re-opens exactly that root.
         let configured_root = root.join("configured-out-root");
-        std::fs::create_dir_all(&configured_root).unwrap();
-        let configured_canonical = std::fs::canonicalize(&configured_root).unwrap();
-        let configured_inside = configured_root.join("collection/bursts");
+        let configured_inside = configured_root.join("collection").join("bursts");
         std::fs::create_dir_all(&configured_inside).unwrap();
         let (resolved_configured_input, _) = validate_local_burst_safe_agent_input(
             &app_data_dir,
-            Some(configured_canonical.to_string_lossy().as_ref()),
+            Some(configured_root.to_string_lossy().as_ref()),
             &json!({"input_dir": configured_inside.to_string_lossy()}),
             false,
         )
         .expect("configured default output root must be authorized");
-        assert!(resolved_configured_input.starts_with(&configured_canonical));
+        assert!(
+            canonical_path_starts_with(&resolved_configured_input, &configured_root),
+            "unexpected configured input: {resolved_configured_input:?}"
+        );
 
         // A relative or `..` configured root is ignored, not trusted.
         let roots = local_burst_safe_authorized_roots(&app_data_dir, Some("../escape"));
-        assert_eq!(roots, vec![app_data_canonical]);
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert!(
+            same_canonical_path(&roots[0], &app_data_dir),
+            "unexpected authorized roots: {roots:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -9238,13 +9341,42 @@ data: [DONE]
         let application = AgentApplication(Arc::new(svc_inner));
         let svc = DesktopGeeAgentService { inner: application };
         let tools = svc.application_extension_tools();
-        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools + 1 open_geodata_query + 2 controlled web tools (web_search, web_fetch)
-        assert_eq!(tools.len(), 23);
+        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 2 local Burst->.SAFE tools
+        // + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools
+        // + 1 open_geodata_query + 2 controlled web tools (web_search, web_fetch)
+        assert_eq!(tools.len(), 25);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
         assert!(tools.iter().any(|t| t.name == "web_search"));
         assert!(tools.iter().any(|t| t.name == "web_fetch"));
+        // The two local Burst -> .SAFE tools are registered and their envelopes
+        // pass the run safe_value gate (a denied path still answers with a
+        // structured, path-free envelope instead of throwing).
+        for tool_id in [
+            "plan_local_s1_burst_safe",
+            "reconstruct_local_s1_burst_safe",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == tool_id)
+                .unwrap_or_else(|| panic!("{tool_id} registered"));
+            assert_eq!(tool.parameters["required"], json!(["input_dir"]));
+        }
+        let denied_burst_plan = svc
+            .application_call_extension_tool(
+                "plan_local_s1_burst_safe",
+                &json!({ "input_dir": root.join("outside-or-missing").to_string_lossy() }),
+            )
+            .expect("plan_local_s1_burst_safe handled")
+            .expect("plan_local_s1_burst_safe envelope");
+        assert_eq!(denied_burst_plan["ok"], false);
+        assert_eq!(denied_burst_plan["tool_id"], "plan_local_s1_burst_safe");
+        assert_eq!(
+            insar_agent::run::safe_value(&denied_burst_plan)
+                .expect("local burst plan envelope passes safe_value"),
+            denied_burst_plan
+        );
 
         let aoi_check = svc
             .application_call_extension_tool(
@@ -11343,7 +11475,7 @@ data: [DONE]
             );
         }
 
-        // Also prove updated GEE prompt + all 23 tools (including advisor, preflight, disaster, geo_vector, AOI guard, open_geodata_query & web_search/web_fetch) pass all 4 protocols
+        // Also prove updated GEE prompt + all 25 tools (including advisor, preflight, disaster, geo_vector, AOI guard, open_geodata_query, web_search/web_fetch and the two local Burst->.SAFE tools) pass all 4 protocols
         for plugin_id in [
             "eostage-gee-plugin",
             "eostage-gdal-stream-plugin",
@@ -11359,9 +11491,15 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 23);
+        assert_eq!(gee_tools.len(), 25);
         assert!(gee_tools.iter().any(|t| t.name == "web_search"));
         assert!(gee_tools.iter().any(|t| t.name == "web_fetch"));
+        assert!(gee_tools
+            .iter()
+            .any(|t| t.name == "plan_local_s1_burst_safe"));
+        assert!(gee_tools
+            .iter()
+            .any(|t| t.name == "reconstruct_local_s1_burst_safe"));
         let gee_msgs = vec![
             Message {
                 role: "system".into(),

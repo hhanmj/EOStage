@@ -53,7 +53,8 @@ type LocalBurstSafeCopy = {
   overwriteExistingLabel: string;
   overwriteExistingHint: string;
   noValidPairsHint: string;
-  allSkippedHint: string;
+  existingAdvisoryHint: string;
+  rescanHint: string;
   resultTitle: string;
   createdCount: string;
   skippedCount: string;
@@ -90,11 +91,13 @@ const COPY: Record<Locale, LocalBurstSafeCopy> = {
     openOutputFallbackError: "无法打开输出目录。",
     esdOk: "ESD 连续",
     esdWarn: "ESD 告警",
-    alreadyExistsTag: "已存在",
+    alreadyExistsTag: "同源已存在",
     overwriteExistingLabel: "覆盖已存在的同名 .SAFE 目录",
     overwriteExistingHint: "默认关闭：跳过已存在目录，确保不会静默覆盖。",
     noValidPairsHint: "未在该目录发现可组装的 Sentinel-1 Burst (.tiff + .xml) 文件对。",
-    allSkippedHint: "所有规划的 .SAFE 目录均已存在；如需重建请勾选上方覆盖选项。",
+    existingAdvisoryHint:
+      "输出目录中已有同源 .SAFE：未勾选覆盖时仍会尝试组装，只有目标名称完全一致时才会跳过并列入结果。",
+    rescanHint: "目录已变更，请重新扫描以生成新的规划。",
     resultTitle: "重构完成",
     createdCount: "已生成",
     skippedCount: "已跳过",
@@ -129,11 +132,13 @@ const COPY: Record<Locale, LocalBurstSafeCopy> = {
     openOutputFallbackError: "Could not open the output folder.",
     esdOk: "ESD OK",
     esdWarn: "ESD Warn",
-    alreadyExistsTag: "Exists",
+    alreadyExistsTag: "Same-ID exists",
     overwriteExistingLabel: "Overwrite existing .SAFE directories",
     overwriteExistingHint: "Off by default: skips existing intact .SAFE directories without silent overwrite.",
     noValidPairsHint: "No valid Sentinel-1 Burst (.tiff + .xml) pairs found in this directory.",
-    allSkippedHint: "All planned .SAFE directories already exist. Enable overwrite above to rebuild them.",
+    existingAdvisoryHint:
+      "A .SAFE with the same product identity already exists. Without overwrite, assembly still runs and only an exact target-name match is skipped and reported.",
+    rescanHint: "Paths changed. Scan again to plan the current directories.",
     resultTitle: "Reconstruction Complete",
     createdCount: "Created",
     skippedCount: "Skipped",
@@ -168,11 +173,13 @@ const COPY: Record<Locale, LocalBurstSafeCopy> = {
     openOutputFallbackError: "出力フォルダを開けませんでした。",
     esdOk: "ESD 正常",
     esdWarn: "ESD 警告",
-    alreadyExistsTag: "既存",
+    alreadyExistsTag: "同系あり",
     overwriteExistingLabel: "既存の同名 .SAFE フォルダを上書きする",
     overwriteExistingHint: "既定はオフ：既存フォルダをスキップし、無断上書きを防止します。",
     noValidPairsHint: "このフォルダ内に有効な Sentinel-1 Burst (.tiff + .xml) ペアが見つかりませんでした。",
-    allSkippedHint: "予定された .SAFE フォルダはすべて既に存在します。再構築するには上書きを有効にしてください。",
+    existingAdvisoryHint:
+      "同じ識別子の .SAFE が既に存在します。上書きを無効のままでも再構築を実行し、完全一致する対象名のみをスキップして結果に表示します。",
+    rescanHint: "フォルダが変更されました。現在のフォルダで再スキャンしてください。",
     resultTitle: "再構築完了",
     createdCount: "生成",
     skippedCount: "スキップ",
@@ -196,6 +203,21 @@ export function LocalBurstSafePanel() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [plan, setPlan] = useState<DesktopLocalBurstSafePlanReport | null>(null);
   const [result, setResult] = useState<DesktopLocalBurstSafeReconstructReport | null>(null);
+  // The exact `(input, output)` pair the displayed plan was scanned for. Any
+  // path edit invalidates the plan so `handleReconstruct` can never submit the
+  // current inputs against a stale plan (e.g. overwrite consent granted for a
+  // previous destination).
+  const [scannedPair, setScannedPair] = useState<{ input: string; output: string } | null>(null);
+  const [planStale, setPlanStale] = useState(false);
+
+  const invalidatePlan = useCallback(() => {
+    if (plan) setPlanStale(true);
+    setPlan(null);
+    setResult(null);
+    setErrorMessage(null);
+    setOverwriteExisting(false);
+    setScannedPair(null);
+  }, [plan]);
 
   const runScan = useCallback(
     async (targetInputDir: string, targetOutputDir: string) => {
@@ -206,20 +228,25 @@ export function LocalBurstSafePanel() {
       }
       setScanning(true);
       setErrorMessage(null);
+      setPlanStale(false);
       setResult(null);
+      const trimmedOutput = targetOutputDir.trim();
       try {
         const response = await planApplicationLocalS1BurstSafe({
           input_dir: trimmedInput,
-          output_dir: targetOutputDir.trim() || null,
+          output_dir: trimmedOutput || null,
         });
         if ("ok" in response && response.ok === false) {
           setPlan(null);
+          setScannedPair(null);
           setErrorMessage(response.error);
           return;
         }
         setPlan(response as DesktopLocalBurstSafePlanReport);
+        setScannedPair({ input: trimmedInput, output: trimmedOutput });
       } catch (err) {
         setPlan(null);
+        setScannedPair(null);
         setErrorMessage(err instanceof Error ? err.message : String(err));
       } finally {
         setScanning(false);
@@ -231,6 +258,8 @@ export function LocalBurstSafePanel() {
   const handlePickInputDir = useCallback(async () => {
     const picked = await pickDirectory();
     if (!picked.ok || !picked.path) return;
+    setOverwriteExisting(false);
+    setResult(null);
     setInputDir(picked.path);
     await runScan(picked.path, outputDir);
   }, [outputDir, runScan]);
@@ -238,16 +267,34 @@ export function LocalBurstSafePanel() {
   const handlePickOutputDir = useCallback(async () => {
     const picked = await pickDirectory();
     if (!picked.ok || !picked.path) return;
+    setOverwriteExisting(false);
+    setResult(null);
     setOutputDir(picked.path);
     if (inputDir.trim()) {
       await runScan(inputDir, picked.path);
+    } else {
+      setPlan(null);
+      setScannedPair(null);
     }
   }, [inputDir, runScan]);
 
   const handleReconstruct = useCallback(async () => {
     const trimmedInput = inputDir.trim();
+    const trimmedOutput = outputDir.trim();
     if (!trimmedInput) {
       setErrorMessage(C.inputRequiredError);
+      return;
+    }
+    // The plan must belong to the directories currently on screen; otherwise
+    // the displayed collisions (and any overwrite consent) are stale.
+    if (
+      !plan ||
+      !scannedPair ||
+      scannedPair.input !== trimmedInput ||
+      scannedPair.output !== trimmedOutput
+    ) {
+      invalidatePlan();
+      setErrorMessage(C.rescanHint);
       return;
     }
     setReconstructing(true);
@@ -268,7 +315,16 @@ export function LocalBurstSafePanel() {
     } finally {
       setReconstructing(false);
     }
-  }, [C.inputRequiredError, inputDir, outputDir, overwriteExisting]);
+  }, [
+    C.inputRequiredError,
+    C.rescanHint,
+    inputDir,
+    invalidatePlan,
+    outputDir,
+    overwriteExisting,
+    plan,
+    scannedPair,
+  ]);
 
   const handleOpenOutputDir = useCallback(async () => {
     const target = result?.output_dir || plan?.output_dir || outputDir.trim() || inputDir.trim();
@@ -284,11 +340,12 @@ export function LocalBurstSafePanel() {
     }
   }, [C.openOutputFallbackError, inputDir, outputDir, plan?.output_dir, result?.output_dir]);
 
-  const actionableGroupCount = plan
-    ? plan.groups.filter((g) => overwriteExisting || !g.already_exists).length
-    : 0;
+  // `already_exists` is advisory: the planner can only match the same product
+  // identity (the manifest CRC-16 is known after assembly), and the assembler
+  // skips only an exact target-name collision. A same-prefix/different-CRC
+  // sibling must therefore never hide the reconstruct button.
   const canReconstruct =
-    !scanning && !reconstructing && Boolean(plan) && actionableGroupCount > 0;
+    !scanning && !reconstructing && plan !== null && scannedPair !== null && plan.groups.length > 0;
 
   return (
     <div
@@ -332,7 +389,7 @@ export function LocalBurstSafePanel() {
               value={inputDir}
               onChange={(e) => {
                 setInputDir(e.target.value);
-                setErrorMessage(null);
+                invalidatePlan();
               }}
               className="h-8 flex-1 min-w-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:border-sp-text-muted"
             />
@@ -364,15 +421,22 @@ export function LocalBurstSafePanel() {
               type="text"
               placeholder={C.outputDirPlaceholder}
               value={outputDir}
-              onChange={(e) => setOutputDir(e.target.value)}
+              onChange={(e) => {
+                setOutputDir(e.target.value);
+                invalidatePlan();
+              }}
               className="h-8 flex-1 min-w-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:border-sp-text-muted"
             />
             {outputDir.trim() ? (
               <button
                 type="button"
+                data-testid="burst-safe-clear-output-btn"
                 aria-label={C.clearOutputDir}
                 title={C.clearOutputDir}
-                onClick={() => setOutputDir("")}
+                onClick={() => {
+                  setOutputDir("");
+                  invalidatePlan();
+                }}
                 disabled={scanning || reconstructing}
                 className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-muted hover:text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
               >
@@ -416,6 +480,17 @@ export function LocalBurstSafePanel() {
           >
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
             <span>{errorMessage}</span>
+          </div>
+        )}
+
+        {/* Stale plan notice: a path edit dropped the plan and its overwrite consent */}
+        {planStale && plan === null && (
+          <div
+            data-testid="burst-safe-rescan-hint"
+            className="flex items-start gap-1.5 rounded-sp-sm bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300 ring-1 ring-amber-500/25"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+            <span>{C.rescanHint}</span>
           </div>
         )}
 
@@ -504,7 +579,11 @@ export function LocalBurstSafePanel() {
                       </span>
                       <div className="flex items-center gap-1 shrink-0">
                         {group.already_exists && (
-                          <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+                          <span
+                            data-testid="burst-safe-existing-badge"
+                            title={C.existingAdvisoryHint}
+                            className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300"
+                          >
                             {C.alreadyExistsTag}
                           </span>
                         )}
@@ -553,9 +632,12 @@ export function LocalBurstSafePanel() {
               </label>
             )}
 
-            {plan.groups.length > 0 && actionableGroupCount === 0 && (
-              <div className="text-xs text-amber-700 dark:text-amber-300 px-0.5">
-                {C.allSkippedHint}
+            {plan.existing_safe_count > 0 && !overwriteExisting && (
+              <div
+                data-testid="burst-safe-existing-advisory"
+                className="text-xs text-amber-700 dark:text-amber-300 px-0.5"
+              >
+                {C.existingAdvisoryHint}
               </div>
             )}
 
