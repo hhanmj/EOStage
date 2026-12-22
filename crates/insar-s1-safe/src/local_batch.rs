@@ -184,7 +184,6 @@ struct DiscoveredPair {
 struct PlannedGroupInternal {
     summary: PlannedSafeGroupSummary,
     topology: TopologyPlan,
-    existing_safe_path: Option<PathBuf>,
 }
 
 struct ScanAndPlanInternal {
@@ -254,82 +253,40 @@ pub fn reconstruct_local_s1_burst_safe(
 
     for group in internal.groups {
         let summary = group.summary;
-        if let Some(existing_dir) = group.existing_safe_path {
-            if !request.overwrite_existing {
-                // Report the real on-disk `.SAFE` name, not the CRC placeholder.
-                let existing_name = existing_dir
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| summary.planned_safe_name.clone());
-                skipped_existing.push(SkippedSafeEntry {
-                    group_key: summary.group_key,
-                    safe_name: existing_name,
-                    existing_safe_dir: existing_dir.to_string_lossy().into_owned(),
-                    reason: "target .SAFE directory already exists and overwrite_existing is false"
-                        .to_string(),
-                });
-                continue;
-            }
-            match assemble_with_safe_overwrite(&group.topology, &internal.output_dir, &options) {
-                Ok(outcome) => {
-                    created_safe_dirs.push(reconstructed_deliverable(&summary, &outcome));
-                }
-                Err(err) => {
-                    failed_groups.push(FailedSafeGroupEntry {
+        // Both overwrite modes decide on the EXACT deterministic target name
+        // (`<prefix><manifest CRC-16>.SAFE`), never on the advisory pre-scan
+        // candidate list: the CRC is only known once the manifest exists, so a
+        // same-prefix/different-CRC sibling `.SAFE` must not make an
+        // `overwrite_existing = false` run skip assembling the real target.
+        let outcome = if request.overwrite_existing {
+            assemble_with_safe_overwrite(&group.topology, &internal.output_dir, &options)
+        } else {
+            match assemble_safe_product(&group.topology, &internal.output_dir, &options) {
+                Ok(report) => Ok(SafeOverwriteOutcome {
+                    report,
+                    overwritten_existing: false,
+                }),
+                Err(S1SafeError::OutputAlreadyExists { path }) => {
+                    skipped_existing.push(SkippedSafeEntry {
                         group_key: summary.group_key,
-                        platform: summary.platform,
-                        mission_data_take_id: summary.mission_data_take_id,
-                        burst_count: summary.burst_count,
-                        error: err,
+                        safe_name: Path::new(&path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&summary.planned_safe_name)
+                            .to_string(),
+                        existing_safe_dir: path,
+                        reason:
+                            "target .SAFE directory already exists and overwrite_existing is false"
+                                .to_string(),
                     });
+                    continue;
                 }
+                Err(err) => Err(err.to_string()),
             }
-            continue;
-        }
-
-        match assemble_safe_product(&group.topology, &internal.output_dir, &options) {
-            Ok(report) => {
-                created_safe_dirs.push(reconstructed_deliverable(
-                    &summary,
-                    &SafeOverwriteOutcome {
-                        report,
-                        overwritten_existing: false,
-                    },
-                ));
-            }
-            Err(S1SafeError::OutputAlreadyExists { path }) if !request.overwrite_existing => {
-                skipped_existing.push(SkippedSafeEntry {
-                    group_key: summary.group_key,
-                    safe_name: Path::new(&path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&summary.planned_safe_name)
-                        .to_string(),
-                    existing_safe_dir: path,
-                    reason: "target .SAFE directory already exists and overwrite_existing is false"
-                        .to_string(),
-                });
-            }
-            Err(S1SafeError::OutputAlreadyExists { .. }) => {
-                // Overwrite mode: stage the product, then replace ONLY the exact
-                // deterministic target name. Any other `.SAFE` directory in
-                // `output_dir` is left untouched.
-                match assemble_with_safe_overwrite(&group.topology, &internal.output_dir, &options)
-                {
-                    Ok(outcome) => {
-                        created_safe_dirs.push(reconstructed_deliverable(&summary, &outcome));
-                    }
-                    Err(err) => {
-                        failed_groups.push(FailedSafeGroupEntry {
-                            group_key: summary.group_key,
-                            platform: summary.platform,
-                            mission_data_take_id: summary.mission_data_take_id,
-                            burst_count: summary.burst_count,
-                            error: err,
-                        });
-                    }
-                }
+        };
+        match outcome {
+            Ok(outcome) => {
+                created_safe_dirs.push(reconstructed_deliverable(&summary, &outcome));
             }
             Err(err) => {
                 failed_groups.push(FailedSafeGroupEntry {
@@ -337,7 +294,7 @@ pub fn reconstruct_local_s1_burst_safe(
                     platform: summary.platform,
                     mission_data_take_id: summary.mission_data_take_id,
                     burst_count: summary.burst_count,
-                    error: err.to_string(),
+                    error: err,
                 });
             }
         }
@@ -512,12 +469,8 @@ fn scan_and_plan_internal(
                     &topology,
                     &existing_safe_dirs,
                 ) {
-                    Ok((summary, existing_safe_path)) => {
-                        groups.push(PlannedGroupInternal {
-                            summary,
-                            topology,
-                            existing_safe_path,
-                        });
+                    Ok(summary) => {
+                        groups.push(PlannedGroupInternal { summary, topology });
                     }
                     Err(err) => {
                         planning_errors.push(FailedSafeGroupEntry {
@@ -777,7 +730,7 @@ fn summarize_planned_group(
     mission_data_take_id: u32,
     topology: &TopologyPlan,
     existing_safe_dirs: &[(String, PathBuf)],
-) -> Result<(PlannedSafeGroupSummary, Option<PathBuf>), String> {
+) -> Result<PlannedSafeGroupSummary, String> {
     let mut swaths: BTreeSet<Subswath> = BTreeSet::new();
     let mut polarizations: BTreeSet<Polarization> = BTreeSet::new();
     let mut esd_warnings = Vec::new();
@@ -836,11 +789,18 @@ fn summarize_planned_group(
         ),
     };
 
-    // Scope `already_exists` to an exact deterministic-target collision: the name
+    // Scope the pre-scan match to the deterministic product identity: the name
     // must carry this product's platform, polarization class, start/stop times,
     // absolute orbit and mission data take ID, followed by a 4-hex CRC slot and
     // `.SAFE`. A full-scene or disjoint-slice `.SAFE` that merely shares the
     // orbit/datatake token never matches.
+    //
+    // The manifest CRC-16 slot is still a wildcard here because it only exists
+    // once the manifest has been built, so `already_exists` / `existing_safe_path`
+    // are ADVISORY hints for the UI. The authoritative collision decision is made
+    // by the assembler on the exact `<prefix><crc16>.SAFE` name, which keeps
+    // `overwrite_existing = false` and `overwrite_existing = true` aligned on the
+    // same CRC granularity.
     let existing_match = predicted_prefix.as_ref().and_then(|prefix| {
         existing_safe_dirs
             .iter()
@@ -874,7 +834,7 @@ fn summarize_planned_group(
             .map(|p| p.to_string_lossy().into_owned()),
     };
 
-    Ok((summary, existing_path))
+    Ok(summary)
 }
 
 /// Computes the deterministic `.SAFE` directory name prefix

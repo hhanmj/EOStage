@@ -14971,6 +14971,282 @@ data: [DONE]
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Single-burst ASF-wrapped SLC-BURST XML fixture with complete `<product>`,
+    /// `<calibration>` and `<noise>` subtrees. A fixture without `<calibration>`
+    /// or `<noise>` fails closed with `MissingRequiredMetadata`, which is exactly
+    /// the defect round-1 shipped: the tool call returned no `.SAFE` at all.
+    fn local_burst_complete_fixture_xml() -> String {
+        const LINES_PER_BURST: u32 = 4;
+        const SAMPLES_PER_BURST: u32 = 4;
+        const AZ_INTERVAL: f64 = 0.002_055_556;
+        const ORBIT: u32 = 41_398;
+        const DATA_TAKE: u32 = 327_029;
+        const REL_BURST_ID: u32 = 53_831;
+        const SLANT_RANGE_TIME: f64 = 5.33e-3;
+        const RANGE_SAMPLING_RATE: f64 = 6.434_523_812_571_428e7;
+        const ANX_TIME: f64 = 1_520.0;
+
+        let first_az = insar_s1_safe::UtcTimestamp::parse("2022-01-10T11:15:20.000000")
+            .expect("fixture azimuth time");
+        let as_of = |offset: f64| -> String {
+            first_az
+                .add_seconds(offset)
+                .expect("fixture offset")
+                .format_iso_micros()
+        };
+        let start_iso = first_az.format_iso_micros();
+        let stop_iso = first_az
+            .add_seconds(f64::from(LINES_PER_BURST - 1) * AZ_INTERVAL)
+            .expect("fixture stop time")
+            .format_iso_micros();
+        let total_lines = LINES_PER_BURST;
+
+        let orbit_xml: String = [-120.0, -55.0, 0.0, 55.0, 120.0]
+            .iter()
+            .map(|offset| {
+                format!(
+                    "<orbit><time>{}</time><frame>Earth Fixed</frame>\
+                     <position><x>1000.0</x><y>2000.0</y><z>3000.0</z></position>\
+                     <velocity><x>1.0</x><y>2.0</y><z>3.0</z></velocity></orbit>",
+                    as_of(*offset)
+                )
+            })
+            .collect();
+        let attitude_xml: String = [-100.0, -40.0, 0.0, 40.0, 100.0]
+            .iter()
+            .map(|offset| {
+                format!(
+                    "<attitude><time>{}</time><frame>Earth Fixed</frame>\
+                     <q0>0.5</q0><q1>0.5</q1><q2>0.5</q2><q3>0.5</q3></attitude>",
+                    as_of(*offset)
+                )
+            })
+            .collect();
+        let mut fm_xml = String::new();
+        let mut dc_xml = String::new();
+        let mut ap_xml = String::new();
+        for offset in [-20.0, -4.0, 0.0, 4.0, 20.0] {
+            let t = as_of(offset);
+            fm_xml.push_str(&format!(
+                "<azimuthFmRate><azimuthTime>{t}</azimuthTime>\
+                 <t0>{SLANT_RANGE_TIME:.10e}</t0>\
+                 <azimuthFmRatePolynomial count=\"3\">-2000.0 10.0 -0.1</azimuthFmRatePolynomial>\
+                 </azimuthFmRate>"
+            ));
+            dc_xml.push_str(&format!(
+                "<dcEstimate><azimuthTime>{t}</azimuthTime>\
+                 <t0>{SLANT_RANGE_TIME:.10e}</t0>\
+                 <geometryDcPolynomial count=\"3\">0.0 0.0 0.0</geometryDcPolynomial>\
+                 </dcEstimate>"
+            ));
+            ap_xml.push_str(&format!(
+                "<antennaPattern><swath>IW2</swath><azimuthTime>{t}</azimuthTime>\
+                 <slantRangeTime count=\"2\">{SLANT_RANGE_TIME:.10e} 0.006</slantRangeTime>\
+                 <elevationAngle count=\"2\">30.0 35.0</elevationAngle>\
+                 <elevationPattern count=\"2\">1.0 1.0</elevationPattern>\
+                 </antennaPattern>"
+            ));
+        }
+
+        // Outer burst lines are edge-invalid (`-1`), interior lines carry samples.
+        let first_valid: Vec<&str> = (0..LINES_PER_BURST)
+            .map(|r| {
+                if r == 0 || r + 1 == LINES_PER_BURST {
+                    "-1"
+                } else {
+                    "1"
+                }
+            })
+            .collect();
+        let last_valid: Vec<String> = (0..LINES_PER_BURST)
+            .map(|r| {
+                if r == 0 || r + 1 == LINES_PER_BURST {
+                    "-1".to_string()
+                } else {
+                    (SAMPLES_PER_BURST - 2).to_string()
+                }
+            })
+            .collect();
+        let bursts_xml = format!(
+            "<burst><azimuthTime>{start_iso}</azimuthTime>\
+             <azimuthAnxTime>{ANX_TIME:.12e}</azimuthAnxTime>\
+             <sensingTime>{start_iso}</sensingTime>\
+             <byteOffset>0</byteOffset>\
+             <firstValidSample count=\"{LINES_PER_BURST}\">{}</firstValidSample>\
+             <lastValidSample count=\"{LINES_PER_BURST}\">{}</lastValidSample>\
+             <burstId absolute=\"{}\">{REL_BURST_ID}</burstId></burst>",
+            first_valid.join(" "),
+            last_valid.join(" "),
+            100_000_000u64 + u64::from(REL_BURST_ID),
+        );
+
+        // (num_bursts + 1) geolocation grid lines x 2 pixels, matching the
+        // stitched grid so the reconstructor can remap every point.
+        let mut geo_xml = String::new();
+        for edge in 0..=1u32 {
+            let line = edge * LINES_PER_BURST;
+            let lat = 35.0 + f64::from(edge) * 0.15;
+            for px in [0u32, SAMPLES_PER_BURST - 1] {
+                let lon = 120.8 + if px == 0 { 0.0 } else { 0.7 };
+                geo_xml.push_str(&format!(
+                    "<geolocationGridPoint><azimuthTime>{start_iso}</azimuthTime>\
+                     <slantRangeTime>{SLANT_RANGE_TIME:.10e}</slantRangeTime>\
+                     <line>{line}</line><pixel>{px}</pixel>\
+                     <latitude>{lat:.6}</latitude><longitude>{lon:.6}</longitude>\
+                     <height>12.5</height><incidenceAngle>34.0</incidenceAngle>\
+                     <elevationAngle>30.0</elevationAngle></geolocationGridPoint>"
+                ));
+            }
+        }
+
+        let mut calibration_vectors = String::new();
+        let mut noise_range_vectors = String::new();
+        for edge in 0..=1u32 {
+            let line = edge * LINES_PER_BURST;
+            let px_last = SAMPLES_PER_BURST - 1;
+            calibration_vectors.push_str(&format!(
+                "<calibrationVector><azimuthTime>{start_iso}</azimuthTime>\
+                 <line>{line}</line><pixel count=\"2\">0 {px_last}</pixel>\
+                 <sigmaNought count=\"2\">1.0 1.1</sigmaNought>\
+                 <betaNought count=\"2\">1.0 1.1</betaNought>\
+                 <gamma count=\"2\">1.0 1.1</gamma>\
+                 <dn count=\"2\">1.0 1.1</dn></calibrationVector>"
+            ));
+            noise_range_vectors.push_str(&format!(
+                "<noiseRangeVector><azimuthTime>{start_iso}</azimuthTime>\
+                 <line>{line}</line><pixel count=\"2\">0 {px_last}</pixel>\
+                 <noiseRangeLut count=\"2\">2.0e+02 2.2e+02</noiseRangeLut>\
+                 </noiseRangeVector>"
+            ));
+        }
+
+        let ads_header = |tag: &str| {
+            format!(
+                "<{tag}><missionId>S1A</missionId><productType>SLC</productType>\
+                 <polarisation>VV</polarisation><mode>IW</mode><swath>IW2</swath>\
+                 <startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime>\
+                 <absoluteOrbitNumber>{ORBIT}</absoluteOrbitNumber>\
+                 <missionDataTakeId>{DATA_TAKE}</missionDataTakeId>\
+                 <imageNumber>001</imageNumber></{tag}>"
+            )
+        };
+
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <burst><manifest><metadataSection>\
+               <metadataObject ID=\"processing\"><metadataWrap><xmlData>\
+                 <safe:processing name=\"SLC Post Processing\">\
+                   <safe:facility name=\"ASF\">\
+                     <safe:software name=\"Sentinel-1 IPF\" version=\"003.71\"/>\
+                   </safe:facility></safe:processing>\
+               </xmlData></metadataWrap></metadataObject>\
+               <metadataObject ID=\"measurementOrbitReference\"><metadataWrap><xmlData>\
+                 <safe:orbitReference>\
+                   <safe:relativeOrbitNumber type=\"start\">123</safe:relativeOrbitNumber>\
+                   <safe:relativeOrbitNumber type=\"stop\">123</safe:relativeOrbitNumber>\
+                   <safe:cycleNumber>210</safe:cycleNumber>\
+                 </safe:orbitReference></xmlData></metadataWrap></metadataObject>\
+             </metadataSection></manifest><metadata>\
+             <product source_filename=\"LOCAL_BURST_FIXTURE\">\
+               {product_ads}\
+               <generalAnnotation>\
+                 <productInformation>\
+                   <pass>Ascending</pass><timelinessCategory>Fast-24h</timelinessCategory>\
+                   <platformHeading>-10.5</platformHeading><projection>Slant Range</projection>\
+                   <rangeSamplingRate>{RANGE_SAMPLING_RATE:.10e}</rangeSamplingRate>\
+                   <radarFrequency>5.405000454334350e+09</radarFrequency>\
+                   <azimuthSteeringRate>1.590368784000000e+00</azimuthSteeringRate>\
+                 </productInformation>\
+                 <orbitList count=\"5\">{orbit_xml}</orbitList>\
+                 <attitudeList count=\"5\">{attitude_xml}</attitudeList>\
+                 <azimuthFmRateList count=\"5\">{fm_xml}</azimuthFmRateList>\
+               </generalAnnotation>\
+               <imageAnnotation><imageInformation>\
+                 <productFirstLineUtcTime>{start_iso}</productFirstLineUtcTime>\
+                 <productLastLineUtcTime>{stop_iso}</productLastLineUtcTime>\
+                 <ascendingNodeTime>2022-01-10T10:50:00.000000</ascendingNodeTime>\
+                 <anchorTime>{start_iso}</anchorTime>\
+                 <productComposition>Slice</productComposition><sliceNumber>1</sliceNumber>\
+                 <sliceList count=\"0\"/><sliceProductFlag>true</sliceProductFlag>\
+                 <slantRangeTime>{SLANT_RANGE_TIME:.10e}</slantRangeTime>\
+                 <pixelValue>Complex</pixelValue>\
+                 <outputPixels>16 bit Signed Integer</outputPixels>\
+                 <rangePixelSpacing>2.329562e+00</rangePixelSpacing>\
+                 <azimuthPixelSpacing>1.395125e+01</azimuthPixelSpacing>\
+                 <azimuthTimeInterval>{AZ_INTERVAL:.12e}</azimuthTimeInterval>\
+                 <azimuthFrequency>4.864863102995529e+02</azimuthFrequency>\
+                 <numberOfSamples>{SAMPLES_PER_BURST}</numberOfSamples>\
+                 <numberOfLines>{total_lines}</numberOfLines>\
+                 <imageStatistics>\
+                   <outputDataMean><re>0.0</re><im>0.0</im></outputDataMean>\
+                   <outputDataStdDev><re>0.0</re><im>0.0</im></outputDataStdDev>\
+                 </imageStatistics>\
+               </imageInformation></imageAnnotation>\
+               <dopplerCentroid><dcEstimateList count=\"5\">{dc_xml}</dcEstimateList></dopplerCentroid>\
+               <antennaPattern><antennaPatternList count=\"5\">{ap_xml}</antennaPatternList></antennaPattern>\
+               <swathTiming>\
+                 <linesPerBurst>{LINES_PER_BURST}</linesPerBurst>\
+                 <samplesPerBurst>{SAMPLES_PER_BURST}</samplesPerBurst>\
+                 <burstList count=\"1\">{bursts_xml}</burstList>\
+               </swathTiming>\
+               <geolocationGrid>\
+                 <geolocationGridPointList count=\"4\">{geo_xml}</geolocationGridPointList>\
+               </geolocationGrid>\
+             </product>\
+             <calibration>\
+               {calibration_ads}\
+               <calibrationInformation><absoluteCalibrationConstant>1.0</absoluteCalibrationConstant></calibrationInformation>\
+               <calibrationVectorList count=\"2\">{calibration_vectors}</calibrationVectorList>\
+             </calibration>\
+             <noise>\
+               {noise_ads}\
+               <noiseRangeVectorList count=\"2\">{noise_range_vectors}</noiseRangeVectorList>\
+               <noiseAzimuthVectorList count=\"1\"><noiseAzimuthVector>\
+                 <swath>IW2</swath><firstAzimuthLine>0</firstAzimuthLine>\
+                 <firstRangeSample>0</firstRangeSample>\
+                 <lastAzimuthLine>{last_azimuth_line}</lastAzimuthLine>\
+                 <lastRangeSample>{last_range_sample}</lastRangeSample>\
+                 <line count=\"2\">0 {LINES_PER_BURST}</line>\
+                 <noiseAzimuthLut count=\"2\">1.000 1.050</noiseAzimuthLut>\
+               </noiseAzimuthVector></noiseAzimuthVectorList>\
+             </noise>\
+             </metadata></burst>",
+            product_ads = ads_header("adsHeader"),
+            calibration_ads = ads_header("adsHeader"),
+            noise_ads = ads_header("adsHeader"),
+            last_azimuth_line = total_lines - 1,
+            last_range_sample = SAMPLES_PER_BURST - 1,
+        )
+    }
+
+    /// Writes the complete synthetic Burst fixture (`7.tiff` + `7.xml`) that
+    /// `plan_local_s1_burst_safe` / `reconstruct_local_s1_burst_safe` can turn
+    /// into a verified `.SAFE` directory.
+    fn write_local_burst_complete_fixture(burst_dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        const LINES_PER_BURST: u32 = 4;
+        const SAMPLES_PER_BURST: u32 = 4;
+        std::fs::create_dir_all(burst_dir).expect("create burst dir");
+        let xml_path = burst_dir.join("7.xml");
+        let tiff_path = burst_dir.join("7.tiff");
+        std::fs::write(&xml_path, local_burst_complete_fixture_xml()).expect("write fixture xml");
+        let spec = insar_s1_safe::MeasurementTiffSpec::new(SAMPLES_PER_BURST, LINES_PER_BURST);
+        let file = std::fs::File::create(&tiff_path).expect("create fixture tiff");
+        let mut writer =
+            insar_s1_safe::MeasurementTiffWriter::new(file, &spec).expect("init fixture tiff");
+        for row_index in 0..LINES_PER_BURST {
+            let mut row = Vec::with_capacity((SAMPLES_PER_BURST as usize) * 4);
+            for col in 0..SAMPLES_PER_BURST {
+                let re: i16 = 100 + (row_index as i16) * 7 + (col as i16) * 3;
+                let im: i16 = -(row_index as i16) * 5 - (col as i16) * 2;
+                row.extend_from_slice(&re.to_le_bytes());
+                row.extend_from_slice(&im.to_le_bytes());
+            }
+            writer.write_row(&row).expect("write fixture tiff row");
+        }
+        let _ = writer.finish().expect("finish fixture tiff");
+        (xml_path, tiff_path)
+    }
+
     #[test]
     fn local_s1_burst_safe_agent_reconstruct_requires_approval_and_projects_path_free_result() {
         let root = std::env::temp_dir().join(format!(
@@ -14982,125 +15258,7 @@ data: [DONE]
         ));
         let bursts_dir = root.join("bursts");
         let burst_sub = bursts_dir.join("S1_053831_IW2_20220110T111520_VV_4066-BURST");
-        std::fs::create_dir_all(&burst_sub).unwrap();
-
-        let burst_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<product>
-  <adsHeader>
-    <missionId>S1A</missionId>
-    <productType>SLC</productType>
-    <polarisation>VV</polarisation>
-    <mode>IW</mode>
-    <swath>IW2</swath>
-    <startTime>2022-01-10T11:15:20.000000</startTime>
-    <stopTime>2022-01-10T11:15:23.000000</stopTime>
-    <absoluteOrbitNumber>41398</absoluteOrbitNumber>
-    <missionDataTakeId>327029</missionDataTakeId>
-    <imageNumber>002</imageNumber>
-  </adsHeader>
-  <generalAnnotation>
-    <productInformation>
-      <pass>Ascending</pass>
-      <timelinessCategory>Fast-24h</timelinessCategory>
-      <platformHeading>-10.5</platformHeading>
-      <projection>Slant Range</projection>
-      <rangeSamplingRate>6.434523812571428e+07</rangeSamplingRate>
-      <radarFrequency>5.405000454334350e+09</radarFrequency>
-      <azimuthSteeringRate>1.590368784000000e+00</azimuthSteeringRate>
-    </productInformation>
-  </generalAnnotation>
-  <imageAnnotation>
-    <imageInformation>
-      <productFirstLineUtcTime>2022-01-10T11:15:20.000000</productFirstLineUtcTime>
-      <productLastLineUtcTime>2022-01-10T11:15:23.000000</productLastLineUtcTime>
-      <ascendingNodeTime>2022-01-10T10:50:00.000000</ascendingNodeTime>
-      <anchorTime>2022-01-10T11:15:20.000000</anchorTime>
-      <productComposition>Individual</productComposition>
-      <sliceNumber>1</sliceNumber>
-      <sliceList count="0"/>
-      <slantRangeTime>5.330000000000000e-03</slantRangeTime>
-      <pixelValue>Complex</pixelValue>
-      <outputPixels>16 bit Signed Integer</outputPixels>
-      <rangePixelSpacing>2.329562e+00</rangePixelSpacing>
-      <azimuthPixelSpacing>1.388000e+01</azimuthPixelSpacing>
-      <azimuthTimeInterval>2.055556299999998e-03</azimuthTimeInterval>
-      <azimuthFrequency>4.864863102995529e+02</azimuthFrequency>
-      <numberOfSamples>4</numberOfSamples>
-      <numberOfLines>2</numberOfLines>
-      <zeroDopMinusRoll>0.0</zeroDopMinusRoll>
-      <incidenceAngleMidSwath>38.5</incidenceAngleMidSwath>
-    </imageInformation>
-  </imageAnnotation>
-  <swathTiming>
-    <linesPerBurst>2</linesPerBurst>
-    <samplesPerBurst>4</samplesPerBurst>
-    <burstList count="1">
-      <burst>
-        <azimuthTime>2022-01-10T11:15:20.000000</azimuthTime>
-        <azimuthAnxTime>1520.0</azimuthAnxTime>
-        <sensingTime>2022-01-10T11:15:20.100000</sensingTime>
-        <byteOffset>0</byteOffset>
-        <firstValidSample count="2">0 0</firstValidSample>
-        <lastValidSample count="2">3 3</lastValidSample>
-      </burst>
-    </burstList>
-  </swathTiming>
-  <geolocationGrid>
-    <geolocationGridPointList count="2">
-      <geolocationGridPoint>
-        <azimuthTime>2022-01-10T11:15:20.000000</azimuthTime>
-        <slantRangeTime>5.330000000000000e-03</slantRangeTime>
-        <line>0</line>
-        <pixel>0</pixel>
-        <latitude>30.0</latitude>
-        <longitude>114.0</longitude>
-        <height>10.0</height>
-        <incidenceAngle>38.0</incidenceAngle>
-        <elevationAngle>34.0</elevationAngle>
-      </geolocationGridPoint>
-      <geolocationGridPoint>
-        <azimuthTime>2022-01-10T11:15:23.000000</azimuthTime>
-        <slantRangeTime>5.400000000000000e-03</slantRangeTime>
-        <line>2</line>
-        <pixel>4</pixel>
-        <latitude>30.5</latitude>
-        <longitude>114.5</longitude>
-        <height>10.0</height>
-        <incidenceAngle>39.0</incidenceAngle>
-        <elevationAngle>35.0</elevationAngle>
-      </geolocationGridPoint>
-    </geolocationGridPointList>
-  </geolocationGrid>
-</product>"#;
-        let tiff_path = burst_sub.join("7.tiff");
-        let xml_path = burst_sub.join("7.xml");
-        std::fs::write(&xml_path, burst_xml).unwrap();
-        // Minimal valid little-endian TIFF (4x2 CInt16 = 32 bytes payload)
-        let mut tiff = Vec::new();
-        tiff.extend_from_slice(b"II");
-        tiff.extend_from_slice(&42u16.to_le_bytes());
-        tiff.extend_from_slice(&8u32.to_le_bytes());
-        tiff.extend_from_slice(&10u16.to_le_bytes());
-        let pixel_offset = (8 + 2 + 10 * 12 + 4) as u32;
-        let push_tag = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        };
-        push_tag(&mut tiff, 256, 4, 1, 4);
-        push_tag(&mut tiff, 257, 4, 1, 2);
-        push_tag(&mut tiff, 258, 3, 1, 32);
-        push_tag(&mut tiff, 259, 3, 1, 1);
-        push_tag(&mut tiff, 262, 3, 1, 1);
-        push_tag(&mut tiff, 273, 4, 1, pixel_offset);
-        push_tag(&mut tiff, 277, 3, 1, 1);
-        push_tag(&mut tiff, 278, 4, 1, 2);
-        push_tag(&mut tiff, 279, 4, 1, 32);
-        push_tag(&mut tiff, 339, 3, 1, 5);
-        tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(&[0u8; 32]);
-        std::fs::write(&tiff_path, &tiff).unwrap();
+        let (xml_path, tiff_path) = write_local_burst_complete_fixture(&burst_sub);
 
         let svc_inner = insar_application_service::ApplicationService::new(
             insar_application_service::ApplicationServiceConfig::business_store(
@@ -15151,21 +15309,40 @@ data: [DONE]
             .expect("reconstruct ok");
         assert_eq!(exec_res["ok"], true, "{exec_res:?}");
         assert_eq!(exec_res["result"]["source_files_preserved"], true);
-        // The projection always carries explicit arrays plus their counts, and
-        // never the absolute directory the Burst files live in.
-        assert!(exec_res["result"]["created_safe_dirs"].is_array());
-        assert!(exec_res["result"]["skipped_existing"].is_array());
-        assert!(exec_res["result"]["failed_groups"].is_array());
+        // A real .SAFE is produced: one created deliverable, nothing failed.
         assert_eq!(
-            exec_res["result"]["created_count"],
-            exec_res["result"]["created_safe_dirs"]
-                .as_array()
-                .unwrap()
-                .len()
+            exec_res["result"]["failed_count"], 0,
+            "reconstruction must not fail: {exec_res:?}"
         );
-        assert!(!exec_res
-            .to_string()
-            .contains(&bursts_dir.to_string_lossy().to_string()));
+        assert_eq!(exec_res["result"]["created_count"], 1, "{exec_res:?}");
+        let created = exec_res["result"]["created_safe_dirs"]
+            .as_array()
+            .expect("created_safe_dirs array");
+        assert_eq!(created.len(), 1);
+        let safe_name = created[0]["safe_name"]
+            .as_str()
+            .expect("created deliverable carries a safe_name");
+        assert!(
+            safe_name.ends_with(".SAFE"),
+            "unexpected safe_name: {safe_name}"
+        );
+        // The .SAFE directory really exists on disk in the Burst directory.
+        let safe_dir = bursts_dir.join(safe_name);
+        assert!(safe_dir.is_dir(), "missing .SAFE at {}", safe_dir.display());
+        assert!(safe_dir.join("manifest.safe").is_file());
+        assert!(safe_dir.join("measurement").is_dir());
+        // Safe-name identifiers only: no absolute path leaks to the model.
+        let projected = exec_res.to_string();
+        assert!(
+            !projected.contains(&bursts_dir.to_string_lossy().to_string()),
+            "absolute Burst directory leaked into the Agent projection: {projected}"
+        );
+        assert!(!projected.contains(&root.to_string_lossy().to_string()));
+        assert!(
+            !projected.contains("[local]"),
+            "path scrubbing leaked: {projected}"
+        );
+        // The original Burst sources are untouched.
         assert!(tiff_path.exists() && xml_path.exists());
 
         let _ = svc.inner.0.shutdown();

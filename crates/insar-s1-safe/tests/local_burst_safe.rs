@@ -484,3 +484,119 @@ fn scan_entry_limit_fails_closed_and_orphan_diagnostics_are_bounded() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn different_crc_sibling_safe_never_blocks_assembly_and_is_never_replaced() {
+    let root = make_temp_dir("local-batch-crc-granularity");
+    let bursts = root.join("bursts");
+    let out = root.join("out");
+    fs::create_dir_all(&out).expect("create out dir");
+
+    write_burst_pair(
+        &bursts.join("S1_000101_IW2_20250501T000500_VV_EEEE-BURST/7.xml"),
+        &bursts.join("S1_000101_IW2_20250501T000500_VV_EEEE-BURST/7.tiff"),
+        Subswath::IW2,
+        Polarization::VV,
+        101,
+        "2025-05-01T00:05:00.000000",
+        300.0,
+        131,
+    );
+    write_burst_pair(
+        &bursts.join("S1_000102_IW2_20250501T000502_VV_EEEE-BURST/8.xml"),
+        &bursts.join("S1_000102_IW2_20250501T000502_VV_EEEE-BURST/8.tiff"),
+        Subswath::IW2,
+        Polarization::VV,
+        102,
+        "2025-05-01T00:05:02.758000",
+        302.758,
+        132,
+    );
+
+    // A same-prefix sibling `.SAFE` whose manifest CRC-16 differs from the one
+    // this burst set will produce. It must never make `overwrite_existing = false`
+    // skip the real target, and it must never be replaced by `overwrite_existing = true`.
+    let initial_plan = plan_local_s1_burst_safe(&LocalBurstSafePlanRequest {
+        input_dir: bursts.to_string_lossy().into_owned(),
+        output_dir: Some(out.to_string_lossy().into_owned()),
+    })
+    .expect("plan should succeed");
+    let placeholder = &initial_plan.groups[0].planned_safe_name;
+    let sibling_name = format!("{}FFFF.SAFE", &placeholder[..placeholder.len() - 9]);
+    let sibling_dir = out.join(&sibling_name);
+    fs::create_dir_all(sibling_dir.join("measurement")).expect("create sibling");
+    let sibling_marker = sibling_dir.join("measurement/sibling.tiff");
+    fs::write(&sibling_marker, b"sibling-payload").expect("write sibling marker");
+
+    // The pre-scan candidate is an advisory hint only.
+    let plan_with_sibling = plan_local_s1_burst_safe(&LocalBurstSafePlanRequest {
+        input_dir: bursts.to_string_lossy().into_owned(),
+        output_dir: Some(out.to_string_lossy().into_owned()),
+    })
+    .expect("second plan should succeed");
+    assert_eq!(plan_with_sibling.existing_safe_count, 1);
+    assert!(plan_with_sibling.groups[0].already_exists);
+    assert_eq!(
+        plan_with_sibling.groups[0].existing_safe_path.as_deref(),
+        Some(sibling_dir.to_string_lossy().as_ref())
+    );
+
+    // overwrite_existing = false: the exact target name is free, so the real
+    // .SAFE is assembled instead of skipping on the prefix wildcard.
+    let first = reconstruct_local_s1_burst_safe(&LocalBurstSafeReconstructRequest {
+        input_dir: bursts.to_string_lossy().into_owned(),
+        output_dir: Some(out.to_string_lossy().into_owned()),
+        overwrite_existing: false,
+    })
+    .expect("non-overwrite reconstruct should succeed");
+    assert_eq!(first.created_safe_dirs.len(), 1);
+    assert!(first.skipped_existing.is_empty());
+    assert!(first.failed_groups.is_empty());
+    let target_name = first.created_safe_dirs[0].safe_name.clone();
+    assert_ne!(target_name, sibling_name);
+    let target_dir = out.join(&target_name);
+    assert!(target_dir.join("manifest.safe").is_file());
+    assert_eq!(
+        fs::read(&sibling_marker).expect("different-CRC sibling must survive"),
+        b"sibling-payload"
+    );
+
+    // A second overwrite_existing = false run now hits the EXACT target name and
+    // is recorded as skipped there (not against the sibling).
+    let second = reconstruct_local_s1_burst_safe(&LocalBurstSafeReconstructRequest {
+        input_dir: bursts.to_string_lossy().into_owned(),
+        output_dir: Some(out.to_string_lossy().into_owned()),
+        overwrite_existing: false,
+    })
+    .expect("second non-overwrite reconstruct should skip");
+    assert!(second.created_safe_dirs.is_empty());
+    assert!(second.failed_groups.is_empty());
+    assert_eq!(second.skipped_existing.len(), 1);
+    assert_eq!(second.skipped_existing[0].safe_name, target_name);
+    assert_eq!(
+        second.skipped_existing[0].existing_safe_dir,
+        target_dir.to_string_lossy()
+    );
+
+    // overwrite_existing = true replaces only the exact CRC target.
+    let stale_marker = target_dir.join("obsolete-marker.txt");
+    fs::write(&stale_marker, b"stale").expect("write stale marker");
+    let third = reconstruct_local_s1_burst_safe(&LocalBurstSafeReconstructRequest {
+        input_dir: bursts.to_string_lossy().into_owned(),
+        output_dir: Some(out.to_string_lossy().into_owned()),
+        overwrite_existing: true,
+    })
+    .expect("overwrite reconstruct should succeed");
+    assert_eq!(third.created_safe_dirs.len(), 1);
+    assert_eq!(third.created_safe_dirs[0].safe_name, target_name);
+    assert!(third.created_safe_dirs[0].overwritten_existing);
+    assert!(third.skipped_existing.is_empty());
+    assert!(third.failed_groups.is_empty());
+    assert!(!stale_marker.exists(), "exact CRC target must be replaced");
+    assert_eq!(
+        fs::read(&sibling_marker).expect("different-CRC sibling must still survive"),
+        b"sibling-payload"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
