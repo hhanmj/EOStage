@@ -46,11 +46,12 @@ export function asfFullSceneTaskItemFromScene(
   if (!productType || !releaseTier || !shortName || !sizeValid) {
     return null;
   }
+  const fileSizeBytes = fileSize as number;
   return {
     item_id: scene.scene_id,
     download_url: downloadUrl,
     file_name: fileName,
-    file_size_bytes: fileSize,
+    file_size_bytes: fileSizeBytes,
     acquisition_datetime: scene.acquisition_datetime || null,
     footprint_geojson: scene.footprint_geojson ?? null,
     product_type: productType,

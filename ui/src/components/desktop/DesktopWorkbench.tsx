@@ -713,6 +713,7 @@ const OPEN_GEODATA_RESOURCE_TO_DATASET: Record<string, string> = {
   "science.nasa.black-marble.v1": "nasa_black_marble",
   "science.nasa.emit.l2a.v1": "nasa_emit",
   "science.nasa.ecostress.l2t.v1": "nasa_ecostress",
+  "science.swot.l2-hr.hydrology.v1": "swot_l2_hydrology",
   "science.dlr.enmap.l2a.v1": "dlr_enmap",
   "science.aws.sentinel-1-grd.v1": "aws_sentinel1_grd",
   "science.noaa.aws-weather.v1": "noaa_aws_weather",
@@ -4225,6 +4226,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             gemSlipType: "ALL",
             gemMinSlipRate: "",
             gemFaultQuery: "",
+            swotSubtype: "ALL",
+            swotCycle: "",
+            swotPass: "",
+            swotContinent: "ALL",
           });
         }
         const dateResolution = resolveDateWindowOnResourceSwitch({
@@ -6561,6 +6566,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             keyword = `${openStartDate}..${openEndDate}|${pickSub(["EMITL2ARFL", "EMITL2BMIN"], "EMITL2ARFL")}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.nasa.ecostress.l2t.v1") {
             keyword = `${openStartDate}..${openEndDate}|${pickSub(["ECO_L2T_LSTE", "ECO_L2T_LSTE_EMIS", "ECO_L3T_JET"], "ECO_L2T_LSTE")}|${actionSuffix}`;
+          } else if (effectiveResourceId === "science.swot.l2-hr.hydrology.v1") {
+            const swotSub = pickSub(["ALL", "LakeSP", "RiverSP", "Raster"], "ALL");
+            keyword = `${openStartDate}..${openEndDate}|${swotSub}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.dlr.enmap.l2a.v1") {
             keyword = `${openStartDate}..${openEndDate}|ENMAP_HSI_L2A|search`;
           } else if (effectiveResourceId === "science.aws.sentinel-1-grd.v1") {
@@ -6701,7 +6709,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     reducer: toolOpts.geeTemporalStat || "median",
                   },
                 }
-              : {}),
+              : dedicatedDataset === "swot_l2_hydrology"
+                ? {
+                    gee_params: {
+                      subproduct: pickSub(["ALL", "LakeSP", "RiverSP", "Raster"], "ALL"),
+                      subtype:
+                        toolOpts.swotSubtype && toolOpts.swotSubtype !== "ALL"
+                          ? toolOpts.swotSubtype
+                          : undefined,
+                      cycle: toolOpts.swotCycle?.trim() ? Number(toolOpts.swotCycle.trim()) : undefined,
+                      pass: toolOpts.swotPass?.trim() ? Number(toolOpts.swotPass.trim()) : undefined,
+                      continent_code:
+                        toolOpts.swotContinent && toolOpts.swotContinent !== "ALL"
+                          ? toolOpts.swotContinent
+                          : undefined,
+                    },
+                  }
+                : {}),
           });
           if (isExplicitDownload) {
             void taskOverviewSource.refreshNow().catch(() => {});
@@ -6939,7 +6963,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   || effectiveResourceId === "science.aria.s1-gunw.v1"
                   || effectiveResourceId === "science.nasa.black-marble.v1"
                   || effectiveResourceId === "science.nasa.emit.l2a.v1"
-                  || effectiveResourceId === "science.nasa.ecostress.l2t.v1")
+                  || effectiveResourceId === "science.nasa.ecostress.l2t.v1"
+                  || effectiveResourceId === "science.swot.l2-hr.hydrology.v1")
                   ? translate("mapWorkbench.desktop.authHintEarthdataScience")
                   : mapped.length > 0 && effectiveResourceId === "science.dlr.enmap.l2a.v1"
                   ? translate("mapWorkbench.desktop.authHintDlrEnmap")
@@ -10092,7 +10117,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       || activeResourceId.includes("landsat")
       || activeResourceId.startsWith("science.hls.");
     const isGeeProvider = !isOpticalGranule && getActiveDatasetProvider(activeResourceId) === "gee";
-    if (!isAgentIsolatedCall && isNisarLBandMultiRoute && action === "download") {
+    const isSwotL2MultiRoute = activeResourceId === "science.swot.l2-hr.hydrology.v1";
+    if (!isAgentIsolatedCall && (isNisarLBandMultiRoute || isSwotL2MultiRoute) && action === "download") {
       if (isSourceSearchOnly(activeResourceId)) {
         setTaskOutcomeNotice({
           tone: "danger",
@@ -10805,7 +10831,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       || activeResourceId.includes("landsat")
       || activeResourceId.startsWith("science.hls.");
     const isGeeProvider = !isOpticalGranule && getActiveDatasetProvider(activeResourceId) === "gee";
-    if (isNisarLBandMultiRoute) {
+    const isSwotL2MultiRoute = activeResourceId === "science.swot.l2-hr.hydrology.v1";
+    if (isNisarLBandMultiRoute || isSwotL2MultiRoute) {
       const selectedIds = Array.from(checkedSceneIds);
       if (selectedIds.length === 0) return;
       const frozenCheckedRows = selectedIds

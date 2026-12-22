@@ -41,10 +41,7 @@ const COORDINATE_OR_AUX_VARS: &[&str] = &[
 #[derive(Clone, Debug)]
 pub enum NetcdfCoordGrid {
     /// 2D per-cell WGS84 `(lon, lat)` arrays matching the sampled `(rows, cols)` shape.
-    Geographic2D {
-        lons: Vec<f64>,
-        lats: Vec<f64>,
-    },
+    Geographic2D { lons: Vec<f64>, lats: Vec<f64> },
     /// 1D sampled coordinate axes (`xs` length `cols`, `ys` length `rows`), either
     /// directly in WGS84 degrees (`is_geographic == true`) or projected metres (`crs_wkt`).
     Axes1D {
@@ -152,7 +149,11 @@ fn read_attr_string_from_attrs(attrs: Result<Attribute, hdf5::Error>) -> Option<
             .trim_matches('\0')
             .trim()
             .to_owned();
-        if !text.is_empty() && !text.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t') {
+        if !text.is_empty()
+            && !text
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
+        {
             return Some(text);
         }
     }
@@ -166,7 +167,9 @@ fn read_dataset_2d_as_f64(ds: &Dataset) -> Result<Array2<f64>, String> {
     }
     let cells = shape[0].saturating_mul(shape[1]);
     if cells == 0 || cells > MAX_NETCDF4_GRID_CELLS_READ {
-        return Err(format!("2D dataset cell count ({cells}) exceeds safety bound"));
+        return Err(format!(
+            "2D dataset cell count ({cells}) exceeds safety bound"
+        ));
     }
     if let Ok(arr) = ds.read_2d::<f64>() {
         return Ok(arr);
@@ -359,7 +362,12 @@ pub fn read_swot_netcdf4_raster_sample(
 
     let (group, (variable_name, ds)) = match (chosen_group, chosen_var) {
         (Some(g), Some(v)) => (g, v),
-        _ => return Err("NetCDF-4 中未找到可渲染的二维科学栅格变量（如 wse / water_area / water_frac）".to_owned()),
+        _ => {
+            return Err(
+                "NetCDF-4 中未找到可渲染的二维科学栅格变量（如 wse / water_area / water_frac）"
+                    .to_owned(),
+            )
+        }
     };
 
     let shape = ds.shape();
@@ -390,7 +398,11 @@ pub fn read_swot_netcdf4_raster_sample(
                 values.push(f32::NAN);
             } else {
                 let phys = raw * scale + offset;
-                values.push(if phys.is_finite() { phys as f32 } else { f32::NAN });
+                values.push(if phys.is_finite() {
+                    phys as f32
+                } else {
+                    f32::NAN
+                });
             }
         }
     }

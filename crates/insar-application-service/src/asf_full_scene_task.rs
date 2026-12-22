@@ -348,7 +348,10 @@ fn snapshot_item_for_profile(
                     Value::String(badge_type.clone()),
                 ),
                 ("product_type".to_owned(), Value::String(badge_type)),
-                ("processing_level".to_owned(), Value::String("L2".to_owned())),
+                (
+                    "processing_level".to_owned(),
+                    Value::String("L2".to_owned()),
+                ),
                 (
                     "release_tier".to_owned(),
                     Value::String(release_tier.to_owned()),

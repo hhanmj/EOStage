@@ -1576,7 +1576,9 @@ fn is_valid_any_map_geometry(geom: &Value) -> bool {
         "Point" => geom
             .get("coordinates")
             .and_then(Value::as_array)
-            .is_some_and(|c| c.len() >= 2 && finite_number(c[0].as_f64()) && finite_number(c[1].as_f64())),
+            .is_some_and(|c| {
+                c.len() >= 2 && finite_number(c[0].as_f64()) && finite_number(c[1].as_f64())
+            }),
         "MultiPoint" | "LineString" => geom
             .get("coordinates")
             .and_then(Value::as_array)
@@ -1856,8 +1858,11 @@ fn parse_zip_map_vector(
                 .file_stem()
                 .and_then(|v| v.to_str())
                 .unwrap_or_default();
-            let dbf = bundle_bytes_for_stem(&entries, stem, ".dbf")
-                .or_else(|| (!multi_layer).then(|| bundle_bytes(&entries, ".dbf")).flatten());
+            let dbf = bundle_bytes_for_stem(&entries, stem, ".dbf").or_else(|| {
+                (!multi_layer)
+                    .then(|| bundle_bytes(&entries, ".dbf"))
+                    .flatten()
+            });
             let prj = bundle_bytes_for_stem(&entries, stem, ".prj")
                 .or_else(|| bundle_bytes(&entries, ".prj"));
             let layer_tag = multi_layer.then_some(stem);

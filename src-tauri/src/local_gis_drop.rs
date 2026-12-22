@@ -1,7 +1,7 @@
 use base64::Engine as _;
-use insar_application_service::{ApplicationAoiNormalizeRequest, ApplicationService};
 #[cfg(test)]
 use insar_application_service::ApplicationAoiImportRequest;
+use insar_application_service::{ApplicationAoiNormalizeRequest, ApplicationService};
 use insar_gis::LazyNativeGisEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

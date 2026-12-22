@@ -94,9 +94,9 @@ mod safe_promotion_qualification_tests;
 mod scheduler;
 mod segment_planner;
 mod stream_health;
+pub mod swot_nc_preview;
 #[cfg(test)]
 mod test_suites;
-pub mod swot_nc_preview;
 #[cfg(test)]
 mod tls_certificate_tests;
 mod transfer_activity;

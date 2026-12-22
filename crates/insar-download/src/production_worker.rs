@@ -4916,12 +4916,12 @@ impl ProductionDownloadWorker {
             });
         }
         classify_asf_dataset_access_restriction(&work, &mut result.failure);
-        let mut outcome = if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled()
-        {
-            DownloadOutcome::Cancelled
-        } else {
-            result.outcome
-        };
+        let mut outcome =
+            if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled() {
+                DownloadOutcome::Cancelled
+            } else {
+                result.outcome
+            };
         let landed_sha256 = self.transfer.take_landed_sha256(&destination);
         if outcome == DownloadOutcome::Completed && is_swot_hydrology {
             let intact = matches!(

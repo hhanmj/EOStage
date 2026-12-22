@@ -16772,13 +16772,8 @@ pub fn fetch_allowlisted_preview_data_url(
             return None;
         }
         let auth = resolve_earthdata_auth_materials("PREVIEW_EDL_AUTH_UNAVAILABLE").ok()?;
-        let resp = execute_edl_manual_get(
-            app_data_dir,
-            &key,
-            &auth,
-            "PREVIEW_EDL_AUTH_REJECTED",
-        )
-        .ok()?;
+        let resp =
+            execute_edl_manual_get(app_data_dir, &key, &auth, "PREVIEW_EDL_AUTH_REJECTED").ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -31681,7 +31676,9 @@ pub fn maybe_record_geodata_download_task_on_service(
                     | "modis_ndvi" | "sentinel_5p" | "mpc_s1_rtc" => "MPC_SCIENCE",
                     "asf_cmr_science" | "opera_disp_s1" | "opera_rtc_s1" | "aria_s1_gunw"
                     | "nisar_asf_cmr" | "nisar_products" => "ASF_CMR",
-                    "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => "NASA_PODAAC_CMR",
+                    "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => {
+                        "NASA_PODAAC_CMR"
+                    }
                     "nasa_black_marble" | "black_marble" | "viirs_black_marble" => "NASA_LAADS_CMR",
                     "nasa_emit" | "emit" | "emit_l2a" | "nasa_ecostress" | "ecostress"
                     | "ecostress_l2t" => "NASA_LPDAAC_CMR",

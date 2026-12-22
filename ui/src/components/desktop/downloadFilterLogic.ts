@@ -158,7 +158,7 @@ function isNisarSubsetTaskIndicators(
 }
 
 const NON_NISAR_PLATFORM_TOKEN_RE =
-  /(?:^|[^a-z0-9])(sentinel[-_\s]?[1235]p?|s1[abc]|alos[-_\s]?[12]?|palsar|landsat|hls|modis|viirs|copernicus[-_\s]?dem|cop[-_\s]?dem|cop30|srtm|nasadem|ecostress|emit|enmap|opera|eos[-_\s]?04|resourcesat|irs[-_\s]?1a|black[-_\s]?marble|worldcover|jrc[-_\s]?gsw|whu[-_\s]?clcd|tum[-_\s]?eot20|era5|gacos|noaa)(?:[^a-z0-9]|$)/i;
+  /(?:^|[^a-z0-9])(sentinel[-_\s]?[1235]p?|s1[abc]|alos[-_\s]?[12]?|palsar|landsat|hls|modis|viirs|copernicus[-_\s]?dem|cop[-_\s]?dem|cop30|srtm|nasadem|ecostress|emit|enmap|opera|swot|eos[-_\s]?04|resourcesat|irs[-_\s]?1a|black[-_\s]?marble|worldcover|jrc[-_\s]?gsw|whu[-_\s]?clcd|tum[-_\s]?eot20|era5|gacos|noaa)(?:[^a-z0-9]|$)/i;
 
 /**
  * 判断任务是否属于 NISAR 雷达影像任务（排除 NISAR_DEM 高程任务与明确的非 NISAR 卫星平台如 S1A/S1B/Sentinel-1）。
@@ -646,6 +646,18 @@ export function taskDataTypeKey(
   const dsLower = dataset.toLowerCase();
   const dsUpper = dataset.toUpperCase();
   const nameUpper = name.toUpperCase();
+
+  // SWOT L2 Terrestrial Hydrology runs through NASA PO.DAAC / full-scene pipeline (source_provider may be asf.catalog).
+  // Classify as unified "SWOT" BEFORE the asf.catalog Sentinel-1 fallback.
+  if (
+    dsLower.includes("swot") ||
+    sourceProviderLower.includes("swot") ||
+    providerLower.includes("swot") ||
+    providerLower.includes("podaac") ||
+    nameUpper.includes("SWOT")
+  ) {
+    return "SWOT";
+  }
 
   if (
     taskType.startsWith("sentinel1") ||
@@ -1371,6 +1383,9 @@ const CANONICAL_TASK_DISPLAY_NAME_MAP: Record<string, string> = {
   get SENTINEL_5P() { return t("downloads.datasetNames.SENTINEL_5P"); },
   get NASA_ECOSTRESS() { return t("downloads.datasetNames.NASA_ECOSTRESS"); },
   get NASA_EMIT() { return t("downloads.datasetNames.NASA_EMIT"); },
+  get SWOT_L2_HYDROLOGY() { return t("downloads.datasetNames.SWOT_L2_HYDROLOGY"); },
+  get SWOT_L2_HR() { return t("downloads.datasetNames.SWOT_L2_HYDROLOGY"); },
+  get "SCIENCE.SWOT.L2-HR.HYDROLOGY.V1"() { return t("downloads.datasetNames.SWOT_L2_HYDROLOGY"); },
   get NASA_BLACK_MARBLE() { return t("downloads.datasetNames.NASA_BLACK_MARBLE"); },
   get DLR_ENMAP() { return t("downloads.datasetNames.DLR_ENMAP"); },
   get WHU_CLCD() { return t("downloads.datasetNames.WHU_CLCD"); },
@@ -1440,6 +1455,9 @@ const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
   BHOONIDHI: "ISRO Bhoonidhi",
   get NISAR_SUBSET() { return t("downloads.row.asfClip"); },
   get GACOS() { return t("downloads.row.gacosRequest"); },
+  NASA_PODAAC_CMR: "NASA PO.DAAC",
+  "nasa.podaac.earthdata": "NASA PO.DAAC / Earthdata",
+  "podaac.swot.l2-hr.hydrology.v1": "NASA PO.DAAC",
   "asf.nasa.earthdata": "NASA ASF DAAC / Earthdata",
   "microsoft.planetary-computer": "Microsoft Planetary Computer",
   "element84.earth-search": "Earth Search",
@@ -1753,6 +1771,15 @@ function summarizeFromCardSummary(
     } else if (!isBandDeliveryTask && cs.optical_has_full_product) {
       parts.push(t("downloads.row.scienceFullBands"));
     }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  if (typeKey === "SWOT") {
+    const parts: string[] = [];
+    const modeSummary = compactJoinValueList(cs.sar_modes, 3, "/");
+    if (modeSummary) parts.push(modeSummary);
+    const trackSummary = compactJoinValueList(cs.relative_orbits, 3, "/");
+    if (trackSummary) parts.push(t("downloads.row.scienceTrack", { value: trackSummary }));
     return parts.length > 0 ? parts.join(" · ") : null;
   }
 

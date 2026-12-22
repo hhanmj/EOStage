@@ -38,9 +38,7 @@ const ALLOWED_SWOT_BROWSE_HOSTS: &[&str] = &[
     "podaac-tools.jpl.nasa.gov",
 ];
 
-const VALID_SWOT_CONTINENT_CODES: &[&str] = &[
-    "AF", "AS", "AU", "EU", "GR", "NA", "SA", "SI", "AR",
-];
+const VALID_SWOT_CONTINENT_CODES: &[&str] = &["AF", "AS", "AU", "EU", "GR", "NA", "SA", "SI", "AR"];
 
 pub(crate) fn default_swot_cmr_umm_url() -> String {
     format!("{}://{SWOT_CMR_HOST}/search/granules.umm_json", "https")
@@ -124,10 +122,7 @@ impl SwotSubtypeFilter {
     pub(crate) fn is_compatible_with(self, subproduct: SwotSubproductFilter) -> bool {
         match (subproduct, self) {
             (_, Self::All) | (SwotSubproductFilter::All, _) => true,
-            (
-                SwotSubproductFilter::LakeSp,
-                Self::Obs | Self::Prior | Self::Unassigned,
-            ) => true,
+            (SwotSubproductFilter::LakeSp, Self::Obs | Self::Prior | Self::Unassigned) => true,
             (SwotSubproductFilter::RiverSp, Self::Reach | Self::Node) => true,
             (SwotSubproductFilter::Raster, Self::Res100m | Self::Res250m) => true,
             _ => false,
@@ -137,7 +132,9 @@ impl SwotSubtypeFilter {
     pub(crate) fn matches_parsed(self, subtype: Option<&str>, resolution: Option<&str>) -> bool {
         match self {
             Self::All => true,
-            Self::Obs => subtype.is_some_and(|s| s.eq_ignore_ascii_case("Obs")) || subtype.is_none(),
+            Self::Obs => {
+                subtype.is_some_and(|s| s.eq_ignore_ascii_case("Obs")) || subtype.is_none()
+            }
             Self::Prior => {
                 subtype.is_some_and(|s| s.eq_ignore_ascii_case("Prior")) || subtype.is_none()
             }
@@ -193,7 +190,13 @@ fn parse_iso_date_ymd(raw: &str, label: &str) -> Result<String, String> {
     Ok(ymd.to_owned())
 }
 
-fn parse_positive_bounded_u32(raw: &str, min_v: u32, max_v: u32, err_code: &str, label: &str) -> Result<u32, String> {
+fn parse_positive_bounded_u32(
+    raw: &str,
+    min_v: u32,
+    max_v: u32,
+    err_code: &str,
+    label: &str,
+) -> Result<u32, String> {
     let val = raw.trim().parse::<u32>().map_err(|_| {
         format!("{err_code}: {label} '{raw}' 不是有效整数（允许范围 {min_v}..={max_v}）")
     })?;
@@ -252,41 +255,85 @@ pub(crate) fn validate_swot_l2_request_stateless(
     let mut kw_download = false;
 
     if let Some(gp) = req.gee_params.as_ref().and_then(Value::as_object) {
-        if let Some(sp) = gp.get("subproduct").or_else(|| gp.get("product_type")).and_then(Value::as_str) {
+        if let Some(sp) = gp
+            .get("subproduct")
+            .or_else(|| gp.get("product_type"))
+            .and_then(Value::as_str)
+        {
             let trimmed = sp.trim();
-            if trimmed.eq_ignore_ascii_case("RASTER_100M") || trimmed.eq_ignore_ascii_case("Raster 100m") {
+            if trimmed.eq_ignore_ascii_case("RASTER_100M")
+                || trimmed.eq_ignore_ascii_case("Raster 100m")
+            {
                 subproduct = SwotSubproductFilter::Raster;
                 subtype = SwotSubtypeFilter::Res100m;
-            } else if trimmed.eq_ignore_ascii_case("RASTER_250M") || trimmed.eq_ignore_ascii_case("Raster 250m") {
+            } else if trimmed.eq_ignore_ascii_case("RASTER_250M")
+                || trimmed.eq_ignore_ascii_case("Raster 250m")
+            {
                 subproduct = SwotSubproductFilter::Raster;
                 subtype = SwotSubtypeFilter::Res250m;
             } else if !trimmed.is_empty() {
                 subproduct = SwotSubproductFilter::parse(trimmed)?;
             }
         }
-        if let Some(st) = gp.get("subtype").or_else(|| gp.get("resolution")).and_then(Value::as_str) {
+        if let Some(st) = gp
+            .get("subtype")
+            .or_else(|| gp.get("resolution"))
+            .and_then(Value::as_str)
+        {
             if !st.trim().is_empty() {
                 subtype = SwotSubtypeFilter::parse(st)?;
             }
         }
         if let Some(c_val) = gp.get("cycle") {
             if let Some(n) = c_val.as_u64() {
-                cycle = Some(parse_positive_bounded_u32(&n.to_string(), 1, 999, "SWOT_L2_INVALID_CYCLE", "Cycle")?);
+                cycle = Some(parse_positive_bounded_u32(
+                    &n.to_string(),
+                    1,
+                    999,
+                    "SWOT_L2_INVALID_CYCLE",
+                    "Cycle",
+                )?);
             } else if let Some(s) = c_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                cycle = Some(parse_positive_bounded_u32(s, 1, 999, "SWOT_L2_INVALID_CYCLE", "Cycle")?);
+                cycle = Some(parse_positive_bounded_u32(
+                    s,
+                    1,
+                    999,
+                    "SWOT_L2_INVALID_CYCLE",
+                    "Cycle",
+                )?);
             }
         }
         if let Some(p_val) = gp.get("pass") {
             if let Some(n) = p_val.as_u64() {
-                pass = Some(parse_positive_bounded_u32(&n.to_string(), 1, 584, "SWOT_L2_INVALID_PASS", "Pass")?);
+                pass = Some(parse_positive_bounded_u32(
+                    &n.to_string(),
+                    1,
+                    584,
+                    "SWOT_L2_INVALID_PASS",
+                    "Pass",
+                )?);
             } else if let Some(s) = p_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                pass = Some(parse_positive_bounded_u32(s, 1, 584, "SWOT_L2_INVALID_PASS", "Pass")?);
+                pass = Some(parse_positive_bounded_u32(
+                    s,
+                    1,
+                    584,
+                    "SWOT_L2_INVALID_PASS",
+                    "Pass",
+                )?);
             }
         }
-        if let Some(cc) = gp.get("continent_code").or_else(|| gp.get("continent")).and_then(Value::as_str) {
+        if let Some(cc) = gp
+            .get("continent_code")
+            .or_else(|| gp.get("continent"))
+            .and_then(Value::as_str)
+        {
             continent_code = parse_continent_code(cc)?;
         }
-        if let Some(tid) = gp.get("target_item_id").or_else(|| gp.get("item_id")).and_then(Value::as_str) {
+        if let Some(tid) = gp
+            .get("target_item_id")
+            .or_else(|| gp.get("item_id"))
+            .and_then(Value::as_str)
+        {
             let clean = tid.trim();
             if !clean.is_empty() {
                 target_item_id = Some(clean.to_owned());
@@ -311,7 +358,10 @@ pub(crate) fn validate_swot_l2_request_stateless(
                 if !right.is_empty() {
                     end_date = Some(parse_iso_date_ymd(right, "结束日期")?);
                 }
-            } else if let Some(rest) = seg.strip_prefix("subproduct:").or_else(|| seg.strip_prefix("SUBPRODUCT:")) {
+            } else if let Some(rest) = seg
+                .strip_prefix("subproduct:")
+                .or_else(|| seg.strip_prefix("SUBPRODUCT:"))
+            {
                 let r = rest.trim();
                 if r.eq_ignore_ascii_case("RASTER_100M") {
                     subproduct = SwotSubproductFilter::Raster;
@@ -329,9 +379,18 @@ pub(crate) fn validate_swot_l2_request_stateless(
                 .or_else(|| seg.strip_prefix("resolution:"))
             {
                 subtype = SwotSubtypeFilter::parse(rest)?;
-            } else if let Some(rest) = seg.strip_prefix("cycle:").or_else(|| seg.strip_prefix("CYCLE:")) {
+            } else if let Some(rest) = seg
+                .strip_prefix("cycle:")
+                .or_else(|| seg.strip_prefix("CYCLE:"))
+            {
                 if !rest.trim().is_empty() {
-                    cycle = Some(parse_positive_bounded_u32(rest, 1, 999, "SWOT_L2_INVALID_CYCLE", "Cycle")?);
+                    cycle = Some(parse_positive_bounded_u32(
+                        rest,
+                        1,
+                        999,
+                        "SWOT_L2_INVALID_CYCLE",
+                        "Cycle",
+                    )?);
                 }
             } else if let Some(rest) = seg
                 .strip_prefix("pass:")
@@ -339,14 +398,23 @@ pub(crate) fn validate_swot_l2_request_stateless(
                 .or_else(|| seg.strip_prefix("track:"))
             {
                 if !rest.trim().is_empty() {
-                    pass = Some(parse_positive_bounded_u32(rest, 1, 584, "SWOT_L2_INVALID_PASS", "Pass")?);
+                    pass = Some(parse_positive_bounded_u32(
+                        rest,
+                        1,
+                        584,
+                        "SWOT_L2_INVALID_PASS",
+                        "Pass",
+                    )?);
                 }
             } else if let Some(rest) = seg
                 .strip_prefix("continent:")
                 .or_else(|| seg.strip_prefix("CONTINENT:"))
             {
                 continent_code = parse_continent_code(rest)?;
-            } else if let Some(rest) = seg.strip_prefix("item:").or_else(|| seg.strip_prefix("ITEM:")) {
+            } else if let Some(rest) = seg
+                .strip_prefix("item:")
+                .or_else(|| seg.strip_prefix("ITEM:"))
+            {
                 let clean = rest.trim();
                 if !clean.is_empty() {
                     target_item_id = Some(clean.to_owned());
@@ -366,7 +434,9 @@ pub(crate) fn validate_swot_l2_request_stateless(
             } else if let Ok(st) = SwotSubtypeFilter::parse(seg) {
                 subtype = st;
             } else {
-                return Err(format!("SWOT_L2_INVALID_FILTER_TOKEN: 无法识别的筛选参数 '{seg}'"));
+                return Err(format!(
+                    "SWOT_L2_INVALID_FILTER_TOKEN: 无法识别的筛选参数 '{seg}'"
+                ));
             }
         }
     }
@@ -390,9 +460,7 @@ pub(crate) fn validate_swot_l2_request_stateless(
         }
     }
 
-    let is_download = kw_download
-        || tool_name_eq(req, "download")
-        || tool_name_eq(req, "full");
+    let is_download = kw_download || tool_name_eq(req, "download") || tool_name_eq(req, "full");
 
     if !(is_download && target_item_id.is_some()) {
         validate_required_bbox(req.bbox, SWOT_L2_DATASET_KEY)?;
@@ -443,7 +511,9 @@ fn validate_swot_l2_request_pre_side_effect(
         .map(|s| {
             resolve_geodata_output_dir_checked(
                 Some(s),
-                app_data_dir.join("geodata_downloads").join(SWOT_L2_DATASET_KEY),
+                app_data_dir
+                    .join("geodata_downloads")
+                    .join(SWOT_L2_DATASET_KEY),
                 "SWOT_L2_HYDROLOGY",
             )
         })
@@ -453,7 +523,9 @@ fn validate_swot_l2_request_pre_side_effect(
             Some(dir) => dir,
             None => resolve_geodata_output_dir_checked(
                 None,
-                app_data_dir.join("geodata_downloads").join(SWOT_L2_DATASET_KEY),
+                app_data_dir
+                    .join("geodata_downloads")
+                    .join(SWOT_L2_DATASET_KEY),
                 "SWOT_L2_HYDROLOGY",
             )?,
         })
@@ -674,7 +746,11 @@ fn umm_attr_u32(umm: &Value, names: &[&str]) -> Option<u32> {
     umm_attr_string(umm, names)?.parse::<u32>().ok()
 }
 
-fn extract_archive_size_bytes(umm: &Value, target_file_name: &str, single_asset: bool) -> Option<u64> {
+fn extract_archive_size_bytes(
+    umm: &Value,
+    target_file_name: &str,
+    single_asset: bool,
+) -> Option<u64> {
     let arr = umm
         .pointer("/DataGranule/ArchiveAndDistributionInformation")
         .and_then(Value::as_array)?;
@@ -786,7 +862,10 @@ fn extract_swot_umm_items(
     let start_dt = umm
         .pointer("/TemporalExtent/RangeDateTime/BeginningDateTime")
         .and_then(Value::as_str)
-        .or_else(|| umm.pointer("/TemporalExtent/SingleDateTime").and_then(Value::as_str))
+        .or_else(|| {
+            umm.pointer("/TemporalExtent/SingleDateTime")
+                .and_then(Value::as_str)
+        })
         .unwrap_or("")
         .trim()
         .to_owned();
@@ -806,11 +885,7 @@ fn extract_swot_umm_items(
             let Some(raw_url) = lnk.get("URL").and_then(Value::as_str).map(str::trim) else {
                 continue;
             };
-            let url_type = lnk
-                .get("Type")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let url_type = lnk.get("Type").and_then(Value::as_str).unwrap_or("").trim();
             let url_subtype = lnk
                 .get("Subtype")
                 .and_then(Value::as_str)
@@ -1416,7 +1491,10 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
     filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
     let empty_reason_zh = if items.is_empty() {
-        Some("当前研究区、时间窗与子产品/轨道筛选条件下未检索到匹配的 SWOT L2 陆地水文产品".to_owned())
+        Some(
+            "当前研究区、时间窗与子产品/轨道筛选条件下未检索到匹配的 SWOT L2 陆地水文产品"
+                .to_owned(),
+        )
     } else {
         None
     };
@@ -1441,4 +1519,237 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
         "empty_reason_en": empty_reason_en,
         "items": items,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn sample_req(val: Value) -> OpenGeodataQueryRequest {
+        serde_json::from_value(val).expect("valid OpenGeodataQueryRequest fixture")
+    }
+
+    #[test]
+    fn swot_stateless_validation_parses_filters_and_rejects_invalid_bounds() {
+        let ok_req = sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "bbox": [115.0, 29.0, 116.5, 30.2],
+            "start_date": "2024-03-01",
+            "end_date": "2024-03-31",
+            "gee_params": {
+                "subproduct": "LakeSP",
+                "subtype": "Obs",
+                "cycle": 12,
+                "pass": 245,
+                "continent_code": "AS"
+            }
+        }));
+        let parsed = validate_swot_l2_request_stateless(&ok_req).expect("should validate");
+        assert_eq!(parsed.subproduct, SwotSubproductFilter::LakeSp);
+        assert_eq!(parsed.subtype, SwotSubtypeFilter::LakeObs);
+        assert_eq!(parsed.cycle, Some(12));
+        assert_eq!(parsed.pass, Some(245));
+        assert_eq!(parsed.continent_code.as_deref(), Some("AS"));
+
+        // Invalid pass (> 584) must fail before any network I/O
+        let bad_pass = sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "bbox": [115.0, 29.0, 116.5, 30.2],
+            "start_date": "2024-03-01",
+            "end_date": "2024-03-31",
+            "gee_params": { "pass": 999 }
+        }));
+        assert!(validate_swot_l2_request_stateless(&bad_pass).is_err());
+
+        // Invalid continent code must fail
+        let bad_cont = sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "bbox": [115.0, 29.0, 116.5, 30.2],
+            "start_date": "2024-03-01",
+            "end_date": "2024-03-31",
+            "gee_params": { "continent_code": "ZZ" }
+        }));
+        assert!(validate_swot_l2_request_stateless(&bad_cont).is_err());
+    }
+
+    #[test]
+    fn swot_cmr_page_url_uses_version_d_short_names_and_bbox_never_raw_polygon() {
+        let req = sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "bbox": [115.0, 29.0, 116.5, 30.2],
+            "start_date": "2024-03-01",
+            "end_date": "2024-03-31",
+            "aoi_geojson": {
+                "type": "Polygon",
+                "coordinates": [[[115.0, 29.0], [116.5, 29.0], [116.5, 30.2], [115.0, 29.0]]]
+            },
+            "gee_params": { "subproduct": "ALL" }
+        }));
+        let parsed = validate_swot_l2_request_stateless(&req).expect("valid");
+        let url = build_swot_cmr_page_url(&default_swot_cmr_umm_url(), &parsed, 1).expect("url");
+        assert!(url.contains("provider=POCLOUD"));
+        assert!(url.contains("SWOT_L2_HR_LakeSP_D"));
+        assert!(url.contains("SWOT_L2_HR_RiverSP_D"));
+        assert!(url.contains("SWOT_L2_HR_Raster_D"));
+        assert!(url.contains("bounding_box=115"));
+        assert!(
+            !url.contains("polygon="),
+            "CMR query must use bounding_box, never raw polygon="
+        );
+    }
+
+    #[test]
+    fn swot_asset_filename_parser_and_primary_science_filter() {
+        assert!(is_primary_swot_science_filename(
+            "SWOT_L2_HR_LakeSP_Obs_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip",
+            "SWOT_L2_HR_LakeSP_D"
+        ));
+        assert!(is_primary_swot_science_filename(
+            "SWOT_L2_HR_Raster_100m_UTM50R_N_x_x_x_012_245_088F_20240315T041200_20240315T041221_PID0_01.nc",
+            "SWOT_L2_HR_Raster_D"
+        ));
+        assert!(!is_primary_swot_science_filename(
+            "SWOT_L2_HR_Raster_100m_UTM50R_N_x_x_x_012_245_088F_20240315T041200_20240315T041221_PID0_01.nc.dmrpp",
+            "SWOT_L2_HR_Raster_D"
+        ));
+
+        let meta = parse_swot_asset_metadata(
+            "SWOT_L2_HR_RiverSP_Reach_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip",
+            "SWOT_L2_HR_RiverSP_D",
+        );
+        assert_eq!(meta.subproduct, "RiverSP");
+        assert_eq!(meta.subtype.as_deref(), Some("Reach"));
+        assert_eq!(meta.cycle, Some(12));
+        assert_eq!(meta.pass, Some(245));
+        assert_eq!(meta.continent_code.as_deref(), Some("AS"));
+    }
+
+    #[test]
+    fn swot_loopback_search_filters_exact_local_polygon_and_rejects_dmrpp() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}/granules.umm_json");
+        let inside_url = format!(
+            "http://{addr}/SWOT_L2_HR_LakeSP_Obs_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip"
+        );
+        let outside_url = format!(
+            "http://{addr}/SWOT_L2_HR_LakeSP_Obs_012_246_AS_20240315T051200_20240315T051800_PID0_01.zip"
+        );
+        let dmrpp_url = format!(
+            "http://{addr}/SWOT_L2_HR_LakeSP_Obs_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip.dmrpp"
+        );
+
+        let body = json!({
+            "hits": 2,
+            "items": [
+                {
+                    "meta": {
+                        "concept-id": "G1-POCLOUD",
+                        "collection-concept-id": "C3267335197-POCLOUD"
+                    },
+                    "umm": {
+                        "GranuleUR": "SWOT_L2_HR_LakeSP_012_245_AS_20240315T041200_20240315T041800_PID0_01",
+                        "CollectionReference": { "ShortName": "SWOT_L2_HR_LakeSP_D" },
+                        "TemporalExtent": {
+                            "RangeDateTime": {
+                                "BeginningDateTime": "2024-03-15T04:12:00Z",
+                                "EndingDateTime": "2024-03-15T04:18:00Z"
+                            }
+                        },
+                        "SpatialExtent": {
+                            "HorizontalSpatialDomain": {
+                                "Geometry": {
+                                    "BoundingRectangles": [{
+                                        "WestBoundingCoordinate": 115.05,
+                                        "SouthBoundingCoordinate": 29.05,
+                                        "EastBoundingCoordinate": 115.20,
+                                        "NorthBoundingCoordinate": 29.20
+                                    }]
+                                }
+                            }
+                        },
+                        "RelatedUrls": [
+                            { "Type": "GET DATA", "URL": inside_url },
+                            { "Type": "GET DATA", "URL": dmrpp_url }
+                        ]
+                    }
+                },
+                {
+                    "meta": {
+                        "concept-id": "G2-POCLOUD",
+                        "collection-concept-id": "C3267335197-POCLOUD"
+                    },
+                    "umm": {
+                        "GranuleUR": "SWOT_L2_HR_LakeSP_012_246_AS_20240315T051200_20240315T051800_PID0_01",
+                        "CollectionReference": { "ShortName": "SWOT_L2_HR_LakeSP_D" },
+                        "TemporalExtent": {
+                            "RangeDateTime": {
+                                "BeginningDateTime": "2024-03-15T05:12:00Z",
+                                "EndingDateTime": "2024-03-15T05:18:00Z"
+                            }
+                        },
+                        "SpatialExtent": {
+                            "HorizontalSpatialDomain": {
+                                "Geometry": {
+                                    "BoundingRectangles": [{
+                                        "WestBoundingCoordinate": 115.80,
+                                        "SouthBoundingCoordinate": 29.80,
+                                        "EastBoundingCoordinate": 115.95,
+                                        "NorthBoundingCoordinate": 29.95
+                                    }]
+                                }
+                            }
+                        },
+                        "RelatedUrls": [
+                            { "Type": "GET DATA", "URL": outside_url }
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCMR-Hits: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        // Triangle AOI covering bottom-left corner [115.0, 29.0]..[115.4, 29.0]..[115.0, 29.4]
+        // Inside granule [115.05..115.20, 29.05..29.20] intersects; top-right granule [115.80..115.95, 29.80..29.95] is inside bbox but outside polygon!
+        let req = sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "bbox": [115.0, 29.0, 116.0, 30.0],
+            "start_date": "2024-03-01",
+            "end_date": "2024-03-31",
+            "aoi_geojson": {
+                "type": "Polygon",
+                "coordinates": [[[115.0, 29.0], [115.5, 29.0], [115.0, 29.5], [115.0, 29.0]]]
+            },
+            "gee_params": { "subproduct": "LakeSP", "subtype": "Obs" }
+        }));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let result = execute_swot_l2_query_with_hooks(tmp.path(), &req, &base_url, true, None)
+            .expect("loopback search should succeed");
+        server.join().expect("server thread");
+
+        let items = result["items"].as_array().expect("items array");
+        assert_eq!(
+            items.len(),
+            1,
+            "only polygon-intersecting Obs zip should remain"
+        );
+        assert_eq!(items[0]["pass"].as_u64(), Some(245));
+        assert_eq!(items[0]["subproduct"].as_str(), Some("LakeSP"));
+    }
 }
