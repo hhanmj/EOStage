@@ -53,14 +53,17 @@ impl CredentialProvider for FixtureCredentials {
 
 struct TempDirectory(PathBuf);
 
+static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl TempDirectory {
     fn new() -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time after Unix epoch")
             .as_nanos();
+        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "insar-cdse-loopback-transfer-{}-{nonce}",
+            "insar-cdse-loopback-transfer-{}-{nonce}-{seq}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create isolated fixture directory");
@@ -971,4 +974,243 @@ fn cdse_auth_rejections_and_redirects_do_not_escape_the_fixture_boundary() {
         "redirect target must receive no request"
     );
     assert!(!redirect_destination.exists());
+}
+
+#[test]
+fn cdse_transfer_429_retry_after_backoff_is_bounded_and_cancellable() {
+    let temp = TempDirectory::new();
+    let destination = temp.0.join("rate-limited.SAFE.zip");
+    let server = ScriptedServer::new(vec![response(
+        "429 Too Many Requests",
+        &[("Retry-After", "30"), ("Content-Length", "0")],
+        b"",
+    )]);
+    let mut asset = resolve_cdse_archive(ARCHIVE_BYTES.len() as u64, ARCHIVE_MD5);
+    retarget_to_loopback(&mut asset, &server);
+    let request = request_for(&asset, &destination, ARCHIVE_BYTES.len() as u64);
+    let transfer = transfer(3);
+    let mut session = transfer.resolved_session();
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancelled);
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+    let started = std::time::Instant::now();
+    let result = transfer.download_resolved(
+        &request,
+        &asset,
+        AuthRefreshPolicyId::CdseOAuthBearerV1,
+        &mut session,
+        &|| cancelled.load(Ordering::Acquire),
+        &|| false,
+        &mut |_| {},
+    );
+    let elapsed = started.elapsed();
+    canceller.join().expect("join canceller");
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "429 Retry-After wait must be promptly cancellable; elapsed={elapsed:?}"
+    );
+    assert!(matches!(
+        result,
+        ResolvedTransferResult::Finished(ref outcome)
+            if outcome.outcome == DownloadOutcome::Interrupted
+    ));
+    assert!(!destination.exists());
+    assert_eq!(server.finish().len(), 1);
+}
+
+#[test]
+fn cdse_transfer_mid_stream_disconnect_and_timeout_preserve_part_without_promoting() {
+    let temp = TempDirectory::new();
+
+    // (1) Mid-stream disconnect: server advertises 6 bytes, writes only 3, then drops socket.
+    let disconnect_dest = temp.0.join("mid-disconnect.SAFE.zip");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind disconnect loopback");
+    let addr = listener.local_addr().expect("disconnect addr");
+    let disconnect_server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept disconnect");
+        let _ = read_bounded_request(&mut stream);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: \"part-v1\"\r\nConnection: close\r\n\r\nabc",
+        );
+        let _ = stream.flush();
+        // Drop stream immediately without sending remaining 3 bytes.
+    });
+    let mut disconnect_asset = resolve_cdse_archive(ARCHIVE_BYTES.len() as u64, ARCHIVE_MD5);
+    let disconnect_url = format!("http://{addr}/odata/v1/Products({PRODUCT_ID})/$value");
+    disconnect_asset
+        .retarget_for_loopback_fixture(&disconnect_url)
+        .expect("retarget disconnect asset");
+    let disconnect_request = request_for(
+        &disconnect_asset,
+        &disconnect_dest,
+        ARCHIVE_BYTES.len() as u64,
+    );
+    let single_attempt = transfer(1);
+    let mut session = single_attempt.resolved_session();
+    let disconnect_result = single_attempt.download_resolved(
+        &disconnect_request,
+        &disconnect_asset,
+        AuthRefreshPolicyId::CdseOAuthBearerV1,
+        &mut session,
+        &|| false,
+        &|| false,
+        &mut |_| {},
+    );
+    disconnect_server.join().expect("join disconnect server");
+    assert!(matches!(
+        disconnect_result,
+        ResolvedTransferResult::Finished(ref outcome)
+            if outcome.outcome == DownloadOutcome::Failed
+    ));
+    assert!(
+        !disconnect_dest.exists(),
+        "truncated mid-stream disconnect must never promote final destination"
+    );
+    assert_eq!(
+        fs::read(part_path(&disconnect_dest)).expect("preserved .part after disconnect"),
+        b"abc"
+    );
+
+    // (2) Timeout mid-stream: server writes 2 bytes then stalls past read timeout.
+    let timeout_dest = temp.0.join("mid-timeout.SAFE.zip");
+    let timeout_listener = TcpListener::bind("127.0.0.1:0").expect("bind timeout loopback");
+    let timeout_addr = timeout_listener.local_addr().expect("timeout addr");
+    let release_stall = Arc::new(AtomicBool::new(false));
+    let release_probe = Arc::clone(&release_stall);
+    let timeout_server = thread::spawn(move || {
+        let (mut stream, _) = timeout_listener.accept().expect("accept timeout");
+        let _ = read_bounded_request(&mut stream);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: \"slow-v1\"\r\nConnection: close\r\n\r\nab",
+        );
+        let _ = stream.flush();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !release_probe.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let mut timeout_asset = resolve_cdse_archive(ARCHIVE_BYTES.len() as u64, ARCHIVE_MD5);
+    let timeout_url = format!("http://{timeout_addr}/odata/v1/Products({PRODUCT_ID})/$value");
+    timeout_asset
+        .retarget_for_loopback_fixture(&timeout_url)
+        .expect("retarget timeout asset");
+    let timeout_request = request_for(&timeout_asset, &timeout_dest, ARCHIVE_BYTES.len() as u64);
+    let fast_timeout_transfer = HttpTransfer::new(TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_millis(150),
+        chunk_size: 2,
+        max_accepted_polls: 1,
+        accepted_poll_timeout: Duration::from_millis(150),
+    })
+    .expect("fast timeout transfer");
+    let mut timeout_session = fast_timeout_transfer.resolved_session();
+    let timeout_result = fast_timeout_transfer.download_resolved(
+        &timeout_request,
+        &timeout_asset,
+        AuthRefreshPolicyId::CdseOAuthBearerV1,
+        &mut timeout_session,
+        &|| false,
+        &|| false,
+        &mut |_| {},
+    );
+    release_stall.store(true, Ordering::Release);
+    timeout_server.join().expect("join timeout server");
+    assert!(matches!(
+        timeout_result,
+        ResolvedTransferResult::Finished(ref outcome)
+            if outcome.outcome == DownloadOutcome::Failed
+    ));
+    assert!(
+        !timeout_dest.exists(),
+        "timed-out transfer must never promote incomplete file"
+    );
+    assert_eq!(
+        fs::read(part_path(&timeout_dest)).expect("preserved .part after timeout"),
+        b"ab"
+    );
+}
+
+#[test]
+fn cdse_transfer_resume_validator_mismatch_refuses_unsafe_resume() {
+    let temp = TempDirectory::new();
+    let destination = temp.0.join("validator-mismatch.SAFE.zip");
+    let server = ScriptedServer::new(vec![
+        response(
+            "200 OK",
+            &[("Content-Length", "6"), ("ETag", "\"fixture-v1\"")],
+            ARCHIVE_BYTES,
+        ),
+        response(
+            "206 Partial Content",
+            &[
+                ("Content-Length", "4"),
+                ("Content-Range", "bytes 2-5/6"),
+                ("ETag", "\"fixture-v2-mismatched\""),
+            ],
+            b"WXYZ",
+        ),
+    ]);
+    let mut asset = resolve_cdse_archive(ARCHIVE_BYTES.len() as u64, ARCHIVE_MD5);
+    retarget_to_loopback(&mut asset, &server);
+    let request = request_for(&asset, &destination, ARCHIVE_BYTES.len() as u64);
+    let transfer = transfer(2);
+    let mut session = transfer.resolved_session();
+
+    let cancelled = AtomicBool::new(false);
+    let interrupted = transfer.download_resolved(
+        &request,
+        &asset,
+        AuthRefreshPolicyId::CdseOAuthBearerV1,
+        &mut session,
+        &|| cancelled.load(Ordering::Acquire),
+        &|| false,
+        &mut |update| {
+            if let TransferUpdate::Progress(value) = update {
+                if value.bytes_completed >= 2 {
+                    cancelled.store(true, Ordering::Release);
+                }
+            }
+        },
+    );
+    assert!(matches!(
+        interrupted,
+        ResolvedTransferResult::Finished(ref outcome)
+            if outcome.outcome == DownloadOutcome::Interrupted
+    ));
+    assert_eq!(
+        fs::read(part_path(&destination)).expect("v1 partial"),
+        b"ab"
+    );
+
+    // Resume receives a 206 with mismatched ETag: must refuse unsafe resume and never promote.
+    let mismatch_result = transfer.download_resolved(
+        &request,
+        &asset,
+        AuthRefreshPolicyId::CdseOAuthBearerV1,
+        &mut session,
+        &|| false,
+        &|| false,
+        &mut |_| {},
+    );
+    assert!(matches!(
+        mismatch_result,
+        ResolvedTransferResult::Finished(ref outcome)
+            if outcome.outcome == DownloadOutcome::Failed
+    ));
+    assert!(
+        !destination.exists(),
+        "resume with mismatched ETag must never promote a final file"
+    );
+    assert_eq!(
+        fs::read(part_path(&destination))
+            .expect("stale partial must not be appended with mismatched bytes"),
+        b"ab"
+    );
+    assert_eq!(server.finish().len(), 2);
 }

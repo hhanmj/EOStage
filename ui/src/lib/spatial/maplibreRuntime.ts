@@ -23,14 +23,65 @@ export async function loadMapLibreRuntime(): Promise<MapLibreRuntime> {
   return maplibre as MapLibreRuntime;
 }
 
+function loadImageElement(
+  src: string,
+  image: HTMLImageElement,
+  setCrossOrigin: boolean,
+): Promise<HTMLImageElement> {
+  if (setCrossOrigin) image.crossOrigin = "anonymous";
+  return new Promise((resolve, reject) => {
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("Map overlay image failed to load"));
+    image.src = src;
+  });
+}
+
 export async function loadMapLibreImage(
   url: string,
   image: HTMLImageElement = new Image(),
 ): Promise<HTMLImageElement> {
-  if (/^https?:\/\//i.test(url)) image.crossOrigin = "anonymous";
-  return new Promise((resolve, reject) => {
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error("Map overlay image failed to load"));
-    image.src = url;
-  });
+  const isHttp = /^https?:\/\//i.test(url);
+  try {
+    return await loadImageElement(url, image, isHttp);
+  } catch (initialError) {
+    if (
+      !isHttp
+      || typeof fetch !== "function"
+      || typeof URL?.createObjectURL !== "function"
+      || typeof Image !== "function"
+    ) {
+      throw initialError;
+    }
+    // Bypass poisoned non-CORS <img> HTTP cache entries in WKWebView/WebView2.
+    const resp = await fetch(url, { mode: "cors", cache: "reload" });
+    if (!resp.ok) {
+      throw new Error(`Map overlay image fetch failed (${resp.status})`);
+    }
+    const blob = await resp.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const fallbackImage = new Image();
+    return new Promise<HTMLImageElement>((resolve, reject) => {
+      const revoke = () => {
+        try {
+          URL.revokeObjectURL?.(objectUrl);
+        } catch {
+          // Ignore revoke errors in constrained environments.
+        }
+      };
+      fallbackImage.onload = () => {
+        revoke();
+        resolve(fallbackImage);
+      };
+      fallbackImage.onerror = () => {
+        revoke();
+        reject(new Error("Map overlay image failed to decode"));
+      };
+      try {
+        fallbackImage.src = objectUrl;
+      } catch (err) {
+        revoke();
+        reject(err);
+      }
+    });
+  }
 }

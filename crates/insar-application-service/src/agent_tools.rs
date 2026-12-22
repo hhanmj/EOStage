@@ -24,11 +24,19 @@ use crate::{
 fn code_class(code: &str) -> ErrorClass {
     if code.contains("CREDENTIAL")
         || code.contains("UNAUTHORIZED")
+        || code.contains("FORBIDDEN")
         || code.contains("AUTH")
         || code.contains("SESSION")
     {
         ErrorClass::Authentication
-    } else if code.contains("NETWORK") || code.contains("TRANSPORT") || code.contains("TIMEOUT") {
+    } else if code.contains("NETWORK")
+        || code.contains("TRANSPORT")
+        || code.contains("TIMEOUT")
+        || code.contains("RATE_LIMITED")
+        || code.contains("HTTP_SERVER")
+        || code.contains("SERVER_ERROR")
+        || code == "CDSE_ODATA_HTTP_FAILURE"
+    {
         ErrorClass::Transient
     } else if code.contains("INVALID") || code.contains("NOT_FOUND") {
         ErrorClass::InvalidParameters
@@ -39,7 +47,29 @@ fn code_class(code: &str) -> ErrorClass {
     }
 }
 fn service_error(error: ApplicationServiceError) -> ErrorClass {
-    code_class(error.code())
+    match &error {
+        ApplicationServiceError::UsgsM2m(err) if err.code_str() == "USGS_M2M_REMOTE_ERROR" => {
+            if err.is_transient_upstream() {
+                ErrorClass::Transient
+            } else if err.is_non_retryable_client_error() {
+                ErrorClass::InvalidParameters
+            } else {
+                code_class(err.code_str())
+            }
+        }
+        ApplicationServiceError::Provider(err) if err.code == "USGS_M2M_REMOTE_ERROR" => {
+            match err
+                .debug_context
+                .get("http_status")
+                .and_then(parse_u64_value)
+            {
+                Some(500..=599) => ErrorClass::Transient,
+                Some(400 | 404) => ErrorClass::InvalidParameters,
+                _ => code_class(error.code()),
+            }
+        }
+        _ => code_class(error.code()),
+    }
 }
 fn typed_error(error: TypedError) -> ErrorClass {
     code_class(&error.code)
@@ -2227,5 +2257,122 @@ mod tests {
             "rows must be stripped: {capped2}"
         );
         assert_eq!(capped2["rows_omitted_for_budget"], true, "{capped2}");
+    }
+
+    #[test]
+    fn code_class_routes_cdse_and_usgs_transient_and_forbidden_codes() {
+        for transient_code in [
+            "CDSE_ODATA_HTTP_FAILURE",
+            "CDSE_ODATA_HTTP_RATE_LIMITED",
+            "CDSE_ODATA_HTTP_SERVER",
+            "USGS_M2M_RATE_LIMITED",
+        ] {
+            assert_eq!(
+                code_class(transient_code),
+                ErrorClass::Transient,
+                "{transient_code} must classify as Transient"
+            );
+        }
+        assert_ne!(
+            code_class("USGS_M2M_REMOTE_ERROR"),
+            ErrorClass::Transient,
+            "context-free USGS_M2M_REMOTE_ERROR must not classify as Transient"
+        );
+        assert_eq!(
+            code_class("USGS_M2M_REMOTE_ERROR"),
+            ErrorClass::Business,
+            "context-free USGS_M2M_REMOTE_ERROR falls back to Business"
+        );
+        assert_eq!(
+            code_class("CDSE_ODATA_HTTP_FORBIDDEN"),
+            ErrorClass::Authentication,
+            "CDSE_ODATA_HTTP_FORBIDDEN must classify as Authentication"
+        );
+        assert_eq!(
+            code_class("CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED"),
+            ErrorClass::Authentication,
+            "CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED must classify as Authentication"
+        );
+    }
+
+    #[test]
+    fn service_error_classifies_usgs_m2m_remote_error_by_http_status_and_provider_passthrough() {
+        use insar_core::ContractError;
+        use insar_provider::usgs_m2m::{UsgsM2mEndpointClass, UsgsM2mError, UsgsM2mErrorCode};
+
+        for status in [500_u16, 502, 503, 504] {
+            let usgs_err = UsgsM2mError::new(
+                UsgsM2mErrorCode::RemoteError,
+                UsgsM2mEndpointClass::SceneSearch,
+            )
+            .with_http_status(status);
+            assert_eq!(
+                service_error(ApplicationServiceError::UsgsM2m(usgs_err)),
+                ErrorClass::Transient,
+                "UsgsM2m HTTP {status} must classify as Transient"
+            );
+
+            let provider_err = ContractError::new(
+                "USGS_M2M_REMOTE_ERROR",
+                "fixture",
+                Map::from_iter([("http_status".to_owned(), json!(status))]),
+            )
+            .expect("safe fixture error");
+            assert_eq!(
+                service_error(ApplicationServiceError::Provider(provider_err)),
+                ErrorClass::Transient,
+                "Provider USGS_M2M_REMOTE_ERROR HTTP {status} must classify as Transient"
+            );
+        }
+
+        for status in [400_u16, 404] {
+            let usgs_err = UsgsM2mError::new(
+                UsgsM2mErrorCode::RemoteError,
+                UsgsM2mEndpointClass::SceneSearch,
+            )
+            .with_http_status(status);
+            let usgs_class = service_error(ApplicationServiceError::UsgsM2m(usgs_err));
+            assert_ne!(
+                usgs_class,
+                ErrorClass::Transient,
+                "UsgsM2m HTTP {status} must never classify as Transient"
+            );
+            assert_eq!(usgs_class, ErrorClass::InvalidParameters);
+
+            let provider_err = ContractError::new(
+                "USGS_M2M_REMOTE_ERROR",
+                "fixture",
+                Map::from_iter([("http_status".to_owned(), json!(status))]),
+            )
+            .expect("safe fixture error");
+            let provider_class = service_error(ApplicationServiceError::Provider(provider_err));
+            assert_ne!(
+                provider_class,
+                ErrorClass::Transient,
+                "Provider USGS_M2M_REMOTE_ERROR HTTP {status} must never classify as Transient"
+            );
+            assert_eq!(provider_class, ErrorClass::InvalidParameters);
+        }
+
+        let provider_no_status = ContractError::new("USGS_M2M_REMOTE_ERROR", "fixture", Map::new())
+            .expect("safe fixture error");
+        assert_eq!(
+            service_error(ApplicationServiceError::Provider(provider_no_status)),
+            ErrorClass::Business
+        );
+
+        for (code, expected) in [
+            ("CDSE_ODATA_HTTP_FAILURE", ErrorClass::Transient),
+            ("USGS_M2M_RATE_LIMITED", ErrorClass::Transient),
+            ("USGS_M2M_AUTH_EXPIRED", ErrorClass::Authentication),
+            ("CDSE_STAC_QUERY_INVALID", ErrorClass::InvalidParameters),
+            ("CDSE_STAC_COLLECTION_UNSUPPORTED", ErrorClass::Unsupported),
+        ] {
+            let err = ApplicationServiceError::Provider(
+                ContractError::new(code, "fixture", Map::new()).expect("safe fixture error"),
+            );
+            assert_eq!(err.code(), code);
+            assert_eq!(service_error(err), expected);
+        }
     }
 }

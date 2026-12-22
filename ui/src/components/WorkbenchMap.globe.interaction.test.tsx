@@ -37,7 +37,12 @@ import { WorkbenchGlobeMap, GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./Wor
 import { GLOBE_MAP_BEARING_SNAP_DEG, GLOBE_ZOOM_CONFIG } from "../lib/spatial/globeCamera";
 import { MAP_RESIZE_SETTLE_EVENT } from "../lib/deferredMapResize";
 import type { SceneRow } from "../lib/bridge";
-import { sceneProductKey } from "../lib/sarProduct";
+import type { SarProduct } from "../lib/generated/v3-contracts";
+import { projectSarProductToScene, sceneProductKey } from "../lib/sarProduct";
+import { useWorkbenchMapPreview } from "../hooks/useWorkbenchMapPreview";
+import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../test-utils/workbenchDesktopBridge";
+import { TopCenterToastHost, clearAllTopToastsForTest } from "./ui/TopCenterToast";
 
 const aoi = { type: "Polygon", coordinates: [[[110, 30], [111, 30], [111, 31], [110, 31], [110, 30]]] };
 const bbox = { west: 110, south: 30, east: 111, north: 31 };
@@ -853,41 +858,9 @@ test("3D globe footprints use data-driven colors matching 2D ascending, descendi
   const selectedOutline = globe.layers.get("globe-selected-fill-outline");
   const selectedHalo = globe.layers.get("globe-selected-halo");
   assert.deepEqual(sceneFill.paint["fill-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
-  const baseFillOpacityExpr = [
-    "case",
-    ["boolean", ["get", "selected"], false],
-    0,
-    ["boolean", ["get", "isGeneral"], false],
-    ["case", ["boolean", ["get", "hovered"], false], 0.14, 0.08],
-    0,
-  ];
-  assert.deepEqual(sceneFill.paint["fill-opacity"], baseFillOpacityExpr);
-  const evalExpr = (expr: unknown, props: Record<string, unknown>): unknown => {
-    if (!Array.isArray(expr)) return expr;
-    const [op, ...args] = expr;
-    if (op === "get") return props[String(args[0])];
-    if (op === "boolean") return typeof evalExpr(args[0], props) === "boolean" ? evalExpr(args[0], props) : evalExpr(args[1], props);
-    if (op === "case") {
-      for (let i = 0; i < args.length - 1; i += 2) {
-        if (evalExpr(args[i], props)) return evalExpr(args[i + 1], props);
-      }
-      return evalExpr(args[args.length - 1], props);
-    }
-    return expr;
-  };
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: true, hovered: false }), 0);
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: true, hovered: true }), 0);
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: false, hovered: false }), 0.08);
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: false, hovered: true }), 0.14);
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: false, selected: false, hovered: false }), 0);
-  assert.equal(evalExpr(selectedFill.paint["fill-opacity"], { isGeneral: true, selected: true }), 0.14);
-  assert.equal(evalExpr(selectedFill.paint["fill-opacity"], { isGeneral: false, selected: true }), 0);
-  assert.deepEqual(selectedFill.paint["fill-opacity"], [
-    "case",
-    ["boolean", ["get", "isGeneral"], false],
-    0.14,
-    0,
-  ]);
+  // All footprints (SAR, optical, and general/cyan datasets like Sentinel-5P/WorldCover) render as 0-fill pure wireframes.
+  assert.equal(sceneFill.paint["fill-opacity"], 0);
+  assert.equal(selectedFill.paint["fill-opacity"], 0);
   assert.deepEqual(sceneOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
   assert.deepEqual(selectedOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
   assert.equal(selectedOutline.paint["line-width"], 4.8);
@@ -1193,10 +1166,8 @@ test("3D footprint opacity slider restores and hides fill, outline and halos at 
     });
     await waitFor(() => {
       const scale = opacity;
-      const fillOpacity = globe.state.paints.get("globe-scene-fill:fill-opacity") as any[];
-      assert.ok(Array.isArray(fillOpacity), "scene fill opacity must track the slider");
-      assert.deepEqual(fillOpacity[2], 0, "selected branch stays 0");
-      assert.deepEqual(fillOpacity[4][2], 0.14 * scale, "fill general hovered branch must scale");
+      const fillOpacity = globe.state.paints.get("globe-scene-fill:fill-opacity");
+      assert.equal(fillOpacity, 0, "all search footprints stay 0-fill wireframes at every opacity step");
       const outlineOpacity = globe.state.paints.get("globe-scene-fill-outline:line-opacity") as any[];
       assert.ok(Array.isArray(outlineOpacity), "scene outline opacity must track the slider");
       assert.deepEqual(outlineOpacity[5], 0.82 * scale, "outline default branch must scale");
@@ -2772,4 +2743,504 @@ test("WorkbenchMap intersects stackScenesFor with rendered scenes so hidden memb
   });
   assert.equal(view.queryByRole("dialog"), null, "hidden scene A must not cause stack picker to open");
   assert.deepEqual(selectedIds, [sceneB.scene_id], "visible scene B must be selected directly");
+});
+
+test("3D globe static image preview survives concurrent hover/selection syncs and mounts cleanly", async () => {
+  resetMapLayerStoreForTest();
+  const globe = fakeRuntime();
+  let resolveImg!: (img: HTMLImageElement) => void;
+  const deferredImageLoader = () => new Promise<HTMLImageElement>((resolve) => {
+    resolveImg = resolve;
+  });
+  const previewBbox = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" };
+  const view = render(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[{
+        identity: "worldcover-2021",
+        sceneId: "ESA_WorldCover_2021",
+        url: "data:image/png;base64,iVBORw0KGgo=",
+        bbox: previewBbox,
+        tileLayer: null,
+      }]}
+      sceneList={[{
+        scene_id: "ESA_WorldCover_2021",
+        product_key: "ESA_WorldCover_2021",
+        dataset: "landcover.esa_worldcover",
+        platform: "ESA WorldCover",
+        product_type: "MAP",
+        beam_mode: "",
+        polarization: "",
+        acquisition_datetime: "2021-01-01T00:00:00Z",
+        orbit_direction: "",
+        footprint_bbox: previewBbox,
+      }]}
+    />,
+  );
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  await waitFor(() => assert.equal(typeof resolveImg, "function", "image loader must be invoked"));
+
+  // Trigger a concurrent store/layer sync (updating opacity while the preview image
+  // is still in-flight). The in-flight load must survive and mount with the latest opacity.
+  await act(async () => {
+    setLayerOpacity("manual", "preview:worldcover-2021", 0.85);
+  });
+
+  // Resolve the in-flight image load; it must NOT be silently dropped by an unrelated sync.
+  await act(async () => {
+    resolveImg({ width: 64, height: 64 } as HTMLImageElement);
+  });
+  await waitFor(() => {
+    const previewLayerId = Array.from(globe.layers.keys()).find((id) => id.startsWith("globe-image-preview:worldcover-2021"));
+    assert.ok(previewLayerId, "3D globe image preview layer must mount after in-flight sync");
+    const mountedOpacity = globe.state.paints.get(`${previewLayerId}:raster-opacity`)
+      ?? globe.layers.get(previewLayerId)?.paint?.["raster-opacity"];
+    assert.equal(mountedOpacity, 0.85);
+  });
+});
+
+test("3D globe raster tile preview clamps polar bounds into valid Web Mercator range", async () => {
+  resetMapLayerStoreForTest();
+  const globe = fakeRuntime();
+  const view = render(
+    <Harness
+      globe={globe}
+      pinnedPreviews={[{
+        identity: "worldcover-tile",
+        sceneId: "ESA_WorldCover_Tile",
+        url: null,
+        bbox: { west: -180, south: -90, east: 180, north: 90, crs: "EPSG:4326" },
+        tileLayer: {
+          identity: "worldcover-tile",
+          urlTemplate: "https://tiles.example.test/{z}/{x}/{y}.png",
+          attribution: "ESA",
+        },
+      }]}
+    />,
+  );
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => {
+    const tileSourceId = Array.from(globe.sources.keys()).find((id) => id.startsWith("globe-image-preview:worldcover-tile"));
+    assert.ok(tileSourceId, "3D globe raster tile preview source must mount");
+    const spec = globe.sources.get(tileSourceId)!;
+    assert.deepEqual(spec.bounds, [-180, -85.051129, 180, 85.051129]);
+  });
+});
+
+test("3D globe rapid preview add -> remove -> re-add invalidates superseded in-flight loads without reviving stale callbacks", async () => {
+  resetMapLayerStoreForTest();
+  const globe = fakeRuntime();
+  const pendingResolvers: Array<{ url: string; resolve: (img: HTMLImageElement) => void }> = [];
+  const deferredImageLoader = (url: string) => new Promise<HTMLImageElement>((resolve) => {
+    pendingResolvers.push({ url, resolve });
+  });
+
+  const previewBbox = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" };
+  const preview = {
+    identity: "rapid-quicklook",
+    sceneId: "RAPID_SCENE_1",
+    url: "data:image/png;base64,RAPID_PAYLOAD_A",
+    bbox: previewBbox,
+    tileLayer: null,
+  };
+
+  const view = render(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[preview]}
+    />,
+  );
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  await waitFor(() => assert.equal(pendingResolvers.length, 1, "initial preview load must start"));
+
+  // Rapidly remove the preview while load #1 is still in flight.
+  view.rerender(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[]}
+    />,
+  );
+
+  // Immediately re-add the same preview (same sourceId), triggering load #2 with a fresh token.
+  view.rerender(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[preview]}
+    />,
+  );
+  await waitFor(() => assert.equal(pendingResolvers.length, 2, "re-added preview must issue a fresh image load"));
+
+  // Resolve stale load #1 first: it must be ignored and must not mount stale image data.
+  const staleImg = { width: 1, height: 1, alt: "stale" } as unknown as HTMLImageElement;
+  await act(async () => {
+    pendingResolvers[0]!.resolve(staleImg);
+  });
+  assert.equal(
+    Array.from(globe.sources.keys()).some((id) => id.startsWith("globe-image-preview:rapid-quicklook")),
+    false,
+    "superseded in-flight callback must not mount stale image",
+  );
+
+  // Resolve fresh load #2: it must mount cleanly with the new image.
+  const freshImg = { width: 256, height: 256, alt: "fresh" } as unknown as HTMLImageElement;
+  await act(async () => {
+    pendingResolvers[1]!.resolve(freshImg);
+  });
+  const mountedSourceId = await waitFor(() => {
+    const id = Array.from(globe.sources.keys()).find((key) => key.startsWith("globe-image-preview:rapid-quicklook"));
+    assert.ok(id, "fresh re-added preview load must mount");
+    return id;
+  });
+  assert.equal((globe.sources.get(mountedSourceId) as any).image, freshImg);
+
+  // Remove the mounted preview and verify cleanup, then add + remove a third preview in-flight.
+  const transientPreview = {
+    identity: "transient-quicklook",
+    sceneId: "TRANSIENT_SCENE_2",
+    url: "data:image/png;base64,TRANSIENT_PAYLOAD_B",
+    bbox: previewBbox,
+    tileLayer: null,
+  };
+  view.rerender(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[transientPreview]}
+    />,
+  );
+  await waitFor(() => assert.equal(globe.sources.has(mountedSourceId), false, "removed preview source must be pruned"));
+  await waitFor(() => assert.equal(pendingResolvers.length, 3, "transient preview load must start"));
+
+  view.rerender(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[]}
+    />,
+  );
+  await act(async () => {
+    pendingResolvers[2]!.resolve({ width: 128, height: 128 } as HTMLImageElement);
+  });
+  assert.equal(
+    Array.from(globe.sources.keys()).some((id) => id.startsWith("globe-image-preview:transient-quicklook")),
+    false,
+    "removed in-flight preview callback must not revive source after pruning",
+  );
+});
+
+test("onImageOverlayError notifies only for current rejecting overlays and WorkbenchMap forwards pinned preview errors", async () => {
+  resetMapLayerStoreForTest();
+  const globe = fakeRuntime();
+  const pendingRejects: Array<{ url: string; reject: (err: Error) => void }> = [];
+  const failingLoader = (url: string) => new Promise<HTMLImageElement>((_resolve, reject) => {
+    pendingRejects.push({ url, reject });
+  });
+
+  const directErrors: string[] = [];
+  const previewBbox: Bbox = { west: 102, south: 21, east: 103, north: 22, crs: "EPSG:4326" };
+  const baseLayers = {
+    aoi: { type: "FeatureCollection" as const, features: [] },
+    scenes: { type: "FeatureCollection" as const, features: [] },
+    selectedScenes: { type: "FeatureCollection" as const, features: [] },
+    images: [{ id: "preview:N21E099", bbox: previewBbox, url: "https://worldcover.example.test/N21E099.png" }],
+    externalVectors: [],
+  };
+
+  // 1) Direct WorkbenchGlobeMap: current rejection calls onImageOverlayError(img.id)
+  const directView = render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchGlobeMap
+        projection="mercator"
+        basemapKey="cartoLight"
+        tiandituToken=""
+        fitBbox={previewBbox}
+        layers={baseLayers}
+        onImageOverlayError={(id) => directErrors.push(id)}
+        loadRuntime={async () => globe.runtime}
+        loadImage={failingLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.equal(pendingRejects.length, 1, "first overlay load must start"));
+  await act(async () => {
+    pendingRejects[0]!.reject(new Error("CORS blocked"));
+  });
+  await waitFor(() => assert.deepEqual(directErrors, ["preview:N21E099"]));
+
+  // 2) Superseded / removed overlay rejection must NOT invoke onImageOverlayError
+  directView.rerender(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchGlobeMap
+        projection="mercator"
+        basemapKey="cartoLight"
+        tiandituToken=""
+        fitBbox={previewBbox}
+        layers={{
+          ...baseLayers,
+          images: [{ id: "preview:N21E099", bbox: previewBbox, url: "https://worldcover.example.test/N21E099-v2.png" }],
+        }}
+        onImageOverlayError={(id) => directErrors.push(id)}
+        loadRuntime={async () => globe.runtime}
+        loadImage={failingLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.equal(pendingRejects.length, 2, "second overlay load must start"));
+
+  // Remove the overlay before load #2 settles
+  directView.rerender(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchGlobeMap
+        projection="mercator"
+        basemapKey="cartoLight"
+        tiandituToken=""
+        fitBbox={previewBbox}
+        layers={{ ...baseLayers, images: [] }}
+        onImageOverlayError={(id) => directErrors.push(id)}
+        loadRuntime={async () => globe.runtime}
+        loadImage={failingLoader}
+      />
+    </div>,
+  );
+  await act(async () => {
+    pendingRejects[1]!.reject(new Error("stale rejection"));
+  });
+  assert.deepEqual(directErrors, ["preview:N21E099"], "removed overlay rejection must not invoke onImageOverlayError");
+  directView.unmount();
+
+  // 3) End-to-end WorkbenchMap forwarding: pinned preview error triggers onPinnedPreviewError(entry.sceneId)
+  const mapGlobe = fakeRuntime();
+  const pinnedErrors: string[] = [];
+  const mapRejects: Array<(err: Error) => void> = [];
+  render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchMap
+        bbox={previewBbox}
+        aoiBbox={previewBbox}
+        aoiGeometry={aoi as any}
+        scenes={[]}
+        pinnedPreviews={[{
+          identity: "ESA_WorldCover_N21E099",
+          sceneId: "N21E099",
+          productKey: "ESA_WorldCover_N21E099",
+          url: "https://nocors.example.test/N21E099.png",
+          bbox: previewBbox,
+          tileLayer: null,
+        }]}
+        onPinnedPreviewError={(sceneId) => pinnedErrors.push(sceneId)}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => mapGlobe.runtime}
+        globeImageLoader={() => new Promise<HTMLImageElement>((_resolve, reject) => {
+          mapRejects.push(reject);
+        })}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.equal(mapRejects.length, 1, "WorkbenchMap pinned preview load must start"));
+  await act(async () => {
+    mapRejects[0]!(new Error("non-CORS host"));
+  });
+  await waitFor(() => assert.deepEqual(pinnedErrors, ["N21E099"]));
+});
+
+test("consecutive image overlay rejections across hover resync while getPreviewAsset fallback is pending keep preview pinned and render fallback data URL", async () => {
+  resetMapLayerStoreForTest();
+  clearAllTopToastsForTest();
+  const remoteThumbUrl = "https://bhoonidhi.nrsc.gov.in/stac/PRODUCTJPGS/NISAR/SSAR/test.jpg";
+  const fallbackDataUrl = "data:image/jpeg;base64,FALLBACK_OK";
+  const previewBbox: Bbox = { west: 80, south: 31, east: 83, north: 34, crs: "EPSG:4326" };
+  const raceScene = projectSarProductToScene({
+    product_key: "PROVIDER::isro.nrsc.bhoonidhi::COLLECTION::NISAR_SSAR_RSLC::ITEM::NISAR_RACE_TEST",
+    provider_product_key: "PROVIDER::isro.nrsc.bhoonidhi::COLLECTION::NISAR_SSAR_RSLC::ITEM::NISAR_RACE_TEST",
+    provider_product_id: "NISAR_RACE_TEST",
+    product_id: "NISAR_RACE_TEST",
+    scene_id: "NISAR_RACE_SCENE_1",
+    provider: "isro.nrsc.bhoonidhi",
+    dataset: "sar.nisar.s.ssar.rslc.v1",
+    footprint_bbox: previewBbox,
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[80, 31], [83, 31], [83, 34], [80, 34], [80, 31]]],
+    },
+    assets: [{
+      role: "thumbnail",
+      url: remoteThumbUrl,
+      file_name: "test.jpg",
+      media_type: "image/jpeg",
+      size_bytes: null,
+    }],
+    native_metadata: { logical_dataset: "sar.nisar.s.ssar.rslc.v1" },
+  } as SarProduct);
+
+  let previewAssetCalls = 0;
+  let resolvePreviewAsset!: (value: unknown) => void;
+  const baseBridge = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...baseBridge,
+    application: {
+      ...baseBridge.application,
+      previewAsset: async () => {
+        previewAssetCalls += 1;
+        return new Promise((resolve) => {
+          resolvePreviewAsset = resolve;
+        }) as any;
+      },
+    },
+  });
+
+  const globe = fakeRuntime();
+  globe.state.unprojectOverride = () => ({ lng: 81.5, lat: 32.5 });
+  const remoteRejects: Array<(err: Error) => void> = [];
+  const loadedFallbackUrls: string[] = [];
+  const fallbackImg = { width: 128, height: 128, src: fallbackDataUrl } as unknown as HTMLImageElement;
+
+  const raceImageLoader = (url: string) => {
+    if (url === remoteThumbUrl) {
+      return new Promise<HTMLImageElement>((_resolve, reject) => {
+        remoteRejects.push(reject);
+      });
+    }
+    loadedFallbackUrls.push(url);
+    return Promise.resolve(fallbackImg);
+  };
+
+  function FallbackRaceHarness() {
+    const preview = useWorkbenchMapPreview({
+      scenes: [raceScene],
+      batchId: "batch-fallback-race-1",
+      explicitToggleMode: true,
+    });
+    return (
+      <div style={{ width: 900, height: 600 }}>
+        <TopCenterToastHost />
+        <button
+          type="button"
+          data-testid="pin-race-scene"
+          onClick={() => preview.togglePinPreviewScene(raceScene)}
+        >
+          pin
+        </button>
+        <output data-testid="race-pinned-size">{preview.pinnedPreviewIds.size}</output>
+        <output data-testid="race-pinned-url">{preview.pinnedPreviews[0]?.url ?? ""}</output>
+        <WorkbenchMap
+          bbox={previewBbox}
+          aoiBbox={previewBbox}
+          aoiGeometry={raceScene.footprint_geojson as any}
+          scenes={[raceScene]}
+          hoveredSceneId={preview.mappedHoveredSceneId}
+          onSceneHover={(id) => preview.setHoveredSceneId(id)}
+          pinnedPreviews={preview.pinnedPreviews}
+          onPinnedPreviewError={preview.handlePinnedPreviewError}
+          layerKey="cartoLight"
+          tiandituToken=""
+          drawMode="rect"
+          drawActive={false}
+          onLayerChange={() => {}}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          globeRuntimeLoader={async () => globe.runtime}
+          globeImageLoader={raceImageLoader}
+        />
+      </div>
+    );
+  }
+
+  try {
+    const view = render(<FallbackRaceHarness />);
+    await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+
+    // Pin the scene so WorkbenchGlobeMap starts loading the direct HTTPS URL.
+    fireEvent.click(view.getByTestId("pin-race-scene"));
+    assert.equal(view.getByTestId("race-pinned-size").textContent, "1");
+    assert.equal(view.getByTestId("race-pinned-url").textContent, remoteThumbUrl);
+    await waitFor(() => assert.equal(remoteRejects.length, 1, "initial overlay load must start"));
+
+    // 1) First rejection clears failed overlay request in WorkbenchGlobeMap and kicks off deferred getPreviewAsset.
+    await act(async () => {
+      remoteRejects[0]!(new Error("CORS blocked attempt 1"));
+    });
+    await waitFor(() => assert.equal(previewAssetCalls, 1, "first rejection must start getPreviewAsset fallback"));
+    assert.equal(view.getByTestId("race-pinned-size").textContent, "1");
+    assert.equal(view.queryByTestId("top-center-toast"), null);
+
+    // 2) Hovering the scene triggers a layer resync in WorkbenchGlobeMap while getPreviewAsset is still pending,
+    //    retrying the same failed remote URL.
+    globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+      if (opts?.layers?.includes("globe-scene-fill")) {
+        return [{ properties: { sceneId: sceneProductKey(raceScene) } }];
+      }
+      return [];
+    };
+    act(() => {
+      globe.emit("mousemove", { point: { x: 200, y: 180 }, lngLat: { lng: 81.5, lat: 32.5 } });
+    });
+    await waitFor(() => assert.equal(remoteRejects.length, 2, "hover resync must retry the failed overlay URL"));
+
+    // 3) Second consecutive rejection while getPreviewAsset is still pending must NOT unpin or toast.
+    await act(async () => {
+      remoteRejects[1]!(new Error("CORS blocked attempt 2"));
+    });
+    assert.equal(previewAssetCalls, 1, "duplicate rejection while fallback is in flight must not start a second fallback");
+    assert.equal(view.getByTestId("race-pinned-size").textContent, "1", "scene must stay pinned while fallback is pending");
+    assert.equal(view.queryByTestId("top-center-toast"), null, "no failure toast while fallback is pending");
+
+    // 4) Once deferred getPreviewAsset resolves with a data: URL, the preview stays pinned and renders with it.
+    await act(async () => {
+      resolvePreviewAsset({
+        ok: true,
+        preview: {
+          product_key: raceScene.product_key,
+          descriptor: {
+            render_profile_id: "test",
+            credential_requirement: "none",
+            resolution_tier: "browse",
+          },
+          source_asset_role: "thumbnail",
+          source_asset_key: "thumbnail",
+          media_type: "image/jpeg",
+          data_url: fallbackDataUrl,
+          byte_length: 11,
+        },
+      });
+    });
+    await waitFor(() => assert.equal(view.getByTestId("race-pinned-url").textContent, fallbackDataUrl));
+    assert.equal(view.getByTestId("race-pinned-size").textContent, "1");
+    assert.equal(view.queryByTestId("top-center-toast"), null);
+    await waitFor(() => {
+      assert.ok(loadedFallbackUrls.includes(fallbackDataUrl), "WorkbenchGlobeMap must load the fallback data: URL");
+      const mountedSource = [...globe.sources.entries()].find(([id]) => id.startsWith("globe-image-preview:"))?.[1];
+      assert.ok(mountedSource, "fallback preview image source must mount");
+      assert.equal((mountedSource as any).image, fallbackImg);
+    });
+  } finally {
+    cleanup();
+    clearAllTopToastsForTest();
+    clearTestDesktopShellBridge();
+  }
 });
