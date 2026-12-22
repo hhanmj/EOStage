@@ -302,3 +302,46 @@ fn agent_session_artifact_hydration_command_and_contract_boundary() {
     assert!(session.contains("delete_session_artifacts_dir"));
     assert!(session.contains("remove_unreferenced_artifacts"));
 }
+
+#[test]
+fn agent_cloud_audit_session_scope_cleanup_and_script_gate_boundary() {
+    let geodata = include_str!("../src/geodata_tools.rs");
+    let commands = include_str!("../src/commands.rs");
+    let agent = include_str!("../src/agent.rs");
+    let gee_mod = include_str!("../src/gee_cloud_suite/mod.rs");
+    let session = include_str!("../../crates/insar-agent/src/session.rs");
+
+    // P1-1 / card-driven executions bind session scope + originating seq.
+    assert!(geodata.contains("GEE_SCRIPT_SUBMISSION_FORBIDDEN"));
+    assert!(geodata.contains("pub session_id: Option<String>"));
+    assert!(geodata.contains("pub origin_event_seq: Option<u64>"));
+    assert!(geodata.contains("dispatch_gee_geodata_query_scoped("));
+    assert!(commands.contains("host.register_session_artifact_event("));
+    assert!(commands.contains("origin_event_seq"));
+    assert!(session.contains("pub fn register_session_artifact_event("));
+    assert!(session.contains("\"action\": \"artifact_registered\""));
+
+    // P0-2 session artifact isolation + delete/truncate cache cleanup.
+    assert!(geodata.contains("crate::gee_cloud_suite::is_safe_artifact_segment(sid)"));
+    assert!(gee_mod.contains("dispatch_gee_geodata_query_scoped("));
+    assert!(gee_mod.contains("fn store_artifact_for_scope("));
+    assert!(gee_mod.contains("pub fn clear_session_artifact_cache("));
+    assert!(commands.contains("crate::gee_cloud_suite::clear_session_artifact_cache(&session_id);"));
+    assert!(agent.contains("dispatch_gee_geodata_query_scoped("));
+    assert!(agent.contains("host_session_id.as_deref(),"));
+    let loader_start = gee_mod
+        .find("pub fn load_session_gee_artifact(")
+        .expect("session loader exists");
+    let loader_end = gee_mod[loader_start..]
+        .find("pub fn clear_session_artifact_cache(")
+        .expect("cache clear follows session loader");
+    let loader = &gee_mod[loader_start..loader_start + loader_end];
+    assert!(
+        !loader.contains("gee_artifacts"),
+        "session artifact loader must never fall back to the global gee_artifacts store"
+    );
+    assert!(
+        !loader.contains("ARTIFACT_CACHE"),
+        "session artifact loader must not resolve deleted/truncated artifacts from the cache"
+    );
+}

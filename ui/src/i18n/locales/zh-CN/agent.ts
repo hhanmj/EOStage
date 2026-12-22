@@ -347,7 +347,7 @@ export const agent = {
     geeCheckAvailability: "GEE 可用景数与分块预检",
     geeCloudAnalyze: "GEE 云端实时分析",
     geeChunkedDownload: "GEE 分块拼接下载",
-    geeScriptInspect: "GEE 自定义脚本安全预检",
+    geeScriptInspect: "GEE 云端分析方案安全预检",
     geeQuotaStatus: "GEE 账户额度与算力状态",
     gisToolchainsStatus: "检测本地 GIS 工具链",
     gisLocalProcess: "本地栅格与矢量空间处理",

@@ -1825,6 +1825,12 @@ pub fn store_session_gee_artifact(
     Ok(id)
 }
 
+/// Reads an artifact strictly from `sessions/{session_id}/artifacts/{artifact_id}.json`.
+///
+/// There is deliberately no fallback to the global `gee_artifacts/` store or the
+/// global `ARTIFACT_CACHE[artifact_id]` bucket: it would break per-session isolation
+/// (cross-session reads) and keep returning artifacts after session delete / turn
+/// truncation cleaned only the session directory.
 pub fn load_session_gee_artifact(
     app_data_dir: &Path,
     session_id: &str,
@@ -1858,36 +1864,42 @@ pub fn load_session_gee_artifact(
             }
         }
     }
-
-    // Backward-safe fallback to legacy global gee_artifacts/<id>.json
-    if let Some(legacy_dir) = ensure_safe_artifact_subdir(app_data_dir, "gee_artifacts", false)? {
-        let legacy_path = legacy_dir.join(format!("{artifact_id}.json"));
-        match fs::symlink_metadata(&legacy_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err("GEE_ARTIFACT_UNSAFE_PATH".to_owned());
-                }
-                let raw = fs::read_to_string(&legacy_path)
-                    .map_err(|e| format!("GEE_ARTIFACT_READ_ERR: {e}"))?;
-                return serde_json::from_str(&raw)
-                    .map_err(|e| format!("GEE_ARTIFACT_PARSE_ERR: {e}"));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("GEE_ARTIFACT_STAT_ERR: {err}")),
-        }
-    }
-
-    if let Ok(guard) = ARTIFACT_CACHE.lock() {
-        if let Some(rec) = guard
-            .get(&format!("{session_id}::{artifact_id}"))
-            .or_else(|| guard.get(artifact_id))
-        {
-            return Ok(rec.clone());
-        }
-    }
     Err(format!(
         "GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {artifact_id} 的分析图层"
     ))
+}
+
+/// Drops every cached session-scoped artifact entry for `session_id`.
+///
+/// Called by the desktop host after session delete / turn truncation so the
+/// in-memory cache cannot outlive the session artifacts removed on disk.
+pub fn clear_session_artifact_cache(session_id: &str) {
+    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
+        let prefix = format!("{session_id}::");
+        guard.retain(|key, _| !key.starts_with(&prefix));
+    }
+}
+
+/// Stores an artifact under the active agent session directory when `session_id`
+/// is set, otherwise in the legacy global `gee_artifacts/` store (manual flows).
+///
+/// Agent sessions never write the global copy, so cross-session fallback and
+/// session cleanup cannot leave a shared artifact behind.
+fn store_artifact_for_scope(
+    app_data_dir: &Path,
+    session_id: Option<&str>,
+    record: GeeArtifactRecord,
+) -> String {
+    if let Some(sid) = session_id {
+        let id = record.artifact_id.clone();
+        if is_safe_artifact_segment(sid) {
+            let _ = store_session_gee_artifact(app_data_dir, sid, record);
+        }
+        // Never fall back to the global store for an agent-session write: an
+        // invalid or unwritable session store must not leak artifacts across sessions.
+        return id;
+    }
+    store_gee_artifact(app_data_dir, record)
 }
 
 pub fn store_gee_artifact(app_data_dir: &Path, record: GeeArtifactRecord) -> String {
@@ -2435,6 +2447,10 @@ pub struct GeeCloudAnalyzeParams {
     pub step_count: Option<usize>,
     /// Step size in days for `time_series` (aligned with Agent tool schema)
     pub step_days: Option<u32>,
+    /// Internal only: when set, produced artifacts are stored exclusively under
+    /// `sessions/{session_id}/artifacts` instead of the global `gee_artifacts/` store.
+    #[serde(skip)]
+    pub(crate) session_scope: Option<String>,
 }
 
 fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
@@ -3371,8 +3387,9 @@ pub fn execute_gee_cloud_analyze(
                 "cloud_map_layer",
                 Some(&format!("Δ{}", spec.unit)),
             );
-            store_gee_artifact(
+            store_artifact_for_scope(
                 app_data_dir,
+                params.session_scope.as_deref(),
                 GeeArtifactRecord {
                     artifact_id: art_id.clone(),
                     title: title.clone(),
@@ -3552,8 +3569,9 @@ pub fn execute_gee_cloud_analyze(
                 "time_series_table",
                 Some(&spec.unit),
             );
-            store_gee_artifact(
+            store_artifact_for_scope(
                 app_data_dir,
+                params.session_scope.as_deref(),
                 GeeArtifactRecord {
                     artifact_id: art_id.clone(),
                     title: title.clone(),
@@ -3794,8 +3812,9 @@ pub fn execute_gee_cloud_analyze(
             "cloud_map_layer",
             Some(&unit),
         );
-        store_gee_artifact(
+        store_artifact_for_scope(
             app_data_dir,
+            params.session_scope.as_deref(),
             GeeArtifactRecord {
                 artifact_id: art_id.clone(),
                 title: label_title.clone(),
@@ -3870,6 +3889,9 @@ pub struct GeeChunkedDownloadParams {
     pub confirm_full_resolution: bool,
     #[serde(default)]
     pub use_preview_scale: bool,
+    /// Internal only: session-scoped artifact storage, see `GeeCloudAnalyzeParams`.
+    #[serde(skip)]
+    pub(crate) session_scope: Option<String>,
 }
 
 /// Google-Drive-Free Chunked Grid Download + Seamless Local Float32 GeoTIFF Stitching.
@@ -4217,8 +4239,9 @@ pub fn execute_gee_chunked_download(
             "local_geotiff",
             Some(index_opt.unwrap_or("Float32")),
         );
-        store_gee_artifact(
+        store_artifact_for_scope(
             app_data_dir,
+            params.session_scope.as_deref(),
             GeeArtifactRecord {
                 artifact_id: art_id.clone(),
                 title: format!("{} ({:.0}m GeoTIFF)", title_label, plan.effective_scale_m),
@@ -4477,6 +4500,39 @@ pub fn dispatch_gee_geodata_query(
     output_path: Option<&str>,
     gee_params: Option<&Value>,
 ) -> Result<Value, String> {
+    dispatch_gee_geodata_query_scoped(
+        app_data_dir,
+        dataset,
+        keyword,
+        bbox,
+        start_date,
+        end_date,
+        output_path,
+        gee_params,
+        None,
+    )
+}
+
+/// Session-scoped variant used by agent tool execution and card-driven
+/// `open_geodata_query` calls: produced artifacts stay under
+/// `sessions/{session_id}/artifacts` and never touch the global `gee_artifacts/` store.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gee_geodata_query_scoped(
+    app_data_dir: &Path,
+    dataset: &str,
+    keyword: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    output_path: Option<&str>,
+    gee_params: Option<&Value>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    let session_scope = match session_id {
+        Some(sid) if is_safe_artifact_segment(sid) => Some(sid),
+        Some(_) => return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned()),
+        None => None,
+    };
     let p = gee_params.cloned().unwrap_or_else(|| json!({}));
 
     match dataset {
@@ -4699,6 +4755,7 @@ pub fn dispatch_gee_geodata_query(
             if dataset == "gee_map_tiles" && parsed.operation.is_none() {
                 parsed.operation = Some("composite".to_owned());
             }
+            parsed.session_scope = session_scope.map(str::to_owned);
             execute_gee_cloud_analyze(app_data_dir, &parsed)
         }
         "gee_chunked_download" | "gee_download" => {
@@ -4719,6 +4776,7 @@ pub fn dispatch_gee_geodata_query(
             if parsed.output_path.is_none() {
                 parsed.output_path = output_path.map(str::to_owned);
             }
+            parsed.session_scope = session_scope.map(str::to_owned);
             execute_gee_chunked_download(app_data_dir, &parsed)
         }
         "gee_artifact_get" => {
@@ -4726,7 +4784,10 @@ pub fn dispatch_gee_geodata_query(
                 .as_str()
                 .or(keyword)
                 .ok_or_else(|| "GEE_ARTIFACT_ID_REQUIRED".to_owned())?;
-            let rec = load_gee_artifact(app_data_dir, art_id)?;
+            let rec = match session_scope {
+                Some(sid) => load_session_gee_artifact(app_data_dir, sid, art_id)?,
+                None => load_gee_artifact(app_data_dir, art_id)?,
+            };
             serde_json::to_value(rec).map_err(|e| format!("GEE_ARTIFACT_JSON_ERR: {e}"))
         }
         "gee_script_env_status" => Ok(get_script_env_status(app_data_dir)),
@@ -4779,11 +4840,12 @@ pub fn dispatch_gee_geodata_query(
                 if let Ok(bytes) = fs::read(png_path_str) {
                     let data_url = format!("data:image/png;base64,{}", B64_STD.encode(&bytes));
                     let art_id = new_artifact_id("script");
-                    store_gee_artifact(
+                    store_artifact_for_scope(
                         app_data_dir,
+                        session_scope,
                         GeeArtifactRecord {
                             artifact_id: art_id.clone(),
-                            title: "GEE 自定义脚本计算结果".to_owned(),
+                            title: "GEE 结果图层".to_owned(),
                             dataset_id: "CUSTOM_EE_SCRIPT".to_owned(),
                             operation: "script_execute".to_owned(),
                             bbox: eff_bbox,
@@ -5508,6 +5570,7 @@ mod tests {
                 confirm_full_resolution: false,
                 use_preview_scale: false,
                 bands: None,
+                ..Default::default()
             },
         )
         .expect("live 2x2 chunked GEE GeoTIFF download");
@@ -6225,19 +6288,10 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn session_artifact_store_read_fallback_and_path_traversal_guard() {
-        let tmp = std::env::temp_dir().join(format!(
-            "eostage_gee_session_art_test_{}_{}",
-            std::process::id(),
-            now_epoch_secs()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
-        let rec_a = GeeArtifactRecord {
-            artifact_id: "gee-art-sess-a-001".to_owned(),
-            title: "Session A NDVI".to_owned(),
+    fn sample_artifact(artifact_id: &str, title: &str) -> GeeArtifactRecord {
+        GeeArtifactRecord {
+            artifact_id: artifact_id.to_owned(),
+            title: title.to_owned(),
             dataset_id: "COPERNICUS/S2_SR_HARMONIZED".to_owned(),
             operation: "index".to_owned(),
             bbox: [116.0, 39.8, 116.5, 40.2],
@@ -6258,8 +6312,20 @@ mod tests {
             stats: json!({"mean": 0.42}),
             data_layer_record: None,
             created_at: 1_750_000_000,
-        };
+        }
+    }
 
+    #[test]
+    fn session_artifact_store_isolation_delete_truncate_cleanup_and_manual_flow() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_gee_session_art_test_{}_{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let rec_a = sample_artifact("gee-art-sess-a-001", "Session A NDVI");
         let stored_id = store_session_gee_artifact(&tmp, "sess-alpha", rec_a.clone())
             .expect("store session artifact");
         assert_eq!(stored_id, "gee-art-sess-a-001");
@@ -6282,14 +6348,78 @@ mod tests {
         // Session B cannot read Session A's artifact
         assert!(load_session_gee_artifact(&tmp, "sess-beta", "gee-art-sess-a-001").is_err());
 
-        // Backward-safe fallback to legacy gee_artifacts/<id>.json
-        let mut legacy = rec_a.clone();
-        legacy.artifact_id = "gee-art-legacy-fb".to_owned();
-        legacy.title = "Legacy Fallback".to_owned();
-        store_gee_artifact(&tmp, legacy);
-        let loaded_fb = load_session_gee_artifact(&tmp, "sess-beta", "gee-art-legacy-fb")
-            .expect("fallback load legacy artifact");
-        assert_eq!(loaded_fb.title, "Legacy Fallback");
+        // Manual (non-agent) flows keep using the global store, but an agent session
+        // loader must NEVER fall back to a global artifact id (cross-session isolation).
+        let global = sample_artifact("gee-art-global-001", "Manual Global Artifact");
+        store_gee_artifact(&tmp, global);
+        let loaded_global =
+            load_gee_artifact(&tmp, "gee-art-global-001").expect("manual global load");
+        assert_eq!(loaded_global.title, "Manual Global Artifact");
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-beta", "gee-art-global-001").is_err(),
+            "session loader must not fall back to global gee_artifacts store"
+        );
+
+        // Scoped storage writes agent artifacts only under sessions/{sid}/artifacts.
+        let scoped_id = store_artifact_for_scope(
+            &tmp,
+            Some("sess-scope"),
+            sample_artifact("gee-art-scoped-001", "Scoped Session Artifact"),
+        );
+        assert_eq!(scoped_id, "gee-art-scoped-001");
+        assert!(tmp
+            .join("sessions")
+            .join("sess-scope")
+            .join("artifacts")
+            .join("gee-art-scoped-001.json")
+            .is_file());
+        assert!(!tmp
+            .join("gee_artifacts")
+            .join("gee-art-scoped-001.json")
+            .exists());
+        assert!(
+            load_gee_artifact(&tmp, "gee-art-scoped-001").is_err(),
+            "global loader must not see agent-session artifacts"
+        );
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-other", "gee-art-scoped-001").is_err(),
+            "other sessions must not read scoped artifacts"
+        );
+        // Manual scoped=None writes only the global store.
+        let manual_id = store_artifact_for_scope(
+            &tmp,
+            None,
+            sample_artifact("gee-art-manual-001", "Manual Flow Artifact"),
+        );
+        assert_eq!(manual_id, "gee-art-manual-001");
+        assert!(tmp
+            .join("gee_artifacts")
+            .join("gee-art-manual-001.json")
+            .is_file());
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-manual", "gee-art-manual-001").is_err(),
+            "manual global artifact must not hydrate into an agent session"
+        );
+
+        // Simulate turn truncation / session delete: the host removes the session
+        // artifact file and clears the session-scoped cache entries.
+        let session_file = tmp
+            .join("sessions")
+            .join("sess-alpha")
+            .join("artifacts")
+            .join("gee-art-sess-a-001.json");
+        assert!(session_file.is_file());
+        fs::remove_file(&session_file).unwrap();
+        clear_session_artifact_cache("sess-alpha");
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-alpha", "gee-art-sess-a-001").is_err(),
+            "deleted/truncated session artifact must not resolve from disk or cache"
+        );
+        let cache_empty = ARTIFACT_CACHE
+            .lock()
+            .map(|guard| !guard.keys().any(|key| key.starts_with("sess-alpha::")))
+            .unwrap_or(false);
+        assert!(cache_empty, "session cache entries must be cleared");
 
         // Path traversal guards reject unsafe session_id and artifact_id
         for bad in ["../escape", "a/b", "a\\b", "", "sess.dot", "sess space"] {

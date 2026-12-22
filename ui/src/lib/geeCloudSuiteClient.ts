@@ -371,17 +371,14 @@ export interface GeeChunkedDownloadRequest {
   use_preview_scale?: boolean;
 }
 
-export interface GeeScriptInspectReport {
-  ok: boolean;
-  blocked_reasons: string[];
-  scientific_warnings: string[];
-  findings?: GeeScriptReviewFinding[];
-  approval_id?: string | null;
-  script_sha256: string;
-  env_ready: boolean;
-}
-
 export type GeeQueryInvoker = (request: Record<string, any>) => Promise<any>;
+
+/** Session/card scope for renderer-driven GEE executions (see OpenGeodataQueryRequest). */
+export interface GeeQueryScopeOptions {
+  sessionId?: string | null;
+  originEventSeq?: number | null;
+  originRunId?: string | null;
+}
 
 let testOverrideInvoker: GeeQueryInvoker | null = null;
 
@@ -398,9 +395,10 @@ export async function invokeGeeQuery<T = any>(
     start_date?: string;
     end_date?: string;
     output_path?: string;
-  } = {}
+  } = {},
+  scope?: GeeQueryScopeOptions
 ): Promise<T> {
-  const payload = {
+  const payload: Record<string, any> = {
     dataset,
     keyword: topLevel.keyword,
     bbox: topLevel.bbox ?? geeParams.bbox,
@@ -409,6 +407,19 @@ export async function invokeGeeQuery<T = any>(
     output_path: topLevel.output_path ?? geeParams.output_path,
     gee_params: geeParams,
   };
+  if (scope?.sessionId) {
+    payload.session_id = scope.sessionId;
+  }
+  if (
+    typeof scope?.originEventSeq === "number" &&
+    Number.isFinite(scope.originEventSeq) &&
+    scope.originEventSeq > 0
+  ) {
+    payload.origin_event_seq = Math.floor(scope.originEventSeq);
+  }
+  if (scope?.originRunId) {
+    payload.origin_run_id = scope.originRunId;
+  }
   if (testOverrideInvoker) {
     return (await testOverrideInvoker(payload)) as T;
   }
@@ -580,23 +591,36 @@ export function geeCheckAvailability(params: {
   return invokeGeeQuery<GeeAvailabilityResult>("gee_check_availability", params);
 }
 
-export function geeCloudAnalyze(params: GeeCloudAnalyzeRequest): Promise<any> {
-  return invokeGeeQuery("gee_cloud_analyze", params);
+export function geeCloudAnalyze(
+  params: GeeCloudAnalyzeRequest,
+  scope?: GeeQueryScopeOptions
+): Promise<any> {
+  return invokeGeeQuery("gee_cloud_analyze", params, {}, scope);
 }
 
-export function geeChunkedDownload(params: GeeChunkedDownloadRequest): Promise<any> {
-  return invokeGeeQuery("gee_chunked_download", params);
+export function geeChunkedDownload(
+  params: GeeChunkedDownloadRequest,
+  scope?: GeeQueryScopeOptions
+): Promise<any> {
+  return invokeGeeQuery("gee_chunked_download", params, {}, scope);
 }
 
-export function geeArtifactGet(artifactId: string): Promise<GeeArtifactRecord> {
+export async function geeArtifactGet(
+  artifactId: string,
+  sessionId?: string | null
+): Promise<GeeArtifactRecord> {
+  if (sessionId) {
+    let reader: ((sid: string, id: string) => Promise<Record<string, unknown>>) | undefined;
+    try {
+      reader = getDesktopShellBridge()?.agent?.readSessionArtifact;
+    } catch {
+      reader = undefined;
+    }
+    if (typeof reader === "function") {
+      return (await reader(sessionId, artifactId)) as unknown as GeeArtifactRecord;
+    }
+  }
   return invokeGeeQuery<GeeArtifactRecord>("gee_artifact_get", { artifact_id: artifactId });
-}
-
-export function geeScriptInspect(
-  script: string,
-  bbox?: [number, number, number, number]
-): Promise<GeeScriptInspectReport> {
-  return invokeGeeQuery<GeeScriptInspectReport>("gee_script_inspect", { script, bbox });
 }
 
 export function geeScriptPreview(
@@ -608,13 +632,19 @@ export function geeScriptPreview(
 export function geeScriptExecute(
   approvalId: string,
   script: string,
-  bbox?: [number, number, number, number]
+  bbox?: [number, number, number, number],
+  scope?: GeeQueryScopeOptions
 ): Promise<any> {
-  return invokeGeeQuery("gee_script_execute", {
-    approval_id: approvalId,
-    script,
-    bbox,
-  });
+  return invokeGeeQuery(
+    "gee_script_execute",
+    {
+      approval_id: approvalId,
+      script,
+      bbox,
+    },
+    {},
+    scope
+  );
 }
 
 // ============================================================================

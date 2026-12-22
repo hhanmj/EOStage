@@ -118,6 +118,10 @@ export interface GeeStreamCardProps {
   toolArgs?: Record<string, any>;
   summary: Record<string, any>;
   scriptPreview?: string | null;
+  sessionId?: string | null;
+  /** Originating stream event seq used for turn-truncation rollback + artifact registration. */
+  eventSeq?: number | null;
+  runId?: string | null;
   mapWorkspaceId?: MapWorkspaceId;
   onViewOnMap?: () => void;
 }
@@ -252,6 +256,9 @@ export function GeeScriptConfirmCard({
   toolArgs = {},
   summary,
   scriptPreview,
+  sessionId = null,
+  eventSeq = null,
+  runId = null,
   mapWorkspaceId = "manual",
   onViewOnMap,
 }: GeeStreamCardProps) {
@@ -335,7 +342,7 @@ export function GeeScriptConfirmCard({
       return;
     }
     let cancelled = false;
-    void geeArtifactGet(artifactId)
+    void geeArtifactGet(artifactId, sessionId)
       .then((rec) => {
         if (!cancelled && rec?.artifact_id === artifactId) {
           setArtifactRecord(rec);
@@ -347,7 +354,7 @@ export function GeeScriptConfirmCard({
     return () => {
       cancelled = true;
     };
-  }, [artifactId]);
+  }, [artifactId, sessionId]);
 
   // 1) Scientist-facing Cloud Analysis Plan & Quota Confirmation Card (de-editorized, read-only provenance drawer)
   if (toolId === "gee_script_inspect" && !scriptDoneResult) {
@@ -417,7 +424,11 @@ export function GeeScriptConfirmCard({
         const bbox = Array.isArray(toolArgs?.bbox)
           ? (toolArgs.bbox as [number, number, number, number])
           : undefined;
-        const res = await geeScriptExecute(approvalId, codeText, bbox);
+        const res = await geeScriptExecute(approvalId, codeText, bbox, {
+          sessionId,
+          originEventSeq: eventSeq,
+          originRunId: runId,
+        });
         setScriptDoneResult(res);
         if (typeof res?.artifact_id === "string") {
           setArtifactId(res.artifact_id);
@@ -740,21 +751,28 @@ export function GeeScriptConfirmCard({
       setBusy(true);
       setErrorMsg(null);
       try {
-        const res = await geeChunkedDownload({
-          asset_id: String(
-            summary?.asset_id || toolArgs?.asset_id || "COPERNICUS/S2_SR_HARMONIZED"
-          ),
-          index_name: toolArgs?.index_name,
-          bands: toolArgs?.bands,
-          reducer: toolArgs?.reducer,
-          bbox: plan?.bbox || toolArgs?.bbox,
-          start_date: toolArgs?.start_date,
-          end_date: toolArgs?.end_date,
-          max_cloud: toolArgs?.max_cloud,
-          scale_m: toolArgs?.scale_m,
-          confirm_full_resolution: fullRes,
-          use_preview_scale: !fullRes,
-        });
+        const res = await geeChunkedDownload(
+          {
+            asset_id: String(
+              summary?.asset_id || toolArgs?.asset_id || "COPERNICUS/S2_SR_HARMONIZED"
+            ),
+            index_name: toolArgs?.index_name,
+            bands: toolArgs?.bands,
+            reducer: toolArgs?.reducer,
+            bbox: plan?.bbox || toolArgs?.bbox,
+            start_date: toolArgs?.start_date,
+            end_date: toolArgs?.end_date,
+            max_cloud: toolArgs?.max_cloud,
+            scale_m: toolArgs?.scale_m,
+            confirm_full_resolution: fullRes,
+            use_preview_scale: !fullRes,
+          },
+          {
+            sessionId,
+            originEventSeq: eventSeq,
+            originRunId: runId,
+          }
+        );
         setDownloadDoneSummary(res);
         if (typeof res?.artifact_id === "string") {
           setArtifactId(res.artifact_id);
@@ -972,7 +990,9 @@ export function GeeScriptConfirmCard({
             type="button"
             data-testid="gee-push-to-map-btn"
             onClick={() => {
-              pushGeeArtifactToMap(artifact, "single", mapWorkspaceId);
+              pushGeeArtifactToMap(artifact, "single", mapWorkspaceId, {
+                createdAtEventSeq: eventSeq,
+              });
               onViewOnMap?.();
             }}
             className="h-7 px-3 rounded-sp-md border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover inline-flex items-center gap-2 cursor-pointer"
@@ -985,7 +1005,9 @@ export function GeeScriptConfirmCard({
               type="button"
               data-testid="gee-push-swipe-btn"
               onClick={() => {
-                pushGeeArtifactToMap(artifact, "swipe", mapWorkspaceId);
+                pushGeeArtifactToMap(artifact, "swipe", mapWorkspaceId, {
+                  createdAtEventSeq: eventSeq,
+                });
                 onViewOnMap?.();
               }}
               className="h-7 px-3 rounded-sp-md bg-sp-accent/12 border border-sp-accent/40 text-[13px] font-semibold text-sp-accent hover:bg-sp-accent/18 inline-flex items-center gap-2 cursor-pointer"

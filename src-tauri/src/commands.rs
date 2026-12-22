@@ -4536,7 +4536,9 @@ pub async fn agent_sessions_delete(
         app.state::<AgentHostState>()
             .host()?
             .session_delete(&session_id)
-            .map_err(agent_error)
+            .map_err(agent_error)?;
+        crate::gee_cloud_suite::clear_session_artifact_cache(&session_id);
+        Ok(())
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -4954,6 +4956,7 @@ pub async fn agent_session_truncate(
             .host()?
             .session_truncate(&session_id, before_seq, restore)
             .map_err(agent_error)?;
+        crate::gee_cloud_suite::clear_session_artifact_cache(&session_id);
         if out.aoi_restored || out.workspace_restored {
             crate::emit_host_event(
                 &app,
@@ -6886,6 +6889,14 @@ pub async fn application_open_geodata_query(
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
         let app_for_emit = app.clone();
+        let session_scope = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty())
+            .map(str::to_owned);
+        let origin_event_seq = request.origin_event_seq;
+        let origin_run_id = request.origin_run_id.clone();
         let mut result = crate::geodata_tools::execute_open_geodata_query_with_progress(
             &app_data,
             &request,
@@ -6902,6 +6913,32 @@ pub async fn application_open_geodata_query(
             &mut result,
             started.elapsed(),
         );
+        if let Some(sid) = session_scope.as_deref() {
+            if let Some(art_id) = result
+                .get("artifact_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| crate::gee_cloud_suite::is_safe_artifact_segment(id))
+            {
+                let artifact_kind = result
+                    .get("operation")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or(request.dataset.as_str());
+                if let Some(host_state) = app.try_state::<AgentHostState>() {
+                    if let Ok(host) = host_state.host() {
+                        let _ = host.register_session_artifact_event(
+                            sid,
+                            art_id,
+                            artifact_kind,
+                            origin_event_seq,
+                            origin_run_id.as_deref(),
+                        );
+                    }
+                }
+            }
+        }
         Ok(result)
     })
     .await

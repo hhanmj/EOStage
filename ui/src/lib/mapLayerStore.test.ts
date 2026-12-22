@@ -537,3 +537,97 @@ test("copyWorkspaceCloudLayersToManual performs true deep clone with zero shared
   assert.deepEqual(manualAfter?.palette, ["#d73027", "#1a9850"]);
   assert.equal(getWorkspaceCloudSnapshot("agent:sess-sync").layers.length, 0);
 });
+
+
+test("bidirectional swipe sync mirrors cloud auto-hydration into workspace.swipe and clears cloud.swipe on non-GEE pairs", () => {
+  const base = sampleDerived();
+  const previewBase = base.find((l) => l.id === "preview:s1")!;
+  const geeBase = base.find((l) => l.id === "gee:ndvi")!;
+  syncDerivedMapLayers("manual", [
+    ...base,
+    {
+      ...previewBase,
+      id: "preview:s2",
+      title: "Quicklook B",
+      source: { ...previewBase.source, imageUrl: "https://example.invalid/s2.png", sceneId: "s2" },
+    },
+    {
+      ...geeBase,
+      id: "gee:cloud-before",
+      title: "Before",
+      source: { ...geeBase.source, geeLayerId: "cloud-before" },
+    },
+    {
+      ...geeBase,
+      id: "gee:cloud-after",
+      title: "After",
+      source: { ...geeBase.source, geeLayerId: "cloud-after" },
+    },
+  ]);
+
+  // Cloud-side auto-hydrated dual swipe must be visible in workspace.swipe (layer manager).
+  setWorkspaceCloudSwipePair(
+    {
+      id: "cloud-before",
+      title: "Before",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "before",
+      bbox: [110, 30, 111, 31],
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      tileUrlTemplate: "/tiles/before/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+      createdAtEventSeq: 9,
+    },
+    {
+      id: "cloud-after",
+      title: "After",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "after",
+      bbox: [110, 30, 111, 31],
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      tileUrlTemplate: "/tiles/after/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+      createdAtEventSeq: 9,
+    },
+    [110, 30, 111, 31],
+    "manual",
+  );
+  let ws = selectWorkspaceState(getMapLayerStoreSnapshot(), "manual");
+  assert.equal(getWorkspaceCloudSnapshot("manual").swipe.enabled, true);
+  assert.equal(ws.swipe.enabled, true);
+  assert.equal(ws.swipe.leftLayerId, "gee:cloud-before");
+  assert.equal(ws.swipe.rightLayerId, "gee:cloud-after");
+
+  // HUD position/enabled edits flow back into the layer-manager swipe slots.
+  setWorkspaceCloudSwipeState(
+    { enabled: true, leftLayerId: "cloud-before", rightLayerId: "cloud-after", positionPct: 37 },
+    "manual",
+  );
+  ws = selectWorkspaceState(getMapLayerStoreSnapshot(), "manual");
+  assert.equal(ws.swipe.enabled, true);
+  assert.equal(ws.swipe.leftLayerId, "gee:cloud-before");
+  assert.equal(ws.swipe.rightLayerId, "gee:cloud-after");
+  assert.equal(ws.swipe.positionPct, 37);
+
+  // Replacing both L/R with non-GEE layers (the both-null case) must clear cloud.swipe.
+  assignSwipeSlot("manual", "left", "preview:s1");
+  assignSwipeSlot("manual", "right", "preview:s2");
+  ws = selectWorkspaceState(getMapLayerStoreSnapshot(), "manual");
+  assert.equal(ws.swipe.enabled, true);
+  assert.equal(ws.swipe.leftLayerId, "preview:s1");
+  assert.equal(ws.swipe.rightLayerId, "preview:s2");
+  const cloudSwipe = getWorkspaceCloudSnapshot("manual").swipe;
+  assert.equal(cloudSwipe.enabled, false);
+  assert.equal(cloudSwipe.leftLayerId, null);
+  assert.equal(cloudSwipe.rightLayerId, null);
+});

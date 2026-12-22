@@ -274,6 +274,129 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+const GEE_LAYER_ID_PREFIX = "gee:";
+
+function cloudIdFromMapLayerId(layerId: string | null | undefined): string | null {
+  if (!layerId || !layerId.startsWith(GEE_LAYER_ID_PREFIX)) return null;
+  const id = layerId.slice(GEE_LAYER_ID_PREFIX.length);
+  return id.length > 0 ? id : null;
+}
+
+function mapLayerIdFromCloudId(cloudId: string | null | undefined): string | null {
+  if (!cloudId) return null;
+  return cloudId.startsWith(GEE_LAYER_ID_PREFIX)
+    ? cloudId
+    : `${GEE_LAYER_ID_PREFIX}${cloudId}`;
+}
+
+function isGeeMapLayerId(layerId: string | null | undefined): boolean {
+  return Boolean(layerId && layerId.startsWith(GEE_LAYER_ID_PREFIX));
+}
+
+function sameMapSwipe(a: MapSwipeState, b: MapSwipeState): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.leftLayerId === b.leftLayerId &&
+    a.rightLayerId === b.rightLayerId &&
+    a.positionPct === b.positionPct
+  );
+}
+
+function sameCloudSwipe(a: CloudSwipeState, b: CloudSwipeState): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.leftLayerId === b.leftLayerId &&
+    a.rightLayerId === b.rightLayerId &&
+    a.positionPct === b.positionPct
+  );
+}
+
+/**
+ * Keeps `workspace.swipe` (generic map-layer panel) and `workspace.cloud.swipe`
+ * (GEE layer stack HUD / cloud renderer) as two views over one swipe state.
+ *
+ * - A change in `workspace.swipe` rewrites `cloud.swipe` from its `gee:<id>` slots;
+ *   when neither side is a GEE cloud layer `cloud.swipe.enabled` is cleared (the
+ *   both-null case that used to be skipped).
+ * - A change in `cloud.swipe` (auto-hydrated dual swipe or GeeLayerStackHud edits)
+ *   rewrites the matching `gee:<id>` slots in `workspace.swipe`, so
+ *   GisLayerManagerPanel always shows the same L/R pair.
+ */
+function synchronizeDualSwipeStates(
+  current: MapWorkspaceLayerState,
+  next: MapWorkspaceLayerState,
+): MapWorkspaceLayerState {
+  const swipeChanged = !sameMapSwipe(current.swipe, next.swipe);
+  const cloudSwipeChanged = !sameCloudSwipe(current.cloud.swipe, next.cloud.swipe);
+  if (!swipeChanged || !cloudSwipeChanged) {
+    if (swipeChanged) {
+      const leftCloudId = cloudIdFromMapLayerId(next.swipe.leftLayerId);
+      const rightCloudId = cloudIdFromMapLayerId(next.swipe.rightLayerId);
+      const nextCloudSwipe: CloudSwipeState = {
+        enabled: Boolean(
+          next.swipe.enabled && leftCloudId && rightCloudId && leftCloudId !== rightCloudId,
+        ),
+        positionPct: next.swipe.positionPct,
+        leftLayerId: leftCloudId,
+        rightLayerId: rightCloudId,
+      };
+      if (sameCloudSwipe(current.cloud.swipe, nextCloudSwipe)) {
+        return next;
+      }
+      return {
+        ...next,
+        cloud: { ...next.cloud, swipe: nextCloudSwipe },
+      };
+    }
+    if (cloudSwipeChanged) {
+      const cloudSwipe = next.cloud.swipe;
+      const leftLayerId = mapLayerIdFromCloudId(cloudSwipe.leftLayerId);
+      const rightLayerId = mapLayerIdFromCloudId(cloudSwipe.rightLayerId);
+      let nextWorkspaceSwipe: MapSwipeState;
+      if (cloudSwipe.enabled && leftLayerId && rightLayerId && leftLayerId !== rightLayerId) {
+        nextWorkspaceSwipe = {
+          enabled: true,
+          leftLayerId,
+          rightLayerId,
+          positionPct: cloudSwipe.positionPct,
+        };
+      } else if (!cloudSwipe.leftLayerId && !cloudSwipe.rightLayerId) {
+        // Cloud swipe disabled/cleared: drop only GEE slots; keep a non-GEE pair intact.
+        const keptLeft = isGeeMapLayerId(next.swipe.leftLayerId) ? null : next.swipe.leftLayerId;
+        const keptRight = isGeeMapLayerId(next.swipe.rightLayerId) ? null : next.swipe.rightLayerId;
+        nextWorkspaceSwipe = {
+          enabled: Boolean(
+            next.swipe.enabled && keptLeft && keptRight && keptLeft !== keptRight,
+          ),
+          leftLayerId: keptLeft,
+          rightLayerId: keptRight,
+          positionPct: cloudSwipe.positionPct,
+        };
+      } else {
+        nextWorkspaceSwipe = {
+          enabled: Boolean(
+            cloudSwipe.enabled && leftLayerId && rightLayerId && leftLayerId !== rightLayerId,
+          ),
+          leftLayerId,
+          rightLayerId,
+          positionPct: cloudSwipe.positionPct,
+        };
+      }
+      if (sameMapSwipe(current.swipe, nextWorkspaceSwipe)) {
+        return next;
+      }
+      return {
+        ...next,
+        swipe: nextWorkspaceSwipe,
+      };
+    }
+    return next;
+  }
+  // Both changed in one atomic updater (e.g. truncate rollback): trust its own
+  // reconciliation of both views.
+  return next;
+}
+
 function createEmptyWorkspace(workspaceId: MapWorkspaceId): MapWorkspaceLayerState {
   return {
     workspaceId,
@@ -330,10 +453,11 @@ function updateWorkspace(
   updater: (current: MapWorkspaceLayerState) => MapWorkspaceLayerState | null,
 ): MapWorkspaceLayerState {
   const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
-  const next = updater(current);
-  if (!next || next === current) {
+  const updated = updater(current);
+  if (!updated || updated === current) {
     return current;
   }
+  const next = synchronizeDualSwipeStates(current, updated);
   const stamped: MapWorkspaceLayerState = {
     ...next,
     revision: current.revision + 1,

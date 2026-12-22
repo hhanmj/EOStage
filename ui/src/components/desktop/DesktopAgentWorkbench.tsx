@@ -114,6 +114,10 @@ import {
   type GeeLayerStoreSnapshot,
 } from "@/lib/geeCloudSuiteClient";
 import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+import {
+  hasHydratedSessionArtifact,
+  hydrateSessionArtifactsOnLoad,
+} from "@/lib/sessionArtifactHydration";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
@@ -1711,7 +1715,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
           if (artId) {
             const targetWsId: MapWorkspaceId = targetSid ? `agent:${targetSid}` : "agent:draft";
-            const eventSeq = ev.seq;
+            const payloadEventSeq =
+              typeof payload.created_at_event_seq === "number" &&
+              Number.isFinite(payload.created_at_event_seq) &&
+              payload.created_at_event_seq > 0
+                ? payload.created_at_event_seq
+                : null;
+            const eventSeq = payloadEventSeq ?? ev.seq;
+            if (hasHydratedSessionArtifact(targetWsId, artId, eventSeq)) {
+              continue;
+            }
             const hydrateToken = sessionGuard.capture();
             const reader = bridge?.agent?.readSessionArtifact;
             const fetchPromise: Promise<GeeArtifactRecord | null> =
@@ -1722,6 +1735,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               .then((artifact) => {
                 if (!artifact || !artifact.artifact_id) return;
                 if (!sessionGuard.stillCurrent(hydrateToken)) return;
+                if (hasHydratedSessionArtifact(targetWsId, artId, eventSeq)) return;
                 const hasSwipePair = Boolean(
                   (artifact.before_tile_url_template || artifact.before_preview_data_url) &&
                     (artifact.after_tile_url_template || artifact.after_preview_data_url)
@@ -3365,6 +3379,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setEvents(page.events);
       cursorRef.current = page.cursor;
       setRuns(runList);
+
+      // Reopened finished session: replay persisted artifacts into `agent:<sid>`
+      // (the incremental workspace_sync effect skips historical seqs above).
+      const readSessionArtifact = bridge?.agent?.readSessionArtifact;
+      if (!runningRun && typeof readSessionArtifact === "function") {
+        void hydrateSessionArtifactsOnLoad({
+          sessionId,
+          events: page.events,
+          readArtifact: (sid, artifactId) => readSessionArtifact(sid, artifactId),
+          autoZoom: false,
+          isStillCurrent: () =>
+            token.sessionId === sessionId && sessionGuard.stillCurrent(token),
+        });
+      }
 
       if (runningRun) {
         const parsed = runningRun.started_at ? Date.parse(runningRun.started_at) : NaN;
@@ -5177,6 +5205,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
+      truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
       await handleSendText(trimmed, {
         attachments: fromWireAttachments(originalAttachments),
       });
@@ -7472,6 +7501,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   key={`${activeSessionId || "local"}:${item.run_id}:${item.call_id}:${item.seq}`}
                                   toolId={item.tool_id}
                                   summary={item.summary}
+                                  sessionId={activeSessionId}
+                                  eventSeq={item.seq}
+                                  runId={item.run_id}
                                   mapWorkspaceId={agentMapWorkspaceId}
                                   onViewOnMap={() =>
                                     void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
@@ -7488,6 +7520,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 toolArgs={item.tool_args}
                                 summary={item.summary}
                                 scriptPreview={item.script_preview}
+                                sessionId={activeSessionId}
+                                eventSeq={item.seq}
+                                runId={item.run_id}
                                 mapWorkspaceId={agentMapWorkspaceId}
                                 onViewOnMap={() =>
                                   void handleFocusScenesOnMap({ preferGeeLayerZoom: true })

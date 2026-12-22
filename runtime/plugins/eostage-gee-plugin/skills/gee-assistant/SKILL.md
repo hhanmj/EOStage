@@ -1,6 +1,6 @@
 ---
 name: gee-assistant
-description: "Operational workflow for EOStage native Google Earth Engine tools (gee_catalog_search, gee_dataset_advisor, gee_check_availability, gee_export_preflight, gee_cloud_analyze, gee_chunked_download, gee_script_inspect, gee_quota_status)."
+description: "Operational workflow for EOStage native Google Earth Engine tools (gee_catalog_search, gee_dataset_advisor, gee_check_availability, gee_export_preflight, gee_cloud_analyze, gee_chunked_download, gee_quota_status) with read-only plan confirmation cards."
 author: EOStage
 license: GPL-3.0-or-later
 ---
@@ -9,7 +9,7 @@ license: GPL-3.0-or-later
 
 ## Trigger
 
-Activate this skill whenever `eostage-gee-plugin` is enabled and the user asks to discover GEE datasets, check scene availability over an AOI, run GEE cloud composites/indices, inspect or optimize an Earth Engine script, or export GeoTIFF rasters to disk.
+Activate this skill whenever `eostage-gee-plugin` is enabled and the user asks to discover GEE datasets, check scene availability over an AOI, run GEE cloud composites/indices, review a proposed cloud analysis plan in the read-only confirmation card, or export GeoTIFF rasters to disk.
 
 ## Inputs & Units
 
@@ -28,8 +28,9 @@ Follow this sequential pipeline using only the enabled native EOStage GEE tools:
    - Query matching public collections (prefer `COPERNICUS/S2_SR_HARMONIZED` and `LANDSAT/LC08/C02/T1_L2` / `LC09/C02/T1_L2`; never mix `TOA` and `SR`).
 3. **Spatiotemporal Availability Check (`gee_check_availability`)**:
    - Verify concrete image counts, acquisition date span, and cloud coverage over the active AOI before heavy analysis or download planning.
-4. **Cloud Computation or Script Review (`gee_cloud_analyze` / `gee_script_inspect`)**:
+4. **Cloud Computation (`gee_cloud_analyze`) & Read-Only Plan Confirmation**:
    - Filter early in time and space, defer `.clip()` / `.reproject()`, avoid double baseline shifting on `_HARMONIZED` Sentinel-2 assets, and validate index/reduction outputs.
+   - The user never writes or submits scripts directly: cloud analysis plans are reviewed through the read-only plan & quota confirmation card (collapsed provenance drawer only).
 5. **Preflight & Safe Chunked Export (`gee_export_preflight` -> `gee_chunked_download`)**:
    - Run export preflight to verify pixel count, byte estimate, and tiling safety before writing GeoTIFF chunks to the target directory.
 

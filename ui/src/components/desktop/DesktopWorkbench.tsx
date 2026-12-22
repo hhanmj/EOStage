@@ -101,6 +101,7 @@ import {
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
+import { resetWorkspaceLayers } from "@/lib/mapLayerStore";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import {
   getWorkbenchToolOptions,
@@ -150,6 +151,7 @@ import {
   cacheImportedAgentWorkbenchBatch,
   getAgentSessionWorkspaceState,
   importAgentWorkbenchBatch,
+  dropAgentSessionWorkspaceCache,
   peekAgentSessionWorkspaceState,
   projectAgentSessionBatchCollection,
   reconcileAgentSessionWorkspaceAfterTruncate,
@@ -14335,6 +14337,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   if (agentSessionMemory.recall() === deletedId) {
                     agentSessionMemory.clear();
                     setHasActiveAgentSession(false);
+                  }
+                  // Release mapLayerStore and per-session caches for the deleted session.
+                  resetWorkspaceGeeLayers(`agent:${deletedId}`);
+                  resetWorkspaceLayers(`agent:${deletedId}`);
+                  dropAgentSessionWorkspaceCache(deletedId);
+                  if (activeAgentSessionIdRef.current === deletedId) {
+                    setAgentSessionWorkspace(null);
                   }
                 }}
               />

@@ -348,7 +348,7 @@ export const MARKETPLACE_PLUGIN_SUITES: PluginSuiteItem[] = [
         description:
           "按 EOStage 原生 GEE 工具链执行目录检索、可用性核查、导出预演、云端分析与分块 GeoTIFF 导出",
         prompt:
-          "# Google Earth Engine Catalog & Cloud Compute Workflow (`gee-assistant`)\n1. Call `gee_quota_status` first to verify GEE OAuth / Cloud Project readiness;\n2. Use `gee_catalog_search` / `gee_dataset_advisor` and `gee_check_availability` to verify scene counts over the active AOI;\n3. Execute `gee_cloud_analyze` or `gee_script_inspect`, then verify dimensions with `gee_export_preflight` before running `gee_chunked_download`.",
+          "# Google Earth Engine Catalog & Cloud Compute Workflow (`gee-assistant`)\n1. Call `gee_quota_status` first to verify GEE OAuth / Cloud Project readiness;\n2. Use `gee_catalog_search` / `gee_dataset_advisor` and `gee_check_availability` to verify scene counts over the active AOI;\n3. Execute `gee_cloud_analyze` and review the read-only cloud analysis plan & quota confirmation card, then verify dimensions with `gee_export_preflight` before running `gee_chunked_download`.",
       },
     ],
   },

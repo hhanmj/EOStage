@@ -44,7 +44,7 @@ const GEE_AGENT_SYSTEM_PROMPT: &str = "\
 GEE 云端计算与分块下载套件（内置算子免 Python；若已设置工作区 AOI 可省略 `bbox`，勿输出本机路径或内部编号）：\n\
 - 目录配数：`gee_catalog_search`（检索官方/社区目录）、`gee_dataset_advisor`（recommend 配数 / compare / verify）\n\
 - 预检与计算：`gee_check_availability`（景数与分块）、`gee_export_preflight`（离线预算/可分块判定，PCA/RSEI 禁止独立分块）、`gee_cloud_analyze`（composite / index / zonal_stats / change_detect / time_series，自动生成主地图预览）、`gee_quota_status`\n\
-- 分块导出与脚本：`gee_chunked_download`（<=9 块直接导出 Float32 GeoTIFF，10..=64 块需用户确认，>64 块拒绝且禁止静默降采样）、`gee_script_inspect`（自定义 `ee` 脚本审查与批准运行）\n\
+- 分块导出与脚本：`gee_chunked_download`（<=9 块直接导出 Float32 GeoTIFF，10..=64 块需用户确认，>64 块拒绝且禁止静默降采样）、`gee_script_inspect`（生成只读云端分析方案与确认卡，预检安全性与量纲，由用户批准运行）\n\
 - 本地 GIS 工具链：`gis_toolchains_status` / `gis_external_execute`（开启 GDAL 插件模块后还将解锁 `gis_local_process`）";
 
 #[derive(Clone)]
@@ -766,7 +766,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             },
             ToolDescription {
                 name: "gee_script_inspect".into(),
-                description: "检查自定义 Python Earth Engine (`ee`) 脚本的安全性与遥感物理量纲，并在界面生成待用户确认运行的脚本卡片".into(),
+                description: "依据自然语言目标生成云端 Earth Engine 分析方案，预检安全性与遥感物理量纲，并在界面生成只读方案与配额确认卡供用户批准运行".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -1662,7 +1662,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         let end_date = sanitized_input.get("end_date").and_then(Value::as_str);
 
         let started = std::time::Instant::now();
-        let raw_outcome = crate::gee_cloud_suite::dispatch_gee_geodata_query(
+        let raw_outcome = crate::gee_cloud_suite::dispatch_gee_geodata_query_scoped(
             &app_data_dir,
             tool_id,
             None,
@@ -1671,28 +1671,11 @@ impl UnifiedApplication for DesktopGeeAgentService {
             end_date,
             host_output_path_str.as_deref(),
             Some(&sanitized_input),
+            host_session_id.as_deref(),
         );
 
         let trace_safe = match raw_outcome {
             Ok(mut val) => {
-                if let Some(sid) = host_session_id.as_deref() {
-                    if let Some(art_id) = val
-                        .get("artifact_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| crate::gee_cloud_suite::is_safe_artifact_segment(s))
-                    {
-                        if let Ok(record) =
-                            crate::gee_cloud_suite::load_gee_artifact(&app_data_dir, art_id)
-                        {
-                            let _ = crate::gee_cloud_suite::store_session_gee_artifact(
-                                &app_data_dir,
-                                sid,
-                                record,
-                            );
-                        }
-                    }
-                }
                 if is_download_tool {
                     let record_req = crate::geodata_tools::OpenGeodataQueryRequest {
                         dataset: tool_id.to_owned(),

@@ -350,7 +350,7 @@ export const agent: Messages["agent"] = {
     geeCheckAvailability: "GEE Scene Availability & Chunk Preflight",
     geeCloudAnalyze: "GEE Live Cloud Analysis",
     geeChunkedDownload: "GEE Chunked Mosaic Download",
-    geeScriptInspect: "GEE Custom Script Security Preflight",
+    geeScriptInspect: "GEE Cloud Analysis Plan Security Preflight",
     geeQuotaStatus: "GEE Account Quota & Compute Status",
     gisToolchainsStatus: "Check local GIS toolchains",
     gisLocalProcess: "Local raster & vector processing",

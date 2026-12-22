@@ -25,6 +25,7 @@ import {
   resetGeeLayerStoreForTest,
   setGeeQueryInvokerForTest,
   setGeeSwipeState,
+  truncateWorkspaceGeeLayersFromSeq,
 } from "../../lib/geeCloudSuiteClient";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeeLayerStackHud } from "./GeeLayerStackAndSwipe";
@@ -96,7 +97,7 @@ test("2. GeeScriptConfirmCard approves custom Python ee script and renders execu
     if (req.dataset === "gee_artifact_get") {
       return {
         artifact_id: "gee-art-script1",
-        title: "GEE 自定义脚本计算结果",
+        title: "GEE 云端分析计算结果",
         dataset_id: "CUSTOM_EE_SCRIPT",
         operation: "script_execute",
         bbox: [117.2, 31.8, 117.3, 31.9],
@@ -2391,4 +2392,162 @@ test("De-editorized Cloud Analysis Plan card & non-manual Agent workspace swipe 
   assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 0);
   assert.equal(getGeeLayerStoreSnapshot("manual").swipe.enabled, false);
   hudView.unmount();
+});
+
+
+test("P1-1: GeeScriptConfirmCard binds approval + dual-swipe push to originating seq/session and rolls back on truncate", async () => {
+  resetGeeLayerStoreForTest();
+  const calls: Array<Record<string, any>> = [];
+  setGeeQueryInvokerForTest(async (req) => {
+    calls.push(req);
+    if (req.dataset === "gee_script_preview") {
+      return {
+        ok: true,
+        approval_id: "gee-appr-rollback",
+        script: "img = ee.Image('COPERNICUS/S2_SR_HARMONIZED')",
+        script_sha256: "mock-sha",
+      };
+    }
+    if (req.dataset === "gee_script_execute") {
+      return { ok: true, artifact_id: "gee-art-rollback", result: { mean: 0.33 } };
+    }
+    if (req.dataset === "gee_artifact_get") {
+      return {
+        artifact_id: "gee-art-rollback",
+        title: "Flood NDWI Change",
+        dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "change_detect",
+        bbox: [117.2, 31.8, 117.3, 31.9],
+        before_tile_url_template: "/tiles/before/{z}/{x}/{y}.png",
+        after_tile_url_template: "/tiles/after/{z}/{x}/{y}.png",
+        tile_url_template: "/tiles/diff/{z}/{x}/{y}.png",
+        before_preview_data_url: null,
+        after_preview_data_url: null,
+        preview_data_url: null,
+        vis_min: -1,
+        vis_max: 1,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDWI",
+        stats: { mean: 0.33 },
+        created_at: 1700000000,
+      };
+    }
+    return { ok: true };
+  });
+
+  const view = render(
+    <GeeScriptConfirmCard
+      toolId="gee_script_inspect"
+      sessionId="sess-rollback"
+      eventSeq={12}
+      runId="run-rollback"
+      mapWorkspaceId="agent:sess-rollback"
+      toolArgs={{ bbox: [117.2, 31.8, 117.3, 31.9] }}
+      summary={{
+        ok: true,
+        approval_id: "gee-appr-rollback",
+        blocked_reasons: [],
+        scientific_warnings: [],
+        env_ready: true,
+      }}
+      scriptPreview={"img = ee.Image('COPERNICUS/S2_SR_HARMONIZED')"}
+    />
+  );
+  await settle(20);
+
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-approve-run-script-btn"));
+  });
+  await settle(70);
+
+  const execCall = calls.find((call) => call.dataset === "gee_script_execute");
+  assert.ok(execCall, "gee_script_execute must be called");
+  assert.equal(execCall.session_id, "sess-rollback");
+  assert.equal(execCall.origin_event_seq, 12);
+  assert.equal(execCall.origin_run_id, "run-rollback");
+
+  assert.ok(view.getByTestId("gee-artifact-card"));
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-push-swipe-btn"));
+  });
+  const snapshot = getGeeLayerStoreSnapshot("agent:sess-rollback");
+  assert.equal(snapshot.layers.length, 2);
+  assert.ok(snapshot.layers.every((layer) => layer.createdAtEventSeq === 12));
+  assert.equal(snapshot.swipe.enabled, true);
+
+  const removed = truncateWorkspaceGeeLayersFromSeq("agent:sess-rollback", 12);
+  assert.equal(removed.length, 2);
+  const after = getGeeLayerStoreSnapshot("agent:sess-rollback");
+  assert.equal(after.layers.length, 0);
+  assert.equal(after.swipe.enabled, false);
+});
+
+test("P1-1: quota confirmation download posts session id and originating event seq", async () => {
+  resetGeeLayerStoreForTest();
+  const calls: Array<Record<string, any>> = [];
+  setGeeQueryInvokerForTest(async (req) => {
+    calls.push(req);
+    if (req.dataset === "gee_chunked_download") {
+      return {
+        ok: true,
+        artifact_id: "gee-art-quota-dl",
+        file_name: "ndvi_preview.tif",
+        stats: { mean: 0.41 },
+      };
+    }
+    if (req.dataset === "gee_artifact_get") {
+      return {
+        artifact_id: "gee-art-quota-dl",
+        title: "Preview Resolution Export",
+        dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "chunked_download",
+        bbox: [117.2, 31.8, 117.3, 31.9],
+        tile_url_template: null,
+        preview_data_url: null,
+        vis_min: -1,
+        vis_max: 1,
+        palette: [],
+        unit: "",
+        stats: { mean: 0.41 },
+        created_at: 1700000000,
+      };
+    }
+    return { ok: true };
+  });
+
+  const view = render(
+    <GeeScriptConfirmCard
+      toolId="gee_chunked_download"
+      sessionId="sess-quota"
+      eventSeq={15}
+      runId="run-quota"
+      mapWorkspaceId="agent:sess-quota"
+      toolArgs={{
+        asset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        bbox: [117.2, 31.8, 117.3, 31.9],
+      }}
+      summary={{
+        ok: true,
+        quota_confirm_required: true,
+        asset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        grid_plan: {
+          requested_scale_m: 10,
+          suggested_preview_scale_m: 30,
+          total_chunks: 16,
+          full_width: 2048,
+          full_height: 2048,
+          estimated_mb: 32.0,
+        },
+      }}
+    />
+  );
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-confirm-preview-res-btn"));
+  });
+  await settle(70);
+  const dlCall = calls.find((call) => call.dataset === "gee_chunked_download");
+  assert.ok(dlCall, "gee_chunked_download must be called");
+  assert.equal(dlCall.session_id, "sess-quota");
+  assert.equal(dlCall.origin_event_seq, 15);
+  assert.equal(dlCall.origin_run_id, "run-quota");
 });

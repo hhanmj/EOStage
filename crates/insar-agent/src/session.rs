@@ -11411,6 +11411,47 @@ where
         }
     }
 
+    /// Records a renderer-confirmed card execution artifact in the session stream
+    /// without re-emitting chat/tool events: appends one `workspace_sync`
+    /// `artifact_registered` event bound to the originating card event sequence.
+    pub fn register_session_artifact_event(
+        &self,
+        session_id: &str,
+        artifact_id: &str,
+        artifact_kind: &str,
+        origin_event_seq: Option<u64>,
+        origin_run_id: Option<&str>,
+    ) -> Result<u64, HostError> {
+        if !valid_id(session_id) || !valid_id(artifact_id) {
+            return Err(HostError::Invalid);
+        }
+        let kind = artifact_kind.trim();
+        let kind = if kind.is_empty() {
+            "gee_artifact"
+        } else {
+            kind
+        };
+        let run_id = origin_run_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("card");
+        let mut payload = json!({
+            "run_id": run_id,
+            "session_id": session_id,
+            "action": "artifact_registered",
+            "artifact_id": artifact_id,
+            "artifact_kind": kind,
+            "auto_focus": false,
+            "default_panel_tab": "map",
+        });
+        if let Some(seq) = origin_event_seq {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("created_at_event_seq".to_owned(), json!(seq));
+            }
+        }
+        self.append_event(session_id, "workspace_sync", payload)
+    }
+
     /// Events with `seq > cursor`, oldest first, at most one page.
     pub fn read_session_attachment(
         &self,

@@ -349,7 +349,7 @@ export const agent: Messages["agent"] = {
     geeCheckAvailability: "GEE 利用可能シーンとチャンク事前検証",
     geeCloudAnalyze: "GEE クラウドリアルタイム解析",
     geeChunkedDownload: "GEE チャンク結合ダウンロード",
-    geeScriptInspect: "GEE カスタムスクリプト事前検証",
+    geeScriptInspect: "GEE クラウド解析プラン事前検証",
     geeQuotaStatus: "GEE アカウント枠と計算状況",
     gisToolchainsStatus: "ローカル GIS ツールチェーン確認",
     gisLocalProcess: "ローカル空間データ処理",
