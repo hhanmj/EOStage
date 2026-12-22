@@ -20,6 +20,69 @@ export function isNisarSubsetTaskLike(
 }
 
 /**
+ * Sentinel-1 Burst 任务识别（严格排除 NISAR 在线裁剪任务）。
+ * Burst 任务的 `.tiff` 主资产在检索与冻结阶段即具备确定字节大小（写入 `source_total_bytes`），
+ * 而伴随 `.xml` 元数据侧车在未落盘前可能无独立远端大小；运行/暂停态允许安全回退至已知主资产总量。
+ */
+export function isSentinel1BurstTaskLike(task: {
+  task_type?: string | null;
+  dataset?: string | null;
+  name?: string | null;
+  scene_ids?: readonly string[] | null;
+  card_summary?: { is_burst_task?: boolean | null } | null;
+}): boolean {
+  if (isNisarSubsetTaskLike(task)) return false;
+  if (task.card_summary?.is_burst_task === true) return true;
+  const dsUpper = (task.dataset || "").trim().toUpperCase();
+  const taskTypeLower = (task.task_type || "").trim().toLowerCase();
+  const nameUpper = (task.name || "").trim().toUpperCase();
+  if (
+    dsUpper === "SLC-BURST" ||
+    dsUpper === "S1-BURST" ||
+    dsUpper.includes("SLC-BURST") ||
+    taskTypeLower.includes("burst") ||
+    nameUpper.includes("SLC-BURST")
+  ) {
+    return true;
+  }
+  return Boolean(
+    task.scene_ids?.some((id) => {
+      const upper = (id || "").trim().toUpperCase();
+      return upper.includes("SLC-BURST") || upper.includes("-BURST");
+    }),
+  );
+}
+
+export function resolveTaskEffectiveTotalBytes(
+  task: Pick<ApplicationTask, "status" | "total_bytes" | "source_total_bytes" | "bytes_reported"> & {
+    task_type?: string | null;
+    dataset?: string | null;
+    name?: string | null;
+    scene_ids?: readonly string[] | null;
+    card_summary?: { is_burst_task?: boolean | null } | null;
+  },
+): number | null {
+  if (typeof task.total_bytes === "number" && task.total_bytes > 0) {
+    return task.total_bytes;
+  }
+  const isTerminal =
+    task.status === "cancelled" ||
+    task.status === "interrupted" ||
+    task.status === "failed" ||
+    task.status === "completed";
+  if (
+    !isTerminal &&
+    task.bytes_reported !== false &&
+    isSentinel1BurstTaskLike(task) &&
+    typeof task.source_total_bytes === "number" &&
+    task.source_total_bytes > 0
+  ) {
+    return task.source_total_bytes;
+  }
+  return null;
+}
+
+/**
  * 速度停滞判定：任务处于运行态且带着历史正速率，但字节计数已超过阈值时间（默认 10s）
  * 未再增长时（例如等待服务端限流窗口或长耗时规划），停止继续展示陈旧的静态瞬时速度。
  */
@@ -53,9 +116,10 @@ export function pauseReasonLine(reason?: TaskPauseReason | null): string | null 
 /**
  * 格式化任务卡片尺寸与吞吐行文本
  * - total_bytes 已知（正数）→ 现状不变（done/total）
+ * - Sentinel-1 Burst 任务在运行/暂停等非终态下若 total_bytes 尚缺而 source_total_bytes 已知（正数）→ 显示 done/source_total_bytes
  * - total_bytes 未知而 source_total_bytes 已知（正数）且处于终态（cancelled/interrupted/failed/completed）→ 显示「已传输 X · 冻结总量 Y」
  * - 两者都未知 → 保持「大小未知」（若 done_bytes > 0 则「已传输 X · 总量未知」）
- * - 运行中 (running) 或非终态不使用 source_total_bytes 回退
+ * - 常规非 Burst 任务运行中及 NISAR 在线裁剪任务不使用 source_total_bytes 回退
  * - bytes_reported === false（归档历史，字节未上报）→ 不显示已传字节：有总量时「总量 Y」，否则「大小未知」
  */
 export function taskCardSizeLine(
@@ -63,20 +127,23 @@ export function taskCardSizeLine(
     task_id?: string | null;
     task_type?: string | null;
     dataset?: string | null;
+    name?: string | null;
     scene_ids?: readonly string[] | null;
+    card_summary?: { is_burst_task?: boolean | null } | null;
     estimated_bytes?: number | null;
   },
   formatBytesFn: (bytes?: number | null) => string,
   explicitEstimatedBytes?: number | null,
 ): string {
-  const hasTotalBytes = typeof task.total_bytes === "number" && task.total_bytes > 0;
+  const hasRawTotalBytes = typeof task.total_bytes === "number" && task.total_bytes > 0;
   if (task.bytes_reported === false) {
-    return hasTotalBytes
+    return hasRawTotalBytes
       ? t("shared.taskCard.totalBytes", { total: formatBytesFn(task.total_bytes!) })
       : t("shared.taskCard.unknownSize");
   }
-  if (hasTotalBytes) {
-    return `${formatBytesFn(task.done_bytes)} / ${formatBytesFn(task.total_bytes!)}`;
+  const effectiveTotalBytes = resolveTaskEffectiveTotalBytes(task);
+  if (typeof effectiveTotalBytes === "number" && effectiveTotalBytes > 0) {
+    return `${formatBytesFn(task.done_bytes)} / ${formatBytesFn(effectiveTotalBytes)}`;
   }
 
   // 终态回退至冻结清单总量 (source_total_bytes)；NISAR 在线裁剪在未进入科学规划前

@@ -1,16 +1,14 @@
 /**
  * WorkStepsSettingsTab.tsx
- * 设置 → 「工作步骤显示」独立入口面板（对齐 DSH TranscriptViewRow / id: "transcript-view"）
+ * 设置 → 「工作步骤显示」独立入口面板（对齐单树工作过程层级规范 / id: "transcript-view"）
  *
- * 专门管理 Agent 思考链与工作步骤的信息显示完整程度：
+ * 专门管理 Agent 思考链与工作步骤树的信息显示偏好：
  * 1. 工作步骤显示 (stepDetailMode): 简洁 (concise) ⇄ 详细 (detailed)
  * 2. 工作步骤收起时机 (collapseTiming): 回答结束后 (completion) ⇄ 下次有新消息时 (next-input)
- * 3. 收起后显示的回复 (foldedReplies): 全部回复 (all) ⇄ 仅最终回答 (final_only)
  */
 
 import React, { useEffect, useState } from "react";
 import { Layers } from "lucide-react";
-import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import {
   getWorkStepsPrefs,
@@ -18,7 +16,6 @@ import {
   subscribeWorkStepsPrefs,
   type AgentStepDetailMode,
   type WorkStepsCollapseTiming,
-  type WorkStepsFoldedReplies,
 } from "@/lib/performanceAndUsagePrefs";
 
 export function WorkStepsSettingsTab() {
@@ -39,10 +36,6 @@ export function WorkStepsSettingsTab() {
     setWorkStepsPrefs({ collapseTiming });
   };
 
-  const handleFoldedReplies = (foldedReplies: WorkStepsFoldedReplies) => {
-    setWorkStepsPrefs({ foldedReplies });
-  };
-
   return (
     <div className="eo-settings-section" data-testid="work-steps-settings-tab">
       <h3 className="text-[13px] font-semibold text-sp-text-secondary">
@@ -55,7 +48,7 @@ export function WorkStepsSettingsTab() {
           {/* 行 1：工作步骤显示（简洁 / 详细） */}
           <div className="eo-settings-card-row">
             <div className="flex items-center justify-between gap-4">
-              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
                 <h4 className="text-[14px] font-normal text-sp-text">
                   {t("settings.transcript.modeRowLabel")}
                 </h4>
@@ -72,7 +65,7 @@ export function WorkStepsSettingsTab() {
                   aria-pressed={prefs.stepDetailMode === "concise"}
                   data-active={prefs.stepDetailMode === "concise"}
                   onClick={() => handleStepMode("concise")}
-                  className="eo-segmented-pill h-[26px] px-3 text-[12px] cursor-pointer"
+                  className="eo-segmented-pill h-[28px] px-3 text-[13px] cursor-pointer"
                 >
                   <span>{t("settings.transcript.compact")}</span>
                 </button>
@@ -82,7 +75,7 @@ export function WorkStepsSettingsTab() {
                   aria-pressed={prefs.stepDetailMode === "detailed"}
                   data-active={prefs.stepDetailMode === "detailed"}
                   onClick={() => handleStepMode("detailed")}
-                  className="eo-segmented-pill h-[26px] px-3 text-[12px] cursor-pointer"
+                  className="eo-segmented-pill h-[28px] px-3 text-[13px] cursor-pointer"
                 >
                   <span>{t("settings.transcript.detailed")}</span>
                 </button>
@@ -93,11 +86,11 @@ export function WorkStepsSettingsTab() {
           {/* 行 2：工作步骤收起时机 */}
           <div className="eo-settings-card-row">
             <div className="flex items-center justify-between gap-4">
-              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
                 <h4 className="text-[14px] font-normal text-sp-text">
                   {t("settings.transcript.collapseTitle")}
                 </h4>
-                <div className="text-[12.5px] text-sp-text-secondary">
+                <div className="text-xs text-sp-text-secondary">
                   {t("settings.transcript.collapseDescription")}
                 </div>
               </div>
@@ -113,7 +106,7 @@ export function WorkStepsSettingsTab() {
                   aria-pressed={prefs.collapseTiming === "completion"}
                   data-active={prefs.collapseTiming === "completion"}
                   onClick={() => handleCollapseTiming("completion")}
-                  className="eo-segmented-pill h-[26px] px-3 text-[12px] cursor-pointer"
+                  className="eo-segmented-pill h-[28px] px-3 text-[13px] cursor-pointer"
                 >
                   <span>{t("settings.transcript.collapseCompletion")}</span>
                 </button>
@@ -123,50 +116,9 @@ export function WorkStepsSettingsTab() {
                   aria-pressed={prefs.collapseTiming === "next-input"}
                   data-active={prefs.collapseTiming === "next-input"}
                   onClick={() => handleCollapseTiming("next-input")}
-                  className="eo-segmented-pill h-[26px] px-3 text-[12px] cursor-pointer"
+                  className="eo-segmented-pill h-[28px] px-3 text-[13px] cursor-pointer"
                 >
                   <span>{t("settings.transcript.collapseNextInput")}</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* 行 3：收起后显示的回复 */}
-          <div className="eo-settings-card-row">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <h4 className="text-[14px] font-normal text-sp-text">
-                  {t("settings.transcript.foldedRepliesTitle")}
-                </h4>
-                <div className="text-[12.5px] text-sp-text-secondary">
-                  {t("settings.transcript.foldedRepliesDescription")}
-                </div>
-              </div>
-
-              <div
-                className="eo-segmented-track shrink-0"
-                role="group"
-                aria-label={t("settings.transcript.foldedRepliesTitle")}
-              >
-                <button
-                  type="button"
-                  data-testid="work-step-replies-all"
-                  aria-pressed={prefs.foldedReplies === "all"}
-                  data-active={prefs.foldedReplies === "all"}
-                  onClick={() => handleFoldedReplies("all")}
-                  className="eo-segmented-pill h-[26px] px-3 text-[12px] cursor-pointer"
-                >
-                  <span>{t("settings.transcript.foldedRepliesAll")}</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="work-step-replies-final"
-                  aria-pressed={prefs.foldedReplies === "final_only"}
-                  data-active={prefs.foldedReplies === "final_only"}
-                  onClick={() => handleFoldedReplies("final_only")}
-                  className="eo-segmented-pill h-[26px] px-3 text-[12px] cursor-pointer"
-                >
-                  <span>{t("settings.transcript.foldedRepliesFinal")}</span>
                 </button>
               </div>
             </div>

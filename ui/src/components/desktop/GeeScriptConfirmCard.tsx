@@ -111,12 +111,14 @@ function renderProvenanceStrip(
   );
 }
 import { formatBytes } from "@/shell/api/agentStreamLogic";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 
 export interface GeeStreamCardProps {
   toolId: string;
   toolArgs?: Record<string, any>;
   summary: Record<string, any>;
   scriptPreview?: string | null;
+  mapWorkspaceId?: MapWorkspaceId;
   onViewOnMap?: () => void;
 }
 
@@ -250,6 +252,7 @@ export function GeeScriptConfirmCard({
   toolArgs = {},
   summary,
   scriptPreview,
+  mapWorkspaceId = "manual",
   onViewOnMap,
 }: GeeStreamCardProps) {
   const { locale, t } = useI18n();
@@ -900,7 +903,7 @@ export function GeeScriptConfirmCard({
             type="button"
             data-testid="gee-push-to-map-btn"
             onClick={() => {
-              pushGeeArtifactToMap(artifact, "single");
+              pushGeeArtifactToMap(artifact, "single", mapWorkspaceId);
               onViewOnMap?.();
             }}
             className="h-7 px-3 rounded-sp-md border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover inline-flex items-center gap-2 cursor-pointer"
@@ -913,7 +916,7 @@ export function GeeScriptConfirmCard({
               type="button"
               data-testid="gee-push-swipe-btn"
               onClick={() => {
-                pushGeeArtifactToMap(artifact, "swipe");
+                pushGeeArtifactToMap(artifact, "swipe", mapWorkspaceId);
                 onViewOnMap?.();
               }}
               className="h-7 px-3 rounded-sp-md bg-sp-accent/12 border border-sp-accent/40 text-[13px] font-semibold text-sp-accent hover:bg-sp-accent/18 inline-flex items-center gap-2 cursor-pointer"

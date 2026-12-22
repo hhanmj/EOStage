@@ -5135,6 +5135,7 @@ fn spawn_os_installer(
         if lower.ends_with(".exe") {
             spawn_windows_detached_with(|flags| {
                 std::process::Command::new(path)
+                    .args(windows_nsis_installer_update_args())
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -5150,6 +5151,16 @@ fn spawn_os_installer(
     let _ = (stage_dir_fd, expected_stage_dev_ino);
     let _ = (path, lower);
     Ok(false)
+}
+
+/// Official Tauri v2 NSIS CLI flags for seamless in-app upgrades:
+/// - `/P`: passive progress-only UI (skips welcome/reinstall/directory/finish wizard pages)
+/// - `/UPDATE`: update mode (`PageLeaveReinstall` jumps directly to `reinst_done` in-place
+///   without spawning a separate `uninstall.exe` wizard, and skips redundant WebView2 bootstrap)
+/// - `/R`: relaunches the updated `EOStage.exe` automatically in `.onInstSuccess`
+#[cfg(any(windows, test))]
+fn windows_nsis_installer_update_args() -> &'static [&'static str] {
+    &["/P", "/UPDATE", "/R"]
 }
 
 #[cfg(any(windows, test))]
@@ -11310,5 +11321,14 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn windows_nsis_update_args_enable_passive_inplace_update_and_relaunch() {
+        assert_eq!(
+            windows_nsis_installer_update_args(),
+            &["/P", "/UPDATE", "/R"],
+            "Windows NSIS in-app update must pass /P, /UPDATE, and /R so upgrade never halts on old uninstaller wizard"
+        );
     }
 }

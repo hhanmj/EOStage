@@ -517,6 +517,7 @@ pub(crate) struct CachedTaskSnapshotHeader {
     pub(crate) delivery_rejected_count: Option<usize>,
     pub(crate) operation: Option<insar_core::TaskOperationDescriptor>,
     pub(crate) item_source_sizes: HashMap<String, Option<u64>>,
+    pub(crate) burst_metadata_sidecar_ids: HashSet<String>,
     pub(crate) legacy_candidate_ids: Option<HashSet<String>>,
     pub(crate) membership_additions_len: usize,
     pub(crate) last_accessed_tick: u64,
@@ -3457,11 +3458,11 @@ impl TaskStore {
                             }));
                         }
                     };
-                    let source_total_bytes =
-                        runtime.selected_item_ids.iter().try_fold(0_u64, |acc, id| {
-                            let size = cached.item_source_sizes.get(id).copied().flatten()?;
-                            acc.checked_add(size)
-                        });
+                    let source_total_bytes = cached_selected_source_total_bytes(
+                        &cached.item_source_sizes,
+                        &cached.burst_metadata_sidecar_ids,
+                        &runtime.selected_item_ids,
+                    );
                     return Ok(compatible_summary(
                         TaskRow {
                             task_id: row.task_id,
@@ -3603,6 +3604,16 @@ impl TaskStore {
                             .collect()
                     })
                     .unwrap_or_default();
+                let burst_metadata_sidecar_ids: HashSet<String> = hydrated
+                    .as_ref()
+                    .map(|h| {
+                        h.candidates
+                            .iter()
+                            .filter(|item| is_burst_metadata_sidecar(item))
+                            .map(|item| item.item_id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let source_total_bytes = hydrated.as_ref().and_then(|h| {
                     frozen_selected_source_total_bytes(&h.candidates, &runtime.selected_item_ids)
                 });
@@ -3674,6 +3685,7 @@ impl TaskStore {
                             delivery_rejected_count,
                             operation: snapshot.operation.clone(),
                             item_source_sizes,
+                            burst_metadata_sidecar_ids,
                             legacy_candidate_ids: None,
                             membership_additions_len: additions.len(),
                             last_accessed_tick: 0,
@@ -3745,6 +3757,16 @@ impl TaskStore {
                         h.candidates
                             .iter()
                             .map(|item| (item.item_id.clone(), frozen_item_total_bytes(item)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let burst_metadata_sidecar_ids: HashSet<String> = hydrated
+                    .as_ref()
+                    .map(|h| {
+                        h.candidates
+                            .iter()
+                            .filter(|item| is_burst_metadata_sidecar(item))
+                            .map(|item| item.item_id.clone())
                             .collect()
                     })
                     .unwrap_or_default();
@@ -3823,6 +3845,7 @@ impl TaskStore {
                             delivery_rejected_count,
                             operation: snapshot.operation.clone(),
                             item_source_sizes,
+                            burst_metadata_sidecar_ids,
                             legacy_candidate_ids: Some(hydrated_candidate_ids),
                             membership_additions_len: additions.len(),
                             last_accessed_tick: 0,
@@ -4796,6 +4819,59 @@ fn frozen_item_total_bytes(item: &SnapshotItem) -> Option<u64> {
         })
 }
 
+fn is_burst_metadata_sidecar(item: &SnapshotItem) -> bool {
+    let is_meta_role = item
+        .asset_access
+        .as_ref()
+        .is_some_and(|access| access.role == insar_core::AssetRole::Metadata)
+        || item
+            .payload
+            .get("asset_role")
+            .and_then(Value::as_str)
+            .is_some_and(|role| role == "metadata")
+        || item
+            .metadata
+            .get("asset_role")
+            .and_then(Value::as_str)
+            .is_some_and(|role| role == "metadata");
+    if !is_meta_role {
+        return false;
+    }
+    item.execution_policy
+        .as_ref()
+        .is_some_and(|policy| policy.policy_id == "asf.sentinel-1.burst.asset.v1")
+        || item
+            .payload
+            .get("burst_asset")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || item
+            .metadata
+            .get("burst_asset_policy")
+            .and_then(Value::as_str)
+            .is_some_and(|policy| !policy.trim().is_empty())
+}
+
+fn cached_selected_source_total_bytes(
+    item_source_sizes: &HashMap<String, Option<u64>>,
+    burst_metadata_sidecar_ids: &HashSet<String>,
+    selected_item_ids: &[String],
+) -> Option<u64> {
+    let mut has_known_total = false;
+    let sum =
+        selected_item_ids.iter().try_fold(0_u64, |total, item_id| {
+            match item_source_sizes.get(item_id.as_str())? {
+                Some(bytes) => {
+                    has_known_total = true;
+                    total.checked_add(*bytes)
+                }
+                None if burst_metadata_sidecar_ids.contains(item_id.as_str()) => Some(total),
+                None => None,
+            }
+        })?;
+    has_known_total.then_some(sum)
+}
+
 fn frozen_selected_source_total_bytes(
     items: &[SnapshotItem],
     selected_item_ids: &[String],
@@ -4806,10 +4882,19 @@ fn frozen_selected_source_total_bytes(
             return None;
         }
     }
-    selected_item_ids.iter().try_fold(0_u64, |total, item_id| {
+    let mut has_known_total = false;
+    let sum = selected_item_ids.iter().try_fold(0_u64, |total, item_id| {
         let item = by_id.get(item_id.as_str())?;
-        total.checked_add(frozen_item_total_bytes(item)?)
-    })
+        match frozen_item_total_bytes(item) {
+            Some(bytes) => {
+                has_known_total = true;
+                total.checked_add(bytes)
+            }
+            None if is_burst_metadata_sidecar(item) => Some(total),
+            None => None,
+        }
+    })?;
+    has_known_total.then_some(sum)
 }
 
 #[cfg(test)]
@@ -4841,6 +4926,278 @@ mod frozen_source_total_tests {
         let selected = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
         assert_eq!(frozen_selected_source_total_bytes(&items, &selected), None);
     }
+
+    #[test]
+    fn burst_primary_totals_are_preserved_when_xml_sidecar_size_is_unmeasured() {
+        let primary = SnapshotItem {
+            item_id: "S1_BURST_01::tiff".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: "S1_BURST_01.tiff".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: Map::new(),
+            payload: Map::from_iter([
+                ("burst_asset".to_owned(), json!(true)),
+                ("asset_role".to_owned(), json!("primary")),
+                ("file_size_remote".to_owned(), json!(151_253_812_u64)),
+            ]),
+            asset_access: None,
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.sentinel-1.burst.asset.v1".to_owned(),
+                collection_profile_id: Some("asf.sentinel-1.burst.v1".to_owned()),
+            }),
+        };
+        let xml_sidecar = SnapshotItem {
+            item_id: "S1_BURST_01::xml".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: "S1_BURST_01.xml".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: Map::new(),
+            payload: Map::from_iter([
+                ("burst_asset".to_owned(), json!(true)),
+                ("asset_role".to_owned(), json!("metadata")),
+            ]),
+            asset_access: None,
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.sentinel-1.burst.asset.v1".to_owned(),
+                collection_profile_id: Some("asf.sentinel-1.burst.v1".to_owned()),
+            }),
+        };
+
+        let selected = vec![
+            "S1_BURST_01::tiff".to_owned(),
+            "S1_BURST_01::xml".to_owned(),
+        ];
+        assert_eq!(
+            frozen_selected_source_total_bytes(&[primary, xml_sidecar.clone()], &selected),
+            Some(151_253_812)
+        );
+        assert_eq!(
+            frozen_selected_source_total_bytes(&[xml_sidecar], &["S1_BURST_01::xml".to_owned()]),
+            None
+        );
+    }
+
+    fn burst_parent_with_unmeasured_xml(id: &str, tiff_size: i64) -> SnapshotItem {
+        let primary_key = format!("{id}:{id}.tiff");
+        let metadata_key = format!("{id}:{id}.xml");
+        let assets = vec![
+            insar_core::ProviderAsset {
+                asset_key: Some(primary_key.clone()),
+                stable_asset_key: Some(insar_core::stable_asset_key(id, &primary_key).unwrap()),
+                role: insar_core::AssetRole::Primary,
+                url: Some(format!("https://sentinel1-burst.asf.alaska.edu/{id}.tiff")),
+                file_name: Some(format!("{id}.tiff")),
+                media_type: Some("image/tiff".to_owned()),
+                size_bytes: Some(tiff_size),
+                native_roles: vec!["USE SERVICE API".to_owned()],
+                access_descriptor: None,
+            },
+            insar_core::ProviderAsset {
+                asset_key: Some(metadata_key.clone()),
+                stable_asset_key: Some(insar_core::stable_asset_key(id, &metadata_key).unwrap()),
+                role: insar_core::AssetRole::Metadata,
+                url: Some(format!("https://sentinel1-burst.asf.alaska.edu/{id}.xml")),
+                file_name: Some(format!("{id}.xml")),
+                media_type: Some("application/xml".to_owned()),
+                size_bytes: None,
+                native_roles: vec!["USE SERVICE API".to_owned()],
+                access_descriptor: None,
+            },
+        ];
+        SnapshotItem {
+            item_id: id.to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: id.to_owned(),
+            acquisition_datetime: Some("2026-11-04T00:00:00Z".to_owned()),
+            footprint_geojson: None,
+            metadata: serde_json::from_value(json!({
+                "dataset": "SLC-BURST",
+                "product_family": "BURST",
+                "assets": assets,
+            }))
+            .unwrap(),
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }
+    }
+
+    #[test]
+    fn running_burst_task_preserves_totals_across_warm_restore_and_append_while_nisar_preplan_stays_none(
+    ) {
+        let db_path = std::env::temp_dir().join(format!(
+            "insar-burst-totals-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = crate::TaskStore::open(&db_path).unwrap();
+        let parent_a = burst_parent_with_unmeasured_xml("S1_BURST_A", 150_900_000);
+        let parent_b = burst_parent_with_unmeasured_xml("S1_BURST_B", 160_100_000);
+
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                activate_workbench: true,
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "burst-batch-live".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-11-04T00:00:00Z".to_owned(),
+                    aoi_name: "Burst AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::from_value(json!({"dataset": "SLC-BURST"})).unwrap(),
+                    search_stats: None,
+                    candidates: vec![parent_a.clone(), parent_b.clone()],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "burst-batch-live".to_owned(),
+                    checked_item_ids: vec!["S1_BURST_A".to_owned()],
+                    page_index: 0,
+                    page_size: 24,
+                    revision: 0,
+                },
+            })
+            .unwrap();
+
+        let initial_items =
+            insar_core::freeze_burst_task_items(&[&parent_a], insar_core::BurstAssetPolicy::All)
+                .unwrap();
+        let initial_ids: Vec<String> = initial_items.iter().map(|i| i.item_id.clone()).collect();
+        store
+            .create_task_with_explicit_items(
+                &insar_core::StoreCreateTaskRequest {
+                    task_id: "burst-running-task".to_owned(),
+                    batch_id: "burst-batch-live".to_owned(),
+                    selected_item_ids: initial_ids.clone(),
+                    checked_item_ids: initial_ids,
+                    page_index: 0,
+                    page_size: 24,
+                    output_root: PathBuf::from("/tmp/burst-out"),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    created_at: "2026-11-04T00:01:00Z".to_owned(),
+                },
+                0,
+                &["S1_BURST_A".to_owned()],
+                &initial_items,
+            )
+            .unwrap();
+
+        // Cold core_restore populates CachedTaskSnapshotHeader; warm core_restore exercises cached header projection.
+        let cold = store.core_restore(false).unwrap();
+        let cold_task = cold
+            .tasks
+            .iter()
+            .find(|t| t.task_id == "burst-running-task")
+            .unwrap();
+        assert_eq!(cold_task.total_bytes, Some(150_900_000));
+        assert_eq!(cold_task.source_total_bytes, Some(150_900_000));
+
+        let warm = store.core_restore(false).unwrap();
+        let warm_task = warm
+            .tasks
+            .iter()
+            .find(|t| t.task_id == "burst-running-task")
+            .unwrap();
+        assert_eq!(warm_task.total_bytes, Some(150_900_000));
+        assert_eq!(warm_task.source_total_bytes, Some(150_900_000));
+
+        // Appending a second Burst scene stores its .tiff + .xml in task_membership_additions.
+        let appended_items =
+            insar_core::freeze_burst_task_items(&[&parent_b], insar_core::BurstAssetPolicy::All)
+                .unwrap();
+        let current_rev = warm_task.revision;
+        let append_identity = crate::StoreBurstAppendIdentity {
+            request_id: "req-burst-append-live".to_owned(),
+            task_id: "burst-running-task".to_owned(),
+            selected_product_ids: vec!["S1_BURST_B".to_owned()],
+            expected_task_revision: current_rev,
+            event_id: "evt-burst-append-live".to_owned(),
+            occurred_at: "2026-11-04T00:02:00Z".to_owned(),
+        };
+        store
+            .append_burst_items_with_receipt(
+                &crate::StoreAppendExplicitTaskItemsRequest {
+                    task_id: "burst-running-task".to_owned(),
+                    expected_revision: current_rev,
+                    event_id: "evt-burst-append-live".to_owned(),
+                    occurred_at: "2026-11-04T00:02:00Z".to_owned(),
+                    source_item_ids: vec!["S1_BURST_B".to_owned()],
+                    task_items: appended_items,
+                },
+                None,
+                &append_identity,
+            )
+            .unwrap();
+
+        let after_append_cold = store.core_restore(false).unwrap();
+        let after_append_cold_task = after_append_cold
+            .tasks
+            .iter()
+            .find(|t| t.task_id == "burst-running-task")
+            .unwrap();
+        assert_eq!(after_append_cold_task.total_bytes, Some(311_000_000));
+        assert_eq!(after_append_cold_task.source_total_bytes, Some(311_000_000));
+
+        let after_append_warm = store.core_restore(false).unwrap();
+        let after_append_warm_task = after_append_warm
+            .tasks
+            .iter()
+            .find(|t| t.task_id == "burst-running-task")
+            .unwrap();
+        assert_eq!(after_append_warm_task.total_bytes, Some(311_000_000));
+        assert_eq!(after_append_warm_task.source_total_bytes, Some(311_000_000));
+
+        // Invariant: NISAR online-subset item before planning must keep total_bytes == None in telemetry.
+        store
+            .connection
+            .execute(
+                "INSERT INTO task_snapshots(task_id, batch_id, provider_id, created_at, output_root, layout, snapshot_json) \
+                 VALUES ('nisar-preplan', 'burst-batch-live', 'asf.nisar', '2026-11-04T00:03:00Z', '/tmp/nisar', 'direct', ?1)",
+                [serde_json::to_string(&json!({
+                    "selected_products": [{
+                        "item_id": "NISAR_SCENE_01",
+                        "provider_id": "asf.nisar",
+                        "display_name": "NISAR_SCENE_01.h5",
+                        "metadata": { "delivery_kind": "remote_derived_subset_v2" },
+                        "payload": { "file_size_remote": 37_961_198_973_i64 }
+                    }]
+                }))
+                .unwrap()],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO task_runtime(task_id, status, revision, updated_at, state_json) \
+                 VALUES ('nisar-preplan', 'running', 1, '2026-11-04T00:03:01Z', ?1)",
+                [serde_json::to_string(&json!({
+                    "selected_item_ids": ["NISAR_SCENE_01"],
+                    "active_item_ids": ["NISAR_SCENE_01"],
+                    "completed_item_ids": [],
+                    "failed_item_ids": [],
+                    "skipped_item_ids": [],
+                    "cancelled_item_ids": [],
+                    "paused_item_ids": [],
+                    "task_paused": false
+                }))
+                .unwrap()],
+            )
+            .unwrap();
+        let telemetries =
+            load_task_telemetries(&store.connection, &["nisar-preplan".to_owned()]).unwrap();
+        assert_eq!(telemetries.get("nisar-preplan").unwrap().total_bytes, None);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));
+        }
+    }
 }
 
 // Query-local projections of authoritative rows, not another cache or Store.
@@ -4853,7 +5210,7 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
             JOIN included i ON i.task_id=t.task_id
             JOIN task_runtime r ON r.task_id=t.task_id
             WHERE json_valid(t.snapshot_json) AND json_valid(r.state_json)
-          ), frozen AS MATERIALIZED (
+          ), frozen_raw AS (
             SELECT t.task_id,
               COALESCE(json_extract(candidate.value, '$.item_id'),
                        json_extract(candidate.value, '$.item.item_id')) AS item_id,
@@ -4872,7 +5229,30 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
               CASE WHEN COALESCE(
                 json_extract(candidate.value, '$.metadata.delivery_kind'),
                 json_extract(candidate.value, '$.item.metadata.delivery_kind')
-              ) = 'remote_derived_subset_v2' THEN 1 ELSE 0 END AS is_nisar_subset
+              ) = 'remote_derived_subset_v2' THEN 1 ELSE 0 END AS is_nisar_subset,
+              CASE WHEN COALESCE(
+                json_extract(candidate.value, '$.asset_access.role'),
+                json_extract(candidate.value, '$.item.asset_access.role'),
+                json_extract(candidate.value, '$.payload.asset_role'),
+                json_extract(candidate.value, '$.item.payload.asset_role'),
+                json_extract(candidate.value, '$.metadata.asset_role'),
+                json_extract(candidate.value, '$.item.metadata.asset_role')
+              ) = 'metadata'
+              AND (
+                COALESCE(
+                  json_extract(candidate.value, '$.execution_policy.policy_id'),
+                  json_extract(candidate.value, '$.item.execution_policy.policy_id')
+                ) = 'asf.sentinel-1.burst.asset.v1'
+                OR COALESCE(
+                  json_extract(candidate.value, '$.payload.burst_asset'),
+                  json_extract(candidate.value, '$.item.payload.burst_asset')
+                ) = 1
+                OR COALESCE(
+                  json_extract(candidate.value, '$.metadata.burst_asset_policy'),
+                  json_extract(candidate.value, '$.item.metadata.burst_asset_policy'),
+                  ''
+                ) <> ''
+              ) THEN 1 ELSE 0 END AS is_burst_metadata_sidecar
             FROM task_inputs t
             JOIN json_each(
               CASE
@@ -4885,6 +5265,61 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
                 ELSE json('[]')
               END
             ) candidate
+            UNION ALL
+            SELECT m.task_id,
+              COALESCE(json_extract(m.item_json, '$.item_id'),
+                       json_extract(m.item_json, '$.item.item_id')) AS item_id,
+              COALESCE(
+                json_extract(m.item_json, '$.asset_access.expected_size_bytes'),
+                json_extract(m.item_json, '$.item.asset_access.expected_size_bytes'),
+                CASE WHEN json_type(m.item_json, '$.payload.file_size_remote') = 'integer'
+                  AND typeof(json_extract(m.item_json, '$.payload.file_size_remote')) = 'integer'
+                  AND json_extract(m.item_json, '$.payload.file_size_remote') >= 0
+                  THEN json_extract(m.item_json, '$.payload.file_size_remote') END,
+                CASE WHEN json_type(m.item_json, '$.item.payload.file_size_remote') = 'integer'
+                  AND typeof(json_extract(m.item_json, '$.item.payload.file_size_remote')) = 'integer'
+                  AND json_extract(m.item_json, '$.item.payload.file_size_remote') >= 0
+                  THEN json_extract(m.item_json, '$.item.payload.file_size_remote') END
+              ) AS frozen_total,
+              CASE WHEN COALESCE(
+                json_extract(m.item_json, '$.metadata.delivery_kind'),
+                json_extract(m.item_json, '$.item.metadata.delivery_kind')
+              ) = 'remote_derived_subset_v2' THEN 1 ELSE 0 END AS is_nisar_subset,
+              CASE WHEN COALESCE(
+                json_extract(m.item_json, '$.asset_access.role'),
+                json_extract(m.item_json, '$.item.asset_access.role'),
+                json_extract(m.item_json, '$.payload.asset_role'),
+                json_extract(m.item_json, '$.item.payload.asset_role'),
+                json_extract(m.item_json, '$.metadata.asset_role'),
+                json_extract(m.item_json, '$.item.metadata.asset_role')
+              ) = 'metadata'
+              AND (
+                COALESCE(
+                  json_extract(m.item_json, '$.execution_policy.policy_id'),
+                  json_extract(m.item_json, '$.item.execution_policy.policy_id')
+                ) = 'asf.sentinel-1.burst.asset.v1'
+                OR COALESCE(
+                  json_extract(m.item_json, '$.payload.burst_asset'),
+                  json_extract(m.item_json, '$.item.payload.burst_asset')
+                ) = 1
+                OR COALESCE(
+                  json_extract(m.item_json, '$.metadata.burst_asset_policy'),
+                  json_extract(m.item_json, '$.item.metadata.burst_asset_policy'),
+                  ''
+                ) <> ''
+              ) THEN 1 ELSE 0 END AS is_burst_metadata_sidecar
+            FROM task_inputs t
+            JOIN task_membership_additions m ON m.task_id = t.task_id
+            WHERE json_valid(m.item_json)
+          ), frozen AS MATERIALIZED (
+            SELECT task_id,
+              item_id,
+              MAX(frozen_total) AS frozen_total,
+              MAX(is_nisar_subset) AS is_nisar_subset,
+              MAX(is_burst_metadata_sidecar) AS is_burst_metadata_sidecar
+            FROM frozen_raw
+            WHERE item_id IS NOT NULL
+            GROUP BY task_id, item_id
           ), state_paths(path, priority) AS (
             VALUES ('$.completed_item_ids', 1), ('$.failed_item_ids', 2),
                    ('$.skipped_item_ids', 3), ('$.cancelled_item_ids', 4),
@@ -4899,6 +5334,7 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
           ), selected AS (
             SELECT r.task_id, selected.value AS item_id, candidate.frozen_total,
               COALESCE(candidate.is_nisar_subset, 0) AS is_nisar_subset,
+              COALESCE(candidate.is_burst_metadata_sidecar, 0) AS is_burst_metadata_sidecar,
               CASE state.priority
                 WHEN 0 THEN 'paused' WHEN 1 THEN 'completed' WHEN 2 THEN 'failed'
                 WHEN 3 THEN 'skipped' WHEN 4 THEN 'cancelled' WHEN 5 THEN 'paused'
@@ -4909,7 +5345,7 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
             LEFT JOIN frozen candidate ON candidate.task_id=r.task_id AND candidate.item_id=selected.value
           ), per_item AS (
             SELECT s.task_id, s.item_id, s.runtime_status, p.bytes_completed, p.bytes_per_second,
-              p.status AS progress_status, r.bytes_written,
+              p.status AS progress_status, r.bytes_written, s.is_burst_metadata_sidecar,
               CASE WHEN r.outcome IN ('completed','skipped')
                 THEN COALESCE(r.bytes_written, r.last_known_total_bytes, p.last_known_total_bytes,
                   CASE WHEN s.is_nisar_subset = 0 THEN s.frozen_total END)
@@ -4931,7 +5367,7 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
             COALESCE(SUM(CASE WHEN p.runtime_status IN ('completed','failed','skipped','cancelled') THEN COALESCE(p.bytes_written, p.bytes_completed, 0) ELSE 0 END),0),
             COALESCE(SUM(CASE WHEN p.runtime_status='active' THEN COALESCE(p.bytes_completed,0) ELSE 0 END),0),
             COALESCE(SUM(CASE WHEN p.runtime_status NOT IN ('completed','failed','skipped','cancelled','active') THEN COALESCE(p.bytes_completed,0) ELSE 0 END),0),
-            CASE WHEN SUM(CASE WHEN p.effective_total IS NULL THEN 1 ELSE 0 END)=0 THEN SUM(p.effective_total) END,
+            CASE WHEN SUM(CASE WHEN p.effective_total IS NULL AND p.is_burst_metadata_sidecar = 0 THEN 1 ELSE 0 END)=0 AND SUM(CASE WHEN p.effective_total IS NOT NULL THEN 1 ELSE 0 END) > 0 THEN SUM(COALESCE(p.effective_total, 0)) END,
             COALESCE(SUM(CASE WHEN p.runtime_status='active' THEN COALESCE(p.bytes_per_second,0) ELSE 0 END),0),
             a.item_id, a.bytes_completed, a.effective_total,
             COALESCE(t.transfer_active_millis, 0), t.network_bytes_received,
@@ -6290,6 +6726,7 @@ mod telemetry_query_tests {
                     delivery_rejected_count: None,
                     operation: None,
                     item_source_sizes: HashMap::new(),
+                    burst_metadata_sidecar_ids: HashSet::new(),
                     legacy_candidate_ids: None,
                     membership_additions_len: 0,
                     last_accessed_tick: 0,

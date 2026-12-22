@@ -174,8 +174,11 @@ export const agent: Messages["agent"] = {
   conclusion: {
     expandDetails: "Expand details",
     collapseDetails: "Collapse details",
-    verifiedSources: "Verified web sources",
-    fetchedBadge: "Fetched",
+    verifiedSources: "Referenced {count} sources",
+    citedSourcesPill: "Referenced {count} sources",
+    fetchedBadge: "Full text read",
+    citedBadge: "Cited",
+    toggleSourcesAria: "Toggle referenced sources",
     uncited: "No evidence cited",
     evidence: "Evidence",
     referenceCount: "({count} references)",

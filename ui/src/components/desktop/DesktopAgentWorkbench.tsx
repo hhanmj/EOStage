@@ -104,6 +104,12 @@ import {
   type ManualWorkbenchHandoffAvailability,
   type WorkbenchHandoffSnapshot,
 } from "@/shell/api/workbenchAgentHandoff";
+import {
+  getGeeLayerStoreSnapshot,
+  subscribeGeeLayerStore,
+  type GeeLayerStoreSnapshot,
+} from "@/lib/geeCloudSuiteClient";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
@@ -628,6 +634,75 @@ function normalizeInlineReasoning(text: string): string {
 function normalizeTerminalReplyText(text: string): string {
   // 只统一换行符；不能折叠内部空白，否则代码块缩进或 Markdown 软换行可能改变语义。
   return text.replace(/\r\n?/g, "\n");
+}
+
+interface TurnWorkProcessTreeProps {
+  turnKey: string;
+  isActive: boolean;
+  isPaused?: boolean;
+  isCancelling?: boolean;
+  pausedAccumMs?: number;
+  pauseStartedAtMs?: number | null;
+  frozenAtMs?: number | null;
+  isExpanded: boolean;
+  onToggle: () => void;
+  startedAtMs: number | null;
+  durationMs: number;
+  toolStepCount: number;
+  runningToolHint: string | null;
+  liveSummaryPreview: string | null;
+  children: React.ReactNode;
+}
+
+function TurnWorkProcessTree({
+  turnKey,
+  isActive,
+  isPaused,
+  isCancelling,
+  pausedAccumMs,
+  pauseStartedAtMs,
+  frozenAtMs,
+  isExpanded,
+  onToggle,
+  startedAtMs,
+  durationMs,
+  toolStepCount,
+  runningToolHint,
+  liveSummaryPreview,
+  children,
+}: TurnWorkProcessTreeProps) {
+  return (
+    <div
+      data-testid="agent-turn-process-block"
+      className="flex flex-col gap-1 w-full"
+    >
+      <UnifiedTurnProcessHeader
+        key={`turn-fold-${turnKey}`}
+        turnKey={turnKey}
+        isActive={isActive}
+        isPaused={isPaused}
+        isCancelling={isCancelling}
+        pausedAccumMs={pausedAccumMs}
+        pauseStartedAtMs={pauseStartedAtMs}
+        frozenAtMs={frozenAtMs}
+        isExpanded={isExpanded}
+        onToggle={onToggle}
+        startedAtMs={startedAtMs}
+        durationMs={durationMs}
+        toolStepCount={toolStepCount}
+        runningToolHint={runningToolHint}
+        liveSummaryPreview={liveSummaryPreview}
+      />
+      {isExpanded && (
+        <div
+          data-testid="agent-turn-process-tree-body"
+          className="ml-[7px] border-l border-sp-line pl-3 flex flex-col gap-1.5 pt-1 w-full"
+        >
+          {children}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function terminalReplyText(item: StreamItem): string | null {
@@ -1730,6 +1805,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
     onAgentSessionBatchSettled,
   ]);
 
+  const agentMapWorkspaceId: MapWorkspaceId = activeSessionId
+    ? `agent:${activeSessionId}`
+    : "agent:draft";
+  const [agentGeeLayerSnap, setAgentGeeLayerSnap] = useState<GeeLayerStoreSnapshot>(() =>
+    getGeeLayerStoreSnapshot(agentMapWorkspaceId)
+  );
+  useEffect(() => {
+    setAgentGeeLayerSnap(getGeeLayerStoreSnapshot(agentMapWorkspaceId));
+    return subscribeGeeLayerStore(() => {
+      setAgentGeeLayerSnap(getGeeLayerStoreSnapshot(agentMapWorkspaceId));
+    });
+  }, [agentMapWorkspaceId]);
+  const hasAgentGeeLayers = agentGeeLayerSnap.layers.length > 0;
+
   const fitScenesOrAoiBounds = useCallback(
     (poolScenes: readonly SceneRow[]) => {
       const bboxPool = poolScenes
@@ -1751,11 +1840,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
         triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
         return;
       }
+      const topGeeBbox = getGeeLayerStoreSnapshot(agentMapWorkspaceId).layers[0]?.bbox;
+      if (topGeeBbox && topGeeBbox.every(Number.isFinite)) {
+        triggerFocusBounds({
+          west: topGeeBbox[0],
+          south: topGeeBbox[1],
+          east: topGeeBbox[2],
+          north: topGeeBbox[3],
+          crs: "EPSG:4326",
+        });
+        return;
+      }
       if (workbenchAoi) {
         triggerFocusBounds(workbenchAoi);
       }
     },
-    [triggerFocusBounds, workbenchAoi]
+    [agentMapWorkspaceId, triggerFocusBounds, workbenchAoi]
   );
 
   const handleSelectDatasetFilter = useCallback(
@@ -1794,8 +1894,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
   }, [activeSessionId, workingGeometry, workbenchAoi]);
 
   const handleFocusScenesOnMap = useCallback(
-    async (opts?: { itemIds?: string[]; batchId?: string | null; bbox?: Bbox | null }) => {
+    async (opts?: {
+      itemIds?: string[];
+      batchId?: string | null;
+      bbox?: Bbox | null;
+      preferGeeLayerZoom?: boolean;
+    }) => {
       openSplitPanel("map");
+      if (opts?.preferGeeLayerZoom) {
+        const geeSnap = getGeeLayerStoreSnapshot(agentMapWorkspaceId);
+        const targetBbox = geeSnap.zoomTarget?.bbox ?? geeSnap.layers[0]?.bbox;
+        if (targetBbox && targetBbox.every(Number.isFinite)) {
+          triggerFocusBounds({
+            west: targetBbox[0],
+            south: targetBbox[1],
+            east: targetBbox[2],
+            north: targetBbox[3],
+            crs: "EPSG:4326",
+          });
+          return;
+        }
+        if (opts.bbox) {
+          triggerFocusBounds(opts.bbox);
+          return;
+        }
+        if (workbenchAoi) {
+          triggerFocusBounds(workbenchAoi);
+        }
+        return;
+      }
       const targetIds = Array.isArray(opts?.itemIds)
         ? opts!.itemIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
         : [];
@@ -1914,6 +2041,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     },
     [
       activeSessionId,
+      agentMapWorkspaceId,
       effectiveActiveBatchId,
       effectiveActiveResourceId,
       effectiveBatchCollection.batches,
@@ -2875,7 +3003,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       try {
         const inspected = await inspectLocalGisFile(att.localPath, { renderPreview: true });
         if (!isCurrent()) return;
-        const pushed = pushLocalGisResultToMapLayer(inspected);
+        const pushed = pushLocalGisResultToMapLayer(inspected, agentMapWorkspaceId);
         if (!pushed.ok) {
           setAttachmentError(pushed.error);
           return;
@@ -2890,7 +3018,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         );
       }
     },
-    [openSplitPanel, triggerFocusBounds, t]
+    [agentMapWorkspaceId, openSplitPanel, triggerFocusBounds, t]
   );
 
   const handleAgentNativeDroppedPaths = useCallback(
@@ -3866,10 +3994,31 @@ function saveStoredSessionDraft(key: string, value: string): void {
         durationMs: number;
         toolStepCount: number;
         runningToolHint: string | null;
-        inlineConclusionThinkingText: string | null;
-        inlineConclusionThinkingMs: number | null;
       }
     >();
+    const processGroupByFirstIdx = new Map<
+      number,
+      {
+        turnKey: string;
+        isActive: boolean;
+        isPaused: boolean;
+        isCancelling: boolean;
+        pausedAccumMs: number;
+        pauseStartedAtMs: number | null;
+        frozenAtMs: number | null;
+        isExpanded: boolean;
+        startedAtMs: number | null;
+        durationMs: number;
+        toolStepCount: number;
+        runningToolHint: string | null;
+        itemIndices: number[];
+        leadingInlineThinking: { text: string; durationMs: number | null } | null;
+        trailingInlineThinking: { text: string; durationMs: number | null } | null;
+        ownsActiveLiveDelta: boolean;
+      }
+    >();
+    const nonFirstCollapsibleSet = new Set<number>();
+    const turnHasProcessBlockByItemIdx = new Set<number>();
     const byRunId = new Map<
       string,
       {
@@ -3892,6 +4041,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (forcedSubscene || classifiedItems.length === 0) {
       return {
         byItemIdx,
+        processGroupByFirstIdx,
+        nonFirstCollapsibleSet,
+        turnHasProcessBlockByItemIdx,
         byRunId,
         suppressedConclusionIndices,
         suppressedDuplicateTerminalIndices,
@@ -3922,15 +4074,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const isTurnActive =
         (activeRunId !== null && turnRunIds.has(activeRunId)) ||
         runs.some((r) => r.status === "running" && turnRunIds.has(r.run_id));
-      const hasTerminalFailure = classifiedItems
-        .slice(range.start, range.end + 1)
-        .some((item) => item.kind === "error" || item.kind === "stop_all");
+      const hasTerminalFailure =
+        classifiedItems
+          .slice(range.start, range.end + 1)
+          .some((item) => item.kind === "error" || item.kind === "stop_all") ||
+        runs.some(
+          (r) =>
+            turnRunIds.has(r.run_id) &&
+            (r.status === "failed" || r.status === "cancelled")
+        );
 
       // 完成态按事件顺序选择最后一条终态：混合 message/conclusion 终态可能分别到达。
-      // 若固定优先 conclusion，后到正文会被误当作中间回复，导致终稿顺序颠倒、
-      // 全部回复模式下重复显示/重复结束控件。同文终态则保留结论表示，避免丢失 claims、
-      // 引用核验与关联任务等结构化元数据。运行中仍只把已到达的 conclusion 视作终态，
-      // 避免流式 assistant message 被提前当作最终回答而脱离工作过程。
+      // 同文终态保留结论表示以保留 claims 与引用核验元数据；运行中只把已到达的 conclusion 视作终态。
       const terminalReplyIndices: number[] = [];
       let activeConclusionIdx = -1;
       for (let i = range.start; i <= range.end; i++) {
@@ -3961,6 +4116,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
               break;
             }
           }
+        }
+      }
+      // 异常/取消回合保护：若候选终稿是在工具调用或后续思考之前发出的中间口播 message，
+      // 严禁将其误判为最终回答脱离工作过程树，必须一并收纳进 <TurnWorkProcessTree>。
+      if (
+        !isTurnActive &&
+        hasTerminalFailure &&
+        finalReplyIdx >= 0 &&
+        classifiedItems[finalReplyIdx].kind === "message"
+      ) {
+        let hasSubsequentProcessAfterCandidate = false;
+        for (let j = finalReplyIdx + 1; j <= range.end; j++) {
+          const afterIt = classifiedItems[j];
+          if (
+            afterIt.kind === "thinking" ||
+            afterIt.kind === "tool_group" ||
+            afterIt.kind === "plan_card"
+          ) {
+            hasSubsequentProcessAfterCandidate = true;
+            break;
+          }
+        }
+        if (hasSubsequentProcessAfterCandidate) {
+          finalReplyIdx = -1;
         }
       }
       const finalReplyText =
@@ -4226,22 +4405,39 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
 
-      let inlineConclusionThinkingText: string | null = null;
-      let inlineConclusionThinkingMs: number | null = null;
+      let leadingInlineThinking: { text: string; durationMs: number | null } | null = null;
+      let trailingInlineThinking: { text: string; durationMs: number | null } | null = null;
       if (finalReplyIdx >= 0) {
         const finalIt = classifiedItems[finalReplyIdx];
         if (finalIt.kind === "conclusion") {
           suppressedConclusionIndices.add(finalReplyIdx);
-          if (
-            !hasStandaloneThinking &&
-            typeof finalIt.thinking_text === "string" &&
-            finalIt.thinking_text.trim().length > 0
-          ) {
-            inlineConclusionThinkingText = finalIt.thinking_text;
-            inlineConclusionThinkingMs =
-              typeof finalIt.thinking_ms === "number" ? finalIt.thinking_ms : null;
+        }
+        if (finalIt.kind === "conclusion" || finalIt.kind === "message") {
+          const rawFinalThinking =
+            typeof finalIt.thinking_text === "string" ? finalIt.thinking_text.trim() : "";
+          const isDuplicateStandalone =
+            rawFinalThinking.length > 0 &&
+            Boolean(
+              standaloneThinkingTextsByRunId
+                .get(finalIt.run_id)
+                ?.has(normalizeInlineReasoning(rawFinalThinking))
+            );
+          if (rawFinalThinking.length > 0 && !isDuplicateStandalone) {
+            const node = {
+              text: finalIt.thinking_text as string,
+              durationMs: typeof finalIt.thinking_ms === "number" ? finalIt.thinking_ms : null,
+            };
+            if (!hasStandaloneThinking && intermediateAssistantReplyIndices.length === 0) {
+              leadingInlineThinking = node;
+            } else {
+              trailingInlineThinking = node;
+            }
           }
         }
+      }
+
+      for (let i = range.start; i <= range.end; i++) {
+        turnHasProcessBlockByItemIdx.add(i);
       }
 
       const hasSubsequentUserInput = range.end < classifiedItems.length - 1;
@@ -4257,6 +4453,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 ? true
                 : false;
       const firstIdx = collapsibleIndices[0];
+      const ownsActiveLiveDelta = Boolean(
+        isTurnActive && activeRunId !== null && turnRunIds.has(activeRunId)
+      );
 
       if (isTurnActive) {
         for (const rid of turnRunIds) {
@@ -4267,6 +4466,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
 
+      processGroupByFirstIdx.set(firstIdx, {
+        turnKey,
+        isActive: effectiveTurnActive,
+        isPaused: isTurnParked,
+        isCancelling: isTurnCancelling,
+        pausedAccumMs,
+        pauseStartedAtMs,
+        frozenAtMs,
+        isExpanded,
+        startedAtMs,
+        durationMs,
+        toolStepCount,
+        runningToolHint,
+        itemIndices: [...collapsibleIndices],
+        leadingInlineThinking,
+        trailingInlineThinking,
+        ownsActiveLiveDelta,
+      });
       for (const rid of turnRunIds) {
         byRunId.set(rid, {
           isActive: effectiveTurnActive,
@@ -4281,6 +4498,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
 
       for (const cIdx of collapsibleIndices) {
+        if (cIdx !== firstIdx) {
+          nonFirstCollapsibleSet.add(cIdx);
+        }
         byItemIdx.set(cIdx, {
           turnKey,
           isActive: effectiveTurnActive,
@@ -4295,14 +4515,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
           durationMs,
           toolStepCount,
           runningToolHint,
-          inlineConclusionThinkingText: cIdx === firstIdx ? inlineConclusionThinkingText : null,
-          inlineConclusionThinkingMs: cIdx === firstIdx ? inlineConclusionThinkingMs : null,
         });
       }
     }
 
     return {
       byItemIdx,
+      processGroupByFirstIdx,
+      nonFirstCollapsibleSet,
+      turnHasProcessBlockByItemIdx,
       byRunId,
       suppressedConclusionIndices,
       suppressedDuplicateTerminalIndices,
@@ -4313,6 +4534,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     };
   }, [
     activeRunId,
+    activeRunStartedAtMs,
     activeRunParkedForConfirm,
     activeRunParkedForQuestion,
     allConfirmPlanIds,
@@ -5529,7 +5751,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               >
                 <WorkbenchMap
                   key="agent-map-unified"
-                  mapWorkspaceId={activeSessionId ? `agent:${activeSessionId}` : "agent:draft"}
+                  mapWorkspaceId={agentMapWorkspaceId}
                   sessionResetKey={`${activeSessionId ?? "draft"}:${newChatNonce ?? 0}`}
                   isVisible={Boolean(isPanelOpen && !isVisuallyCollapsed && panelTab === "map" && dockMode !== "full")}
                   declutter
@@ -5614,7 +5836,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onClearSwipe={clearSwipe}
                   topControls={
                     <>
-                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi)) && (
+                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
                         <span
                           data-testid="agent-map-provenance-badge"
                           className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text inline-flex items-center gap-1.5 shadow-overlay select-none"
@@ -5623,11 +5845,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           <span>
                             {effectiveScenes.length > 0
                               ? `来自当前对话 · ${effectiveBatchTotalCount ?? effectiveScenes.length} 景`
-                              : "当前对话研究区"}
+                              : hasAgentGeeLayers
+                                ? `来自当前对话 · ${agentGeeLayerSnap.layers.length} 个云端/矢量图层`
+                                : "当前对话研究区"}
                           </span>
                         </span>
                       )}
-                      {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi)) && (
+                      {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
                         <button
                           type="button"
                           data-testid="btn-sync-agent-to-workbench"
@@ -5644,7 +5868,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           <span>同步到地图工作台</span>
                         </button>
                       )}
-                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi)) && (
+                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
                         <button
                           type="button"
                           data-testid="btn-agent-fit-bounds"
@@ -6496,57 +6720,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     )
                   ) : (
                     <>
-                      {turnProcessMeta.renderItemIndices.map((idx) => {
+                      {(() => {
+                      const renderStreamItemNode = (idx: number): React.ReactNode => {
                       const item = classifiedItems[idx];
-                      if (turnProcessMeta.suppressedDuplicateTerminalIndices.has(idx)) return null;
-                      const foldMeta = turnProcessMeta.byItemIdx.get(idx);
-                      const foldToggle =
-                        foldMeta && foldMeta.isFirst ? (
-                          <UnifiedTurnProcessHeader
-                            key={`turn-fold-${foldMeta.turnKey}`}
-                            turnKey={foldMeta.turnKey}
-                            isActive={foldMeta.isActive}
-                            isPaused={foldMeta.isPaused}
-                            isCancelling={foldMeta.isCancelling}
-                            pausedAccumMs={foldMeta.pausedAccumMs}
-                            pauseStartedAtMs={foldMeta.pauseStartedAtMs}
-                            frozenAtMs={foldMeta.frozenAtMs}
-                            isExpanded={foldMeta.isExpanded}
-                            onToggle={() => toggleTurnExpand(foldMeta.turnKey, foldMeta.isExpanded)}
-                            startedAtMs={foldMeta.startedAtMs}
-                            durationMs={foldMeta.durationMs}
-                            toolStepCount={foldMeta.toolStepCount}
-                            runningToolHint={foldMeta.runningToolHint}
-                            liveSummaryPreview={
-                              foldMeta.isActive &&
-                              !foldMeta.isExpanded &&
-                              liveDelta &&
-                              liveDelta.thinkingText.trim().length > 0
-                                ? liveDelta.thinkingText
-                                    .trim()
-                                    .split(/\r?\n/)
-                                    .map((l) => l.trim())
-                                    .filter(Boolean)
-                                    .slice(-1)[0]
-                                : null
-                            }
-                          />
-                        ) : null;
-
-                      if (foldMeta && !foldMeta.isExpanded) {
-                        if (!foldToggle) return null;
-                        return (
-                          <div
-                            key={`turn-fold-wrap-${foldMeta.turnKey}`}
-                            data-testid="agent-turn-process-block"
-                            className="flex flex-col gap-1 w-full"
-                          >
-                            {foldToggle}
-                          </div>
-                        );
+                      if (!item || turnProcessMeta.suppressedDuplicateTerminalIndices.has(idx)) {
+                        return null;
                       }
-
-                      const renderedItem = (() => {
+                      const foldMeta = turnProcessMeta.byItemIdx.get(idx);
                       switch (item.kind) {
                         case "message": {
                           const isUser = item.role === "user";
@@ -6786,20 +6966,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 data-testid="agent-assistant-message"
                                 className="flex-1 min-w-0 flex flex-col gap-2 text-sm leading-[1.65] text-sp-text break-words select-text"
                               >
-                                <AgentThinkingCard
-                                  status="done"
-                                  thinkingText={item.thinking_text}
-                                  durationMs={
-                                    item.thinking_ms ??
-                                    (lastTerminalIdxByRunId.get(item.run_id) === idx
-                                      ? (turnDurationMsByRun.get(item.run_id) ?? null)
-                                      : null)
-                                  }
-                                  showElapsedWithoutText={
-                                    lastTerminalIdxByRunId.get(item.run_id) === idx &&
-                                    !runsWithStandaloneThinkingCard.has(item.run_id)
-                                  }
-                                />
+                                {!turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx) && (
+                                  <AgentThinkingCard
+                                    status="done"
+                                    thinkingText={item.thinking_text}
+                                    durationMs={
+                                      item.thinking_ms ??
+                                      (lastTerminalIdxByRunId.get(item.run_id) === idx
+                                        ? (turnDurationMsByRun.get(item.run_id) ?? null)
+                                        : null)
+                                    }
+                                    showElapsedWithoutText={
+                                      lastTerminalIdxByRunId.get(item.run_id) === idx &&
+                                      !runsWithStandaloneThinkingCard.has(item.run_id)
+                                    }
+                                  />
+                                )}
                                 <AgentMarkdownRenderer content={item.text} />
                                 <AgentExportedFileResults files={exportedFilesByReplyIndex.get(idx) ?? []} />
                                 {isFinalReply && (
@@ -7047,8 +7229,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 fallbackDurationMs={turnDurationMsByRun.get(item.run_id) ?? null}
                                 suppressThinkingHeader={
                                   runsWithStandaloneThinkingCard.has(item.run_id) ||
-                                  turnProcessMeta.suppressedConclusionIndices.has(idx)
+                                  turnProcessMeta.suppressedConclusionIndices.has(idx) ||
+                                  (!foldMeta && turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx))
                                 }
+                                embeddedInTurn={Boolean(foldMeta)}
                                 usageTotal={
                                   isLastTerminalForRun || isSelectedFinalReply
                                     ? (usageTotalByRun.get(item.run_id) ?? null)
@@ -7235,7 +7419,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   key={`${activeSessionId || "local"}:${item.run_id}:${item.call_id}:${item.seq}`}
                                   toolId={item.tool_id}
                                   summary={item.summary}
-                                  onViewOnMap={() => void handleFocusScenesOnMap()}
+                                  mapWorkspaceId={agentMapWorkspaceId}
+                                  onViewOnMap={() =>
+                                    void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
+                                  }
                                 />
                               </div>
                             );
@@ -7248,7 +7435,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 toolArgs={item.tool_args}
                                 summary={item.summary}
                                 scriptPreview={item.script_preview}
-                                onViewOnMap={() => void handleFocusScenesOnMap()}
+                                mapWorkspaceId={agentMapWorkspaceId}
+                                onViewOnMap={() =>
+                                  void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
+                                }
                               />
                             </div>
                           );
@@ -7261,70 +7451,162 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         default:
                           return null;
                       }
-                      })();
+                      };
 
-                      if (foldMeta) {
-                        const prevHasFold =
-                          idx > 0 &&
-                          turnProcessMeta.byItemIdx.get(idx - 1)?.turnKey === foldMeta.turnKey;
-                        const inlineConclusionThinkingNode =
-                          foldMeta.inlineConclusionThinkingText ? (
-                            <AgentThinkingCard
-                              status="done"
-                              thinkingText={foldMeta.inlineConclusionThinkingText}
-                              durationMs={foldMeta.inlineConclusionThinkingMs}
-                              outerActive={foldMeta.isActive}
-                              maxDurationMs={
-                                !foldMeta.isActive && foldMeta.durationMs > 0
-                                  ? foldMeta.durationMs
-                                  : undefined
-                              }
-                              outerWorkClock={
-                                foldMeta.startedAtMs &&
-                                (foldMeta.isActive ||
-                                  foldMeta.isPaused ||
-                                  foldMeta.isCancelling)
-                                  ? {
-                                      startedAtMs: foldMeta.startedAtMs,
-                                      pausedAccumMs: foldMeta.pausedAccumMs,
-                                      pauseStartedAtMs: foldMeta.pauseStartedAtMs,
-                                      frozenAtMs: foldMeta.frozenAtMs,
-                                    }
-                                  : undefined
-                              }
-                              stepDetailMode={stepDetailMode}
-                              embeddedInTurn
-                            />
-                          ) : null;
-                        if (foldToggle) {
+                      const hasLiveDeltaContent = Boolean(
+                        activeRunId &&
+                          liveDelta &&
+                          liveDelta.runId === activeRunId &&
+                          (liveDelta.thinkingStatus === "thinking" ||
+                            liveDelta.thinkingText.trim().length > 0 ||
+                            liveDelta.assistantText.trim().length > 0)
+                      );
+
+                      return turnProcessMeta.renderItemIndices.map((idx) => {
+                        if (turnProcessMeta.suppressedDuplicateTerminalIndices.has(idx)) {
+                          return null;
+                        }
+                        if (turnProcessMeta.nonFirstCollapsibleSet.has(idx)) {
+                          return null;
+                        }
+                        const processGroup = turnProcessMeta.processGroupByFirstIdx.get(idx);
+                        if (processGroup) {
+                          const liveSummaryPreview =
+                            processGroup.isActive &&
+                            !processGroup.isExpanded &&
+                            liveDelta &&
+                            liveDelta.thinkingText.trim().length > 0
+                              ? liveDelta.thinkingText
+                                  .trim()
+                                  .split(/\r?\n/)
+                                  .map((l) => l.trim())
+                                  .filter(Boolean)
+                                  .slice(-1)[0] ?? null
+                              : null;
+                          const showEmbeddedLiveDelta =
+                            processGroup.ownsActiveLiveDelta &&
+                            processGroup.isExpanded &&
+                            hasLiveDeltaContent &&
+                            liveDelta !== null;
+                          const processGroupOuterWorkClock =
+                            processGroup.startedAtMs &&
+                            (processGroup.isActive ||
+                              processGroup.isPaused ||
+                              processGroup.isCancelling)
+                              ? {
+                                  startedAtMs: processGroup.startedAtMs,
+                                  pausedAccumMs: processGroup.pausedAccumMs,
+                                  pauseStartedAtMs: processGroup.pauseStartedAtMs,
+                                  frozenAtMs: processGroup.frozenAtMs,
+                                }
+                              : undefined;
+                          const processGroupMaxDurationMs =
+                            !processGroup.isActive && processGroup.durationMs > 0
+                              ? processGroup.durationMs
+                              : undefined;
                           return (
-                            <div
-                              key={`turn-fold-wrap-${foldMeta.turnKey}`}
-                              data-testid="agent-turn-process-block"
-                              className="flex flex-col gap-1 w-full"
+                            <TurnWorkProcessTree
+                              key={`turn-fold-wrap-${processGroup.turnKey}`}
+                              turnKey={processGroup.turnKey}
+                              isActive={processGroup.isActive}
+                              isPaused={processGroup.isPaused}
+                              isCancelling={processGroup.isCancelling}
+                              pausedAccumMs={processGroup.pausedAccumMs}
+                              pauseStartedAtMs={processGroup.pauseStartedAtMs}
+                              frozenAtMs={processGroup.frozenAtMs}
+                              isExpanded={processGroup.isExpanded}
+                              onToggle={() =>
+                                toggleTurnExpand(processGroup.turnKey, processGroup.isExpanded)
+                              }
+                              startedAtMs={processGroup.startedAtMs}
+                              durationMs={processGroup.durationMs}
+                              toolStepCount={processGroup.toolStepCount}
+                              runningToolHint={processGroup.runningToolHint}
+                              liveSummaryPreview={liveSummaryPreview}
                             >
-                              {foldToggle}
-                              <div className="ml-[7px] border-l border-sp-line pl-2.5 flex flex-col gap-1 w-full">
-                                {inlineConclusionThinkingNode}
-                                {renderedItem}
-                              </div>
-                            </div>
+                              {processGroup.leadingInlineThinking && (
+                                <AgentThinkingCard
+                                  status="done"
+                                  thinkingText={processGroup.leadingInlineThinking.text}
+                                  durationMs={processGroup.leadingInlineThinking.durationMs}
+                                  outerActive={processGroup.isActive}
+                                  maxDurationMs={processGroupMaxDurationMs}
+                                  outerWorkClock={processGroupOuterWorkClock}
+                                  stepDetailMode={stepDetailMode}
+                                  embeddedInTurn
+                                />
+                              )}
+                              {processGroup.itemIndices.map((childIdx) =>
+                                renderStreamItemNode(childIdx)
+                              )}
+                              {processGroup.trailingInlineThinking && (
+                                <AgentThinkingCard
+                                  status="done"
+                                  thinkingText={processGroup.trailingInlineThinking.text}
+                                  durationMs={processGroup.trailingInlineThinking.durationMs}
+                                  outerActive={processGroup.isActive}
+                                  maxDurationMs={processGroupMaxDurationMs}
+                                  outerWorkClock={processGroupOuterWorkClock}
+                                  stepDetailMode={stepDetailMode}
+                                  embeddedInTurn
+                                />
+                              )}
+                              {showEmbeddedLiveDelta && liveDelta && (
+                                <div
+                                  data-testid="agent-live-delta-preview"
+                                  style={{
+                                    minHeight:
+                                      liveThinkingExpanded && liveDeltaMinHeight > 0
+                                        ? `${liveDeltaMinHeight}px`
+                                        : undefined,
+                                  }}
+                                  className="flex flex-col w-full select-text"
+                                >
+                                  <div
+                                    ref={liveDeltaInnerRef}
+                                    className="flex-1 min-w-0 flex flex-col gap-1.5 select-text"
+                                  >
+                                    {!classifiedItems.some(
+                                      (it) =>
+                                        it.kind === "thinking" &&
+                                        it.run_id === liveDelta.runId &&
+                                        it.step_index === liveDelta.stepIndex
+                                    ) && (
+                                      <AgentThinkingCard
+                                        status={liveDelta.thinkingStatus}
+                                        thinkingText={liveDelta.thinkingText}
+                                        startedAtMs={
+                                          liveDelta.startedAtMs ?? activeRunStartedAtMs
+                                        }
+                                        durationMs={liveDelta.durationMs}
+                                        outerActive={processGroup.isActive}
+                                        maxDurationMs={processGroupMaxDurationMs}
+                                        outerWorkClock={processGroupOuterWorkClock}
+                                        onExpandedChange={(exp) => {
+                                          setLiveThinkingExpanded(exp);
+                                          if (!exp) setLiveDeltaMinHeight(0);
+                                        }}
+                                        embeddedInTurn
+                                        stepDetailMode={stepDetailMode}
+                                      />
+                                    )}
+                                    {liveDelta.assistantText.trim().length > 0 && (
+                                      <div className="px-1.5 py-0.5 text-xs leading-[1.65] text-sp-text-secondary break-words select-text">
+                                        <AgentMarkdownRenderer
+                                          content={liveDelta.assistantText}
+                                          streaming
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </TurnWorkProcessTree>
                           );
                         }
-                        return (
-                          <div
-                            key={idx}
-                            className={cn(
-                              "ml-[7px] border-l border-sp-line pl-2.5 w-full",
-                              prevHasFold && "-mt-4 pt-1"
-                            )}
-                          >
-                            {renderedItem}
-                          </div>
-                        );
-                      }
-                      return renderedItem;
-                    })}
+                        return renderStreamItemNode(idx);
+                      });
+                      })()}
                     {runs
                       .filter(
                         (r) =>
@@ -7367,37 +7649,31 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     </>
                   )}
 
-                  {/* 实时流式思考与正文增量预览（尚未落盘为最终事件前；若所在轮次已由用户手动折叠且尚无正文，则保持折叠态不重新顶开） */}
+                  {/* 首个工作过程树落盘前的实时流式预览（一旦该轮已有 <TurnWorkProcessTree>，所有未确认的流式思考与工具前过渡正文一律收编入树内，折叠态绝不外泄） */}
                   {activeRunId &&
                     liveDelta &&
                     liveDelta.runId === activeRunId &&
                     (liveDelta.thinkingStatus === "thinking" ||
                       liveDelta.thinkingText.trim().length > 0 ||
                       liveDelta.assistantText.trim().length > 0) &&
-                    !(
-                      turnProcessMeta.collapsedActiveRunIds.has(liveDelta.runId) &&
-                      liveDelta.assistantText.trim().length === 0
-                    ) && (
+                    !turnProcessMeta.activeRunIdsWithHeader.has(liveDelta.runId) && (
                       <div
                         data-testid="agent-live-delta-preview"
                         style={{
                           minHeight:
-                            liveThinkingExpanded &&
-                            !turnProcessMeta.collapsedActiveRunIds.has(liveDelta.runId) &&
-                            liveDeltaMinHeight > 0
+                            liveThinkingExpanded && liveDeltaMinHeight > 0
                               ? `${liveDeltaMinHeight}px`
                               : undefined,
                         }}
                         className="flex flex-col w-full select-text"
                       >
                         <div ref={liveDeltaInnerRef} className="flex-1 min-w-0 flex flex-col gap-2 select-text">
-                          {!turnProcessMeta.collapsedActiveRunIds.has(liveDelta.runId) &&
-                            !classifiedItems.some(
-                              (it) =>
-                                it.kind === "thinking" &&
-                                it.run_id === liveDelta.runId &&
-                                it.step_index === liveDelta.stepIndex
-                            ) &&
+                          {!classifiedItems.some(
+                            (it) =>
+                              it.kind === "thinking" &&
+                              it.run_id === liveDelta.runId &&
+                              it.step_index === liveDelta.stepIndex
+                          ) &&
                             (() => {
                               const liveRunMeta = turnProcessMeta.byRunId.get(liveDelta.runId);
                               const liveOuterActive = liveRunMeta
@@ -7443,9 +7719,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                     setLiveThinkingExpanded(exp);
                                     if (!exp) setLiveDeltaMinHeight(0);
                                   }}
-                                  embeddedInTurn={turnProcessMeta.activeRunIdsWithHeader.has(
-                                    liveDelta.runId
-                                  )}
+                                  embeddedInTurn={false}
                                   stepDetailMode={stepDetailMode}
                                 />
                               );

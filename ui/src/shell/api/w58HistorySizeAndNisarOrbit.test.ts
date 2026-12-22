@@ -241,3 +241,76 @@ test("Bhoonidhi S-SAR uppercase STAC properties project cleanly to SceneRow top-
   assert.equal(row.polarization, "DH");
   assert.equal(row.absolute_orbit, 6944);
 });
+
+test("running/paused ASF SLC-BURST task cards render real primary-asset totals instead of 总量未知 while NISAR pre-plan subset never falls back to source_total_bytes", () => {
+  const burstRunningFallback: ApplicationTask = {
+    task_id: "task-burst-612",
+    revision: 4,
+    category: "scene_download",
+    name: "Sentinel-1 · Burst L1 · 612 景",
+    dataset: "SLC-BURST",
+    status: "running",
+    done_bytes: 949_591_244, // ~905.6 MB
+    total_bytes: null,
+    source_total_bytes: 87_617_332_838, // ~81.6 GB
+    items_count: 1224,
+    completed_items_count: 12,
+    card_summary: {
+      schema_version: 1,
+      is_burst_task: true,
+      burst_logical_count: 612,
+      burst_completed_count: 6,
+      single_scene_name: null,
+      nisar_band: null,
+      nisar_product_types: { values: [], total_unique_count: 0 },
+      nisar_polarizations: { values: [], total_unique_count: 0 },
+      nisar_frequencies: { values: [], total_unique_count: 0 },
+      nisar_orbit_pass: null,
+      nisar_track_frame: null,
+      nisar_is_subset: false,
+      subset_mode: null,
+      subset_bbox: null,
+      stitch_mode: null,
+      stitch_outcome: null,
+      dem_output_datum: null,
+      dem_output_format: null,
+    },
+  };
+  const runningBurstLine = taskCardSizeLine(burstRunningFallback, fmt);
+  assert.equal(runningBurstLine.includes("总量未知"), false);
+  assert.equal(runningBurstLine.includes("冻结总量"), false);
+  assert.equal(
+    runningBurstLine,
+    `${fmt(949_591_244)} / ${fmt(87_617_332_838)}`,
+  );
+
+  const pausedBurstLine = taskCardSizeLine(
+    { ...burstRunningFallback, status: "paused" },
+    fmt,
+  );
+  assert.equal(
+    pausedBurstLine,
+    `${fmt(949_591_244)} / ${fmt(87_617_332_838)}`,
+  );
+
+  // Strict invariant: NISAR online-subset before planning completes must NEVER show full-scene source_total_bytes.
+  const nisarPrePlanTask: ApplicationTask = {
+    task_id: "task-nisar-subset-preplan",
+    revision: 1,
+    category: "scene_download",
+    name: "NISAR L2 GCOV 在线裁剪",
+    task_type: "nisar_subset",
+    dataset: "nisar_hdf5_subset",
+    status: "running",
+    done_bytes: 52_428_800,
+    total_bytes: null,
+    source_total_bytes: 37_961_198_973,
+  };
+  const nisarPrePlanLine = taskCardSizeLine(nisarPrePlanTask, fmt);
+  assert.equal(
+    nisarPrePlanLine.includes(fmt(37_961_198_973)),
+    false,
+    `NISAR pre-plan subset must never expose full-scene source_total_bytes: ${nisarPrePlanLine}`,
+  );
+  assert.equal(nisarPrePlanLine, `已传输 ${fmt(52_428_800)} · 总量未知`);
+});

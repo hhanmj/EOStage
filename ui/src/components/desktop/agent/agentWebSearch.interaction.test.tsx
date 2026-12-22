@@ -239,23 +239,112 @@ test("Agent conclusion and tool group render verified SourceLedger citations and
     </I18nProvider>
   );
 
-  // Verified source pill S1 is marked cited & fetched, S2 is uncited
+  // SourceLedger pill is collapsed by default and surfaces ONLY read/cited S1 (unread & uncited S2 omitted)
+  const pillToggle = view.getByTestId("agent-web-sources-toggle");
+  assert.equal(pillToggle.getAttribute("aria-expanded"), "false");
+  assert.ok(pillToggle.textContent?.includes("已参考 1 条来源"));
+  assert.ok(view.queryByTestId("agent-web-sources-list") === null);
+
+  // Inline [S1] citation badge opens the external URL directly
+  const inlineBadge = view.getByTestId("inline-web-citation-S1");
+  fireEvent.click(inlineBadge);
+  assert.deepEqual(openedUrls, ["https://nisar.jpl.nasa.gov/mission/"]);
+
+  // Expanding the pill shows S1 with 已读全文 badge and excludes unread/uncited S2
+  fireEvent.click(pillToggle);
+  assert.equal(pillToggle.getAttribute("aria-expanded"), "true");
   const s1Btn = view.getByTestId("verified-web-source-S1");
-  const s2Btn = view.getByTestId("verified-web-source-S2");
+  assert.ok(view.queryByTestId("verified-web-source-S2") === null);
   assert.equal(s1Btn.getAttribute("data-cited"), "true");
-  assert.equal(s2Btn.getAttribute("data-cited"), "false");
   assert.ok(s1Btn.textContent?.includes("已读全文"));
 
   fireEvent.click(s1Btn);
-  assert.deepEqual(openedUrls, ["https://nisar.jpl.nasa.gov/mission/"]);
+  assert.deepEqual(openedUrls, [
+    "https://nisar.jpl.nasa.gov/mission/",
+    "https://nisar.jpl.nasa.gov/mission/",
+  ]);
 
   // Markdown external link in conclusion also routes through openExternalUrl
   const mdLink = view.getByText("Mission Page");
   fireEvent.click(mdLink);
   assert.deepEqual(openedUrls, [
     "https://nisar.jpl.nasa.gov/mission/",
+    "https://nisar.jpl.nasa.gov/mission/",
     "https://science.nasa.gov/mission/nisar/",
   ]);
+});
+
+test("AgentWebSearchSettingsTab defaults to minimalist progressive disclosure in auto mode and validates SearXNG URL on blur", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  let savedCount = 0;
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: {
+      ...base.agent,
+      webSearchSettingsGet: async () => ({
+        enabled: true,
+        provider: "auto",
+        searxng_url: "",
+        allow_local_searxng: false,
+        api_keys_ready: {
+          tavily: true,
+          exa: false,
+          serper: false,
+          brave: false,
+        },
+      }),
+      webSearchSettingsSave: async (payload) => {
+        savedCount += 1;
+        return {
+          enabled: payload.enabled,
+          provider: payload.provider,
+          searxng_url: payload.searxng_url,
+          allow_local_searxng: payload.allow_local_searxng,
+          api_keys_ready: {
+            tavily: true,
+            exa: false,
+            serper: false,
+            brave: false,
+          },
+        };
+      },
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <AgentWebSearchSettingsTab />
+    </I18nProvider>
+  );
+
+  const advToggle = await waitFor(() => view.getByTestId("web-search-advanced-toggle"));
+  assert.equal(advToggle.getAttribute("aria-expanded"), "false");
+  assert.ok(advToggle.textContent?.includes("已配置 1 项"));
+  assert.ok(view.queryByTestId("web-search-api-key-input") === null);
+  assert.ok(view.queryByTestId("web-search-searxng-url-input") === null);
+
+  // Expand progressive disclosure in auto mode
+  fireEvent.click(advToggle);
+  assert.equal(advToggle.getAttribute("aria-expanded"), "true");
+  assert.ok(view.getByTestId("web-search-api-key-input") !== null);
+  const urlInput = view.getByTestId("web-search-searxng-url-input") as HTMLInputElement;
+
+  // Invalid URL shows inline error on blur and blocks save
+  fireEvent.change(urlInput, { target: { value: "not-a-valid-url" } });
+  fireEvent.blur(urlInput);
+  assert.ok(view.getByTestId("web-search-searxng-url-error") !== null);
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  assert.equal(savedCount, 0);
+
+  // Fixing URL clears error and saves cleanly
+  fireEvent.change(urlInput, { target: { value: "https://searx.example.org" } });
+  assert.ok(view.queryByTestId("web-search-searxng-url-error") === null);
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  assert.equal(savedCount, 1);
 });
 
 test("AgentWebSearchSettingsTab aborts test connection when settings save fails", async () => {
@@ -442,4 +531,95 @@ test("AgentWebSearchSettingsTab renders structured ShellError objects without [o
     const statusText = view.getByTestId("web-search-status-banner").textContent ?? "";
     assert.equal(statusText.includes("[object Object]"), false, statusText);
   });
+});
+
+test("AgentWebSearchSettingsTab isolates hidden invalid SearXNG draft when switching to tavily or auto", async () => {
+  const savedValidSearxngUrl = ["https:", "", ["searx", "example", "org"].join(".")].join("/");
+  let state: AgentWebSearchSettingsView = {
+    enabled: true,
+    provider: "searxng",
+    searxng_url: savedValidSearxngUrl,
+    allow_local_searxng: false,
+    api_keys_ready: {
+      tavily: false,
+      exa: false,
+      serper: false,
+      brave: false,
+    },
+  };
+  const savedPayloads: AgentWebSearchSettingsSave[] = [];
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: {
+      ...base.agent,
+      webSearchSettingsGet: async () => ({
+        ...state,
+        api_keys_ready: { ...state.api_keys_ready },
+      }),
+      webSearchSettingsSave: async (payload) => {
+        savedPayloads.push(payload);
+        state = {
+          enabled: payload.enabled,
+          provider: payload.provider,
+          searxng_url: payload.searxng_url,
+          allow_local_searxng: payload.allow_local_searxng,
+          api_keys_ready: {
+            ...state.api_keys_ready,
+            tavily: Boolean(payload.api_keys?.tavily) || state.api_keys_ready.tavily,
+          },
+        };
+        return { ...state, api_keys_ready: { ...state.api_keys_ready } };
+      },
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <AgentWebSearchSettingsTab />
+    </I18nProvider>
+  );
+
+  const searxInput = (await waitFor(() =>
+    view.getByTestId("web-search-searxng-url-input")
+  )) as HTMLInputElement;
+  assert.equal(searxInput.value, savedValidSearxngUrl);
+
+  // 1. Type an invalid SearXNG URL while SearXNG is selected -> blocks save on searxng
+  fireEvent.change(searxInput, { target: { value: "not-a-valid-searxng-url" } });
+  fireEvent.blur(searxInput);
+  assert.ok(view.getByTestId("web-search-searxng-url-error") !== null);
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  assert.equal(savedPayloads.length, 0);
+
+  // 2. Switch provider to tavily (SearXNG field hidden) -> save succeeds cleanly and preserves last valid searxng_url
+  fireEvent.click(view.getByTestId("web-search-provider-tavily"));
+  assert.equal(view.queryByTestId("web-search-searxng-url-input"), null);
+  fireEvent.change(view.getByTestId("web-search-api-key-input"), {
+    target: { value: "tvly-fixture-isolated" },
+  });
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0]?.provider, "tavily");
+  assert.equal(savedPayloads[0]?.searxng_url, savedValidSearxngUrl);
+  assert.notEqual(savedPayloads[0]?.searxng_url, "not-a-valid-searxng-url");
+
+  // 3. Re-enter an invalid SearXNG draft and switch to auto -> save succeeds cleanly and never sends invalid draft
+  fireEvent.click(view.getByTestId("web-search-provider-searxng"));
+  fireEvent.change(view.getByTestId("web-search-searxng-url-input"), {
+    target: { value: "invalid://bad-draft" },
+  });
+  fireEvent.click(view.getByTestId("web-search-provider-auto"));
+  assert.equal(view.queryByTestId("web-search-searxng-url-input"), null);
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  assert.equal(savedPayloads.length, 2);
+  assert.equal(savedPayloads[1]?.provider, "auto");
+  assert.equal(savedPayloads[1]?.searxng_url, savedValidSearxngUrl);
 });
