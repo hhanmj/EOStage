@@ -12,7 +12,7 @@ import {
 } from "../components/desktop/downloadFilterLogic.ts";
 import { resolveResultListDomain } from "../shell/api/resultListContract.ts";
 
-const TEST_BASE = "https://example.invalid/podaac";
+const TEST_BASE = "https://data.podaac.earthdatacloud.nasa.gov/podaac";
 
 describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end UI logic", () => {
   it("maps PO.DAAC CMR LakeSP / RiverSP / Raster items into SceneRows with footprints and Cycle/Pass metadata", () => {
@@ -37,8 +37,11 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
           continent_code: "AS",
           datetime: "2024-03-15T04:12:00Z",
           file_size_bytes: 18_450_120,
+          checksum_algorithm: "md5",
+          checksum_value: "0123456789abcdef0123456789abcdef",
           download_url: `${TEST_BASE}/SWOT_L2_HR_LakeSP_D/SWOT_L2_HR_LakeSP_Obs_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip`,
-          footprint_geojson: {
+          bbox: [115.0, 29.0, 116.5, 30.2],
+          geometry: {
             type: "Polygon",
             coordinates: [
               [
@@ -66,7 +69,8 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
           datetime: "2024-03-15T04:12:00Z",
           file_size_bytes: 9_120_000,
           download_url: `${TEST_BASE}/SWOT_L2_HR_RiverSP_D/SWOT_L2_HR_RiverSP_Reach_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip`,
-          footprint_geojson: {
+          bbox: [115.0, 29.0, 116.5, 30.2],
+          geometry: {
             type: "Polygon",
             coordinates: [
               [
@@ -94,7 +98,8 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
           datetime: "2024-03-15T04:12:00Z",
           file_size_bytes: 0,
           download_url: `${TEST_BASE}/SWOT_L2_HR_Raster_D/SWOT_L2_HR_Raster_100m_UTM50R_N_x_x_x_012_245_088F_20240315T041200_20240315T041221_PID0_01.nc`,
-          footprint_geojson: {
+          bbox: [115.0, 29.0, 116.5, 30.2],
+          geometry: {
             type: "Polygon",
             coordinates: [
               [
@@ -117,7 +122,23 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
       "2024-03-20",
     );
     assert.equal(scenes.length, 3);
-    assert.equal(resolveResultListDomain(SWOT_L2_HYDROLOGY_RESOURCE_ID), "optical_swath");
+    // The mapper must consume the real backend `geometry` field: a broken
+    // footprint would silently fall back to the bbox rectangle, so assert the
+    // exact first vertex of every granule polygon survives.
+    const expectedFirstVertices: Array<[number, number]> = [
+      [115.0, 29.0],
+      [115.2, 29.2],
+      [115.4, 29.4],
+    ];
+    scenes.forEach((scene, index) => {
+      const footprint = scene.footprint_geojson as any;
+      assert.equal(footprint?.type, "Polygon");
+      const ring = footprint?.coordinates?.[0];
+      assert.ok(Array.isArray(ring) && ring.length === 5, `missing geometry ring: ${JSON.stringify(footprint)}`);
+      assert.deepEqual(ring[0], expectedFirstVertices[index]);
+      assert.deepEqual(ring[4], expectedFirstVertices[index], "ring must stay closed");
+    });
+    assert.equal(resolveResultListDomain(SWOT_L2_HYDROLOGY_RESOURCE_ID), "sar_orbital");
 
     const lakeMeta = buildSceneRowMetaDisplay(scenes[0]!);
     assert.equal(lakeMeta.orbitTrackText, "Cycle 12 · Pass 245");
@@ -131,6 +152,9 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
     assert.equal(taskItems[2]?.short_name, "SWOT_L2_HR_Raster_D");
     assert.equal(taskItems[2]?.file_size_bytes, 0);
     assert.equal(taskItems[2]?.release_tier, "D");
+    assert.equal(taskItems[0]?.checksum_algorithm, "md5");
+    assert.equal(taskItems[0]?.checksum_value, "0123456789abcdef0123456789abcdef");
+    assert.equal(taskItems[2]?.checksum_algorithm, null);
   });
 
   it("classifies SWOT tasks under unified SWOT category even when source_provider is asf.catalog", () => {

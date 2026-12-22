@@ -38,6 +38,12 @@ pub struct AsfFullSceneTaskItem {
     pub release_tier: String,
     pub short_name: String,
     pub collection_concept_id: Option<String>,
+    /// PO.DAAC CMR UMM-G granule checksum carried from the search result, when
+    /// the granule publishes one. The download verifies completed bytes against it.
+    #[serde(default)]
+    pub checksum_algorithm: Option<String>,
+    #[serde(default)]
+    pub checksum_value: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -95,86 +101,10 @@ fn bounded_text<'a>(value: &'a str, field: &str, max_len: usize) -> Result<&'a s
     Ok(trimmed)
 }
 
-#[derive(Debug, Default)]
-struct ParsedSwotFilename {
-    subproduct: Option<String>,
-    subtype: Option<String>,
-    resolution: Option<String>,
-    cycle: Option<u32>,
-    pass: Option<u32>,
-    continent_code: Option<String>,
-}
-
-fn parse_swot_filename_tokens(file_name: &str, short_name: &str) -> ParsedSwotFilename {
-    let stem = file_name
-        .strip_suffix(".zip")
-        .or_else(|| file_name.strip_suffix(".ZIP"))
-        .or_else(|| file_name.strip_suffix(".nc"))
-        .or_else(|| file_name.strip_suffix(".NC"))
-        .unwrap_or(file_name);
-    let parts: Vec<&str> = stem.split('_').collect();
-    let mut out = ParsedSwotFilename::default();
-    let upper_short = short_name.to_ascii_uppercase();
-    if upper_short.contains("LAKESP") || stem.to_ascii_uppercase().contains("SWOT_L2_HR_LAKESP") {
-        out.subproduct = Some("LakeSP".to_owned());
-    } else if upper_short.contains("RIVERSP")
-        || stem.to_ascii_uppercase().contains("SWOT_L2_HR_RIVERSP")
-    {
-        out.subproduct = Some("RiverSP".to_owned());
-    } else if upper_short.contains("RASTER")
-        || stem.to_ascii_uppercase().contains("SWOT_L2_HR_RASTER")
-    {
-        out.subproduct = Some("Raster".to_owned());
-    }
-
-    if parts.len() >= 7
-        && parts[0].eq_ignore_ascii_case("SWOT")
-        && parts[1].eq_ignore_ascii_case("L2")
-        && parts[2].eq_ignore_ascii_case("HR")
-    {
-        let fam = parts[3];
-        if fam.eq_ignore_ascii_case("LakeSP") || fam.eq_ignore_ascii_case("RiverSP") {
-            let fourth = parts[4];
-            let idx_cycle = if fourth.len() == 3 && fourth.chars().all(|c| c.is_ascii_digit()) {
-                4
-            } else {
-                out.subtype = Some(fourth.to_owned());
-                5
-            };
-            if parts.len() > idx_cycle + 2 {
-                out.cycle = parts[idx_cycle].parse::<u32>().ok();
-                out.pass = parts[idx_cycle + 1].parse::<u32>().ok();
-                let cc = parts[idx_cycle + 2].to_ascii_uppercase();
-                if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
-                    out.continent_code = Some(cc);
-                }
-            }
-        } else if fam.eq_ignore_ascii_case("Raster") {
-            let res = parts[4].to_ascii_lowercase();
-            if res == "100m" || res == "250m" {
-                out.resolution = Some(res.clone());
-                out.subtype = Some(res);
-            }
-            for i in 5..parts.len().saturating_sub(2) {
-                if parts[i].len() == 3
-                    && parts[i].chars().all(|c| c.is_ascii_digit())
-                    && parts[i + 1].len() == 3
-                    && parts[i + 1].chars().all(|c| c.is_ascii_digit())
-                    && parts
-                        .get(i + 3)
-                        .is_some_and(|ts| ts.len() >= 15 && ts.as_bytes().get(8) == Some(&b'T'))
-                {
-                    out.cycle = parts[i].parse::<u32>().ok();
-                    out.pass = parts[i + 1].parse::<u32>().ok();
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn canonical_swot_product_badge(raw_product_type: &str, parsed: &ParsedSwotFilename) -> String {
+fn canonical_swot_product_badge(
+    raw_product_type: &str,
+    parsed: &crate::swot_filename::SwotFilenameMeta,
+) -> String {
     if let Some(ref res) = parsed.resolution {
         return format!("Raster {res}");
     }
@@ -195,8 +125,8 @@ fn canonical_swot_product_badge(raw_product_type: &str, parsed: &ParsedSwotFilen
     if upper.contains("RASTER") {
         return "Raster".to_owned();
     }
-    if let Some(ref sub) = parsed.subproduct {
-        return sub.clone();
+    if !parsed.subproduct.trim().is_empty() {
+        return parsed.subproduct.clone();
     }
     trimmed.to_owned()
 }
@@ -325,7 +255,11 @@ fn snapshot_item_for_profile(
             ("file_name".to_owned(), Value::String(file_name.to_owned())),
         ]),
         FullSceneProfile::SwotL2Hydrology => {
-            let parsed = parse_swot_filename_tokens(file_name, short_name);
+            let parsed = crate::swot_filename::parse_swot_asset_metadata(
+                file_name,
+                short_name,
+                &Value::Null,
+            );
             let badge_type = canonical_swot_product_badge(product_type, &parsed);
             let mut m = Map::from_iter([
                 (
@@ -362,8 +296,11 @@ fn snapshot_item_for_profile(
                 ),
                 ("file_name".to_owned(), Value::String(file_name.to_owned())),
             ]);
-            if let Some(sub) = parsed.subproduct {
-                m.insert("swot_subproduct".to_owned(), Value::String(sub));
+            if !parsed.subproduct.trim().is_empty() {
+                m.insert(
+                    "swot_subproduct".to_owned(),
+                    Value::String(parsed.subproduct.clone()),
+                );
             }
             if let Some(subtype) = parsed.subtype {
                 m.insert("swot_subtype".to_owned(), Value::String(subtype));
@@ -384,6 +321,29 @@ fn snapshot_item_for_profile(
             m
         }
     };
+    if let (Some(algorithm), Some(value)) = (
+        item.checksum_algorithm.as_deref(),
+        item.checksum_value.as_deref(),
+    ) {
+        let algorithm = bounded_text(algorithm, "校验和算法", 16)?;
+        let value = bounded_text(value, "校验和值", 160)?;
+        if !matches!(
+            algorithm.to_ascii_lowercase().as_str(),
+            "md5" | "sha1" | "sha256" | "sha512"
+        ) || value.len() > 128
+            || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(invalid(format!("{label} 校验和无效")));
+        }
+        metadata.insert(
+            "checksum_algorithm".to_owned(),
+            Value::String(algorithm.to_ascii_lowercase()),
+        );
+        metadata.insert(
+            "checksum_value".to_owned(),
+            Value::String(value.to_ascii_lowercase()),
+        );
+    }
     if let Some(collection_concept_id) = collection_concept_id {
         metadata.insert(
             "collection_concept_id".to_owned(),
@@ -611,6 +571,8 @@ mod tests {
             release_tier: "validated".to_owned(),
             short_name: "NISAR_L1_RSLC_V1".to_owned(),
             collection_concept_id: Some("C3622236985-ASF".to_owned()),
+            checksum_algorithm: None,
+            checksum_value: None,
         }
     }
 
@@ -636,6 +598,8 @@ mod tests {
             release_tier: "D".to_owned(),
             short_name: short_name.to_owned(),
             collection_concept_id: Some("C2799438313-POCLOUD".to_owned()),
+            checksum_algorithm: None,
+            checksum_value: None,
         }
     }
 
@@ -717,6 +681,52 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", database.display(), suffix));
         }
+    }
+
+    #[test]
+    fn swot_full_scene_item_freezes_provider_checksum_for_the_download_verifier() {
+        let mut item = swot_item(
+            "SWOT_L2_HR_LakeSP_Obs_015_241_AS_20240512T101500_20240512T102600_PIC0_01",
+            "zip",
+            "SWOT_L2_HR_LakeSP_D",
+            "LakeSP",
+            42_500_000,
+        );
+        item.checksum_algorithm = Some("MD5".to_owned());
+        item.checksum_value = Some("0123456789ABCDEF0123456789abcdef".to_owned());
+        let snapshot = snapshot_item_for_profile(&item, FullSceneProfile::SwotL2Hydrology)
+            .expect("valid checksum freezes");
+        assert_eq!(
+            snapshot
+                .metadata
+                .get("checksum_algorithm")
+                .and_then(Value::as_str),
+            Some("md5")
+        );
+        assert_eq!(
+            snapshot
+                .metadata
+                .get("checksum_value")
+                .and_then(Value::as_str),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        // Garbage checksums must fail closed instead of reaching the downloader.
+        let mut bad_value = item.clone();
+        bad_value.checksum_value = Some("not-hex".to_owned());
+        assert!(snapshot_item_for_profile(&bad_value, FullSceneProfile::SwotL2Hydrology).is_err());
+        let mut bad_algorithm = item.clone();
+        bad_algorithm.checksum_algorithm = Some("crc32".to_owned());
+        assert!(
+            snapshot_item_for_profile(&bad_algorithm, FullSceneProfile::SwotL2Hydrology).is_err()
+        );
+        // Half a checksum is ignored rather than half-applied.
+        let mut half = item;
+        half.checksum_value = None;
+        let snapshot = snapshot_item_for_profile(&half, FullSceneProfile::SwotL2Hydrology)
+            .expect("an item without a complete checksum still snapshots");
+        assert!(snapshot.metadata.get("checksum_algorithm").is_none());
+        assert!(snapshot.metadata.get("checksum_value").is_none());
     }
 
     #[test]

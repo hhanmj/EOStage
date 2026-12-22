@@ -57,6 +57,7 @@ mod retry_fallback;
 pub mod s1_burst_safe_plan;
 mod sentinel2_band_delivery;
 mod stac_fixture;
+pub mod swot_filename;
 
 pub use s1_burst_safe_plan::{
     plan_s1_burst_safe, S1BurstSafeEsdWarning, S1BurstSafePlanBurstInput, S1BurstSafePlanReport,

@@ -87,7 +87,6 @@ const OPTICAL_SWATH_IDS = new Set<string>([
   "science.nasa.black-marble.v1",
   "science.isro.resourcesat.liss4.v1",
   "science.isro.irs1a.liss.v1",
-  "science.swot.l2-hr.hydrology.v1",
   // Legacy / short aliases
   "optical.sentinel-3.standard",
   "optical.sentinel-3.standard.v1",
@@ -98,7 +97,6 @@ const OPTICAL_SWATH_IDS = new Set<string>([
   "nasa_black_marble",
   "bhoonidhi_resourcesat_liss4",
   "bhoonidhi_irs1a_liss",
-  "swot_l2_hydrology",
 ]);
 
 const STATIC_THEMATIC_IDS = new Set<string>([
@@ -136,10 +134,14 @@ const SAR_ORBITAL_IDS = new Set<string>([
   "science.isro.eos04.mrs-l2b.v1",
   "science.opera.rtc-s1.v1",
   "science.mpc.sentinel-1-rtc.v1",
+  // SWOT KaRIn hydrology products carry projected pass numbers and are
+  // sorted by orbit pass like the SAR orbital domain.
+  "science.swot.l2-hr.hydrology.v1",
   // Legacy / projected aliases
   "bhoonidhi_eos04_mrs_l2b",
   "opera_rtc_s1",
   "mpc_s1_rtc",
+  "swot_l2_hydrology",
   "science.nisar.l.rslc.validated.v1",
   "science.nisar.s.rslc.provisional.v1",
   "science.nisar.l.v1",

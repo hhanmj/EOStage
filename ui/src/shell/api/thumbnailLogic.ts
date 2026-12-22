@@ -67,6 +67,7 @@ export const PROXYABLE_PREVIEW_HOSTS = new Set<string>([
   "archive.swot.podaac.earthdata.nasa.gov",
   "archive.podaac.earthdata.nasa.gov",
   "data.podaac.earthdatacloud.nasa.gov",
+  "data.lpdaac.earthdatacloud.nasa.gov",
   "podaac-tools.jpl.nasa.gov",
 ]);
 

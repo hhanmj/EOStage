@@ -35,8 +35,8 @@ use crate::file_core::{
     check_ssd_staging_space, finalize_part_cancellable, finalize_part_with_sha256_cancellable,
     is_slow_target_volume, open_checked_download_read, open_part_preallocated_for_segmented,
     part_completed_bytes, part_url_sha256, promote_staged_part_to_destination, read_exact_at,
-    save_part_meta_checkpoint, staging_target_path, write_all_at, PartMetaCheckpoint,
-    SegmentProgressEntry,
+    save_part_meta_checkpoint, save_part_meta_checkpoint_with_verification, staging_target_path,
+    write_all_at, PartMetaCheckpoint, PartVerificationContext, SegmentProgressEntry,
 };
 use crate::hdf5_range_transfer::parse_canonical_http_date;
 use crate::segment_planner::{
@@ -54,11 +54,11 @@ use crate::transfer_tuning::{
     RelativeSpeedTracker, DEFAULT_MIN_SPLIT_CHUNK_BYTES, DEFAULT_RESUME_OVERLAP_BYTES,
 };
 use crate::{
-    inspect_destination, inspect_resolved_destination, open_part_for_transfer, part_path,
-    transfer_admission::NormalizedOrigin, verify_file_checksum, ArtifactValidationError,
-    ArtifactValidationPlan, AuthRefreshPolicyId, ChecksumAlgorithm, DownloadFileError,
-    ExpectedChecksum, FilePreparation, RefreshDecision, RemoteValidator, ResolvedAsset,
-    ResolvedMethod, ResolvedPartContext,
+    inspect_destination, inspect_destination_verified, inspect_resolved_destination,
+    open_part_for_transfer, part_path, transfer_admission::NormalizedOrigin, verify_file_checksum,
+    ArtifactValidationError, ArtifactValidationPlan, AuthRefreshPolicyId, ChecksumAlgorithm,
+    DownloadFileError, ExpectedChecksum, FilePreparation, RefreshDecision, RemoteValidator,
+    ResolvedAsset, ResolvedMethod, ResolvedPartContext,
 };
 
 #[derive(Clone)]
@@ -68,6 +68,11 @@ pub struct TransferRequest {
     url: Url,
     pub destination: PathBuf,
     pub expected_size: Option<u64>,
+    /// Provider (CMR UMM-G) checksum the completed file must verify against.
+    pub checksum: Option<ExpectedChecksum>,
+    /// When set, a recovered `.part` is only resumed or promoted after its
+    /// recorded sidecar context verifies (see `inspect_destination_verified`).
+    pub strict_part_context: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -304,7 +309,22 @@ impl TransferRequest {
             url,
             destination,
             expected_size,
+            checksum: None,
+            strict_part_context: false,
         })
+    }
+
+    /// Attaches the Provider checksum the completed file must verify against.
+    pub fn with_checksum(mut self, checksum: Option<ExpectedChecksum>) -> Self {
+        self.checksum = checksum;
+        self
+    }
+
+    /// Requires recovered `.part` sidecar context to verify before resume or
+    /// promotion (checksum-verified resumable downloads).
+    pub fn with_strict_part_context(mut self, strict: bool) -> Self {
+        self.strict_part_context = strict;
+        self
     }
 
     pub(crate) fn admission_origin(&self) -> Option<NormalizedOrigin> {
@@ -4197,7 +4217,17 @@ impl HttpTransfer {
         paused: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(TransferUpdate),
     ) -> TransferResult {
-        let preparation = match inspect_destination(&request.destination, request.expected_size) {
+        let url_digest = part_url_sha256(request.url.as_str());
+        let preparation = match if request.strict_part_context {
+            inspect_destination_verified(
+                &request.destination,
+                request.expected_size,
+                request.checksum.as_ref(),
+                &url_digest,
+            )
+        } else {
+            inspect_destination(&request.destination, request.expected_size)
+        } {
             Ok(preparation) => preparation,
             Err(error) => return file_failure(error, 0),
         };
@@ -4206,14 +4236,20 @@ impl HttpTransfer {
                 return success(DownloadOutcome::Skipped, bytes, 0);
             }
             FilePreparation::FinalizePart { bytes } => {
-                return match finalize_part_cancellable(
+                return match finalize_verified_part(
                     &request.destination,
                     request.expected_size,
-                    Some(cancelled),
+                    request.checksum.as_ref(),
+                    cancelled,
                 ) {
                     Ok(_) => success(DownloadOutcome::Completed, bytes, 0),
-                    Err(DownloadFileError::Cancelled) => interrupted(&request.destination, 0),
-                    Err(error) => file_failure(error, 0),
+                    Err(error) if error.cancelled => interrupted(&request.destination, 0),
+                    Err(error) => TransferResult {
+                        outcome: DownloadOutcome::Failed,
+                        bytes_written: part_size(&request.destination),
+                        attempt_count: 0,
+                        failure: Some(error.failure),
+                    },
                 };
             }
             FilePreparation::Resume { .. } | FilePreparation::Restart => {}
@@ -4334,23 +4370,32 @@ impl HttpTransfer {
         let mut is_stall_retry = false;
 
         loop {
-            let preparation = inspect_destination(&request.destination, request.expected_size)
-                .map_err(AttemptError::file)?;
+            let preparation = if request.strict_part_context {
+                inspect_destination_verified(
+                    &request.destination,
+                    request.expected_size,
+                    request.checksum.as_ref(),
+                    &part_url_sha256(request.url.as_str()),
+                )
+            } else {
+                inspect_destination(&request.destination, request.expected_size)
+            }
+            .map_err(AttemptError::file)?;
             let mut resume_from = match preparation {
                 FilePreparation::SkipComplete { bytes } => {
                     return Ok(success(DownloadOutcome::Skipped, bytes, attempt - 1));
                 }
                 FilePreparation::FinalizePart { bytes } => {
+                    let sha = verify_and_hash_part(
+                        &part_path(&request.destination),
+                        request.checksum.as_ref(),
+                        request.expected_size,
+                        IntegrityResponseStatusClass::Other,
+                        IntegrityResumeState::Resume,
+                        request.expected_size,
+                        cancelled,
+                    )?;
                     if request.destination != final_destination {
-                        let sha = verify_and_hash_part(
-                            &part_path(&request.destination),
-                            None,
-                            request.expected_size,
-                            IntegrityResponseStatusClass::Other,
-                            IntegrityResumeState::Resume,
-                            request.expected_size,
-                            cancelled,
-                        )?;
                         self.finalize_and_promote(
                             &request.destination,
                             final_destination,
@@ -4360,9 +4405,10 @@ impl HttpTransfer {
                             cancelled,
                         )?;
                     } else {
-                        finalize_part_cancellable(
+                        finalize_part_with_sha256_cancellable(
                             final_destination,
                             request.expected_size,
+                            &sha,
                             Some(cancelled),
                         )
                         .map_err(AttemptError::file)?;
@@ -4388,7 +4434,7 @@ impl HttpTransfer {
                     request,
                     final_destination,
                     request.expected_size,
-                    None,
+                    request.checksum.as_ref(),
                     CompletedArtifactValidationInvocation::none(),
                     attempt,
                     allow_resume_existing_meta,
@@ -4446,10 +4492,19 @@ impl HttpTransfer {
                     0
                 };
                 let request_offset = resume_from.saturating_sub(single_overlap);
+                // A strict (checksum-verified) resume sends If-Range with the
+                // recorded entity validator so a changed remote returns a full
+                // 200 response instead of splicing new bytes onto a stale
+                // prefix.
+                let resume_if_range = if resume_from > 0 && request.strict_part_context {
+                    PartMetaCheckpoint::load(&request.destination).and_then(|meta| meta.etag)
+                } else {
+                    None
+                };
                 let response = self.send_with_controls(
                     &initial_url,
                     request_offset,
-                    None,
+                    resume_if_range.as_deref(),
                     cancelled,
                     |builder, current_url| {
                         if *current_url == initial_url
@@ -4471,6 +4526,18 @@ impl HttpTransfer {
                 let Some(response) = response else {
                     return Ok(interrupted(&request.destination, attempt));
                 };
+                if resume_from > 0
+                    && request.strict_part_context
+                    && response.status() == StatusCode::OK
+                {
+                    // The remote object changed (or ignored our Range): the
+                    // recorded prefix is stale. Discard `.part` and restart the
+                    // verified transfer from byte zero.
+                    let part = part_path(&request.destination);
+                    let _ = std::fs::remove_file(&part);
+                    PartMetaCheckpoint::clear(&request.destination);
+                    continue;
+                }
                 (response, single_overlap)
             };
 
@@ -4824,13 +4891,19 @@ impl HttpTransfer {
                             .get_ref()
                             .sync_data()
                             .map_err(AttemptError::file_io)?;
-                        let _ = save_part_meta_checkpoint(
+                        let _ = save_part_meta_checkpoint_with_verification(
                             &request.destination,
                             writer.get_ref(),
                             &url_digest,
                             response_etag.clone(),
                             response_last_modified.clone(),
                             None,
+                            &part_verification(
+                                expected,
+                                checksum,
+                                hashed_from_zero,
+                                &promotion_sha256,
+                            ),
                         );
                         if body_active {
                             progress(TransferUpdate::BodyStopped { attempt });
@@ -4865,13 +4938,19 @@ impl HttpTransfer {
                             .get_ref()
                             .sync_data()
                             .map_err(AttemptError::file_io)?;
-                        let _ = save_part_meta_checkpoint(
+                        let _ = save_part_meta_checkpoint_with_verification(
                             &request.destination,
                             writer.get_ref(),
                             &url_digest,
                             response_etag.clone(),
                             response_last_modified.clone(),
                             None,
+                            &part_verification(
+                                expected,
+                                checksum,
+                                hashed_from_zero,
+                                &promotion_sha256,
+                            ),
                         );
                         return Ok(Some(interrupted(&request.destination, attempt)));
                     }
@@ -4883,13 +4962,19 @@ impl HttpTransfer {
                             .get_ref()
                             .sync_data()
                             .map_err(AttemptError::file_io)?;
-                        let _ = save_part_meta_checkpoint(
+                        let _ = save_part_meta_checkpoint_with_verification(
                             &request.destination,
                             writer.get_ref(),
                             &url_digest,
                             response_etag.clone(),
                             response_last_modified.clone(),
                             None,
+                            &part_verification(
+                                expected,
+                                checksum,
+                                hashed_from_zero,
+                                &promotion_sha256,
+                            ),
                         );
                         return Ok(Some(interrupted(&request.destination, attempt)));
                     }
@@ -4900,13 +4985,19 @@ impl HttpTransfer {
                             .get_ref()
                             .sync_data()
                             .map_err(AttemptError::file_io)?;
-                        let _ = save_part_meta_checkpoint(
+                        let _ = save_part_meta_checkpoint_with_verification(
                             &request.destination,
                             writer.get_ref(),
                             &url_digest,
                             response_etag.clone(),
                             response_last_modified.clone(),
                             None,
+                            &part_verification(
+                                expected,
+                                checksum,
+                                hashed_from_zero,
+                                &promotion_sha256,
+                            ),
                         );
                         if let Some((binding, validator)) = checkpoint {
                             if written > checkpoint_bytes {
@@ -4956,13 +5047,19 @@ impl HttpTransfer {
                                 .get_ref()
                                 .sync_data()
                                 .map_err(AttemptError::file_io)?;
-                            let _ = save_part_meta_checkpoint(
+                            let _ = save_part_meta_checkpoint_with_verification(
                                 &request.destination,
                                 writer.get_ref(),
                                 &url_digest,
                                 response_etag.clone(),
                                 response_last_modified.clone(),
                                 None,
+                                &part_verification(
+                                    expected,
+                                    checksum,
+                                    hashed_from_zero,
+                                    &promotion_sha256,
+                                ),
                             );
                             return Ok(Some(interrupted(&request.destination, attempt)));
                         }
@@ -5018,13 +5115,19 @@ impl HttpTransfer {
                                     .get_ref()
                                     .sync_data()
                                     .map_err(AttemptError::file_io)?;
-                                let _ = save_part_meta_checkpoint(
+                                let _ = save_part_meta_checkpoint_with_verification(
                                     &request.destination,
                                     writer.get_ref(),
                                     &url_digest,
                                     response_etag.clone(),
                                     response_last_modified.clone(),
                                     None,
+                                    &part_verification(
+                                        expected,
+                                        checksum,
+                                        hashed_from_zero,
+                                        &promotion_sha256,
+                                    ),
                                 );
                                 if let Some((binding, validator)) = checkpoint {
                                     if hashed_from_zero {
@@ -5046,13 +5149,19 @@ impl HttpTransfer {
                             if written > 0 {
                                 let _ = writer.flush();
                                 let _ = writer.get_ref().sync_data();
-                                let _ = save_part_meta_checkpoint(
+                                let _ = save_part_meta_checkpoint_with_verification(
                                     &request.destination,
                                     writer.get_ref(),
                                     &url_digest,
                                     response_etag.clone(),
                                     response_last_modified.clone(),
                                     None,
+                                    &part_verification(
+                                        expected,
+                                        checksum,
+                                        hashed_from_zero,
+                                        &promotion_sha256,
+                                    ),
                                 );
                             }
                             return Err(AttemptError::stream_read(&err));
@@ -5100,13 +5209,19 @@ impl HttpTransfer {
                             .get_ref()
                             .sync_data()
                             .map_err(AttemptError::file_io)?;
-                        let _ = save_part_meta_checkpoint(
+                        let _ = save_part_meta_checkpoint_with_verification(
                             &request.destination,
                             writer.get_ref(),
                             &url_digest,
                             response_etag.clone(),
                             response_last_modified.clone(),
                             None,
+                            &part_verification(
+                                expected,
+                                checksum,
+                                hashed_from_zero,
+                                &promotion_sha256,
+                            ),
                         );
                         if let Some((binding, validator)) = checkpoint {
                             if hashed_from_zero {
@@ -5130,13 +5245,19 @@ impl HttpTransfer {
                             .get_ref()
                             .sync_data()
                             .map_err(AttemptError::file_io)?;
-                        let _ = save_part_meta_checkpoint(
+                        let _ = save_part_meta_checkpoint_with_verification(
                             &request.destination,
                             writer.get_ref(),
                             &url_digest,
                             response_etag.clone(),
                             response_last_modified.clone(),
                             None,
+                            &part_verification(
+                                expected,
+                                checksum,
+                                hashed_from_zero,
+                                &promotion_sha256,
+                            ),
                         );
                         if let Some((binding, validator)) = checkpoint {
                             if hashed_from_zero {
@@ -5159,13 +5280,19 @@ impl HttpTransfer {
                             .get_ref()
                             .sync_data()
                             .map_err(AttemptError::file_io)?;
-                        let _ = save_part_meta_checkpoint(
+                        let _ = save_part_meta_checkpoint_with_verification(
                             &request.destination,
                             writer.get_ref(),
                             &url_digest,
                             response_etag.clone(),
                             response_last_modified.clone(),
                             None,
+                            &part_verification(
+                                expected,
+                                checksum,
+                                hashed_from_zero,
+                                &promotion_sha256,
+                            ),
                         );
                         if let Some((binding, validator)) = checkpoint {
                             let saved = PartCheckpoint::save(
@@ -5209,13 +5336,14 @@ impl HttpTransfer {
                     .get_ref()
                     .sync_data()
                     .map_err(AttemptError::file_io)?;
-                let _ = save_part_meta_checkpoint(
+                let _ = save_part_meta_checkpoint_with_verification(
                     &request.destination,
                     writer.get_ref(),
                     &url_digest,
                     response_etag,
                     response_last_modified,
                     None,
+                    &part_verification(expected, checksum, hashed_from_zero, &promotion_sha256),
                 );
                 if let Some((binding, validator)) = checkpoint {
                     if hashed_from_zero {
@@ -5238,13 +5366,14 @@ impl HttpTransfer {
             .sync_data()
             .map_err(AttemptError::file_io)?;
         if expected.is_some_and(|value| written > 0 && written < value) {
-            let _ = save_part_meta_checkpoint(
+            let _ = save_part_meta_checkpoint_with_verification(
                 &request.destination,
                 writer.get_ref(),
                 &url_digest,
                 response_etag,
                 response_last_modified,
                 None,
+                &part_verification(expected, checksum, hashed_from_zero, &promotion_sha256),
             );
         }
         drop(writer);
@@ -5406,7 +5535,7 @@ impl HttpTransfer {
             remote_total,
             IntegrityResumeState::from_offset(resume_from),
             response,
-            None,
+            request.checksum.as_ref(),
             CompletedArtifactValidationInvocation::none(),
             true,
             cancelled,
@@ -7154,6 +7283,48 @@ impl StallWatchdog {
         let required = (u128::from(effective_min_bps) * window_ms) / 1000;
         let required = required.max(u128::from(u64::from(effective_min_bps > 0)));
         u128::from(self.window_bytes) < required
+    }
+}
+
+/// The verification context stored in `.part.meta.json` at each checkpoint so
+/// a later run can prove a recovered `.part` belongs to this transfer.
+fn part_verification(
+    expected_size: Option<u64>,
+    checksum: Option<&ExpectedChecksum>,
+    hashed_from_zero: bool,
+    promotion_sha256: &Sha256Accumulator,
+) -> PartVerificationContext {
+    PartVerificationContext::for_transfer(
+        expected_size,
+        checksum,
+        hashed_from_zero.then(|| promotion_sha256.snapshot_hex()),
+    )
+}
+
+/// Promotes a complete `.part` to its destination, verifying the Provider
+/// checksum (when one is known) before the bytes can become the final file.
+fn finalize_verified_part(
+    destination: &Path,
+    expected: Option<u64>,
+    checksum: Option<&ExpectedChecksum>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<u64, AttemptError> {
+    match checksum {
+        Some(checksum) => {
+            let sha = verify_and_hash_part(
+                &part_path(destination),
+                Some(checksum),
+                expected,
+                IntegrityResponseStatusClass::Other,
+                IntegrityResumeState::Resume,
+                expected,
+                cancelled,
+            )?;
+            finalize_part_with_sha256_cancellable(destination, expected, &sha, Some(cancelled))
+                .map_err(AttemptError::file)
+        }
+        None => finalize_part_cancellable(destination, expected, Some(cancelled))
+            .map_err(AttemptError::file),
     }
 }
 

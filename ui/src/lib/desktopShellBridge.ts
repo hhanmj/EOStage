@@ -1545,6 +1545,8 @@ export type DesktopAsfFullSceneTaskItem = {
   release_tier: string;
   short_name: string;
   collection_concept_id?: string | null;
+  checksum_algorithm?: string | null;
+  checksum_value?: string | null;
 };
 
 export type DesktopCreateAsfFullSceneTaskRequest = {

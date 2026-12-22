@@ -47,6 +47,12 @@ export function asfFullSceneTaskItemFromScene(
     return null;
   }
   const fileSizeBytes = fileSize as number;
+  const checksumAlgorithm = text(metadata.checksum_algorithm).toLowerCase();
+  const checksumValue = text(metadata.checksum_value).toLowerCase();
+  const checksumValid =
+    /^(md5|sha1|sha256|sha512)$/.test(checksumAlgorithm) &&
+    checksumValue.length > 0 &&
+    /^[0-9a-f]+$/.test(checksumValue);
   return {
     item_id: scene.scene_id,
     download_url: downloadUrl,
@@ -58,5 +64,7 @@ export function asfFullSceneTaskItemFromScene(
     release_tier: releaseTier,
     short_name: shortName,
     collection_concept_id: collectionConceptId || null,
+    checksum_algorithm: checksumValid ? checksumAlgorithm : null,
+    checksum_value: checksumValid ? checksumValue : null,
   };
 }

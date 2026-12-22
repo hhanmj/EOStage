@@ -4659,15 +4659,15 @@ export function ManualConditionsPanel({
                                 onChange={(val) => updateWorkbenchToolOptions({ swotContinent: val })}
                                 options={[
                                   { value: "ALL", label: T.swotContinentAll },
-                                  { value: "AS", label: "AS · Asia" },
-                                  { value: "EU", label: "EU · Europe" },
-                                  { value: "NA", label: "NA · North America" },
-                                  { value: "SA", label: "SA · South America" },
-                                  { value: "AF", label: "AF · Africa" },
-                                  { value: "AU", label: "AU · Australia / Oceania" },
-                                  { value: "SI", label: "SI · Siberia" },
-                                  { value: "GR", label: "GR · Greenland" },
-                                  { value: "AR", label: "AR · Arctic" },
+                                  { value: "AS", label: T.swotContinentAs },
+                                  { value: "EU", label: T.swotContinentEu },
+                                  { value: "NA", label: T.swotContinentNa },
+                                  { value: "SA", label: T.swotContinentSa },
+                                  { value: "AF", label: T.swotContinentAf },
+                                  { value: "AU", label: T.swotContinentAu },
+                                  { value: "SI", label: T.swotContinentSi },
+                                  { value: "GR", label: T.swotContinentGr },
+                                  { value: "AR", label: T.swotContinentAr },
                                 ]}
                                 aria-label={T.swotContinentAria}
                               />

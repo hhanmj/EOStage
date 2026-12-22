@@ -12,9 +12,6 @@ use serde_json::{json, Value};
 
 pub(crate) const SWOT_L2_RESOURCE_ID: &str = "science.swot.l2-hr.hydrology.v1";
 pub(crate) const SWOT_L2_DATASET_KEY: &str = "swot_l2_hydrology";
-pub(crate) const SWOT_LAKESP_D_SHORT_NAME: &str = "SWOT_L2_HR_LakeSP_D";
-pub(crate) const SWOT_RIVERSP_D_SHORT_NAME: &str = "SWOT_L2_HR_RiverSP_D";
-pub(crate) const SWOT_RASTER_D_SHORT_NAME: &str = "SWOT_L2_HR_Raster_D";
 const SWOT_CMR_HOST: &str = "cmr.earthdata.nasa.gov";
 pub(crate) const SWOT_L2_AUTH_ERR_MSG: &str =
     "EARTHDATA_AUTH_REQUIRED: 下载 NASA PO.DAAC SWOT L2 陆地水文产品需先在「设置 -> 数据服务账号」配置 NASA Earthdata 凭据";
@@ -37,8 +34,6 @@ const ALLOWED_SWOT_BROWSE_HOSTS: &[&str] = &[
     "data.lpdaac.earthdatacloud.nasa.gov",
     "podaac-tools.jpl.nasa.gov",
 ];
-
-const VALID_SWOT_CONTINENT_CODES: &[&str] = &["AF", "AS", "AU", "EU", "GR", "NA", "SA", "SI", "AR"];
 
 pub(crate) fn default_swot_cmr_umm_url() -> String {
     format!("{}://{SWOT_CMR_HOST}/search/granules.umm_json", "https")
@@ -136,21 +131,11 @@ impl SwotSubtypeFilter {
     pub(crate) fn matches_parsed(self, subtype: Option<&str>, resolution: Option<&str>) -> bool {
         match self {
             Self::All => true,
-            Self::Obs => {
-                subtype.is_some_and(|s| s.eq_ignore_ascii_case("Obs")) || subtype.is_none()
-            }
-            Self::Prior => {
-                subtype.is_some_and(|s| s.eq_ignore_ascii_case("Prior")) || subtype.is_none()
-            }
-            Self::Unassigned => {
-                subtype.is_some_and(|s| s.eq_ignore_ascii_case("Unassigned")) || subtype.is_none()
-            }
-            Self::Reach => {
-                subtype.is_some_and(|s| s.eq_ignore_ascii_case("Reach")) || subtype.is_none()
-            }
-            Self::Node => {
-                subtype.is_some_and(|s| s.eq_ignore_ascii_case("Node")) || subtype.is_none()
-            }
+            Self::Obs => subtype.is_some_and(|s| s.eq_ignore_ascii_case("Obs")),
+            Self::Prior => subtype.is_some_and(|s| s.eq_ignore_ascii_case("Prior")),
+            Self::Unassigned => subtype.is_some_and(|s| s.eq_ignore_ascii_case("Unassigned")),
+            Self::Reach => subtype.is_some_and(|s| s.eq_ignore_ascii_case("Reach")),
+            Self::Node => subtype.is_some_and(|s| s.eq_ignore_ascii_case("Node")),
             Self::Res100m => resolution.is_some_and(|r| r.eq_ignore_ascii_case("100m")),
             Self::Res250m => resolution.is_some_and(|r| r.eq_ignore_ascii_case("250m")),
         }
@@ -467,7 +452,7 @@ pub(crate) fn validate_swot_l2_request_stateless(
     let is_download = kw_download || tool_name_eq(req, "download") || tool_name_eq(req, "full");
 
     if !(is_download && target_item_id.is_some()) {
-        validate_required_bbox(req.bbox, SWOT_L2_DATASET_KEY)?;
+        validate_required_bbox_with_antimeridian(req.bbox, SWOT_L2_DATASET_KEY, true)?;
     }
 
     let page_size = req
@@ -558,10 +543,10 @@ pub(crate) fn is_trusted_swot_data_url(raw_url: &str, allow_debug_loopback: bool
     if parsed.scheme() != "https" || parsed.port().is_some() {
         return false;
     }
+    if parsed.query().is_some() {
+        return false;
+    }
     ALLOWED_SWOT_DATA_HOSTS.contains(&host.as_str())
-        || (host.ends_with(".earthdatacloud.nasa.gov")
-            && host.len() > ".earthdatacloud.nasa.gov".len()
-            && !host.starts_with('.'))
 }
 
 pub(crate) fn is_trusted_swot_browse_url(raw_url: &str, allow_debug_loopback: bool) -> bool {
@@ -589,166 +574,10 @@ pub(crate) fn is_trusted_swot_browse_url(raw_url: &str, allow_debug_loopback: bo
             && !host.starts_with('.'))
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SwotFilenameMeta {
-    pub short_name: String,
-    pub subproduct: String,
-    pub subtype: Option<String>,
-    pub resolution: Option<String>,
-    pub cycle: Option<u32>,
-    pub pass: Option<u32>,
-    pub continent_code: Option<String>,
-    pub tile_id: Option<String>,
-    pub utm_zone: Option<String>,
-    pub crid: Option<String>,
-}
-
-pub(crate) fn parse_swot_asset_metadata(
-    file_name: &str,
-    fallback_short_name: &str,
-    umm: &Value,
-) -> SwotFilenameMeta {
-    let stem = file_name
-        .strip_suffix(".zip")
-        .or_else(|| file_name.strip_suffix(".ZIP"))
-        .or_else(|| file_name.strip_suffix(".nc"))
-        .or_else(|| file_name.strip_suffix(".NC"))
-        .unwrap_or(file_name);
-    let parts: Vec<&str> = stem.split('_').collect();
-    let upper_stem = stem.to_ascii_uppercase();
-    let upper_fb = fallback_short_name.to_ascii_uppercase();
-
-    let (short_name, subproduct) = if upper_stem.contains("LAKESP") || upper_fb.contains("LAKESP") {
-        (SWOT_LAKESP_D_SHORT_NAME.to_owned(), "LakeSP".to_owned())
-    } else if upper_stem.contains("RIVERSP") || upper_fb.contains("RIVERSP") {
-        (SWOT_RIVERSP_D_SHORT_NAME.to_owned(), "RiverSP".to_owned())
-    } else {
-        (SWOT_RASTER_D_SHORT_NAME.to_owned(), "Raster".to_owned())
-    };
-
-    let mut meta = SwotFilenameMeta {
-        short_name,
-        subproduct,
-        ..Default::default()
-    };
-
-    if parts.len() >= 7
-        && parts[0].eq_ignore_ascii_case("SWOT")
-        && parts[1].eq_ignore_ascii_case("L2")
-        && parts[2].eq_ignore_ascii_case("HR")
-    {
-        let fam = parts[3];
-        if fam.eq_ignore_ascii_case("LakeSP") || fam.eq_ignore_ascii_case("RiverSP") {
-            let fourth = parts[4];
-            let idx_cycle = if fourth.len() == 3 && fourth.chars().all(|c| c.is_ascii_digit()) {
-                4
-            } else {
-                meta.subtype = Some(fourth.to_owned());
-                5
-            };
-            if parts.len() > idx_cycle + 2 {
-                meta.cycle = parts[idx_cycle].parse::<u32>().ok();
-                meta.pass = parts[idx_cycle + 1].parse::<u32>().ok();
-                let cc = parts[idx_cycle + 2].to_ascii_uppercase();
-                if VALID_SWOT_CONTINENT_CODES.contains(&cc.as_str()) {
-                    meta.continent_code = Some(cc);
-                }
-            }
-            if parts.len() >= 2 {
-                let maybe_crid = parts[parts.len() - 2];
-                if maybe_crid.len() == 4 && maybe_crid.starts_with('P') {
-                    meta.crid = Some(maybe_crid.to_ascii_uppercase());
-                }
-            }
-        } else if fam.eq_ignore_ascii_case("Raster") {
-            let res = parts[4].to_ascii_lowercase();
-            if res == "100m" || res == "250m" {
-                meta.resolution = Some(res.clone());
-                meta.subtype = Some(res);
-            }
-            if parts.len() > 5 && parts[5].to_ascii_uppercase().starts_with("UTM") {
-                meta.utm_zone = Some(parts[5].to_ascii_uppercase());
-            }
-            for i in 5..parts.len().saturating_sub(2) {
-                if parts[i].len() == 3
-                    && parts[i].chars().all(|c| c.is_ascii_digit())
-                    && parts[i + 1].len() == 3
-                    && parts[i + 1].chars().all(|c| c.is_ascii_digit())
-                    && parts
-                        .get(i + 3)
-                        .is_some_and(|ts| ts.len() >= 15 && ts.as_bytes().get(8) == Some(&b'T'))
-                {
-                    meta.cycle = parts[i].parse::<u32>().ok();
-                    meta.pass = parts[i + 1].parse::<u32>().ok();
-                    meta.tile_id = Some(parts[i + 2].to_ascii_uppercase());
-                    break;
-                }
-            }
-            if parts.len() >= 2 {
-                let maybe_crid = parts[parts.len() - 2];
-                if maybe_crid.len() == 4 && maybe_crid.starts_with('P') {
-                    meta.crid = Some(maybe_crid.to_ascii_uppercase());
-                }
-            }
-        }
-    }
-
-    // Fallback to UMM-G OrbitCalculatedSpatialDomains / Track / AdditionalAttributes
-    if meta.cycle.is_none() {
-        meta.cycle = umm
-            .pointer("/SpatialExtent/HorizontalSpatialDomain/Track/Cycle")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .or_else(|| {
-                umm.get("OrbitCalculatedSpatialDomains")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|o| o.get("OrbitNumber").or_else(|| o.get("CycleNumber")))
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-            })
-            .or_else(|| umm_attr_u32(umm, &["CYCLE_NUMBER", "CYCLE"]));
-    }
-    if meta.pass.is_none() {
-        meta.pass = umm
-            .pointer("/SpatialExtent/HorizontalSpatialDomain/Track/Passes/0/Pass")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .or_else(|| umm_attr_u32(umm, &["PASS_NUMBER", "PASS", "TRACK_NUMBER"]));
-    }
-    if meta.continent_code.is_none() {
-        meta.continent_code = umm_attr_string(umm, &["CONTINENT_ID", "CONTINENT_CODE"])
-            .map(|s| s.to_ascii_uppercase())
-            .filter(|s| VALID_SWOT_CONTINENT_CODES.contains(&s.as_str()));
-    }
-    meta
-}
-
-fn umm_attr_string(umm: &Value, names: &[&str]) -> Option<String> {
-    let attrs = umm.get("AdditionalAttributes")?.as_array()?;
-    for attr in attrs {
-        let Some(name) = attr.get("Name").and_then(Value::as_str) else {
-            continue;
-        };
-        if names.iter().any(|n| name.eq_ignore_ascii_case(n)) {
-            if let Some(val) = attr
-                .get("Values")
-                .and_then(Value::as_array)
-                .and_then(|vs| vs.first())
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(val.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn umm_attr_u32(umm: &Value, names: &[&str]) -> Option<u32> {
-    umm_attr_string(umm, names)?.parse::<u32>().ok()
-}
+pub(crate) use insar_application_service::swot_filename::{
+    parse_swot_asset_metadata, SWOT_LAKESP_D_SHORT_NAME, SWOT_RASTER_D_SHORT_NAME,
+    SWOT_RIVERSP_D_SHORT_NAME, VALID_SWOT_CONTINENT_CODES,
+};
 
 fn extract_archive_size_bytes(
     umm: &Value,
@@ -794,9 +623,96 @@ fn extract_archive_size_bytes(
                 }
             }
         }
+        // UMM-G packages list the individual members under `Files[]`.
+        if let Some(files) = info.get("Files").and_then(Value::as_array) {
+            for file in files {
+                if let Some(name) = file.get("Name").and_then(Value::as_str) {
+                    let base = name.rsplit('/').next().unwrap_or(name);
+                    if base.eq_ignore_ascii_case(target_file_name) {
+                        if let Some(sz) = size_from_entry(file) {
+                            return Some(sz);
+                        }
+                    }
+                }
+            }
+        }
     }
     if single_asset && arr.len() == 1 {
         return size_from_entry(&arr[0]);
+    }
+    None
+}
+
+/// Normalizes a UMM-G `Checksum/Algorithm` value (for example `MD5`,
+/// `SHA-512`, `SHA512`) to the lower-case name the download verifier parses.
+fn normalize_umm_checksum_algorithm(raw: &str) -> Option<&'static str> {
+    let compact: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    match compact.as_str() {
+        "md5" => Some("md5"),
+        "sha1" => Some("sha1"),
+        "sha256" => Some("sha256"),
+        "sha512" => Some("sha512"),
+        _ => None,
+    }
+}
+
+fn umm_entry_checksum(info: &Value) -> Option<(String, String)> {
+    let checksum = info.get("Checksum")?;
+    let algorithm = checksum
+        .get("Algorithm")
+        .and_then(Value::as_str)
+        .and_then(normalize_umm_checksum_algorithm)?;
+    let value = checksum
+        .get("Value")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((algorithm.to_owned(), value))
+}
+
+/// Extracts the PO.DAAC CMR UMM-G granule checksum (`Algorithm`, `Value`) for
+/// `target_file_name` from `DataGranule/ArchiveAndDistributionInformation`,
+/// including the `Files[]` members of a UMM-G package.
+fn extract_swot_checksum(
+    umm: &Value,
+    target_file_name: &str,
+    single_asset: bool,
+) -> Option<(String, String)> {
+    let arr = umm
+        .pointer("/DataGranule/ArchiveAndDistributionInformation")
+        .and_then(Value::as_array)?;
+    for info in arr {
+        if let Some(name) = info.get("Name").and_then(Value::as_str) {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if base.eq_ignore_ascii_case(target_file_name) {
+                if let Some(checksum) = umm_entry_checksum(info) {
+                    return Some(checksum);
+                }
+            }
+        }
+        if let Some(files) = info.get("Files").and_then(Value::as_array) {
+            for file in files {
+                if let Some(name) = file.get("Name").and_then(Value::as_str) {
+                    let base = name.rsplit('/').next().unwrap_or(name);
+                    if base.eq_ignore_ascii_case(target_file_name) {
+                        if let Some(checksum) = umm_entry_checksum(file) {
+                            return Some(checksum);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if single_asset && arr.len() == 1 {
+        return umm_entry_checksum(&arr[0]);
     }
     None
 }
@@ -952,6 +868,7 @@ fn extract_swot_umm_items(
             .unwrap_or(&file_name)
             .to_owned();
         let size_bytes = extract_archive_size_bytes(umm, &file_name, is_single_asset);
+        let checksum = extract_swot_checksum(umm, &file_name, is_single_asset);
         let product_type_badge = if let Some(ref res) = parsed_meta.resolution {
             format!("Raster {res}")
         } else if let Some(ref st) = parsed_meta.subtype {
@@ -977,6 +894,13 @@ fn extract_swot_umm_items(
             "Shapefile (.zip)"
         };
 
+        let checksum_algorithm = checksum.as_ref().map(|(algorithm, _)| algorithm.clone());
+        let checksum_value = checksum.as_ref().map(|(_, value)| value.clone());
+        let product_level = parsed_meta
+            .resolution
+            .as_ref()
+            .map(|r| format!("Raster {r}"))
+            .unwrap_or_else(|| parsed_meta.subproduct.clone());
         out.push(json!({
             "id": stem,
             "granule_ur": granule_ur,
@@ -994,7 +918,7 @@ fn extract_swot_umm_items(
             "subtype": parsed_meta.subtype,
             "resolution": parsed_meta.resolution,
             "product_type": product_type_badge,
-            "product_level": parsed_meta.resolution.as_ref().map(|r| format!("Raster {r}")).unwrap_or_else(|| parsed_meta.subproduct.clone()),
+            "product_level": product_level,
             "format_label": format_ext,
             "cycle": parsed_meta.cycle,
             "pass": parsed_meta.pass,
@@ -1015,6 +939,8 @@ fn extract_swot_umm_items(
             "size_bytes": size_bytes,
             "file_size_bytes": size_bytes,
             "file_size": size_bytes,
+            "checksum_algorithm": checksum_algorithm,
+            "checksum_value": checksum_value,
             "bbox": item_bbox,
             "geometry": geometry,
             "already_downloaded": existing_local_path.is_some(),
@@ -1109,7 +1035,14 @@ fn build_swot_cmr_page_url(
     {
         let mut qp = url.query_pairs_mut();
         qp.append_pair("provider", "POCLOUD");
-        for sn in parsed.subproduct.short_names() {
+        // Subtype filters narrow the CMR collections (Obs/Prior/Unassigned are
+        // LakeSP only, Reach/Node are RiverSP only, 100m/250m are Raster only)
+        // so archive-wide subtype queries are not pushed off early pages.
+        let short_names: &[&str] = match parsed.subtype.implied_subproduct() {
+            Some(implied) => implied.short_names(),
+            None => parsed.subproduct.short_names(),
+        };
+        for sn in short_names {
             qp.append_pair("short_name[]", sn);
         }
         qp.append_pair("page_size", &parsed.page_size.to_string());
@@ -1138,22 +1071,39 @@ fn build_swot_cmr_page_url(
             (None, None) => {}
         }
 
-        // Push cycle / pass / resolution wildcard pattern down to CMR readable_granule_name
-        // so narrow orbital filters across multi-year windows are not pushed off early pages,
-        // while keeping exact local parsing confirmation as the source of truth.
-        let pattern = match (parsed.cycle, parsed.pass, parsed.subtype) {
-            (Some(c), Some(p), SwotSubtypeFilter::Res100m) => {
-                Some(format!("*Raster_100m*_{c:03}_{p:03}_*"))
-            }
-            (Some(c), Some(p), SwotSubtypeFilter::Res250m) => {
-                Some(format!("*Raster_250m*_{c:03}_{p:03}_*"))
-            }
-            (Some(c), Some(p), _) => Some(format!("*_{c:03}_{p:03}_*")),
-            (Some(c), None, _) => Some(format!("*_{c:03}_???_*")),
-            (None, Some(p), _) => Some(format!("*_???_{p:03}_*")),
-            (None, None, SwotSubtypeFilter::Res100m) => Some("*Raster_100m*".to_owned()),
-            (None, None, SwotSubtypeFilter::Res250m) => Some("*Raster_250m*".to_owned()),
+        // Push cycle / pass / continent / resolution wildcard pattern down to
+        // CMR readable_granule_name so narrow orbital filters across multi-year
+        // windows are not pushed off early pages, while keeping exact local
+        // parsing confirmation as the source of truth.
+        let raster_prefix = match parsed.subtype {
+            SwotSubtypeFilter::Res100m => Some("Raster_100m"),
+            SwotSubtypeFilter::Res250m => Some("Raster_250m"),
             _ => None,
+        };
+        let pattern = if let Some(res) = raster_prefix {
+            match (parsed.cycle, parsed.pass) {
+                (Some(c), Some(p)) => Some(format!("*{res}*_{c:03}_{p:03}_*")),
+                (Some(c), None) => Some(format!("*{res}*_{c:03}_???_*")),
+                (None, Some(p)) => Some(format!("*{res}*_???_{p:03}_*")),
+                (None, None) => Some(format!("*{res}*")),
+            }
+        } else {
+            // Raster file names carry no continent token; only LakeSP/RiverSP
+            // granules embed the 2-letter continent code.
+            let continent = parsed
+                .continent_code
+                .as_deref()
+                .filter(|_| parsed.subproduct != SwotSubproductFilter::Raster);
+            match (parsed.cycle, parsed.pass, continent) {
+                (Some(c), Some(p), Some(cc)) => Some(format!("*_{c:03}_{p:03}_{cc}_*")),
+                (Some(c), Some(p), None) => Some(format!("*_{c:03}_{p:03}_*")),
+                (Some(c), None, Some(cc)) => Some(format!("*_{c:03}_???_{cc}_*")),
+                (Some(c), None, None) => Some(format!("*_{c:03}_???_*")),
+                (None, Some(p), Some(cc)) => Some(format!("*_???_{p:03}_{cc}_*")),
+                (None, Some(p), None) => Some(format!("*_???_{p:03}_*")),
+                (None, None, Some(cc)) => Some(format!("*_{cc}_*")),
+                (None, None, None) => None,
+            }
         };
         if let Some(pat) = pattern {
             qp.append_pair("options[readable_granule_name][pattern]", "true");
@@ -1378,26 +1328,47 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
         } else {
             "zip"
         };
-        let written = stream_http_to_validated_dest(
+        // The PO.DAAC checksum (when the UMM-G granule carries one) is verified
+        // on the freshly streamed bytes before they replace any existing file.
+        let expected_checksum = matched["checksum_algorithm"]
+            .as_str()
+            .zip(matched["checksum_value"].as_str())
+            .and_then(|(algorithm, value)| {
+                insar_download::ExpectedChecksum::new(algorithm, value).ok()
+            });
+        let written = stream_http_to_validated_dest_with_path(
             resp,
             &dest,
             MAX_SCIENCE_DOWNLOAD_BYTES,
             &format!("SWOT_L2_DOWNLOAD ({target_id})"),
-            |f| {
+            |f, staging_path| {
                 validate_science_artifact_open_file(f, expected_ext)
-                    .map(|_| ())
-                    .map_err(|e| format!("SWOT_L2_INVALID_ARCHIVE_STRUCTURE: {e}"))
+                    .map_err(|e| format!("SWOT_L2_INVALID_ARCHIVE_STRUCTURE: {e}"))?;
+                match insar_download::probe_existing_path(staging_path) {
+                    Ok(insar_download::StructuralIntegrity::Intact) => {}
+                    Ok(_) => {
+                        return Err(format!(
+                            "SWOT_L2_INVALID_ARCHIVE_STRUCTURE: 下载的 {safe_name} 未通过 ZIP/NetCDF-4 结构完整性校验"
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "SWOT_L2_INVALID_ARCHIVE_STRUCTURE: 无法校验 {safe_name} 结构完整性 ({e})"
+                        ))
+                    }
+                }
+                if let Some(checksum) = expected_checksum.as_ref() {
+                    insar_download::verify_file_checksum(staging_path, checksum).map_err(
+                        |_| {
+                            format!(
+                                "SWOT_L2_CHECKSUM_MISMATCH: 下载的 {safe_name} 未通过 PO.DAAC UMM 校验和验证"
+                            )
+                        },
+                    )?;
+                }
+                Ok(())
             },
         )?;
-        if !matches!(
-            insar_download::probe_existing_path(&dest),
-            Ok(insar_download::StructuralIntegrity::Intact)
-        ) {
-            let _ = std::fs::remove_file(&dest);
-            return Err(format!(
-                "SWOT_L2_INVALID_ARCHIVE_STRUCTURE: 下载的 {safe_name} 未通过 ZIP/NetCDF-4 结构完整性校验"
-            ));
-        }
         let path_str = dest.to_string_lossy().to_string();
         return Ok(json!({
             "ok": true,
@@ -1771,5 +1742,245 @@ mod tests {
         );
         assert_eq!(items[0]["pass"].as_u64(), Some(245));
         assert_eq!(items[0]["subproduct"].as_str(), Some("LakeSP"));
+    }
+    #[test]
+    fn swot_asset_metadata_extracts_umm_checksum_and_file_package_size() {
+        // UMM-G package: the archive member lists its own Checksum and Size
+        // under ArchiveAndDistributionInformation[].Files[].
+        let entry = json!({
+            "meta": {
+                "concept-id": "G2-POCLOUD",
+                "collection-concept-id": "C3267335197-POCLOUD",
+                "native-id": "SWOT_L2_HR_LakeSP_Obs_012_245_AS_20240315T041200_20240315T041800_PID0_01"
+            },
+            "umm": {
+                "GranuleUR": "SWOT_L2_HR_LakeSP_Obs_012_245_AS_20240315T041200_20240315T041800_PID0_01",
+                "CollectionReference": { "ShortName": "SWOT_L2_HR_LakeSP_D" },
+                "TemporalExtent": {
+                    "RangeDateTime": {
+                        "BeginningDateTime": "2024-03-15T04:12:00Z",
+                        "EndingDateTime": "2024-03-15T04:18:00Z"
+                    }
+                },
+                "DataGranule": {
+                    "ArchiveAndDistributionInformation": [{
+                        "Name": "SWOT_L2_HR_LakeSP_D_012_245_AS_package.zip",
+                        "Size": 1.5,
+                        "SizeUnit": "MB",
+                        "Files": [{
+                            "Name": "SWOT_L2_HR_LakeSP_Obs_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip",
+                            "SizeInBytes": 18450120,
+                            "Checksum": {
+                                "Algorithm": "SHA-512",
+                                "Value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            }
+                        }]
+                    }]
+                },
+                "RelatedUrls": [
+                    {
+                        "Type": "GET DATA",
+                        "URL": "https://archive.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-protected/SWOT_L2_HR_LakeSP_D/SWOT_L2_HR_LakeSP_Obs_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip"
+                    }
+                ]
+            }
+        });
+        let items = extract_swot_umm_items(&entry, [115.0, 29.0, 116.0, 30.0], None, false);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["file_size_bytes"], json!(18450120));
+        assert_eq!(items[0]["checksum_algorithm"], json!("sha512"));
+        assert_eq!(items[0]["checksum_value"].as_str().map(str::len), Some(128));
+    }
+
+    #[test]
+    fn swot_subtype_filter_never_matches_untyped_wrappers() {
+        // A granule whose name carries no subtype token is a LakeSP/RiverSP
+        // package wrapper: an explicit subtype filter must not admit it.
+        for (filter, expected) in [
+            ("Prior", false),
+            ("Obs", false),
+            ("Reach", false),
+            ("Node", false),
+            ("Unassigned", false),
+            ("ALL", true),
+        ] {
+            let parsed = SwotSubtypeFilter::parse(filter).expect("subtype");
+            assert_eq!(
+                parsed.matches_parsed(None, None),
+                expected,
+                "subtype filter {filter} with an untyped granule"
+            );
+        }
+        let prior = SwotSubtypeFilter::parse("Prior").expect("prior");
+        assert!(prior.matches_parsed(Some("Prior"), None));
+        assert!(!prior.matches_parsed(Some("Obs"), None));
+        let res100 = SwotSubtypeFilter::parse("100m").expect("100m");
+        assert!(res100.matches_parsed(Some("100m"), Some("100m")));
+        assert!(!res100.matches_parsed(Some("100m"), Some("250m")));
+    }
+
+    #[test]
+    fn swot_cmr_query_pushes_subtype_and_continent_down() {
+        let req = sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "bbox": [115.0, 29.0, 116.5, 30.2],
+            "start_date": "2024-03-01",
+            "end_date": "2024-03-31",
+            "gee_params": {
+                "subproduct": "ALL",
+                "subtype": "Obs",
+                "cycle": 12,
+                "pass": 245,
+                "continent_code": "AS"
+            }
+        }));
+        let parsed = validate_swot_l2_request_stateless(&req).expect("valid");
+        let url = build_swot_cmr_page_url(&default_swot_cmr_umm_url(), &parsed, 1).expect("url");
+        assert!(
+            url.contains("short_name%5B%5D=SWOT_L2_HR_LakeSP_D")
+                || url.contains("short_name[]=SWOT_L2_HR_LakeSP_D")
+        );
+        assert!(
+            !url.contains("SWOT_L2_HR_RiverSP_D") && !url.contains("SWOT_L2_HR_Raster_D"),
+            "Obs subtype must narrow CMR to the LakeSP collection: {url}"
+        );
+        let decoded = url
+            .replace("%5B", "[")
+            .replace("%5D", "]")
+            .replace("%2A", "*");
+        assert!(
+            decoded.contains("readable_granule_name[]=*_012_245_AS_*"),
+            "continent/cycle/pass must be pushed down to CMR: {decoded}"
+        );
+    }
+
+    #[test]
+    fn swot_bbox_accepts_an_antimeridian_crossing_study_area() {
+        let crossing = sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "bbox": [179.0, 10.0, -179.0, 20.0],
+            "start_date": "2024-03-01",
+            "end_date": "2024-03-31"
+        }));
+        let parsed = validate_swot_l2_request_stateless(&crossing)
+            .expect("a study area crossing 180 must be accepted");
+        assert_eq!(parsed.bbox, Some([179.0, 10.0, -179.0, 20.0]));
+
+        let invalid = sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "bbox": [115.0, 29.0, 216.5, 30.2],
+            "start_date": "2024-03-01",
+            "end_date": "2024-03-31"
+        }));
+        assert!(validate_swot_l2_request_stateless(&invalid).is_err());
+    }
+
+    #[test]
+    fn swot_data_url_allowlist_is_exact_and_rejects_queries() {
+        assert!(is_trusted_swot_data_url(
+            "https://archive.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-protected/x.zip",
+            false
+        ));
+        assert!(
+            !is_trusted_swot_data_url(
+                "https://evil.earthdatacloud.nasa.gov/podaac-swot-ops-cumulus-protected/x.zip",
+                false
+            ),
+            "wildcard earthdatacloud subdomains must not be trusted"
+        );
+        assert!(
+            !is_trusted_swot_data_url(
+                "https://archive.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-protected/x.zip?token=1",
+                false
+            ),
+            "query strings on download URLs must be rejected like the full-scene task validator"
+        );
+    }
+
+    #[test]
+    fn swot_multi_polygon_footprint_keeps_every_gpolygon_and_hole() {
+        let umm = json!({
+            "SpatialExtent": {
+                "HorizontalSpatialDomain": {
+                    "Geometry": {
+                        "GPolygons": [
+                            {
+                                "Boundary": { "Points": [
+                                    { "Longitude": 115.0, "Latitude": 29.0 },
+                                    { "Longitude": 115.4, "Latitude": 29.0 },
+                                    { "Longitude": 115.4, "Latitude": 29.4 },
+                                    { "Longitude": 115.0, "Latitude": 29.4 }
+                                ]},
+                                "ExclusiveZone": { "Boundaries": [
+                                    { "Points": [
+                                        { "Longitude": 115.1, "Latitude": 29.1 },
+                                        { "Longitude": 115.2, "Latitude": 29.1 },
+                                        { "Longitude": 115.2, "Latitude": 29.2 },
+                                        { "Longitude": 115.1, "Latitude": 29.2 }
+                                    ]}
+                                ]}
+                            },
+                            {
+                                "Boundary": { "Points": [
+                                    { "Longitude": 116.0, "Latitude": 30.0 },
+                                    { "Longitude": 116.5, "Latitude": 30.0 },
+                                    { "Longitude": 116.5, "Latitude": 30.5 },
+                                    { "Longitude": 116.0, "Latitude": 30.5 }
+                                ]}
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let (bbox, geometry) =
+            insar_provider::asf::nisar_catalog::umm_spatial_polygon_and_bbox(&umm, [0.0; 4]);
+        assert_eq!(bbox, [115.0, 29.0, 116.5, 30.5]);
+        assert_eq!(geometry["type"], json!("MultiPolygon"));
+        let polygons = geometry["coordinates"].as_array().expect("polygons");
+        assert_eq!(polygons.len(), 2, "every GPolygon swath must survive");
+        assert_eq!(polygons[0][0].as_array().expect("outer ring").len(), 5);
+        assert_eq!(
+            polygons[0][1].as_array().expect("hole ring").len(),
+            5,
+            "ExclusiveZone boundaries become interior rings"
+        );
+    }
+
+    #[test]
+    fn aoi_filter_fails_closed_for_invalid_item_geometry() {
+        let aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[[115.0, 29.0], [116.0, 29.0], [116.0, 30.0], [115.0, 30.0], [115.0, 29.0]]]
+        });
+        // A self-intersecting bow-tie footprint is not a valid polygonal
+        // geometry: the item must be dropped rather than passed through its
+        // bounding box.
+        let mut items = vec![json!({
+            "id": "bowtie",
+            "bbox": [115.2, 29.2, 115.8, 29.8],
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[115.2, 29.2], [115.8, 29.8], [115.8, 29.2], [115.2, 29.8], [115.2, 29.2]]]
+            }
+        })];
+        crate::geodata_tools::filter_open_geodata_items_by_aoi(&mut items, Some(&aoi));
+        assert!(items.is_empty(), "invalid item geometry must fail closed");
+
+        // An item with neither a valid footprint nor a usable bbox is dropped.
+        let mut items = vec![json!({ "id": "no-geometry" })];
+        crate::geodata_tools::filter_open_geodata_items_by_aoi(&mut items, Some(&aoi));
+        assert!(items.is_empty(), "unverifiable items must fail closed");
+
+        // A valid intersecting polygon is kept.
+        let mut items = vec![json!({
+            "id": "ok",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[115.2, 29.2], [115.8, 29.2], [115.8, 29.8], [115.2, 29.8], [115.2, 29.2]]]
+            }
+        })];
+        crate::geodata_tools::filter_open_geodata_items_by_aoi(&mut items, Some(&aoi));
+        assert_eq!(items.len(), 1);
     }
 }

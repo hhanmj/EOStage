@@ -6905,11 +6905,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     start_date: openStartDate,
                     end_date: openEndDate,
                     ...(activeNisarLevel ? { nisar_level: activeNisarLevel } : {}),
+                    ...((res as { pagination_truncated?: unknown }).pagination_truncated === true
+                      ? { cmr_pagination_truncated: true }
+                      : {}),
                   },
+                  // SWOT CMR search responses report the authoritative hit count
+                  // as `cmr_hits` (with `pagination_truncated`), not `total`:
+                  // never present a truncated page count as the full total.
                   remoteTotal:
                     typeof res.total === "number" && Number.isFinite(res.total)
                       ? res.total
-                      : mapped.length,
+                      : typeof (res as { cmr_hits?: unknown }).cmr_hits === "number" &&
+                          Number.isFinite((res as { cmr_hits?: number }).cmr_hits)
+                        ? ((res as { cmr_hits?: number }).cmr_hits as number)
+                        : mapped.length,
                   ...staleRetirementCtx,
                 },
               );
@@ -16544,6 +16553,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       <DesktopDownloadDrawer
         open={downloadDrawerOpen}
         onClose={() => setDownloadDrawerOpen(false)}
+        mapWorkspaceId={agentIsIsolated ? `agent:${activeAgentSessionId}` : "manual"}
         tasks={c1Tasks}
         onOpenFolder={handleOpenTaskOutput}
         focusTaskRequest={drawerFocusTask}

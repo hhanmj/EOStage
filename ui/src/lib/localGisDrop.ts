@@ -1,11 +1,11 @@
 import type { ComposerAttachment } from "@/components/desktop/agent/composerAttachments";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore.ts";
 import { t } from "@/i18n";
 import {
   getDesktopShellBridge,
   type DesktopLocalGisInspectResult,
 } from "@/lib/desktopShellBridge";
 import { pushGeeMapLayer, type GeeMapLayerItem } from "@/lib/geeCloudSuiteClient";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 
 export const LOCAL_RASTER_EXTENSIONS: ReadonlySet<string> = new Set([
   ".tif",
@@ -244,7 +244,7 @@ export function pushLocalGisResultToMapLayer(
 
 export async function loadLocalGisPathToMapLayer(
   path: string,
-  options?: { maxPreviewDim?: number },
+  options?: { maxPreviewDim?: number; workspaceId?: MapWorkspaceId },
 ): Promise<{ ok: true; layer: GeeMapLayerItem } | { ok: false; error: string }> {
   const inspected = await inspectLocalGisFile(path, {
     renderPreview: true,
@@ -252,7 +252,9 @@ export async function loadLocalGisPathToMapLayer(
       ? { maxPreviewDim: options.maxPreviewDim }
       : {}),
   });
-  return pushLocalGisResultToMapLayer(inspected);
+  // The layer lands in the map workspace the user is actually looking at
+  // (manual workbench or the active agent split-pane map), never a hidden one.
+  return pushLocalGisResultToMapLayer(inspected, options?.workspaceId ?? "manual");
 }
 
 function summarizeGisMetadata(result: Extract<DesktopLocalGisInspectResult, { ok: true }>): string {

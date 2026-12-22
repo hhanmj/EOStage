@@ -415,12 +415,13 @@ fn inspect_raster_file(
         }
     };
 
+    let mut netcdf4_err: Option<String> = None;
     if ext == "nc" && size_bytes <= MAX_RASTER_PREVIEW_BYTES {
         let max_dim = request
             .max_preview_dim
             .unwrap_or(DEFAULT_MAX_PREVIEW_DIM)
             .clamp(MIN_PREVIEW_DIM, MAX_PREVIEW_DIM);
-        if let Ok(nc_val) = inspect_and_render_netcdf4_raster(
+        match inspect_and_render_netcdf4_raster(
             path,
             trimmed_path,
             file_name,
@@ -429,7 +430,8 @@ fn inspect_raster_file(
             request.render_preview,
             max_dim as usize,
         ) {
-            return nc_val;
+            Ok(nc_val) => return nc_val,
+            Err(err) => netcdf4_err = Some(err),
         }
     }
 
@@ -541,6 +543,19 @@ fn inspect_raster_file(
         );
     } else {
         can_map_preview = true;
+    }
+
+    if let Some(nc_err) = netcdf4_err {
+        if !can_map_preview && map_preview_reason.is_none() {
+            map_preview_reason = Some(nc_err.clone());
+        }
+        if !can_map_preview {
+            if let Some(reason) = map_preview_reason.as_mut() {
+                if !reason.contains(&nc_err) {
+                    *reason = format!("{reason}（NetCDF-4 解析失败：{nc_err}）");
+                }
+            }
+        }
     }
 
     json!({
@@ -1104,6 +1119,14 @@ fn inspect_and_render_netcdf4_raster(
     }
     if !west.is_finite() || !south.is_finite() {
         return Err("NetCDF-4 中未提取到有效经纬度范围".to_owned());
+    }
+    if east - west > 180.0 && lons.iter().filter(|v| v.is_finite()).count() > 2 {
+        // Sampled cells straddle the antimeridian: a single WGS84 bbox would
+        // stretch from -179.9 to 179.9 across the whole globe. Fail closed.
+        return Err(format!(
+            "该 NetCDF-4 栅格跨 180° 反子午线（经度跨度 {:.1}°），暂不支持一键上图以免跨全球拉伸渲染",
+            east - west
+        ));
     }
     if (east - west).abs() < 1e-5 {
         west = (west - 0.002).max(-180.0);

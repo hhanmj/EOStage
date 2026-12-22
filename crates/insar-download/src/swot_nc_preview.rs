@@ -333,13 +333,24 @@ pub fn read_swot_netcdf4_raster_sample(
     max_dim: usize,
 ) -> Result<SwotNetcdfRasterSample, String> {
     let max_dim = max_dim.clamp(32, 1024);
+    // Fail closed: never hand an external NetCDF-4 / HDF5 file to the HDF5 C
+    // library while dynamic plugin (filter/VOL/VFD) loading is still enabled.
+    if !crate::hdf5_plugin_loading_disabled() {
+        return Err(
+            "HDF5 动态插件隔离未启用，拒绝打开外部 NetCDF-4/HDF5 文件（fail-closed）".to_owned(),
+        );
+    }
     if !matches!(
         crate::probe_existing_path(path),
         Ok(crate::StructuralIntegrity::Intact)
     ) {
         return Err("NetCDF-4 / HDF5 文件头或超级块校验未通过（文件截断或损坏）".to_owned());
     }
-    let file = File::open(path).map_err(|e| format!("无法作为 NetCDF-4/HDF5 打开 ({e})"))?;
+    // `crate::hdf5_file::open` applies the Windows extended-length (`\\?\`)
+    // path prefix and the descriptor-path driver, which a bare
+    // `hdf5::File::open` does not.
+    let file =
+        crate::hdf5_file::open(path).map_err(|e| format!("无法作为 NetCDF-4/HDF5 打开 ({e})"))?;
 
     let mut chosen_group: Option<Group> = None;
     let mut chosen_var: Option<(String, Dataset)> = None;
@@ -539,4 +550,127 @@ pub fn read_swot_netcdf4_raster_sample(
     }
 
     Err("NetCDF-4 缺少可识别的地理坐标数组（longitude/latitude 或 x/y + crs）".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::Array2;
+
+    fn lock() -> crate::hdf5_plugin_isolation::Hdf5TestLockGuard {
+        crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn fixture_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-swot-nc-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// A minimal SWOT `SWOT_L2_HR_Raster_D`-shaped NetCDF-4 file: a 2D `wse`
+    /// science variable plus 2D WGS84 `longitude` / `latitude` grids.
+    fn write_swot_raster_fixture(path: &Path) {
+        let file = hdf5::File::create(crate::long_path::native_path(path)).expect("create hdf5");
+        let rows = 4_usize;
+        let cols = 4_usize;
+        let mut wse = Array2::<f32>::from_elem((rows, cols), 0.0);
+        let mut lon = Array2::<f64>::from_elem((rows, cols), 0.0);
+        let mut lat = Array2::<f64>::from_elem((rows, cols), 0.0);
+        for r in 0..rows {
+            for c in 0..cols {
+                wse[[r, c]] = (r * cols + c) as f32 + 1.0;
+                // Exercise longitude normalization: 180.0..360.0 wraps to -180..0.
+                lon[[r, c]] = 181.0 + (c as f64) * 0.01;
+                lat[[r, c]] = 29.0 + (r as f64) * 0.01;
+            }
+        }
+        let wse_ds = file
+            .new_dataset::<f32>()
+            .shape([rows, cols])
+            .create("wse")
+            .expect("wse dataset");
+        wse_ds.write(&wse).expect("write wse");
+        let lon_ds = file
+            .new_dataset::<f64>()
+            .shape([rows, cols])
+            .create("longitude")
+            .expect("longitude dataset");
+        lon_ds.write(&lon).expect("write longitude");
+        let lat_ds = file
+            .new_dataset::<f64>()
+            .shape([rows, cols])
+            .create("latitude")
+            .expect("latitude dataset");
+        lat_ds.write(&lat).expect("write latitude");
+    }
+
+    #[test]
+    fn swot_raster_sample_reads_hdf5_grid_and_normalizes_longitudes() {
+        let _guard = lock();
+        crate::hdf5_plugin_isolation::establish_hdf5_process_isolation()
+            .expect("establish isolation");
+        let dir = fixture_dir("ok");
+        let path = dir.join("SWOT_L2_HR_Raster_100m_fixture.nc");
+        write_swot_raster_fixture(&path);
+
+        let sample = read_swot_netcdf4_raster_sample(&path, 32).expect("sample");
+        assert_eq!(sample.variable_name, "wse");
+        assert_eq!((sample.full_width, sample.full_height), (4, 4));
+        assert_eq!((sample.sampled_width, sample.sampled_height), (4, 4));
+        assert_eq!(sample.values.len(), 16);
+        assert!((sample.values[0] - 1.0).abs() < 1e-6);
+        assert!((sample.values[15] - 16.0).abs() < 1e-6);
+        match &sample.coords {
+            NetcdfCoordGrid::Geographic2D { lons, lats } => {
+                assert_eq!(lons.len(), 16);
+                assert_eq!(lats.len(), 16);
+                // 181.x wraps to -178.x rather than being rejected as out of range.
+                assert!((lons[0] - (-179.0)).abs() < 1e-9, "lons[0]={}", lons[0]);
+                assert!((lats[0] - 29.0).abs() < 1e-9, "lats[0]={}", lats[0]);
+            }
+            other => panic!("expected geographic 2D coordinates, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swot_raster_sample_fails_closed_when_hdf5_plugin_isolation_is_not_enabled() {
+        let _guard = lock();
+        crate::hdf5_plugin_isolation::establish_hdf5_process_isolation()
+            .expect("establish isolation");
+        let dir = fixture_dir("isolated");
+        let path = dir.join("fixture.nc");
+        write_swot_raster_fixture(&path);
+
+        crate::hdf5_plugin_isolation::crt_env::remove("HDF5_PLUGIN_PRELOAD");
+        crate::hdf5_plugin_isolation::reenable_hdf5_plugin_loading_for_test();
+        if crate::hdf5_plugin_loading_disabled() {
+            // Another test in this process already opened the HDF5 library with
+            // isolation in place; the live mask cannot be re-enabled here.
+            crate::hdf5_plugin_isolation::establish_hdf5_process_isolation()
+                .expect("restore isolation");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let error = read_swot_netcdf4_raster_sample(&path, 32)
+            .expect_err("plugin isolation must be checked before opening the file");
+        assert!(
+            error.contains("HDF5 动态插件隔离未启用"),
+            "unexpected error: {error}"
+        );
+
+        crate::hdf5_plugin_isolation::establish_hdf5_process_isolation()
+            .expect("restore isolation");
+        assert!(read_swot_netcdf4_raster_sample(&path, 32).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

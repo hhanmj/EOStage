@@ -1,4 +1,5 @@
 import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
+import { emitTopToast } from "../ui/TopCenterToast.tsx";
 import React, { useState, useEffect, useId, useMemo, useRef } from "react";
 import {
   ChevronRight,
@@ -436,6 +437,7 @@ export function DownloadTaskRow({
   onOrbitAnnouncement,
   onConfigureAccount,
   onInstallRuntimeComponents,
+  mapWorkspaceId = "manual",
 }: TaskCardProps) {
   const { t } = useI18n();
   const initialEffectiveTotalBytes = resolveTaskEffectiveTotalBytes(
@@ -2346,11 +2348,18 @@ export function DownloadTaskRow({
                                 onClick={() => {
                                   setActionError(null);
                                   setLoadingMapItemKey(loadKey);
-                                  void loadLocalGisPathToMapLayer(destPath)
+                                  void loadLocalGisPathToMapLayer(destPath, { workspaceId: mapWorkspaceId })
                                     .then((res) => {
                                       if (!res.ok) {
                                         setActionError(res.error);
+                                        return;
                                       }
+                                      const loadedName =
+                                        res.layer?.title ||
+                                        destPath.split(/[\\/]/).pop() ||
+                                        destPath;
+                                      const notice = t("downloads.row.loadedToMapNotice", { name: loadedName });
+                                      emitTopToast({ text: notice, tone: "success" });
                                     })
                                     .catch((err) => {
                                       setActionError(err instanceof Error ? err.message : String(err));

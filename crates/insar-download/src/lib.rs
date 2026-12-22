@@ -248,9 +248,10 @@ pub use execution_policy_registry::{
     USGS_LANDSAT_C2_L2_RESOLVER_ID_V2,
 };
 pub use file_core::{
-    finalize_part, inspect_destination, inspect_resolved_destination, open_part_for_transfer,
-    part_completed_bytes, part_path, plan_download_target, plan_sar_catalog_target, read_exact_at,
-    DownloadFileError, FilePreparation, ResolvedPartContext,
+    finalize_part, inspect_destination, inspect_destination_verified, inspect_resolved_destination,
+    open_part_for_transfer, part_completed_bytes, part_path, plan_download_target,
+    plan_sar_catalog_target, read_exact_at, DownloadFileError, FilePreparation,
+    PartVerificationContext, ResolvedPartContext,
 };
 // The canonical read-only structural probe (local-reuse D3), reused by the
 // application-service download precheck so integrity has one source of truth.

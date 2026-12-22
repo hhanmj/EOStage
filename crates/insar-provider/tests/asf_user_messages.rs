@@ -76,5 +76,10 @@ fn download_resolver_error_is_readable_chinese() {
     )
     .unwrap_err();
 
-    assert_eq!(error.user_message, "ASF 下载地址必须是可信官方 HTTPS 地址");
+    // The frozen-asset validator accepts both ASF and PO.DAAC / Earthdata
+    // hosts, so its message names the shared Earthdata trust boundary.
+    assert_eq!(
+        error.user_message,
+        "下载源地址必须是可信官方 Earthdata HTTPS 地址"
+    );
 }

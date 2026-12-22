@@ -4793,13 +4793,15 @@ impl ProductionDownloadWorker {
                 == Some("science.swot.l2-hr.hydrology.v1");
         // Downloader D3: an existing planned file is decided before
         // credentials, sessions and network admission.
+        let legacy_checksum = legacy_item_checksum(&work);
+        let strict_part_context = is_swot_hydrology || legacy_checksum.is_some();
         let gate_request = GateRequest {
             work: &work,
             destination: &destination,
             file_name: &resolved.file_name,
             authoritative_size: resolved.expected_size,
-            checksum: None,
-            reuse_needs_validation: is_swot_hydrology,
+            checksum: legacy_checksum.as_ref(),
+            reuse_needs_validation: false,
             store,
             control: &control,
         };
@@ -4807,6 +4809,25 @@ impl ProductionDownloadWorker {
             Ok(passage) => passage,
             Err(result) => return *result,
         };
+        if passage.deferred_reuse.is_some() && destination.exists() {
+            // A reusable existing file the validated route may not finish on
+            // its evidence alone must never be overwritten by a fresh download:
+            // keep its bytes under a conflict name first.
+            if crate::local_reuse::quarantine_conflict(
+                &destination,
+                &crate::local_reuse::conflict_stamp(&timestamp_now()),
+            )
+            .is_err()
+            {
+                return failure_result(
+                    &work,
+                    destination,
+                    "LOCAL_REUSE_QUARANTINE_FAILED",
+                    "已有文件无法改名另存（可能被占用或无权限），未改动",
+                    true,
+                );
+            }
+        }
         let request = match TransferRequest::new(
             work.task.task_id.clone(),
             work.item.item_id.clone(),
@@ -4824,7 +4845,9 @@ impl ProductionDownloadWorker {
                     false,
                 );
             }
-        };
+        }
+        .with_checksum(legacy_checksum.clone())
+        .with_strict_part_context(strict_part_context);
         #[cfg(test)]
         let bypass_burst_auth_for_test = burst_asset && self.bypass_earthdata_auth_for_test;
         #[cfg(not(test))]
@@ -4952,6 +4975,24 @@ impl ProductionDownloadWorker {
             failure: result.failure,
             finished_at: timestamp_now(),
         }
+    }
+}
+
+/// The Provider checksum a frozen legacy item carries in its metadata (for
+/// example the SWOT CMR UMM-G granule checksum captured at search time).
+fn legacy_item_checksum(work: &DownloadWork) -> Option<ExpectedChecksum> {
+    match (
+        work.item
+            .metadata
+            .get("checksum_algorithm")
+            .and_then(serde_json::Value::as_str),
+        work.item
+            .metadata
+            .get("checksum_value")
+            .and_then(serde_json::Value::as_str),
+    ) {
+        (Some(algorithm), Some(value)) => ExpectedChecksum::new(algorithm, value).ok(),
+        _ => None,
     }
 }
 

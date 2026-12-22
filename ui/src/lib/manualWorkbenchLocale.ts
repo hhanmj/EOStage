@@ -431,6 +431,15 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       swotContinentLabel: string;
       swotContinentAria: string;
       swotContinentAll: string;
+      swotContinentAs: string;
+      swotContinentEu: string;
+      swotContinentNa: string;
+      swotContinentSa: string;
+      swotContinentAf: string;
+      swotContinentAu: string;
+      swotContinentSi: string;
+      swotContinentGr: string;
+      swotContinentAr: string;
       swotCycleLabel: string;
       swotCyclePlaceholder: string;
       swotPassLabel: string;
@@ -976,6 +985,15 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       swotContinentLabel: "流域大洲分区 (可选)",
       swotContinentAria: "SWOT 流域大洲代码",
       swotContinentAll: "不限大洲",
+      swotContinentAs: "AS · 亚洲",
+      swotContinentEu: "EU · 欧洲",
+      swotContinentNa: "NA · 北美洲",
+      swotContinentSa: "SA · 南美洲",
+      swotContinentAf: "AF · 非洲",
+      swotContinentAu: "AU · 澳大利亚 / 大洋洲",
+      swotContinentSi: "SI · 西伯利亚",
+      swotContinentGr: "GR · 格陵兰",
+      swotContinentAr: "AR · 北极",
       swotCycleLabel: "Cycle (1–999)",
       swotCyclePlaceholder: "如 12",
       swotPassLabel: "Pass (1–584)",
@@ -1520,6 +1538,15 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       swotContinentLabel: "Continent Pass Region (Optional)",
       swotContinentAria: "SWOT Continent Code",
       swotContinentAll: "Any Continent",
+      swotContinentAs: "AS · Asia",
+      swotContinentEu: "EU · Europe",
+      swotContinentNa: "NA · North America",
+      swotContinentSa: "SA · South America",
+      swotContinentAf: "AF · Africa",
+      swotContinentAu: "AU · Australia / Oceania",
+      swotContinentSi: "SI · Siberia",
+      swotContinentGr: "GR · Greenland",
+      swotContinentAr: "AR · Arctic",
       swotCycleLabel: "Cycle (1–999)",
       swotCyclePlaceholder: "e.g. 12",
       swotPassLabel: "Pass (1–584)",
@@ -2064,6 +2091,15 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       swotContinentLabel: "大陸パス区分（任意）",
       swotContinentAria: "SWOT 大陸コード",
       swotContinentAll: "指定なし",
+      swotContinentAs: "AS · アジア",
+      swotContinentEu: "EU · ヨーロッパ",
+      swotContinentNa: "NA · 北アメリカ",
+      swotContinentSa: "SA · 南アメリカ",
+      swotContinentAf: "AF · アフリカ",
+      swotContinentAu: "AU · オーストラリア / オセアニア",
+      swotContinentSi: "SI · シベリア",
+      swotContinentGr: "GR · グリーンランド",
+      swotContinentAr: "AR · 北極",
       swotCycleLabel: "Cycle (1–999)",
       swotCyclePlaceholder: "例: 12",
       swotPassLabel: "Pass (1–584)",

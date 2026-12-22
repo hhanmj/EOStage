@@ -201,6 +201,150 @@ pub fn inspect_destination(
     }
 }
 
+/// Discards a `.part` whose recorded context cannot be trusted: the bytes and
+/// the sidecar are removed so the transfer restarts from zero.
+fn discard_unverified_part(destination: &Path) -> Result<(), DownloadFileError> {
+    let part = part_path(destination);
+    match fs::remove_file(&part) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(DownloadFileError::Filesystem(error)),
+    }
+    PartMetaCheckpoint::clear(destination);
+    Ok(())
+}
+
+/// SHA-256 of the first `len` bytes of `path` (`len` is normally the file size).
+fn sha256_of_prefix(path: &Path, len: u64) -> Result<String, DownloadFileError> {
+    let mut file = File::open(path)?;
+    let mut remaining = len;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    while remaining > 0 {
+        let limit = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+        let read = file.read(&mut buffer[..limit])?;
+        if read == 0 {
+            return Err(DownloadFileError::RecoveryRequired);
+        }
+        Sha256::update(&mut digest, &buffer[..read]);
+        remaining -= read as u64;
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Strict preparation for a recovered destination (checksum-verified resumable
+/// downloads). A `.part` is only resumed or finalized when its recorded sidecar
+/// proves it belongs to this transfer: matching URL digest, length, mtime,
+/// remote size and Provider checksum, and either a matching streamed SHA-256 or
+/// a Provider checksum that will verify the completed file. Anything else is
+/// discarded and restarted; an unverified `.part` is never promoted.
+pub fn inspect_destination_verified(
+    destination: &Path,
+    expected_size: Option<u64>,
+    checksum: Option<&ExpectedChecksum>,
+    url_sha256: &str,
+) -> Result<FilePreparation, DownloadFileError> {
+    if let Some(metadata) = optional_file_metadata(destination)? {
+        let size = metadata.len();
+        if expected_size.is_none_or(|expected| expected == size) {
+            if let Some(checksum) = checksum {
+                if verify_file_checksum(destination, checksum).is_ok() {
+                    return Ok(FilePreparation::SkipComplete { bytes: size });
+                }
+            } else if expected_size == Some(size) {
+                return Ok(FilePreparation::SkipComplete { bytes: size });
+            }
+        }
+    }
+
+    let part = part_path(destination);
+    let Some(metadata) = optional_file_metadata(&part)? else {
+        PartMetaCheckpoint::clear(destination);
+        return Ok(FilePreparation::Restart);
+    };
+    let size = metadata.len();
+    if size == 0 {
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+
+    // The sidecar must exist and describe exactly this transfer.
+    let Some(meta) = PartMetaCheckpoint::load(destination) else {
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    };
+    let mtime_matches = file_mtime_tuple(&metadata) == Some((meta.mtime_secs, meta.mtime_nanos));
+    if meta.segmented.is_some()
+        || meta.url_sha256 != url_sha256
+        || meta.file_len != size
+        || !mtime_matches
+    {
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+    if expected_size.is_some_and(|expected| size > expected) {
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+    if meta.expected_size.is_some()
+        && expected_size.is_some()
+        && meta.expected_size != expected_size
+    {
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+    let current_checksum = checksum.map(|checksum| {
+        (
+            checksum.algorithm().name().to_owned(),
+            checksum.value().to_owned(),
+        )
+    });
+    if meta.expected_checksum != current_checksum {
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+
+    let recorded_stream_digest = meta.part_sha256.as_deref();
+    if expected_size == Some(size) {
+        // A complete-length `.part` is only promoted when its bytes verify.
+        if let Some(checksum) = checksum {
+            if verify_file_checksum(&part, checksum).is_ok() {
+                return Ok(FilePreparation::FinalizePart { bytes: size });
+            }
+            discard_unverified_part(destination)?;
+            return Ok(FilePreparation::Restart);
+        }
+        if let Some(recorded) = recorded_stream_digest {
+            if sha256_of_prefix(&part, size).is_ok_and(|actual| actual == recorded) {
+                return Ok(FilePreparation::FinalizePart { bytes: size });
+            }
+        }
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+
+    // Partial `.part`: resume only when the recorded stream digest matches the
+    // bytes actually on disk, or when a Provider checksum will verify the
+    // completed file before promotion.
+    if let Some(recorded) = recorded_stream_digest {
+        if sha256_of_prefix(&part, size).is_ok_and(|actual| actual == recorded) {
+            return Ok(FilePreparation::Resume { offset: size });
+        }
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+    if checksum.is_some() {
+        return Ok(FilePreparation::Resume { offset: size });
+    }
+    discard_unverified_part(destination)?;
+    Ok(FilePreparation::Restart)
+}
+
 pub fn inspect_resolved_destination(
     destination: &Path,
     expected_size: Option<u64>,
@@ -805,6 +949,48 @@ pub struct PartMetaCheckpoint {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub segmented: Option<SegmentedProgressMeta>,
+    /// Remote total size the recorded transfer was committed to.
+    #[serde(default)]
+    pub expected_size: Option<u64>,
+    /// Provider checksum (`algorithm`, lowercase hex `value`) the recorded
+    /// transfer was verified against, when one was known at download start.
+    #[serde(default)]
+    pub expected_checksum: Option<(String, String)>,
+    /// SHA-256 of the exact bytes the recorded transfer wrote into `.part`.
+    #[serde(default)]
+    pub part_sha256: Option<String>,
+}
+
+/// The verification context a `.part.meta.json` sidecar records at download
+/// start so a later run can prove a recovered `.part` belongs to the same
+/// verified transfer before resuming or promoting it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartVerificationContext {
+    pub expected_size: Option<u64>,
+    pub expected_checksum: Option<(String, String)>,
+    pub part_sha256: Option<String>,
+}
+
+impl PartVerificationContext {
+    /// Builds the context of an in-flight transfer from its expected size, the
+    /// Provider checksum and (when the stream was hashed from byte zero) the
+    /// running SHA-256 of the `.part` bytes written so far.
+    pub fn for_transfer(
+        expected_size: Option<u64>,
+        checksum: Option<&ExpectedChecksum>,
+        part_sha256: Option<String>,
+    ) -> Self {
+        Self {
+            expected_size,
+            expected_checksum: checksum.map(|checksum| {
+                (
+                    checksum.algorithm().name().to_owned(),
+                    checksum.value().to_owned(),
+                )
+            }),
+            part_sha256,
+        }
+    }
 }
 
 impl PartMetaCheckpoint {
@@ -898,6 +1084,28 @@ pub fn save_part_meta_checkpoint(
     last_modified: Option<String>,
     segmented: Option<SegmentedProgressMeta>,
 ) -> Result<(), std::io::Error> {
+    save_part_meta_checkpoint_with_verification(
+        destination,
+        part_file,
+        url_sha256,
+        etag,
+        last_modified,
+        segmented,
+        &PartVerificationContext::default(),
+    )
+}
+
+/// Builds and persists a `.part.meta.json` checkpoint that also records the
+/// verification context (remote size, Provider checksum, streamed SHA-256).
+pub fn save_part_meta_checkpoint_with_verification(
+    destination: &Path,
+    part_file: &File,
+    url_sha256: &str,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    segmented: Option<SegmentedProgressMeta>,
+    verification: &PartVerificationContext,
+) -> Result<(), std::io::Error> {
     let metadata = part_file.metadata()?;
     let (mtime_secs, mtime_nanos) = file_mtime_tuple(&metadata).unwrap_or((0, 0));
     let checkpoint = PartMetaCheckpoint {
@@ -909,6 +1117,9 @@ pub fn save_part_meta_checkpoint(
         etag,
         last_modified,
         segmented,
+        expected_size: verification.expected_size,
+        expected_checksum: verification.expected_checksum.clone(),
+        part_sha256: verification.part_sha256.clone(),
     };
     checkpoint.save(destination)
 }
