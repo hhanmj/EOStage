@@ -131,6 +131,51 @@ export interface MapViewportCommand {
   layerId?: string;
 }
 
+export interface CloudMapLayerItem {
+  id: string;
+  title: string;
+  datasetId: string;
+  operation: string;
+  sourceKind?: "gee" | "local_raster" | "local_vector";
+  localPath?: string | null;
+  aoiGeometry?: Record<string, unknown> | null;
+  bbox: [number, number, number, number];
+  visible: boolean;
+  opacity: number;
+  pinned: boolean;
+  tileUrlTemplate?: string | null;
+  previewDataUrl?: string | null;
+  vectorGeoJson?: Record<string, any> | null;
+  visMin: number;
+  visMax: number;
+  palette: string[];
+  unit: string;
+  stats?: Record<string, any>;
+  /** Event sequence in an Agent session that created this cloud/analysis layer (for atomic turn-revert). */
+  createdAtEventSeq?: number | null;
+  /** Originating session artifact ID when hydrated from session-scoped artifact storage. */
+  artifactId?: string | null;
+}
+
+export interface CloudSwipeState {
+  enabled: boolean;
+  positionPct: number;
+  leftLayerId: string | null;
+  rightLayerId: string | null;
+}
+
+export interface CloudZoomTarget {
+  bbox: [number, number, number, number];
+  nonce: number;
+  sourceKind?: CloudMapLayerItem["sourceKind"];
+}
+
+export interface CloudLayerStoreSnapshot {
+  layers: CloudMapLayerItem[];
+  swipe: CloudSwipeState;
+  zoomTarget: CloudZoomTarget | null;
+}
+
 export interface MapWorkspaceLayerState {
   workspaceId: MapWorkspaceId;
   orderedLayerIds: string[];
@@ -138,6 +183,7 @@ export interface MapWorkspaceLayerState {
   groupVisible: Record<MapLayerGroup, boolean>;
   swipe: MapSwipeState;
   viewportCommand: MapViewportCommand | null;
+  cloud: CloudLayerStoreSnapshot;
   revision: number;
 }
 
@@ -151,6 +197,76 @@ export interface RenderableMapLayer extends MapLayerRecord {
   renderRank: number;
   /** Resolved 2D Leaflet zIndex anchored safely between basemap (200) and AOI (635). */
   renderZIndex: number;
+}
+
+const EMPTY_CLOUD_SWIPE_STATE: CloudSwipeState = Object.freeze({
+  enabled: false,
+  positionPct: 50,
+  leftLayerId: null,
+  rightLayerId: null,
+});
+
+const EMPTY_CLOUD_SNAPSHOT: CloudLayerStoreSnapshot = Object.freeze({
+  layers: [],
+  swipe: EMPTY_CLOUD_SWIPE_STATE,
+  zoomTarget: null,
+});
+
+function createEmptyCloudSnapshot(): CloudLayerStoreSnapshot {
+  return {
+    layers: [],
+    swipe: { ...EMPTY_CLOUD_SWIPE_STATE },
+    zoomTarget: null,
+  };
+}
+
+function deepCloneValue<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(value);
+    } catch {
+      // Fallback to manual recursive clone if a non-cloneable field appears
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => deepCloneValue(item)) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = deepCloneValue(v);
+  }
+  return out as T;
+}
+
+export function deepCloneCloudLayer(layer: CloudMapLayerItem): CloudMapLayerItem {
+  return deepCloneValue(layer);
+}
+
+function reconcileCloudSwipe(
+  swipe: CloudSwipeState,
+  layers: readonly CloudMapLayerItem[],
+): CloudSwipeState {
+  const validIds = new Set(layers.map((l) => l.id));
+  const nextLeft = swipe.leftLayerId && validIds.has(swipe.leftLayerId) ? swipe.leftLayerId : null;
+  const nextRight =
+    swipe.rightLayerId && validIds.has(swipe.rightLayerId) ? swipe.rightLayerId : null;
+  const enabled = Boolean(swipe.enabled && nextLeft && nextRight && nextLeft !== nextRight);
+  if (
+    nextLeft === swipe.leftLayerId &&
+    nextRight === swipe.rightLayerId &&
+    enabled === swipe.enabled
+  ) {
+    return swipe;
+  }
+  return {
+    ...swipe,
+    leftLayerId: nextLeft,
+    rightLayerId: nextRight,
+    enabled,
+  };
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -171,6 +287,7 @@ function createEmptyWorkspace(workspaceId: MapWorkspaceId): MapWorkspaceLayerSta
       positionPct: 50,
     },
     viewportCommand: null,
+    cloud: createEmptyCloudSnapshot(),
     revision: 0,
   };
 }
@@ -791,6 +908,319 @@ export function requestZoomToLayer(workspaceId: MapWorkspaceId, layerId: string)
   if (!layer?.source.bbox) return false;
   requestZoomToBbox(workspaceId, layer.source.bbox, layerId);
   return true;
+}
+
+export function getWorkspaceCloudSnapshot(
+  workspaceId: MapWorkspaceId = "manual",
+): CloudLayerStoreSnapshot {
+  return storeSnapshot.workspaces[workspaceId]?.cloud ?? EMPTY_CLOUD_SNAPSHOT;
+}
+
+export function pushWorkspaceCloudLayer(
+  input: Omit<CloudMapLayerItem, "visible" | "opacity" | "pinned"> & {
+    visible?: boolean;
+    opacity?: number;
+    pinned?: boolean;
+  },
+  autoZoom = true,
+  workspaceId: MapWorkspaceId = "manual",
+): CloudMapLayerItem {
+  const nextLayer: CloudMapLayerItem = deepCloneCloudLayer({
+    ...input,
+    visible: input.visible ?? true,
+    opacity: clamp(input.opacity ?? 0.88, 0, 1),
+    pinned: input.pinned ?? false,
+  });
+  updateWorkspace(workspaceId, (current) => {
+    const filtered = current.cloud.layers.filter((item) => item.id !== nextLayer.id);
+    const layers = [nextLayer, ...filtered];
+    return {
+      ...current,
+      cloud: {
+        ...current.cloud,
+        layers,
+        zoomTarget: autoZoom
+          ? {
+              bbox: [...nextLayer.bbox] as [number, number, number, number],
+              nonce: nextFocusSequence(),
+              sourceKind: nextLayer.sourceKind,
+            }
+          : current.cloud.zoomTarget,
+      },
+    };
+  });
+  return nextLayer;
+}
+
+export function setWorkspaceCloudSwipePair(
+  beforeLayer: CloudMapLayerItem,
+  afterLayer: CloudMapLayerItem,
+  bbox: [number, number, number, number],
+  workspaceId: MapWorkspaceId = "manual",
+): void {
+  const clonedBefore = deepCloneCloudLayer(beforeLayer);
+  const clonedAfter = deepCloneCloudLayer(afterLayer);
+  updateWorkspace(workspaceId, (current) => {
+    const rest = current.cloud.layers.filter(
+      (l) => l.id !== clonedBefore.id && l.id !== clonedAfter.id,
+    );
+    return {
+      ...current,
+      cloud: {
+        layers: [clonedAfter, clonedBefore, ...rest],
+        swipe: {
+          enabled: true,
+          positionPct: 50,
+          leftLayerId: clonedBefore.id,
+          rightLayerId: clonedAfter.id,
+        },
+        zoomTarget: {
+          bbox: [...bbox] as [number, number, number, number],
+          nonce: nextFocusSequence(),
+        },
+      },
+    };
+  });
+}
+
+export function updateWorkspaceCloudLayer(
+  id: string,
+  patch: Partial<Pick<CloudMapLayerItem, "visible" | "opacity" | "pinned" | "title">>,
+  workspaceId: MapWorkspaceId = "manual",
+): void {
+  updateWorkspace(workspaceId, (current) => {
+    let changed = false;
+    const nextLayers = current.cloud.layers.map((layer) => {
+      if (layer.id !== id) return layer;
+      changed = true;
+      return {
+        ...layer,
+        ...patch,
+        opacity:
+          typeof patch.opacity === "number" ? clamp(patch.opacity, 0, 1) : layer.opacity,
+      };
+    });
+    if (!changed) return null;
+    return {
+      ...current,
+      cloud: {
+        ...current.cloud,
+        layers: nextLayers,
+      },
+    };
+  });
+}
+
+export function removeWorkspaceCloudLayer(
+  id: string,
+  workspaceId: MapWorkspaceId = "manual",
+): void {
+  updateWorkspace(workspaceId, (current) => {
+    const nextLayers = current.cloud.layers.filter((layer) => layer.id !== id);
+    if (nextLayers.length === current.cloud.layers.length) return null;
+    return {
+      ...current,
+      cloud: {
+        ...current.cloud,
+        layers: nextLayers,
+        swipe: reconcileCloudSwipe(current.cloud.swipe, nextLayers),
+      },
+    };
+  });
+}
+
+export function clearUnpinnedWorkspaceCloudLayers(
+  workspaceId: MapWorkspaceId = "manual",
+): void {
+  updateWorkspace(workspaceId, (current) => {
+    const kept = current.cloud.layers.filter((layer) => layer.pinned);
+    if (kept.length === current.cloud.layers.length) return null;
+    return {
+      ...current,
+      cloud: {
+        ...current.cloud,
+        layers: kept,
+        swipe: reconcileCloudSwipe(current.cloud.swipe, kept),
+      },
+    };
+  });
+}
+
+export function setWorkspaceCloudSwipeState(
+  patch: Partial<CloudSwipeState>,
+  workspaceId: MapWorkspaceId = "manual",
+): void {
+  updateWorkspace(workspaceId, (current) => {
+    const merged: CloudSwipeState = {
+      ...current.cloud.swipe,
+      ...patch,
+      positionPct:
+        typeof patch.positionPct === "number"
+          ? clamp(patch.positionPct, 2, 98)
+          : current.cloud.swipe.positionPct,
+    };
+    const swipeableLayers = current.cloud.layers.filter((l) =>
+      Boolean(l.tileUrlTemplate || l.previewDataUrl),
+    );
+    if (
+      merged.enabled &&
+      (!merged.leftLayerId || !merged.rightLayerId) &&
+      swipeableLayers.length >= 2
+    ) {
+      merged.leftLayerId = merged.leftLayerId ?? swipeableLayers[1].id;
+      merged.rightLayerId = merged.rightLayerId ?? swipeableLayers[0].id;
+    }
+    return {
+      ...current,
+      cloud: {
+        ...current.cloud,
+        swipe: merged,
+      },
+    };
+  });
+}
+
+export function zoomToWorkspaceCloudBbox(
+  bbox: [number, number, number, number],
+  workspaceId: MapWorkspaceId = "manual",
+): void {
+  updateWorkspace(workspaceId, (current) => ({
+    ...current,
+    cloud: {
+      ...current.cloud,
+      zoomTarget: {
+        bbox: [...bbox] as [number, number, number, number],
+        nonce: nextFocusSequence(),
+      },
+    },
+  }));
+}
+
+export function resetWorkspaceCloudLayers(workspaceId: MapWorkspaceId): void {
+  if (!storeSnapshot.workspaces[workspaceId]) return;
+  updateWorkspace(workspaceId, (current) => ({
+    ...current,
+    cloud: createEmptyCloudSnapshot(),
+  }));
+}
+
+export function migrateWorkspaceCloudLayers(
+  fromWorkspaceId: MapWorkspaceId,
+  toWorkspaceId: MapWorkspaceId,
+): void {
+  if (fromWorkspaceId === toWorkspaceId) return;
+  const src = getWorkspaceCloudSnapshot(fromWorkspaceId);
+  if (src.layers.length === 0) return;
+  const clonedSrcLayers = src.layers.map(deepCloneCloudLayer);
+  const srcIds = new Set(clonedSrcLayers.map((l) => l.id));
+  updateWorkspace(toWorkspaceId, (dst) => {
+    const mergedLayers = [
+      ...clonedSrcLayers,
+      ...dst.cloud.layers.filter((l) => !srcIds.has(l.id)),
+    ];
+    return {
+      ...dst,
+      cloud: {
+        layers: mergedLayers,
+        swipe: src.swipe.enabled ? { ...src.swipe } : dst.cloud.swipe,
+        zoomTarget: src.zoomTarget
+          ? {
+              ...src.zoomTarget,
+              bbox: [...src.zoomTarget.bbox] as [number, number, number, number],
+            }
+          : dst.cloud.zoomTarget,
+      },
+    };
+  });
+  resetWorkspaceCloudLayers(fromWorkspaceId);
+}
+
+/**
+ * Explicit Copy-on-Handoff helper: deep-clones cloud / vector / local GIS layers
+ * (and active swipe pair if present) from an Agent session workspace into `"manual"`
+ * with zero shared mutable references. Subsequent edits, deletions, or turn-reverts
+ * in the source Agent workspace never affect `"manual"`.
+ */
+export function copyWorkspaceCloudLayersToManual(
+  sourceWorkspaceId: MapWorkspaceId,
+): number {
+  if (sourceWorkspaceId === "manual") return 0;
+  const src = getWorkspaceCloudSnapshot(sourceWorkspaceId);
+  if (src.layers.length === 0) return 0;
+  const clonedLayers: CloudMapLayerItem[] = src.layers.map((layer) => {
+    const copy = deepCloneCloudLayer(layer);
+    copy.createdAtEventSeq = null;
+    return copy;
+  });
+  const copiedIds = new Set(clonedLayers.map((l) => l.id));
+  updateWorkspace("manual", (dst) => {
+    const remainingDst = dst.cloud.layers.filter((l) => !copiedIds.has(l.id));
+    const nextSwipe = src.swipe.enabled ? { ...src.swipe } : dst.cloud.swipe;
+    return {
+      ...dst,
+      cloud: {
+        layers: [...clonedLayers, ...remainingDst],
+        swipe: nextSwipe,
+        zoomTarget: clonedLayers[0]
+          ? {
+              bbox: [...clonedLayers[0].bbox] as [number, number, number, number],
+              nonce: nextFocusSequence(),
+              sourceKind: clonedLayers[0].sourceKind,
+            }
+          : dst.cloud.zoomTarget,
+      },
+    };
+  });
+  return clonedLayers.length;
+}
+
+/**
+ * Atomic turn-revert rollback for session-scoped cloud layers:
+ * Removes all cloud layers in `workspaceId` whose `createdAtEventSeq >= beforeSeq`
+ * and clears any dangling swipe references pointing to removed layers.
+ */
+export function truncateWorkspaceCloudLayersFromSeq(
+  workspaceId: MapWorkspaceId,
+  beforeSeq: number,
+): string[] {
+  if (!Number.isFinite(beforeSeq) || beforeSeq <= 0) return [];
+  const removedIds: string[] = [];
+  updateWorkspace(workspaceId, (current) => {
+    const kept: CloudMapLayerItem[] = [];
+    for (const layer of current.cloud.layers) {
+      if (
+        typeof layer.createdAtEventSeq === "number" &&
+        Number.isFinite(layer.createdAtEventSeq) &&
+        layer.createdAtEventSeq >= beforeSeq
+      ) {
+        removedIds.push(layer.id);
+      } else {
+        kept.push(layer);
+      }
+    }
+    if (removedIds.length === 0) return null;
+    const removedSet = new Set(removedIds);
+    const nextLayersById: Record<string, MapLayerRecord> = {};
+    for (const [id, rec] of Object.entries(current.layersById)) {
+      if (rec.source.geeLayerId && removedSet.has(rec.source.geeLayerId)) {
+        continue;
+      }
+      nextLayersById[id] = rec;
+    }
+    const nextOrdered = current.orderedLayerIds.filter((id) => Boolean(nextLayersById[id]));
+    return {
+      ...current,
+      orderedLayerIds: nextOrdered,
+      layersById: nextLayersById,
+      swipe: reconcileSwipe(current.swipe, nextLayersById),
+      cloud: {
+        ...current.cloud,
+        layers: kept,
+        swipe: reconcileCloudSwipe(current.cloud.swipe, kept),
+      },
+    };
+  });
+  return removedIds;
 }
 
 export function resetWorkspaceLayers(workspaceId: MapWorkspaceId): void {

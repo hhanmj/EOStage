@@ -1309,6 +1309,118 @@ fn remove_unreferenced_attachments(
     }
 }
 
+fn ensure_safe_session_artifacts_dir(
+    root: &Path,
+    session_id: &str,
+) -> Result<Option<PathBuf>, HostError> {
+    if !valid_id(session_id) {
+        return Err(HostError::Invalid);
+    }
+    let sessions_root = root.join("sessions");
+    match fs::symlink_metadata(&sessions_root) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
+        Ok(_) => return Err(HostError::Invalid),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    let session_dir = sessions_root.join(session_id);
+    match fs::symlink_metadata(&session_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
+        Ok(_) => return Err(HostError::Invalid),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    let artifacts_dir = session_dir.join("artifacts");
+    match fs::symlink_metadata(&artifacts_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {
+            Ok(Some(artifacts_dir))
+        }
+        Ok(_) => Err(HostError::Invalid),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn delete_session_artifacts_dir(root: &Path, session_id: &str) -> Result<(), HostError> {
+    let Some(artifacts_dir) = ensure_safe_session_artifacts_dir(root, session_id)? else {
+        return Ok(());
+    };
+    for entry in fs::read_dir(&artifacts_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(HostError::Invalid);
+        }
+        fs::remove_file(path)?;
+    }
+    fs::remove_dir(&artifacts_dir)?;
+    let session_dir = root.join("sessions").join(session_id);
+    if let Ok(mut entries) = fs::read_dir(&session_dir) {
+        if entries.next().is_none() {
+            let _ = fs::remove_dir(&session_dir);
+        }
+    }
+    Ok(())
+}
+
+fn collect_artifact_ids_from_events(events: &[StreamEvent]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for event in events {
+        if event.kind == "gee_artifact" {
+            if let Some(id) = event
+                .payload
+                .pointer("/summary/artifact_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| valid_id(s))
+            {
+                ids.insert(id.to_owned());
+            }
+        } else if event.kind == "workspace_sync"
+            && event.payload.get("action").and_then(Value::as_str) == Some("artifact_registered")
+        {
+            if let Some(id) = event
+                .payload
+                .get("artifact_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| valid_id(s))
+            {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
+fn remove_unreferenced_artifacts(
+    root: &Path,
+    session_id: &str,
+    dropped_ids: &HashSet<String>,
+    kept_ids: &HashSet<String>,
+) {
+    let Ok(Some(artifacts_dir)) = ensure_safe_session_artifacts_dir(root, session_id) else {
+        return;
+    };
+    for id in dropped_ids {
+        if kept_ids.contains(id) || !valid_id(id) {
+            continue;
+        }
+        let path = artifacts_dir.join(format!("{id}.json"));
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    if let Ok(mut entries) = fs::read_dir(&artifacts_dir) {
+        if entries.next().is_none() {
+            let _ = fs::remove_dir(&artifacts_dir);
+        }
+    }
+}
+
 /// RFC 3339 UTC seconds; lexicographic order equals time order.
 pub fn rfc3339(time: SystemTime) -> String {
     let secs = time
@@ -6647,6 +6759,8 @@ fn prepare_host_extension_args(tool_name: &str, ext_args: &Value, user_text: &st
         obj.remove("_resolved_host_input_path");
         obj.remove("_eostage_approval_plan_id");
         obj.remove("_eostage_validated_source_sha256");
+        obj.remove("_eostage_session_id");
+        obj.remove("_eostage_run_id");
     }
     if tool_name == "geo_vector_prepare" {
         let wants_message_file = host_ext_args
@@ -8120,6 +8234,16 @@ where
             let ledger = lock(&self.source_ledger);
             resolve_web_fetch_source_target(&ledger, &mut host_ext_args);
         }
+        if let Some(obj) = host_ext_args.as_object_mut() {
+            obj.insert(
+                "_eostage_session_id".to_owned(),
+                Value::String(self.session_id.clone()),
+            );
+            obj.insert(
+                "_eostage_run_id".to_owned(),
+                Value::String(self.run_id.clone()),
+            );
+        }
         if let Some(ext_outcome) = self
             .host
             .service
@@ -8240,7 +8364,7 @@ where
                         }
                         return Ok(safe_out);
                     }
-                    if self.with_writer(|writer| {
+                    match self.with_writer(|writer| {
                         if is_ok {
                             if let Some(msg) = vision_msg {
                                 lock(&self.pending_vision_messages).push(msg);
@@ -8289,6 +8413,7 @@ where
                                 "source": "gee_cloud_suite",
                             }),
                         );
+                        let mut registered_artifact_sync: Option<Value> = None;
                         if is_ok {
                             if let Some(ev) = build_gee_artifact_event_payload(
                                 &self.run_id,
@@ -8306,22 +8431,67 @@ where
                                     ev,
                                 );
                             }
-                        }
-                    }).is_none() {
-                        return Err(ModelError::new(ErrorKind::Cancelled, None));
-                    }
-                    // `writer` 锁释放后再通知主机/取消迟落任务，并二次核对 truncated 防止与并发 session_truncate 错位。
-                    if self.truncated.load(Ordering::Acquire) {
-                        if self.cancel_tasks_on_truncate.load(Ordering::Acquire) {
-                            if let Some(tid) = created_task_id.as_deref() {
-                                let _ = self.host.cancel_agent_task(tid);
+                            if let Some(art_id) = safe_out
+                                .get("artifact_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| valid_id(s))
+                            {
+                                let artifact_kind = safe_out
+                                    .get("operation")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&call.name);
+                                let sync_payload = json!({
+                                    "run_id": self.run_id,
+                                    "session_id": self.session_id,
+                                    "action": "artifact_registered",
+                                    "artifact_id": art_id,
+                                    "artifact_kind": artifact_kind,
+                                    "auto_focus": true,
+                                    "default_panel_tab": "map",
+                                });
+                                let _ = self.host.append_event_for_run(
+                                    &self.session_id,
+                                    self.run_epoch,
+                                    &self.truncated,
+                                    "workspace_sync",
+                                    sync_payload.clone(),
+                                );
+                                registered_artifact_sync = Some(sync_payload);
                             }
                         }
-                        return Ok(safe_out);
-                    }
-                    if let Some(tid) = created_task_id {
-                        self.host.note_agent_tasks(&self.session_id, &[tid]);
-                        self.host.announce_activity(&[self.session_id.as_str()]);
+                        registered_artifact_sync
+                    }) {
+                        Some(sync_opt) => {
+                            // `writer` 锁释放后再通知主机/取消迟落任务，并二次核对 truncated 防止与并发 session_truncate 错位。
+                            if self.truncated.load(Ordering::Acquire) {
+                                if self.cancel_tasks_on_truncate.load(Ordering::Acquire) {
+                                    if let Some(tid) = created_task_id.as_deref() {
+                                        let _ = self.host.cancel_agent_task(tid);
+                                    }
+                                }
+                                return Ok(safe_out);
+                            }
+                            if let Some(sync_payload) = sync_opt {
+                                self.host.notify_for_run(
+                                    &self.session_id,
+                                    self.run_epoch,
+                                    &self.truncated,
+                                    AgentHostNotification::WorkspaceSync {
+                                        session_id: self.session_id.clone(),
+                                        run_id: self.run_id.clone(),
+                                        payload: sync_payload,
+                                    },
+                                );
+                            }
+                            if let Some(tid) = created_task_id {
+                                self.host.note_agent_tasks(&self.session_id, &[tid]);
+                                self.host.announce_activity(&[self.session_id.as_str()]);
+                            }
+                        }
+                        None => return Err(ModelError::new(ErrorKind::Cancelled, None)),
                     }
                     round(if is_ok { "done" } else { "failed" }, true, Some(&safe_out));
                     Ok(safe_out)
@@ -9776,6 +9946,7 @@ where
         let removed = deleted.and_then(|inner| inner).and_then(|()| {
             let mut files = lock(&self.files);
             delete_session_attachments_dir(&dir)?;
+            delete_session_artifacts_dir(&self.root, session_id)?;
             for name in [
                 "events.jsonl",
                 "events.jsonl.tmp",
@@ -10180,6 +10351,9 @@ where
             let kept_att_ids = collect_attachment_ids_from_events(&kept);
             let dropped_att_ids = collect_attachment_ids_from_events(&dropped);
             remove_unreferenced_attachments(&dir, &dropped_att_ids, &kept_att_ids);
+            let kept_art_ids = collect_artifact_ids_from_events(&kept);
+            let dropped_art_ids = collect_artifact_ids_from_events(&dropped);
+            remove_unreferenced_artifacts(&self.root, session_id, &dropped_art_ids, &kept_art_ids);
             let reverted_attachments: Vec<SendAttachment> = sidecar_attachments
                 .unwrap_or(fallback_reverted_attachments)
                 .into_iter()
@@ -18040,5 +18214,88 @@ mod tests {
         let mut args = json!({"output_dir": "[local-reference:message_dir]"});
         resolve_local_file_message_dir("create_task", &mut args, Some("/tmp/home/Downloads"));
         assert_eq!(args["output_dir"], "[local-reference:message_dir]");
+    }
+
+    #[test]
+    fn session_artifact_workspace_sync_and_truncate_delete_cleanup() {
+        // 1) prepare_host_extension_args must strip any model-supplied session/run IDs
+        let stripped = prepare_host_extension_args(
+            "gee_cloud_analyze",
+            &json!({
+                "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                "_eostage_session_id": "evil-session",
+                "_eostage_run_id": "evil-run",
+            }),
+            "compute ndvi",
+        );
+        assert!(stripped.get("_eostage_session_id").is_none());
+        assert!(stripped.get("_eostage_run_id").is_none());
+
+        // 2) collect_artifact_ids_from_events extracts IDs from both gee_artifact and workspace_sync
+        let kept_events = vec![StreamEvent {
+            seq: 2,
+            kind: "workspace_sync".to_owned(),
+            payload: json!({
+                "run_id": "run-1",
+                "session_id": "sess-1",
+                "action": "artifact_registered",
+                "artifact_id": "gee-art-keep",
+                "artifact_kind": "index",
+                "auto_focus": true,
+                "default_panel_tab": "map",
+            }),
+        }];
+        let dropped_events = vec![
+            StreamEvent {
+                seq: 5,
+                kind: "gee_artifact".to_owned(),
+                payload: json!({
+                    "run_id": "run-2",
+                    "tool_id": "gee_cloud_analyze",
+                    "summary": {"artifact_id": "gee-art-drop"},
+                }),
+            },
+            StreamEvent {
+                seq: 6,
+                kind: "workspace_sync".to_owned(),
+                payload: json!({
+                    "run_id": "run-2",
+                    "session_id": "sess-1",
+                    "action": "artifact_registered",
+                    "artifact_id": "gee-art-drop",
+                    "artifact_kind": "change_detect",
+                }),
+            },
+        ];
+
+        let kept_ids = collect_artifact_ids_from_events(&kept_events);
+        let dropped_ids = collect_artifact_ids_from_events(&dropped_events);
+        assert!(kept_ids.contains("gee-art-keep"));
+        assert!(dropped_ids.contains("gee-art-drop"));
+
+        // 3) remove_unreferenced_artifacts deletes dropped files while preserving kept files
+        let root = std::env::temp_dir().join(format!(
+            "eostage_session_art_cleanup_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let art_dir = root.join("sessions").join("sess-1").join("artifacts");
+        fs::create_dir_all(&art_dir).unwrap();
+        fs::write(art_dir.join("gee-art-keep.json"), b"{}").unwrap();
+        fs::write(art_dir.join("gee-art-drop.json"), b"{}").unwrap();
+
+        remove_unreferenced_artifacts(&root, "sess-1", &dropped_ids, &kept_ids);
+        assert!(art_dir.join("gee-art-keep.json").is_file());
+        assert!(!art_dir.join("gee-art-drop.json").exists());
+
+        // 4) delete_session_artifacts_dir removes remaining artifacts and empty dirs
+        delete_session_artifacts_dir(&root, "sess-1").expect("delete session artifacts dir");
+        assert!(!art_dir.exists());
+        assert!(!root.join("sessions").join("sess-1").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

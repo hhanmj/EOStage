@@ -281,3 +281,24 @@ fn windows_nsis_bundle_config_preserves_release_artifact_and_upgrade_continuity(
     assert!(hooks.contains("!macro NSIS_HOOK_PREINSTALL"));
     assert!(hooks.contains("!macroend"));
 }
+
+#[test]
+fn agent_session_artifact_hydration_command_and_contract_boundary() {
+    let shell = include_str!("../src/lib.rs");
+    let commands = include_str!("../src/commands.rs");
+    let schema = include_str!("../../contracts/v3/provider-contract.schema.json");
+    let session = include_str!("../../crates/insar-agent/src/session.rs");
+
+    assert!(shell.contains("commands::agent_read_session_artifact"));
+    assert!(commands.contains("pub async fn agent_read_session_artifact("));
+    assert!(commands.contains("crate::gee_cloud_suite::load_session_gee_artifact("));
+    assert!(commands.contains("\"agent_read_session_artifact\" =>"));
+    assert!(schema.contains("\"artifact_registered\""));
+    assert!(schema.contains("\"artifact_id\""));
+    assert!(schema.contains("\"artifact_kind\""));
+    assert!(schema.contains("\"auto_focus\""));
+    assert!(schema.contains("\"default_panel_tab\""));
+    assert!(session.contains("\"action\": \"artifact_registered\""));
+    assert!(session.contains("delete_session_artifacts_dir"));
+    assert!(session.contains("remove_unreferenced_artifacts"));
+}

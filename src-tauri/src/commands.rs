@@ -4790,6 +4790,41 @@ pub async fn agent_read_session_attachment(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+#[tauri::command]
+pub async fn agent_read_session_artifact(
+    window: tauri::WebviewWindow,
+    session_id: String,
+    artifact_id: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let host_state = app.state::<AgentHostState>();
+        let Some(app_data_dir) = host_state.application().data_root() else {
+            return Err(ShellError::application_service(
+                "V3_APPLICATION_UNAVAILABLE",
+            ));
+        };
+        let record = crate::gee_cloud_suite::load_session_gee_artifact(
+            &app_data_dir,
+            &session_id,
+            &artifact_id,
+        )
+        .map_err(|err| {
+            if err.contains("INVALID") || err.contains("UNSAFE_PATH") {
+                insar_agent::session::HostError::Invalid
+            } else {
+                insar_agent::session::HostError::NotFound
+            }
+        })
+        .map_err(agent_error)?;
+        serde_json::to_value(record)
+            .map_err(|_| ShellError::application_service("GEE_ARTIFACT_SERDE"))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
 /// Desktop confirm card only: `snapshot` must equal the card the host showed.
 /// `output_dir` is a directory the user chose on a create_task card; the
 /// plan is rewritten to write there before it is approved.
@@ -9965,6 +10000,20 @@ pub fn dispatch_macos_cdp_command(
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_read_session_artifact" => {
+            let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
+            let arg_artifact_id: String = extract_cdp_arg(args, "artifact_id", "artifactId")?;
+            match tauri::async_runtime::block_on(agent_read_session_artifact(
+                window.clone(),
+                arg_session_id,
+                arg_artifact_id,
+            )) {
+                Ok(val) => Ok(val),
                 Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 )),

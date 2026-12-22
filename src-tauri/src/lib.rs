@@ -2702,6 +2702,7 @@ fn run_desktop_with_application_service(
             commands::agent_send,
             commands::agent_stream_poll,
             commands::agent_read_session_attachment,
+            commands::agent_read_session_artifact,
             commands::agent_plan_approve,
             commands::agent_plan_reject,
             commands::agent_question_answer,

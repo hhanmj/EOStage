@@ -273,7 +273,7 @@ export function GeeScriptConfirmCard({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [scriptDoneResult, setScriptDoneResult] = useState<Record<string, any> | null>(null);
   const [downloadDoneSummary, setDownloadDoneSummary] = useState<Record<string, any> | null>(null);
-  const [showCode, setShowCode] = useState(true);
+  const [showCode, setShowCode] = useState(false);
   const [resolvedPreview, setResolvedPreview] = useState<{
     approvalId: string;
     script: string | null;
@@ -288,6 +288,7 @@ export function GeeScriptConfirmCard({
     setErrorMsg(null);
     setScriptDoneResult(null);
     setDownloadDoneSummary(null);
+    setShowCode(false);
     setResolvedPreview({ approvalId: "", script: null, settled: false });
   }
 
@@ -348,7 +349,7 @@ export function GeeScriptConfirmCard({
     };
   }, [artifactId]);
 
-  // 1) Custom Python `ee` Script Security & Sanity Confirmation Card
+  // 1) Scientist-facing Cloud Analysis Plan & Quota Confirmation Card (de-editorized, read-only provenance drawer)
   if (toolId === "gee_script_inspect" && !scriptDoneResult) {
     const blockedReasons: string[] = Array.isArray(summary?.blocked_reasons)
       ? summary.blocked_reasons
@@ -376,6 +377,37 @@ export function GeeScriptConfirmCard({
     const codeText =
       currentResolvedScript || (awaitingRedactedHydration ? "" : rawFallbackCode);
     const envReady = summary?.env_ready === true;
+
+    const layerRec = extractDataLayerRecord(summary?.data_layer_record);
+    const inferredDatasetMatch = codeText.match(/Image(?:Collection)?\(['"]([^'"]+)['"]\)/);
+    const planDataset =
+      layerRec?.dataset_id ||
+      (typeof summary?.dataset_id === "string" && summary.dataset_id.trim()) ||
+      (typeof toolArgs?.asset_id === "string" && toolArgs.asset_id.trim()) ||
+      inferredDatasetMatch?.[1] ||
+      null;
+    const rawScale =
+      layerRec?.analysis_scale_m ??
+      layerRec?.native_scale_m ??
+      (typeof summary?.scale_m === "number" ? summary.scale_m : undefined) ??
+      (typeof toolArgs?.scale_m === "number" ? toolArgs.scale_m : undefined);
+    const planScale = typeof rawScale === "number" && rawScale > 0 ? `${rawScale} m` : null;
+    const planProjection =
+      layerRec?.crs ||
+      (typeof summary?.crs === "string" && summary.crs.trim()) ||
+      (typeof toolArgs?.crs === "string" && toolArgs.crs.trim()) ||
+      t("agent.gee.planDefaultProjection");
+    const planEecu =
+      typeof summary?.estimated_eecu_seconds === "number"
+        ? `${summary.estimated_eecu_seconds.toFixed(1)} EECU-s`
+        : typeof summary?.estimated_eecu === "string" && summary.estimated_eecu.trim()
+          ? summary.estimated_eecu.trim()
+          : t("agent.gee.planDefaultEecu");
+    const planSummary =
+      (typeof summary?.plan_summary === "string" && summary.plan_summary.trim()) ||
+      (typeof summary?.summary === "string" && summary.summary.trim()) ||
+      (typeof toolArgs?.summary === "string" && toolArgs.summary.trim()) ||
+      null;
 
     const handleApproveRun = async () => {
       if (isBlocked || awaitingRedactedHydration || !codeText) return;
@@ -413,12 +445,46 @@ export function GeeScriptConfirmCard({
           </div>
           <button
             type="button"
+            data-testid="cloud-analysis-provenance-toggle"
+            aria-expanded={showCode}
             onClick={() => setShowCode((v) => !v)}
             className="text-[13px] text-sp-text-muted hover:text-sp-text inline-flex items-center gap-1 cursor-pointer"
           >
             <Code2 className="h-3.5 w-3.5" />
             <span>{showCode ? t("agent.gee.hideCode") : t("agent.gee.showCode")}</span>
           </button>
+        </div>
+
+        <div
+          data-testid="cloud-analysis-plan-summary"
+          className="grid grid-cols-2 gap-2 rounded-sp-md border border-sp-line bg-sp-surface-muted p-3 text-xs"
+        >
+          {planDataset && (
+            <div className="flex flex-col gap-1 col-span-2">
+              <span className="text-xs text-sp-text-muted">{t("agent.gee.planDatasetLabel")}</span>
+              <span className="font-mono text-sp-text truncate" title={planDataset}>{planDataset}</span>
+            </div>
+          )}
+          {planScale && (
+            <div className="flex flex-col gap-1">
+              <span className="text-xs text-sp-text-muted">{t("agent.gee.planScaleLabel")}</span>
+              <span className="font-mono text-sp-text">{planScale}</span>
+            </div>
+          )}
+          <div className="flex flex-col gap-1">
+            <span className="text-xs text-sp-text-muted">{t("agent.gee.planProjectionLabel")}</span>
+            <span className="font-mono text-sp-text">{planProjection}</span>
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-xs text-sp-text-muted">{t("agent.gee.planEecuLabel")}</span>
+            <span className="font-mono text-sp-text">{planEecu}</span>
+          </div>
+          {planSummary && (
+            <div className="flex flex-col gap-1 col-span-2">
+              <span className="text-xs text-sp-text-muted">{t("agent.gee.planSummaryLabel")}</span>
+              <span className="text-sp-text leading-relaxed">{planSummary}</span>
+            </div>
+          )}
         </div>
 
         {isBlocked ? (
@@ -495,12 +561,15 @@ export function GeeScriptConfirmCard({
         )}
 
         {showCode && (codeText || awaitingRedactedHydration) && (
-          <pre
-            data-testid="gee-script-code-preview"
-            className="max-h-48 overflow-auto rounded-sp-md border border-sp-line bg-sp-surface-muted p-3 text-xs font-mono text-sp-text leading-relaxed"
-          >
-            {awaitingRedactedHydration ? t("agent.gee.hydratingScriptPreview") : codeText}
-          </pre>
+          <div className="flex flex-col gap-1">
+            <span className="text-xs text-sp-text-muted">{t("agent.gee.provenanceDrawerHint")}</span>
+            <pre
+              data-testid="gee-script-code-preview"
+              className="max-h-48 overflow-auto rounded-sp-md border border-sp-line bg-sp-surface-muted p-3 text-xs font-mono text-sp-text leading-relaxed select-text"
+            >
+              {awaitingRedactedHydration ? t("agent.gee.hydratingScriptPreview") : codeText}
+            </pre>
+          </div>
         )}
 
         {errorMsg && (

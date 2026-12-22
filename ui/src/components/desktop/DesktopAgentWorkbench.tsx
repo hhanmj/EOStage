@@ -105,8 +105,12 @@ import {
   type WorkbenchHandoffSnapshot,
 } from "@/shell/api/workbenchAgentHandoff";
 import {
+  geeArtifactGet,
   getGeeLayerStoreSnapshot,
+  pushGeeArtifactToMap,
   subscribeGeeLayerStore,
+  truncateWorkspaceGeeLayersFromSeq,
+  type GeeArtifactRecord,
   type GeeLayerStoreSnapshot,
 } from "@/lib/geeCloudSuiteClient";
 import type { MapWorkspaceId } from "@/lib/mapLayerStore";
@@ -379,6 +383,7 @@ export interface DesktopAgentWorkbenchProps {
   onSessionCreatedSnapshot?: (sessionId: string) => void | Promise<void>;
   onAgentSessionTruncated?: (info: {
     sessionId: string;
+    beforeSeq?: number;
     keptBatchIds: string[];
     restoreWorkspace: boolean;
     aoiRestored: boolean;
@@ -1689,6 +1694,48 @@ function saveStoredSessionDraft(key: string, value: string): void {
             if (validKey) {
               onMapLayerChange?.(validKey);
             }
+          }
+        } else if (action === "artifact_registered") {
+          const artId =
+            typeof payload.artifact_id === "string" ? payload.artifact_id.trim() : "";
+          const targetSid =
+            (typeof payload.session_id === "string" && payload.session_id.trim()) ||
+            activeSessionId ||
+            "";
+          const autoFocus = payload.auto_focus !== false;
+          const rawTab = String(payload.default_panel_tab || "map");
+          const nextTab: PanelTab =
+            rawTab === "results" ? "results" : rawTab === "task" || rawTab === "tasks" ? "task" : "map";
+          if (autoFocus) {
+            openSplitPanel(nextTab);
+          }
+          if (artId) {
+            const targetWsId: MapWorkspaceId = targetSid ? `agent:${targetSid}` : "agent:draft";
+            const eventSeq = ev.seq;
+            const hydrateToken = sessionGuard.capture();
+            const reader = bridge?.agent?.readSessionArtifact;
+            const fetchPromise: Promise<GeeArtifactRecord | null> =
+              typeof reader === "function" && targetSid
+                ? reader(targetSid, artId).then((res) => (res as unknown as GeeArtifactRecord) ?? null)
+                : geeArtifactGet(artId).catch(() => null);
+            void fetchPromise
+              .then((artifact) => {
+                if (!artifact || !artifact.artifact_id) return;
+                if (!sessionGuard.stillCurrent(hydrateToken)) return;
+                const hasSwipePair = Boolean(
+                  (artifact.before_tile_url_template || artifact.before_preview_data_url) &&
+                    (artifact.after_tile_url_template || artifact.after_preview_data_url)
+                );
+                pushGeeArtifactToMap(
+                  artifact,
+                  hasSwipePair ? "swipe" : "single",
+                  targetWsId,
+                  { createdAtEventSeq: eventSeq, autoZoom: autoFocus }
+                );
+              })
+              .catch(() => {
+                // Non-fatal in fixture/offline replay without stored artifact JSON
+              });
           }
         }
       }
@@ -5160,8 +5207,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
+      truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       await onAgentSessionTruncated?.({
         sessionId: turnToken.sessionId!,
+        beforeSeq,
         keptBatchIds,
         restoreWorkspace: true,
         aoiRestored: Boolean(res?.aoi_restored),
@@ -5212,9 +5261,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
+        truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
       }
       await onAgentSessionTruncated?.({
         sessionId: activeSessionId || "demo-session",
+        beforeSeq,
         keptBatchIds,
         restoreWorkspace,
         aoiRestored: restoreWorkspace,
@@ -5252,12 +5303,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
+        truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       }
       if (res?.aoi_restored) {
         void onSyncWorkingAoi?.();
       }
       await onAgentSessionTruncated?.({
         sessionId: turnToken.sessionId!,
+        beforeSeq,
         keptBatchIds,
         restoreWorkspace,
         aoiRestored: Boolean(res?.aoi_restored),

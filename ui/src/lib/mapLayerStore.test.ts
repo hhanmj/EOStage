@@ -4,10 +4,14 @@ import {
   assignSwipeSlot,
   clearEphemeralLayers,
   clearSwipe,
+  copyWorkspaceCloudLayersToManual,
   getMapLayerStoreSnapshot,
+  getWorkspaceCloudSnapshot,
   moveLayerByDelta,
+  pushWorkspaceCloudLayer,
   registerExternalMapLayer,
   removeLayer,
+  removeWorkspaceCloudLayer,
   reorderLayer,
   requestZoomToLayer,
   resetMapLayerStoreForTest,
@@ -21,9 +25,13 @@ import {
   setLayerPinned,
   setLayerVisibility,
   setSwipePosition,
+  setWorkspaceCloudSwipePair,
+  setWorkspaceCloudSwipeState,
   subscribeMapLayerStore,
   syncDerivedMapLayers,
+  truncateWorkspaceCloudLayersFromSeq,
   unregisterExternalMapLayer,
+  updateWorkspaceCloudLayer,
   type DerivedMapLayerInput,
 } from "./mapLayerStore.ts";
 
@@ -342,4 +350,190 @@ test("authoritativeVisible system layers follow derived state while user toggles
     selectWorkspaceState(getMapLayerStoreSnapshot(), "manual").layersById["workbench-footprints"]?.visible,
     false,
   );
+});
+
+test("cloud layers and swipe state stay strictly isolated across manual, agent:A, and agent:B", () => {
+  pushWorkspaceCloudLayer(
+    {
+      id: "manual-ndvi",
+      title: "Manual NDVI",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "index",
+      bbox: [116.0, 39.8, 116.5, 40.2],
+      tileUrlTemplate: "/tiles/manual/{z}/{x}/{y}.png",
+      visMin: -0.2,
+      visMax: 0.8,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+    },
+    false,
+    "manual",
+  );
+  pushWorkspaceCloudLayer(
+    {
+      id: "sess-a-layer",
+      title: "Session A NDWI",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "index",
+      bbox: [120.0, 30.0, 120.5, 30.5],
+      tileUrlTemplate: "/tiles/a/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#2b83ba", "#abdda4"],
+      unit: "NDWI",
+      createdAtEventSeq: 4,
+    },
+    false,
+    "agent:A",
+  );
+  pushWorkspaceCloudLayer(
+    {
+      id: "sess-b-layer",
+      title: "Session B NBR",
+      datasetId: "LANDSAT/LC09/C02/T1_L2",
+      operation: "index",
+      bbox: [104.0, 30.5, 104.5, 31.0],
+      tileUrlTemplate: "/tiles/b/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#fdae61", "#2b83ba"],
+      unit: "NBR",
+      createdAtEventSeq: 7,
+    },
+    false,
+    "agent:B",
+  );
+  setWorkspaceCloudSwipeState({ enabled: true, positionPct: 35 }, "agent:A");
+  updateWorkspaceCloudLayer("sess-a-layer", { visible: false }, "agent:A");
+
+  assert.deepEqual(
+    getWorkspaceCloudSnapshot("manual").layers.map((l) => l.id),
+    ["manual-ndvi"],
+  );
+  assert.deepEqual(
+    getWorkspaceCloudSnapshot("agent:A").layers.map((l) => l.id),
+    ["sess-a-layer"],
+  );
+  assert.deepEqual(
+    getWorkspaceCloudSnapshot("agent:B").layers.map((l) => l.id),
+    ["sess-b-layer"],
+  );
+  assert.equal(getWorkspaceCloudSnapshot("agent:A").layers[0]?.visible, false);
+  assert.equal(getWorkspaceCloudSnapshot("agent:B").layers[0]?.visible, true);
+  assert.equal(getWorkspaceCloudSnapshot("agent:B").swipe.enabled, false);
+  assert.equal(getWorkspaceCloudSnapshot("manual").swipe.enabled, false);
+});
+
+test("truncateWorkspaceCloudLayersFromSeq atomically rolls back layers and clears dangling swipe", () => {
+  pushWorkspaceCloudLayer(
+    {
+      id: "turn-1-layer",
+      title: "Turn 1 Base",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "composite",
+      bbox: [116.0, 39.8, 116.5, 40.2],
+      tileUrlTemplate: "/tiles/t1/{z}/{x}/{y}.png",
+      visMin: 0,
+      visMax: 1,
+      palette: ["#000000", "#ffffff"],
+      unit: "",
+      createdAtEventSeq: 3,
+    },
+    false,
+    "agent:sess-revert",
+  );
+  setWorkspaceCloudSwipePair(
+    {
+      id: "turn-2-before",
+      title: "Turn 2 Before",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "before",
+      bbox: [116.0, 39.8, 116.5, 40.2],
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      tileUrlTemplate: "/tiles/t2-before/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+      createdAtEventSeq: 8,
+    },
+    {
+      id: "turn-2-after",
+      title: "Turn 2 After",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "after",
+      bbox: [116.0, 39.8, 116.5, 40.2],
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      tileUrlTemplate: "/tiles/t2-after/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+      createdAtEventSeq: 8,
+    },
+    [116.0, 39.8, 116.5, 40.2],
+    "agent:sess-revert",
+  );
+
+  assert.equal(getWorkspaceCloudSnapshot("agent:sess-revert").swipe.enabled, true);
+  const removed = truncateWorkspaceCloudLayersFromSeq("agent:sess-revert", 8);
+  assert.deepEqual(removed.sort(), ["turn-2-after", "turn-2-before"]);
+
+  const afterSnap = getWorkspaceCloudSnapshot("agent:sess-revert");
+  assert.deepEqual(
+    afterSnap.layers.map((l) => l.id),
+    ["turn-1-layer"],
+  );
+  assert.equal(afterSnap.swipe.enabled, false);
+  assert.equal(afterSnap.swipe.leftLayerId, null);
+  assert.equal(afterSnap.swipe.rightLayerId, null);
+});
+
+test("copyWorkspaceCloudLayersToManual performs true deep clone with zero shared mutable references", () => {
+  pushWorkspaceCloudLayer(
+    {
+      id: "agent-rich-layer",
+      title: "Agent Rich Overlay",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "index",
+      bbox: [110.0, 30.0, 111.0, 31.0],
+      tileUrlTemplate: "/tiles/rich/{z}/{x}/{y}.png",
+      visMin: -0.5,
+      visMax: 0.9,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+      stats: { mean: 0.52, nested: { validPixels: 1200 } },
+      vectorGeoJson: { type: "FeatureCollection", features: [{ type: "Feature", properties: { label: "flood" } }] },
+      aoiGeometry: { type: "Polygon", coordinates: [[[110, 30], [111, 30], [111, 31], [110, 30]]] },
+      createdAtEventSeq: 12,
+    },
+    false,
+    "agent:sess-sync",
+  );
+
+  const copiedCount = copyWorkspaceCloudLayersToManual("agent:sess-sync");
+  assert.equal(copiedCount, 1);
+
+  const agentLayer = getWorkspaceCloudSnapshot("agent:sess-sync").layers[0];
+  const manualLayer = getWorkspaceCloudSnapshot("manual").layers[0];
+  assert.ok(agentLayer && manualLayer);
+  assert.equal(manualLayer.createdAtEventSeq, null);
+  assert.notEqual(agentLayer.stats, manualLayer.stats);
+  assert.notEqual(agentLayer.stats?.nested, manualLayer.stats?.nested);
+  assert.notEqual(agentLayer.vectorGeoJson, manualLayer.vectorGeoJson);
+  assert.notEqual(agentLayer.aoiGeometry, manualLayer.aoiGeometry);
+
+  // Mutating or deleting in Agent after sync must never affect Manual Workbench
+  agentLayer.stats!.nested.validPixels = 99999;
+  agentLayer.palette.push("#0000ff");
+  removeWorkspaceCloudLayer("agent-rich-layer", "agent:sess-sync");
+
+  const manualAfter = getWorkspaceCloudSnapshot("manual").layers[0];
+  assert.equal(manualAfter?.stats?.nested?.validPixels, 1200);
+  assert.deepEqual(manualAfter?.palette, ["#d73027", "#1a9850"]);
+  assert.equal(getWorkspaceCloudSnapshot("agent:sess-sync").layers.length, 0);
 });

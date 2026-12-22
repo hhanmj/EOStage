@@ -659,6 +659,7 @@ import {
   migrateWorkspaceGeeLayers,
   pushGeeArtifactToMap,
   resetWorkspaceGeeLayers,
+  truncateWorkspaceGeeLayersFromSeq,
   type GeeArtifactRecord,
 } from "@/lib/geeCloudSuiteClient";
 import type { GeeSyncedResultsPayload } from "@/components/desktop/GeeCatalogAutocomplete";
@@ -4409,6 +4410,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleAgentSessionTruncated = useCallback(
     async (info: {
       sessionId: string;
+      beforeSeq?: number;
       keptBatchIds: string[];
       restoreWorkspace: boolean;
       aoiRestored: boolean;
@@ -4417,6 +4419,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }) => {
       const sid = info.sessionId;
       if (info.restoreWorkspace) {
+        if (typeof info.beforeSeq === "number" && info.beforeSeq > 0) {
+          truncateWorkspaceGeeLayersFromSeq(`agent:${sid}`, info.beforeSeq);
+        }
         agentSessionClearGenerationsRef.current.bump(sid);
         const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
         const reconciled = reconcileAgentSessionWorkspaceAfterTruncate(sid, {

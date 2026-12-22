@@ -1572,8 +1572,14 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 "message": "Google Earth Engine 插件尚未安装或已停用，请在「插件与技能 -> 功能模块」中安装并启用 eostage-gee-plugin 后重试。",
             })));
         }
+        let host_session_id = input
+            .get("_eostage_session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| crate::gee_cloud_suite::is_safe_artifact_segment(s))
+            .map(str::to_owned);
         let is_download_tool = matches!(tool_id, "gee_chunked_download" | "gee_download");
-        let sanitized_input = if is_download_tool {
+        let mut sanitized_input = if is_download_tool {
             let approved_input = match self.verify_persisted_extension_approval(tool_id, input) {
                 Ok(v) => v,
                 Err(denied) => return Some(Ok(denied)),
@@ -1586,6 +1592,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
             }
             clean
         };
+        if let Some(obj) = sanitized_input.as_object_mut() {
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
+        }
         let host_output_path = if is_download_tool {
             let configured_root = self.inner.application_default_output_root().ok().flatten();
             if let Some(cfg_root) = configured_root
@@ -1665,6 +1675,24 @@ impl UnifiedApplication for DesktopGeeAgentService {
 
         let trace_safe = match raw_outcome {
             Ok(mut val) => {
+                if let Some(sid) = host_session_id.as_deref() {
+                    if let Some(art_id) = val
+                        .get("artifact_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| crate::gee_cloud_suite::is_safe_artifact_segment(s))
+                    {
+                        if let Ok(record) =
+                            crate::gee_cloud_suite::load_gee_artifact(&app_data_dir, art_id)
+                        {
+                            let _ = crate::gee_cloud_suite::store_session_gee_artifact(
+                                &app_data_dir,
+                                sid,
+                                record,
+                            );
+                        }
+                    }
+                }
                 if is_download_tool {
                     let record_req = crate::geodata_tools::OpenGeodataQueryRequest {
                         dataset: tool_id.to_owned(),

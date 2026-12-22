@@ -1733,6 +1733,163 @@ fn build_source_image_node(
 // Artifact Persistence Registry (bridges Safe Agent Traces <-> Rich UI Overlays)
 // ============================================================================
 
+/// Strict path-segment validation for session IDs and artifact IDs to prevent
+/// path traversal (`..`, `/`, `\`, NUL) and non-ASCII filesystem quirks.
+pub fn is_safe_artifact_segment(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed == raw
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn session_artifacts_dir(app_data_dir: &Path, session_id: &str) -> Result<PathBuf, String> {
+    if !is_safe_artifact_segment(session_id) {
+        return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+    }
+    Ok(app_data_dir
+        .join("sessions")
+        .join(session_id)
+        .join("artifacts"))
+}
+
+fn ensure_safe_artifact_subdir(
+    parent: &Path,
+    segment: &str,
+    create_if_missing: bool,
+) -> Result<Option<PathBuf>, String> {
+    let dir = parent.join(segment);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+            }
+            Ok(Some(dir))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if create_if_missing {
+                fs::create_dir(&dir).map_err(|e| format!("GEE_SESSION_ARTIFACT_MKDIR_ERR: {e}"))?;
+                Ok(Some(dir))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) => Err(format!("GEE_SESSION_ARTIFACT_STAT_ERR: {err}")),
+    }
+}
+
+pub fn store_session_gee_artifact(
+    app_data_dir: &Path,
+    session_id: &str,
+    record: GeeArtifactRecord,
+) -> Result<String, String> {
+    if !is_safe_artifact_segment(session_id) {
+        return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+    }
+    if !is_safe_artifact_segment(&record.artifact_id) {
+        return Err("GEE_ARTIFACT_INVALID_ID".to_owned());
+    }
+    let id = record.artifact_id.clone();
+    let sessions_dir = ensure_safe_artifact_subdir(app_data_dir, "sessions", true)?
+        .ok_or_else(|| "GEE_SESSION_ARTIFACT_MKDIR_ERR".to_owned())?;
+    let session_dir = ensure_safe_artifact_subdir(&sessions_dir, session_id, true)?
+        .ok_or_else(|| "GEE_SESSION_ARTIFACT_MKDIR_ERR".to_owned())?;
+    let artifacts_dir = ensure_safe_artifact_subdir(&session_dir, "artifacts", true)?
+        .ok_or_else(|| "GEE_SESSION_ARTIFACT_MKDIR_ERR".to_owned())?;
+
+    let path = artifacts_dir.join(format!("{id}.json"));
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+            return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&record)
+        .map_err(|e| format!("GEE_ARTIFACT_SERIALIZE_ERR: {e}"))?;
+    let tmp_path = artifacts_dir.join(format!("{id}.json.tmp.{}", std::process::id()));
+    if let Ok(meta) = fs::symlink_metadata(&tmp_path) {
+        if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+            return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+    fs::write(&tmp_path, &bytes).map_err(|e| format!("GEE_SESSION_ARTIFACT_WRITE_ERR: {e}"))?;
+    fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("GEE_SESSION_ARTIFACT_RENAME_ERR: {e}")
+    })?;
+    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
+        guard.insert(format!("{session_id}::{id}"), record);
+    }
+    Ok(id)
+}
+
+pub fn load_session_gee_artifact(
+    app_data_dir: &Path,
+    session_id: &str,
+    artifact_id: &str,
+) -> Result<GeeArtifactRecord, String> {
+    if !is_safe_artifact_segment(session_id) {
+        return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+    }
+    if !is_safe_artifact_segment(artifact_id) {
+        return Err("GEE_ARTIFACT_INVALID_ID".to_owned());
+    }
+    if let Some(sessions_dir) = ensure_safe_artifact_subdir(app_data_dir, "sessions", false)? {
+        if let Some(session_dir) = ensure_safe_artifact_subdir(&sessions_dir, session_id, false)? {
+            if let Some(artifacts_dir) =
+                ensure_safe_artifact_subdir(&session_dir, "artifacts", false)?
+            {
+                let session_path = artifacts_dir.join(format!("{artifact_id}.json"));
+                match fs::symlink_metadata(&session_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                            return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+                        }
+                        let raw = fs::read_to_string(&session_path)
+                            .map_err(|e| format!("GEE_ARTIFACT_READ_ERR: {e}"))?;
+                        return serde_json::from_str(&raw)
+                            .map_err(|e| format!("GEE_ARTIFACT_PARSE_ERR: {e}"));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(format!("GEE_ARTIFACT_STAT_ERR: {err}")),
+                }
+            }
+        }
+    }
+
+    // Backward-safe fallback to legacy global gee_artifacts/<id>.json
+    if let Some(legacy_dir) = ensure_safe_artifact_subdir(app_data_dir, "gee_artifacts", false)? {
+        let legacy_path = legacy_dir.join(format!("{artifact_id}.json"));
+        match fs::symlink_metadata(&legacy_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err("GEE_ARTIFACT_UNSAFE_PATH".to_owned());
+                }
+                let raw = fs::read_to_string(&legacy_path)
+                    .map_err(|e| format!("GEE_ARTIFACT_READ_ERR: {e}"))?;
+                return serde_json::from_str(&raw)
+                    .map_err(|e| format!("GEE_ARTIFACT_PARSE_ERR: {e}"));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("GEE_ARTIFACT_STAT_ERR: {err}")),
+        }
+    }
+
+    if let Ok(guard) = ARTIFACT_CACHE.lock() {
+        if let Some(rec) = guard
+            .get(&format!("{session_id}::{artifact_id}"))
+            .or_else(|| guard.get(artifact_id))
+        {
+            return Ok(rec.clone());
+        }
+    }
+    Err(format!(
+        "GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {artifact_id} 的分析图层"
+    ))
+}
+
 pub fn store_gee_artifact(app_data_dir: &Path, record: GeeArtifactRecord) -> String {
     let id = record.artifact_id.clone();
     if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
@@ -6064,6 +6221,91 @@ mod tests {
         )
         .expect("advisor verify");
         assert_eq!(adv_ver["catalog_found"], true);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_artifact_store_read_fallback_and_path_traversal_guard() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_gee_session_art_test_{}_{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let rec_a = GeeArtifactRecord {
+            artifact_id: "gee-art-sess-a-001".to_owned(),
+            title: "Session A NDVI".to_owned(),
+            dataset_id: "COPERNICUS/S2_SR_HARMONIZED".to_owned(),
+            operation: "index".to_owned(),
+            bbox: [116.0, 39.8, 116.5, 40.2],
+            start_date: Some("2025-06-01".to_owned()),
+            end_date: Some("2025-06-30".to_owned()),
+            preview_data_url: Some("data:image/png;base64,AAA".to_owned()),
+            before_preview_data_url: None,
+            after_preview_data_url: None,
+            tile_url_template: Some("/mock-tiles/{z}/{x}/{y}.png".to_owned()),
+            before_tile_url_template: None,
+            after_tile_url_template: None,
+            output_path: None,
+            size_bytes: None,
+            vis_min: -0.2,
+            vis_max: 0.8,
+            palette: vec!["#d73027".to_owned(), "#1a9850".to_owned()],
+            unit: "NDVI".to_owned(),
+            stats: json!({"mean": 0.42}),
+            data_layer_record: None,
+            created_at: 1_750_000_000,
+        };
+
+        let stored_id = store_session_gee_artifact(&tmp, "sess-alpha", rec_a.clone())
+            .expect("store session artifact");
+        assert_eq!(stored_id, "gee-art-sess-a-001");
+        assert!(tmp
+            .join("sessions")
+            .join("sess-alpha")
+            .join("artifacts")
+            .join("gee-art-sess-a-001.json")
+            .is_file());
+
+        // Session A reads its own artifact cleanly
+        let loaded_a = load_session_gee_artifact(&tmp, "sess-alpha", "gee-art-sess-a-001")
+            .expect("load session A artifact");
+        assert_eq!(loaded_a.title, "Session A NDVI");
+        assert_eq!(
+            loaded_a.tile_url_template.as_deref(),
+            Some("/mock-tiles/{z}/{x}/{y}.png")
+        );
+
+        // Session B cannot read Session A's artifact
+        assert!(load_session_gee_artifact(&tmp, "sess-beta", "gee-art-sess-a-001").is_err());
+
+        // Backward-safe fallback to legacy gee_artifacts/<id>.json
+        let mut legacy = rec_a.clone();
+        legacy.artifact_id = "gee-art-legacy-fb".to_owned();
+        legacy.title = "Legacy Fallback".to_owned();
+        store_gee_artifact(&tmp, legacy);
+        let loaded_fb = load_session_gee_artifact(&tmp, "sess-beta", "gee-art-legacy-fb")
+            .expect("fallback load legacy artifact");
+        assert_eq!(loaded_fb.title, "Legacy Fallback");
+
+        // Path traversal guards reject unsafe session_id and artifact_id
+        for bad in ["../escape", "a/b", "a\\b", "", "sess.dot", "sess space"] {
+            assert!(
+                store_session_gee_artifact(&tmp, bad, rec_a.clone()).is_err(),
+                "must reject bad session_id {bad:?}"
+            );
+            assert!(
+                load_session_gee_artifact(&tmp, bad, "gee-art-sess-a-001").is_err(),
+                "must reject bad session_id {bad:?}"
+            );
+            assert!(
+                load_session_gee_artifact(&tmp, "sess-alpha", bad).is_err(),
+                "must reject bad artifact_id {bad:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
