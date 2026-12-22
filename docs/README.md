@@ -9,4 +9,5 @@
 - [GACOS 请求流程](gacos-request-workflow-v1.md) — GACOS 大气延迟改正工作流
 - [仓库结构与模块边界](architecture/repository-map.md) — Rust crates、Tauri 宿主与前端目录结构
 - [代码规范](code-standards.md) — 开发约定与测试规范
+- [启动引导高清图集与桌面 CSP](onboarding-atlas-cdn.md) — 可选 Stage-2 高清图集包与 Tauri CSP 白名单配置
 - [发布与打包指南](release.md) — 桌面构建、签名与组件打包说明
