@@ -896,11 +896,37 @@ fn large_archive(path: &Path, size: Option<u64>) -> bool {
             .is_some_and(|v| v.eq_ignore_ascii_case("zip") || v.eq_ignore_ascii_case("safe"))
 }
 
+fn nearest_existing_ancestor(start: &Path) -> Option<PathBuf> {
+    for candidate in start.ancestors() {
+        let candidate = if candidate.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            candidate
+        };
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) => return meta.is_dir().then(|| candidate.to_path_buf()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn direct_archive(path: &Path, slow: Option<bool>) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
-    if slow.unwrap_or_else(|| !local_volume(parent)) {
+    if slow == Some(true) {
+        return false;
+    }
+    // Fresh organized-layout subfolders (for example `<root>/SLC/*.zip`) do not
+    // exist yet, so resolve volume locality and writability at the nearest
+    // existing ancestor. Symlinks fail closed because `symlink_metadata`
+    // reports them as neither a directory nor an existing regular parent.
+    let Some(existing) = nearest_existing_ancestor(parent) else {
+        return false;
+    };
+    if slow != Some(false) && !local_volume(&existing) {
         return false;
     }
     let part = part_path(path);
@@ -908,7 +934,7 @@ fn direct_archive(path: &Path, slow: Option<bool>) -> bool {
         Ok(meta) => meta.is_file() && fs::OpenOptions::new().write(true).open(part).is_ok(),
         Err(e) => {
             e.kind() == std::io::ErrorKind::NotFound
-                && tempfile::NamedTempFile::new_in(parent).is_ok()
+                && tempfile::NamedTempFile::new_in(&existing).is_ok()
         }
     }
 }
@@ -2045,7 +2071,15 @@ impl HttpTransfer {
             }
         };
         let staging_dir = dir?;
-        if (enabled || auto_slow) && large_archive(destination, size) {
+        let slow_disk = self
+            .engine_config
+            .slow_target_override
+            .unwrap_or_else(|| is_slow_target_volume(destination));
+        let stage_requested = enabled || (auto_slow && slow_disk);
+        if !stage_requested {
+            return None;
+        }
+        if large_archive(destination, size) {
             // Keep the original landing path for a resumable staged transfer.
             if part_path(&staging_target_path(&staging_dir, destination)).exists()
                 || !direct_archive(destination, self.engine_config.slow_target_override)
@@ -2054,11 +2088,7 @@ impl HttpTransfer {
             }
             return None;
         }
-        let slow_disk = self
-            .engine_config
-            .slow_target_override
-            .unwrap_or_else(|| is_slow_target_volume(destination));
-        (enabled || (auto_slow && slow_disk)).then_some(staging_dir)
+        Some(staging_dir)
     }
 
     /// Downloader D3: takes the SHA-256 the last streaming landing at
@@ -9257,8 +9287,8 @@ mod tests {
 
     use super::{
         apply_resolved_asset_access, auth_allowed_redirect, classify_auth_rejection,
-        redirect_scheme_allowed, resolved_redirect_allowed, same_origin, strong_etag,
-        trusted_earthdata_host, BurstAuthEndpoints, Duration, ExactRangeSendOutcome,
+        direct_archive, redirect_scheme_allowed, resolved_redirect_allowed, same_origin,
+        strong_etag, trusted_earthdata_host, BurstAuthEndpoints, Duration, ExactRangeSendOutcome,
         ExactRangeTransportCause, HttpTransfer, ResolvedEarthdataSessionEndpoints,
         ResolvedTransferResult, ResponseHostClass, TransferOptions, TransferRequest, Url,
     };
@@ -11627,7 +11657,7 @@ mod tests {
         );
         assert_eq!(
             transfer.resolve_ssd_staging_dir(&dir.path().join("missing/scene.zip"), large),
-            Some(stage.clone())
+            None
         );
         assert_eq!(
             transfer
@@ -11635,6 +11665,71 @@ mod tests {
                 .resolve_ssd_staging_dir(&archive, large),
             Some(stage)
         );
+    }
+
+    #[test]
+    fn fresh_organized_subfolder_bypasses_staging_on_local_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir
+            .path()
+            .join("output_root")
+            .join("SLC")
+            .join("S1A_IW_SLC__1SDV.zip");
+        let large = Some((1 << 30) + 1);
+        let stage = dir.path().join("stage");
+        for enabled in [false, true] {
+            let transfer = HttpTransfer::new(TransferOptions::default())
+                .unwrap()
+                .with_ssd_staging(enabled, true, Some(stage.clone()))
+                .with_slow_target_volume_override(Some(false));
+            assert_eq!(
+                transfer.resolve_ssd_staging_dir(&destination, large),
+                None,
+                "fresh organized subfolder must bypass SSD staging (enabled={enabled})"
+            );
+        }
+        let auto = HttpTransfer::new(TransferOptions::default())
+            .unwrap()
+            .with_ssd_staging(false, true, Some(stage));
+        assert_eq!(auto.resolve_ssd_staging_dir(&destination, large), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real = dir.path().join("real");
+            fs::create_dir_all(&real).unwrap();
+            let link = dir.path().join("link");
+            symlink(&real, &link).unwrap();
+            assert!(!direct_archive(&link.join("scene.zip"), Some(false)));
+        }
+    }
+
+    #[test]
+    fn unwritable_local_destination_is_not_forced_into_ssd_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let large = Some((1 << 30) + 1);
+        let stage = dir.path().join("stage");
+        let transfer = HttpTransfer::new(TransferOptions::default())
+            .unwrap()
+            .with_ssd_staging(false, true, Some(stage))
+            .with_slow_target_volume_override(Some(false));
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let through_file = blocked.join("SLC/scene.zip");
+        assert!(!direct_archive(&through_file, Some(false)));
+        assert_eq!(transfer.resolve_ssd_staging_dir(&through_file, large), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let readonly = dir.path().join("readonly");
+            fs::create_dir_all(&readonly).unwrap();
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+            let destination = readonly.join("scene.zip");
+            let direct = direct_archive(&destination, Some(false));
+            let resolved = transfer.resolve_ssd_staging_dir(&destination, large);
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!direct);
+            assert_eq!(resolved, None);
+        }
     }
 
     #[test]
