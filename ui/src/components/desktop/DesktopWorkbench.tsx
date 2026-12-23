@@ -280,8 +280,8 @@ import {
   computeNextUpdateCheckDelayMs,
   createUpdateAttemptId,
   isUpdateCancelledError,
-  isUpdateStalledError,
   isVersionSkipped,
+  resolveAppUpdateErrorDisplay,
   normalizeVersionTag,
   readAutoCheckEnabled,
   readAutoUpdateEnabled,
@@ -1360,21 +1360,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           return;
         }
-        const failMsg = isUpdateStalledError(err)
-          ? translate("shell.appUpdate.downloadStalled")
-          : translate("shell.appUpdate.downloadFailed");
+        const resolvedErr = resolveAppUpdateErrorDisplay(err, translate);
         if (targetVersion) {
           setUpdateInstallStatuses((prev) => ({
             ...prev,
             [targetVersion]: {
               version: targetVersion,
               kind: "error",
-              text: failMsg,
+              text: resolvedErr.text,
+              diagnostic: resolvedErr.diagnostic,
             },
           }));
         }
         if ((isAuto || !updateDialogOpenRef.current) && statusMatchesDisplayed) {
-          emitTopToast({ tone: "danger", text: failMsg });
+          emitTopToast({ tone: "danger", text: resolvedErr.text });
         }
       } finally {
         if (myGen === updateDownloadGenRef.current) {
