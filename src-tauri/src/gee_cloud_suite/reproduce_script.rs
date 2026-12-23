@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use super::catalog::lookup_dataset_profile;
 use super::recipes::{CloudMaskPolicy, RecipeExecutionPlan, RecipeKind};
 use super::{
-    is_static_dem_or_timeless_asset, resolve_change_detect_dates, resolve_index_spec,
-    resolve_time_series_steps, GeeCloudAnalyzeParams,
+    build_time_series_windows, is_static_dem_or_timeless_asset, resolve_change_detect_dates,
+    resolve_cloud_mask_strategy, resolve_index_spec, CloudMaskStrategy, GeeCloudAnalyzeParams,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1774,12 +1774,39 @@ pub fn render_reproducible_script_for_analyze(
     };
 
     let upper_asset = asset_id.to_ascii_uppercase();
-    let policy = if upper_asset.contains("S2_SR") {
-        CloudMaskPolicy::Sentinel2CloudScorePlus
-    } else if upper_asset.contains("C02/T1_L2") {
-        CloudMaskPolicy::LandsatQaPixel
-    } else {
-        CloudMaskPolicy::SarLinearPowerSpeckle
+    let effective_mask_date: Option<String> = match op.as_str() {
+        "change_detect" | "change" => {
+            let (bs, _, _, _) = resolve_change_detect_dates(params);
+            let bs_dt = parse_iso_date_strict(&bs, "before_start_date")?;
+            Some(bs_dt.format("%Y-%m-%d").to_string())
+        }
+        _ => {
+            let raw = params
+                .start_date
+                .as_deref()
+                .unwrap_or(if op == "time_series" {
+                    "2025-01-01"
+                } else {
+                    "2025-05-01"
+                });
+            let dt = parse_iso_date_strict(raw, "start_date")?;
+            Some(dt.format("%Y-%m-%d").to_string())
+        }
+    };
+    let (mask_strategy, qa_mask_label) = resolve_cloud_mask_strategy(
+        asset_id,
+        params.cloud_mask_mode.as_deref(),
+        if is_timeless {
+            None
+        } else {
+            effective_mask_date.as_deref()
+        },
+    )?;
+    let policy = match mask_strategy {
+        CloudMaskStrategy::S2CloudScorePlus => Some(CloudMaskPolicy::Sentinel2CloudScorePlus),
+        CloudMaskStrategy::S2Scl => Some(CloudMaskPolicy::Sentinel2Scl),
+        CloudMaskStrategy::LandsatQaPixel { .. } => Some(CloudMaskPolicy::LandsatQaPixel),
+        CloudMaskStrategy::None => None,
     };
 
     let mut out = String::with_capacity(4096);
@@ -1788,6 +1815,7 @@ pub fn render_reproducible_script_for_analyze(
         r#"# Reproducible Google Earth Engine Script
 # Operation: {op}
 # Dataset: {asset_id}
+# Cloud Mask: {qa_mask_label}
 # Scale: {scale} m (EPSG:4326)
 #
 # Zero secrets, zero credentials, and zero local paths are embedded in this script.
@@ -1816,6 +1844,7 @@ VIS_PARAMS = {{
 "#,
         op = sanitize_comment_line(&op),
         asset_id = sanitize_comment_line(asset_id),
+        qa_mask_label = sanitize_comment_line(qa_mask_label),
         scale = fmt_f64(scale_m),
         bbox = fmt_bbox(bbox),
         vmin = fmt_f64(vis_min),
@@ -1887,6 +1916,21 @@ VIS_PARAMS = {{
                 )
             })
             .collect();
+        let pow_expr = if s1_pols.len() == 1 {
+            format!(
+                "ee.Image(10.0).pow(img.divide(10.0)).rename({})",
+                fmt_str_list(&s1_pols)
+            )
+        } else {
+            "ee.Image(10.0).pow(img.divide(10.0))".to_owned()
+        };
+        let composite_body = if reducer == "mosaic" {
+            "    return col.mosaic()".to_owned()
+        } else {
+            format!(
+                "    linear = col.map(lambda img: {pow_expr})\n    return linear.{red_call}.log10().multiply(10.0)"
+            )
+        };
         let _ = writeln!(
             out,
             r#"def load_window_collection(start_date, end_date):
@@ -1901,16 +1945,45 @@ VIS_PARAMS = {{
 
 def load_composite(start_date, end_date, label="s1_collection"):
     col = require_non_empty(load_window_collection(start_date, end_date), label)
-    linear = col.map(lambda img: ee.Image(10.0).pow(img.divide(10.0)))
-    return linear.{red_call}.log10().multiply(10.0)
+{composite_body}
 "#,
             asset = py_quote(asset_id),
             pol_filters = pol_filters,
             pols = fmt_str_list(&s1_pols),
-            red_call = red_call,
+            composite_body = composite_body,
         );
     } else {
-        emit_optical_mask_and_scale_helpers(&mut out, asset_id, &policy, max_cloud);
+        match policy.as_ref() {
+            Some(pol) => emit_optical_mask_and_scale_helpers(&mut out, asset_id, pol, max_cloud),
+            None => {
+                // Honor explicit `cloud_mask_mode="none"` (no CS+/SCL/QA_PIXEL masking)
+                let cloud_filter = if upper_asset.contains("S2_SR") {
+                    format!(
+                        "\n        .filter(ee.Filter.lt(\"CLOUDY_PIXEL_PERCENTAGE\", {}))",
+                        fmt_f64(max_cloud)
+                    )
+                } else if upper_asset.contains("C02/T1_L2") {
+                    format!(
+                        "\n        .filter(ee.Filter.lt(\"CLOUD_COVER\", {}))",
+                        fmt_f64(max_cloud)
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    r#"def load_optical_collection(start_date, end_date):
+    return (
+        ee.ImageCollection({asset})
+        .filterBounds(AOI)
+        .filterDate(start_date, end_date){cloud_filter}
+    )
+"#,
+                    asset = py_quote(asset_id),
+                    cloud_filter = cloud_filter,
+                );
+            }
+        }
         let select_suffix = match requested_bands.as_ref() {
             Some(bands) => format!(".select({})", fmt_str_list(bands)),
             None => String::new(),
@@ -1930,8 +2003,7 @@ def load_composite(start_date, end_date, label="optical_collection"):
         );
     }
 
-    let filename_suffix: String;
-    if op == "change_detect" || op == "change" {
+    let filename_suffix: String = if op == "change_detect" || op == "change" {
         let index_name = resolved_index_name.as_deref().unwrap_or("NDVI");
         let (bs, be, as_, ae) = resolve_change_detect_dates(params);
         let bs_dt = parse_iso_date_strict(&bs, "before_start_date")?;
@@ -1996,7 +2068,7 @@ if __name__ == "__main__":
             ae = py_quote(&ae_dt.format("%Y-%m-%d").to_string()),
             idx_q = py_quote(index_name),
         );
-        filename_suffix = index_name.to_owned();
+        index_name.to_owned()
     } else if op == "time_series" {
         let index_name = resolved_index_name.as_deref().unwrap_or("NDVI");
         let s_raw = params.start_date.as_deref().unwrap_or("2025-01-01");
@@ -2008,23 +2080,11 @@ if __name__ == "__main__":
                 "REPRODUCE_SCRIPT_INVALID_DATE_ORDER: start_date must precede end_date".into(),
             );
         }
-        let steps = resolve_time_series_steps(s_dt, e_dt, params.step_days, params.step_count);
-        let span = (e_dt - s_dt).num_days().max(steps as i64);
-        let stride = (span / (steps as i64)).max(1);
-        let mut win_lines = Vec::with_capacity(steps);
-        for i in 0..steps {
-            let ws = s_dt + chrono::Duration::days((i as i64) * stride);
-            let we = if i + 1 == steps {
-                e_dt
-            } else {
-                s_dt + chrono::Duration::days(((i + 1) as i64) * stride)
-            };
-            win_lines.push(format!(
-                "    ({}, {}),",
-                py_quote(&ws.format("%Y-%m-%d").to_string()),
-                py_quote(&we.format("%Y-%m-%d").to_string())
-            ));
-        }
+        let ts_windows = build_time_series_windows(s_dt, e_dt, params.step_days, params.step_count);
+        let win_lines: Vec<String> = ts_windows
+            .iter()
+            .map(|(ws, we)| format!("    ({}, {}),", py_quote(ws), py_quote(we)))
+            .collect();
 
         emit_analyze_index_helper(&mut out, asset_id, index_name)?;
         let _ = writeln!(
@@ -2086,7 +2146,7 @@ if __name__ == "__main__":
             red_call = red_call,
             idx_q = py_quote(index_name),
         );
-        filename_suffix = index_name.to_owned();
+        index_name.to_owned()
     } else if op == "composite" || (op == "zonal_stats" && resolved_index_name.is_none()) {
         let s_raw = params.start_date.as_deref().unwrap_or("2025-05-01");
         let e_raw = params.end_date.as_deref().unwrap_or("2025-09-30");
@@ -2136,7 +2196,7 @@ if __name__ == "__main__":
             select_line = select_line,
             op_q = py_quote(&op),
         );
-        filename_suffix = op.clone();
+        op.clone()
     } else {
         // `index` or `zonal_stats` with explicit index_name
         let index_name = resolved_index_name.as_deref().unwrap_or("NDVI");
@@ -2210,8 +2270,8 @@ if __name__ == "__main__":
             op_q = py_quote(&op),
             idx_q = py_quote(index_name),
         );
-        filename_suffix = index_name.to_owned();
-    }
+        index_name.to_owned()
+    };
 
     let filename = format!(
         "reproduce_{}_{}.py",
@@ -2539,6 +2599,89 @@ mod tests {
             .script;
         assert!(s1.contains("linear.mean()"));
         assert!(s1.contains("transmitterReceiverPolarisation"));
+
+        // Verify cloud_mask_mode="scl", "none", and early-date "auto" preserve runtime strategy (PR #166 P2)
+        let s2_scl = render_reproducible_script_for_analyze(&GeeCloudAnalyzeParams {
+            asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+            operation: Some("index".into()),
+            index_name: Some("NDVI".into()),
+            cloud_mask_mode: Some("scl".into()),
+            bbox: Some(TEST_AOI),
+            start_date: Some("2025-05-01".into()),
+            end_date: Some("2025-09-30".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .script;
+        assert!(s2_scl.contains("scl.neq(0)"));
+        assert!(!s2_scl.contains("CLOUD_SCORE_PLUS"));
+        assert_python_ast_parses(&s2_scl, "s2_scl");
+
+        let s2_none = render_reproducible_script_for_analyze(&GeeCloudAnalyzeParams {
+            asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+            operation: Some("index".into()),
+            index_name: Some("NDVI".into()),
+            cloud_mask_mode: Some("none".into()),
+            bbox: Some(TEST_AOI),
+            start_date: Some("2025-05-01".into()),
+            end_date: Some("2025-09-30".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .script;
+        assert!(!s2_none.contains("CLOUD_SCORE_PLUS"));
+        assert!(!s2_none.contains("img.select(\"SCL\")"));
+        assert_python_ast_parses(&s2_none, "s2_none");
+
+        let s2_early_auto = render_reproducible_script_for_analyze(&GeeCloudAnalyzeParams {
+            asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+            operation: Some("index".into()),
+            index_name: Some("NDVI".into()),
+            cloud_mask_mode: Some("auto".into()),
+            bbox: Some(TEST_AOI),
+            start_date: Some("2017-06-01".into()),
+            end_date: Some("2017-09-30".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .script;
+        assert!(s2_early_auto.contains("scl.neq(0)"));
+        assert!(!s2_early_auto.contains("CLOUD_SCORE_PLUS"));
+        assert_python_ast_parses(&s2_early_auto, "s2_early_auto");
+
+        // Verify S1 single-band composite restores band name after pow() (PR #166 P2)
+        let s1_single = render_reproducible_script_for_analyze(&GeeCloudAnalyzeParams {
+            asset_id: Some("COPERNICUS/S1_GRD".into()),
+            operation: Some("composite".into()),
+            bands: Some(vec!["VV".into()]),
+            bbox: Some(TEST_AOI),
+            start_date: Some("2025-06-01".into()),
+            end_date: Some("2025-07-01".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .script;
+        assert!(s1_single.contains(".pow(img.divide(10.0)).rename([\"VV\"])"));
+        assert_python_ast_parses(&s1_single, "s1_single_vv");
+
+        // Verify exact step_days=30 windows match runtime on non-dividing range (PR #166 P2)
+        let ts_exact = render_reproducible_script_for_analyze(&GeeCloudAnalyzeParams {
+            asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+            operation: Some("time_series".into()),
+            index_name: Some("NDVI".into()),
+            bbox: Some(TEST_AOI),
+            start_date: Some("2025-01-01".into()),
+            end_date: Some("2025-04-11".into()),
+            step_days: Some(30),
+            ..Default::default()
+        })
+        .unwrap()
+        .script;
+        assert!(ts_exact.contains("(\"2025-01-01\", \"2025-01-31\"),"));
+        assert!(ts_exact.contains("(\"2025-01-31\", \"2025-03-02\"),"));
+        assert!(ts_exact.contains("(\"2025-03-02\", \"2025-04-01\"),"));
+        assert!(ts_exact.contains("(\"2025-04-01\", \"2025-04-11\"),"));
+        assert_python_ast_parses(&ts_exact, "ts_exact_step_days");
 
         // Adversarial injection & UTF-8 panic tests (P0-1 & P1-1)
         let injected_asset = GeeCloudAnalyzeParams {
