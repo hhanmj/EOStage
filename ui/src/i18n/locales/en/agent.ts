@@ -648,7 +648,7 @@ export const agent: Messages["agent"] = {
     provenanceTimeless: "Static",
     hydratingScriptPreview: "Loading unredacted script for review…",
     runningScriptBtn: "Running script in cloud…",
-    approveRunScriptBtn: "Approve & Run Script",
+    approveRunScriptBtn: "Approve & Run Cloud Analysis",
     quotaGuardrailTitle: "Large-Extent Scientific Resolution & Chunk Download Confirmation",
     quotaGuardrailFallback: "The study area requires {chunks} chunks at native {scale}m resolution ({width}×{height} px, ~{mb} MB). Scientific resolution is never silently downsampled; choose a download mode:",
     fullResMosaicBtn: "Stitch full native {scale}m resolution ({chunks} chunks)",

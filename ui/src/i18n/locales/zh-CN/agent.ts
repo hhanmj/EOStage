@@ -639,7 +639,7 @@ export const agent = {
     provenanceTimeless: "静态基准",
     hydratingScriptPreview: "正在加载原始脚本供人工审阅…",
     runningScriptBtn: "正在云端运行脚本…",
-    approveRunScriptBtn: "批准并运行脚本",
+    approveRunScriptBtn: "批准并执行云端分析",
     quotaGuardrailTitle: "大幅面科研分辨率与分块下载确认",
     quotaGuardrailFallback: "当前研究区按原生 {scale}m 分辨率共需拉取 {chunks} 个分块（{width}×{height} 像元，预估 {mb} MB）。系统不会静默降低科研分辨率，请选择下载方式：",
     fullResMosaicBtn: "按原生 {scale}m 全分辨率分块拼接 ({chunks} 块)",
