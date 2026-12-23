@@ -424,6 +424,10 @@ type GdalGetGeoTransform = unsafe extern "C" fn(Dataset, *mut f64) -> c_int;
 type GdalGetGCPCount = unsafe extern "C" fn(Dataset) -> c_int;
 type GdalGetGCPProjection = unsafe extern "C" fn(Dataset) -> *const c_char;
 type GdalGetRasterBand = unsafe extern "C" fn(Dataset, c_int) -> RasterBand;
+type GdalGetRasterBandXSize = unsafe extern "C" fn(RasterBand) -> c_int;
+type GdalGetRasterBandYSize = unsafe extern "C" fn(RasterBand) -> c_int;
+type GdalGetOverviewCount = unsafe extern "C" fn(RasterBand) -> c_int;
+type GdalGetOverview = unsafe extern "C" fn(RasterBand, c_int) -> RasterBand;
 type GdalGetRasterDataType = unsafe extern "C" fn(RasterBand) -> c_int;
 type GdalGetRasterNoDataValue = unsafe extern "C" fn(RasterBand, *mut c_int) -> f64;
 type GdalGetDatasetDriver = unsafe extern "C" fn(Dataset) -> Driver;
@@ -9493,6 +9497,8 @@ fn dataset_bounds_to_wgs84(
 
 struct PreviewDatasetGuard {
     ds: GdalDatasetGuard,
+    // Keep any verified fd/handle alive until strictly after GDALClose runs.
+    _verified_file: Option<fs::File>,
     _vsi_files: Vec<VsiMemBufferGuard>,
 }
 
@@ -9502,35 +9508,115 @@ impl PreviewDatasetGuard {
     }
 }
 
+/// Select the smallest overview band whose dimensions are at least `(target_w, target_h)`.
+/// Falls back to the full-resolution base band if no overview qualifies or symbols are absent.
+#[allow(clippy::too_many_arguments)]
+unsafe fn select_preview_overview_band(
+    base_band: RasterBand,
+    base_w: c_int,
+    base_h: c_int,
+    target_w: c_int,
+    target_h: c_int,
+    get_ov_count: Option<GdalGetOverviewCount>,
+    get_ov: Option<GdalGetOverview>,
+    get_band_x: Option<GdalGetRasterBandXSize>,
+    get_band_y: Option<GdalGetRasterBandYSize>,
+) -> (RasterBand, c_int, c_int) {
+    let (Some(get_ov_count), Some(get_ov), Some(get_band_x), Some(get_band_y)) =
+        (get_ov_count, get_ov, get_band_x, get_band_y)
+    else {
+        return (base_band, base_w, base_h);
+    };
+    let count = get_ov_count(base_band);
+    if count <= 0 {
+        return (base_band, base_w, base_h);
+    }
+    let mut best = (base_band, base_w, base_h);
+    let mut best_area = i64::from(base_w) * i64::from(base_h);
+    for idx in 0..count {
+        let ov = get_ov(base_band, idx);
+        if ov.is_null() {
+            continue;
+        }
+        let ow = get_band_x(ov);
+        let oh = get_band_y(ov);
+        if ow >= target_w && oh >= target_h {
+            let area = i64::from(ow) * i64::from(oh);
+            if area < best_area {
+                best = (ov, ow, oh);
+                best_area = area;
+            }
+        }
+    }
+    best
+}
+
+/// Compute robust 2%–98% percentile stretch bounds on an already downsampled Float32 buffer.
+/// Runs in O(N) expected time using `select_nth_unstable_by` without sorting the whole array.
+fn compute_percentile_stretch_bounds(vals: &[f32], is_valid: impl Fn(f32) -> bool) -> (f64, f64) {
+    let mut samples = Vec::new();
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in vals {
+        if is_valid(v) {
+            let vf = f64::from(v);
+            min_v = min_v.min(vf);
+            max_v = max_v.max(vf);
+            samples.push(v);
+        }
+    }
+    if samples.is_empty() || !min_v.is_finite() || (max_v - min_v).abs() < 1e-9 {
+        return (0.0, 1.0);
+    }
+    if samples.len() >= 16 {
+        let last = samples.len() - 1;
+        let lo_idx = ((last as f64) * 0.02).round() as usize;
+        let hi_idx = ((last as f64) * 0.98).round() as usize;
+        let (_, lo_val, after) = samples.select_nth_unstable_by(lo_idx, |a, b| a.total_cmp(b));
+        let lo = f64::from(*lo_val);
+        let hi = if hi_idx > lo_idx {
+            let (_, hi_val, _) =
+                after.select_nth_unstable_by(hi_idx - lo_idx - 1, |a, b| a.total_cmp(b));
+            f64::from(*hi_val)
+        } else {
+            lo
+        };
+        if lo.is_finite() && hi.is_finite() && (hi - lo) > 1e-9 {
+            return (lo, hi);
+        }
+    }
+    (min_v, max_v)
+}
+
 /// Render a lightweight RGBA PNG preview (`<= max_dim` on longest axis) and return
 /// `(png_bytes, wgs84_bbox_[west, south, east, north])` for Leaflet `<ImageOverlay>`.
-/// Validates the input (and any sibling `.jgw`/`.pgw`/`.wld`/`.tfw`/`.prj`/`.hdr` sidecars) via
-/// `O_NOFOLLOW | O_NONBLOCK` regular-file opens and decodes strictly through GDAL `/vsimem/`
-/// (never reopening `raster_path` on disk).
+/// Validates the input via `O_NOFOLLOW | O_NONBLOCK` regular-file opens, streams pixels
+/// directly via GDAL read-only open + overview/stride `GDALRasterIO` (supporting >1 GiB
+/// GeoTIFF/COGs with bounded RAM), and only falls back to `/vsimem/` for small sidecar-
+/// dependent rasters (<= 256 MiB).
 pub(crate) fn render_raster_preview_png(
     runtime: &NativeGisRuntime,
     raster_path: &Path,
     max_dim: u32,
 ) -> Result<(Vec<u8>, [f64; 4]), NativeGisError> {
-    use std::io::Read;
-    let mut verified_file =
-        open_file_readonly_nofollow_capped(raster_path, None).ok_or_else(|| {
-            error(
-                NativeGisErrorCode::DemInvalidRaster,
-                "用于生成地图预览图的栅格文件不存在或为不安全路径",
-            )
-        })?;
-    let file_len = verified_file.metadata().map(|m| m.len()).unwrap_or(0);
+    use std::io::{Read, Seek, SeekFrom};
+    let verified_file = open_file_readonly_nofollow_capped(raster_path, None).ok_or_else(|| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "用于生成地图预览图的栅格文件不存在或为不安全路径",
+        )
+    })?;
+    let verified_meta = verified_file.metadata().map_err(|_| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "无法读取预览栅格文件属性",
+        )
+    })?;
+    let file_len = verified_meta.len();
     if file_len == 0 {
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
             "用于生成地图预览图的栅格文件为空",
-        ));
-    }
-    if file_len > MAX_PREVIEW_MEM_BYTES {
-        return Err(error(
-            NativeGisErrorCode::DemInvalidRaster,
-            "预览栅格体积超出安全内存上限，拒绝直接读取",
         ));
     }
     let ext = raster_path
@@ -9552,23 +9638,6 @@ pub(crate) fn render_raster_preview_png(
     let _proj_context = runtime.create_proj_context()?;
     let cap_dim = max_dim.clamp(64, 1024);
 
-    let mut mem_buf = Vec::new();
-    (&mut verified_file)
-        .take(MAX_PREVIEW_MEM_BYTES + 1)
-        .read_to_end(&mut mem_buf)
-        .map_err(|_| {
-            error(
-                NativeGisErrorCode::DemInvalidRaster,
-                "读取预览栅格文件字节失败",
-            )
-        })?;
-    if mem_buf.is_empty() || (mem_buf.len() as u64) > MAX_PREVIEW_MEM_BYTES {
-        return Err(error(
-            NativeGisErrorCode::DemInvalidRaster,
-            "预览栅格字节流无效或超出安全内存上限",
-        ));
-    }
-
     unsafe {
         configure_gdal_runtime_for_source(runtime, false)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
@@ -9584,6 +9653,22 @@ pub(crate) fn render_raster_preview_png(
         let get_nd =
             *runtime.gdal_symbol::<GdalGetRasterNoDataValue>(b"GDALGetRasterNoDataValue\0")?;
         let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
+        let get_ov_count = runtime
+            .gdal_symbol::<GdalGetOverviewCount>(b"GDALGetOverviewCount\0")
+            .ok()
+            .map(|sym| *sym);
+        let get_ov = runtime
+            .gdal_symbol::<GdalGetOverview>(b"GDALGetOverview\0")
+            .ok()
+            .map(|sym| *sym);
+        let get_band_x = runtime
+            .gdal_symbol::<GdalGetRasterBandXSize>(b"GDALGetRasterBandXSize\0")
+            .ok()
+            .map(|sym| *sym);
+        let get_band_y = runtime
+            .gdal_symbol::<GdalGetRasterBandYSize>(b"GDALGetRasterBandYSize\0")
+            .ok()
+            .map(|sym| *sym);
 
         let allowed_driver_names = raster_inspect_preview_driver_cstrings();
         let allowed_driver_ptrs = [
@@ -9595,86 +9680,178 @@ pub(crate) fn render_raster_preview_png(
             allowed_driver_names[5].as_ptr(),
             std::ptr::null(),
         ];
-        let vsi_from_mem =
-            *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
-        let vsi_close = *runtime.gdal_symbol::<VsiFCloseL>(b"VSIFCloseL\0")?;
-        let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
-        let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        let vsi_stem = format!("/vsimem/eostage_preview_{}_{}", std::process::id(), seq);
-        let vsi_c = CString::new(format!("{vsi_stem}.{ext}")).map_err(|_| {
-            error(
-                NativeGisErrorCode::DemInvalidRaster,
-                "内部内存预览路径编码无效",
-            )
-        })?;
-        let fp = vsi_from_mem(
-            vsi_c.as_ptr(),
-            mem_buf.as_mut_ptr(),
-            mem_buf.len() as u64,
-            0,
-        );
-        if fp.is_null() {
-            return Err(error(
-                NativeGisErrorCode::DemInvalidRaster,
-                "无法挂载内存预览缓冲区",
-            ));
-        }
-        let _ = vsi_close(fp);
-        let mut vsi_guards = vec![VsiMemBufferGuard {
-            vsi_c: vsi_c.clone(),
-            unlink_fn: vsi_unlink,
-            _buf: mem_buf,
-        }];
-        const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
-        for side_ext in ["jgw", "pgw", "wld", "tfw", "prj", "hdr"] {
-            let side_path = raster_path.with_extension(side_ext);
-            if let Some(mut sf) =
-                open_file_readonly_nofollow_capped(&side_path, Some(MAX_SIDECAR_BYTES))
-            {
-                let mut side_buf = Vec::new();
-                if (&mut sf)
-                    .take(MAX_SIDECAR_BYTES + 1)
-                    .read_to_end(&mut side_buf)
-                    .is_ok()
-                    && !side_buf.is_empty()
-                    && (side_buf.len() as u64) <= MAX_SIDECAR_BYTES
-                {
-                    if let Ok(side_c) = CString::new(format!("{vsi_stem}.{side_ext}")) {
-                        let sfp = vsi_from_mem(
-                            side_c.as_ptr(),
-                            side_buf.as_mut_ptr(),
-                            side_buf.len() as u64,
-                            0,
-                        );
-                        if !sfp.is_null() {
-                            let _ = vsi_close(sfp);
-                            vsi_guards.push(VsiMemBufferGuard {
-                                vsi_c: side_c,
-                                unlink_fn: vsi_unlink,
-                                _buf: side_buf,
-                            });
-                        }
+
+        // 1. Prefer direct read-only streaming open against the already-verified file descriptor /
+        //    canonical path so GDAL reads only overview tiles or strided blocks with bounded RAM
+        //    (never buffering the full raster into memory).
+        let mut guard: Option<PreviewDatasetGuard> = None;
+        let mut verified_file_opt = Some(verified_file);
+        let mut tf = [0.0f64; 6];
+        let mut has_direct_tf = false;
+
+        if let Some(ref mut vf) = verified_file_opt {
+            #[cfg(unix)]
+            let direct_path = {
+                use std::os::unix::io::AsRawFd;
+                let _ = vf.seek(SeekFrom::Start(0));
+                CString::new(format!("/dev/fd/{}", vf.as_raw_fd())).ok()
+            };
+            #[cfg(not(unix))]
+            let direct_path = {
+                let _ = vf.seek(SeekFrom::Start(0));
+                fs::canonicalize(raster_path).ok().and_then(|canon| {
+                    let canon_meta = fs::metadata(&canon).ok()?;
+                    if !canon_meta.file_type().is_file() || canon_meta.len() != verified_meta.len()
+                    {
+                        return None;
+                    }
+                    c_path(&canon, NativeGisErrorCode::DemInvalidRaster, "无效路径").ok()
+                })
+            };
+
+            if let Some(ref direct_c) = direct_path {
+                let ds = open(
+                    direct_c.as_ptr(),
+                    GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                    allowed_driver_ptrs.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                if !ds.is_null() {
+                    let candidate = GdalDatasetGuard::new(ds, close);
+                    if get_tf(candidate.raw(), tf.as_mut_ptr()) == 0 {
+                        has_direct_tf = true;
+                        guard = Some(PreviewDatasetGuard {
+                            ds: candidate,
+                            _verified_file: verified_file_opt.take(),
+                            _vsi_files: Vec::new(),
+                        });
                     }
                 }
             }
         }
-        let ds = open(
-            vsi_c.as_ptr(),
-            GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
-            allowed_driver_ptrs.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-        );
-        if ds.is_null() {
-            return Err(error(
-                NativeGisErrorCode::DemInvalidRaster,
-                "GDAL 无法打开目标栅格生成预览图",
-            ));
+
+        // 2. Fallback to `/vsimem/` only for small sidecar-dependent rasters (<= 256 MiB)
+        //    whose embedded header lacks a geotransform or failed direct descriptor open.
+        if guard.is_none() {
+            if file_len > MAX_PREVIEW_MEM_BYTES {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "GDAL 无法以只读流式方式打开该大栅格或缺少地理参考变换",
+                ));
+            }
+            let mut vf = verified_file_opt.take().ok_or_else(|| {
+                error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "无法重新获取预览栅格文件句柄",
+                )
+            })?;
+            vf.seek(SeekFrom::Start(0)).map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "无法重置预览栅格文件读取位置",
+                )
+            })?;
+            let mut mem_buf = Vec::new();
+            (&mut vf)
+                .take(MAX_PREVIEW_MEM_BYTES + 1)
+                .read_to_end(&mut mem_buf)
+                .map_err(|_| {
+                    error(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "读取预览栅格文件字节失败",
+                    )
+                })?;
+            if mem_buf.is_empty() || (mem_buf.len() as u64) > MAX_PREVIEW_MEM_BYTES {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "预览栅格字节流无效或超出安全内存上限",
+                ));
+            }
+            let vsi_from_mem =
+                *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
+            let vsi_close = *runtime.gdal_symbol::<VsiFCloseL>(b"VSIFCloseL\0")?;
+            let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
+            let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+            let vsi_stem = format!("/vsimem/eostage_preview_{}_{}", std::process::id(), seq);
+            let vsi_c = CString::new(format!("{vsi_stem}.{ext}")).map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "内部内存预览路径编码无效",
+                )
+            })?;
+            let fp = vsi_from_mem(
+                vsi_c.as_ptr(),
+                mem_buf.as_mut_ptr(),
+                mem_buf.len() as u64,
+                0,
+            );
+            if fp.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "无法挂载内存预览缓冲区",
+                ));
+            }
+            let _ = vsi_close(fp);
+            let mut vsi_guards = vec![VsiMemBufferGuard {
+                vsi_c: vsi_c.clone(),
+                unlink_fn: vsi_unlink,
+                _buf: mem_buf,
+            }];
+            const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
+            for side_ext in ["jgw", "pgw", "wld", "tfw", "prj", "hdr"] {
+                let side_path = raster_path.with_extension(side_ext);
+                if let Some(mut sf) =
+                    open_file_readonly_nofollow_capped(&side_path, Some(MAX_SIDECAR_BYTES))
+                {
+                    let mut side_buf = Vec::new();
+                    if (&mut sf)
+                        .take(MAX_SIDECAR_BYTES + 1)
+                        .read_to_end(&mut side_buf)
+                        .is_ok()
+                        && !side_buf.is_empty()
+                        && (side_buf.len() as u64) <= MAX_SIDECAR_BYTES
+                    {
+                        if let Ok(side_c) = CString::new(format!("{vsi_stem}.{side_ext}")) {
+                            let sfp = vsi_from_mem(
+                                side_c.as_ptr(),
+                                side_buf.as_mut_ptr(),
+                                side_buf.len() as u64,
+                                0,
+                            );
+                            if !sfp.is_null() {
+                                let _ = vsi_close(sfp);
+                                vsi_guards.push(VsiMemBufferGuard {
+                                    vsi_c: side_c,
+                                    unlink_fn: vsi_unlink,
+                                    _buf: side_buf,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let ds = open(
+                vsi_c.as_ptr(),
+                GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                allowed_driver_ptrs.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if ds.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "GDAL 无法打开目标栅格生成预览图",
+                ));
+            }
+            guard = Some(PreviewDatasetGuard {
+                ds: GdalDatasetGuard::new(ds, close),
+                _verified_file: None,
+                _vsi_files: vsi_guards,
+            });
         }
-        let guard = PreviewDatasetGuard {
-            ds: GdalDatasetGuard::new(ds, close),
-            _vsi_files: vsi_guards,
-        };
+
+        let guard = guard.expect("preview dataset guard initialized");
         let src_w = get_w(guard.raw());
         let src_h = get_h(guard.raw());
         let band_cnt = get_cnt(guard.raw());
@@ -9690,8 +9867,7 @@ pub(crate) fn render_raster_preview_png(
         } else {
             CStr::from_ptr(proj_ptr).to_string_lossy().to_string()
         };
-        let mut tf = [0.0f64; 6];
-        if get_tf(guard.raw(), tf.as_mut_ptr()) != 0 {
+        if !has_direct_tf && get_tf(guard.raw(), tf.as_mut_ptr()) != 0 {
             return Err(error(
                 NativeGisErrorCode::DemInvalidRaster,
                 "预览栅格缺少有效地理参考变换",
@@ -9737,13 +9913,46 @@ pub(crate) fn render_raster_preview_png(
                     "无法读取 RGB 波段",
                 ));
             }
-            if raster_io(
+            let (rb1, rw1, rh1) = select_preview_overview_band(
                 b1,
+                src_w,
+                src_h,
+                out_w,
+                out_h,
+                get_ov_count,
+                get_ov,
+                get_band_x,
+                get_band_y,
+            );
+            let (rb2, rw2, rh2) = select_preview_overview_band(
+                b2,
+                src_w,
+                src_h,
+                out_w,
+                out_h,
+                get_ov_count,
+                get_ov,
+                get_band_x,
+                get_band_y,
+            );
+            let (rb3, rw3, rh3) = select_preview_overview_band(
+                b3,
+                src_w,
+                src_h,
+                out_w,
+                out_h,
+                get_ov_count,
+                get_ov,
+                get_band_x,
+                get_band_y,
+            );
+            if raster_io(
+                rb1,
                 GDAL_READ,
                 0,
                 0,
-                src_w,
-                src_h,
+                rw1,
+                rh1,
                 r_buf.as_mut_ptr().cast(),
                 out_w,
                 out_h,
@@ -9752,12 +9961,12 @@ pub(crate) fn render_raster_preview_png(
                 0,
             ) != 0
                 || raster_io(
-                    b2,
+                    rb2,
                     GDAL_READ,
                     0,
                     0,
-                    src_w,
-                    src_h,
+                    rw2,
+                    rh2,
                     g_buf.as_mut_ptr().cast(),
                     out_w,
                     out_h,
@@ -9766,12 +9975,12 @@ pub(crate) fn render_raster_preview_png(
                     0,
                 ) != 0
                 || raster_io(
-                    b3,
+                    rb3,
                     GDAL_READ,
                     0,
                     0,
-                    src_w,
-                    src_h,
+                    rw3,
+                    rh3,
                     b_buf.as_mut_ptr().cast(),
                     out_w,
                     out_h,
@@ -9789,13 +9998,24 @@ pub(crate) fn render_raster_preview_png(
             if band_cnt >= 4 {
                 let b4 = get_band(guard.raw(), 4);
                 if !b4.is_null() {
-                    let _ = raster_io(
+                    let (rb4, rw4, rh4) = select_preview_overview_band(
                         b4,
+                        src_w,
+                        src_h,
+                        out_w,
+                        out_h,
+                        get_ov_count,
+                        get_ov,
+                        get_band_x,
+                        get_band_y,
+                    );
+                    let _ = raster_io(
+                        rb4,
                         GDAL_READ,
                         0,
                         0,
-                        src_w,
-                        src_h,
+                        rw4,
+                        rh4,
                         a_buf.as_mut_ptr().cast(),
                         out_w,
                         out_h,
@@ -9825,14 +10045,25 @@ pub(crate) fn render_raster_preview_png(
                 let mut has_nd = 0;
                 let nd_val = get_nd(b, &mut has_nd);
                 nds.push((has_nd != 0).then_some(nd_val));
+                let (rb, rw, rh) = select_preview_overview_band(
+                    b,
+                    src_w,
+                    src_h,
+                    out_w,
+                    out_h,
+                    get_ov_count,
+                    get_ov,
+                    get_band_x,
+                    get_band_y,
+                );
                 let mut buf = vec![0.0f32; npx];
                 if raster_io(
-                    b,
+                    rb,
                     GDAL_READ,
                     0,
                     0,
-                    src_w,
-                    src_h,
+                    rw,
+                    rh,
                     buf.as_mut_ptr().cast(),
                     out_w,
                     out_h,
@@ -9848,20 +10079,15 @@ pub(crate) fn render_raster_preview_png(
                 }
                 chans.push(buf);
             }
-            let mut mins = [f64::INFINITY; 3];
-            let mut maxs = [f64::NEG_INFINITY; 3];
+            let mut mins = [0.0f64; 3];
+            let mut maxs = [1.0f64; 3];
             for c in 0..3 {
-                for &v in &chans[c] {
-                    let vf = f64::from(v);
-                    if v.is_finite() && !nds[c].is_some_and(|nd| (vf - nd).abs() <= 1e-5) {
-                        mins[c] = mins[c].min(vf);
-                        maxs[c] = maxs[c].max(vf);
-                    }
-                }
-                if !mins[c].is_finite() || (maxs[c] - mins[c]).abs() < 1e-9 {
-                    mins[c] = 0.0;
-                    maxs[c] = 1.0;
-                }
+                let nd = nds[c];
+                let (lo, hi) = compute_percentile_stretch_bounds(&chans[c], |v| {
+                    v.is_finite() && !nd.is_some_and(|nd| (f64::from(v) - nd).abs() <= 1e-5)
+                });
+                mins[c] = lo;
+                maxs[c] = hi;
             }
             for i in 0..npx {
                 let mut any_valid = false;
@@ -9880,14 +10106,25 @@ pub(crate) fn render_raster_preview_png(
             let mut has_nd = 0;
             let nd_val = get_nd(b1, &mut has_nd);
             let nodata = (has_nd != 0).then_some(nd_val);
+            let (rb1, rw1, rh1) = select_preview_overview_band(
+                b1,
+                src_w,
+                src_h,
+                out_w,
+                out_h,
+                get_ov_count,
+                get_ov,
+                get_band_x,
+                get_band_y,
+            );
             let mut vals = vec![0.0f32; npx];
             if raster_io(
-                b1,
+                rb1,
                 GDAL_READ,
                 0,
                 0,
-                src_w,
-                src_h,
+                rw1,
+                rh1,
                 vals.as_mut_ptr().cast(),
                 out_w,
                 out_h,
@@ -9911,21 +10148,8 @@ pub(crate) fn render_raster_preview_png(
                         }
                     })
             };
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            for &v in &vals {
-                if is_valid(v) {
-                    let vf = f64::from(v);
-                    min_v = min_v.min(vf);
-                    max_v = max_v.max(vf);
-                }
-            }
-            let span = if min_v.is_finite() && (max_v - min_v).abs() > 1e-9 {
-                max_v - min_v
-            } else {
-                min_v = 0.0;
-                1.0
-            };
+            let (min_v, max_v) = compute_percentile_stretch_bounds(&vals, is_valid);
+            let span = (max_v - min_v).max(1e-9);
             // Scientific Viridis-inspired 5-stop perceptual color ramp
             const STOPS: [[f64; 3]; 5] = [
                 [68.0, 1.0, 84.0],
@@ -12605,5 +12829,139 @@ mod tests {
             names,
             vec!["GTiff", "JP2OpenJPEG", "HFA", "ENVI", "PNG", "JPEG"]
         );
+    }
+
+    #[test]
+    fn percentile_stretch_bounds_handles_outliers_and_constant_bands() {
+        // 98 values spanning 0..98 plus two extreme outliers (-10000, +10000).
+        let mut vals: Vec<f32> = (0..98).map(|v| v as f32).collect();
+        vals.push(-10_000.0);
+        vals.push(10_000.0);
+        vals.push(f32::NAN);
+        let (lo, hi) = compute_percentile_stretch_bounds(&vals, |v| v.is_finite());
+        assert!((0.0..=3.0).contains(&lo), "expected ~2% quantile, got {lo}");
+        assert!(
+            (94.0..=98.0).contains(&hi),
+            "expected ~98% quantile, got {hi}"
+        );
+
+        // Constant raster falls back safely without NaN or divide-by-zero.
+        let flat = vec![42.0_f32; 64];
+        assert_eq!(
+            compute_percentile_stretch_bounds(&flat, |v| v.is_finite()),
+            (0.0, 1.0)
+        );
+        // Empty valid mask falls back safely.
+        let nans = vec![f32::NAN; 16];
+        assert_eq!(
+            compute_percentile_stretch_bounds(&nans, |v| v.is_finite()),
+            (0.0, 1.0)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn native_large_geotiff_preview_uses_overview_and_stays_fast() {
+        let runtime = require_runtime();
+        let dir = std::env::temp_dir().join(format!(
+            "insar-gis-large-preview-bench-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tif_path = dir.join("large_10k.tif");
+        let w = 10_000_i32;
+        let h = 10_000_i32;
+        let mut tf = [116.0, 0.0001, 0.0, 33.0, 0.0, -0.0001];
+        let wkt = CString::new(
+            r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#,
+        )
+        .unwrap();
+
+        unsafe {
+            configure_gdal_runtime_for_source(&runtime, false).unwrap();
+            let get_driver = *runtime
+                .gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")
+                .unwrap();
+            let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0").unwrap();
+            let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0").unwrap();
+            let set_proj = *runtime
+                .gdal_symbol::<GdalSetProjection>(b"GDALSetProjection\0")
+                .unwrap();
+            let set_tf = *runtime
+                .gdal_symbol::<GdalSetGeoTransform>(b"GDALSetGeoTransform\0")
+                .unwrap();
+            let build_ov = *runtime
+                .gdal_symbol::<GdalBuildOverviews>(b"GDALBuildOverviews\0")
+                .unwrap();
+            let flush = *runtime
+                .gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")
+                .unwrap();
+            let drv_name = CString::new("GTiff").unwrap();
+            let drv = get_driver(drv_name.as_ptr());
+            let tiled = CString::new("TILED=YES").unwrap();
+            let sparse = CString::new("SPARSE_OK=TRUE").unwrap();
+            let opts = [tiled.as_ptr(), sparse.as_ptr(), std::ptr::null()];
+            let pc = c_path(&tif_path, NativeGisErrorCode::DemInvalidRaster, "test path").unwrap();
+            let ds = create(drv, pc.as_ptr(), w, h, 1, GDAL_FLOAT32, opts.as_ptr());
+            let g = GdalDatasetGuard::new(ds, close);
+            set_proj(g.raw(), wkt.as_ptr());
+            set_tf(g.raw(), tf.as_mut_ptr());
+            flush(g.raw());
+            drop(g);
+
+            // Benchmark WITHOUT overviews first.
+            let no_ov_started = std::time::Instant::now();
+            let (png_no_ov, bbox_no_ov) =
+                render_raster_preview_png(&runtime, &tif_path, 1024).expect("preview without ov");
+            let no_ov_elapsed = no_ov_started.elapsed();
+            assert!(png_no_ov.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!((bbox_no_ov[0] - 116.0).abs() < 1e-5);
+
+            // Build overviews and benchmark WITH overviews.
+            let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0").unwrap();
+            let ds_rw = open(
+                pc.as_ptr(),
+                GDAL_OF_RASTER | 0x01,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            let g_rw = GdalDatasetGuard::new(ds_rw, close);
+            let avg = CString::new("AVERAGE").unwrap();
+            let levels = [2_i32, 4, 8, 16];
+            assert_eq!(
+                build_ov(
+                    g_rw.raw(),
+                    avg.as_ptr(),
+                    levels.len() as c_int,
+                    levels.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            flush(g_rw.raw());
+            drop(g_rw);
+
+            let ov_started = std::time::Instant::now();
+            let (png_ov, bbox_ov) =
+                render_raster_preview_png(&runtime, &tif_path, 1024).expect("preview with ov");
+            let ov_elapsed = ov_started.elapsed();
+            assert!(png_ov.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!((bbox_ov[0] - 116.0).abs() < 1e-5);
+            eprintln!(
+                "W1-D large GeoTIFF preview benchmark (10k×10k): no_ov={:?}, with_ov={:?}",
+                no_ov_elapsed, ov_elapsed
+            );
+            assert!(
+                ov_elapsed.as_millis() < 200,
+                "preview with overview must be < 200ms, got {:?}",
+                ov_elapsed
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

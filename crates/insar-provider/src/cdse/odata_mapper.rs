@@ -803,12 +803,13 @@ pub fn map_odata_records_with_aoi(
     }
     let unique_provider_product_count = products.len() as u64;
     if let Some(aoi) = exact_aoi {
-        products.retain(|product| {
-            product
-                .footprint_geojson
-                .as_ref()
-                .is_some_and(|footprint| aoi.intersects_footprint(footprint))
-        });
+        let footprints: Vec<Option<&serde_json::Map<String, Value>>> = products
+            .iter()
+            .map(|product| product.footprint_geojson.as_ref())
+            .collect();
+        let keep = aoi.intersects_footprints_batch(&footprints);
+        let mut keep_iter = keep.into_iter();
+        products.retain(|_| keep_iter.next().unwrap_or(false));
     }
     let exact_matched_count = products.len() as u64;
     let working_set_satisfied = facts

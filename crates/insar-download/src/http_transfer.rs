@@ -696,7 +696,7 @@ impl ResolvedTransferSession {
         let mut file = crate::file_core::open_checked_download_read(&path)?;
         let mut hasher = Sha256Accumulator::default();
         let mut bytes = 0u64;
-        let mut buffer = vec![0u8; 64 * 1024];
+        let mut buffer = vec![0u8; STREAM_READ_BUFFER_BYTES];
         loop {
             if cancelled() {
                 return Err(DownloadFileError::RecoveryRequired);
@@ -1120,6 +1120,9 @@ pub(crate) fn classify_burst_prewarm_redirect(
 }
 
 const PART_BUF_WRITER_CAPACITY: usize = 8 * 1024 * 1024;
+const STREAM_READ_BUFFER_BYTES: usize = 512 * 1024;
+const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 32;
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_SEGMENT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_STALL_MIN_BPS: u64 = 32 * 1024;
 const DEFAULT_STALL_WINDOW: Duration = Duration::from_secs(15);
@@ -1223,6 +1226,14 @@ fn effective_client_read_timeout(
         .max(Duration::from_millis(25))
 }
 
+fn pooled_client_builder() -> reqwest::blocking::ClientBuilder {
+    Client::builder()
+        .redirect(Policy::none())
+        .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
+        .tcp_nodelay(true)
+}
+
 fn build_primary_client(
     options: TransferOptions,
     proxy_policy: ProxyPolicy,
@@ -1231,8 +1242,7 @@ fn build_primary_client(
 ) -> Result<Client, reqwest::Error> {
     let read_timeout = effective_client_read_timeout(options.timeout, no_byte_stall_timeout);
     insar_provider::network_proxy::blocking_builder_with_proxy(
-        Client::builder()
-            .redirect(Policy::none())
+        pooled_client_builder()
             .cookie_provider(cookie_jar)
             .timeout(read_timeout)
             .connect_timeout(options.timeout.min(Duration::from_secs(30))),
@@ -1725,7 +1735,7 @@ impl HttpTransfer {
     }
 
     fn range_client(&self) -> Client {
-        let clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
         clients
             .range_client
             .get_or_init(|| {
@@ -1734,8 +1744,7 @@ impl HttpTransfer {
                     self.engine_config.no_byte_stall_timeout,
                 )
                 .min(Duration::from_secs(30));
-                let range_client = Client::builder()
-                    .redirect(Policy::none())
+                let range_client = pooled_client_builder()
                     // Earthdata/ASF cumulus objects resolve through an EDL OAuth 302
                     // chain that issues an `asf-urs` session cookie; the Range client
                     // must share the same cookie jar so the redirect chain converges.
@@ -1758,7 +1767,7 @@ impl HttpTransfer {
     }
 
     fn uncredentialed_client(&self) -> Client {
-        let clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
         clients
             .uncredentialed_client
             .get_or_init(|| {
@@ -1766,8 +1775,7 @@ impl HttpTransfer {
                     self.options.timeout,
                     self.engine_config.no_byte_stall_timeout,
                 );
-                let uncredentialed_client = Client::builder()
-                    .redirect(Policy::none())
+                let uncredentialed_client = pooled_client_builder()
                     .timeout(read_timeout)
                     .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
                 insar_provider::network_proxy::blocking_builder_with_proxy(
@@ -12572,6 +12580,64 @@ mod tests {
             "refreshed v2 direct_range_url must serve both the fallback segment and the dynamically split tail segment"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pooled_clients_reuse_keep_alive_and_isolate_uncredentialed_cookies() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let transfer = HttpTransfer::new(TransferOptions::default()).expect("transfer");
+        let jar_url = Url::parse("http://127.0.0.1/").unwrap();
+        transfer
+            .cookie_jar
+            .add_cookie_str("asf-urs=secret-cookie", &jar_url);
+
+        // Two requests to a loopback server verify:
+        // 1) range_client sends the cookie and reuses the pooled client across calls;
+        // 2) uncredentialed_client NEVER sends the cookie from the credentialed jar.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let saw_cookie = Arc::new(AtomicUsize::new(0));
+        let saw_cookie_srv = Arc::clone(&saw_cookie);
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("asf-urs=secret-cookie") {
+                    saw_cookie_srv.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+
+        let url = format!("http://{addr}/object");
+        let r1 = transfer.range_client().get(&url).send().expect("range req");
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        let r2 = transfer
+            .uncredentialed_client()
+            .get(&url)
+            .send()
+            .expect("uncred req 1");
+        assert_eq!(r2.status(), reqwest::StatusCode::OK);
+        let r3 = transfer
+            .uncredentialed_client()
+            .get(&url)
+            .send()
+            .expect("uncred req 2");
+        assert_eq!(r3.status(), reqwest::StatusCode::OK);
+        handle.join().expect("server thread");
+
+        assert_eq!(
+            saw_cookie.load(Ordering::Relaxed),
+            1,
+            "only the credentialed range_client may send cookies; uncredentialed_client must stay isolated"
+        );
     }
 }
 

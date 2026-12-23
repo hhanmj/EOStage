@@ -120,12 +120,13 @@ pub(super) fn filter_sar_products_with_prepared_aoi(
     products: &mut Vec<SarProduct>,
     prepared: &crate::catalog::spatial::PreparedCatalogueAoi,
 ) {
-    products.retain(|product| {
-        product
-            .footprint_geojson
-            .as_ref()
-            .is_some_and(|footprint| prepared.intersects_footprint(footprint))
-    });
+    let footprints: Vec<Option<&serde_json::Map<String, serde_json::Value>>> = products
+        .iter()
+        .map(|product| product.footprint_geojson.as_ref())
+        .collect();
+    let keep = prepared.intersects_footprints_batch(&footprints);
+    let mut keep_iter = keep.into_iter();
+    products.retain(|_| keep_iter.next().unwrap_or(false));
 }
 
 pub(super) fn filter_sar_products_by_exact_aoi(
