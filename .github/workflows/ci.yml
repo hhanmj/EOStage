@@ -129,6 +129,11 @@ jobs:
           python3 scripts/check_endpoints.py --offline-validate
           python3 -m unittest discover -s scripts/tests
 
+      - name: Validate GeoAgent eval cases against the schema
+        run: |
+          python3 -m unittest scripts/tests/test_run_evals.py
+          python3 scripts/run_evals.py --mode replay --validate-only
+
       - name: Set up Node
         if: needs.changes.outputs.docs_only != 'true'
         uses: actions/setup-node@v4
@@ -228,6 +233,18 @@ jobs:
         run: |
           . .\scripts\initialize_windows_native_build.ps1
           cargo test --locked --workspace --doc
+
+      - name: Build GeoAgent replay harness
+        shell: powershell
+        run: |
+          . .\scripts\initialize_windows_native_build.ps1
+          cargo build --locked -p insar-agent --bin eval_replay
+
+      - name: Run GeoAgent replay evaluation suite
+        shell: powershell
+        run: |
+          . .\scripts\initialize_windows_native_build.ps1
+          python scripts/run_evals.py --mode replay
 
       - name: Audit distribution dependency licenses
         run: python scripts/audit_tauri_host_licenses.py --mode distribution
