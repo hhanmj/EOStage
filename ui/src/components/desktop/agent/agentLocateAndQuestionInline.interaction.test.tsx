@@ -1174,4 +1174,126 @@ test("Agent locate-map & inline ask_user_question UX regressions", async (suite)
       assert.ok(isStrictlyAfter(postThink, replyEl));
     }
   );
+
+  await suite.test(
+    "10. Clears stale live deltas before questionAnswer RPC so early resumed chunks survive both answer and dismiss",
+    async () => {
+      for (const mode of ["answer", "dismiss"] as const) {
+        cleanup();
+        let resolveRpc!: () => void;
+        let rpcStarted = false;
+        const earlyText =
+          mode === "answer"
+            ? "EARLY_RESUMED_ANSWER_CHUNK"
+            : "EARLY_RESUMED_DISMISS_CHUNK";
+
+        installBridge({
+          runsList: async () => [
+            {
+              run_id: `run-delta-${mode}`,
+              session_id: "sess-ux-inline",
+              status: "running",
+              started_at: "2026-12-23T06:00:01Z",
+              ended_at: null,
+            },
+          ],
+          streamPoll: async (_sid, cursor) =>
+            cursor === 0
+              ? {
+                  events: [
+                    {
+                      seq: 1,
+                      ts: "2026-12-23T06:00:01Z",
+                      kind: "message",
+                      payload: {
+                        run_id: `run-delta-${mode}`,
+                        role: "user",
+                        text: "测试恢复流式",
+                        context: null,
+                      },
+                    },
+                    {
+                      seq: 2,
+                      ts: "2026-12-23T06:00:02Z",
+                      kind: "question_card",
+                      payload: {
+                        run_id: `run-delta-${mode}`,
+                        question_id: `q-delta-${mode}`,
+                        question_zh: "选择轨道：",
+                        status: "pending",
+                        options: [
+                          { label_zh: "升轨", value: "ASCENDING", recommended: true },
+                          { label_zh: "降轨", value: "DESCENDING" },
+                        ],
+                      },
+                    },
+                  ],
+                  cursor: 2,
+                }
+              : { events: [], cursor },
+          questionAnswer: async () => {
+            rpcStarted = true;
+            await new Promise<void>((res) => {
+              resolveRpc = res;
+            });
+          },
+        });
+
+        const view = render(<DesktopAgentWorkbench openSessionId="sess-ux-inline" />);
+        await waitFor(() => view.getByTestId("agent-question-card"));
+
+        // Seed a stale pre-question live delta while parked
+        await act(async () => {
+          window.dispatchEvent(
+            new window.CustomEvent("eostage-host:agent:live-delta", {
+              detail: {
+                session_id: "sess-ux-inline",
+                run_id: `run-delta-${mode}`,
+                step_index: 0,
+                kind: "text",
+                delta: "STALE_PRE_QUESTION_DELTA",
+              },
+            })
+          );
+        });
+
+        // Trigger answer or dismiss RPC (stays pending while resumed worker emits chunks)
+        await act(async () => {
+          if (mode === "answer") {
+            fireEvent.click(view.getByTestId("agent-question-option-0"));
+          } else {
+            fireEvent.click(view.getByTestId("agent-question-skip-btn"));
+          }
+        });
+        await waitFor(() => assert.strictEqual(rpcStarted, true));
+
+        // Emit early chunk from resumed worker BEFORE RPC resolves
+        await act(async () => {
+          window.dispatchEvent(
+            new window.CustomEvent("eostage-host:agent:live-delta", {
+              detail: {
+                session_id: "sess-ux-inline",
+                run_id: `run-delta-${mode}`,
+                step_index: 1,
+                kind: "text",
+                delta: earlyText,
+              },
+            })
+          );
+        });
+
+        // Resolve RPC: stale delta must stay cleared, while early resumed chunk MUST appear!
+        await act(async () => {
+          resolveRpc();
+        });
+        await waitFor(() => view.getByTestId("agent-question-settled-badge"));
+        await waitFor(() => view.getByText(new RegExp(earlyText)));
+        assert.strictEqual(
+          view.queryByText(/STALE_PRE_QUESTION_DELTA/),
+          null,
+          `stale pre-question delta must be cleared before ${mode} RPC completes`
+        );
+      }
+    }
+  );
 });

@@ -69,6 +69,13 @@ describe("boundaryLocate helpers", () => {
     assert.equal(bboxesMatchClosely(seni, hefei), false);
     assert.equal(bboxesMatchClosely(seni, neighbor), false);
     assert.equal(bboxesMatchClosely(seni, null), false);
+
+    // Small disjoint regions must never match due to a fixed degree tolerance floor
+    const smallA = { west: 10, south: 45, east: 10.005, north: 45.005, crs: "EPSG:4326" };
+    const smallB = { west: 10.015, south: 45.015, east: 10.02, north: 45.02, crs: "EPSG:4326" };
+    const smallAMatch = { west: 10.0001, south: 45.0001, east: 10.0049, north: 45.0049, crs: "EPSG:4326" };
+    assert.equal(bboxesMatchClosely(smallA, smallB), false);
+    assert.equal(bboxesMatchClosely(smallA, smallAMatch), true);
   });
 
   it("supports antimeridian-crossing bboxes (west > east) and rejects invalid bounds", () => {

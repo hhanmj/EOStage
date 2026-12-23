@@ -5654,9 +5654,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (submittingQuestionId) return;
       setSubmittingQuestionId(qId);
       setActionError(null);
+      setLiveDelta(null);
       try {
         await bridge.agent.questionAnswer(qId, answers, false);
-        setLiveDelta(null);
         setAnsweredQuestionByKey((prev) => ({
           ...prev,
           [pending.key]: localSettled,
@@ -5713,9 +5713,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (submittingQuestionId) return;
       setSubmittingQuestionId(qId);
       setActionError(null);
+      setLiveDelta(null);
       try {
         await bridge.agent.questionAnswer(qId, [], true);
-        setLiveDelta(null);
         setAnsweredQuestionByKey((prev) => ({
           ...prev,
           [pending.key]: localDismissed,

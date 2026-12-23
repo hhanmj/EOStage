@@ -44,10 +44,10 @@ export function bboxesMatchClosely(
   }
   const ib = { w: bestW, e: bestW + ibRaw.span, span: ibRaw.span };
 
-  const spanLon = Math.max(ia.span, ib.span);
-  const spanLat = Math.max(a.north - a.south, b.north - b.south);
-  const tolLon = Math.max(0.02, spanLon * 0.05);
-  const tolLat = Math.max(0.02, spanLat * 0.05);
+  const minSpanLon = Math.min(ia.span, ib.span);
+  const minSpanLat = Math.min(a.north - a.south, b.north - b.south);
+  const tolLon = Math.min(0.02, minSpanLon * 0.05);
+  const tolLat = Math.min(0.02, minSpanLat * 0.05);
   if (
     Math.abs(ia.w - ib.w) <= tolLon &&
     Math.abs(ia.e - ib.e) <= tolLon &&
