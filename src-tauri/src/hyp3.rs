@@ -4308,6 +4308,7 @@ import hashlib
 from importlib import metadata
 import json
 import math
+import os
 import re
 import shutil
 from pathlib import Path
@@ -4334,18 +4335,22 @@ def is_ignored_name(path: Path) -> bool:
 
 
 def remove_appledouble_sidecars(root: Path) -> int:
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return 0
     removed = 0
-    for path in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if not path.name.startswith("._"):
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        if Path(dirpath).is_symlink():
             continue
-        try:
-            if path.is_symlink() or path.is_file():
-                path.unlink()
-                removed += 1
-        except OSError:
-            pass
+        for fname in filenames:
+            if not fname.startswith("._"):
+                continue
+            path = Path(dirpath) / fname
+            try:
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                pass
     return removed
 
 
@@ -4666,7 +4671,6 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    remove_appledouble_sidecars(args.input_dir)
     remove_appledouble_sidecars(args.aligned_dir)
     preflight_check(args.tropo_method, args.input_dir)
     pair_dirs = sorted(
@@ -4743,7 +4747,6 @@ def main() -> None:
                     if dates and valid.size > 0:
                         coh_rows.append(f"{dates[0]}  {dates[1]}  {float(np.mean(valid)):.4f}")
 
-    remove_appledouble_sidecars(args.input_dir)
     remove_appledouble_sidecars(args.aligned_dir)
     write_alignment_signature(signature_path, alignment_signature)
     args.coh_out.write_text("\n".join(coh_rows) + "\n", encoding="utf-8")
@@ -6964,7 +6967,14 @@ else:
             prep.contains("if not is_ignored_name(p)"),
             "corr lookup must ignore AppleDouble sidecars"
         );
-        assert!(prep.contains("remove_appledouble_sidecars(args.input_dir)"));
+        assert!(prep.contains("import os"));
+        assert!(prep.contains("if root.is_symlink() or not root.is_dir():"));
+        assert!(prep.contains("os.walk(root, followlinks=False)"));
+        assert!(prep.contains("if Path(dirpath).is_symlink():"));
+        assert!(
+            !prep.contains("remove_appledouble_sidecars(args.input_dir)"),
+            "prep script must never delete files inside external user --input-dir"
+        );
         assert!(prep.contains("remove_appledouble_sidecars(args.aligned_dir)"));
 
         let dir = TempDirGuard::new("mintpy-prep-appledouble");
@@ -7002,19 +7012,56 @@ assert not module.is_ignored_name(Path("S1AA_unw_phase.tif"))
 
 with tempfile.TemporaryDirectory() as temp_dir:
     root = Path(temp_dir)
-    import_dir = root / "interferograms" / "pairA"
+    external_dir = root / "external_target"
+    external_dir.mkdir(parents=True)
+    external_sidecar = external_dir / "._user_doc.pdf"
+    external_sidecar.write_text("keep")
+    link_dir = root / "symlink_dir"
+    link_dir.symlink_to(external_dir)
+    assert module.remove_appledouble_sidecars(link_dir) == 0
+    assert external_sidecar.is_file(), "top-level symlink target must remain untouched"
+
     aligned_dir = root / "aligned" / "pairA"
-    import_dir.mkdir(parents=True)
     aligned_dir.mkdir(parents=True)
-    (import_dir / "S1AA_unw_phase.tif").write_text("real")
-    (import_dir / "._S1AA_unw_phase.tif").write_text("appledouble")
+    (aligned_dir / "S1AA_unw_phase_clip.tif").write_text("real")
     (aligned_dir / "._S1AA_unw_phase_clip.tif").write_text("appledouble")
-    (root / ".alignment_signature.json").write_text("{}")
-    removed = module.remove_appledouble_sidecars(root)
-    assert removed == 2, removed
-    assert (import_dir / "S1AA_unw_phase.tif").is_file()
-    assert (root / ".alignment_signature.json").is_file()
-    assert not [p for p in root.rglob("*") if p.name.startswith("._")]
+    (aligned_dir / "ext_link").symlink_to(external_dir)
+    (root / "aligned" / ".alignment_signature.json").write_text("{}")
+    removed = module.remove_appledouble_sidecars(root / "aligned")
+    assert removed == 1, removed
+    assert (aligned_dir / "S1AA_unw_phase_clip.tif").is_file()
+    assert (root / "aligned" / ".alignment_signature.json").is_file()
+    assert external_sidecar.is_file(), "nested symlink target must remain untouched"
+    assert not [p for p in (root / "aligned").rglob("*") if p.name.startswith("._")]
+
+    # Verify main() never mutates an external --input-dir while cleaning --aligned-dir.
+    ext_input = root / "user_input"
+    pair_in = ext_input / "pairA"
+    pair_in.mkdir(parents=True)
+    input_sidecar = pair_in / "._S1AA_corr.tif"
+    input_sidecar.write_text("keep")
+    (pair_in / "S1AA_corr.tif").write_text("real")
+    (aligned_dir / "._stale_clip.tif").write_text("stale")
+    module.preflight_check = lambda _method, _input_dir: None
+    module.compute_common_bounds = lambda _corrs, _srs: ((0.0, 0.0, 1.0, 1.0), "EPSG:4326", 1.0, 1.0)
+    module.file_sha256 = lambda _p: "deadbeef"
+    module.aligned_tif_matches = lambda *_args: True
+    module.gdal.Open = lambda *_args, **_kwargs: None
+    module.gdal.Warp = lambda *_args, **_kwargs: None
+    old_argv = sys.argv
+    try:
+        sys.argv = [
+            "prepare_hyp3_for_mintpy.py",
+            "--input-dir", str(ext_input),
+            "--aligned-dir", str(root / "aligned"),
+            "--coh-out", str(root / "coh.txt"),
+            "--tropo-method", "no",
+        ]
+        module.main()
+    finally:
+        sys.argv = old_argv
+    assert input_sidecar.is_file(), "external --input-dir sidecar must remain untouched"
+    assert not (aligned_dir / "._stale_clip.tif").exists()
 "#,
         )
         .unwrap();

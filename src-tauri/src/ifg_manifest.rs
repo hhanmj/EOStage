@@ -3076,13 +3076,6 @@ fn unpack_zip_into_pair_dir(
     total_unpacked_bytes: &mut u64,
 ) -> Result<(), ShellError> {
     for idx in 0..archive.len() {
-        *total_entries += 1;
-        if *total_entries > MAX_TOTAL_WORKSPACE_ENTRIES {
-            return Err(shell_err(
-                "HYP3_ZIP_TOO_MANY_ENTRIES",
-                "工作区总解包文件数超出安全上限",
-            ));
-        }
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("读取 ZIP 条目失败: {e}")))?;
@@ -3092,24 +3085,43 @@ fn unpack_zip_into_pair_dir(
                 "拒绝解包受密码保护的 ZIP 文件",
             ));
         }
-        if entry.is_dir() {
-            let entry_name = entry
-                .name()
-                .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("读取 ZIP 条目名失败: {e}")))?;
-            safe_enclosed_zip_relpath(entry_name.as_ref())?;
-            continue;
-        }
+        let entry_name = entry
+            .name()
+            .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("读取 ZIP 条目名失败: {e}")))?;
+        let rel = safe_enclosed_zip_relpath(entry_name.as_ref())?;
         if is_zip_entry_symlink(&entry) {
             return Err(shell_err(
                 "HYP3_SYMLINK_BLOCKED",
                 "检测到压缩包包含符号链接条目，已拒绝解包",
             ));
         }
-        let entry_name = entry
-            .name()
-            .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("读取 ZIP 条目名失败: {e}")))?;
-        let rel = safe_enclosed_zip_relpath(entry_name.as_ref())?;
+        if entry.is_dir() {
+            continue;
+        }
         let stripped = strip_single_root_component(&rel);
+        let hidden_entry = rel
+            .components()
+            .chain(stripped.components())
+            .any(|component| {
+                component
+                    .as_os_str()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with('.') || name == "__MACOSX")
+            });
+        if hidden_entry {
+            // Never unpack hidden files, macOS AppleDouble `._*` sidecars, or
+            // `__MACOSX/` entries into interferograms/ (they match MintPy globs).
+            continue;
+        }
+        *total_entries = total_entries
+            .checked_add(1)
+            .ok_or_else(|| shell_err("HYP3_ZIP_TOO_MANY_ENTRIES", "工作区文件计数溢出"))?;
+        if *total_entries > MAX_TOTAL_WORKSPACE_ENTRIES {
+            return Err(shell_err(
+                "HYP3_ZIP_TOO_MANY_ENTRIES",
+                "工作区总解包文件数超出安全上限",
+            ));
+        }
         let out_path = canon_pair_dir.join(&stripped);
         if let Ok(meta) = fs::symlink_metadata(&out_path) {
             if meta.file_type().is_symlink() {
@@ -4005,5 +4017,57 @@ mod tests {
             listed.stacks[0].product_family,
             Some(IfgProductFamily::DisplacementProduct)
         );
+    }
+
+    #[test]
+    fn unpack_zip_into_pair_dir_skips_dot_appledouble_and_macosx_entries() {
+        let dir = TempDirGuard::new("unpack_skip_appledouble");
+        let zip_path = dir.path().join("pair.zip");
+        let pair_dir = dir.path().join("pair_out");
+        fs::create_dir_all(&pair_dir).unwrap();
+        let canon_pair_dir = fs::canonicalize(&pair_dir).unwrap();
+
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip_writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip_writer
+                .start_file("pair/S1_unw_phase.tif", opts)
+                .unwrap();
+            zip_writer.write_all(b"real-unw").unwrap();
+            zip_writer.start_file("._foo_unw_phase.tif", opts).unwrap();
+            zip_writer.write_all(b"appledouble-root").unwrap();
+            zip_writer
+                .start_file("pair/._nested_corr.tif", opts)
+                .unwrap();
+            zip_writer.write_all(b"appledouble-nested").unwrap();
+            zip_writer.start_file(".hidden/secret.tif", opts).unwrap();
+            zip_writer.write_all(b"hidden-dir").unwrap();
+            zip_writer.start_file("__MACOSX/._bar.tif", opts).unwrap();
+            zip_writer.write_all(b"macosx-appledouble").unwrap();
+            zip_writer.start_file("__MACOSX/bar.tif", opts).unwrap();
+            zip_writer.write_all(b"macosx-meta").unwrap();
+            zip_writer.finish().unwrap();
+        }
+
+        let file = File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut total_entries = 0usize;
+        let mut total_unpacked_bytes = 0u64;
+        unpack_zip_into_pair_dir(
+            &mut archive,
+            &canon_pair_dir,
+            &mut total_entries,
+            &mut total_unpacked_bytes,
+        )
+        .unwrap();
+
+        assert_eq!(total_entries, 1);
+        assert_eq!(total_unpacked_bytes, b"real-unw".len() as u64);
+        assert!(canon_pair_dir.join("S1_unw_phase.tif").is_file());
+        assert!(!canon_pair_dir.join("._foo_unw_phase.tif").exists());
+        assert!(!canon_pair_dir.join("._nested_corr.tif").exists());
+        assert!(!canon_pair_dir.join(".hidden").exists());
+        assert!(!canon_pair_dir.join("__MACOSX").exists());
     }
 }

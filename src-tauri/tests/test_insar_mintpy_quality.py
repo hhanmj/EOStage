@@ -771,5 +771,78 @@ class NotoRealProductRegressionTests(unittest.TestCase):
         self.assertEqual(persisted, result["mode_quality"])
 
 
+class AppleDoubleSafetyTests(unittest.TestCase):
+    def test_remove_appledouble_blocks_top_level_and_nested_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            external = root / "external"
+            external.mkdir()
+            external_sidecar = external / "._user_file.pdf"
+            external_sidecar.write_text("keep", encoding="utf-8")
+
+            top_link = root / "top_link"
+            top_link.symlink_to(external)
+            self.assertEqual(WORKER.remove_appledouble_sidecars(top_link), 0)
+            self.assertTrue(external_sidecar.is_file())
+
+            managed = root / "aligned"
+            managed.mkdir()
+            (managed / "._pair_clip.tif").write_text("drop", encoding="utf-8")
+            (managed / ".alignment_signature.json").write_text("{}", encoding="utf-8")
+            (managed / "linked_sub").symlink_to(external)
+            self.assertEqual(WORKER.remove_appledouble_sidecars(managed), 1)
+            self.assertFalse((managed / "._pair_clip.tif").exists())
+            self.assertTrue((managed / ".alignment_signature.json").is_file())
+            self.assertTrue(external_sidecar.is_file())
+
+    def test_mode_run_stage_cleans_only_managed_subdirs_and_preserves_sibling_user_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace_root = Path(temp_dir) / "workspace"
+            mintpy_dir = workspace_root / "mintpy"
+            mintpy_dir.mkdir(parents=True)
+            cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+            cfg_path.write_text("mintpy.troposphericDelay.method = no\n", encoding="utf-8")
+
+            external = Path(temp_dir) / "external_data"
+            external.mkdir()
+            ext_sidecar = external / "._important.docx"
+            ext_sidecar.write_text("keep", encoding="utf-8")
+
+            sibling_user = workspace_root / "user_docs"
+            sibling_user.mkdir()
+            sibling_sidecar = sibling_user / "._finder_tags.pdf"
+            sibling_sidecar.write_text("keep", encoding="utf-8")
+
+            for name in ("interferograms", "aligned", "GACOS"):
+                d = workspace_root / name
+                d.mkdir()
+                (d / "._sidecar.tif").write_text("drop", encoding="utf-8")
+            (workspace_root / "._root_sidecar.txt").write_text("keep", encoding="utf-8")
+            (mintpy_dir / "._mintpy_sidecar.h5").write_text("drop", encoding="utf-8")
+            (workspace_root / "aligned" / "ext_link").symlink_to(external)
+
+            fake_cli = types.ModuleType("mintpy.cli")
+            fake_cli.smallbaselineApp = types.SimpleNamespace(main=lambda _args: None)
+            fake_mintpy = types.ModuleType("mintpy")
+            fake_mintpy.cli = fake_cli
+            previous_cwd = Path.cwd()
+            try:
+                with mock.patch.dict(sys.modules, {"mintpy": fake_mintpy, "mintpy.cli": fake_cli}):
+                    WORKER.mode_run_stage({
+                        "mintpy_dir": str(mintpy_dir),
+                        "cfg_path": str(cfg_path),
+                        "step": "load_data",
+                    })
+            finally:
+                os.chdir(previous_cwd)
+
+            for name in ("interferograms", "aligned", "GACOS"):
+                self.assertFalse((workspace_root / name / "._sidecar.tif").exists(), name)
+            self.assertFalse((mintpy_dir / "._mintpy_sidecar.h5").exists())
+            self.assertTrue(sibling_sidecar.is_file())
+            self.assertTrue((workspace_root / "._root_sidecar.txt").is_file())
+            self.assertTrue(ext_sidecar.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

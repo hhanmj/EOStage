@@ -45,10 +45,12 @@ def remove_appledouble_sidecars(root: Path) -> int:
     supported file format". Only files named `._*` are removed (never regular
     dotfiles like `.eostage` or `.alignment_signature.json`).
     """
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return 0
     removed = 0
     for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        if Path(dirpath).is_symlink():
+            continue
         for fname in filenames:
             if not fname.startswith("._"):
                 continue
@@ -531,13 +533,16 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
     mintpy_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(mintpy_dir)
 
-    # Defensive ExFAT cleanup: drop AppleDouble `._*` sidecars from the
-    # workspace (interferograms/, aligned/, mintpy/) before any MintPy glob.
-    # Only walk the parent when this really is a `<workspace>/mintpy` layout.
+    # Defensive ExFAT cleanup: drop AppleDouble `._*` sidecars only from
+    # host-managed MintPy subdirectories before any MintPy glob. Never walk
+    # the entire workspace_root (it may contain unrelated user directories).
     if mintpy_dir.name == "mintpy":
         workspace_root = mintpy_dir.parent
-        if workspace_root != mintpy_dir:
-            remove_appledouble_sidecars(workspace_root)
+        if workspace_root != mintpy_dir and not workspace_root.is_symlink():
+            for subdir_name in ("interferograms", "aligned", "GACOS"):
+                managed_dir = workspace_root / subdir_name
+                if not managed_dir.is_symlink() and managed_dir.is_dir():
+                    remove_appledouble_sidecars(managed_dir)
     remove_appledouble_sidecars(mintpy_dir)
 
     from mintpy.cli import smallbaselineApp

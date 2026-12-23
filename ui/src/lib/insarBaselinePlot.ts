@@ -2101,7 +2101,12 @@ export function generateMintpyPrepBundle(
 ): { cfgText: string; prepScriptText: string } {
   const safeBatch = batchName.replace(/[^a-zA-Z0-9._-]+/g, "_") || "hyp3_stack";
   const baseDir = options.outputDir?.trim() || "./hyp3_downloads";
-  const clipGlob = options.batchRootGlob || `./aligned_${safeBatch}/*/*`;
+  const customClipGlob = options.batchRootGlob?.trim();
+  const clipPrefix = customClipGlob
+    ? customClipGlob.endsWith("*")
+      ? customClipGlob
+      : `${customClipGlob}[!.]*`
+    : `./aligned_${safeBatch}/[!.]*/[!.]*`;
   const hasConncomp = options.hasConncomp ?? true;
   const hasLvPhi = options.hasLvPhi ?? false;
   const tropoMethod = options.tropoMethod ?? (options.useGacos ? "gacos" : "pyaps");
@@ -2127,13 +2132,13 @@ mintpy.load.processor         = hyp3
 mintpy.load.updateMode        = yes
 mintpy.load.compression       = default
 
-mintpy.load.unwFile           = ${clipGlob}*_unw_phase_clip.tif
-mintpy.load.corFile           = ${clipGlob}*_corr_clip.tif
-mintpy.load.connCompFile      = ${hasConncomp ? `${clipGlob}*_conncomp_clip.tif` : "None"}
-mintpy.load.demFile           = ${clipGlob}*_dem_clip.tif
-mintpy.load.incAngleFile      = ${clipGlob}*_lv_theta_clip.tif
-mintpy.load.azAngleFile       = ${hasLvPhi ? `${clipGlob}*_lv_phi_clip.tif` : "None"}
-mintpy.load.waterMaskFile     = ${clipGlob}*_water_mask_clip.tif
+mintpy.load.unwFile           = ${clipPrefix}_unw_phase_clip.tif
+mintpy.load.corFile           = ${clipPrefix}_corr_clip.tif
+mintpy.load.connCompFile      = ${hasConncomp ? `${clipPrefix}_conncomp_clip.tif` : "None"}
+mintpy.load.demFile           = ${clipPrefix}_dem_clip.tif
+mintpy.load.incAngleFile      = ${clipPrefix}_lv_theta_clip.tif
+mintpy.load.azAngleFile       = ${hasLvPhi ? `${clipPrefix}_lv_phi_clip.tif` : "None"}
+mintpy.load.waterMaskFile     = ${clipPrefix}_water_mask_clip.tif
 
 ########## 2. Network & Reference ##########
 mintpy.network.coherenceBased = no
@@ -2142,6 +2147,7 @@ mintpy.networkInversion.weightFunc = var
 mintpy.networkInversion.minNormVelocity = yes
 
 ########## 3. Unwrapping Error & Troposphere ##########
+mintpy.solidEarthTides        = no
 mintpy.unwrapError.method     = ${unwrapMethod === "bridging_phase_closure" ? "bridging+phase_closure" : unwrapMethod}
 ${unwrapMethod === "bridging" || unwrapMethod === "bridging_phase_closure" ? "mintpy.unwrapError.connCompMinArea = 100\nmintpy.unwrapError.bridgePtsRadius = 5\n" : ""}${tropoLines}
 mintpy.topographicResidual    = yes
@@ -2158,6 +2164,7 @@ Dependencies: osgeo.gdal (or rasterio) + numpy
 from __future__ import annotations
 
 import argparse
+import os
 import zipfile
 from pathlib import Path
 from osgeo import gdal
@@ -2181,18 +2188,22 @@ def is_ignored_name(path: Path) -> bool:
 
 
 def remove_appledouble_sidecars(root: Path) -> int:
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return 0
     removed = 0
-    for path in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if not path.name.startswith("._"):
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        if Path(dirpath).is_symlink():
             continue
-        try:
-            if path.is_symlink() or path.is_file():
-                path.unlink()
-                removed += 1
-        except OSError:
-            pass
+        for fname in filenames:
+            if not fname.startswith("._"):
+                continue
+            path = Path(dirpath) / fname
+            try:
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                pass
     return removed
 
 
@@ -2244,7 +2255,6 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, default=Path("./aligned_${safeBatch}"))
     args = parser.parse_args()
 
-    remove_appledouble_sidecars(args.input_dir)
     remove_appledouble_sidecars(args.work_dir)
     extracted_dirs = [
         d for d in extract_zips(args.input_dir, args.work_dir / "_unzipped") if not is_ignored_name(d)
@@ -2280,7 +2290,6 @@ def main() -> None:
                 resampleAlg=resample,
                 creationOptions=["COMPRESS=DEFLATE", "TILED=YES"],
             )
-    remove_appledouble_sidecars(args.input_dir)
     remove_appledouble_sidecars(args.work_dir)
     print(f"Aligned products ready under {args.work_dir}. Next: smallbaselineApp.py smallbaselineApp.cfg")
 

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { SceneRow } from "./bridge.ts";
@@ -182,10 +183,101 @@ test("groupMintpyReadyBatches & generateMintpyPrepBundle group ready products an
   const gacosBundle = generateMintpyPrepBundle("eostage-live-20261122", { useGacos: true });
   assert.ok(gacosBundle.cfgText.includes("mintpy.load.processor         = hyp3"));
   assert.ok(gacosBundle.cfgText.includes("mintpy.troposphericDelay.method = gacos"));
+  assert.ok(gacosBundle.cfgText.includes("mintpy.solidEarthTides        = no"));
+  assert.ok(
+    gacosBundle.cfgText.includes(
+      "mintpy.load.unwFile           = ./aligned_eostage-live-20261122/[!.]*/[!.]*_unw_phase_clip.tif"
+    )
+  );
+  assert.ok(
+    gacosBundle.cfgText.includes(
+      "mintpy.load.corFile           = ./aligned_eostage-live-20261122/[!.]*/[!.]*_corr_clip.tif"
+    )
+  );
+  assert.ok(
+    gacosBundle.cfgText.includes(
+      "mintpy.load.connCompFile      = ./aligned_eostage-live-20261122/[!.]*/[!.]*_conncomp_clip.tif"
+    )
+  );
+  assert.ok(!gacosBundle.cfgText.includes("/*/*"));
+  assert.ok(!gacosBundle.cfgText.includes("**_"));
+  assert.ok(gacosBundle.prepScriptText.includes("import os"));
+  assert.ok(gacosBundle.prepScriptText.includes("if root.is_symlink() or not root.is_dir():"));
+  assert.ok(gacosBundle.prepScriptText.includes("os.walk(root, followlinks=False)"));
+  assert.ok(gacosBundle.prepScriptText.includes("if Path(dirpath).is_symlink():"));
+  assert.ok(!gacosBundle.prepScriptText.includes("remove_appledouble_sidecars(args.input_dir)"));
+  assert.ok(gacosBundle.prepScriptText.includes("remove_appledouble_sidecars(args.work_dir)"));
   assert.ok(gacosBundle.prepScriptText.includes("gdal.Warp"));
 
   const pyapsBundle = generateMintpyPrepBundle("eostage-live-20261122", { useGacos: false });
   assert.ok(pyapsBundle.cfgText.includes("mintpy.troposphericDelay.method = pyaps"));
+  assert.ok(pyapsBundle.cfgText.includes("mintpy.solidEarthTides        = no"));
+  assert.ok(
+    pyapsBundle.cfgText.includes(
+      "mintpy.load.demFile           = ./aligned_eostage-live-20261122/[!.]*/[!.]*_dem_clip.tif"
+    )
+  );
+
+  // Runtime check: generated prep script blocks top-level symlinks and leaves external --input-dir untouched.
+  const pyCheck = `
+import importlib.util, sys, tempfile, types
+from pathlib import Path
+
+osgeo = types.ModuleType("osgeo")
+gdal = types.ModuleType("osgeo.gdal")
+gdal.GA_ReadOnly = 0
+gdal.UseExceptions = lambda: None
+osgeo.gdal = gdal
+sys.modules["osgeo"] = osgeo
+sys.modules["osgeo.gdal"] = gdal
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    script = root / "prepare_hyp3_for_mintpy.py"
+    script.write_text(sys.stdin.read(), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("ui_mintpy_prep", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ext = root / "ext_target"
+    ext.mkdir()
+    ext_sidecar = ext / "._keep.pdf"
+    ext_sidecar.write_text("keep")
+    sym = root / "sym_root"
+    sym.symlink_to(ext)
+    assert mod.remove_appledouble_sidecars(sym) == 0
+    assert ext_sidecar.is_file()
+
+    work = root / "work"
+    work.mkdir()
+    (work / "._stale.tif").write_text("drop")
+    (work / "nested_sym").symlink_to(ext)
+    assert mod.remove_appledouble_sidecars(work) == 1
+    assert ext_sidecar.is_file()
+    assert not (work / "._stale.tif").exists()
+
+    ext_in = root / "ext_input"
+    ext_in.mkdir()
+    in_sidecar = ext_in / "._user_input.zip"
+    in_sidecar.write_text("keep")
+    (work / "._stale2.tif").write_text("drop")
+    (work / "dummy_corr.tif").write_text("real")
+    mod.extract_zips = lambda _inp, _unzip: [work]
+    mod.compute_common_bounds = lambda _corrs: ((0.0, 0.0, 1.0, 1.0), "EPSG:4326", 1.0, 1.0)
+    mod.gdal.Warp = lambda *_args, **_kwargs: None
+    old_argv = sys.argv
+    try:
+        sys.argv = ["prepare_hyp3_for_mintpy.py", "--input-dir", str(ext_in), "--work-dir", str(work)]
+        mod.main()
+    finally:
+        sys.argv = old_argv
+    assert in_sidecar.is_file()
+    assert not (work / "._stale2.tif").exists()
+`;
+  execFileSync("python3", ["-c", pyCheck], {
+    input: gacosBundle.prepScriptText,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
 });
 
 test("groupCandidatesIntoTrackStacks & buildTrackDateNetworkInputs separate tracks and draw straight physical Bperp lines", () => {
