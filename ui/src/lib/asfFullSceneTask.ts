@@ -121,12 +121,32 @@ function footprintSpanDegrees(
   return geojsonSpanDegrees(scene.footprint_geojson);
 }
 
+function isSwotPassVectorProduct(
+  scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata"> | null | undefined,
+): boolean {
+  if (!isSwotSceneRow(scene)) return false;
+  const metadata = (scene!.native_metadata ?? {}) as Record<string, unknown>;
+  const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  const subproduct = text(metadata.subproduct).toLowerCase();
+  const fileName = text(scene!.file_name) || text(metadata.file_name) || text(scene!.scene_id);
+  return (
+    metadata.is_continental_pass === true ||
+    subproduct === "lakesp" ||
+    subproduct === "riversp" ||
+    /^SWOT_L2_HR_(?:LakeSP|RiverSP)_/i.test(fileName)
+  );
+}
+
 /**
  * SWOT LakeSP / RiverSP granules are continent-pass products whose PO.DAAC CMR
  * metadata ships only a coarse axis-aligned BoundingRectangle spanning 40–60°+
  * latitude (no narrow swath GPolygons). Rendering hundreds of those rectangles
  * simultaneously floods the map with unreadable cyan stripes. Compact SWOT
  * Raster tiles (~1.3° × 1.3° rotated GPolygons) always remain visible.
+ *
+ * Also returns true for rare Raster granules where PO.DAAC CMR ships 0
+ * GPolygons and a bogus whole-world [-180,-90,180,90] BoundingRectangle so the
+ * map does not paint a planet-covering box.
  */
 export function isContinentalPassSwotFootprint(
   scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata" | "footprint_bbox" | "footprint_geojson"> | null | undefined,
@@ -134,13 +154,7 @@ export function isContinentalPassSwotFootprint(
   if (!isSwotSceneRow(scene)) return false;
   const metadata = (scene!.native_metadata ?? {}) as Record<string, unknown>;
   const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
-  const subproduct = text(metadata.subproduct).toLowerCase();
-  const fileName = text(scene!.file_name) || text(metadata.file_name) || text(scene!.scene_id);
-  const isPassVectorProduct =
-    metadata.is_continental_pass === true ||
-    subproduct === "lakesp" ||
-    subproduct === "riversp" ||
-    /^SWOT_L2_HR_(?:LakeSP|RiverSP)_/i.test(fileName);
+  const isPassVectorProduct = isSwotPassVectorProduct(scene);
   const geomSource = text(metadata.geometry_source).toLowerCase();
   const span = footprintSpanDegrees(scene!);
   if (!span) return isPassVectorProduct;
@@ -148,6 +162,24 @@ export function isContinentalPassSwotFootprint(
     return isPassVectorProduct || geomSource !== "gpolygon";
   }
   return false;
+}
+
+/**
+ * Count actual LakeSP / RiverSP continental-pass footprints hidden by default
+ * in the current result set. Excludes Raster tiles even if CMR shipped a bogus
+ * whole-world fallback BoundingRectangle, so the continental-pass hint banner
+ * never contradicts visible compact Raster tiles.
+ */
+export function countHiddenContinentalPassSwotFootprints(
+  scenes: ReadonlyArray<Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata" | "footprint_bbox" | "footprint_geojson">>,
+): number {
+  let count = 0;
+  for (const scene of scenes) {
+    if (isSwotPassVectorProduct(scene) && isContinentalPassSwotFootprint(scene)) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 export function asfFullSceneTaskItemFromScene(

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   asfFullSceneTaskItemFromScene,
+  countHiddenContinentalPassSwotFootprints,
   isContinentalPassSwotFootprint,
   SWOT_L2_HYDROLOGY_RESOURCE_ID,
 } from "./asfFullSceneTask.ts";
@@ -286,6 +287,36 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
     assert.equal(isContinentalPassSwotFootprint(lakespContinental[0]), true);
     assert.equal(isContinentalPassSwotFootprint(lakespContinental[1]), true);
     assert.equal(isContinentalPassSwotFootprint(lakespContinental[2]), false);
+
+    // Hint banner counts only real LakeSP/RiverSP continental-pass products:
+    // shown for LakeSP/RiverSP and mixed results, hidden for Raster-only results
+    // even when PO.DAAC CMR emits a bogus [-180,-90,180,90] fallback bbox.
+    const bogusGlobalRaster = {
+      dataset: SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      scene_id: "SWOT_L2_HR_Raster_100m_UTM60W_N_x_x_x_060_416_015F_20261218T014839_20261218T014900_PID2_01",
+      file_name: "SWOT_L2_HR_Raster_100m_UTM60W_N_x_x_x_060_416_015F_20261218T014839_20261218T014900_PID2_01.nc",
+      native_metadata: {
+        subproduct: "Raster",
+        geometry_source: "bounding_rectangle",
+        is_continental_pass: false,
+      },
+      footprint_bbox: { west: -180, south: -90, east: 180, north: 90, crs: "EPSG:4326" },
+      footprint_geojson: null,
+    } as any;
+    assert.equal(isContinentalPassSwotFootprint(bogusGlobalRaster), true);
+    assert.equal(countHiddenContinentalPassSwotFootprints([lakespContinental[2]!]), 0);
+    assert.equal(
+      countHiddenContinentalPassSwotFootprints([lakespContinental[2]!, bogusGlobalRaster]),
+      0,
+    );
+    assert.equal(
+      countHiddenContinentalPassSwotFootprints([lakespContinental[0]!, lakespContinental[1]!]),
+      2,
+    );
+    assert.equal(
+      countHiddenContinentalPassSwotFootprints([lakespContinental[0]!, lakespContinental[2]!]),
+      1,
+    );
   });
 
   it("extracts SWOT summary without card_summary and handles object/antimeridian footprint_bbox", () => {

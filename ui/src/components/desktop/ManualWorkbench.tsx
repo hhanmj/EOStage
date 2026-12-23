@@ -28,7 +28,7 @@ import {
   MessageSquarePlus,
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
-import { isContinentalPassSwotFootprint } from "@/lib/asfFullSceneTask";
+import { countHiddenContinentalPassSwotFootprints } from "@/lib/asfFullSceneTask";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StableButtonLabel } from "@/components/ui/button";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
@@ -2421,7 +2421,7 @@ export function ManualWorkbench({
         )}
 
         {/* 大陆级 SWOT Pass 范围默认隐藏提示条 */}
-        {scenes.some((s) => isContinentalPassSwotFootprint(s)) && (
+        {countHiddenContinentalPassSwotFootprints(scenes) > 0 && (
           <div
             data-testid="swot-continental-pass-hint"
             role="note"
