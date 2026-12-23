@@ -207,6 +207,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     unselectGroup: "選択を解除",
     frameGroupCount: "{count} シーン",
     trackGroupCount: "{count} シーン",
+    mgrsTileGroup: "MGRS タイル {tile}",
+    wrsPathRowGroup: "WRS-2 パス/ロウ {path} / {row}",
     unconfirmedStack: "未確認の同フレーム",
     unconfirmedTrack: "未確認の同軌道",
     hideGroupOnMap: "このグループのフットプリントを地図で非表示",

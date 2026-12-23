@@ -860,13 +860,15 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
       assert.ok((multiBar.textContent || "").includes("12"));
       assert.ok((multiBar.textContent || "").includes("24"));
 
-      // 点击单个数据源胶囊筛选与统一「同幅归组」按钮（可折叠 + 整组全选）
+      // 点击单个数据源胶囊筛选与统一三态分组坞（平铺 / 同幅 / 同轨）
       fireEvent.click(view.getByTestId("agent-batch-pill-b-s1"));
       assert.strictEqual(activeFilter, "b-s1");
-      const stackToggleBtn = view.getByTestId("btn-agent-dock-stack-toggle");
-      fireEvent.click(stackToggleBtn);
-      assert.strictEqual(stackToggleBtn.getAttribute("aria-pressed"), "true");
-      assert.ok((stackToggleBtn.textContent || "").includes("同幅归组"));
+      assert.ok(view.getByTestId("result-grouping-dock"));
+      const frameBtn = view.getByTestId("grouping-mode-frame");
+      fireEvent.click(frameBtn);
+      assert.strictEqual(frameBtn.getAttribute("aria-pressed"), "true");
+      assert.strictEqual((frameBtn.textContent || "").trim(), "同幅");
+      assert.ok(view.getByTestId("grouping-mode-track"));
 
       // 同步至手动检索台图标按钮
       const openWbBtn = view.getByTestId("btn-open-in-map-workbench");
