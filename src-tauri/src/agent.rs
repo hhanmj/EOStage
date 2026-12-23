@@ -732,7 +732,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "properties": {
                         "asset_id": { "type": "string", "description": "GEE 数据集 ID，如 COPERNICUS/S2_SR_HARMONIZED" },
                         "operation": { "type": "string", "enum": ["composite", "index", "zonal_stats", "change_detect", "time_series"], "description": "计算类型" },
-                        "index_name": { "type": "string", "enum": ["NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI", "SAR_DIFF"], "description": "内置物理定标指数名称（index / change_detect / time_series / zonal_stats 可用）" },
+                        "index_name": { "type": "string", "enum": ["NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI", "SAR_DIFF", "LST_C", "dNBR", "RdNBR", "FVC", "S1_FLOOD"], "description": "内置物理定标指数名称（LST_C 仅 Landsat C2 L2 / MODIS MOD11A1 / MYD11A1；dNBR / RdNBR / S1_FLOOD 仅用于 change_detect 前后两期对比；FVC 支持光学与 MODIS MOD13Q1）" },
+                        "cloud_mask_mode": { "type": "string", "enum": ["auto", "cs_plus", "scl", "qa_pixel", "none"], "description": "像元级去云模式：auto（默认，按传感器自动选 Cloud Score+ / QA_PIXEL / 早期景 SCL 回退）、cs_plus、scl、qa_pixel 或 none" },
+                        "sar_linear_power": { "type": "boolean", "description": "Sentinel-1 GRD 时间合成时是否先将 dB 转为线性功率（10^(dB/10)）再合成并转回 dB，默认 true" },
                         "reducer": { "type": "string", "enum": ["median", "mean", "min", "max", "mosaic"], "description": "时间合成方式，默认 median" },
                         "bbox": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "[west, south, east, north]；若已有 AOI 可省略" },
                         "start_date": { "type": "string", "description": "起始日期 YYYY-MM-DD（单期计算起点；若未提供 before_start_date，则亦作为 change_detect 前一期起点）" },
@@ -8750,6 +8752,28 @@ data: [DONE]
         assert!(analyze_props.get("after_start_date").is_some());
         assert!(analyze_props.get("after_end_date").is_some());
         assert!(analyze_props.get("step_days").is_some());
+        assert!(analyze_props.get("cloud_mask_mode").is_some());
+        assert!(analyze_props.get("sar_linear_power").is_some());
+        let mask_enum = analyze_props["cloud_mask_mode"]["enum"]
+            .as_array()
+            .expect("cloud_mask_mode enum present");
+        assert!(mask_enum.iter().any(|v| v == "auto"));
+        assert!(mask_enum.iter().any(|v| v == "cs_plus"));
+        assert!(mask_enum.iter().any(|v| v == "scl"));
+        assert!(mask_enum.iter().any(|v| v == "qa_pixel"));
+        assert!(mask_enum.iter().any(|v| v == "none"));
+        let idx_enum = analyze_props["index_name"]["enum"]
+            .as_array()
+            .expect("index_name enum present");
+        for expected_idx in [
+            "NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI", "SAR_DIFF", "LST_C", "dNBR",
+            "RdNBR", "FVC", "S1_FLOOD",
+        ] {
+            assert!(
+                idx_enum.iter().any(|v| v == expected_idx),
+                "missing index_name enum value {expected_idx}"
+            );
+        }
 
         let script_tool = tools
             .iter()
