@@ -3320,7 +3320,7 @@ fn push_unique_netrc_path(out: &mut Vec<PathBuf>, candidate: PathBuf, is_windows
     }
 }
 
-fn netrc_paths_from_env(
+pub fn netrc_paths_from_env(
     is_windows: bool,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Vec<PathBuf> {
@@ -3363,7 +3363,7 @@ fn netrc_paths_from_env(
     out
 }
 
-fn default_netrc_paths() -> Vec<PathBuf> {
+pub fn default_netrc_paths() -> Vec<PathBuf> {
     if is_isolated_empty_keychain_mode() {
         return Vec::new();
     }

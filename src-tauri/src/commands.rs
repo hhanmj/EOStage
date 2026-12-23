@@ -1943,7 +1943,7 @@ pub struct DesktopEarthdataAuth {
     pub message: &'static str,
 }
 
-use crate::application::{netrc_metadata_fingerprint_from_env, NetrcFingerprintEntry};
+use crate::application::{current_netrc_metadata_fingerprint, NetrcFingerprintEntry};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CredentialEnvKey {
@@ -1962,8 +1962,6 @@ fn current_credential_env_key() -> CredentialEnvKey {
     let local_app_data = env_opt("LOCALAPPDATA");
     let home = env_opt("HOME");
     let isolate_empty_keychain = env_opt("EOSTAGE_ISOLATE_EMPTY_KEYCHAIN");
-    let netrc = env_opt("NETRC");
-    let userprofile = env_opt("USERPROFILE");
 
     let mut hasher = sha2::Sha256::new();
     let token_present = env_opt("EARTHDATA_TOKEN").is_some_and(|v| !v.trim().is_empty());
@@ -1977,12 +1975,7 @@ fn current_credential_env_key() -> CredentialEnvKey {
     hasher.update([u8::from(password_present)]);
     let earthdata_env_digest: [u8; 32] = hasher.finalize().into();
 
-    let netrc_fingerprint = netrc_metadata_fingerprint_from_env(
-        netrc.as_deref(),
-        home.as_deref(),
-        userprofile.as_deref(),
-        cfg!(target_os = "windows"),
-    );
+    let netrc_fingerprint = current_netrc_metadata_fingerprint();
 
     CredentialEnvKey {
         vault_path,
@@ -1992,6 +1985,18 @@ fn current_credential_env_key() -> CredentialEnvKey {
         earthdata_env_digest,
         netrc_fingerprint,
     }
+}
+
+fn credential_status_is_cacheable(status: &DesktopCredentialStatus) -> bool {
+    ![
+        status.earthdata.as_str(),
+        status.cdse.as_str(),
+        status.usgs.as_str(),
+        status.bhoonidhi.as_str(),
+        status.opentopography.as_str(),
+        status.gacos.as_str(),
+    ]
+    .contains(&"unavailable")
 }
 
 struct CachedCredentialSnapshot {
@@ -2099,7 +2104,8 @@ impl CredentialStatusCache {
         };
 
         let fresh = loader();
-        if self.generation.load(std::sync::atomic::Ordering::SeqCst) == load_gen
+        if credential_status_is_cacheable(&fresh)
+            && self.generation.load(std::sync::atomic::Ordering::SeqCst) == load_gen
             && env_key_fn() == load_env_key
         {
             let mut guard = self
@@ -6391,7 +6397,9 @@ pub async fn application_runtime_components_inspect(
     window: tauri::WebviewWindow,
 ) -> Result<crate::application::RuntimeComponentsReport, ShellError> {
     validate_application_window(&window)?;
+    let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>().wait_startup_warmup();
         crate::application::inspect_runtime_components()
             .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))
     })
@@ -6422,6 +6430,7 @@ pub async fn application_runtime_component_install(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>().wait_startup_warmup();
         let result = crate::application::install_runtime_component(&request).map_err(|err| {
             ShellError::application_service_with_context("V3_RUNTIME_COMPONENT_INSTALL_FAILED", err)
         })?;
@@ -6447,6 +6456,7 @@ pub async fn application_runtime_component_uninstall(
     let app = window.app_handle().clone();
     let trimmed_id = component_id.trim().to_string();
     tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>().wait_startup_warmup();
         let result =
             crate::application::uninstall_runtime_component(&trimmed_id).map_err(|err| {
                 ShellError::application_service_with_context(
@@ -12376,11 +12386,9 @@ mod perf_w1a_credential_cache_tests {
             home: Some(dir.to_string_lossy().into_owned()),
             isolate_empty_keychain: None,
             earthdata_env_digest: [0_u8; 32],
-            netrc_fingerprint: netrc_metadata_fingerprint_from_env(
-                None,
-                Some(&dir.to_string_lossy()),
-                None,
+            netrc_fingerprint: crate::application::netrc_metadata_fingerprint_from_env(
                 false,
+                |k| (k == "HOME").then(|| dir.as_os_str().to_os_string()),
             ),
         };
         assert_eq!(
@@ -12400,6 +12408,110 @@ mod perf_w1a_credential_cache_tests {
             "after-netrc",
             "creating/editing ~/.netrc must invalidate cached status immediately"
         );
+
+        // Windows-style _netrc, HOMEDRIVE+HOMEPATH, and trimmed NETRC candidates.
+        let win_underscore_path = dir.join("_netrc");
+        let win_underscore_key = || CredentialEnvKey {
+            vault_path: None,
+            local_app_data: None,
+            home: Some(dir.to_string_lossy().into_owned()),
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: crate::application::netrc_metadata_fingerprint_from_env(true, |k| {
+                (k == "HOME").then(|| dir.as_os_str().to_os_string())
+            }),
+        };
+        assert_eq!(
+            cache
+                .get_or_load(win_underscore_key, || make_status("before-underscore"))
+                .cdse,
+            "before-underscore"
+        );
+        crate::application::write_temp_netrc_test_file(
+            &win_underscore_path,
+            "machine urs.earthdata.nasa.gov login u password p\n",
+        );
+        assert_eq!(
+            cache
+                .get_or_load(win_underscore_key, || make_status("after-underscore"))
+                .cdse,
+            "after-underscore",
+            "creating/editing _netrc must invalidate cached status immediately"
+        );
+
+        let drive_dir = crate::application::create_temp_netrc_test_dir("eostage-netrc-hd");
+        let hd_str = drive_dir.to_string_lossy().into_owned();
+        let split_at = hd_str
+            .char_indices()
+            .nth(hd_str.chars().count() / 2)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let hd_part = hd_str[..split_at].to_owned();
+        let hp_part = hd_str[split_at..].to_owned();
+        let homedrive_key = || CredentialEnvKey {
+            vault_path: None,
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: crate::application::netrc_metadata_fingerprint_from_env(true, |k| {
+                match k {
+                    "HOMEDRIVE" => Some(std::ffi::OsString::from(&hd_part)),
+                    "HOMEPATH" => Some(std::ffi::OsString::from(&hp_part)),
+                    _ => None,
+                }
+            }),
+        };
+        assert_eq!(
+            cache
+                .get_or_load(homedrive_key, || make_status("before-hd"))
+                .cdse,
+            "before-hd"
+        );
+        crate::application::write_temp_netrc_test_file(
+            &drive_dir.join("_netrc"),
+            "machine urs.earthdata.nasa.gov login u password p\n",
+        );
+        assert_eq!(
+            cache
+                .get_or_load(homedrive_key, || make_status("after-hd"))
+                .cdse,
+            "after-hd",
+            "creating/editing HOMEDRIVE+HOMEPATH/_netrc must invalidate cached status"
+        );
+
+        let trimmed_netrc_path = dir.join("custom.netrc");
+        let padded_netrc = format!("  {}  ", trimmed_netrc_path.to_string_lossy());
+        let trimmed_netrc_key = || CredentialEnvKey {
+            vault_path: None,
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: crate::application::netrc_metadata_fingerprint_from_env(
+                false,
+                |k| (k == "NETRC").then(|| std::ffi::OsString::from(&padded_netrc)),
+            ),
+        };
+        assert_eq!(
+            cache
+                .get_or_load(trimmed_netrc_key, || make_status("before-trimmed"))
+                .cdse,
+            "before-trimmed"
+        );
+        crate::application::write_temp_netrc_test_file(
+            &trimmed_netrc_path,
+            "machine urs.earthdata.nasa.gov login u password p\n",
+        );
+        assert_eq!(
+            cache
+                .get_or_load(trimmed_netrc_key, || make_status("after-trimmed"))
+                .cdse,
+            "after-trimmed",
+            "trimmed NETRC env path must invalidate cached status when modified"
+        );
+
+        crate::application::remove_temp_netrc_test_dir(&drive_dir);
         crate::application::remove_temp_netrc_test_dir(&dir);
 
         // RAII guard invalidates even when a multi-key mutation returns Err partway through.
@@ -12465,6 +12577,92 @@ mod perf_w1a_credential_cache_tests {
             1,
             "8 concurrent cold misses must trigger exactly 1 keyring load"
         );
+    }
+
+    #[test]
+    fn credential_status_cache_does_not_cache_unavailable_entries() {
+        let cache = CredentialStatusCache::new();
+        let key = || CredentialEnvKey {
+            vault_path: Some("vault-unavail".to_owned()),
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: Vec::new(),
+        };
+        let make = |field_idx: usize, val: &str| {
+            let mut fields = ["none", "none", "none", "none", "none", "none"];
+            fields[field_idx] = val;
+            DesktopCredentialStatus {
+                ok: true,
+                earthdata: fields[0].to_owned(),
+                cdse: fields[1].to_owned(),
+                usgs: fields[2].to_owned(),
+                bhoonidhi: fields[3].to_owned(),
+                opentopography: fields[4].to_owned(),
+                gacos: fields[5].to_owned(),
+                earthdata_input: DesktopEarthdataInput {
+                    mode: "none",
+                    token: "",
+                    username: "",
+                    password: "",
+                },
+            }
+        };
+
+        for field_idx in 0..6 {
+            let unavailable_res = cache.get_or_load(key, || make(field_idx, "unavailable"));
+            let vals = [
+                unavailable_res.earthdata.as_str(),
+                unavailable_res.cdse.as_str(),
+                unavailable_res.usgs.as_str(),
+                unavailable_res.bhoonidhi.as_str(),
+                unavailable_res.opentopography.as_str(),
+                unavailable_res.gacos.as_str(),
+            ];
+            assert_eq!(
+                vals[field_idx], "unavailable",
+                "caller must still receive the fresh unavailable status"
+            );
+
+            let calls = AtomicUsize::new(0);
+            let recovered = cache.get_or_load(key, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                make(field_idx, "ready")
+            });
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "field {field_idx} unavailable status must not populate the cache"
+            );
+            let rec_vals = [
+                recovered.earthdata.as_str(),
+                recovered.cdse.as_str(),
+                recovered.usgs.as_str(),
+                recovered.bhoonidhi.as_str(),
+                recovered.opentopography.as_str(),
+                recovered.gacos.as_str(),
+            ];
+            assert_eq!(rec_vals[field_idx], "ready");
+
+            // Healthy entry must now be cached cleanly.
+            let hit_calls = AtomicUsize::new(0);
+            let cached = cache.get_or_load(key, || {
+                hit_calls.fetch_add(1, Ordering::SeqCst);
+                make(field_idx, "should-not-load")
+            });
+            assert_eq!(hit_calls.load(Ordering::SeqCst), 0);
+            let cached_vals = [
+                cached.earthdata.as_str(),
+                cached.cdse.as_str(),
+                cached.usgs.as_str(),
+                cached.bhoonidhi.as_str(),
+                cached.opentopography.as_str(),
+                cached.gacos.as_str(),
+            ];
+            assert_eq!(cached_vals[field_idx], "ready");
+            cache.invalidate();
+        }
     }
 
     #[test]

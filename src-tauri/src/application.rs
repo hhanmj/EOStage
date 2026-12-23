@@ -166,36 +166,10 @@ pub(crate) fn with_runtime_component_install_lock<T>(f: impl FnOnce() -> T) -> T
 
 pub(crate) type NetrcFingerprintEntry = (String, Option<(u64, i64, u32)>);
 
-pub(crate) fn netrc_metadata_fingerprint_from_env(
-    netrc: Option<&str>,
-    home: Option<&str>,
-    userprofile: Option<&str>,
-    is_windows: bool,
+pub(crate) fn netrc_metadata_fingerprint_for_paths(
+    paths: Vec<PathBuf>,
 ) -> Vec<NetrcFingerprintEntry> {
-    let mut candidates = Vec::new();
-    let mut push_unique = |path: PathBuf| {
-        if !candidates.contains(&path) {
-            candidates.push(path);
-        }
-    };
-    if let Some(explicit) = netrc.filter(|v| !v.trim().is_empty()) {
-        push_unique(PathBuf::from(explicit));
-    }
-    if let Some(home_dir) = home.filter(|v| !v.trim().is_empty()) {
-        let base = std::path::Path::new(home_dir);
-        push_unique(base.join(".netrc"));
-        if is_windows {
-            push_unique(base.join("_netrc"));
-        }
-    }
-    if is_windows {
-        if let Some(profile_dir) = userprofile.filter(|v| !v.trim().is_empty()) {
-            let base = std::path::Path::new(profile_dir);
-            push_unique(base.join(".netrc"));
-            push_unique(base.join("_netrc"));
-        }
-    }
-    candidates
+    paths
         .into_iter()
         .map(|path| {
             let meta = std::fs::metadata(&path).ok().and_then(|m| {
@@ -213,6 +187,18 @@ pub(crate) fn netrc_metadata_fingerprint_from_env(
             (path.to_string_lossy().into_owned(), meta)
         })
         .collect()
+}
+
+pub(crate) fn current_netrc_metadata_fingerprint() -> Vec<NetrcFingerprintEntry> {
+    netrc_metadata_fingerprint_for_paths(insar_download::default_netrc_paths())
+}
+
+#[cfg(test)]
+pub(crate) fn netrc_metadata_fingerprint_from_env(
+    is_windows: bool,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<NetrcFingerprintEntry> {
+    netrc_metadata_fingerprint_for_paths(insar_download::netrc_paths_from_env(is_windows, env))
 }
 
 #[cfg(test)]
@@ -3715,7 +3701,22 @@ impl ApplicationServiceState {
         &self,
         inputs: &insar_gis::RuntimeRootInputs,
     ) -> bool {
-        self.refresh_native_gis_runtime_with(LazyNativeGisEngine::discover_product_with(inputs))
+        with_runtime_component_install_lock(|| {
+            self.refresh_native_gis_runtime_with(LazyNativeGisEngine::discover_product_with(inputs))
+        })
+    }
+
+    /// Startup warmup helper: recover interrupted swaps and refresh Native GIS
+    /// under a single install-lock acquisition so no gap exists between swap
+    /// recovery and initial engine discovery.
+    pub(crate) fn recover_and_refresh_native_gis_runtime(&self, root: &std::path::Path) -> bool {
+        let inputs = insar_gis::RuntimeRootInputs::from_process();
+        with_runtime_component_install_lock(|| {
+            recover_interrupted_runtime_swaps_locked(root, None);
+            self.refresh_native_gis_runtime_with(LazyNativeGisEngine::discover_product_with(
+                &inputs,
+            ))
+        })
     }
 
     pub(crate) fn refresh_native_gis_runtime_with(&self, fresh: LazyNativeGisEngine) -> bool {
@@ -6842,8 +6843,20 @@ fn disabled_alias_runtime_components_report() -> RuntimeComponentsReport {
     }
 }
 
+fn inspect_runtime_components_after_warmup<T>(
+    warmup: Option<&StartupRuntimeWarmup>,
+    inspect: impl FnOnce() -> T,
+) -> T {
+    if let Some(warmup) = warmup {
+        warmup.wait_ready();
+    }
+    inspect()
+}
+
 pub fn inspect_runtime_components() -> Result<RuntimeComponentsReport, String> {
-    inspect_runtime_components_with(&insar_gis::RuntimeRootInputs::from_process())
+    inspect_runtime_components_after_warmup(ACTIVE_STARTUP_WARMUP.get(), || {
+        inspect_runtime_components_with(&insar_gis::RuntimeRootInputs::from_process())
+    })
 }
 
 pub(crate) fn inspect_runtime_components_with(
@@ -10160,6 +10173,7 @@ fn probe_native_gis_runtime_subprocess(staged_dir: &std::path::Path) -> Result<(
 pub fn install_runtime_component(
     request: &RuntimeComponentInstallRequest,
 ) -> Result<RuntimeComponentInstallResult, String> {
+    wait_active_startup_warmup();
     let root = discover_writable_runtime_root()?;
     install_runtime_component_at(&root, request)
 }
@@ -11166,7 +11180,8 @@ fn remove_benign_shell_metadata(
 /// non-bundle root: restores orphaned `<component>.old` / `<component>.old-*`
 /// directories when the live `<component>` directory is absent, and removes
 /// stale `.staging-*` / `.probe-scratch-*` directories.
-pub fn recover_interrupted_runtime_swaps(root: &std::path::Path) {
+#[cfg(test)]
+pub(crate) fn recover_interrupted_runtime_swaps(root: &std::path::Path) {
     let _guard = RUNTIME_COMPONENT_INSTALL_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
@@ -11515,6 +11530,7 @@ pub(crate) fn uninstall_runtime_component_at(
 pub fn uninstall_runtime_component(
     component_id: &str,
 ) -> Result<RuntimeComponentUninstallResult, String> {
+    wait_active_startup_warmup();
     uninstall_runtime_component_with(&insar_gis::RuntimeRootInputs::from_process(), component_id)
 }
 
@@ -19410,5 +19426,58 @@ mod extension_hub_and_component_install_tests {
             })),
             insar_core::NetworkSourceChannel::Earthdata
         );
+    }
+
+    #[test]
+    fn inspect_runtime_components_blocks_on_pending_warmup_recovery_swap() {
+        let root = temp_test_root("inspect-waits-warmup");
+        let gis_dir = root.join("runtime/gis");
+        let gis_old_dir = root.join("runtime/gis.old-123");
+        std::fs::create_dir_all(&gis_old_dir).unwrap();
+        std::fs::write(gis_old_dir.join("sentinel.txt"), "recovered").unwrap();
+
+        let warmup = StartupRuntimeWarmup::pending();
+        let warmup_waiter = warmup.clone();
+        let root_waiter = root.clone();
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_waiter = std::sync::Arc::clone(&observed);
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let started_waiter = std::sync::Arc::clone(&started);
+
+        let handle = std::thread::spawn(move || {
+            started_waiter.wait();
+            super::inspect_runtime_components_after_warmup(Some(&warmup_waiter), || {
+                observed_waiter.store(true, std::sync::atomic::Ordering::SeqCst);
+                let report =
+                    super::inspect_runtime_components_at_with_probe(&root_waiter, |_, _| Ok(()))
+                        .unwrap();
+                (
+                    report,
+                    root_waiter.join("runtime/gis/sentinel.txt").is_file(),
+                )
+            })
+        });
+
+        started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !observed.load(std::sync::atomic::Ordering::SeqCst),
+            "inspect_runtime_components must block until StartupRuntimeWarmup finishes"
+        );
+        assert!(
+            !gis_dir.exists(),
+            "runtime/gis must still be absent before recovery swap completes"
+        );
+
+        super::recover_interrupted_runtime_swaps(&root);
+        assert!(gis_dir.join("sentinel.txt").is_file());
+        warmup.mark_ready();
+
+        let (_report, saw_recovered_gis) = handle.join().unwrap();
+        assert!(
+            saw_recovered_gis,
+            "inspect_runtime_components must observe recovered runtime/gis instead of transient missing state"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

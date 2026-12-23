@@ -2220,12 +2220,11 @@ fn run_desktop_with_application_service(
                     tauri::async_runtime::spawn_blocking(move || {
                         let _mark_ready = MarkWarmupReadyOnDrop(warmup_signal);
                         let started = std::time::Instant::now();
-                        application::recover_interrupted_runtime_swaps(
-                            &insar_gis::default_user_runtime_root(),
-                        );
                         let discovered = warmup_handle
                             .state::<application::ApplicationServiceState>()
-                            .refresh_native_gis_runtime();
+                            .recover_and_refresh_native_gis_runtime(
+                                &insar_gis::default_user_runtime_root(),
+                            );
                         emit_host_event(
                             &warmup_handle,
                             "runtime:ready",
