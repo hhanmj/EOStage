@@ -1,0 +1,310 @@
+{
+  "schema_version": 1,
+  "registry_id": "eostage.error-prescriptions.v1",
+  "error_classes": [
+    "auth",
+    "network",
+    "rate_limit",
+    "upstream_unavailable",
+    "invalid_input",
+    "quota_limit",
+    "integrity",
+    "filesystem",
+    "not_supported",
+    "environment",
+    "timeout"
+  ],
+  "action_routes": [
+    "settings_credentials",
+    "retry_task",
+    "clean_redownload",
+    "adjust_query",
+    "inspect_local",
+    "switch_environment",
+    "switch_source",
+    "user_confirm",
+    "none"
+  ],
+  "prescriptions": [
+    {
+      "code": "DL_TIMEOUT",
+      "error_class": "timeout",
+      "retryable": true,
+      "user_guidance": "The download timed out before completing. Check network stability or proxy routing, then resume or retry the task.",
+      "agent_next_step": "Report the timeout without assuming file absence; offer to retry or resume the existing task ID.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "HTTP_416_RANGE_NOT_SATISFIABLE",
+      "error_class": "integrity",
+      "retryable": true,
+      "user_guidance": "The remote file size or range offset no longer matches the local partial file. Start a clean re-download instead of resuming the stale partial file.",
+      "agent_next_step": "Do not loop range resume on the same partial file; recommend a clean re-download after verifying disk space.",
+      "action_route": "clean_redownload"
+    },
+    {
+      "code": "OUTPUT_BUSY",
+      "error_class": "filesystem",
+      "retryable": true,
+      "user_guidance": "Another transfer or application currently holds the output file path. Wait for active writes to finish and retry.",
+      "agent_next_step": "Check active tasks via task_overview before retrying so concurrent writes do not collide.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "EARTHDATA_AUTH_REQUIRED",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "NASA Earthdata credentials are missing or expired. Configure or refresh them in Settings before retrying.",
+      "agent_next_step": "Stop retrying and direct the user to configure NASA Earthdata credentials in Settings.",
+      "action_route": "settings_credentials"
+    },
+    {
+      "code": "CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "The configured network proxy requires authentication to reach Copernicus Data Space Ecosystem.",
+      "agent_next_step": "Stop automatic retries and advise checking proxy credentials or switching network routing in Settings.",
+      "action_route": "settings_credentials"
+    },
+    {
+      "code": "CDSE_ODATA_HTTP_RATE_LIMITED",
+      "error_class": "rate_limit",
+      "retryable": true,
+      "user_guidance": "Copernicus Data Space Ecosystem temporarily rate-limited requests. Wait for the retry window and retry with lower concurrency.",
+      "agent_next_step": "Respect upstream Retry-After backoff and distinguish rate limiting from zero scene availability.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "CDSE_ODATA_TIMEOUT",
+      "error_class": "timeout",
+      "retryable": true,
+      "user_guidance": "The Copernicus Data Space Ecosystem query timed out. Narrow the AOI or date range, or retry shortly.",
+      "agent_next_step": "Report upstream query timeout rather than zero results; retry once or offer a narrower time window.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "CDSE_ODATA_RESULT_LIMIT_EXCEEDED",
+      "error_class": "quota_limit",
+      "retryable": false,
+      "user_guidance": "The query matched more records than a single page budget allows. Narrow the date range, AOI, or product filters.",
+      "agent_next_step": "Ask the user whether to split the date window or tighten orbit/polarization/cloud filters.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "ASF_RATE_LIMITED",
+      "error_class": "rate_limit",
+      "retryable": true,
+      "user_guidance": "ASF temporarily throttled requests. Pause briefly before retrying.",
+      "agent_next_step": "Apply bounded retry backoff and do not misreport throttling as missing SAR coverage.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "ASF_TIMEOUT",
+      "error_class": "timeout",
+      "retryable": true,
+      "user_guidance": "The ASF catalog request timed out. Retry shortly or narrow the search area and date window.",
+      "agent_next_step": "Distinguish upstream timeout from empty archive results; retry once or suggest splitting the query.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "ASF_SERVER_ERROR",
+      "error_class": "upstream_unavailable",
+      "retryable": true,
+      "user_guidance": "ASF returned a temporary server error. Try again later; your workspace filters are preserved.",
+      "agent_next_step": "Record service health as degraded/failed and never conclude that the AOI has no scenes.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "ASF_QUERY_INVALID",
+      "error_class": "invalid_input",
+      "retryable": false,
+      "user_guidance": "One or more ASF search parameters are invalid (for example, an out-of-range track/path or malformed date).",
+      "agent_next_step": "Inspect the invalid field and valid parameter range before resubmitting; clear stale results.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "USGS_M2M_AUTH_INVALID",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "USGS M2M rejected the username or application token. Verify credentials and M2M API access in Settings.",
+      "agent_next_step": "Preserve the exact auth error code, halt retries, and guide the user to Settings.",
+      "action_route": "settings_credentials"
+    },
+    {
+      "code": "USGS_M2M_AUTH_EXPIRED",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "The USGS M2M session or application token expired. Re-authenticate in Settings and retry.",
+      "agent_next_step": "Do not loop retries with the expired token; ask the user to refresh credentials in Settings.",
+      "action_route": "settings_credentials"
+    },
+    {
+      "code": "USGS_M2M_REMOTE_ERROR",
+      "error_class": "upstream_unavailable",
+      "retryable": true,
+      "user_guidance": "USGS M2M reported a remote service error. Retry later or check upstream service availability.",
+      "agent_next_step": "Preserve upstream diagnostic details and distinguish service errors from zero scene matches.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "BHOONIDHI_AUTH_REJECTED",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "Bhoonidhi rejected the configured account credentials. Update them in Settings before retrying.",
+      "agent_next_step": "Stop retrying and route the user to Settings to re-verify Bhoonidhi credentials.",
+      "action_route": "settings_credentials"
+    },
+    {
+      "code": "BHOONIDHI_RATE_LIMITED",
+      "error_class": "rate_limit",
+      "retryable": true,
+      "user_guidance": "Bhoonidhi temporarily rate-limited API requests. Wait briefly before retrying.",
+      "agent_next_step": "Apply bounded backoff and avoid duplicate parallel search submissions.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "DEM_CRS_MISSING",
+      "error_class": "integrity",
+      "retryable": false,
+      "user_guidance": "The DEM raster lacks CRS metadata and cannot be safely aligned or mosaicked without explicit projection metadata.",
+      "agent_next_step": "Flag the raster as missing CRS and inspect source metadata before any reprojection or merging.",
+      "action_route": "inspect_local"
+    },
+    {
+      "code": "DEM_INVALID_RASTER",
+      "error_class": "integrity",
+      "retryable": true,
+      "user_guidance": "The downloaded DEM file failed structural raster validation and may be truncated or corrupted.",
+      "agent_next_step": "Reject the corrupted file from downstream use and offer a clean re-download.",
+      "action_route": "clean_redownload"
+    },
+    {
+      "code": "DEM_PROVIDER_AREA_LIMIT_EXCEEDED",
+      "error_class": "quota_limit",
+      "retryable": false,
+      "user_guidance": "The requested AOI exceeds the DEM provider area limit for a single request. Split the AOI or switch to a tiled DEM source.",
+      "agent_next_step": "Propose splitting the AOI into smaller tiles or switching to an alternate DEM source.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "DEM_NATIVE_GIS_UNAVAILABLE",
+      "error_class": "environment",
+      "retryable": false,
+      "user_guidance": "The native GIS runtime required for DEM post-processing is not available on this host.",
+      "agent_next_step": "Inspect gis_toolchains_status and inform the user which runtime component is missing.",
+      "action_route": "switch_environment"
+    },
+    {
+      "code": "GACOS_CREDENTIALS_UNAVAILABLE",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "GACOS credentials are not configured. Add the registered account details in Settings to submit or import orders.",
+      "agent_next_step": "Do not fabricate GACOS availability; ask the user to configure credentials in Settings.",
+      "action_route": "settings_credentials"
+    },
+    {
+      "code": "GACOS_RESULT_HASH_MISMATCH",
+      "error_class": "integrity",
+      "retryable": true,
+      "user_guidance": "The downloaded GACOS artifact checksum did not match the expected manifest. Re-download the archive cleanly.",
+      "agent_next_step": "Block downstream import of the mismatched file and recommend a clean re-download.",
+      "action_route": "clean_redownload"
+    },
+    {
+      "code": "GEE_API_ERROR",
+      "error_class": "upstream_unavailable",
+      "retryable": true,
+      "user_guidance": "Google Earth Engine returned an API error. Review the reported detail, verify project access, and retry if transient.",
+      "agent_next_step": "Inspect the structured detail; distinguish permission/quota faults from transient API errors before retrying.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "GEE_KEYRING_STORE_FAILED",
+      "error_class": "filesystem",
+      "retryable": false,
+      "user_guidance": "Saving the Earth Engine credential in the OS credential store failed. Oversized JSON credentials require encrypted vault storage.",
+      "agent_next_step": "Surface the underlying OS error detail and avoid repeating blind save attempts.",
+      "action_route": "settings_credentials"
+    },
+    {
+      "code": "GEE_EMPTY_COLLECTION",
+      "error_class": "invalid_input",
+      "retryable": false,
+      "user_guidance": "No Earth Engine images matched the selected AOI, date range, and filter thresholds.",
+      "agent_next_step": "Confirm upstream health was OK, then ask the user whether to relax cloud cover or expand the date window.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "NISAR_HDF5_STRUCTURE_INVALID",
+      "error_class": "integrity",
+      "retryable": false,
+      "user_guidance": "The NISAR HDF5 file failed structural or metadata group validation and cannot be safely processed downstream.",
+      "agent_next_step": "Preserve the validation error, block subset acceptance, and advise inspecting or re-downloading the source granule.",
+      "action_route": "clean_redownload"
+    },
+    {
+      "code": "NISAR_SUBSET_V2_AUTH_FAILED",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "Authentication failed while accessing the NISAR granule for subsetting. Refresh NASA Earthdata credentials in Settings.",
+      "agent_next_step": "Stop retrying and direct the user to update NASA Earthdata credentials in Settings.",
+      "action_route": "settings_credentials"
+    },
+    {
+      "code": "NISAR_SUBSET_V2_TRANSPORT_FAILED",
+      "error_class": "network",
+      "retryable": true,
+      "user_guidance": "A network transport error interrupted NISAR subset reading. Retry once network connectivity stabilizes.",
+      "agent_next_step": "Keep the existing recovery checkpoint intact and offer to retry the subset task.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "V3_OPEN_GEODATA_QUERY_FAILED",
+      "error_class": "upstream_unavailable",
+      "retryable": true,
+      "user_guidance": "An open geodata query failed. Inspect the specific provider detail and avoid routing new sources through legacy hardcoded queries.",
+      "agent_next_step": "Report the underlying error detail without masking it; consider an alternate source or retry if transient.",
+      "action_route": "switch_source"
+    },
+    {
+      "code": "EOSTAGE_NETWORK_DENIED",
+      "error_class": "not_supported",
+      "retryable": false,
+      "user_guidance": "Local geo_compute scripts run offline by default and cannot open outbound network connections.",
+      "agent_next_step": "Fetch required inputs via catalog_discover or transfer_job into read-only mounts before running geo_compute offline.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "GEO_COMPUTE_ENV_MISSING",
+      "error_class": "environment",
+      "retryable": false,
+      "user_guidance": "The requested Python/Conda/uv environment for geo_compute was not found on this machine.",
+      "agent_next_step": "Call gis_toolchains_status and select an available environment or ask the user which environment to use.",
+      "action_route": "switch_environment"
+    },
+    {
+      "code": "GEO_COMPUTE_SCRATCH_QUOTA_EXCEEDED",
+      "error_class": "quota_limit",
+      "retryable": false,
+      "user_guidance": "The geo_compute run exceeded its scratch disk or file-count quota and was stopped.",
+      "agent_next_step": "Report the partial run log, reduce intermediate outputs or tile the input, and confirm before re-running.",
+      "action_route": "user_confirm"
+    },
+    {
+      "code": "GEO_COMPUTE_ALL_NODATA",
+      "error_class": "integrity",
+      "retryable": false,
+      "user_guidance": "The output raster contains only nodata or NaN values after execution. Check AOI overlap, masking logic, and nodata sentinels.",
+      "agent_next_step": "Do not report the run as scientifically valid; inspect input CRS, masks, and zero-vs-nodata handling before rerunning.",
+      "action_route": "inspect_local"
+    },
+    {
+      "code": "GEO_COMPUTE_TIMEOUT",
+      "error_class": "timeout",
+      "retryable": true,
+      "user_guidance": "The geo_compute script exceeded its timeout limit and its process tree was terminated.",
+      "agent_next_step": "Summarize dehydrated stderr/stdout logs and optimize chunking or ask the user to confirm a longer timeout.",
+      "action_route": "user_confirm"
+    }
+  ]
+}

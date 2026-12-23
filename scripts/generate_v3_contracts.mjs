@@ -2248,6 +2248,65 @@ export function generateAgentBindings(catalog, schema) {
   }
   const required = schema.$defs.tool.required;
   const enums = schema.$defs.tool.properties;
+  const primitiveIds = schema.$defs?.primitiveGroup?.enum;
+  const manifestEffects = schema.$defs?.manifestEffect?.enum;
+  const resourceKinds = schema.$defs?.resourceKind?.enum;
+  const lifecycleProps = schema.$defs?.toolLifecycle?.properties;
+  if (!Array.isArray(primitiveIds) || primitiveIds.length !== 7
+    || !Array.isArray(manifestEffects) || !Array.isArray(resourceKinds)
+    || !lifecycleProps?.phase1?.enum || !lifecycleProps?.phase2?.enum || !lifecycleProps?.phase3?.enum) {
+    throw new Error("invalid agent catalog orthogonal primitive schema");
+  }
+  const primitives = catalog.orthogonal_primitives;
+  if (!isPlainObject(primitives)) {
+    throw new Error("missing agent catalog orthogonal_primitives");
+  }
+  const primitiveKeySet = new Set(Object.keys(primitives));
+  if (primitiveKeySet.size !== primitiveIds.length || !primitiveIds.every((id) => primitiveKeySet.has(id))) {
+    throw new Error("orthogonal_primitives must define the exact 7 orthogonal primitives");
+  }
+  for (const id of primitiveIds) {
+    const spec = primitives[id];
+    if (!isPlainObject(spec) || typeof spec.description !== "string" || !spec.description.trim()) {
+      throw new Error(`invalid orthogonal primitive description: ${id}`);
+    }
+    if (!Array.isArray(spec.effect) || !spec.effect.length || !spec.effect.every((e) => manifestEffects.includes(e))) {
+      throw new Error(`invalid orthogonal primitive effect bounds: ${id}`);
+    }
+    if (!Array.isArray(spec.resource) || !spec.resource.length || !spec.resource.every((r) => resourceKinds.includes(r))) {
+      throw new Error(`invalid orthogonal primitive resource bounds: ${id}`);
+    }
+  }
+  function validateToolManifestMetadata(tool, effectField) {
+    const group = tool.primitive_group;
+    if (!primitiveIds.includes(group)) {
+      throw new Error(`invalid primitive_group for ${tool.tool_id}: ${group}`);
+    }
+    const effectVal = tool[effectField];
+    if (!manifestEffects.includes(effectVal)) {
+      throw new Error(`invalid ${effectField} for ${tool.tool_id}: ${effectVal}`);
+    }
+    if (!primitives[group].effect.includes(effectVal)) {
+      throw new Error(`${tool.tool_id} ${effectField}=${effectVal} exceeds ${group} effect bounds`);
+    }
+    if (!resourceKinds.includes(tool.resource)) {
+      throw new Error(`invalid resource for ${tool.tool_id}: ${tool.resource}`);
+    }
+    if (!primitives[group].resource.includes(tool.resource)) {
+      throw new Error(`${tool.tool_id} resource=${tool.resource} exceeds ${group} resource bounds`);
+    }
+    const lc = tool.lifecycle;
+    if (!isPlainObject(lc)
+      || !lifecycleProps.phase1.enum.includes(lc.phase1)
+      || !lifecycleProps.phase2.enum.includes(lc.phase2)
+      || !lifecycleProps.phase3.enum.includes(lc.phase3)) {
+      throw new Error(`invalid lifecycle for ${tool.tool_id}`);
+    }
+    if (!Array.isArray(tool.known_limitations)
+      || !tool.known_limitations.every((item) => typeof item === "string" && item.trim().length > 0)) {
+      throw new Error(`invalid known_limitations for ${tool.tool_id}`);
+    }
+  }
   const seen = new Set();
   for (const tool of catalog.tools) {
     for (const key of required) if (!Object.hasOwn(tool, key)) throw new Error(`missing agent tool ${key}`);
@@ -2258,6 +2317,7 @@ export function generateAgentBindings(catalog, schema) {
       if (!allowed.includes(tool[key])) throw new Error(`invalid agent tool ${key}`);
     }
     if (!tool.evidence.length) throw new Error(`missing agent evidence: ${tool.tool_id}`);
+    validateToolManifestMetadata(tool, "manifest_effect");
   }
   const runtimeRequired = schema.$defs.runtimeTool.required;
   const runtimeSeen = new Set();
@@ -2276,6 +2336,7 @@ export function generateAgentBindings(catalog, schema) {
       throw new Error(`runtime tool duplicates a catalog tool: ${tool.tool_id}`);
     }
     runtimeSeen.add(tool.tool_id);
+    validateToolManifestMetadata(tool, "effect");
   }
   const reservedRedirects = new Set(RESERVED_REDIRECT_TARGETS);
   // Redirect targets may name a catalog tool, a runtime tool, or a reserved
