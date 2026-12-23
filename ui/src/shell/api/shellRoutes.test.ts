@@ -46,6 +46,6 @@ test("shellRoutes - 路由解析与持久化套件", async (t) => {
   await t.test("routeMeta 返回三语支持的 plugins 与 InSAR 标签", () => {
     const meta = routeMeta("plugins");
     assert.ok(meta.label && typeof meta.label === "string");
-    assert.equal(routeMeta("insar").label, "InSAR 云处理");
+    assert.equal(routeMeta("insar").label, "InSAR 处理");
   });
 });

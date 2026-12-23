@@ -143,7 +143,7 @@ test("collapsed rail icons keep the same 15px scale as expanded icons without bl
   assert.ok(nav(container).querySelector('[data-testid="rail-nav-data-catalog"]'));
 });
 
-test("InSAR cloud sidebar entry exposes a Beta badge and navigates to the dedicated route", () => {
+test("InSAR processing sidebar entry exposes a Beta badge and navigates to the dedicated route", () => {
   const navigated: string[] = [];
   const { getByTestId } = render(
     <DesktopActivityRail
@@ -154,7 +154,7 @@ test("InSAR cloud sidebar entry exposes a Beta badge and navigates to the dedica
     />
   );
   const entry = getByTestId("rail-nav-insar");
-  assert.ok(entry.textContent?.includes("InSAR 云处理"));
+  assert.ok(entry.textContent?.includes("InSAR 处理"));
   assert.ok(getByTestId("rail-nav-insar-beta-badge").textContent?.includes("Beta"));
   fireEvent.click(entry);
   assert.deepEqual(navigated, ["insar"]);
@@ -1272,8 +1272,8 @@ test("collapsing rail and returning from settings to map workbench keep ? button
   }
 });
 
-test("Issue #48: primary nav preserves 新对话 -> 地图工作台 -> 下载中心 -> InSAR 云处理 -> 数据清单 -> 全部对话 -> 插件与技能 order in expanded and collapsed states", async () => {
-  const expectedOrder = ["新对话", "地图工作台", "下载中心", "InSAR 云处理", "数据清单", "全部对话", "插件与技能"];
+test("Issue #48: primary nav preserves 新对话 -> 地图工作台 -> 下载中心 -> InSAR 处理 -> 数据清单 -> 全部对话 -> 插件与技能 order in expanded and collapsed states", async () => {
+  const expectedOrder = ["新对话", "地图工作台", "下载中心", "InSAR 处理", "数据清单", "全部对话", "插件与技能"];
   for (const expanded of [true, false]) {
     const { container } = render(
       <DesktopActivityRail

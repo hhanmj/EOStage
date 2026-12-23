@@ -523,7 +523,7 @@ export const shell = {
     routes: {
       agent: "智能检索",
       workbench: "地图工作台",
-      insar: "InSAR 云处理",
+      insar: "InSAR 处理",
       downloads: "下载与任务",
       history: "全部对话",
       plugins: "插件与技能",
@@ -543,7 +543,7 @@ export const shell = {
   nav: {
     main: "主导航",
     mapWorkbench: "地图工作台",
-    insar: "InSAR 云处理",
+    insar: "InSAR 处理",
     downloads: "下载中心",
     plugins: "插件与技能",
     settings: "设置",

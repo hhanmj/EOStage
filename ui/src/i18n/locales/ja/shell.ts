@@ -525,7 +525,7 @@ export const shell: Messages["shell"] = {
     routes: {
       agent: "スマート検索",
       workbench: "マップワークベンチ",
-      insar: "InSAR クラウド処理",
+      insar: "InSAR 処理",
       downloads: "ダウンロードとタスク",
       history: "すべてのチャット",
       plugins: "プラグインとスキル",
@@ -545,7 +545,7 @@ export const shell: Messages["shell"] = {
   nav: {
     main: "メインナビゲーション",
     mapWorkbench: "マップワークベンチ",
-    insar: "InSAR クラウド処理",
+    insar: "InSAR 処理",
     downloads: "ダウンロードセンター",
     plugins: "プラグインとスキル",
     settings: "設定",
