@@ -215,6 +215,32 @@ fn build_bbox_polygon_geojson(bbox: Option<[f64; 4]>) -> Map<String, Value> {
     .unwrap_or_default()
 }
 
+fn resolve_stored_or_canonical_item_id(
+    task: Option<&insar_store::StoredTask>,
+    raw_item_id: &str,
+    clean_dataset: &str,
+) -> String {
+    let trimmed = raw_item_id.trim();
+    if !trimmed.is_empty() {
+        if let Some(task) = task {
+            if task
+                .runtime
+                .selected_item_ids
+                .iter()
+                .any(|id| id == trimmed)
+                || task
+                    .snapshot
+                    .candidates
+                    .iter()
+                    .any(|c| c.item_id == trimmed)
+            {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    canonical_external_item_id(raw_item_id, clean_dataset)
+}
+
 fn canonical_external_item_id(raw: &str, fallback: &str) -> String {
     use sha2::Digest as _;
     let trimmed = raw.trim();
@@ -741,8 +767,6 @@ impl ApplicationService {
     ) -> Result<bool, ApplicationServiceError> {
         self.startup()?;
         let clean_dataset = sanitize_scalar(dataset, "open_geodata", 48);
-        let mut normalized_result = result.clone();
-        normalized_result.item_id = canonical_external_item_id(&result.item_id, &clean_dataset);
         let now_sec = Utc::now()
             .to_rfc3339_opts(SecondsFormat::Secs, true)
             .replace("+00:00", "Z");
@@ -751,6 +775,10 @@ impl ApplicationService {
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let task = store.load_task_record(task_id).ok().flatten();
+            let mut normalized_result = result.clone();
+            normalized_result.item_id =
+                resolve_stored_or_canonical_item_id(task.as_ref(), &result.item_id, &clean_dataset);
             Ok(store.finalize_external_download_item_atomic(
                 task_id,
                 &normalized_result,
@@ -774,10 +802,9 @@ impl ApplicationService {
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-            let clean_dataset = store
-                .load_task_record(task_id)
-                .ok()
-                .flatten()
+            let task = store.load_task_record(task_id).ok().flatten();
+            let clean_dataset = task
+                .as_ref()
                 .and_then(|record| {
                     record
                         .snapshot
@@ -790,7 +817,11 @@ impl ApplicationService {
                 .iter()
                 .map(|result| {
                     let mut item = result.clone();
-                    item.item_id = canonical_external_item_id(&result.item_id, &clean_dataset);
+                    item.item_id = resolve_stored_or_canonical_item_id(
+                        task.as_ref(),
+                        &result.item_id,
+                        &clean_dataset,
+                    );
                     item
                 })
                 .collect();
@@ -931,7 +962,6 @@ impl ApplicationService {
         bytes_per_second: f64,
     ) {
         let clean_dataset = sanitize_scalar(dataset, "open_geodata", 48);
-        let canonical_item = canonical_external_item_id(item_id, &clean_dataset);
         let now_sec = Utc::now()
             .to_rfc3339_opts(SecondsFormat::Secs, true)
             .replace("+00:00", "Z");
@@ -940,9 +970,12 @@ impl ApplicationService {
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let task = store.load_task_record(task_id).ok().flatten();
+            let resolved_item =
+                resolve_stored_or_canonical_item_id(task.as_ref(), item_id, &clean_dataset);
             store.update_external_download_progress_atomic(
                 task_id,
-                &canonical_item,
+                &resolved_item,
                 bytes_completed,
                 total_bytes,
                 bytes_per_second,
@@ -3227,6 +3260,151 @@ mod tests {
             "identical VV download must still deduplicate"
         );
         assert_eq!(rec_vv_dup.task_id, rec_vv.task_id);
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_external_item_id_is_not_double_canonicalized_on_progress_or_finalization() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-ext-long-item-id-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("tasks.sqlite3");
+
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&db_path),
+        );
+        let raw_item_1 = format!("S1A_IW_GRDH_1SDV_20250101T000000_{}", "A".repeat(80));
+        let raw_item_2 = format!("S1A_IW_GRDH_1SDV_20250102T000000_{}", "B".repeat(80));
+        assert!(raw_item_1.len() > 96 && raw_item_2.len() > 96);
+
+        let reqs = vec![
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: raw_item_1.clone(),
+                display_name: "long_1.tiff".to_owned(),
+                acquisition_datetime: Some("2025-01-01T00:00:00Z".to_owned()),
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 8192,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: raw_item_2.clone(),
+                display_name: "long_2.tiff".to_owned(),
+                acquisition_datetime: Some("2025-01-02T00:00:00Z".to_owned()),
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 8192,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        ];
+        let recorded = service
+            .record_pending_external_download_batch_with_payloads(&reqs, None)
+            .expect("record long item id batch");
+        let task_id = recorded.task_id;
+        let plan = service
+            .load_external_background_resume_plan(&task_id)
+            .expect("load resume plan")
+            .expect("plan present");
+        assert_eq!(plan.items.len(), 2);
+        let stored_id_1 = plan.items[0].item_id.clone();
+        let stored_id_2 = plan.items[1].item_id.clone();
+        assert_eq!(stored_id_1.len(), 113, "expected 96 + '_' + 16-hex digest");
+        assert_eq!(stored_id_2.len(), 113, "expected 96 + '_' + 16-hex digest");
+        assert_ne!(
+            canonical_external_item_id(&stored_id_1, "aws_sentinel1_grd"),
+            stored_id_1,
+            "sanity check: raw second canonicalization would mutate the stored ID"
+        );
+
+        // Progress reporting with the stored canonical ID must update the real item.
+        service.report_pending_external_download_progress(
+            "aws_sentinel1_grd",
+            &task_id,
+            &stored_id_1,
+            4096,
+            Some(8192),
+            2048.0,
+        );
+        {
+            let read_store = service.read_store_handle().expect("read store");
+            let store = read_store.lock().expect("lock store");
+            let dl = store
+                .load_download_snapshot(&task_id)
+                .expect("download snapshot");
+            assert_eq!(
+                dl.progress
+                    .iter()
+                    .find(|p| p.item_id == stored_id_1)
+                    .map(|p| p.bytes_completed),
+                Some(4096),
+                "progress must bind to the stored canonical item_id without re-hashing"
+            );
+        }
+
+        // Single-item finalization with stored canonical ID must succeed.
+        let file1 = dir.join("long_1.tiff");
+        std::fs::write(&file1, vec![0x11u8; 8192]).expect("write file1");
+        let res1 = insar_core::DownloadItemResult {
+            task_id: task_id.clone(),
+            item_id: stored_id_1.clone(),
+            outcome: insar_core::DownloadOutcome::Completed,
+            destination: file1,
+            bytes_written: 8192,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-23T04:00:00Z".to_owned(),
+        };
+        assert!(service
+            .finalize_pending_external_download_batch_item("aws_sentinel1_grd", &task_id, &res1)
+            .expect("finalize item 1"));
+
+        // Batch finalization with stored canonical ID must also succeed for item 2.
+        let file2 = dir.join("long_2.tiff");
+        std::fs::write(&file2, vec![0x22u8; 8192]).expect("write file2");
+        let res2 = insar_core::DownloadItemResult {
+            task_id: task_id.clone(),
+            item_id: stored_id_2.clone(),
+            outcome: insar_core::DownloadOutcome::Completed,
+            destination: file2,
+            bytes_written: 8192,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-23T04:01:00Z".to_owned(),
+        };
+        assert!(service
+            .finalize_pending_external_download_batch(&task_id, &[res1, res2], 100)
+            .expect("finalize batch"));
+
+        let read_store = service.read_store_handle().expect("read store");
+        let store = read_store.lock().expect("lock store");
+        let task = store
+            .load_task_record(&task_id)
+            .expect("load task")
+            .expect("task exists");
+        assert_eq!(task.runtime.status, TaskLifecycleStatus::Completed);
+        assert!(task.runtime.completed_item_ids.contains(&stored_id_1));
+        assert!(task.runtime.completed_item_ids.contains(&stored_id_2));
+        drop(store);
 
         let _ = service.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

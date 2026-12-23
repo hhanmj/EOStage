@@ -12152,10 +12152,49 @@ pub(crate) fn parse_content_range_start_and_total(header_val: &str) -> Option<(u
     Some((start, total))
 }
 
+fn active_external_transfer_owner() -> Option<(String, String)> {
+    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|ctx| (ctx.task_id.clone(), ctx.item_id.clone()))
+    })
+}
+
+fn short_sha256_hex_12(input: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(12);
+    for byte in &digest[..6] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[cfg(test)]
 pub(crate) fn deterministic_external_part_path(dest: &Path) -> Option<PathBuf> {
+    deterministic_external_part_path_for_owner(dest, None, None)
+}
+
+pub(crate) fn deterministic_external_part_path_for_owner(
+    dest: &Path,
+    task_id: Option<&str>,
+    item_id: Option<&str>,
+) -> Option<PathBuf> {
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty())?;
     let name = dest.file_name().and_then(|s| s.to_str())?;
-    Some(parent.join(format!(".{name}.eostage.part")))
+    let trimmed_task = task_id.map(str::trim).filter(|t| !t.is_empty());
+    let trimmed_item = item_id.map(str::trim).filter(|i| !i.is_empty());
+    if let Some(tid) = trimmed_task {
+        let owner_key = match trimmed_item {
+            Some(iid) => format!("{tid}\0{iid}"),
+            None => tid.to_owned(),
+        };
+        let suffix = short_sha256_hex_12(&owner_key);
+        Some(parent.join(format!(".{name}.{suffix}.eostage.part")))
+    } else {
+        Some(parent.join(format!(".{name}.eostage.part")))
+    }
 }
 
 fn stream_resp_into_open_file_with_cancel(
@@ -12482,7 +12521,7 @@ fn remove_external_part_and_meta(part_path: &Path, meta_path: Option<&Path>) {
 }
 
 fn open_external_part_file_nofollow(
-    parent: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] parent: &Path,
     part_path: &Path,
     resume: bool,
     context_tag: &str,
@@ -12552,8 +12591,13 @@ where
 {
     use std::io::{Seek, SeekFrom};
     let meta_path = active_external_transfer_meta_path();
-    let part_path = deterministic_external_part_path(dest)
-        .ok_or_else(|| format!("{context_tag}: 无效暂存路径"))?;
+    let owner = active_external_transfer_owner();
+    let part_path = deterministic_external_part_path_for_owner(
+        dest,
+        owner.as_ref().map(|(tid, _)| tid.as_str()),
+        owner.as_ref().map(|(_, iid)| iid.as_str()),
+    )
+    .ok_or_else(|| format!("{context_tag}: 无效暂存路径"))?;
     if let Some(ctrl) = active_external_transfer_control_state() {
         match ctrl {
             insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
@@ -52031,6 +52075,100 @@ mod raster_probe_source_tests {
         );
         // Same destination always maps to the same .part path so Pause -> Resume continues via Range.
         assert_eq!(deterministic_external_part_path(dest), Some(part));
+
+        // Distinct tasks targeting the same destination get isolated .part paths.
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-part-isolation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let shared_dest = root.join("S1A_IW_GRDH.tiff");
+        let part_a = deterministic_external_part_path_for_owner(
+            &shared_dest,
+            Some("task-a"),
+            Some("item-1"),
+        )
+        .expect("part A");
+        let part_b = deterministic_external_part_path_for_owner(
+            &shared_dest,
+            Some("task-b"),
+            Some("item-1"),
+        )
+        .expect("part B");
+        let part_a_repeat = deterministic_external_part_path_for_owner(
+            &shared_dest,
+            Some("task-a"),
+            Some("item-1"),
+        )
+        .expect("part A repeat");
+        let part_a_other_item = deterministic_external_part_path_for_owner(
+            &shared_dest,
+            Some("task-a"),
+            Some("item-2"),
+        )
+        .expect("part A item 2");
+        assert_eq!(
+            part_a, part_a_repeat,
+            "same task+item must be deterministic"
+        );
+        assert_ne!(
+            part_a, part_b,
+            "concurrent tasks must not share a .part path"
+        );
+        assert_ne!(
+            part_a, part_a_other_item,
+            "distinct items sharing a dest must not share a .part path"
+        );
+        for candidate in [&part_a, &part_b, &part_a_other_item] {
+            let name = candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("utf-8 part name");
+            assert!(name.starts_with('.'));
+            assert!(name.ends_with(".eostage.part"));
+        }
+
+        let meta_a = insar_application_service::external_part_meta_path(&root, "task-a", "item-1")
+            .expect("meta A");
+        let meta_b = insar_application_service::external_part_meta_path(&root, "task-b", "item-1")
+            .expect("meta B");
+        fs::write(&part_a, b"partial-from-task-a").expect("write part A");
+        fs::write(&part_b, b"partial-from-task-b").expect("write part B");
+        save_external_part_metadata(
+            &meta_a,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: part_a.to_string_lossy().to_string(),
+                etag: Some("\"etag-a\"".to_owned()),
+                last_modified: None,
+            },
+        );
+        save_external_part_metadata(
+            &meta_b,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: part_b.to_string_lossy().to_string(),
+                etag: Some("\"etag-b\"".to_owned()),
+                last_modified: None,
+            },
+        );
+
+        // Cancelling/removing task A must leave task B's partial file and sidecar intact.
+        cleanup_external_item_part_safely(&root, "task-a", "item-1");
+        assert!(!part_a.exists());
+        assert!(!meta_a.exists());
+        assert_eq!(
+            fs::read(&part_b).expect("task B part preserved"),
+            b"partial-from-task-b"
+        );
+        assert!(meta_b.exists());
+        cleanup_external_item_part_safely(&root, "task-b", "item-1");
+        assert!(!part_b.exists());
+        assert!(!meta_b.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
