@@ -77,6 +77,9 @@ fn test_empirical_igs_ionex_return_json_fields() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     )
     .expect("execute ionospheric_ionex");
@@ -229,6 +232,9 @@ fn test_empirical_modis_truncation_when_content_len_exceeds_15mb() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     );
 

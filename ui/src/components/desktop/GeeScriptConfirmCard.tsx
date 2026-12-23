@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -20,6 +20,7 @@ import {
   pushGeeArtifactToMap,
   type GeeArtifactRecord,
   type GeeDataLayerRecord,
+  type GeeHealingEvent,
   type GeeScriptReviewFinding,
   type GeeTimeSeriesWindow,
 } from "@/lib/geeCloudSuiteClient";
@@ -110,6 +111,78 @@ function renderProvenanceStrip(
     </div>
   );
 }
+
+function formatHealingEventLabel(ev: GeeHealingEvent, t: TranslateFn): string {
+  const d = ev.detail ?? {};
+  switch (ev.action) {
+    case "escalate_tile_scale":
+      return t("agent.gee.healingTileScale", { to: String(d.to ?? "?") });
+    case "relax_cloud_threshold":
+      return t("agent.gee.healingCloudRelax", { to: String(d.to ?? "?") });
+    case "expand_date_window":
+      return t("agent.gee.healingWindowExpand", { days: String(d.delta_days ?? "?") });
+    case "spatial_chunked_reduce":
+      return t("agent.gee.healingQuadtree");
+    case "throttle_concurrency":
+      return t("agent.gee.healingThrottle", { to: String(d.to ?? "?") });
+    case "script_whitelist_retry":
+      return t("agent.gee.healingScriptRetry", { to: String(d.to ?? "?") });
+    case "empty_exhausted_suggestion":
+      return t("agent.gee.healingEmptyExhausted");
+    default:
+      return ev.action;
+  }
+}
+
+function renderHealingAndEecuStrip(
+  healingLogRaw: unknown,
+  estimatedEecuRaw: unknown,
+  t: TranslateFn
+): React.ReactNode {
+  const healingLog: GeeHealingEvent[] = Array.isArray(healingLogRaw)
+    ? healingLogRaw.filter(
+        (ev): ev is GeeHealingEvent =>
+          Boolean(ev && typeof ev === "object" && typeof (ev as GeeHealingEvent).action === "string")
+      )
+    : [];
+  const eecu =
+    typeof estimatedEecuRaw === "number" && Number.isFinite(estimatedEecuRaw) && estimatedEecuRaw > 0
+      ? estimatedEecuRaw
+      : null;
+  if (healingLog.length === 0 && eecu === null) {
+    return null;
+  }
+  return (
+    <div
+      data-testid="gee-healing-strip"
+      className="rounded-sp-md border border-sp-line bg-sp-surface-muted px-3 py-2 flex flex-wrap items-center gap-2 text-xs text-sp-text-secondary"
+    >
+      {eecu !== null && (
+        <span
+          data-testid="gee-eecu-badge"
+          className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0 font-mono text-xs text-sp-text"
+        >
+          {t("agent.gee.eecuEstimateBadge", { seconds: eecu.toFixed(2) })}
+        </span>
+      )}
+      {healingLog.length > 0 && (
+        <>
+          <span className="font-semibold text-sp-text">
+            {t("agent.gee.healingHeading", { count: healingLog.length })}
+          </span>
+          {healingLog.map((ev, idx) => (
+            <span
+              key={`${ev.action}-${idx}`}
+              className="rounded-sp-sm bg-sp-warning-bg text-sp-warning-text px-2 py-0 text-xs"
+            >
+              {formatHealingEventLabel(ev, t)}
+            </span>
+          ))}
+        </>
+      )}
+    </div>
+  );
+}
 import { formatBytes } from "@/shell/api/agentStreamLogic";
 import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 
@@ -118,6 +191,10 @@ export interface GeeStreamCardProps {
   toolArgs?: Record<string, any>;
   summary: Record<string, any>;
   scriptPreview?: string | null;
+  sessionId?: string | null;
+  /** Originating stream event seq used for turn-truncation rollback + artifact registration. */
+  eventSeq?: number | null;
+  runId?: string | null;
   mapWorkspaceId?: MapWorkspaceId;
   onViewOnMap?: () => void;
 }
@@ -252,6 +329,9 @@ export function GeeScriptConfirmCard({
   toolArgs = {},
   summary,
   scriptPreview,
+  sessionId = null,
+  eventSeq = null,
+  runId = null,
   mapWorkspaceId = "manual",
   onViewOnMap,
 }: GeeStreamCardProps) {
@@ -273,7 +353,20 @@ export function GeeScriptConfirmCard({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [scriptDoneResult, setScriptDoneResult] = useState<Record<string, any> | null>(null);
   const [downloadDoneSummary, setDownloadDoneSummary] = useState<Record<string, any> | null>(null);
-  const [showCode, setShowCode] = useState(true);
+  const [showCode, setShowCode] = useState(false);
+  const provenanceDrawerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showCode) return;
+    const node = provenanceDrawerRef.current;
+    if (node && typeof node.scrollIntoView === "function") {
+      try {
+        node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } catch {
+        // Ignore in synthetic jsdom environments that reject smooth options
+      }
+    }
+  }, [showCode]);
   const [resolvedPreview, setResolvedPreview] = useState<{
     approvalId: string;
     script: string | null;
@@ -288,6 +381,7 @@ export function GeeScriptConfirmCard({
     setErrorMsg(null);
     setScriptDoneResult(null);
     setDownloadDoneSummary(null);
+    setShowCode(false);
     setResolvedPreview({ approvalId: "", script: null, settled: false });
   }
 
@@ -334,7 +428,7 @@ export function GeeScriptConfirmCard({
       return;
     }
     let cancelled = false;
-    void geeArtifactGet(artifactId)
+    void geeArtifactGet(artifactId, sessionId)
       .then((rec) => {
         if (!cancelled && rec?.artifact_id === artifactId) {
           setArtifactRecord(rec);
@@ -346,9 +440,9 @@ export function GeeScriptConfirmCard({
     return () => {
       cancelled = true;
     };
-  }, [artifactId]);
+  }, [artifactId, sessionId]);
 
-  // 1) Custom Python `ee` Script Security & Sanity Confirmation Card
+  // 1) Scientist-facing Cloud Analysis Plan & Quota Confirmation Card (de-editorized, read-only provenance drawer)
   if (toolId === "gee_script_inspect" && !scriptDoneResult) {
     const blockedReasons: string[] = Array.isArray(summary?.blocked_reasons)
       ? summary.blocked_reasons
@@ -377,6 +471,37 @@ export function GeeScriptConfirmCard({
       currentResolvedScript || (awaitingRedactedHydration ? "" : rawFallbackCode);
     const envReady = summary?.env_ready === true;
 
+    const layerRec = extractDataLayerRecord(summary?.data_layer_record);
+    const inferredDatasetMatch = codeText.match(/Image(?:Collection)?\(['"]([^'"]+)['"]\)/);
+    const planDataset =
+      layerRec?.dataset_id ||
+      (typeof summary?.dataset_id === "string" && summary.dataset_id.trim()) ||
+      (typeof toolArgs?.asset_id === "string" && toolArgs.asset_id.trim()) ||
+      inferredDatasetMatch?.[1] ||
+      null;
+    const rawScale =
+      layerRec?.analysis_scale_m ??
+      layerRec?.native_scale_m ??
+      (typeof summary?.scale_m === "number" ? summary.scale_m : undefined) ??
+      (typeof toolArgs?.scale_m === "number" ? toolArgs.scale_m : undefined);
+    const planScale = typeof rawScale === "number" && rawScale > 0 ? `${rawScale} m` : null;
+    const planProjection =
+      layerRec?.crs ||
+      (typeof summary?.crs === "string" && summary.crs.trim()) ||
+      (typeof toolArgs?.crs === "string" && toolArgs.crs.trim()) ||
+      t("agent.gee.planDefaultProjection");
+    const planEecu =
+      typeof summary?.estimated_eecu_seconds === "number"
+        ? `${summary.estimated_eecu_seconds.toFixed(1)} EECU-s`
+        : typeof summary?.estimated_eecu === "string" && summary.estimated_eecu.trim()
+          ? summary.estimated_eecu.trim()
+          : t("agent.gee.planDefaultEecu");
+    const planSummary =
+      (typeof summary?.plan_summary === "string" && summary.plan_summary.trim()) ||
+      (typeof summary?.summary === "string" && summary.summary.trim()) ||
+      (typeof toolArgs?.summary === "string" && toolArgs.summary.trim()) ||
+      null;
+
     const handleApproveRun = async () => {
       if (isBlocked || awaitingRedactedHydration || !codeText) return;
       setBusy(true);
@@ -385,7 +510,11 @@ export function GeeScriptConfirmCard({
         const bbox = Array.isArray(toolArgs?.bbox)
           ? (toolArgs.bbox as [number, number, number, number])
           : undefined;
-        const res = await geeScriptExecute(approvalId, codeText, bbox);
+        const res = await geeScriptExecute(approvalId, codeText, bbox, {
+          sessionId,
+          originEventSeq: eventSeq,
+          originRunId: runId,
+        });
         setScriptDoneResult(res);
         if (typeof res?.artifact_id === "string") {
           setArtifactId(res.artifact_id);
@@ -413,12 +542,46 @@ export function GeeScriptConfirmCard({
           </div>
           <button
             type="button"
+            data-testid="cloud-analysis-provenance-toggle"
+            aria-expanded={showCode}
             onClick={() => setShowCode((v) => !v)}
             className="text-[13px] text-sp-text-muted hover:text-sp-text inline-flex items-center gap-1 cursor-pointer"
           >
             <Code2 className="h-3.5 w-3.5" />
             <span>{showCode ? t("agent.gee.hideCode") : t("agent.gee.showCode")}</span>
           </button>
+        </div>
+
+        <div
+          data-testid="cloud-analysis-plan-summary"
+          className="grid grid-cols-2 gap-2 rounded-sp-md border border-sp-line bg-sp-surface-muted p-3 text-xs"
+        >
+          {planDataset && (
+            <div className="flex flex-col gap-1 col-span-2">
+              <span className="text-xs text-sp-text-muted">{t("agent.gee.planDatasetLabel")}</span>
+              <span className="font-mono text-sp-text truncate" title={planDataset}>{planDataset}</span>
+            </div>
+          )}
+          {planScale && (
+            <div className="flex flex-col gap-1">
+              <span className="text-xs text-sp-text-muted">{t("agent.gee.planScaleLabel")}</span>
+              <span className="font-mono text-sp-text">{planScale}</span>
+            </div>
+          )}
+          <div className="flex flex-col gap-1">
+            <span className="text-xs text-sp-text-muted">{t("agent.gee.planProjectionLabel")}</span>
+            <span className="font-mono text-sp-text">{planProjection}</span>
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-xs text-sp-text-muted">{t("agent.gee.planEecuLabel")}</span>
+            <span className="font-mono text-sp-text">{planEecu}</span>
+          </div>
+          {planSummary && (
+            <div className="flex flex-col gap-1 col-span-2">
+              <span className="text-xs text-sp-text-muted">{t("agent.gee.planSummaryLabel")}</span>
+              <span className="text-sp-text leading-relaxed">{planSummary}</span>
+            </div>
+          )}
         </div>
 
         {isBlocked ? (
@@ -495,12 +658,15 @@ export function GeeScriptConfirmCard({
         )}
 
         {showCode && (codeText || awaitingRedactedHydration) && (
-          <pre
-            data-testid="gee-script-code-preview"
-            className="max-h-48 overflow-auto rounded-sp-md border border-sp-line bg-sp-surface-muted p-3 text-xs font-mono text-sp-text leading-relaxed"
-          >
-            {awaitingRedactedHydration ? t("agent.gee.hydratingScriptPreview") : codeText}
-          </pre>
+          <div ref={provenanceDrawerRef} className="flex flex-col gap-1">
+            <span className="text-xs text-sp-text-muted">{t("agent.gee.provenanceDrawerHint")}</span>
+            <pre
+              data-testid="gee-script-code-preview"
+              className="max-h-48 overflow-auto rounded-sp-md border border-sp-line bg-sp-surface-muted p-3 text-xs font-mono text-sp-text leading-relaxed select-text"
+            >
+              {awaitingRedactedHydration ? t("agent.gee.hydratingScriptPreview") : codeText}
+            </pre>
+          </div>
         )}
 
         {errorMsg && (
@@ -671,21 +837,28 @@ export function GeeScriptConfirmCard({
       setBusy(true);
       setErrorMsg(null);
       try {
-        const res = await geeChunkedDownload({
-          asset_id: String(
-            summary?.asset_id || toolArgs?.asset_id || "COPERNICUS/S2_SR_HARMONIZED"
-          ),
-          index_name: toolArgs?.index_name,
-          bands: toolArgs?.bands,
-          reducer: toolArgs?.reducer,
-          bbox: plan?.bbox || toolArgs?.bbox,
-          start_date: toolArgs?.start_date,
-          end_date: toolArgs?.end_date,
-          max_cloud: toolArgs?.max_cloud,
-          scale_m: toolArgs?.scale_m,
-          confirm_full_resolution: fullRes,
-          use_preview_scale: !fullRes,
-        });
+        const res = await geeChunkedDownload(
+          {
+            asset_id: String(
+              summary?.asset_id || toolArgs?.asset_id || "COPERNICUS/S2_SR_HARMONIZED"
+            ),
+            index_name: toolArgs?.index_name,
+            bands: toolArgs?.bands,
+            reducer: toolArgs?.reducer,
+            bbox: plan?.bbox || toolArgs?.bbox,
+            start_date: toolArgs?.start_date,
+            end_date: toolArgs?.end_date,
+            max_cloud: toolArgs?.max_cloud,
+            scale_m: toolArgs?.scale_m,
+            confirm_full_resolution: fullRes,
+            use_preview_scale: !fullRes,
+          },
+          {
+            sessionId,
+            originEventSeq: eventSeq,
+            originRunId: runId,
+          }
+        );
         setDownloadDoneSummary(res);
         if (typeof res?.artifact_id === "string") {
           setArtifactId(res.artifact_id);
@@ -897,13 +1070,25 @@ export function GeeScriptConfirmCard({
         t
       )}
 
-      {artifact && (artifact.tile_url_template || artifact.preview_data_url) && (
+      {renderHealingAndEecuStrip(
+        artifact?.healing_log?.length
+          ? artifact.healing_log
+          : effectiveSummary?.healing_log ?? summary?.healing_log,
+        artifact?.estimated_eecu_seconds ??
+          effectiveSummary?.estimated_eecu_seconds ??
+          summary?.estimated_eecu_seconds,
+        t
+      )}
+
+      {artifact && (artifact.tile_url_template || artifact.preview_data_url || artifact.vector_geojson) && (
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <button
             type="button"
             data-testid="gee-push-to-map-btn"
             onClick={() => {
-              pushGeeArtifactToMap(artifact, "single", mapWorkspaceId);
+              pushGeeArtifactToMap(artifact, "single", mapWorkspaceId, {
+                createdAtEventSeq: eventSeq,
+              });
               onViewOnMap?.();
             }}
             className="h-7 px-3 rounded-sp-md border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover inline-flex items-center gap-2 cursor-pointer"
@@ -916,7 +1101,9 @@ export function GeeScriptConfirmCard({
               type="button"
               data-testid="gee-push-swipe-btn"
               onClick={() => {
-                pushGeeArtifactToMap(artifact, "swipe", mapWorkspaceId);
+                pushGeeArtifactToMap(artifact, "swipe", mapWorkspaceId, {
+                  createdAtEventSeq: eventSeq,
+                });
                 onViewOnMap?.();
               }}
               className="h-7 px-3 rounded-sp-md bg-sp-accent/12 border border-sp-accent/40 text-[13px] font-semibold text-sp-accent hover:bg-sp-accent/18 inline-flex items-center gap-2 cursor-pointer"

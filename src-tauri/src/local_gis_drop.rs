@@ -1,7 +1,7 @@
 use base64::Engine as _;
-use insar_application_service::{
-    ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest, ApplicationService,
-};
+#[cfg(test)]
+use insar_application_service::ApplicationAoiImportRequest;
+use insar_application_service::{ApplicationAoiNormalizeRequest, ApplicationService};
 use insar_gis::LazyNativeGisEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +14,7 @@ const MAX_PREVIEW_DIM: u32 = 1024;
 
 const RASTER_EXTENSIONS: &[&str] = &["tif", "tiff", "vrt", "img", "jp2", "nc", "h5", "he5", "hdf"];
 const VECTOR_EXTENSIONS: &[&str] = &["shp", "zip", "geojson", "json", "kml", "kmz", "gpkg"];
-const RASTER_PREVIEW_EXTENSIONS: &[&str] = &["tif", "tiff", "img", "jp2"];
+const RASTER_PREVIEW_EXTENSIONS: &[&str] = &["tif", "tiff", "img", "jp2", "nc"];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct InspectLocalGisFileRequest {
@@ -378,8 +378,10 @@ pub fn inspect_local_gis_file(
     if VECTOR_EXTENSIONS.contains(&ext.as_str()) {
         return inspect_vector_file(
             service,
+            engine,
             &mut opened,
             trimmed,
+            path,
             &file_name,
             &ext,
             &ext_dot,
@@ -412,6 +414,26 @@ fn inspect_raster_file(
             &owned_engine
         }
     };
+
+    let mut netcdf4_err: Option<String> = None;
+    if ext == "nc" && size_bytes <= MAX_RASTER_PREVIEW_BYTES {
+        let max_dim = request
+            .max_preview_dim
+            .unwrap_or(DEFAULT_MAX_PREVIEW_DIM)
+            .clamp(MIN_PREVIEW_DIM, MAX_PREVIEW_DIM);
+        match inspect_and_render_netcdf4_raster(
+            path,
+            trimmed_path,
+            file_name,
+            ext_dot,
+            size_bytes,
+            request.render_preview,
+            max_dim as usize,
+        ) {
+            Ok(nc_val) => return nc_val,
+            Err(err) => netcdf4_err = Some(err),
+        }
+    }
 
     let mut driver: Option<String> = None;
     let mut width: Option<u64> = None;
@@ -520,6 +542,19 @@ fn inspect_raster_file(
         can_map_preview = true;
     }
 
+    if let Some(nc_err) = netcdf4_err {
+        if !can_map_preview && map_preview_reason.is_none() {
+            map_preview_reason = Some(nc_err.clone());
+        }
+        if !can_map_preview {
+            if let Some(reason) = map_preview_reason.as_mut() {
+                if !reason.contains(&nc_err) {
+                    *reason = format!("{reason}（NetCDF-4 解析失败：{nc_err}）");
+                }
+            }
+        }
+    }
+
     json!({
         "ok": true,
         "kind": "raster",
@@ -548,6 +583,58 @@ fn inspect_raster_file(
 }
 
 const MAX_GEOJSON_INSPECT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EAGER_AOI_NORMALIZE_FEATURES: usize = 64;
+const MAX_EAGER_AOI_NORMALIZE_RINGS: usize = 128;
+const MAX_EAGER_AOI_NORMALIZE_VERTICES: usize = 4_000;
+
+fn within_eager_aoi_normalize_budget(features: &[Value]) -> bool {
+    if features.len() > MAX_EAGER_AOI_NORMALIZE_FEATURES {
+        return false;
+    }
+    let mut rings = 0usize;
+    let mut vertices = 0usize;
+    for feature in features {
+        let Some(geom) = feature.get("geometry") else {
+            continue;
+        };
+        let Some(coords) = geom.get("coordinates").and_then(Value::as_array) else {
+            continue;
+        };
+        match geom.get("type").and_then(Value::as_str) {
+            Some("Polygon") => {
+                rings = rings.saturating_add(coords.len());
+                if rings > MAX_EAGER_AOI_NORMALIZE_RINGS {
+                    return false;
+                }
+                for ring in coords {
+                    vertices = vertices.saturating_add(ring.as_array().map_or(0, Vec::len));
+                    if vertices > MAX_EAGER_AOI_NORMALIZE_VERTICES {
+                        return false;
+                    }
+                }
+            }
+            Some("MultiPolygon") => {
+                for poly in coords {
+                    let Some(poly_rings) = poly.as_array() else {
+                        continue;
+                    };
+                    rings = rings.saturating_add(poly_rings.len());
+                    if rings > MAX_EAGER_AOI_NORMALIZE_RINGS {
+                        return false;
+                    }
+                    for ring in poly_rings {
+                        vertices = vertices.saturating_add(ring.as_array().map_or(0, Vec::len));
+                        if vertices > MAX_EAGER_AOI_NORMALIZE_VERTICES {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
 
 fn is_valid_geojson_position(val: &Value) -> bool {
     let Some(arr) = val.as_array() else {
@@ -836,6 +923,7 @@ fn inspect_geojson_file_handle(
     // Only normalize polygonal features for optional one-click "Set as AOI";
     // Point/LineString layers remain directly previewable on the map.
     let mut aoi_geometry = Value::Null;
+    let mut aoi_geometry_deferred = false;
     if render_preview && wgs84_bbox.is_some() {
         let polygonal_features: Vec<Value> = fc
             .get("features")
@@ -846,19 +934,23 @@ fn inspect_geojson_file_handle(
             .cloned()
             .collect();
         if !polygonal_features.is_empty() {
-            let poly_fc = json!({
-                "type": "FeatureCollection",
-                "features": polygonal_features,
-            });
-            if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
-                geojson: poly_fc,
-                feature_ids: Vec::new(),
-                name_field: display_field.clone(),
-                download_mode: Some("merge".to_owned()),
-            }) {
-                if let Some(geom) = norm.get("geometry") {
-                    aoi_geometry = geom.clone();
+            if within_eager_aoi_normalize_budget(&polygonal_features) {
+                let poly_fc = json!({
+                    "type": "FeatureCollection",
+                    "features": polygonal_features,
+                });
+                if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
+                    geojson: poly_fc,
+                    feature_ids: Vec::new(),
+                    name_field: display_field.clone(),
+                    download_mode: Some("merge".to_owned()),
+                }) {
+                    if let Some(geom) = norm.get("geometry") {
+                        aoi_geometry = geom.clone();
+                    }
                 }
+            } else {
+                aoi_geometry_deferred = true;
             }
         }
     }
@@ -883,6 +975,7 @@ fn inspect_geojson_file_handle(
         "preview_data_url": Value::Null,
         "vector_geojson": if render_preview { fc } else { Value::Null },
         "aoi_geometry": aoi_geometry,
+        "aoi_geometry_deferred": aoi_geometry_deferred,
         "metadata": {
             "driver": ext.to_ascii_uppercase(),
             "width": Value::Null,
@@ -897,17 +990,320 @@ fn inspect_geojson_file_handle(
     })
 }
 
+const MAX_MAP_VECTOR_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn read_shapefile_sidecars(shp_path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    use std::io::Read;
+    let Some(parent) = shp_path.parent() else {
+        return Ok(Vec::new());
+    };
+    let Some(stem) = shp_path.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let mut bundle = Vec::new();
+    for side_ext in ["dbf", "prj", "cpg", "shx", "DBF", "PRJ", "CPG", "SHX"] {
+        let file_label = format!("{stem}.{side_ext}");
+        let candidate = parent.join(&file_label);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_file() {
+                    return Err(format!(
+                        "Shapefile 附属文件 {file_label} 为不安全链接或非普通文件，已拒绝读取"
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(format!(
+                    "Shapefile 附属文件 {file_label} 状态异常或存在不安全链接，已拒绝读取"
+                ));
+            }
+        }
+        match insar_gis::open_regular_file_readonly_nofollow(&candidate) {
+            Ok(f) => {
+                let mut data = Vec::new();
+                if f.take(MAX_MAP_VECTOR_FILE_BYTES + 1)
+                    .read_to_end(&mut data)
+                    .is_ok()
+                    && (data.len() as u64) <= MAX_MAP_VECTOR_FILE_BYTES
+                {
+                    bundle.push((file_label, data));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(format!(
+                    "Shapefile 附属文件 {file_label} 为不安全链接，已拒绝读取"
+                ));
+            }
+        }
+    }
+    Ok(bundle)
+}
+
+fn hydro_color_ramp(t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let stops: [(f32, [f32; 3]); 4] = [
+        (0.0, [56.0, 224.0, 242.0]),
+        (0.35, [20.0, 168.0, 228.0]),
+        (0.7, [29.0, 99.0, 216.0]),
+        (1.0, [49.0, 46.0, 158.0]),
+    ];
+    for win in stops.windows(2) {
+        let (t0, c0) = win[0];
+        let (t1, c1) = win[1];
+        if t <= t1 {
+            let f = if (t1 - t0).abs() < 1e-6 {
+                0.0
+            } else {
+                ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+            };
+            return [
+                (c0[0] + (c1[0] - c0[0]) * f).round() as u8,
+                (c0[1] + (c1[1] - c0[1]) * f).round() as u8,
+                (c0[2] + (c1[2] - c0[2]) * f).round() as u8,
+                226,
+            ];
+        }
+    }
+    [49, 46, 158, 226]
+}
+
+fn inspect_and_render_netcdf4_raster(
+    path: &Path,
+    trimmed_path: &str,
+    file_name: &str,
+    ext_dot: &str,
+    size_bytes: u64,
+    render_preview: bool,
+    max_dim: usize,
+) -> Result<Value, String> {
+    let sample = insar_download::read_swot_netcdf4_raster_sample(path, max_dim)?;
+    let sh = sample.sampled_height;
+    let sw = sample.sampled_width;
+    if sh == 0 || sw == 0 || sample.values.len() != sh * sw {
+        return Err("NetCDF-4 采样栅格尺寸无效".to_owned());
+    }
+
+    let (lons, lats): (Vec<f64>, Vec<f64>) = match sample.coords {
+        insar_download::NetcdfCoordGrid::Geographic2D { lons, lats } => (lons, lats),
+        insar_download::NetcdfCoordGrid::Axes1D {
+            xs,
+            ys,
+            is_geographic: true,
+        } => {
+            let mut out_lons = Vec::with_capacity(sh * sw);
+            let mut out_lats = Vec::with_capacity(sh * sw);
+            for &y in &ys {
+                for &x in &xs {
+                    out_lons.push(x);
+                    out_lats.push(y);
+                }
+            }
+            (out_lons, out_lats)
+        }
+        insar_download::NetcdfCoordGrid::Axes1D {
+            xs,
+            ys,
+            is_geographic: false,
+        } => {
+            let wkt = sample
+                .crs_wkt
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "投影 NetCDF-4 缺少 crs_wkt 定义".to_owned())?;
+            let mut coords_json = Vec::with_capacity(sh * sw);
+            for &y in &ys {
+                for &x in &xs {
+                    coords_json.push(json!([x, y]));
+                }
+            }
+            let mut mp = json!({
+                "type": "Feature",
+                "properties": {},
+                "geometry": {
+                    "type": "MultiPoint",
+                    "coordinates": coords_json,
+                }
+            });
+            let transformed = insar_gis::transform_geojson_with_wkt_standalone(&mut mp, wkt)
+                .map_err(|e| format!("NetCDF-4 WKT 坐标逆投影失败: {e}"))?;
+            if !transformed {
+                return Err("当前 NetCDF-4 投影坐标系暂未内置离线转换公式".to_owned());
+            }
+            let arr = mp
+                .get("geometry")
+                .and_then(|g| g.get("coordinates"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| "逆投影结果坐标缺失".to_owned())?;
+            let mut out_lons = Vec::with_capacity(arr.len());
+            let mut out_lats = Vec::with_capacity(arr.len());
+            for pt in arr {
+                let lon = pt.get(0).and_then(Value::as_f64).unwrap_or(f64::NAN);
+                let lat = pt.get(1).and_then(Value::as_f64).unwrap_or(f64::NAN);
+                out_lons.push(lon);
+                out_lats.push(lat);
+            }
+            (out_lons, out_lats)
+        }
+    };
+
+    let mut west = f64::INFINITY;
+    let mut south = f64::INFINITY;
+    let mut east = f64::NEG_INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    let mut finite_vals: Vec<f32> = Vec::new();
+    for idx in 0..(sh * sw) {
+        let lon = lons[idx];
+        let lat = lats[idx];
+        if !lon.is_finite()
+            || !lat.is_finite()
+            || !(-180.0..=180.0).contains(&lon)
+            || !(-90.0..=90.0).contains(&lat)
+        {
+            continue;
+        }
+        west = west.min(lon);
+        south = south.min(lat);
+        east = east.max(lon);
+        north = north.max(lat);
+        let v = sample.values[idx];
+        if v.is_finite() {
+            finite_vals.push(v);
+        }
+    }
+    if !west.is_finite() || !south.is_finite() {
+        return Err("NetCDF-4 中未提取到有效经纬度范围".to_owned());
+    }
+    if east - west > 180.0 && lons.iter().filter(|v| v.is_finite()).count() > 2 {
+        // Sampled cells straddle the antimeridian: a single WGS84 bbox would
+        // stretch from -179.9 to 179.9 across the whole globe. Fail closed.
+        return Err(format!(
+            "该 NetCDF-4 栅格跨 180° 反子午线（经度跨度 {:.1}°），暂不支持一键上图以免跨全球拉伸渲染",
+            east - west
+        ));
+    }
+    if (east - west).abs() < 1e-5 {
+        west = (west - 0.002).max(-180.0);
+        east = (east + 0.002).min(180.0);
+    }
+    if (north - south).abs() < 1e-5 {
+        south = (south - 0.002).max(-90.0);
+        north = (north + 0.002).min(90.0);
+    }
+    let bbox = [west, south, east, north];
+    if !valid_wgs84_bbox(bbox) {
+        return Err("NetCDF-4 地理范围超出有效 WGS84 区间".to_owned());
+    }
+
+    let mut preview_data_url = Value::Null;
+    if render_preview {
+        finite_vals.sort_by(|a, b| a.total_cmp(b));
+        let (vmin, vmax) = if finite_vals.is_empty() {
+            (0.0_f32, 1.0_f32)
+        } else {
+            let lo = finite_vals[(finite_vals.len() * 2 / 100).min(finite_vals.len() - 1)];
+            let hi = finite_vals[(finite_vals.len() * 98 / 100).min(finite_vals.len() - 1)];
+            if (hi - lo).abs() < 1e-6 {
+                (lo - 0.5, hi + 0.5)
+            } else {
+                (lo, hi)
+            }
+        };
+
+        let lon_span = (east - west).max(1e-6);
+        let lat_span = (north - south).max(1e-6);
+        let max_canvas = max_dim.clamp(64, 1024);
+        let (out_w, out_h) = if lon_span >= lat_span {
+            let w = max_canvas.min((sw * 2).max(128));
+            let h = (((w as f64) * (lat_span / lon_span)).round() as usize).clamp(64, max_canvas);
+            (w, h)
+        } else {
+            let h = max_canvas.min((sh * 2).max(128));
+            let w = (((h as f64) * (lon_span / lat_span)).round() as usize).clamp(64, max_canvas);
+            (w, h)
+        };
+        let splat_x = ((out_w / sw.max(1)) / 2 + 1).min(4);
+        let splat_y = ((out_h / sh.max(1)) / 2 + 1).min(4);
+        let mut rgba = vec![0_u8; out_w * out_h * 4];
+        for idx in 0..(sh * sw) {
+            let val = sample.values[idx];
+            if !val.is_finite() {
+                continue;
+            }
+            let lon = lons[idx];
+            let lat = lats[idx];
+            if !lon.is_finite() || !lat.is_finite() {
+                continue;
+            }
+            let cx = (((lon - west) / lon_span) * ((out_w - 1) as f64)).round() as isize;
+            let cy = (((north - lat) / lat_span) * ((out_h - 1) as f64)).round() as isize;
+            let norm = (val - vmin) / (vmax - vmin);
+            let color = hydro_color_ramp(norm);
+            for dy in -(splat_y as isize)..=(splat_y as isize) {
+                let py = cy + dy;
+                if py < 0 || py >= out_h as isize {
+                    continue;
+                }
+                for dx in -(splat_x as isize)..=(splat_x as isize) {
+                    let px = cx + dx;
+                    if px < 0 || px >= out_w as isize {
+                        continue;
+                    }
+                    let off = ((py as usize) * out_w + (px as usize)) * 4;
+                    rgba[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        let png_bytes = insar_gis::encode_rgba_png_bytes(out_w as u32, out_h as u32, &rgba, true)
+            .map_err(|e| format!("NetCDF-4 PNG 编码失败: {e}"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        preview_data_url = Value::String(format!("data:image/png;base64,{encoded}"));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "kind": "raster",
+        "path": trimmed_path,
+        "file_name": file_name,
+        "extension": ext_dot,
+        "size_bytes": size_bytes,
+        "can_map_preview": true,
+        "map_preview_reason": Value::Null,
+        "crs": sample.crs_wkt.unwrap_or_else(|| "EPSG:4326".to_owned()),
+        "wgs84_bbox": bbox,
+        "preview_data_url": preview_data_url,
+        "vector_geojson": Value::Null,
+        "aoi_geometry": Value::Null,
+        "metadata": {
+            "driver": "NetCDF-4/HDF5",
+            "width": sample.full_width,
+            "height": sample.full_height,
+            "band_count": 1,
+            "dtype": "float32",
+            "variable": sample.variable_name,
+            "units": sample.units,
+            "feature_count": Value::Null,
+            "fields": [],
+            "display_field": Value::Null,
+        }
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_vector_file(
     service: &ApplicationService,
+    engine: Option<&LazyNativeGisEngine>,
     opened_file: &mut std::fs::File,
     trimmed_path: &str,
+    path: &Path,
     file_name: &str,
     ext: &str,
     ext_dot: &str,
     size_bytes: u64,
     render_preview: bool,
 ) -> Value {
+    use std::io::{Read, Seek, SeekFrom};
     if ext == "geojson" || ext == "json" {
         return inspect_geojson_file_handle(
             service,
@@ -948,12 +1344,64 @@ fn inspect_vector_file(
         });
     }
 
-    let import_req = ApplicationAoiImportRequest {
-        source: "path".to_owned(),
-        path: Some(trimmed_path.to_owned()),
-        ..Default::default()
+    if size_bytes > MAX_MAP_VECTOR_FILE_BYTES {
+        return error_result(format!("该 .{ext} 文件超过 128 MB 地图叠加边界"));
+    }
+    if opened_file.seek(SeekFrom::Start(0)).is_err() {
+        return error_result("文件不存在或无法读取");
+    }
+    let mut bytes = Vec::new();
+    if opened_file
+        .take(MAX_MAP_VECTOR_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || (bytes.len() as u64) > MAX_MAP_VECTOR_FILE_BYTES
+    {
+        return error_result("文件读取失败或超过 128 MB 上限");
+    }
+    let bundle = if ext == "shp" {
+        match read_shapefile_sidecars(path) {
+            Ok(sidecars) => sidecars,
+            Err(reason) => {
+                return json!({
+                    "ok": true,
+                    "kind": "vector",
+                    "path": trimmed_path,
+                    "file_name": file_name,
+                    "extension": ext_dot,
+                    "size_bytes": size_bytes,
+                    "can_map_preview": false,
+                    "map_preview_reason": format!("矢量文件暂无法直接叠加到地图（{reason}），仍可拖入对话区交给 AI 分析"),
+                    "crs": Value::Null,
+                    "wgs84_bbox": Value::Null,
+                    "preview_data_url": Value::Null,
+                    "vector_geojson": Value::Null,
+                    "aoi_geometry": Value::Null,
+                    "metadata": {
+                        "driver": ext.to_ascii_uppercase(),
+                        "width": Value::Null,
+                        "height": Value::Null,
+                        "band_count": Value::Null,
+                        "dtype": Value::Null,
+                        "feature_count": Value::Null,
+                        "fields": [],
+                        "display_field": Value::Null,
+                    }
+                });
+            }
+        }
+    } else {
+        Vec::new()
     };
-    match service.aoi_import(&import_req) {
+    let owned_engine;
+    let active_engine = match engine {
+        Some(e) => e,
+        None => {
+            owned_engine = LazyNativeGisEngine::discover_product();
+            &owned_engine
+        }
+    };
+    match active_engine.import_map_vector_layer(file_name, &bytes, &bundle) {
         Ok(preview) => {
             let feature_count = preview.get("total_features").and_then(Value::as_u64);
             let fields = preview
@@ -963,18 +1411,43 @@ fn inspect_vector_file(
                 .unwrap_or_else(|| json!([]));
             let display_field = preview.get("display_field").cloned().unwrap_or(Value::Null);
             let geojson = preview.get("geojson").cloned().unwrap_or(Value::Null);
-            let (wgs84_bbox, resolved_crs, bbox_truncated) =
-                resolve_vector_bbox_and_crs(&preview, &geojson);
+            let bbox_truncated = preview
+                .get("features_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let wgs84_bbox = union_geojson_bbox_including_degenerate(&geojson)
+                .or_else(|| resolve_vector_bbox_and_crs(&preview, &geojson).0);
+            let resolved_crs = wgs84_bbox.map(|_| "EPSG:4326".to_owned());
             let mut aoi_geometry = Value::Null;
+            let mut aoi_geometry_deferred = false;
             if render_preview && geojson.is_object() && wgs84_bbox.is_some() {
-                if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
-                    geojson: geojson.clone(),
-                    feature_ids: Vec::new(),
-                    name_field: display_field.as_str().map(ToOwned::to_owned),
-                    download_mode: Some("merge".to_owned()),
-                }) {
-                    if let Some(geom) = norm.get("geometry") {
-                        aoi_geometry = geom.clone();
+                let polygonal_features: Vec<Value> = geojson
+                    .get("features")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| f.get("geometry").is_some_and(is_polygonal_geometry))
+                    .take(500)
+                    .cloned()
+                    .collect();
+                if !polygonal_features.is_empty() {
+                    if within_eager_aoi_normalize_budget(&polygonal_features) {
+                        let poly_fc = json!({
+                            "type": "FeatureCollection",
+                            "features": polygonal_features,
+                        });
+                        if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
+                            geojson: poly_fc,
+                            feature_ids: Vec::new(),
+                            name_field: display_field.as_str().map(ToOwned::to_owned),
+                            download_mode: Some("merge".to_owned()),
+                        }) {
+                            if let Some(geom) = norm.get("geometry") {
+                                aoi_geometry = geom.clone();
+                            }
+                        }
+                    } else {
+                        aoi_geometry_deferred = true;
                     }
                 }
             }
@@ -1001,6 +1474,7 @@ fn inspect_vector_file(
                 "preview_data_url": Value::Null,
                 "vector_geojson": if render_preview { geojson } else { Value::Null },
                 "aoi_geometry": aoi_geometry,
+                "aoi_geometry_deferred": aoi_geometry_deferred,
                 "metadata": {
                     "driver": ext.to_ascii_uppercase(),
                     "width": Value::Null,
@@ -1015,12 +1489,7 @@ fn inspect_vector_file(
             })
         }
         Err(err) => {
-            let reason = match &err {
-                insar_application_service::ApplicationServiceError::InvalidRequest { reason } => {
-                    reason.clone()
-                }
-                other => other.to_string(),
-            };
+            let reason = err.to_string();
             if ext == "json" || ext == "zip" {
                 return error_result(format!("该 .{ext} 文件不是有效的矢量数据（{reason}）"));
             }
@@ -1729,6 +2198,141 @@ mod tests {
             },
         );
         assert_eq!(hello_res["ok"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_438_polygon_shapefile_zip_loads_under_500ms_debug() {
+        use std::io::Write;
+        let dir = temp_dir("swot_438_poly_perf");
+        let zip_path = dir.join("synthetic_lakesp_438.zip");
+
+        // Build a valid Shapefile (type 5 = Polygon) with 438 lake polygons,
+        // including a complex multi-part polygon with holes & islands inside holes.
+        let mut shp_records: Vec<u8> = Vec::new();
+        for i in 0..438u32 {
+            let ox = 32.0 + (i % 22) as f64 * 0.25;
+            let oy = -2.0 + (i / 22) as f64 * 0.25;
+            let (parts, pts): (Vec<i32>, Vec<[f64; 2]>) = if i == 0 {
+                // 1 outer ring + 20 disjoint holes
+                let mut parts = vec![0i32];
+                let mut pts = vec![
+                    [ox, oy],
+                    [ox + 0.2, oy],
+                    [ox + 0.2, oy + 0.2],
+                    [ox, oy + 0.2],
+                    [ox, oy],
+                ];
+                for h in 0..20u32 {
+                    parts.push(pts.len() as i32);
+                    let hx = ox + 0.01 + (h % 5) as f64 * 0.035;
+                    let hy = oy + 0.01 + (h / 5) as f64 * 0.035;
+                    pts.extend_from_slice(&[
+                        [hx, hy],
+                        [hx, hy + 0.02],
+                        [hx + 0.02, hy + 0.02],
+                        [hx + 0.02, hy],
+                        [hx, hy],
+                    ]);
+                }
+                (parts, pts)
+            } else {
+                (
+                    vec![0i32],
+                    vec![
+                        [ox, oy],
+                        [ox + 0.1, oy],
+                        [ox + 0.1, oy + 0.1],
+                        [ox, oy + 0.1],
+                        [ox, oy],
+                    ],
+                )
+            };
+            let content_len = 44 + parts.len() * 4 + pts.len() * 16;
+            shp_records.extend_from_slice(&(i + 1).to_be_bytes());
+            shp_records.extend_from_slice(&((content_len / 2) as i32).to_be_bytes());
+            shp_records.extend_from_slice(&5i32.to_le_bytes()); // Polygon
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &[x, y] in &pts {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            for v in [min_x, min_y, max_x, max_y] {
+                shp_records.extend_from_slice(&v.to_le_bytes());
+            }
+            shp_records.extend_from_slice(&(parts.len() as i32).to_le_bytes());
+            shp_records.extend_from_slice(&(pts.len() as i32).to_le_bytes());
+            for p in &parts {
+                shp_records.extend_from_slice(&p.to_le_bytes());
+            }
+            for &[x, y] in &pts {
+                shp_records.extend_from_slice(&x.to_le_bytes());
+                shp_records.extend_from_slice(&y.to_le_bytes());
+            }
+        }
+        let mut shp = vec![0u8; 100];
+        shp[0..4].copy_from_slice(&9994i32.to_be_bytes());
+        let file_len_words = ((100 + shp_records.len()) / 2) as i32;
+        shp[24..28].copy_from_slice(&file_len_words.to_be_bytes());
+        shp[28..32].copy_from_slice(&1000i32.to_le_bytes());
+        shp[32..36].copy_from_slice(&5i32.to_le_bytes());
+        for (off, v) in [(36, 32.0f64), (44, -2.0f64), (52, 38.0f64), (60, 4.0f64)] {
+            shp[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        shp.extend_from_slice(&shp_records);
+
+        let prj = br#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let file = fs::File::create(&zip_path).expect("create zip");
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("synthetic_lakesp_438.shp", opts)
+            .expect("start shp");
+        writer.write_all(&shp).expect("write shp");
+        writer
+            .start_file("synthetic_lakesp_438.prj", opts)
+            .expect("start prj");
+        writer.write_all(prj).expect("write prj");
+        writer.finish().expect("finish zip");
+
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::discover_product();
+        let t0 = std::time::Instant::now();
+        let res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: zip_path.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(res["ok"], true, "res={res}");
+        assert_eq!(res["can_map_preview"], true);
+        assert_eq!(res["metadata"]["feature_count"], 438);
+        assert!(res["vector_geojson"]["features"].as_array().unwrap().len() == 438);
+        // Must skip the slow eager aoi_normalize merge on large multi-polygon layers
+        assert!(res["aoi_geometry"].is_null());
+        assert_eq!(res["aoi_geometry_deferred"], true);
+        // Polygon 0 retains all 20 interior holes
+        assert_eq!(
+            res["vector_geojson"]["features"][0]["geometry"]["coordinates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            21
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "438-polygon LakeSP zip took {elapsed:?} (expected < 500ms in debug mode)"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

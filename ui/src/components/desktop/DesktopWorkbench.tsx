@@ -101,6 +101,7 @@ import {
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
+import { resetWorkspaceLayers } from "@/lib/mapLayerStore";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import {
   getWorkbenchToolOptions,
@@ -150,6 +151,7 @@ import {
   cacheImportedAgentWorkbenchBatch,
   getAgentSessionWorkspaceState,
   importAgentWorkbenchBatch,
+  dropAgentSessionWorkspaceCache,
   peekAgentSessionWorkspaceState,
   projectAgentSessionBatchCollection,
   reconcileAgentSessionWorkspaceAfterTruncate,
@@ -659,6 +661,7 @@ import {
   migrateWorkspaceGeeLayers,
   pushGeeArtifactToMap,
   resetWorkspaceGeeLayers,
+  truncateWorkspaceGeeLayersFromSeq,
   type GeeArtifactRecord,
 } from "@/lib/geeCloudSuiteClient";
 import type { GeeSyncedResultsPayload } from "@/components/desktop/GeeCatalogAutocomplete";
@@ -714,6 +717,7 @@ const OPEN_GEODATA_RESOURCE_TO_DATASET: Record<string, string> = {
   "science.nasa.black-marble.v1": "nasa_black_marble",
   "science.nasa.emit.l2a.v1": "nasa_emit",
   "science.nasa.ecostress.l2t.v1": "nasa_ecostress",
+  "science.swot.l2-hr.hydrology.v1": "swot_l2_hydrology",
   "science.dlr.enmap.l2a.v1": "dlr_enmap",
   "science.aws.sentinel-1-grd.v1": "aws_sentinel1_grd",
   "science.noaa.aws-weather.v1": "noaa_aws_weather",
@@ -2177,6 +2181,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return;
     }
     const meta = (activeScene.native_metadata || {}) as Record<string, unknown>;
+    const hasLiveGeeTiles =
+      typeof meta.tile_url_template === "string" && meta.tile_url_template.trim().length > 0;
+    if (activeScene.scene_id.startsWith("gee-composite::") && hasLiveGeeTiles) {
+      // Live GEE XYZ tiles are owned by `GeeLayerStackHud` / `mapLayerStore`; never mount a
+      // duplicate static PNG `geodataRasterOverlay` on top (which would hide dynamic restyles).
+      setGeodataRasterOverlay((prev) =>
+        prev && prev.id.startsWith("gee-composite::") ? null : prev,
+      );
+      return;
+    }
     const previewUrl =
       thumbnailUrlFor(activeScene) ||
       (typeof meta.preview_url === "string" && meta.preview_url.trim()
@@ -4226,6 +4240,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             gemSlipType: "ALL",
             gemMinSlipRate: "",
             gemFaultQuery: "",
+            swotSubtype: "ALL",
+            swotCycle: "",
+            swotPass: "",
+            swotContinent: "ALL",
           });
         }
         const dateResolution = resolveDateWindowOnResourceSwitch({
@@ -4410,6 +4428,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleAgentSessionTruncated = useCallback(
     async (info: {
       sessionId: string;
+      beforeSeq?: number;
       keptBatchIds: string[];
       restoreWorkspace: boolean;
       aoiRestored: boolean;
@@ -4418,6 +4437,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }) => {
       const sid = info.sessionId;
       if (info.restoreWorkspace) {
+        if (typeof info.beforeSeq === "number" && info.beforeSeq > 0) {
+          truncateWorkspaceGeeLayersFromSeq(`agent:${sid}`, info.beforeSeq);
+        }
         agentSessionClearGenerationsRef.current.bump(sid);
         const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
         const reconciled = reconcileAgentSessionWorkspaceAfterTruncate(sid, {
@@ -6562,6 +6584,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             keyword = `${openStartDate}..${openEndDate}|${pickSub(["EMITL2ARFL", "EMITL2BMIN"], "EMITL2ARFL")}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.nasa.ecostress.l2t.v1") {
             keyword = `${openStartDate}..${openEndDate}|${pickSub(["ECO_L2T_LSTE", "ECO_L2T_LSTE_EMIS", "ECO_L3T_JET"], "ECO_L2T_LSTE")}|${actionSuffix}`;
+          } else if (effectiveResourceId === "science.swot.l2-hr.hydrology.v1") {
+            const swotSub = pickSub(["ALL", "LakeSP", "RiverSP", "Raster"], "ALL");
+            keyword = `${openStartDate}..${openEndDate}|${swotSub}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.dlr.enmap.l2a.v1") {
             keyword = `${openStartDate}..${openEndDate}|ENMAP_HSI_L2A|search`;
           } else if (effectiveResourceId === "science.aws.sentinel-1-grd.v1") {
@@ -6702,7 +6727,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     reducer: toolOpts.geeTemporalStat || "median",
                   },
                 }
-              : {}),
+              : dedicatedDataset === "swot_l2_hydrology"
+                ? {
+                    gee_params: {
+                      subproduct: pickSub(["ALL", "LakeSP", "RiverSP", "Raster"], "ALL"),
+                      subtype:
+                        toolOpts.swotSubtype && toolOpts.swotSubtype !== "ALL"
+                          ? toolOpts.swotSubtype
+                          : undefined,
+                      cycle: toolOpts.swotCycle?.trim() ? Number(toolOpts.swotCycle.trim()) : undefined,
+                      pass: toolOpts.swotPass?.trim() ? Number(toolOpts.swotPass.trim()) : undefined,
+                      continent_code:
+                        pickSub(["ALL", "LakeSP", "RiverSP", "Raster"], "ALL") !== "Raster" &&
+                        toolOpts.swotContinent &&
+                        toolOpts.swotContinent !== "ALL"
+                          ? toolOpts.swotContinent
+                          : undefined,
+                    },
+                  }
+                : {}),
           });
           if (isExplicitDownload) {
             void taskOverviewSource.refreshNow().catch(() => {});
@@ -6882,11 +6925,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     start_date: openStartDate,
                     end_date: openEndDate,
                     ...(activeNisarLevel ? { nisar_level: activeNisarLevel } : {}),
+                    ...((res as { pagination_truncated?: unknown }).pagination_truncated === true
+                      ? { cmr_pagination_truncated: true }
+                      : {}),
                   },
+                  // SWOT CMR search responses report the authoritative hit count
+                  // as `cmr_hits` (with `pagination_truncated`), not `total`:
+                  // never present a truncated page count as the full total.
                   remoteTotal:
                     typeof res.total === "number" && Number.isFinite(res.total)
                       ? res.total
-                      : mapped.length,
+                      : typeof (res as { cmr_hits?: unknown }).cmr_hits === "number" &&
+                          Number.isFinite((res as { cmr_hits?: number }).cmr_hits)
+                        ? ((res as { cmr_hits?: number }).cmr_hits as number)
+                        : mapped.length,
                   ...staleRetirementCtx,
                 },
               );
@@ -6940,7 +6992,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   || effectiveResourceId === "science.aria.s1-gunw.v1"
                   || effectiveResourceId === "science.nasa.black-marble.v1"
                   || effectiveResourceId === "science.nasa.emit.l2a.v1"
-                  || effectiveResourceId === "science.nasa.ecostress.l2t.v1")
+                  || effectiveResourceId === "science.nasa.ecostress.l2t.v1"
+                  || effectiveResourceId === "science.swot.l2-hr.hydrology.v1")
                   ? translate("mapWorkbench.desktop.authHintEarthdataScience")
                   : mapped.length > 0 && effectiveResourceId === "science.dlr.enmap.l2a.v1"
                   ? translate("mapWorkbench.desktop.authHintDlrEnmap")
@@ -10093,7 +10146,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       || activeResourceId.includes("landsat")
       || activeResourceId.startsWith("science.hls.");
     const isGeeProvider = !isOpticalGranule && getActiveDatasetProvider(activeResourceId) === "gee";
-    if (!isAgentIsolatedCall && isNisarLBandMultiRoute && action === "download") {
+    const isSwotL2MultiRoute = activeResourceId === "science.swot.l2-hr.hydrology.v1";
+    if (!isAgentIsolatedCall && (isNisarLBandMultiRoute || isSwotL2MultiRoute) && action === "download") {
       if (isSourceSearchOnly(activeResourceId)) {
         setTaskOutcomeNotice({
           tone: "danger",
@@ -10806,7 +10860,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       || activeResourceId.includes("landsat")
       || activeResourceId.startsWith("science.hls.");
     const isGeeProvider = !isOpticalGranule && getActiveDatasetProvider(activeResourceId) === "gee";
-    if (isNisarLBandMultiRoute) {
+    const isSwotL2MultiRoute = activeResourceId === "science.swot.l2-hr.hydrology.v1";
+    if (isNisarLBandMultiRoute || isSwotL2MultiRoute) {
       const selectedIds = Array.from(checkedSceneIds);
       if (selectedIds.length === 0) return;
       const frozenCheckedRows = selectedIds
@@ -14341,6 +14396,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     agentSessionMemory.clear();
                     setHasActiveAgentSession(false);
                   }
+                  // Release mapLayerStore and per-session caches for the deleted session.
+                  resetWorkspaceGeeLayers(`agent:${deletedId}`);
+                  resetWorkspaceLayers(`agent:${deletedId}`);
+                  dropAgentSessionWorkspaceCache(deletedId);
+                  if (activeAgentSessionIdRef.current === deletedId) {
+                    setAgentSessionWorkspace(null);
+                  }
                 }}
               />
             </div>
@@ -14679,7 +14741,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               syncedAgentLayers={syncedAgentLayers}
-              mapWorkspaceId={agentIsIsolated ? `agent:${activeAgentSessionId}` : "manual"}
+              mapWorkspaceId="manual"
               onClearGeodataOverlay={() => setGeodataRasterOverlay(null)}
               onToggleSyncedAgentLayer={handleToggleSyncedAgentLayer}
               onRemoveSyncedAgentLayer={handleRemoveSyncedAgentLayer}
@@ -16531,6 +16593,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       <DesktopDownloadDrawer
         open={downloadDrawerOpen}
         onClose={() => setDownloadDrawerOpen(false)}
+        mapWorkspaceId={agentIsIsolated ? `agent:${activeAgentSessionId}` : "manual"}
         tasks={c1Tasks}
         onOpenFolder={handleOpenTaskOutput}
         focusTaskRequest={drawerFocusTask}
