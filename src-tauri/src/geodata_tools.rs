@@ -13822,6 +13822,94 @@ fn parse_opera_umm_items(
     items
 }
 
+struct NisarTierFetchParams<'a> {
+    tier_short_names: &'a [&'a str],
+    bbox: [f64; 4],
+    temporal: Option<(&'a str, &'a str)>,
+    req_orbit: Option<&'a str>,
+    req_track: Option<u32>,
+    req_frame: Option<&'a str>,
+    aoi_geojson: Option<&'a Value>,
+    page_size: usize,
+    max_pages: usize,
+    include_validated: bool,
+    include_provisional: bool,
+}
+
+fn collect_nisar_tier_pages<F>(
+    params: &NisarTierFetchParams<'_>,
+    mut fetch_page: F,
+) -> Result<Vec<Value>, String>
+where
+    F: FnMut(&str, &str, usize) -> Result<Value, String>,
+{
+    let has_track_or_frame_filter = params.req_track.is_some() || params.req_frame.is_some();
+    let has_nisar_orbit_filter = params.req_orbit.is_some();
+    let mut combined: Vec<Value> = Vec::new();
+    for tier_short_name in params.tier_short_names {
+        let tier_base_url = insar_provider::asf::nisar_catalog::build_cmr_umm_search_url_with_orbit(
+            &[*tier_short_name],
+            params.bbox,
+            params.temporal,
+            params.req_orbit,
+            params.page_size,
+        );
+        let mut tier_items: Vec<Value> = Vec::new();
+        for page_num in 1..=params.max_pages {
+            let page_url = if page_num == 1 {
+                tier_base_url.clone()
+            } else {
+                format!("{tier_base_url}&page_num={page_num}")
+            };
+            let cmr_resp = fetch_page(tier_short_name, &page_url, page_num)?;
+            let raw_page_count = cmr_resp["items"].as_array().map(|a| a.len()).unwrap_or(0);
+            let mut page_items =
+                insar_provider::asf::nisar_catalog::filter_nisar_items_by_release_tier(
+                    insar_provider::asf::nisar_catalog::parse_nisar_l_band_umm_items(
+                        &cmr_resp,
+                        tier_short_name,
+                        params.bbox,
+                    ),
+                    params.include_validated,
+                    params.include_provisional,
+                );
+            filter_open_geodata_items_by_aoi(&mut page_items, params.aoi_geojson);
+            if let Some(orbit) = params.req_orbit {
+                page_items.retain(|it| {
+                    it.get("flight_direction")
+                        .and_then(Value::as_str)
+                        .is_some_and(|dir| dir.eq_ignore_ascii_case(orbit))
+                });
+            }
+            if params.req_track.is_some() || params.req_frame.is_some() {
+                page_items
+                    .retain(|it| item_matches_track_frame(it, params.req_track, params.req_frame));
+            }
+            tier_items.extend(page_items);
+            tier_items = insar_provider::asf::nisar_catalog::deduplicate_nisar_items(tier_items);
+            if raw_page_count < params.page_size
+                || (has_track_or_frame_filter && tier_items.len() >= 25)
+                || (has_nisar_orbit_filter && tier_items.len() >= 50)
+            {
+                break;
+            }
+        }
+        combined.extend(tier_items);
+    }
+    let mut deduped = insar_provider::asf::nisar_catalog::deduplicate_nisar_items(combined);
+    deduped.sort_by(|a, b| {
+        let dt_a = a["datetime"].as_str().unwrap_or("");
+        let dt_b = b["datetime"].as_str().unwrap_or("");
+        dt_b.cmp(dt_a).then_with(|| {
+            a["id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["id"].as_str().unwrap_or(""))
+        })
+    });
+    Ok(deduped)
+}
+
 fn item_matches_track_frame(item: &Value, req_track: Option<u32>, req_frame: Option<&str>) -> bool {
     if let Some(t) = req_track {
         let item_track = item["track"]
@@ -24112,9 +24200,23 @@ pub fn execute_open_geodata_query_with_progress(
                 insar_core::NetworkSourceChannel::Earthdata,
                 30,
             )?;
+            let req_orbit = parse_orbit_filter_token(req.keyword.as_deref());
             let has_track_or_frame_filter = req_track.is_some() || req_frame.is_some();
-            let page_size = if has_track_or_frame_filter { 100 } else { 25 };
-            let max_pages = if has_track_or_frame_filter { 5 } else { 1 };
+            let has_nisar_orbit_filter = nisar_resolved.is_some() && req_orbit.is_some();
+            let page_size = if has_track_or_frame_filter || has_nisar_orbit_filter {
+                100
+            } else if nisar_resolved.is_some() {
+                50
+            } else {
+                25
+            };
+            let max_pages = if has_track_or_frame_filter || has_nisar_orbit_filter {
+                5
+            } else if nisar_resolved.is_some() {
+                2
+            } else {
+                1
+            };
             let use_opera_umm_json = has_track_or_frame_filter && short_name.starts_with("OPERA_");
             let use_umm_json =
                 short_name == "ARIA_S1_GUNW" || nisar_resolved.is_some() || use_opera_umm_json;
@@ -24127,10 +24229,15 @@ pub fn execute_open_geodata_query_with_progress(
                     (Some(s), Some(e)) => Some((s, e)),
                     _ => None,
                 };
-                insar_provider::asf::nisar_catalog::build_cmr_umm_search_url(
+                insar_provider::asf::nisar_catalog::build_cmr_umm_search_url_with_orbit(
                     &query_short_names,
                     bbox,
                     temporal,
+                    if nisar_resolved.is_some() {
+                        req_orbit
+                    } else {
+                        None
+                    },
                     page_size,
                 )
             } else {
@@ -24158,9 +24265,59 @@ pub fn execute_open_geodata_query_with_progress(
                     )
                 })
                 .transpose()?;
-            let req_orbit = parse_orbit_filter_token(req.keyword.as_deref());
-            let mut items: Vec<Value> = Vec::new();
-            for page_num in 1..=max_pages {
+            let items: Vec<Value> = if let Some((_, ref tier_names)) = nisar_resolved {
+                let temporal = match (start_d.as_deref(), end_d.as_deref()) {
+                    (Some(s), Some(e)) => Some((s, e)),
+                    _ => None,
+                };
+                let params = NisarTierFetchParams {
+                    tier_short_names: tier_names,
+                    bbox,
+                    temporal,
+                    req_orbit,
+                    req_track,
+                    req_frame: req_frame.as_deref(),
+                    aoi_geojson: req.aoi_geojson.as_ref(),
+                    page_size,
+                    max_pages,
+                    include_validated,
+                    include_provisional,
+                };
+                let mut fetched = collect_nisar_tier_pages(&params, |tier_short_name, page_url, _| {
+                    let cmr_http = http_get_with_retry(&client, page_url, None, 3)
+                        .map_err(|err| format!("CMR_SEARCH_FAILED ({tier_short_name}): {err}"))?;
+                    if !cmr_http.status().is_success() {
+                        return Err(format!(
+                            "CMR_SEARCH_HTTP_ERROR ({tier_short_name}): HTTP {}",
+                            cmr_http.status()
+                        ));
+                    }
+                    read_json_response_bounded(
+                        cmr_http,
+                        MAX_JSON_METADATA_BYTES,
+                        &format!("CMR_JSON ({tier_short_name})"),
+                    )
+                    .map_err(|err| format!("CMR_JSON_FAILED ({tier_short_name}): {err}"))
+                })?;
+                for item in &mut fetched {
+                    if let (Some(dir), Some(id)) = (check_out_dir.as_ref(), item["id"].as_str()) {
+                        let safe_id = safe_canonical_asset_stem(id, "granule");
+                        let cand = dir.join(format!("{safe_id}.h5"));
+                        if let Some(local_p) = existing_valid_science_file_bytes(&cand)
+                            .map(|_| cand.to_string_lossy().to_string())
+                        {
+                            item["already_downloaded"] = json!(true);
+                            item["local_file_path"] = json!(local_p);
+                        } else {
+                            item["already_downloaded"] = json!(false);
+                            item["local_file_path"] = Value::Null;
+                        }
+                    }
+                }
+                fetched
+            } else {
+                let mut non_nisar_items: Vec<Value> = Vec::new();
+                for page_num in 1..=max_pages {
                 let page_url = if page_num == 1 {
                     base_cmr_url.clone()
                 } else {
@@ -24394,11 +24551,15 @@ pub fn execute_open_geodata_query_with_progress(
                 if req_track.is_some() || req_frame.is_some() {
                     page_items.retain(|it| item_matches_track_frame(it, req_track, req_frame.as_deref()));
                 }
-                items.extend(page_items);
-                if raw_page_count < page_size || (has_track_or_frame_filter && items.len() >= 25) {
+                non_nisar_items.extend(page_items);
+                if raw_page_count < page_size
+                    || (has_track_or_frame_filter && non_nisar_items.len() >= 25)
+                {
                     break;
                 }
             }
+            non_nisar_items
+            };
 
             let mut downloaded_file: Option<String> = None;
             let mut downloaded_bytes: u64 = 0;
@@ -24495,6 +24656,8 @@ pub fn execute_open_geodata_query_with_progress(
                     Some(insar_provider::asf::nisar_catalog::ARIA_S1_GUNW_EMPTY_REASON_ZH.to_owned())
                 } else if nisar_resolved.is_some() && include_validated && !include_provisional {
                     Some("当前研究区与时间窗口内暂无 NASA ASF Validated 正式版 NISAR 产品，可勾选 Provisional 后重试。".to_owned())
+                } else if nisar_resolved.is_some() && !include_validated && include_provisional {
+                    Some("当前研究区与时间窗口内暂无 NASA ASF Provisional 过渡版 NISAR 产品（多数 L 波段产品于 2026-10-21 后已切换至 Validated 正式版），请勾选 Validated 后重试。".to_owned())
                 } else {
                     Some(format!("当前研究区与时间窗口内暂无 NASA CMR {short_name} 公开科学产品。"))
                 }
@@ -36104,7 +36267,20 @@ files = [\n\
         for code in ["RSLC", "GSLC", "GCOV", "GUNW", "SME2"] {
             assert!(selectable.iter().any(|v| v.as_str() == Some(code)));
         }
-        assert!(out["catalog"].as_array().is_some_and(|arr| arr.len() >= 18));
+        let catalog = out["catalog"].as_array().expect("catalog array");
+        assert!(catalog.len() >= 18);
+        for code in [
+            "RSLC", "GSLC", "GCOV", "GUNW", "GOFF", "RIFG", "RUNW", "ROFF",
+        ] {
+            let entry = catalog
+                .iter()
+                .find(|e| e["band"] == "L" && e["tier"] == "Validated" && e["product_type"] == code)
+                .unwrap_or_else(|| panic!("missing Validated {code} entry"));
+            assert_eq!(
+                entry["availability"], "live_asf_cmr",
+                "Validated {code} should be live_asf_cmr"
+            );
+        }
         assert!(out["s_band_bhoonidhi"]
             .as_array()
             .is_some_and(|arr| arr.len() >= 4));
@@ -36145,6 +36321,164 @@ files = [\n\
             .as_str()
             .is_some_and(|s| s.contains("Validated") && s.contains("Provisional")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_collect_nisar_tier_pages_dedups_incrementally_and_prefers_validated_across_boundaries()
+    {
+        let make_umm_item = |short_name: &str,
+                             collection_id: &str,
+                             granule_id: &str,
+                             dt: &str,
+                             crid: &str| {
+            json!({
+                "meta": {
+                    "concept-id": format!("G-{granule_id}"),
+                    "collection-concept-id": collection_id,
+                    "provider-id": "ASF",
+                },
+                "umm": {
+                    "GranuleUR": granule_id,
+                    "CollectionReference": {
+                        "ShortName": short_name,
+                        "Version": "1"
+                    },
+                    "DataGranule": {
+                        "Identifiers": [
+                            { "IdentifierType": "CRID", "Identifier": crid }
+                        ],
+                        "ArchiveAndDistributionInformation": [
+                            { "Name": format!("{granule_id}.h5"), "SizeInBytes": 1000 }
+                        ]
+                    },
+                    "TemporalExtent": {
+                        "RangeDateTime": {
+                            "BeginningDateTime": dt,
+                            "EndingDateTime": dt
+                        }
+                    },
+                    "OrbitCalculatedSpatialDomains": [
+                        { "OrbitNumber": 141 }
+                    ],
+                    "AdditionalAttributes": [
+                        { "Name": "TRACK_NUMBER", "Values": ["141"] },
+                        { "Name": "FRAME_NUMBER", "Values": ["17"] },
+                        { "Name": "ASCENDING_DESCENDING", "Values": ["ASCENDING"] }
+                    ],
+                    "RelatedUrls": [
+                        {
+                            "Type": "GET DATA",
+                            "URL": format!("https://nisar.asf.earthdatacloud.nasa.gov/NISAR/{short_name}/{granule_id}/{granule_id}.h5")
+                        }
+                    ],
+                    "SpatialExtent": {
+                        "HorizontalSpatialDomain": {
+                            "Geometry": {
+                                "BoundingRectangles": [
+                                    { "WestBoundingCoordinate": 91.5, "EastBoundingCoordinate": 92.5, "NorthBoundingCoordinate": 31.8, "SouthBoundingCoordinate": 30.8 }
+                                ]
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        // 1) Track-filtered paging must count unique deduplicated passes, not raw duplicates:
+        //    page 1 holds 15 unique passes duplicated twice (30 raw items), page 2 holds 12 more.
+        let mut val_p1 = Vec::new();
+        for idx in 1..=15_u32 {
+            let gid = format!(
+                "NISAR_L1_PR_RSLC_{idx:03}_141_A_017_4005_DHDH_A_202610{idx:02}T231453_202610{idx:02}T231528_P05036_N_F_J_001"
+            );
+            let dt = format!("2026-10-{idx:02}T23:14:53Z");
+            let item = make_umm_item("NISAR_L1_RSLC_V1", "C3622236985-ASF", &gid, &dt, "P05036");
+            val_p1.push(item.clone());
+            val_p1.push(item);
+        }
+        let mut val_p2 = Vec::new();
+        for idx in 16..=27_u32 {
+            let gid = format!(
+                "NISAR_L1_PR_RSLC_{idx:03}_141_A_017_4005_DHDH_A_202610{idx:02}T231453_202610{idx:02}T231528_P05036_N_F_J_001"
+            );
+            let dt = format!("2026-10-{idx:02}T23:14:53Z");
+            val_p2.push(make_umm_item(
+                "NISAR_L1_RSLC_V1",
+                "C3622236985-ASF",
+                &gid,
+                &dt,
+                "P05036",
+            ));
+        }
+        // Provisional overlaps pass 20 (same acquisition key) and adds pass 28 (older-tier only).
+        let prov_overlap = make_umm_item(
+            "NISAR_L1_RSLC_PROVISIONAL_V1",
+            "C2853145197-ASF",
+            "NISAR_L1_PR_RSLC_020_141_A_017_4005_DHDH_A_20261020T231453_20261020T231528_P05023_N_F_J_001",
+            "2026-10-20T23:14:53Z",
+            "P05023",
+        );
+        let prov_only = make_umm_item(
+            "NISAR_L1_RSLC_PROVISIONAL_V1",
+            "C2853145197-ASF",
+            "NISAR_L1_PR_RSLC_028_141_A_017_4005_DHDH_A_20260928T231453_20260928T231528_P05023_N_F_J_001",
+            "2026-09-28T23:14:53Z",
+            "P05023",
+        );
+
+        let params = NisarTierFetchParams {
+            tier_short_names: &["NISAR_L1_RSLC_V1", "NISAR_L1_RSLC_PROVISIONAL_V1"],
+            bbox: [91.2, 30.5, 93.0, 32.1],
+            temporal: Some(("2026-09-01", "2026-11-01")),
+            req_orbit: None,
+            req_track: Some(141),
+            req_frame: None,
+            aoi_geojson: None,
+            page_size: 30,
+            max_pages: 3,
+            include_validated: true,
+            include_provisional: true,
+        };
+        let mut calls: Vec<(String, usize)> = Vec::new();
+        let items = collect_nisar_tier_pages(&params, |short_name, _url, page_num| {
+            calls.push((short_name.to_owned(), page_num));
+            let page = match (short_name, page_num) {
+                ("NISAR_L1_RSLC_V1", 1) => val_p1.clone(),
+                ("NISAR_L1_RSLC_V1", 2) => val_p2.clone(),
+                ("NISAR_L1_RSLC_PROVISIONAL_V1", 1) => {
+                    vec![prov_overlap.clone(), prov_only.clone()]
+                }
+                other => panic!("unexpected fetch: {other:?}"),
+            };
+            Ok(json!({ "items": page }))
+        })
+        .expect("tier paging succeeds");
+
+        // Must fetch Validated page 2 because page 1 only had 15 unique passes despite 30 raw items.
+        assert_eq!(
+            calls,
+            vec![
+                ("NISAR_L1_RSLC_V1".to_owned(), 1),
+                ("NISAR_L1_RSLC_V1".to_owned(), 2),
+                ("NISAR_L1_RSLC_PROVISIONAL_V1".to_owned(), 1),
+            ]
+        );
+        // 27 unique Validated passes + 1 unique Provisional-only pass.
+        assert_eq!(items.len(), 28);
+        let pass20 = items
+            .iter()
+            .find(|it| it["datetime"] == "2026-10-20T23:14:53Z")
+            .expect("pass 20 present");
+        assert_eq!(pass20["release_tier"], "validated");
+        assert_eq!(pass20["crid"], "P05036");
+        let pass28 = items
+            .iter()
+            .find(|it| it["datetime"] == "2026-09-28T23:14:53Z")
+            .expect("provisional-only pass present");
+        assert_eq!(pass28["release_tier"], "provisional");
+        // Final ordering is newest-first.
+        assert_eq!(items[0]["datetime"], "2026-10-27T23:14:53Z");
+        assert_eq!(items[27]["datetime"], "2026-09-28T23:14:53Z");
     }
 
     #[test]

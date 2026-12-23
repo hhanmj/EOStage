@@ -562,3 +562,89 @@ test("NISAR Preview host is exact while Workbench, Preview state, and map z-orde
   assert.ok(MAP_TILE_Z_INDEX.imageAnnotation < MAP_TILE_Z_INDEX.vectorAnnotation);
   assert.ok(MAP_TILE_Z_INDEX.vectorAnnotation < MAP_TILE_Z_INDEX.preview);
 });
+
+test("Validated NISAR L-band RSLC (P05036 / C3622236985-ASF) projects cleanly and rejects cross-tier mismatches", () => {
+  const snapshot = structuredClone(serviceSnapshot());
+  const candidate = snapshot.restore.workbench_batch.candidates[0];
+  const valCollection = "C3622236985-ASF";
+  const valDataset = "sar.nisar.l.rslc.validated.v1";
+  const valProfile = "asf.nisar.l.rslc.validated.v1";
+  const valShortName = "NISAR_L1_RSLC_V1";
+  const valDisplay =
+    "NISAR_L1_PR_RSLC_037_141_A_017_4005_DHDH_A_20261208T231455_20261208T231530_P05036_N_F_J_001";
+  const valFile = `${valDisplay}.h5`;
+  const valBrowseFile = `${valDisplay}_LATLON.png`;
+  const valItemId = `PROVIDER::asf.nasa.earthdata::COLLECTION::${valCollection}::ITEM::G4448747907-ASF`;
+  const valHref = `https://nisar.asf.earthdatacloud.nasa.gov/NISAR/${valShortName}/${valDisplay}/${valFile}`;
+  const valBrowseUrl = `https://nisar.asf.earthdatacloud.nasa.gov/BROWSE/${valShortName}/${valDisplay}/${valBrowseFile}`;
+
+  candidate.item_id = valItemId;
+  candidate.display_name = valDisplay;
+  candidate.metadata.dataset = valDataset;
+  candidate.metadata.logical_dataset = valDataset;
+  candidate.metadata.native_collection_id = valCollection;
+  candidate.metadata.collection_profile_id = valProfile;
+  candidate.metadata.provider_product_id = "G4448747907-ASF";
+  candidate.metadata.provider_product_key = valItemId;
+  candidate.metadata.product_family = valShortName;
+  candidate.metadata.quality_status = "Validated";
+  candidate.metadata.crid = "P05036";
+  candidate.metadata.product_specification_version = "1.6.0";
+  const props = candidate.metadata.properties;
+  props.provider_product_key = valItemId;
+  props.provider_product_id = "G4448747907-ASF";
+  props.cmr_granule_concept_id = "G4448747907-ASF";
+  props.producer_granule_id = valDisplay;
+  props.logical_dataset = valDataset;
+  props.collection_concept_id = valCollection;
+  props.collection_short_name = valShortName;
+  props.collection_profile_id = valProfile;
+  props.quality_status = "Validated";
+  props.crid = "P05036";
+  props.product_specification_version = "1.6.0";
+
+  const primary = candidate.metadata.assets[0];
+  primary.stable_asset_key = `${valItemId}::ASSET::${primary.asset_key}`;
+  primary.file_name = valFile;
+  primary.native_evidence.archive_name = valFile;
+  primary.routes = [{ scheme: "https", locator: valHref }];
+  const browse = candidate.metadata.assets[1];
+  browse.stable_asset_key = `${valItemId}::ASSET::${browse.asset_key}`;
+  browse.file_name = valBrowseFile;
+  browse.native_evidence.archive_name = valBrowseFile;
+  browse.routes = [{ scheme: "https", locator: valBrowseUrl }];
+  candidate.metadata.assets = [primary, browse];
+  props.preview_available = true;
+
+  candidate.asset_access.reference.collection_id = valCollection;
+  candidate.asset_access.reference.provider_product_id = "G4448747907-ASF";
+  candidate.asset_access.reference.provider_product_key = valItemId;
+  candidate.asset_access.reference.stable_asset_key = primary.stable_asset_key;
+  candidate.asset_access.descriptor.stable_href = valHref;
+  candidate.asset_access.file_name = valFile;
+  candidate.execution_policy.collection_profile_id = valProfile;
+
+  const product = nisarProductFromFrozenItem(candidate);
+  assert.ok(product, "Validated NISAR item should parse cleanly");
+  assert.equal(product.dataset, valDataset);
+  assert.equal(product.product_family, valShortName);
+  assert.equal(product.native_metadata.quality_status, "Validated");
+  assert.equal(isNisarCatalogProduct(product), true);
+  assert.ok(projectApplicationSnapshot(snapshot), "Application projection accepts Validated NISAR");
+
+  const crossTier = structuredClone(candidate);
+  crossTier.metadata.crid = "P05023";
+  crossTier.metadata.properties.crid = "P05023";
+  crossTier.metadata.product_specification_version = "1.5.0";
+  crossTier.metadata.properties.product_specification_version = "1.5.0";
+  assert.equal(nisarProductFromFrozenItem(crossTier), null, "Validated collection rejects P05023");
+
+  const wrongQuality = structuredClone(candidate);
+  wrongQuality.metadata.quality_status = "Provisional";
+  wrongQuality.metadata.properties.quality_status = "Provisional";
+  assert.equal(
+    nisarProductFromFrozenItem(wrongQuality),
+    null,
+    "Validated collection rejects Provisional quality_status",
+  );
+});

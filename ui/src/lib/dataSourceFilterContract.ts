@@ -212,6 +212,7 @@ export const DATA_SOURCE_FILTER_REGISTRY: Readonly<Record<string, DataSourceFilt
   "optical.hls.s30.v2": TEMPORAL_RANGE_AOI_SPEC,
   "sar.alos-2.palsar-2.scansar.l1.1.v1": TEMPORAL_RANGE_AOI_SPEC,
   "sar.nisar.l.rslc.provisional.v1": TEMPORAL_RANGE_AOI_SPEC,
+  "sar.nisar.l.rslc.validated.v1": TEMPORAL_RANGE_AOI_SPEC,
   "sar.nisar.s.rslc.provisional.v1": TEMPORAL_RANGE_AOI_SPEC,
   "sar.nisar.s.ssar.rslc.v1": TEMPORAL_RANGE_AOI_SPEC,
   "sar.provider-browse.v1": TEMPORAL_RANGE_AOI_SPEC,
