@@ -1,0 +1,263 @@
+import { Bot, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { useI18n, type MessageKey } from "@/i18n";
+import { cn } from "@/lib/utils";
+import { SpSelect, type SpSelectOption } from "@/components/ui/SpSelect";
+import type {
+  InsarL2EngineKind,
+  InsarProjectIndexEntry,
+  InsarSopRecipe,
+  InsarSopRecipeId,
+} from "@/shell/api/insarProject";
+
+export type InsarWorkbenchViewMode = "workbench" | "classic_steps";
+
+const CREATE_PROJECT_OPTION_VALUE = "__create_new_project__";
+
+export interface InsarWorkbenchTopbarProps {
+  assetExplorerOpen: boolean;
+  onToggleAssetExplorer: () => void;
+  projects: readonly InsarProjectIndexEntry[];
+  activeProjectId: string | null;
+  onSelectProject: (projectId: string) => void;
+  onRequestCreateProject: () => void;
+  availableRecipes: readonly InsarSopRecipe[];
+  activeRecipeId: InsarSopRecipeId | null;
+  onSelectRecipe: (recipeId: InsarSopRecipeId) => void;
+  activeL2Engine: InsarL2EngineKind | null;
+  viewMode: InsarWorkbenchViewMode;
+  onChangeViewMode: (mode: InsarWorkbenchViewMode) => void;
+  earthdataReady: boolean;
+  creditsSummary: string;
+  mintpyReady: boolean;
+  mintpyLabel: string;
+  assistantOpen: boolean;
+  onToggleAssistant: () => void;
+  onOpenAccountSettings: () => void;
+  onOpenRuntimeSettings?: () => void;
+}
+
+function l2EngineLabelKey(engine: InsarL2EngineKind): MessageKey {
+  if (engine === "hyp3_cloud") return "panels.insarWorkbench.engineShortHyp3";
+  if (engine === "external_ingest") return "panels.insarWorkbench.engineShortExternal";
+  return "panels.insarWorkbench.engineShortRustLocal";
+}
+
+/**
+ * Single 44px unified topbar for the standardized InSAR workbench.
+ * Keeps project selector, SOP recipe selector, L2 engine status, view-mode
+ * switch, environment dots, and docked assistant toggle on one non-wrapping row.
+ */
+export function InsarWorkbenchTopbar({
+  assetExplorerOpen,
+  onToggleAssetExplorer,
+  projects,
+  activeProjectId,
+  onSelectProject,
+  onRequestCreateProject,
+  availableRecipes,
+  activeRecipeId,
+  onSelectRecipe,
+  activeL2Engine,
+  viewMode,
+  onChangeViewMode,
+  earthdataReady,
+  creditsSummary,
+  mintpyReady,
+  mintpyLabel,
+  assistantOpen,
+  onToggleAssistant,
+  onOpenAccountSettings,
+  onOpenRuntimeSettings,
+}: InsarWorkbenchTopbarProps) {
+  const { t } = useI18n();
+
+  const projectOptions: SpSelectOption[] = [
+    ...projects.map((proj) => ({
+      value: proj.project_id,
+      label: proj.exists_on_disk
+        ? proj.name
+        : `${proj.name} (${t("panels.insarProject.missingOnDisk")})`,
+    })),
+    {
+      value: CREATE_PROJECT_OPTION_VALUE,
+      label: `+ ${t("panels.insarWorkbench.createAdoptProject")}`,
+    },
+  ];
+
+  const recipeOptions: SpSelectOption[] = availableRecipes.map((recipe) => ({
+    value: recipe.recipe_id,
+    label: t(recipe.label_key as MessageKey),
+  }));
+
+  const isPlanned = activeL2Engine === "rust_local";
+
+  return (
+    <header
+      data-testid="insar-workbench-topbar"
+      className="h-11 shrink-0 border-b border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-2 overflow-hidden"
+    >
+      {/* Left Cluster: Explorer Toggle + Project Select + SOP Select + L2 Engine Pill */}
+      <div className="flex items-center gap-2 min-w-0 flex-1">
+        <button
+          type="button"
+          data-testid="insar-asset-explorer-toggle"
+          aria-expanded={assetExplorerOpen}
+          aria-label={t("panels.insarWorkbench.assetExplorerToggle")}
+          title={t("panels.insarWorkbench.assetExplorerToggle")}
+          onClick={onToggleAssetExplorer}
+          className={cn(
+            "eo-settings-btn-secondary h-7 w-7 !px-0 shrink-0",
+            assetExplorerOpen && "bg-sp-selected border-sp-text-muted",
+          )}
+        >
+          {assetExplorerOpen ? (
+            <PanelLeftClose className="h-3.5 w-3.5" strokeWidth={1.75} />
+          ) : (
+            <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+          )}
+        </button>
+
+        <div className="w-[clamp(112px,15vw,180px)] min-w-0 shrink">
+          <SpSelect
+            data-testid="insar-project-select"
+            value={activeProjectId ?? ""}
+            placeholder={t("panels.insarWorkbench.projectSelectPlaceholder")}
+            options={projectOptions}
+            onChange={(value) => {
+              if (value === CREATE_PROJECT_OPTION_VALUE) {
+                onRequestCreateProject();
+                return;
+              }
+              if (value) onSelectProject(value);
+            }}
+          />
+        </div>
+
+        <span className="h-4 w-px bg-sp-divider shrink-0" aria-hidden="true" />
+
+        <div className="w-[clamp(116px,17vw,212px)] min-w-0 shrink">
+          <SpSelect
+            data-testid="insar-sop-select"
+            value={activeRecipeId ?? ""}
+            placeholder={t("panels.insarSop.title")}
+            options={recipeOptions}
+            disabled={availableRecipes.length === 0}
+            onChange={(value) => {
+              if (value) onSelectRecipe(value as InsarSopRecipeId);
+            }}
+          />
+        </div>
+
+        {activeL2Engine && (
+          <span
+            data-testid="insar-l2-engine-pill"
+            data-planned={isPlanned ? "true" : "false"}
+            className={cn(
+              "hidden md:inline-flex h-6 items-center rounded-sp-sm border px-2 text-xs font-medium whitespace-nowrap shrink-0",
+              isPlanned
+                ? "border-dashed border-sp-text-muted/60 bg-sp-surface text-sp-text-muted"
+                : "border-sp-line bg-sp-surface text-sp-text-secondary",
+            )}
+          >
+            {t(l2EngineLabelKey(activeL2Engine))}
+          </span>
+        )}
+      </div>
+
+      {/* Right Cluster: 2-Segment Mode Switch + Env Readiness + Assistant Toggle */}
+      <div className="flex items-center gap-2 shrink-0">
+        <div
+          role="tablist"
+          data-testid="insar-workbench-mode-switch"
+          className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 shrink-0"
+        >
+          <button
+            type="button"
+            role="tab"
+            data-testid="insar-mode-workbench-btn"
+            aria-selected={viewMode === "workbench"}
+            onClick={() => onChangeViewMode("workbench")}
+            className={cn(
+              "h-6 rounded-sp-sm px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer",
+              viewMode === "workbench"
+                ? "bg-sp-surface text-sp-text shadow-xs"
+                : "text-sp-text-secondary hover:text-sp-text",
+            )}
+          >
+            {t("panels.insarWorkbench.modeWorkbench")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="insar-mode-classic-btn"
+            aria-selected={viewMode === "classic_steps"}
+            onClick={() => onChangeViewMode("classic_steps")}
+            className={cn(
+              "h-6 rounded-sp-sm px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer",
+              viewMode === "classic_steps"
+                ? "bg-sp-surface text-sp-text shadow-xs"
+                : "text-sp-text-secondary hover:text-sp-text",
+            )}
+          >
+            {t("panels.insarWorkbench.modeClassicSteps")}
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            data-testid="insar-env-earthdata-btn"
+            onClick={onOpenAccountSettings}
+            title={`${earthdataReady ? t("panels.insarWorkbench.envEarthdataReady") : t("panels.insarWorkbench.envEarthdataMissing")} · ${creditsSummary}`}
+            aria-label={earthdataReady ? t("panels.insarWorkbench.envEarthdataReady") : t("panels.insarWorkbench.envEarthdataMissing")}
+            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm px-2 text-xs text-sp-text-secondary hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+          >
+            <span
+              className={cn(
+                "h-2 w-2 rounded-full shrink-0",
+                earthdataReady ? "bg-sp-success-text" : "bg-sp-warning-text",
+              )}
+              aria-hidden="true"
+            />
+            <span className="hidden xl:inline tabular-nums">{creditsSummary}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="insar-env-mintpy-btn"
+            onClick={onOpenRuntimeSettings}
+            disabled={!onOpenRuntimeSettings}
+            title={`${mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")} · ${mintpyLabel}`}
+            aria-label={mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")}
+            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm px-2 text-xs text-sp-text-secondary hover:bg-sp-hover disabled:cursor-default whitespace-nowrap"
+          >
+            <span
+              className={cn(
+                "h-2 w-2 rounded-full shrink-0",
+                mintpyReady ? "bg-sp-success-text" : "bg-sp-text-muted/60",
+              )}
+              aria-hidden="true"
+            />
+            <span className="hidden xl:inline truncate max-w-[96px]">MintPy</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          data-testid="insar-assistant-trigger"
+          data-active={assistantOpen ? "true" : undefined}
+          aria-expanded={assistantOpen}
+          aria-label={t("panels.hyp3.insarAssistantTriggerLabel")}
+          onClick={onToggleAssistant}
+          className={cn(
+            "eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap shrink-0",
+            assistantOpen && "border-sp-accent-fill bg-sp-selected text-sp-text",
+          )}
+        >
+          <Bot className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+          <span className="hidden lg:inline">{t("panels.hyp3.insarAssistantTriggerLabel")}</span>
+        </button>
+      </div>
+    </header>
+  );
+}

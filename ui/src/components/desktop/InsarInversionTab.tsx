@@ -123,6 +123,11 @@ export interface InsarInversionRuntimeSummary {
   // Canonical Python/Rust verdict projected unchanged into the passive Agent
   // context so the copilot cannot report a clean run that the UI marks RISK.
   modeQuality?: InsarModeQualityVerdict | null;
+  /** Optional live log lines & active workspace dir projected to the standardized workbench. */
+  workspaceDir?: string | null;
+  logsTail?: string[];
+  logsByStep?: Array<{ step: string; line: string }>;
+  runId?: string | null;
 }
 
 export interface InsarInversionTabProps {
@@ -634,6 +639,10 @@ export function InsarInversionTab({
         correctionsReport?.mode_quality,
         pipelineStatus?.mode_quality,
       ),
+      workspaceDir: activePipelineWs || null,
+      logsTail: pipelineStatus?.logs_tail ?? [],
+      logsByStep: pipelineStatus?.logs_by_step ?? [],
+      runId: pipelineStatus?.run_id ?? null,
     });
   }, [
     activeCondaEnvInfo?.name,
@@ -659,6 +668,9 @@ export function InsarInversionTab({
     pipelineStatus?.stages,
     pipelineStatus?.state,
     pipelineStatus?.mode_quality,
+    pipelineStatus?.logs_tail,
+    pipelineStatus?.logs_by_step,
+    pipelineStatus?.run_id,
     probingEnv,
     resultMetaText,
     runCancelled,

@@ -74,6 +74,7 @@ import {
 import {
   hasIfgManifestTestAdapterForTests,
   ifgManifestList,
+  type IfgStackSummary,
 } from "@/shell/api/ifgManifest";
 import { InsarBaselineNetworkChart } from "./InsarBaselineNetworkChart";
 import {
@@ -85,6 +86,8 @@ import {
   InsarWorkflowStepper,
   type InsarModuleKey,
 } from "./InsarWorkflowStepper";
+import { InsarStandardWorkbenchView } from "./InsarStandardWorkbenchView";
+import type { InsarWorkbenchViewMode } from "./InsarWorkbenchTopbar";
 import { InsarMapPreview } from "./InsarMapPreview";
 import {
   InsarAssistantDrawer,
@@ -148,6 +151,8 @@ export interface InsarProcessingPageProps {
   onDownloadCompleted?: () => void;
   inspectExternalGisOverride?: () => Promise<ExternalGisInspectReport | null>;
   assistantBridgeOverride?: InsarAssistantBridgeSlice | null;
+  /** Initial view mode: desktop launches in "workbench"; defaults to "classic_steps" for compatibility. */
+  initialViewMode?: InsarWorkbenchViewMode;
 }
 
 type JobTypeOption =
@@ -191,8 +196,10 @@ export function InsarProcessingPage({
   onDownloadCompleted,
   inspectExternalGisOverride,
   assistantBridgeOverride,
+  initialViewMode = "classic_steps",
 }: InsarProcessingPageProps) {
   const { t } = useI18n();
+  const [viewMode, setViewMode] = useState<InsarWorkbenchViewMode>(initialViewMode);
   const [activeModule, setActiveModule] = useState<InsarModuleKey>(() =>
     resolveModuleFromFocus(focusTabRequest)
   );
@@ -225,6 +232,7 @@ export function InsarProcessingPage({
   const [entryMintpyReady, setEntryMintpyReady] = useState<boolean>(false);
   const [entryMintpyLabel, setEntryMintpyLabel] = useState<string>("");
   const [entryStackCount, setEntryStackCount] = useState<number | null>(null);
+  const [entryStacks, setEntryStacks] = useState<IfgStackSummary[]>([]);
   const [inversionRuntime, setInversionRuntime] =
     useState<InsarInversionRuntimeSummary | null>(null);
 
@@ -233,6 +241,7 @@ export function InsarProcessingPage({
     try {
       const res = await ifgManifestList();
       setEntryStackCount(res.stacks.length);
+      setEntryStacks(res.stacks);
     } catch {
       // Non-fatal; the manifest panel surfaces its own errors.
     }
@@ -1761,8 +1770,71 @@ export function InsarProcessingPage({
       data-testid="insar-processing-page"
       className="flex flex-1 min-w-0 h-full overflow-hidden bg-sp-surface text-sp-text"
     >
-      {/* Main Column: Top Horizontal Stepper + Single Slim Context Header + Focused Single-Module Workspace */}
-      <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden bg-sp-surface">
+      {/* Main Column: Standardized Workbench OR Classic 01-05 Stepper */}
+      {viewMode === "workbench" && (
+        <InsarStandardWorkbenchView
+          active={active && viewMode === "workbench"}
+          onSwitchToClassicStep={(step) => {
+            if (step) setActiveModule(step);
+            setViewMode("classic_steps");
+          }}
+          earthdataReady={earthdataReady}
+          creditsSummary={creditsSummary}
+          mintpyReady={effectiveMintpyReady}
+          mintpyLabel={effectiveMintpyLabel}
+          assistantOpen={assistantOpen}
+          onToggleAssistant={() => setAssistantOpenDocked(!assistantOpen)}
+          onOpenAccountSettings={onOpenAccountSettings}
+          onOpenRuntimeSettings={onOpenRuntimeSettings}
+          scenes={scenes}
+          pairingNetwork={baselineNetwork}
+          availableStacks={entryStacks}
+          jobsPanelNode={
+            <Hyp3JobsPanel
+              active={active && viewMode === "workbench"}
+              deployment={deployment}
+              hideHeader={true}
+              onOpenAccountSettings={onOpenAccountSettings}
+              onJobsChange={setLocalJobs}
+              onAccountChange={setAccountCosts}
+              onDownloadCompleted={handlePanelDownloadCompleted}
+              onDiagnoseFailedJob={(tracked) =>
+                triggerAssistantScenario(
+                  "failed_job",
+                  `${sanitizeInsarLiveContextText(tracked.job.job_id, 64)} (${sanitizeInsarLiveContextText(tracked.job.name || tracked.job.job_type, 96)})`
+                )
+              }
+              onSendToInversion={(batchName, allJobs) => {
+                setLocalJobs(allJobs);
+                setSelectedInversionBatch(batchName);
+                setActiveModule("03");
+                setViewMode("classic_steps");
+              }}
+            />
+          }
+          pipelineState={inversionRuntime?.pipelineState ?? null}
+          runId={inversionRuntime?.runId ?? null}
+          pairCount={inversionRuntime?.pairCount ?? 0}
+          epochCount={inversionRuntime?.epochCount ?? 0}
+          hasResults={Boolean(inversionRuntime?.hasResults)}
+          resultMeta={inversionRuntime?.resultMeta ?? null}
+          modeQuality={inversionRuntime?.modeQuality ?? null}
+          workspaceDir={inversionRuntime?.workspaceDir ?? null}
+          logsTail={inversionRuntime?.logsTail ?? []}
+          logsByStep={inversionRuntime?.logsByStep ?? []}
+          onDiagnoseError={(summary) =>
+            triggerAssistantScenario("pipeline_error", summary)
+          }
+          onInterpretResults={() => triggerAssistantScenario("interpret_result")}
+        />
+      )}
+
+      <div
+        className={cn(
+          "relative flex-1 min-w-0 flex-col overflow-hidden bg-sp-surface",
+          viewMode === "classic_steps" ? "flex" : "hidden"
+        )}
+      >
         <InsarWorkflowStepper
           activeModule={activeModule}
           onSelectModule={(mod) => setActiveModule(mod)}
@@ -1905,7 +1977,16 @@ export function InsarProcessingPage({
 
             <button
               type="button"
-              data-testid="insar-assistant-trigger"
+              data-testid="insar-switch-to-workbench-btn"
+              onClick={() => setViewMode("workbench")}
+              className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap shrink-0"
+            >
+              <span>{t("panels.insarWorkbench.modeWorkbench")}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={viewMode === "classic_steps" ? "insar-assistant-trigger" : undefined}
               data-active={assistantOpen ? "true" : undefined}
               aria-expanded={assistantOpen}
               aria-label={t("panels.hyp3.insarAssistantTriggerLabel")}

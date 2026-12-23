@@ -261,36 +261,75 @@ export function computePipelineNodeStaleSet(
   return stale;
 }
 
+export interface InsarProjectTestAdapter {
+  listProjects?: () => Promise<InsarProjectIndexEntry[]>;
+  createProject?: (request: InsarProjectCreateRequest) => Promise<InsarProjectManifest>;
+  openProject?: (request: InsarProjectOpenRequest) => Promise<InsarProjectManifest>;
+  inspectProject?: (request: InsarProjectInspectRequest) => Promise<InsarProjectInspection>;
+  updateRecipe?: (request: InsarProjectUpdateRecipeRequest) => Promise<InsarProjectInspection>;
+  recordRun?: (request: InsarProjectRecordRunRequest) => Promise<InsarProjectManifest>;
+}
+
+let projectTestAdapter: InsarProjectTestAdapter | null = null;
+
+export function setInsarProjectTestAdapterForTests(
+  adapter: InsarProjectTestAdapter | null,
+): void {
+  projectTestAdapter = adapter;
+}
+
+export function hasInsarProjectTestAdapterForTests(): boolean {
+  return projectTestAdapter !== null;
+}
+
 export async function listInsarProjects(): Promise<InsarProjectIndexEntry[]> {
+  if (projectTestAdapter?.listProjects) {
+    return projectTestAdapter.listProjects();
+  }
   return invoke<InsarProjectIndexEntry[]>("insar_project_list");
 }
 
 export async function createInsarProject(
   request: InsarProjectCreateRequest,
 ): Promise<InsarProjectManifest> {
+  if (projectTestAdapter?.createProject) {
+    return projectTestAdapter.createProject(request);
+  }
   return invoke<InsarProjectManifest>("insar_project_create", { request });
 }
 
 export async function openInsarProject(
   request: InsarProjectOpenRequest,
 ): Promise<InsarProjectManifest> {
+  if (projectTestAdapter?.openProject) {
+    return projectTestAdapter.openProject(request);
+  }
   return invoke<InsarProjectManifest>("insar_project_open", { request });
 }
 
 export async function inspectInsarProject(
   request: InsarProjectInspectRequest,
 ): Promise<InsarProjectInspection> {
+  if (projectTestAdapter?.inspectProject) {
+    return projectTestAdapter.inspectProject(request);
+  }
   return invoke<InsarProjectInspection>("insar_project_inspect", { request });
 }
 
 export async function updateInsarProjectRecipe(
   request: InsarProjectUpdateRecipeRequest,
 ): Promise<InsarProjectInspection> {
+  if (projectTestAdapter?.updateRecipe) {
+    return projectTestAdapter.updateRecipe(request);
+  }
   return invoke<InsarProjectInspection>("insar_project_update_recipe", { request });
 }
 
 export async function recordInsarProjectRun(
   request: InsarProjectRecordRunRequest,
 ): Promise<InsarProjectManifest> {
+  if (projectTestAdapter?.recordRun) {
+    return projectTestAdapter.recordRun(request);
+  }
   return invoke<InsarProjectManifest>("insar_project_record_run", { request });
 }

@@ -15172,6 +15172,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               <InsarProcessingPage
                 scenes={insarStagedScenes}
                 active={effectivePageRoute === "insar" && route !== "settings"}
+                initialViewMode="workbench"
                 allMatchingSelected={insarStagedAllMatching}
                 defaultJobName={insarStagedDefaultName}
                 workbenchCheckedCount={checkedScenes.length}

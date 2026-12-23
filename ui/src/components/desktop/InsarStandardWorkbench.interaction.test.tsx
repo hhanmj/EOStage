@@ -1,0 +1,811 @@
+import "@/test-utils/setup-dom";
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import React from "react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { setCurrentLocale } from "@/i18n";
+import {
+  setInsarProjectTestAdapterForTests,
+  type InsarL2EngineKind,
+  type InsarProjectIndexEntry,
+  type InsarProjectInspection,
+  type InsarProjectManifest,
+  type InsarSopRecipe,
+  type InsarSopRecipeId,
+  type StageQcReport,
+} from "@/shell/api/insarProject";
+import { InsarProcessingPage } from "./InsarProcessingPage";
+
+const BUILTIN_RECIPES: InsarSopRecipe[] = [
+  {
+    recipe_id: "sop_01_local_dinsar",
+    label_key: "panels.insarSop.sop01Label",
+    description_key: "panels.insarSop.sop01Desc",
+    default_l2_engine: "rust_local",
+    engine_support_state: "planned_l2",
+    allowed_l2_engines: [
+      {
+        engine: "rust_local",
+        support_state: "planned_l2",
+        label_key: "panels.insarSop.engineRustLocal",
+      },
+    ],
+    nodes: [
+      {
+        node_id: "l1_rslc_select",
+        layer: "L1",
+        order: 10,
+        label_key: "panels.insarPipeline.nodeRslcSelect",
+        locked_params: [],
+        default_params: {},
+        upstream_node_ids: [],
+        affected_param_keys: [],
+      },
+      {
+        node_id: "l2_local_coreg_ifg",
+        layer: "L2",
+        order: 30,
+        label_key: "panels.insarPipeline.nodeLocalCoregIfg",
+        locked_params: ["engine_support_state"],
+        default_params: { engine_support_state: "planned_l2" },
+        upstream_node_ids: ["l1_rslc_select"],
+        affected_param_keys: [],
+      },
+    ],
+  },
+  {
+    recipe_id: "sop_02_local_ipgs",
+    label_key: "panels.insarSop.sop02Label",
+    description_key: "panels.insarSop.sop02Desc",
+    default_l2_engine: "rust_local",
+    engine_support_state: "planned_l2",
+    allowed_l2_engines: [
+      {
+        engine: "rust_local",
+        support_state: "planned_l2",
+        label_key: "panels.insarSop.engineRustLocal",
+      },
+    ],
+    nodes: [
+      {
+        node_id: "l1_rslc_pool",
+        layer: "L1",
+        order: 10,
+        label_key: "panels.insarPipeline.nodeRslcPool",
+        locked_params: [],
+        default_params: {},
+        upstream_node_ids: [],
+        affected_param_keys: [],
+      },
+    ],
+  },
+  {
+    recipe_id: "sop_03_hyp3_mintpy_sbas",
+    label_key: "panels.insarSop.sop03Label",
+    description_key: "panels.insarSop.sop03Desc",
+    default_l2_engine: "hyp3_cloud",
+    engine_support_state: "executable",
+    allowed_l2_engines: [
+      {
+        engine: "hyp3_cloud",
+        support_state: "executable",
+        label_key: "panels.insarSop.engineHyp3Cloud",
+      },
+      {
+        engine: "external_ingest",
+        support_state: "executable",
+        label_key: "panels.insarSop.engineExternalIngest",
+      },
+      {
+        engine: "rust_local",
+        support_state: "planned_l2",
+        label_key: "panels.insarSop.engineRustLocal",
+      },
+    ],
+    nodes: [
+      {
+        node_id: "l1_scene_pairing",
+        layer: "L1",
+        order: 10,
+        label_key: "panels.insarPipeline.nodeScenePairing",
+        locked_params: [],
+        default_params: {},
+        upstream_node_ids: [],
+        affected_param_keys: [],
+      },
+      {
+        node_id: "l2_hyp3_cloud_jobs",
+        layer: "L2",
+        order: 20,
+        label_key: "panels.insarPipeline.nodeHyp3CloudJobs",
+        locked_params: ["l2_engine"],
+        default_params: { l2_engine: "hyp3_cloud" },
+        upstream_node_ids: ["l1_scene_pairing"],
+        affected_param_keys: [],
+      },
+      {
+        node_id: "l2_stack_prepare",
+        layer: "L2",
+        order: 30,
+        label_key: "panels.hyp3.pipelineStepWorkspacePrepare",
+        locked_params: [],
+        default_params: {},
+        upstream_node_ids: ["l2_hyp3_cloud_jobs"],
+        affected_param_keys: [],
+      },
+      {
+        node_id: "load_data",
+        layer: "L3",
+        order: 40,
+        label_key: "panels.hyp3.pipelineStepLoadData",
+        locked_params: ["input_format"],
+        default_params: { input_format: "hyp3_geotiff" },
+        upstream_node_ids: ["l2_stack_prepare"],
+        affected_param_keys: [],
+      },
+      {
+        node_id: "modify_network",
+        layer: "L3",
+        order: 50,
+        label_key: "panels.hyp3.pipelineStepModifyNetwork",
+        locked_params: [],
+        default_params: {
+          network_coherence_based: true,
+          network_min_coherence: 0.45,
+          network_keep_min_span_tree: true,
+        },
+        upstream_node_ids: ["load_data"],
+        affected_param_keys: [
+          "network_coherence_based",
+          "network_min_coherence",
+          "network_keep_min_span_tree",
+        ],
+      },
+      {
+        node_id: "reference_point",
+        layer: "L3",
+        order: 60,
+        label_key: "panels.hyp3.pipelineStepReferencePoint",
+        locked_params: [],
+        default_params: { reference_lalo: "" },
+        upstream_node_ids: ["modify_network"],
+        affected_param_keys: ["reference_lalo"],
+      },
+      {
+        node_id: "correct_troposphere",
+        layer: "L3",
+        order: 90,
+        label_key: "panels.hyp3.pipelineStepCorrectTroposphere",
+        locked_params: [],
+        default_params: { tropo_method: "no" },
+        upstream_node_ids: ["reference_point"],
+        affected_param_keys: ["tropo_method"],
+      },
+      {
+        node_id: "post_process",
+        layer: "L3",
+        order: 100,
+        label_key: "panels.hyp3.pipelineStepPostProcess",
+        locked_params: ["mode_quality_contract_version"],
+        default_params: { mode_quality_contract_version: 2 },
+        upstream_node_ids: ["correct_troposphere"],
+        affected_param_keys: [],
+      },
+    ],
+  },
+  {
+    recipe_id: "sop_04_external_timeseries",
+    label_key: "panels.insarSop.sop04Label",
+    description_key: "panels.insarSop.sop04Desc",
+    default_l2_engine: "external_ingest",
+    engine_support_state: "executable",
+    allowed_l2_engines: [
+      {
+        engine: "external_ingest",
+        support_state: "executable",
+        label_key: "panels.insarSop.engineExternalIngest",
+      },
+    ],
+    nodes: [
+      {
+        node_id: "l1_external_import",
+        layer: "L1",
+        order: 10,
+        label_key: "panels.insarPipeline.nodeExternalImport",
+        locked_params: [],
+        default_params: {},
+        upstream_node_ids: [],
+        affected_param_keys: [],
+      },
+    ],
+  },
+];
+
+function createInMemoryProjectAdapter() {
+  const projects = new Map<string, InsarProjectManifest>();
+  const seed: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_sample",
+    name: "Sample SBAS Project",
+    root_dir: "sample-project",
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T01:00:00Z",
+    active_recipe_id: "sop_03_hyp3_mintpy_sbas",
+    active_l2_engine: "hyp3_cloud",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: null,
+    aoi_summary: null,
+    param_overrides: {},
+    runs: [
+      {
+        run_id: "run_alpha",
+        recipe_id: "sop_03_hyp3_mintpy_sbas",
+        l2_engine: "hyp3_cloud",
+        created_at: "2026-12-23T00:10:00Z",
+        finished_at: "2026-12-23T00:12:00Z",
+        final_state: "completed",
+        workspace_dir: "ws-alpha",
+        mintpy_dir: "ws-alpha/mintpy",
+        snapshot_dir: null,
+        param_overrides_snapshot: {
+          network_min_coherence: 0.45,
+          tropo_method: "no",
+        },
+        metrics: {
+          pair_count: 18,
+          epoch_count: 9,
+          min_mm_yr: -42.5,
+          max_mm_yr: 11.2,
+          mean_mm_yr: -3.1,
+          p98_abs_mm_yr: 29.4,
+          valid_sampled_pixels: 14500,
+          duration_ms_total: 120000,
+        },
+        mode_quality_status: "PASS",
+        mode_quality_verdict_id: "vq_alpha",
+        preview_png_path: null,
+        map_overlay_png_path: null,
+        map_overlay_bounds_latlon: null,
+        timeseries_base_sha256: null,
+      },
+      {
+        run_id: "run_beta",
+        recipe_id: "sop_03_hyp3_mintpy_sbas",
+        l2_engine: "hyp3_cloud",
+        created_at: "2026-12-23T00:20:00Z",
+        finished_at: "2026-12-23T00:23:00Z",
+        final_state: "completed",
+        workspace_dir: "ws-beta",
+        mintpy_dir: "ws-beta/mintpy",
+        snapshot_dir: null,
+        param_overrides_snapshot: {
+          network_min_coherence: 0.45,
+          tropo_method: "pyaps",
+        },
+        metrics: {
+          pair_count: 18,
+          epoch_count: 9,
+          min_mm_yr: null,
+          max_mm_yr: null,
+          mean_mm_yr: null,
+          p98_abs_mm_yr: null,
+          valid_sampled_pixels: null,
+          duration_ms_total: 180000,
+        },
+        mode_quality_status: "RISK",
+        mode_quality_verdict_id: "vq_beta",
+        preview_png_path: null,
+        map_overlay_png_path: null,
+        map_overlay_bounds_latlon: null,
+        timeseries_base_sha256: null,
+      },
+    ],
+  };
+  projects.set(seed.project_id, seed);
+
+  const buildInspection = (manifest: InsarProjectManifest): InsarProjectInspection => {
+    const recipe =
+      BUILTIN_RECIPES.find((r) => r.recipe_id === manifest.active_recipe_id) ??
+      BUILTIN_RECIPES[2];
+    const effectiveParams: Record<string, unknown> = {};
+    for (const node of recipe.nodes) {
+      Object.assign(effectiveParams, node.default_params);
+    }
+    Object.assign(effectiveParams, manifest.param_overrides);
+
+    const isPlanned =
+      manifest.active_l2_engine === "rust_local" ||
+      recipe.engine_support_state === "planned_l2";
+    const qcReports: StageQcReport[] = recipe.nodes.map((node) => ({
+      node_id: node.node_id,
+      layer: node.layer,
+      status: isPlanned
+        ? "planned"
+        : node.node_id === "load_data"
+          ? "cached"
+          : node.node_id === "modify_network"
+            ? "cached"
+            : node.node_id === "correct_troposphere" &&
+                effectiveParams.tropo_method === "no"
+              ? "skipped"
+              : "pass",
+      stale_due_to_override: false,
+      metrics: node.node_id === "load_data" ? { pairs: 18 } : {},
+      warnings: [],
+      blocking_error: null,
+      evidence_paths: node.node_id === "load_data" ? ["sample/mintpy/load_data.done.json"] : [],
+      duration_ms:
+        node.node_id === "load_data"
+          ? 2400
+          : node.node_id === "modify_network"
+            ? 1200
+            : node.node_id === "correct_troposphere"
+              ? 0
+              : 800,
+      fingerprint: node.node_id === "load_data" ? "abcdef1234567890" : "1234567890abcdef",
+    }));
+
+    return {
+      manifest,
+      recipe,
+      available_recipes: BUILTIN_RECIPES,
+      assets: {
+        project_root: manifest.root_dir,
+        scanned_at: "2026-12-23T01:00:00Z",
+        buckets: [
+          {
+            bucket_key: "01_inputs",
+            dir_name: "01_Inputs",
+            dir_path: `${manifest.root_dir}/01_Inputs`,
+            exists_on_disk: true,
+            items: [
+              {
+                asset_id: "ast_scene_1",
+                bucket: "01_inputs",
+                label: "S1A_IW_SLC_demo.txt",
+                abs_path: `${manifest.root_dir}/01_Inputs/S1A_IW_SLC_demo.txt`,
+                size_bytes: 512,
+                exists_on_disk: true,
+                producer_node_id: "l1_scene_pairing",
+                run_id: null,
+                metadata_hint: null,
+              },
+            ],
+            empty_reason: null,
+            truncated: false,
+          },
+          {
+            bucket_key: "02_rslc_pool",
+            dir_name: "02_RSLC_Pool",
+            dir_path: `${manifest.root_dir}/02_RSLC_Pool`,
+            exists_on_disk: true,
+            items: [],
+            empty_reason: "no_local_rslc",
+            truncated: false,
+          },
+          {
+            bucket_key: "03_ifg_stacks",
+            dir_name: "03_Ifg_Stacks",
+            dir_path: `${manifest.root_dir}/03_Ifg_Stacks`,
+            exists_on_disk: true,
+            items: [
+              {
+                asset_id: "ast_stack_1",
+                bucket: "03_ifg_stacks",
+                label: "Sample Stack (18 pairs)",
+                abs_path: `${manifest.root_dir}/03_Ifg_Stacks`,
+                size_bytes: 1024000,
+                exists_on_disk: true,
+                producer_node_id: "l2_stack_prepare",
+                run_id: null,
+                metadata_hint: "manifest:stack_demo",
+              },
+            ],
+            empty_reason: null,
+            truncated: false,
+          },
+          {
+            bucket_key: "04_inversion_runs",
+            dir_name: "04_Inversion_Runs",
+            dir_path: `${manifest.root_dir}/04_Inversion_Runs`,
+            exists_on_disk: true,
+            items: manifest.runs.map((run) => ({
+              asset_id: `run:${run.run_id}`,
+              bucket: "04_inversion_runs",
+              label: `${run.run_id} [${run.final_state}]`,
+              abs_path: run.mintpy_dir ?? "",
+              size_bytes: null,
+              exists_on_disk: true,
+              producer_node_id: "post_process",
+              run_id: run.run_id,
+              metadata_hint: run.mode_quality_status ?? null,
+            })),
+            empty_reason: manifest.runs.length === 0 ? "no_inversion_runs" : null,
+            truncated: false,
+          },
+        ],
+        total_entries_scanned: 4,
+        truncated: false,
+      },
+      qc_reports: qcReports,
+      effective_params: effectiveParams,
+    };
+  };
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async (): Promise<InsarProjectIndexEntry[]> =>
+      Array.from(projects.values()).map((p) => ({
+        project_id: p.project_id,
+        name: p.name,
+        root_dir: p.root_dir,
+        updated_at: p.updated_at,
+        exists_on_disk: true,
+      })),
+    createProject: async (req) => {
+      const nextRecipeId: InsarSopRecipeId =
+        req.active_recipe_id ?? "sop_03_hyp3_mintpy_sbas";
+      const recipe =
+        BUILTIN_RECIPES.find((r) => r.recipe_id === nextRecipeId) ?? BUILTIN_RECIPES[2];
+      const created: InsarProjectManifest = {
+        schema_version: 1,
+        project_id: `proj_${projects.size + 1}`,
+        name: req.name,
+        root_dir: req.root_dir,
+        created_at: "2026-12-23T02:00:00Z",
+        updated_at: "2026-12-23T02:00:00Z",
+        active_recipe_id: nextRecipeId,
+        active_l2_engine: req.active_l2_engine ?? recipe.default_l2_engine,
+        linked_manifest_id: req.linked_manifest_id ?? null,
+        linked_mintpy_workspace_dir: req.linked_mintpy_workspace_dir ?? null,
+        aoi_summary: req.aoi_summary ?? null,
+        param_overrides: {},
+        runs: [],
+      };
+      projects.set(created.project_id, created);
+      return created;
+    },
+    openProject: async (req) => {
+      const hit = req.project_id ? projects.get(req.project_id) : undefined;
+      if (!hit) throw new Error("Project not found");
+      return hit;
+    },
+    inspectProject: async (req) => {
+      const hit = req.project_id ? projects.get(req.project_id) : undefined;
+      if (!hit) throw new Error("Project not found");
+      return buildInspection(hit);
+    },
+    updateRecipe: async (req) => {
+      const hit = req.project_id ? projects.get(req.project_id) : undefined;
+      if (!hit) throw new Error("Project not found");
+      const nextRecipeId = req.active_recipe_id ?? hit.active_recipe_id;
+      const recipe =
+        BUILTIN_RECIPES.find((r) => r.recipe_id === nextRecipeId) ?? BUILTIN_RECIPES[2];
+      const nextEngine: InsarL2EngineKind =
+        req.active_l2_engine ??
+        (recipe.allowed_l2_engines.some((o) => o.engine === hit.active_l2_engine)
+          ? hit.active_l2_engine
+          : recipe.default_l2_engine);
+
+      const defaults: Record<string, unknown> = {};
+      for (const node of recipe.nodes) {
+        Object.assign(defaults, node.default_params);
+      }
+      const nextOverrides: Record<string, unknown> = {};
+      const incoming = req.param_overrides ?? hit.param_overrides;
+      for (const [k, v] of Object.entries(incoming)) {
+        if (defaults[k] !== v) {
+          nextOverrides[k] = v;
+        }
+      }
+
+      const updated: InsarProjectManifest = {
+        ...hit,
+        active_recipe_id: nextRecipeId,
+        active_l2_engine: nextEngine,
+        param_overrides: nextOverrides,
+        updated_at: "2026-12-23T02:05:00Z",
+      };
+      projects.set(updated.project_id, updated);
+      return buildInspection(updated);
+    },
+  });
+}
+
+const mintpyReadyReport = async () => ({
+  ok: true,
+  platform: "darwin",
+  prefs: { custom_paths: {} },
+  toolchains: [],
+  conda_environments: [
+    {
+      id: "mintpy",
+      name: "mintpy",
+      source: "conda" as const,
+      env_prefix: "opt-conda/mintpy",
+      python_path: "opt-conda/mintpy/bin/python",
+      is_default: true,
+      has_gdal: true,
+      has_rasterio: true,
+      has_geopandas: true,
+      geo_packages: ["mintpy"],
+    },
+  ],
+});
+
+afterEach(() => {
+  cleanup();
+  setInsarProjectTestAdapterForTests(null);
+  setCurrentLocale("zh-CN");
+});
+
+test("Standard Workbench loads project, displays 4-tier assets, and shows honest empty RSLC hint", async () => {
+  setCurrentLocale("zh-CN");
+  createInMemoryProjectAdapter();
+  const originalWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: mintpyReadyReport,
+      }),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-structured-pipeline") !== null);
+      assert.ok(view.getByTestId("insar-asset-bucket-count-01_inputs").textContent === "1");
+      assert.ok(view.getByTestId("insar-asset-bucket-count-02_rslc_pool").textContent === "0");
+      assert.ok(view.getByTestId("insar-asset-bucket-count-03_ifg_stacks").textContent === "1");
+      assert.ok(view.getByTestId("insar-asset-bucket-count-04_inversion_runs").textContent === "2");
+      assert.ok(
+        view.getByTestId("insar-asset-empty-02_rslc_pool").textContent?.includes("待本地 L2 引擎接入"),
+      );
+    });
+
+    // Create a new project through the modal dialog
+    fireEvent.click(view.getByTestId("insar-project-create-btn"));
+    assert.ok(view.getByTestId("insar-project-create-dialog") !== null);
+    fireEvent.change(view.getByTestId("insar-project-name-input"), {
+      target: { value: "New Case" },
+    });
+    fireEvent.change(view.getByTestId("insar-project-root-input"), {
+      target: { value: "new-case-dir" },
+    });
+    fireEvent.click(view.getByTestId("insar-project-create-submit-btn"));
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-project-create-dialog") === null);
+      assert.ok(view.getByTestId("insar-project-select").textContent?.includes("New Case"));
+    });
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+  }
+});
+
+test("Switching SOP to SOP-01 or L2 engine to rust_local shows honest Planned state and disables execution", async () => {
+  setCurrentLocale("zh-CN");
+  createInMemoryProjectAdapter();
+  const view = render(
+    React.createElement(InsarProcessingPage, {
+      scenes: [],
+      initialViewMode: "workbench",
+      onOpenAccountSettings: () => {},
+      inspectExternalGisOverride: mintpyReadyReport,
+    }),
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-pipeline-node-l2_stack_prepare") !== null);
+  });
+
+  // Switch SOP-03 L2 engine to rust_local
+  fireEvent.click(view.getByTestId("insar-l2-engine-select"));
+  const rustOption = await waitFor(() =>
+    view.getByRole("option", { name: /本地 Rust/ }),
+  );
+  fireEvent.click(rustOption);
+
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("insar-l2-engine-pill").getAttribute("data-planned"),
+      "true",
+    );
+    assert.equal(
+      view.getByTestId("insar-pipeline-quick-run-btn").hasAttribute("disabled"),
+      true,
+    );
+    assert.ok(view.getByTestId("insar-planned-engine-banner") !== null);
+  });
+
+  // One-click switch back to HyP3 Cloud restores executable state
+  fireEvent.click(view.getByTestId("insar-switch-to-hyp3-btn"));
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("insar-l2-engine-pill").getAttribute("data-planned"),
+      "false",
+    );
+    assert.equal(
+      view.getByTestId("insar-pipeline-quick-run-btn").hasAttribute("disabled"),
+      false,
+    );
+  });
+
+  // Switch recipe to SOP-01 Local DInSAR
+  fireEvent.click(view.getByTestId("insar-sop-select"));
+  const sop1Option = await waitFor(() =>
+    view.getByRole("option", { name: /SOP-01/ }),
+  );
+  fireEvent.click(sop1Option);
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg").getAttribute("data-status"),
+      "planned",
+    );
+    assert.equal(
+      view.getByTestId("insar-pipeline-quick-run-btn").hasAttribute("disabled"),
+      true,
+    );
+  });
+});
+
+test("Clicking an asset jumps to its producer node and syncs viewport; parameter edit propagates Stale and resets cleanly", async () => {
+  setCurrentLocale("zh-CN");
+  createInMemoryProjectAdapter();
+  const originalWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: mintpyReadyReport,
+      }),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-asset-item-ast_scene_1") !== null);
+    });
+
+    // Click scene asset -> jumps to l1_scene_pairing and switches viewport to L1
+    fireEvent.click(view.getByTestId("insar-asset-item-ast_scene_1"));
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("insar-node-inspector").getAttribute("data-node-id"),
+        "l1_scene_pairing",
+      );
+      assert.ok(view.getByTestId("insar-viewport-l1") !== null);
+    });
+
+    // Select modify_network -> edit network_min_coherence -> downstream turns stale while load_data stays cached
+    fireEvent.click(view.getByTestId("insar-pipeline-node-modify_network"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-param-network_min_coherence") !== null);
+    });
+
+    fireEvent.change(view.getByTestId("insar-param-network_min_coherence"), {
+      target: { value: "0.6" },
+    });
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-param-modified-network_min_coherence") !== null);
+      assert.equal(
+        view.getByTestId("insar-pipeline-node-load_data").getAttribute("data-stale"),
+        "false",
+      );
+      assert.equal(
+        view.getByTestId("insar-pipeline-node-modify_network").getAttribute("data-stale"),
+        "true",
+      );
+      assert.equal(
+        view.getByTestId("insar-pipeline-node-reference_point").getAttribute("data-stale"),
+        "true",
+      );
+      assert.equal(
+        view.getByTestId("insar-pipeline-node-post_process").getAttribute("data-stale"),
+        "true",
+      );
+      assert.ok(view.getByTestId("insar-inspector-tab-params").textContent?.includes("1"));
+    });
+
+    // Reset SOP defaults clears override and stale flags
+    fireEvent.click(view.getByTestId("insar-reset-sop-defaults-btn"));
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("insar-pipeline-node-modify_network").getAttribute("data-stale"),
+        "false",
+      );
+      assert.equal(
+        view.queryByTestId("insar-param-modified-network_min_coherence") === null,
+        true,
+      );
+    });
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+  }
+});
+
+test("Selecting two historical runs renders InsarRunCompareView with accurate parameter diff and real null dashes", async () => {
+  setCurrentLocale("zh-CN");
+  createInMemoryProjectAdapter();
+  const originalWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: mintpyReadyReport,
+      }),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-compare-runs-toggle") !== null);
+    });
+
+    fireEvent.click(view.getByTestId("insar-compare-runs-toggle"));
+    fireEvent.click(view.getByTestId("insar-compare-run-checkbox-run_alpha"));
+    fireEvent.click(view.getByTestId("insar-compare-run-checkbox-run_beta"));
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-run-compare-view") !== null);
+      const paramTable = view.getByTestId("insar-run-compare-param-table").textContent ?? "";
+      // Only differing key (tropo_method) should appear, NOT identical network_min_coherence
+      assert.ok(paramTable.includes("tropo_method"));
+      assert.ok(paramTable.includes("pyaps"));
+      assert.equal(paramTable.includes("network_min_coherence"), false);
+
+      const metricsTable = view.getByTestId("insar-run-compare-metrics-table").textContent ?? "";
+      assert.ok(metricsTable.includes("-42.50 / 11.20"));
+      assert.ok(metricsTable.includes("— / —"));
+      assert.ok(metricsTable.includes("PASS"));
+      assert.ok(metricsTable.includes("RISK"));
+    });
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+  }
+});
+
+test("View mode switch toggles cleanly between Workbench and Classic 01-05 Steps, including narrow 920px tabs", async () => {
+  setCurrentLocale("zh-CN");
+  createInMemoryProjectAdapter();
+  const originalWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 920, configurable: true });
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: mintpyReadyReport,
+      }),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-standard-workbench") !== null);
+      assert.ok(view.getByTestId("insar-mobile-tab-inspector") !== null);
+      assert.ok(view.getByTestId("insar-mobile-tab-viewport") !== null);
+    });
+
+    fireEvent.click(view.getByTestId("insar-mobile-tab-viewport"));
+    assert.ok(view.getByTestId("insar-synced-viewport") !== null);
+
+    // Switch to 01-05 classic detail steps
+    fireEvent.click(view.getByTestId("insar-mode-classic-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-workflow-stepper") !== null);
+      assert.ok(view.getByTestId("insar-switch-to-workbench-btn") !== null);
+    });
+
+    // Switch back to standardized workbench
+    fireEvent.click(view.getByTestId("insar-switch-to-workbench-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-standard-workbench") !== null);
+    });
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+  }
+});

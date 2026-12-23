@@ -1,0 +1,512 @@
+import { useState } from "react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  FolderPlus,
+  GitCompare,
+  Layers,
+  X,
+} from "lucide-react";
+import { useI18n, type MessageKey } from "@/i18n";
+import { cn } from "@/lib/utils";
+import { pickDirectory, isTauriDesktopHost } from "@/lib/bridge";
+import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { SpSelect } from "@/components/ui/SpSelect";
+import type { IfgStackSummary } from "@/shell/api/ifgManifest";
+import type {
+  InsarAssetBucket,
+  InsarAssetNode,
+  InsarProjectCreateRequest,
+  InsarProjectManifest,
+  InsarSopRecipe,
+  InsarSopRecipeId,
+  ProjectAssetTreeSnapshot,
+} from "@/shell/api/insarProject";
+
+export interface InsarAssetExplorerProps {
+  open: boolean;
+  onClose: () => void;
+  manifest: InsarProjectManifest | null;
+  assets: ProjectAssetTreeSnapshot | null;
+  availableRecipes: readonly InsarSopRecipe[];
+  availableStacks: readonly IfgStackSummary[];
+  selectedAssetId: string | null;
+  onSelectAsset: (asset: InsarAssetNode) => void;
+  compareMode: boolean;
+  onToggleCompareMode: () => void;
+  selectedCompareRunIds: readonly string[];
+  onToggleCompareRunId: (runId: string) => void;
+  onOpenProjectDir: (dirPath: string) => void;
+  onCreateProject: (request: InsarProjectCreateRequest) => Promise<void>;
+  createDialogOpen: boolean;
+  onSetCreateDialogOpen: (open: boolean) => void;
+  creatingProject?: boolean;
+  createProjectError?: string | null;
+}
+
+const BUCKET_LABEL_KEYS: Record<string, MessageKey> = {
+  "01_inputs": "panels.insarProject.bucketInputs",
+  "02_rslc_pool": "panels.insarProject.bucketRslcPool",
+  "03_ifg_stacks": "panels.insarProject.bucketIfgStacks",
+  "04_inversion_runs": "panels.insarProject.bucketInversionRuns",
+};
+
+function bucketEmptyLabel(bucket: InsarAssetBucket, t: ReturnType<typeof useI18n>["t"]): string {
+  switch (bucket.empty_reason) {
+    case "no_local_rslc":
+      return t("panels.insarWorkbench.emptyRslcPlannedHint");
+    case "no_inputs":
+      return t("panels.insarProject.emptyNoInputs");
+    case "no_ifg_stacks":
+      return t("panels.insarProject.emptyNoIfgStacks");
+    case "no_inversion_runs":
+      return t("panels.insarProject.emptyNoInversionRuns");
+    default:
+      return t("panels.insarWorkbench.emptyBucketHint");
+  }
+}
+
+export function InsarAssetExplorer({
+  open,
+  onClose,
+  manifest,
+  assets,
+  availableRecipes,
+  availableStacks,
+  selectedAssetId,
+  onSelectAsset,
+  compareMode,
+  onToggleCompareMode,
+  selectedCompareRunIds,
+  onToggleCompareRunId,
+  onOpenProjectDir,
+  onCreateProject,
+  createDialogOpen,
+  onSetCreateDialogOpen,
+  creatingProject = false,
+  createProjectError = null,
+}: InsarAssetExplorerProps) {
+  const { t } = useI18n();
+  const [collapsedBuckets, setCollapsedBuckets] = useState<Record<string, boolean>>({});
+  const [draftName, setDraftName] = useState("");
+  const [draftRootDir, setDraftRootDir] = useState("");
+  const [draftRecipeId, setDraftRecipeId] = useState<InsarSopRecipeId>("sop_03_hyp3_mintpy_sbas");
+  const [draftManifestId, setDraftManifestId] = useState<string>("");
+  const [draftMintpyWs, setDraftMintpyWs] = useState<string>("");
+
+  const toggleBucket = (key: string) => {
+    setCollapsedBuckets((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const handlePickRootDir = async () => {
+    if (!isTauriDesktopHost()) return;
+    try {
+      const picked = await pickDirectory();
+      if (picked.ok && picked.path) setDraftRootDir(picked.path);
+    } catch {
+      // User cancelled or picker unavailable
+    }
+  };
+
+  const handlePickWorkspaceDir = async () => {
+    if (!isTauriDesktopHost()) return;
+    try {
+      const picked = await pickDirectory();
+      if (picked.ok && picked.path) setDraftMintpyWs(picked.path);
+    } catch {
+      // User cancelled or picker unavailable
+    }
+  };
+
+  const handleSubmitCreate = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmedName = draftName.trim();
+    const trimmedRoot = draftRootDir.trim();
+    if (!trimmedName || !trimmedRoot) return;
+    await onCreateProject({
+      name: trimmedName,
+      root_dir: trimmedRoot,
+      active_recipe_id: draftRecipeId,
+      linked_manifest_id: draftManifestId.trim() || null,
+      linked_mintpy_workspace_dir: draftMintpyWs.trim() || null,
+    });
+  };
+
+  const recipeSelectOptions = availableRecipes.map((r) => ({
+    value: r.recipe_id,
+    label: t(r.label_key as MessageKey),
+  }));
+
+  const manifestSelectOptions = [
+    { value: "", label: t("panels.insarWorkbench.projectLinkNone") },
+    ...availableStacks.map((st) => ({
+      value: st.stack_id,
+      label: `${st.name} (${st.ready_product_count})`,
+    })),
+  ];
+
+  const treeContent = (
+    <aside
+      data-testid="insar-asset-explorer"
+      aria-label={t("panels.insarWorkbench.assetExplorerTitle")}
+      className="w-[232px] shrink-0 h-full border-r border-sp-line bg-sp-card flex flex-col min-h-0"
+    >
+      <div className="h-9 shrink-0 border-b border-sp-divider px-3 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Layers className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+          <span className="text-xs font-semibold text-sp-text truncate">
+            {t("panels.insarWorkbench.assetExplorerTitle")}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={t("panels.insarWorkbench.assetExplorerToggle")}
+          className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer xl:hidden"
+        >
+          <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+        </button>
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-2">
+        {!assets ? (
+          <div className="px-2 py-4 space-y-2 text-xs text-sp-text-muted">
+            <p className="font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.noProjectBannerTitle")}
+            </p>
+            <p className="leading-relaxed">
+              {t("panels.insarWorkbench.noProjectBannerDesc")}
+            </p>
+          </div>
+        ) : (
+          assets.buckets.map((bucket) => {
+            const isCollapsed = Boolean(collapsedBuckets[bucket.bucket_key]);
+            const isRunsBucket = bucket.bucket_key === "04_inversion_runs";
+            const runItemsCount = bucket.items.filter((it) => Boolean(it.run_id)).length;
+            return (
+              <section
+                key={bucket.bucket_key}
+                data-testid={`insar-asset-bucket-${bucket.bucket_key}`}
+                className="space-y-1"
+              >
+                <div className="flex items-center justify-between gap-1 px-1">
+                  <button
+                    type="button"
+                    onClick={() => toggleBucket(bucket.bucket_key)}
+                    aria-expanded={!isCollapsed}
+                    className="flex items-center gap-1 min-w-0 flex-1 py-1 text-left text-xs font-semibold text-sp-text-secondary hover:text-sp-text cursor-pointer"
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    )}
+                    <span className="truncate">
+                      {t(BUCKET_LABEL_KEYS[bucket.bucket_key] ?? "panels.insarProject.bucketInputs")}
+                    </span>
+                  </button>
+                  <span
+                    data-testid={`insar-asset-bucket-count-${bucket.bucket_key}`}
+                    className="font-mono text-xs tabular-nums text-sp-text-muted shrink-0 px-1"
+                  >
+                    {bucket.items.length}
+                  </span>
+                </div>
+
+                {isRunsBucket && runItemsCount >= 2 && !isCollapsed && (
+                  <div className="px-2 pb-1 flex items-center justify-between gap-1">
+                    <button
+                      type="button"
+                      data-testid="insar-compare-runs-toggle"
+                      aria-pressed={compareMode}
+                      onClick={onToggleCompareMode}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-sp-sm border px-2 py-0.5 text-xs font-medium cursor-pointer transition-colors",
+                        compareMode
+                          ? "border-sp-accent-fill bg-sp-selected text-sp-text"
+                          : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text",
+                      )}
+                    >
+                      <GitCompare className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                      <span>
+                        {compareMode
+                          ? t("panels.insarWorkbench.compareRunsDone")
+                          : t("panels.insarWorkbench.compareRunsToggle")}
+                      </span>
+                    </button>
+                    {compareMode && (
+                      <span className="font-mono text-xs tabular-nums text-sp-text-muted">
+                        {selectedCompareRunIds.length}/2
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {!isCollapsed && (
+                  <div className="space-y-0.5 pl-2">
+                    {bucket.items.length === 0 ? (
+                      <p
+                        data-testid={`insar-asset-empty-${bucket.bucket_key}`}
+                        className="px-2 py-1 text-xs text-sp-text-muted"
+                      >
+                        {bucketEmptyLabel(bucket, t)}
+                      </p>
+                    ) : (
+                      bucket.items.map((item) => {
+                        const isSelected = selectedAssetId === item.asset_id;
+                        const runId = item.run_id ?? null;
+                        const isChecked =
+                          runId !== null && selectedCompareRunIds.includes(runId);
+                        const checkDisabled =
+                          !isChecked && selectedCompareRunIds.length >= 2;
+                        return (
+                          <div
+                            key={item.asset_id}
+                            className="flex items-center gap-1 min-w-0"
+                          >
+                            {compareMode && isRunsBucket && runId && (
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={isChecked}
+                                aria-label={item.label}
+                                data-testid={`insar-compare-run-checkbox-${runId}`}
+                                disabled={checkDisabled}
+                                onClick={() => onToggleCompareRunId(runId)}
+                                className={cn(
+                                  "h-4 w-4 shrink-0 rounded-sp-sm border inline-flex items-center justify-center cursor-pointer disabled:opacity-40",
+                                  isChecked
+                                    ? "border-sp-accent-fill bg-sp-accent-fill text-sp-surface"
+                                    : "border-sp-line bg-sp-surface",
+                                )}
+                              >
+                                {isChecked && <Check className="h-3 w-3" strokeWidth={2.5} />}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              data-testid={`insar-asset-item-${item.asset_id}`}
+                              onClick={() => onSelectAsset(item)}
+                              title={item.abs_path || item.label}
+                              className={cn(
+                                "flex-1 min-w-0 rounded-sp-sm px-2 py-1 text-left text-xs transition-colors cursor-pointer",
+                                isSelected
+                                  ? "bg-sp-selected font-semibold text-sp-text"
+                                  : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                                !item.exists_on_disk && "opacity-60",
+                              )}
+                            >
+                              <div className="truncate">{item.label}</div>
+                              {item.metadata_hint && (
+                                <div className="truncate font-mono text-xs text-sp-text-muted">
+                                  {item.metadata_hint}
+                                </div>
+                              )}
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </section>
+            );
+          })
+        )}
+      </div>
+
+      <footer className="shrink-0 border-t border-sp-divider p-2 flex items-center gap-1.5">
+        <button
+          type="button"
+          data-testid="insar-project-create-btn"
+          onClick={() => onSetCreateDialogOpen(true)}
+          className="eo-settings-btn-primary h-7 flex-1 min-w-0 px-2 text-xs whitespace-nowrap"
+        >
+          <FolderPlus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+          <span className="truncate">{t("panels.insarWorkbench.createAdoptProject")}</span>
+        </button>
+        <button
+          type="button"
+          data-testid="insar-project-open-dir-btn"
+          disabled={!manifest?.root_dir}
+          onClick={() => {
+            if (manifest?.root_dir) onOpenProjectDir(manifest.root_dir);
+          }}
+          title={t("panels.insarWorkbench.openFolder")}
+          aria-label={t("panels.insarWorkbench.openFolder")}
+          className="eo-settings-btn-secondary h-7 w-7 !px-0 shrink-0 disabled:opacity-45"
+        >
+          <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+        </button>
+      </footer>
+    </aside>
+  );
+
+  return (
+    <>
+      {open && (
+        <>
+          <div
+            data-testid="insar-asset-explorer-overlay"
+            className="absolute inset-y-0 left-0 z-30 flex h-full shrink-0 shadow-lg min-[1180px]:relative min-[1180px]:inset-auto min-[1180px]:z-auto min-[1180px]:shadow-none"
+          >
+            {treeContent}
+          </div>
+          <button
+            type="button"
+            aria-label={t("panels.insarWorkbench.assetExplorerToggle")}
+            onClick={onClose}
+            className="min-[1180px]:hidden absolute inset-0 z-20 bg-black/30 cursor-pointer"
+          />
+        </>
+      )}
+
+      {createDialogOpen && (
+        <ModalOverlay
+          onClose={() => onSetCreateDialogOpen(false)}
+          closeOnBackdropClick={false}
+          aria-label={t("panels.insarWorkbench.createAdoptProject")}
+        >
+          <form
+            data-testid="insar-project-create-dialog"
+            onSubmit={(e) => void handleSubmitCreate(e)}
+            className="w-[min(460px,92vw)] rounded-sp-modal border border-sp-line bg-sp-surface p-5 space-y-4 shadow-sp-modal"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-sp-text">
+                {t("panels.insarWorkbench.createAdoptProject")}
+              </h2>
+              <button
+                type="button"
+                onClick={() => onSetCreateDialogOpen(false)}
+                aria-label={t("panels.insarWorkbench.cancelBtn")}
+                className="h-7 w-7 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+              >
+                <X className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <label className="block space-y-1">
+                <span className="font-medium text-sp-text-secondary">
+                  {t("panels.insarWorkbench.projectNameLabel")}
+                </span>
+                <input
+                  type="text"
+                  data-testid="insar-project-name-input"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  placeholder={t("panels.insarWorkbench.projectNamePlaceholder")}
+                  required
+                  className="eo-settings-input h-8 w-full text-xs"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="font-medium text-sp-text-secondary">
+                  {t("panels.insarWorkbench.projectRootLabel")}
+                </span>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    data-testid="insar-project-root-input"
+                    value={draftRootDir}
+                    onChange={(e) => setDraftRootDir(e.target.value)}
+                    placeholder={t("panels.insarWorkbench.projectRootPlaceholder")}
+                    required
+                    className="eo-settings-input h-8 flex-1 min-w-0 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handlePickRootDir()}
+                    className="eo-settings-btn-secondary h-8 px-2.5 text-xs shrink-0"
+                  >
+                    {t("panels.insarWorkbench.browseDirBtn")}
+                  </button>
+                </div>
+              </label>
+
+              <div className="space-y-1">
+                <span className="block font-medium text-sp-text-secondary">
+                  {t("panels.insarWorkbench.initialSopLabel")}
+                </span>
+                <SpSelect
+                  data-testid="insar-project-initial-sop-select"
+                  value={draftRecipeId}
+                  options={recipeSelectOptions}
+                  onChange={(val) => setDraftRecipeId(val as InsarSopRecipeId)}
+                />
+              </div>
+
+              {availableStacks.length > 0 && (
+                <div className="space-y-1">
+                  <span className="block font-medium text-sp-text-secondary">
+                    {t("panels.insarWorkbench.linkManifestLabel")}
+                  </span>
+                  <SpSelect
+                    data-testid="insar-project-link-manifest-select"
+                    value={draftManifestId}
+                    options={manifestSelectOptions}
+                    onChange={setDraftManifestId}
+                  />
+                </div>
+              )}
+
+              <label className="block space-y-1">
+                <span className="font-medium text-sp-text-secondary">
+                  {t("panels.insarWorkbench.linkWorkspaceLabel")}
+                </span>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    data-testid="insar-project-link-ws-input"
+                    value={draftMintpyWs}
+                    onChange={(e) => setDraftMintpyWs(e.target.value)}
+                    placeholder={t("panels.insarWorkbench.projectLinkNone")}
+                    className="eo-settings-input h-8 flex-1 min-w-0 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handlePickWorkspaceDir()}
+                    className="eo-settings-btn-secondary h-8 px-2.5 text-xs shrink-0"
+                  >
+                    {t("panels.insarWorkbench.browseDirBtn")}
+                  </button>
+                </div>
+              </label>
+
+              {createProjectError && (
+                <div
+                  role="alert"
+                  className="rounded-sp-sm border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+                >
+                  {createProjectError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => onSetCreateDialogOpen(false)}
+                className="eo-settings-btn-secondary h-8 px-3 text-xs"
+              >
+                {t("panels.insarWorkbench.cancelBtn")}
+              </button>
+              <button
+                type="submit"
+                data-testid="insar-project-create-submit-btn"
+                disabled={creatingProject || !draftName.trim() || !draftRootDir.trim()}
+                className="eo-settings-btn-primary h-8 px-3 text-xs disabled:opacity-45"
+              >
+                {t("panels.insarWorkbench.confirmCreateBtn")}
+              </button>
+            </div>
+          </form>
+        </ModalOverlay>
+      )}
+    </>
+  );
+}

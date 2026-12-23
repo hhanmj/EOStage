@@ -1,0 +1,674 @@
+import { useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  FolderOpen,
+  Lock,
+  RotateCcw,
+} from "lucide-react";
+import { useI18n, type MessageKey } from "@/i18n";
+import { cn } from "@/lib/utils";
+import { SpSelect } from "@/components/ui/SpSelect";
+import {
+  formatPipelineDuration,
+  formatSanitizedDirDisplay,
+} from "@/lib/insarPipelineFormatting";
+import { InsarModeQualityCard } from "./InsarModeQualityCard";
+import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
+import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
+import type {
+  InsarL2EngineKind,
+  InsarSopNode,
+  InsarSopRecipe,
+  StageQcReport,
+  StageQcStatus,
+} from "@/shell/api/insarProject";
+
+type InspectorTab = "params" | "inputs" | "qc";
+
+export interface InsarNodeInspectorProps {
+  recipe: InsarSopRecipe | null;
+  node: InsarSopNode | null;
+  activeL2Engine: InsarL2EngineKind | null;
+  qcReport: StageQcReport | null;
+  isStale: boolean;
+  paramOverrides: Record<string, unknown>;
+  effectiveParams: Record<string, unknown>;
+  onUpdateParam: (key: string, value: unknown) => void;
+  onResetSopDefaults: () => void;
+  onSwitchToHyp3Cloud: () => void;
+  onOpenClassicStep: (step: "01" | "02" | "03" | "04" | "05") => void;
+  onOpenEvidenceDir?: (path: string) => void;
+  onDiagnoseError?: (summary?: string | null) => void;
+  onInterpretResults?: () => void;
+  modeQuality?: InsarModeQualityVerdict | null;
+}
+
+function qcToneClass(status: StageQcStatus, isStale: boolean): string {
+  if (isStale) return "bg-sp-warning-bg text-sp-warning-text";
+  switch (status) {
+    case "pass":
+    case "cached":
+      return "bg-sp-success-bg text-sp-success-text";
+    case "warn":
+      return "bg-sp-warning-bg text-sp-warning-text";
+    case "block":
+      return "bg-sp-danger-bg text-sp-danger-text";
+    default:
+      return "bg-sp-card text-sp-text-muted";
+  }
+}
+
+function statusLabelKey(status: StageQcStatus, isStale: boolean): MessageKey {
+  if (isStale) return "panels.insarWorkbench.staleBadge";
+  switch (status) {
+    case "pass":
+      return "panels.insarPipeline.statusPass";
+    case "warn":
+      return "panels.insarPipeline.statusWarn";
+    case "block":
+      return "panels.insarPipeline.statusBlock";
+    case "cached":
+      return "panels.insarPipeline.statusCached";
+    case "skipped":
+      return "panels.insarPipeline.statusSkipped";
+    case "running":
+      return "panels.insarPipeline.statusRunning";
+    case "planned":
+      return "panels.insarPipeline.statusPlanned";
+    default:
+      return "panels.insarPipeline.statusPending";
+  }
+}
+
+/**
+ * Single-focus 3-tab inspector pane (Params | Inputs & Cache | QC Gate).
+ * Renders ONLY the selected node's parameters with honest lock/default/modified
+ * indicators and zero nested card wrappers.
+ */
+export function InsarNodeInspector({
+  recipe,
+  node,
+  activeL2Engine,
+  qcReport,
+  isStale,
+  paramOverrides,
+  effectiveParams,
+  onUpdateParam,
+  onResetSopDefaults,
+  onSwitchToHyp3Cloud,
+  onOpenClassicStep,
+  onOpenEvidenceDir,
+  onDiagnoseError,
+  onInterpretResults,
+  modeQuality = null,
+}: InsarNodeInspectorProps) {
+  const { t } = useI18n();
+  const [activeTab, setActiveTab] = useState<InspectorTab>("params");
+
+  if (!recipe || !node) {
+    return (
+      <aside
+        data-testid="insar-node-inspector"
+        className="w-full min-[1080px]:w-[356px] shrink-0 h-full border-r border-sp-line bg-sp-surface p-6 flex items-center justify-center text-xs text-sp-text-muted text-center"
+      >
+        {t("panels.insarWorkbench.selectNodePrompt")}
+      </aside>
+    );
+  }
+
+  const isPlanned =
+    activeL2Engine === "rust_local" || recipe.engine_support_state === "planned_l2";
+  const status: StageQcStatus = qcReport?.status ?? (isPlanned ? "planned" : "pending");
+  const totalOverridesCount = Object.keys(paramOverrides).length;
+
+  const isParamModified = (key: string): boolean =>
+    Object.prototype.hasOwnProperty.call(paramOverrides, key);
+  const isParamLocked = (key: string): boolean => node.locked_params.includes(key);
+
+  const paramBadge = (key: string) => {
+    if (isParamLocked(key)) {
+      return (
+        <span
+          title={t("panels.insarSop.lockedParamTooltip")}
+          className="inline-flex items-center gap-1 rounded-sp-sm bg-sp-card px-1.5 py-0.5 text-xs text-sp-text-muted shrink-0"
+        >
+          <Lock className="h-3 w-3" strokeWidth={1.75} />
+          {t("panels.insarWorkbench.lockedBadge")}
+        </span>
+      );
+    }
+    if (isParamModified(key)) {
+      return (
+        <span
+          data-testid={`insar-param-modified-${key}`}
+          className="inline-flex items-center gap-1 rounded-sp-sm bg-sp-warning-bg px-1.5 py-0.5 text-xs font-medium text-sp-warning-text shrink-0"
+        >
+          <span className="h-1.5 w-1.5 rounded-full bg-sp-warning-text" aria-hidden="true" />
+          {t("panels.insarWorkbench.modifiedBadge")}
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center rounded-sp-sm bg-sp-card px-1.5 py-0.5 text-xs text-sp-text-muted shrink-0">
+        {t("panels.insarWorkbench.defaultBadge")}
+      </span>
+    );
+  };
+
+  const renderParamControl = (key: string) => {
+    const locked = isParamLocked(key);
+    const val = effectiveParams[key] ?? node.default_params[key];
+    const controlId = `insar-param-${key}`;
+
+    if (key === "network_coherence_based" || key === "network_keep_min_span_tree") {
+      const checked = Boolean(val);
+      return (
+        <div key={key} className="space-y-1 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={controlId} className="flex items-center gap-2 text-xs text-sp-text cursor-pointer min-w-0">
+              <input
+                id={controlId}
+                type="checkbox"
+                data-testid={controlId}
+                disabled={locked || isPlanned}
+                checked={checked}
+                onChange={(e) => onUpdateParam(key, e.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--sp-accent-fill)]"
+              />
+              <span className="truncate">
+                {key === "network_coherence_based"
+                  ? t("panels.insarWorkbench.networkCoherenceBasedLabel")
+                  : t("panels.insarWorkbench.networkKeepMstLabel")}
+              </span>
+            </label>
+            {paramBadge(key)}
+          </div>
+        </div>
+      );
+    }
+
+    if (key === "network_min_coherence") {
+      const numVal = typeof val === "number" ? val : 0.45;
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={controlId} className="text-xs font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.coherenceThresholdLabel")}
+            </label>
+            {paramBadge(key)}
+          </div>
+          <input
+            id={controlId}
+            type="number"
+            data-testid={controlId}
+            min={0}
+            max={1}
+            step={0.05}
+            disabled={locked || isPlanned}
+            value={numVal}
+            onChange={(e) => {
+              const parsed = Number.parseFloat(e.target.value);
+              if (Number.isFinite(parsed)) {
+                onUpdateParam(key, Math.min(1, Math.max(0, parsed)));
+              }
+            }}
+            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums"
+          />
+        </div>
+      );
+    }
+
+    if (key === "reference_lalo") {
+      const strVal = typeof val === "string" ? val : "";
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={controlId} className="text-xs font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.referenceLaloLabel")}
+            </label>
+            {paramBadge(key)}
+          </div>
+          <input
+            id={controlId}
+            type="text"
+            data-testid={controlId}
+            disabled={locked || isPlanned}
+            value={strVal}
+            placeholder="auto"
+            onChange={(e) => onUpdateParam(key, e.target.value)}
+            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums"
+          />
+        </div>
+      );
+    }
+
+    if (key === "unwrap_error_method") {
+      const strVal = typeof val === "string" ? val : "no";
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.unwrapMethodLabel")}
+            </span>
+            {paramBadge(key)}
+          </div>
+          <SpSelect
+            data-testid={controlId}
+            value={strVal}
+            disabled={locked || isPlanned}
+            options={[
+              { value: "no", label: "no" },
+              { value: "bridging", label: "bridging" },
+              { value: "phase_closure", label: "phase_closure" },
+              { value: "bridging+phase_closure", label: "bridging+phase_closure" },
+            ]}
+            onChange={(v) => onUpdateParam(key, v)}
+          />
+        </div>
+      );
+    }
+
+    if (key === "tropo_method") {
+      const strVal = typeof val === "string" ? val : "no";
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.tropoMethodLabel")}
+            </span>
+            {paramBadge(key)}
+          </div>
+          <SpSelect
+            data-testid={controlId}
+            value={strVal}
+            disabled={locked || isPlanned}
+            options={[
+              { value: "no", label: "no" },
+              { value: "height_correlation", label: "height_correlation" },
+              { value: "pyaps", label: "pyaps (ERA5)" },
+              { value: "gacos", label: "gacos" },
+            ]}
+            onChange={(v) => onUpdateParam(key, v)}
+          />
+        </div>
+      );
+    }
+
+    if (key === "inversion_weight_func") {
+      const strVal = typeof val === "string" ? val : "var";
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.inversionWeightLabel")}
+            </span>
+            {paramBadge(key)}
+          </div>
+          <SpSelect
+            data-testid={controlId}
+            value={strVal}
+            disabled={locked || isPlanned}
+            options={[
+              { value: "var", label: "var" },
+              { value: "fim", label: "fim" },
+              { value: "no", label: "no" },
+            ]}
+            onChange={(v) => onUpdateParam(key, v)}
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div key={key} className="flex items-center justify-between gap-2 py-2 border-b border-sp-divider/60 text-xs">
+        <span className="font-mono text-sp-text-secondary truncate">{key}</span>
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="font-mono text-sp-text">{String(val ?? "—")}</span>
+          {paramBadge(key)}
+        </div>
+      </div>
+    );
+  };
+
+  const nodeParamKeys = Array.from(
+    new Set([...node.locked_params, ...Object.keys(node.default_params), ...node.affected_param_keys]),
+  );
+
+  const renderNodeActionCta = () => {
+    if (isPlanned) {
+      return (
+        <div
+          data-testid="insar-planned-engine-banner"
+          className="rounded-sp-sm border border-dashed border-sp-text-muted/50 bg-sp-card p-3 space-y-2 text-xs"
+        >
+          <div className="font-semibold text-sp-text">
+            {t("panels.insarWorkbench.plannedEngineTitle")}
+          </div>
+          <p className="text-sp-text-secondary leading-relaxed">
+            {t("panels.insarWorkbench.plannedEngineNotice")}
+          </p>
+          <button
+            type="button"
+            data-testid="insar-switch-to-hyp3-btn"
+            onClick={onSwitchToHyp3Cloud}
+            className="eo-settings-btn-primary h-7 px-3 text-xs"
+          >
+            {t("panels.insarWorkbench.switchToHyp3Btn")}
+          </button>
+        </div>
+      );
+    }
+
+    if (node.node_id === "l1_scene_pairing") {
+      return (
+        <button
+          type="button"
+          onClick={() => onOpenClassicStep("01")}
+          className="eo-settings-btn-secondary h-8 w-full justify-between px-3 text-xs"
+        >
+          <span>{t("panels.insarWorkbench.submitToHyp3Btn")}</span>
+          <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+        </button>
+      );
+    }
+    if (node.node_id === "l2_hyp3_cloud_jobs") {
+      return (
+        <button
+          type="button"
+          onClick={() => onOpenClassicStep("02")}
+          className="eo-settings-btn-secondary h-8 w-full justify-between px-3 text-xs"
+        >
+          <span>{t("panels.insarWorkbench.manageJobsBtn")}</span>
+          <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+        </button>
+      );
+    }
+    if (node.node_id === "l2_stack_prepare" || node.node_id === "l1_external_import") {
+      return (
+        <button
+          type="button"
+          onClick={() => onOpenClassicStep("03")}
+          className="eo-settings-btn-secondary h-8 w-full justify-between px-3 text-xs"
+        >
+          <span>{t("panels.insarWorkbench.prepareWorkspaceBtn")}</span>
+          <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+        </button>
+      );
+    }
+    if (node.node_id === "post_process") {
+      return (
+        <button
+          type="button"
+          onClick={() => onOpenClassicStep("05")}
+          className="eo-settings-btn-secondary h-8 w-full justify-between px-3 text-xs"
+        >
+          <span>{t("panels.insarWorkbench.openFullAnalysisBtn")}</span>
+          <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+        </button>
+      );
+    }
+    return null;
+  };
+
+  return (
+    <aside
+      data-testid="insar-node-inspector"
+      data-node-id={node.node_id}
+      className="w-full min-[1080px]:w-[356px] shrink-0 h-full border-r border-sp-line bg-sp-surface flex flex-col min-h-0"
+    >
+      {/* Compact Node Header */}
+      <div className="shrink-0 border-b border-sp-divider px-4 py-3 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="rounded-sp-sm bg-sp-card px-1.5 py-0.5 font-mono text-xs font-semibold text-sp-text-secondary shrink-0">
+              {node.layer}
+            </span>
+            <h2 className="text-sm font-semibold text-sp-text truncate">
+              {t(node.label_key as MessageKey)}
+            </h2>
+          </div>
+          <span
+            data-testid="insar-inspector-status-pill"
+            className={cn(
+              "inline-flex items-center rounded-sp-sm px-2 py-0.5 text-xs font-medium whitespace-nowrap shrink-0",
+              qcToneClass(status, isStale),
+            )}
+          >
+            {t(statusLabelKey(status, isStale))}
+          </span>
+        </div>
+
+        {/* 3 Underline Tabs */}
+        <div
+          role="tablist"
+          className="flex items-center gap-4 -mb-3 pt-1 text-xs"
+        >
+          <button
+            type="button"
+            role="tab"
+            data-testid="insar-inspector-tab-params"
+            aria-selected={activeTab === "params"}
+            onClick={() => setActiveTab("params")}
+            className={cn(
+              "pb-2 border-b-2 font-medium whitespace-nowrap cursor-pointer transition-colors",
+              activeTab === "params"
+                ? "border-b-sp-accent-fill text-sp-text"
+                : "border-b-transparent text-sp-text-secondary hover:text-sp-text",
+            )}
+          >
+            {totalOverridesCount > 0
+              ? t("panels.insarWorkbench.tabParamsOverrides", {
+                  count: String(totalOverridesCount),
+                })
+              : t("panels.insarWorkbench.tabParams")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="insar-inspector-tab-inputs"
+            aria-selected={activeTab === "inputs"}
+            onClick={() => setActiveTab("inputs")}
+            className={cn(
+              "pb-2 border-b-2 font-medium whitespace-nowrap cursor-pointer transition-colors",
+              activeTab === "inputs"
+                ? "border-b-sp-accent-fill text-sp-text"
+                : "border-b-transparent text-sp-text-secondary hover:text-sp-text",
+            )}
+          >
+            {t("panels.insarWorkbench.tabInputs")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="insar-inspector-tab-qc"
+            aria-selected={activeTab === "qc"}
+            onClick={() => setActiveTab("qc")}
+            className={cn(
+              "pb-2 border-b-2 font-medium whitespace-nowrap cursor-pointer transition-colors",
+              activeTab === "qc"
+                ? "border-b-sp-accent-fill text-sp-text"
+                : "border-b-transparent text-sp-text-secondary hover:text-sp-text",
+            )}
+          >
+            {t("panels.insarWorkbench.tabQc")}
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable Inspector Body */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-4">
+        {activeTab === "params" && (
+          <div data-testid="insar-inspector-params-panel" className="space-y-3">
+            {renderNodeActionCta()}
+
+            {nodeParamKeys.length > 0 ? (
+              <div>{nodeParamKeys.map((k) => renderParamControl(k))}</div>
+            ) : (
+              <p className="text-xs text-sp-text-muted leading-relaxed">
+                {t("panels.insarWorkbench.noEditableParamsHint")}
+              </p>
+            )}
+
+            {totalOverridesCount > 0 && !isPlanned && (
+              <button
+                type="button"
+                data-testid="insar-reset-sop-defaults-btn"
+                onClick={onResetSopDefaults}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+              >
+                <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>{t("panels.insarWorkbench.resetSopDefaults")}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {activeTab === "inputs" && (
+          <div data-testid="insar-inspector-inputs-panel" className="space-y-3 text-xs">
+            <div className="space-y-1">
+              <div className="font-semibold text-sp-text-secondary">
+                {t("panels.insarWorkbench.upstreamLabel")}
+              </div>
+              {node.upstream_node_ids.length === 0 ? (
+                <p className="text-sp-text-muted">{t("panels.insarWorkbench.noUpstreamNodes")}</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {node.upstream_node_ids.map((uid) => (
+                    <span
+                      key={uid}
+                      className="rounded-sp-sm bg-sp-card px-2 py-0.5 font-mono text-xs text-sp-text-secondary"
+                    >
+                      {uid}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <dl className="divide-y divide-sp-divider/60 tabular-nums">
+              <div className="flex items-center justify-between gap-2 py-1.5">
+                <dt className="text-sp-text-muted">{t("panels.insarWorkbench.fingerprintLabel")}</dt>
+                <dd className="font-mono text-sp-text">
+                  {qcReport?.fingerprint ? qcReport.fingerprint.slice(0, 12) : "—"}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2 py-1.5">
+                <dt className="text-sp-text-muted">{t("panels.insarWorkbench.durationLabel")}</dt>
+                <dd className="font-mono text-sp-text">
+                  {qcReport?.duration_ms ? formatPipelineDuration(qcReport.duration_ms) : "—"}
+                </dd>
+              </div>
+            </dl>
+
+            {isStale && (
+              <div className="rounded-sp-sm bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text">
+                {t("panels.insarPipeline.staleDueToOverride")}
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <div className="font-semibold text-sp-text-secondary">
+                {t("panels.insarWorkbench.evidenceLabel")}
+              </div>
+              {!qcReport || qcReport.evidence_paths.length === 0 ? (
+                <p className="text-sp-text-muted">{t("panels.insarWorkbench.noEvidencePaths")}</p>
+              ) : (
+                <ul className="space-y-1">
+                  {qcReport.evidence_paths.map((ep) => (
+                    <li
+                      key={ep}
+                      className="flex items-center justify-between gap-2 rounded-sp-sm bg-sp-card px-2 py-1"
+                    >
+                      <span className="font-mono text-xs text-sp-text-secondary truncate" title={ep}>
+                        {formatSanitizedDirDisplay(ep)}
+                      </span>
+                      {onOpenEvidenceDir && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenEvidenceDir(ep)}
+                          aria-label={t("panels.insarWorkbench.openFolder")}
+                          className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === "qc" && (
+          <div data-testid="insar-inspector-qc-panel" className="space-y-3 text-xs">
+            {node.node_id === "post_process" && modeQuality && (
+              <InsarModeQualityCard
+                verdict={modeQuality}
+                variant="flat"
+                onInterpretResults={onInterpretResults}
+              />
+            )}
+
+            {qcReport?.blocking_error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-sp-sm bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" strokeWidth={1.75} />
+                <div className="space-y-1 min-w-0">
+                  <div className="font-semibold">{t("panels.insarWorkbench.qcBlockingTitle")}</div>
+                  <p className="break-words">{qcReport.blocking_error}</p>
+                </div>
+              </div>
+            )}
+
+            {qcReport && qcReport.warnings.length > 0 && (
+              <div className="space-y-1">
+                <div className="font-semibold text-sp-text-secondary">
+                  {t("panels.insarWorkbench.qcWarningsTitle")}
+                </div>
+                <ul className="space-y-1 rounded-sp-sm bg-sp-warning-bg/60 px-3 py-2 text-sp-warning-text">
+                  {qcReport.warnings.map((w, i) => (
+                    <li key={i} className="break-words">
+                      {w}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {qcReport && Object.keys(qcReport.metrics).length > 0 ? (
+              <dl className="divide-y divide-sp-divider/60 tabular-nums">
+                {Object.entries(qcReport.metrics).map(([k, v]) => (
+                  <div key={k} className="flex items-center justify-between gap-2 py-1.5">
+                    <dt className="font-mono text-sp-text-muted truncate">{k}</dt>
+                    <dd className="font-mono text-sp-text text-right shrink-0">
+                      {typeof v === "number"
+                        ? Number.isInteger(v)
+                          ? String(v)
+                          : v.toFixed(3)
+                        : String(v ?? "—")}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            ) : (
+              <p className="text-sp-text-muted">{t("panels.insarWorkbench.noQcMetricsYet")}</p>
+            )}
+
+            {onDiagnoseError && (qcReport?.blocking_error || (qcReport?.warnings.length ?? 0) > 0) && (
+              <InsarAssistantTrigger
+                scenario="pipeline_error"
+                onTrigger={() =>
+                  onDiagnoseError(qcReport?.blocking_error ?? qcReport?.warnings[0] ?? null)
+                }
+              />
+            )}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}
