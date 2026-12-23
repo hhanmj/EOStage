@@ -71,6 +71,14 @@ struct SarBurstCacheIdentity {
 struct CatalogSearchCacheIdentity {
     family: &'static str,
     version: u64,
+    /// Per-dataset route generation. Omitted when equal to `1` so existing
+    /// non-NISAR cache keys remain byte-for-byte unchanged. NISAR L-band RSLC
+    /// moved to `2` when typed catalog searches expanded from Provisional-only
+    /// (`C2853145197-ASF`) to dual-tier Validated + Provisional, ensuring stale
+    /// Provisional-only or post-cutoff empty batches never satisfy exact-key or
+    /// superset reuse.
+    #[serde(skip_serializing_if = "is_default_catalog_route")]
+    route: u64,
     logical_dataset: String,
     provider_id: String,
     native_collection_id: String,
@@ -78,6 +86,18 @@ struct CatalogSearchCacheIdentity {
     cursor: String,
     result_limit: Option<u64>,
     filters: Value,
+}
+
+fn is_default_catalog_route(route: &u64) -> bool {
+    *route == 1
+}
+
+fn catalog_route_generation(query: &CatalogSearchQuery) -> u64 {
+    if catalog_dataset_family(&query.logical_dataset) == CatalogDatasetFamily::Nisar {
+        2
+    } else {
+        1
+    }
 }
 
 fn cache_error(
@@ -144,6 +164,13 @@ fn has_aoi(query: &SarSearchQuery) -> bool {
 }
 
 pub fn catalog_search_cache_key(query: &CatalogSearchQuery) -> ProviderResult<String> {
+    catalog_search_cache_key_with_route(query, catalog_route_generation(query))
+}
+
+fn catalog_search_cache_key_with_route(
+    query: &CatalogSearchQuery,
+    route: u64,
+) -> ProviderResult<String> {
     query.validate().map_err(|reason| {
         cache_error(
             "CATALOG_CACHE_QUERY_INVALID",
@@ -168,6 +195,7 @@ pub fn catalog_search_cache_key(query: &CatalogSearchQuery) -> ProviderResult<St
         family: "typed_catalogue",
         // 2: reviewed STAC sources sort dated searches newest-first.
         version: 2,
+        route,
         logical_dataset: normalize_filter(&query.logical_dataset),
         provider_id: normalize_filter(&query.provider_id),
         native_collection_id: normalize_filter(&query.native_collection_id),
@@ -2021,6 +2049,96 @@ mod route_generation_tests {
             assert_ne!(
                 authenticated_route_key, pre_cmr_route_key,
                 "{dataset}: a pre-fix route-1 cache row must not match"
+            );
+        }
+    }
+
+    #[test]
+    fn nisar_dual_tier_rekeys_typed_catalog_cache_and_rejects_old_superset() {
+        let aoi: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [91.2, 30.5], [93.0, 30.5], [93.0, 32.1], [91.2, 32.1], [91.2, 30.5]
+            ]]
+        }))
+        .expect("valid polygon");
+        let make_catalog_query =
+            |logical_dataset: &str, provider_id: &str, collection_id: &str| CatalogSearchQuery {
+                logical_dataset: logical_dataset.to_owned(),
+                provider_id: provider_id.to_owned(),
+                native_collection_id: collection_id.to_owned(),
+                aoi_geojson: Some(aoi.clone()),
+                cursor: None,
+                result_limit: Some(50),
+                filters: Map::from_iter([(
+                    "datetime".to_owned(),
+                    Value::String("2026-12-08T00:00:00Z/2026-12-23T23:59:59Z".to_owned()),
+                )]),
+            };
+
+        let exhausted_empty_stats = FrozenSearchStats {
+            matched_count: Some(0),
+            fetched_record_count: Some(0),
+            mapped_record_count: Some(0),
+            provider_returned_count: 0,
+            frozen_candidate_count: 0,
+            truncated: false,
+            source_attempts: vec![],
+            source: "TYPED_CATALOG".to_owned(),
+        };
+
+        for (logical_dataset, collection_id) in [
+            ("sar.nisar.l.rslc.provisional.v1", "C2853145197-ASF"),
+            ("sar.nisar.l.rslc.validated.v1", "C3622236985-ASF"),
+        ] {
+            let query = make_catalog_query(logical_dataset, "asf.nasa.earthdata", collection_id);
+            let old_key = catalog_search_cache_key_with_route(&query, 1).expect("route-1 key");
+            let new_key = catalog_search_cache_key(&query).expect("route-2 key");
+            assert_ne!(
+                new_key, old_key,
+                "{logical_dataset}: dual-tier expansion must re-key typed catalog cache"
+            );
+            assert!(
+                !is_complete_catalog_superset(
+                    &query,
+                    &old_key,
+                    Some(&exhausted_empty_stats),
+                    0,
+                    true,
+                ),
+                "{logical_dataset}: old provisional-only cache row must not satisfy superset reuse"
+            );
+            assert!(
+                is_complete_catalog_superset(
+                    &query,
+                    &new_key,
+                    Some(&exhausted_empty_stats),
+                    0,
+                    true,
+                ),
+                "{logical_dataset}: new route-2 cache row must satisfy superset reuse"
+            );
+        }
+
+        // Non-NISAR typed catalog datasets keep their exact route-1 cache keys untouched.
+        for (logical_dataset, provider_id, collection_id) in [
+            (
+                "sar.alos-2.palsar-2.scansar.l1.1.v1",
+                "asf.nasa.earthdata",
+                "C3315903479-ASF",
+            ),
+            (
+                "sar.opera.s1.disp.v1",
+                "asf.nasa.earthdata",
+                "C3294057315-ASF",
+            ),
+            ("optical.sentinel-2.l2a.v1", "cdse.copernicus", "SENTINEL-2"),
+        ] {
+            let query = make_catalog_query(logical_dataset, provider_id, collection_id);
+            assert_eq!(
+                catalog_search_cache_key(&query).expect("current key"),
+                catalog_search_cache_key_with_route(&query, 1).expect("route-1 key"),
+                "{logical_dataset}: non-NISAR cache keys must stay unchanged"
             );
         }
     }
