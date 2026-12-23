@@ -89,7 +89,7 @@ import {
   shellStorage,
   type ShellRoute,
 } from "@/shell/api/shellRoutes";
-import { DesktopAgentDrawer, type AgentSpatialArtifact } from "./DesktopAgentDrawer";
+import type { AgentSpatialArtifact } from "./DesktopAgentDrawer";
 import { DesktopAgentWorkbench, stopAllFixtureFactory } from "./DesktopAgentWorkbench";
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import { useAgentSessionShell } from "./agentSessionHooks";
@@ -885,8 +885,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return true;
   };
   const preferredSidebarExpandedRef = useRef<boolean>(readSavedSidebarExpanded());
+  // Routes whose workspace needs the full horizontal budget get the 52px icon-only
+  // rail on entry: the map workbench and the InSAR processing workbench both stack
+  // their own left rail/inspector, so auto-collapsing the shell rail frees ~188px.
+  const isAutoCollapsedSidebarRoute = (target: ShellRoute) =>
+    target === "workbench" || target === "insar";
   const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(() =>
-    route === "workbench" ? false : preferredSidebarExpandedRef.current
+    isAutoCollapsedSidebarRoute(route) ? false : preferredSidebarExpandedRef.current
   );
   const prevSidebarRouteRef = useRef<ShellRoute>(route);
   const routeRefForSidebar = useRef<ShellRoute>(route);
@@ -896,12 +901,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const prev = prevSidebarRouteRef.current;
     if (prev === route) return;
     prevSidebarRouteRef.current = route;
-    if (route === "workbench") {
+    if (isAutoCollapsedSidebarRoute(route)) {
       setSidebarExpanded(false);
     } else if (route === "settings") {
       // 设置页左栏承载分组名称（通用设置/模型设置等），进入时确保展开避免 52px 切片遮字
       setSidebarExpanded(true);
-    } else if (prev === "workbench" || prev === "settings") {
+    } else if (isAutoCollapsedSidebarRoute(prev) || prev === "settings") {
       setSidebarExpanded(preferredSidebarExpandedRef.current);
     }
   }, [route]);
@@ -909,7 +914,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const toggleSidebarExpanded = useCallback(() => {
     setSidebarExpanded((prev) => {
       const next = !prev;
-      if (routeRefForSidebar.current !== "workbench" && routeRefForSidebar.current !== "settings") {
+      const currentRoute = routeRefForSidebar.current;
+      if (
+        !isAutoCollapsedSidebarRoute(currentRoute) &&
+        currentRoute !== "settings"
+      ) {
         preferredSidebarExpandedRef.current = next;
         try {
           window.localStorage.setItem(SIDEBAR_EXPANDED_KEY, next ? "1" : "0");

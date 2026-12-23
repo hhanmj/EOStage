@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   CloudRain,
   Copy,
@@ -157,6 +158,8 @@ export interface InsarMintpyResultPanelProps {
   lastExportInfo?: { format: string; output_path: string; size_bytes: number } | null;
   onPushToMap?: () => void;
   onPreviewExportOnMap?: (filePath: string) => void | Promise<void>;
+  /** Quick jump back to Step 04 when the locked troposphere mode must change. */
+  onReturnToStep04?: () => void;
 }
 
 export function InsarMintpyResultPanel({
@@ -192,6 +195,7 @@ export function InsarMintpyResultPanel({
   lastExportInfo,
   onPushToMap,
   onPreviewExportOnMap,
+  onReturnToStep04,
 }: InsarMintpyResultPanelProps) {
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -499,12 +503,14 @@ export function InsarMintpyResultPanel({
               {nCols}×{nRows}
             </span>
           )}
-          <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono">
-            {epochCount} epochs
+          <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1">
+            {t("panels.hyp3.inversionEpochsBadge", { count: String(epochCount) })}
           </span>
           {overview.reference_date && (
-            <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono">
-              Ref {overview.reference_date}
+            <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1">
+              {t("panels.hyp3.inversionReferenceBadge", {
+                date: overview.reference_date,
+              })}
             </span>
           )}
           {onPushToMap && (
@@ -612,7 +618,7 @@ export function InsarMintpyResultPanel({
                 <img
                   ref={imgRef}
                   src={overview.preview_png_data_url}
-                  alt="MintPy LOS Velocity"
+                  alt={t("panels.hyp3.inversionResultImageAlt")}
                   data-testid="insar-velocity-preview-img"
                   draggable={false}
                   onClick={handleImageClick}
@@ -623,7 +629,7 @@ export function InsarMintpyResultPanel({
                 />
               ) : (
                 <div className="p-6 text-center text-xs text-sp-text-muted">
-                  {overview.preview_png_path || "Velocity PNG"}
+                  {overview.preview_png_path || t("panels.hyp3.inversionVelocityPreviewFallback")}
                 </div>
               )}
 
@@ -690,7 +696,10 @@ export function InsarMintpyResultPanel({
             {/* Live Hover Coordinate HUD */}
             {hoverCoords && (
               <div className="pointer-events-none absolute bottom-2 left-2 rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1 font-mono text-xs text-sp-text tabular-nums">
-                r {hoverCoords.row}, c {hoverCoords.col}
+                {t("panels.hyp3.pixelHoverCoords", {
+                  row: String(hoverCoords.row),
+                  col: String(hoverCoords.col),
+                })}
               </div>
             )}
           </div>
@@ -715,7 +724,7 @@ export function InsarMintpyResultPanel({
             {overview.stats && (
               <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
                 <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
-                  <div className="text-sp-text-muted">Min LOS</div>
+                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiMinLos")}</div>
                   <div className="font-mono font-semibold text-sp-text">
                     {overview.stats.min_mm_yr != null
                       ? `${overview.stats.min_mm_yr.toFixed(2)}`
@@ -723,7 +732,7 @@ export function InsarMintpyResultPanel({
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
-                  <div className="text-sp-text-muted">Mean LOS</div>
+                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiMeanLos")}</div>
                   <div className="font-mono font-semibold text-sp-text">
                     {overview.stats.mean_mm_yr != null
                       ? `${overview.stats.mean_mm_yr.toFixed(2)}`
@@ -731,7 +740,7 @@ export function InsarMintpyResultPanel({
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
-                  <div className="text-sp-text-muted">Max LOS</div>
+                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiMaxLos")}</div>
                   <div className="font-mono font-semibold text-sp-text">
                     {overview.stats.max_mm_yr != null
                       ? `${overview.stats.max_mm_yr.toFixed(2)}`
@@ -873,13 +882,13 @@ export function InsarMintpyResultPanel({
               {/* 4-Metric KPI Strip */}
               <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-2">
-                  <div className="text-sp-text-muted">row / col</div>
+                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiPixelIndex")}</div>
                   <div className="font-mono font-semibold text-sp-text">
                     {pixelData.row}, {pixelData.col}
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-2">
-                  <div className="text-sp-text-muted">LOS Velocity</div>
+                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiLosVelocity")}</div>
                   <div className="font-mono font-semibold text-sp-text">
                     {pixelData.velocity_mm_yr != null
                       ? `${pixelData.velocity_mm_yr.toFixed(2)}${
@@ -891,7 +900,7 @@ export function InsarMintpyResultPanel({
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-2">
-                  <div className="text-sp-text-muted">Temp. Coh</div>
+                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiTemporalCoherence")}</div>
                   <div
                     className={cn(
                       "font-mono font-semibold",
@@ -906,7 +915,7 @@ export function InsarMintpyResultPanel({
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-2">
-                  <div className="text-sp-text-muted">Fit RMS</div>
+                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiFitRms")}</div>
                   <div className="font-mono font-semibold text-sp-text">
                     {pixelData.fit_rms_mm != null
                       ? `${pixelData.fit_rms_mm.toFixed(2)} mm`
@@ -1155,7 +1164,9 @@ export function InsarMintpyResultPanel({
                       {t("panels.hyp3.inversionLegendRaw")}: {activePoint.rawMm.toFixed(2)} mm
                     </span>
                     <span className="text-sp-text-muted">
-                      res {activePoint.residualMm.toFixed(2)} mm
+                      {t("panels.hyp3.inversionEpochReadoutResidual", {
+                        value: activePoint.residualMm.toFixed(2),
+                      })}
                     </span>
                   </div>
                   {activePoint.weatherRisk && (
@@ -1186,11 +1197,11 @@ export function InsarMintpyResultPanel({
                   <table className="w-full text-left font-mono text-xs tabular-nums">
                     <thead className="border-b border-sp-line bg-sp-surface text-sp-text-secondary">
                       <tr>
-                        <th className="px-3 py-2">Date</th>
-                        <th className="px-3 py-2 text-right">Raw</th>
-                        <th className="px-3 py-2 text-right">Corr</th>
-                        <th className="px-3 py-2 text-right">Fit</th>
-                        <th className="px-3 py-2 text-right">Res</th>
+                        <th className="px-3 py-2">{t("panels.hyp3.tableColDate")}</th>
+                        <th className="px-3 py-2 text-right">{t("panels.hyp3.tableColRaw")}</th>
+                        <th className="px-3 py-2 text-right">{t("panels.hyp3.tableColCorr")}</th>
+                        <th className="px-3 py-2 text-right">{t("panels.hyp3.tableColFit")}</th>
+                        <th className="px-3 py-2 text-right">{t("panels.hyp3.tableColRes")}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-sp-line">
@@ -1250,9 +1261,9 @@ export function InsarMintpyResultPanel({
               value={deramp}
               onChange={(v) => onChangeDeramp(v as "no" | "linear" | "quadratic")}
               options={[
-                { value: "linear", label: "linear" },
-                { value: "no", label: "no" },
-                { value: "quadratic", label: "quadratic" },
+                { value: "linear", label: t("panels.hyp3.inversionDerampLinear") },
+                { value: "no", label: t("panels.hyp3.inversionDerampNo") },
+                { value: "quadratic", label: t("panels.hyp3.inversionDerampQuadratic") },
               ]}
             />
           </div>
@@ -1275,7 +1286,22 @@ export function InsarMintpyResultPanel({
               ]}
             />
             {troposphereLocked && (
-              <p className="text-xs text-sp-text-muted">{t("panels.hyp3.inversionTropoLockedHint")}</p>
+              <div className="space-y-1">
+                <p data-testid="insar-tropo-locked-hint" className="text-xs text-sp-text-muted leading-snug">
+                  {t("panels.hyp3.inversionTropoLockedHint")}
+                </p>
+                {onReturnToStep04 && (
+                  <button
+                    type="button"
+                    data-testid="insar-tropo-jump-step04-btn"
+                    onClick={onReturnToStep04}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-sp-accent hover:underline cursor-pointer"
+                  >
+                    <span>{t("panels.hyp3.inversionBackToStep04Btn")}</span>
+                    <ArrowRight className="h-3 w-3" strokeWidth={1.75} />
+                  </button>
+                )}
+              </div>
             )}
           </div>
 

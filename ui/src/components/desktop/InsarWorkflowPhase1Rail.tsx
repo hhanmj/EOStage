@@ -1,6 +1,7 @@
 import { ChevronRight } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { INSAR_PIPELINE_DISPLAY_STAGE_COUNT } from "@/lib/insarPipelineStages";
 
 export type InsarModuleKey = "01" | "02" | "03" | "04" | "05";
 
@@ -65,12 +66,17 @@ export function InsarWorkflowPhase1Rail({
 
   const step04Meta =
     pipelineState === "completed"
-      ? `5/5 ${t("panels.hyp3.pipelineStatusCompleted")}`
+      ? t("panels.hyp3.workflowStep04CompletedMeta", {
+          done: String(INSAR_PIPELINE_DISPLAY_STAGE_COUNT),
+          total: String(INSAR_PIPELINE_DISPLAY_STAGE_COUNT),
+        })
       : pipelineState === "running"
         ? t("panels.hyp3.pipelineStatusRunning")
         : pipelineState === "failed"
           ? t("panels.hyp3.pipelineStatusFailed")
-          : "5 steps · MintPy SBAS";
+          : t("panels.hyp3.workflowStep04PendingMeta", {
+              count: String(INSAR_PIPELINE_DISPLAY_STAGE_COUNT),
+            });
 
   const step05Meta = hasResults && resultMeta ? resultMeta : t("panels.hyp3.workflowStep05PendingMeta");
 

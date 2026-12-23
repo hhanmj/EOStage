@@ -83,6 +83,8 @@ import {
   type MintpyPixelData,
 } from "./InsarMintpyResultPanel";
 import { BurstSafePreflightCard } from "./BurstSafePreflightCard";
+import { InsarModeQualityCard } from "./InsarModeQualityCard";
+import { INSAR_PIPELINE_DISPLAY_STAGES } from "@/lib/insarPipelineStages";
 
 export type InsarInversionSubStep = "03" | "04" | "05";
 
@@ -111,14 +113,6 @@ export interface InsarInversionRuntimeSummary {
   // context so the copilot cannot report a clean run that the UI marks RISK.
   modeQuality?: InsarModeQualityVerdict | null;
 }
-
-const CANONICAL_MINTPY_STEPS = [
-  { key: "load_data", labelKey: "panels.hyp3.pipelineStepLoadData" },
-  { key: "modify_network", labelKey: "panels.hyp3.pipelineStepModifyNetwork" },
-  { key: "reference_point", labelKey: "panels.hyp3.pipelineStepReferencePoint" },
-  { key: "correct_unwrap_error", labelKey: "panels.hyp3.pipelineStepUnwrapError" },
-  { key: "invert_network", labelKey: "panels.hyp3.pipelineStepInvertNetwork" },
-] as const;
 
 export interface InsarInversionTabProps {
   active: boolean;
@@ -263,6 +257,9 @@ export function InsarInversionTab({
   const [workspaceResult, setWorkspaceResult] = useState<WorkspaceSummaryView | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [workspaceErrorCode, setWorkspaceErrorCode] = useState<string | null>(null);
+  const [pipelinePrepDone, setPipelinePrepDone] = useState<boolean>(false);
+  const [lastRunElapsedMs, setLastRunElapsedMs] = useState<number | null>(null);
+  const [localSafePreflightOpen, setLocalSafePreflightOpen] = useState<boolean>(false);
 
   // Full MintPy pipeline + result interactive state
   const [runningPipeline, setRunningPipeline] = useState<boolean>(false);
@@ -296,6 +293,7 @@ export function InsarInversionTab({
 
   const probedOnceRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
+  const runStartedAtRef = useRef<number | null>(null);
   const unsubPipelineRef = useRef<(() => void) | null>(null);
   const fallbackPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const receivedLiveEventRef = useRef<boolean>(false);
@@ -374,6 +372,8 @@ export function InsarInversionTab({
     setWorkspaceResult(null);
     setWorkspaceError(null);
     setWorkspaceErrorCode(null);
+    setPipelinePrepDone(false);
+    setLastRunElapsedMs(null);
     if (!runningPipeline) {
       setActivePipelineWs("");
     }
@@ -705,6 +705,7 @@ export function InsarInversionTab({
     try {
       const res = await prepareActiveStackWorkspace();
       setWorkspaceResult(res);
+      setPipelinePrepDone(true);
       emitTopToast({
         tone: "success",
         text: t("panels.hyp3.inversionWorkspaceSuccess", {
@@ -779,10 +780,14 @@ export function InsarInversionTab({
     setPipelineError(null);
     setPipelineErrorCode(null);
     setPipelinePrescription(null);
+    setPipelineStatus(null);
+    setPipelinePrepDone(false);
+    setLastRunElapsedMs(null);
     setOverviewData(null);
     setPixelData(null);
     setWeatherReport(null);
     setLastExportInfo(null);
+    runStartedAtRef.current = Date.now();
 
     let targetInputDir = "";
     let targetWsDir = "";
@@ -806,6 +811,7 @@ export function InsarInversionTab({
       if (needsPrep) {
         setWorkspaceResult(prep);
       }
+      setPipelinePrepDone(true);
       targetInputDir = prep.effective_input_dir || prep.workspace_dir;
       targetWsDir = prep.workspace_dir;
 
@@ -901,7 +907,11 @@ export function InsarInversionTab({
         tone: "success",
         text: t("panels.hyp3.inversionPipelineDoneToast"),
       });
-      selectSubStep("05");
+      // Stay on Step 04 so the honest pipeline timeline, warnings and logs remain
+      // visible. The user advances to Step 05 with the explicit quality-summary CTA.
+      if (runStartedAtRef.current !== null) {
+        setLastRunElapsedMs(Date.now() - runStartedAtRef.current);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setPipelineErrorCode(extractInsarErrorCode(err));
@@ -1127,6 +1137,115 @@ export function InsarInversionTab({
     () => (pipelineStatus?.stages ?? []).reduce((sum, s) => sum + (s.duration_ms || 0), 0),
     [pipelineStatus?.stages]
   );
+
+  const modeQualityVerdict = useMemo(
+    () =>
+      selectCanonicalInsarModeQuality(
+        overviewData?.mode_quality,
+        correctionsReport?.mode_quality,
+        pipelineStatus?.mode_quality,
+      ),
+    [overviewData?.mode_quality, correctionsReport?.mode_quality, pipelineStatus?.mode_quality],
+  );
+
+  const step04RunCompleted =
+    Boolean(overviewData && activePipelineWs) && pipelineStatus?.state !== "failed";
+
+  const troposphereModeLabel = useMemo(() => {
+    if (tropoMethod === "no") return t("panels.hyp3.pipelineStepTroposphereSkipped");
+    if (tropoMethod === "pyaps") return t("panels.hyp3.inversionTropoPyaps");
+    if (tropoMethod === "opera") return t("panels.hyp3.inversionTropoOpera");
+    if (tropoMethod === "gacos") return t("panels.hyp3.inversionTropoGacos");
+    return t("panels.hyp3.inversionTropoHeightCorrelation");
+  }, [tropoMethod, t]);
+
+  const displayPipelineStages = useMemo(() => {
+    const stageRecords = pipelineStatus?.stages ?? [];
+    const anyStageStarted = stageRecords.length > 0 || Boolean(pipelineStatus?.current_step);
+    const prepRunning =
+      preparingWorkspace || (runningPipeline && !pipelinePrepDone && !anyStageStarted);
+    const prepCompleted = pipelinePrepDone || Boolean(workspaceResult) || anyStageStarted;
+    const tropoRunning =
+      runningPipeline && pipelineStatus?.state === "completed" && !step04RunCompleted;
+    const tropoCompleted =
+      step04RunCompleted || (!runningPipeline && Boolean(correctionsReport));
+
+    return INSAR_PIPELINE_DISPLAY_STAGES.map((meta) => {
+      if (meta.key === "workspace_prepare") {
+        const stepState = prepRunning
+          ? "running"
+          : prepCompleted
+            ? "completed"
+            : workspaceError
+              ? "failed"
+              : "pending";
+        return {
+          key: meta.key,
+          label: t(meta.labelKey),
+          stepState: stepState as "pending" | "running" | "completed" | "cached" | "failed",
+          durationMs: undefined as number | undefined,
+        };
+      }
+      if (meta.key === "troposphere_corrections") {
+        const stepState = tropoRunning
+          ? "running"
+          : tropoCompleted
+            ? "completed"
+            : pipelineStatus?.state === "failed"
+              ? "failed"
+              : "pending";
+        return {
+          key: meta.key,
+          label: `${t(meta.labelKey)} · ${troposphereModeLabel}`,
+          stepState: stepState as "pending" | "running" | "completed" | "cached" | "failed",
+          durationMs: undefined as number | undefined,
+        };
+      }
+      const matched = stageRecords.find((s) => s.step === meta.key);
+      const isRunningStep = runningPipeline && pipelineStatus?.current_step === meta.key;
+      const isFailedStep = pipelineStatus?.state === "failed" && pipelineStatus?.current_step === meta.key;
+      const stepState = isRunningStep
+        ? "running"
+        : matched?.status === "completed"
+          ? "completed"
+          : matched?.status === "skipped_cached"
+            ? "cached"
+            : matched?.status === "failed"
+              ? "failed"
+              : isFailedStep
+                ? "failed"
+                : matched?.status === "running"
+                  ? "running"
+                  : "pending";
+      return {
+        key: meta.key,
+        label: t(meta.labelKey),
+        stepState: stepState as "pending" | "running" | "completed" | "cached" | "failed",
+        durationMs: matched?.duration_ms,
+      };
+    });
+  }, [
+    correctionsReport,
+    pipelinePrepDone,
+    pipelineStatus,
+    preparingWorkspace,
+    runningPipeline,
+    step04RunCompleted,
+    t,
+    troposphereModeLabel,
+    workspaceError,
+    workspaceResult,
+  ]);
+
+  const pipelineStateLabel = pipelineStatus
+    ? pipelineStatus.state === "completed"
+      ? t("panels.hyp3.pipelineStatusCompleted")
+      : pipelineStatus.state === "failed"
+        ? t("panels.hyp3.pipelineStatusFailed")
+        : t("panels.hyp3.pipelineStatusRunning")
+    : null;
+
+  const step04ElapsedMs = lastRunElapsedMs ?? totalStageDurationMs;
 
   const diagnosticCount =
     (manifestError ? 1 : 0) +
@@ -1528,7 +1647,7 @@ export function InsarInversionTab({
                   >
                     {t("panels.hyp3.inversionWorkspaceDirLabel")}
                   </label>
-                  <span className="font-mono text-xs text-sp-text-muted">dir_out</span>
+                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintWorkspaceDir")}</span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <input
@@ -1554,18 +1673,30 @@ export function InsarInversionTab({
                 </div>
               </div>
 
-              <section
-                data-testid="insar-local-safe-preflight"
-                className="space-y-2 border-t border-sp-line pt-3"
-              >
-                <div className="text-xs font-semibold text-sp-text-secondary">
-                  {t("panels.hyp3.localSafePreflightTitle")}
-                </div>
-                <BurstSafePreflightCard
-                  onOpenRuntimeSettings={onOpenRuntimeSettings}
-                  onOpenInsarHyp3={onOpenInsarHyp3}
-                />
-              </section>
+              {(!activeStack ||
+                activeStack.source_kind === "local_dir" ||
+                activeStack.source_kind === "local_isce") && (
+                <details
+                  data-testid="insar-local-safe-preflight"
+                  open={localSafePreflightOpen}
+                  onToggle={(e) =>
+                    setLocalSafePreflightOpen((e.currentTarget as HTMLDetailsElement).open)
+                  }
+                  className="border-t border-sp-line pt-3 space-y-2"
+                >
+                  <summary className="cursor-pointer text-xs font-semibold text-sp-text-secondary select-none">
+                    {t("panels.hyp3.localSafePreflightTitle")}
+                  </summary>
+                  {localSafePreflightOpen && (
+                    <div className="pt-2">
+                      <BurstSafePreflightCard
+                        onOpenRuntimeSettings={onOpenRuntimeSettings}
+                        onOpenInsarHyp3={onOpenInsarHyp3}
+                      />
+                    </div>
+                  )}
+                </details>
+              )}
 
               {/* Collapsed-by-default Secondary Workspace & CLI Script Export */}
               <details
@@ -1690,7 +1821,7 @@ export function InsarInversionTab({
         </div>
       )}
 
-      {/* MODULE 04: Inversion Setup & Vertical 5-Step MintPy Execution Pipeline */}
+      {/* MODULE 04: Inversion Setup & Vertical 7-Stage MintPy Execution Pipeline */}
       {currentStep === "04" && (
         <div
           data-testid="insar-module-04-view"
@@ -1698,80 +1829,6 @@ export function InsarInversionTab({
         >
           {/* Left Parameter & Runtime Control Column */}
           <aside className="w-[336px] xl:w-[368px] shrink-0 border-r border-sp-line bg-sp-canvas flex flex-col min-h-0">
-            <div className="shrink-0 border-b border-sp-line bg-sp-surface p-3 space-y-2.5">
-              <div data-testid="insar-runtime-status-strip" className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "h-2 w-2 rounded-full shrink-0",
-                        hasMintpy ? "bg-sp-success-text" : "bg-sp-warning-text"
-                      )}
-                    />
-                    <span className="text-[12px] font-semibold text-sp-text">MintPy</span>
-                    {probingEnv ? (
-                      <span className="text-xs text-sp-text-muted">…</span>
-                    ) : hasMintpy ? (
-                      <span className="rounded-sp-sm bg-sp-success-bg px-1.5 py-0.5 font-mono text-xs font-semibold text-sp-success-text truncate">
-                        {activeCondaEnvInfo?.name || t("panels.hyp3.inversionEnvReady")}
-                      </span>
-                    ) : (
-                      <span className="text-xs font-semibold text-sp-warning-text">
-                        {t("panels.hyp3.inversionEnvMissing")}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1 shrink-0">
-                    {onOpenRuntimeSettings && (
-                      <button
-                        type="button"
-                        data-testid="insar-open-runtime-settings-btn"
-                        onClick={onOpenRuntimeSettings}
-                        title={t("panels.hyp3.inversionOpenRuntimeSettingsBtn")}
-                        aria-label={t("panels.hyp3.inversionOpenRuntimeSettingsBtn")}
-                        className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap"
-                      >
-                        <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        <span>{t("panels.hyp3.inversionRuntimeManageBtn")}</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      data-testid="insar-probe-env-btn"
-                      disabled={probingEnv}
-                      onClick={() => void runProbe()}
-                      aria-label={t("panels.hyp3.inversionRefreshEnvBtn")}
-                      title={t("panels.hyp3.inversionRefreshEnvBtn")}
-                      className="eo-settings-btn-secondary h-7 w-7 !px-0"
-                    >
-                      <RefreshCw
-                        className={cn("h-3.5 w-3.5", probingEnv && "animate-spin")}
-                        strokeWidth={1.75}
-                      />
-                    </button>
-                  </div>
-                </div>
-
-                {!probingEnv && !hasMintpy ? (
-                  <div className="text-xs text-sp-warning-text leading-relaxed">
-                    {t("panels.hyp3.inversionRuntimeMissingHint")}
-                  </div>
-                ) : condaEnvs.length > 1 ? (
-                  <SpSelect
-                    data-testid="insar-conda-env-select"
-                    value={effectiveCondaPrefix ?? ""}
-                    onChange={(v) => setSelectedCondaPrefix(v)}
-                    options={condaEnvs.map((e) => ({
-                      value: e.env_prefix,
-                      label: `${e.name} (${e.geo_packages.join(",") || "py"})`,
-                    }))}
-                  />
-                ) : null}
-              </div>
-            </div>
-
             <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3">
               <div className="text-xs text-sp-text-muted truncate">
                 {activeStack
@@ -1787,7 +1844,7 @@ export function InsarInversionTab({
                   >
                     {t("panels.hyp3.inversionCoherenceThreshLabel")}
                   </label>
-                  <span className="font-mono text-xs text-sp-text-muted">float · 0.0–1.0</span>
+                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintCoherenceRange")}</span>
                 </div>
                 <input
                   id="insar-coherence-thresh-input"
@@ -1808,7 +1865,7 @@ export function InsarInversionTab({
                   >
                     {t("panels.hyp3.inversionRefLaloLabel")}
                   </label>
-                  <span className="font-mono text-xs text-sp-text-muted">lat,lon | auto</span>
+                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintRefLaloFormat")}</span>
                 </div>
                 <input
                   id="insar-ref-lalo-input"
@@ -1826,7 +1883,7 @@ export function InsarInversionTab({
                   <label className="text-[12px] font-medium text-sp-text-secondary">
                     {t("panels.hyp3.inversionTropoMethodLabel")}
                   </label>
-                  <span className="font-mono text-xs text-sp-text-muted">5 modes</span>
+                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintTropoModes")}</span>
                 </div>
                 <SpSelect
                   data-testid="insar-tropo-method-select"
@@ -1865,7 +1922,7 @@ export function InsarInversionTab({
                   <label className="text-[12px] font-medium text-sp-text-secondary">
                     {t("panels.hyp3.inversionUnwrapMethodLabel")}
                   </label>
-                  <span className="font-mono text-xs text-sp-text-muted">enum</span>
+                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintUnwrapStrategy")}</span>
                 </div>
                 <SpSelect
                   data-testid="insar-unwrap-method-select"
@@ -1888,6 +1945,14 @@ export function InsarInversionTab({
 
             {/* Single Unambiguous Primary Execution Footer */}
             <div className="shrink-0 border-t border-sp-line bg-sp-surface p-3 space-y-2">
+              {!probingEnv && !hasMintpy && (
+                <div
+                  data-testid="insar-mintpy-blocking-hint"
+                  className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2.5 py-2 text-xs text-sp-warning-text leading-relaxed"
+                >
+                  {t("panels.hyp3.inversionRuntimeBlockingHint")}
+                </div>
+              )}
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1919,11 +1984,23 @@ export function InsarInversionTab({
                     <span>{t("panels.hyp3.inversionCancelRunBtn")}</span>
                   </button>
                 )}
+                {onOpenRuntimeSettings && (
+                  <button
+                    type="button"
+                    data-testid="insar-open-runtime-settings-btn"
+                    onClick={onOpenRuntimeSettings}
+                    title={t("panels.hyp3.inversionOpenRuntimeSettingsBtn")}
+                    aria-label={t("panels.hyp3.inversionOpenRuntimeSettingsBtn")}
+                    className="eo-settings-btn-secondary h-9 w-9 !px-0 shrink-0"
+                  >
+                    <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                )}
               </div>
             </div>
           </aside>
 
-          {/* Right Spacious Column: Authoritative Vertical 5-Step MintPy Execution Timeline */}
+          {/* Right Spacious Column: Authoritative Vertical 7-Stage MintPy Execution Timeline */}
           <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-3.5 bg-sp-surface">
             {(pipelineError || pipelinePrescription) && (
               <div
@@ -1945,6 +2022,36 @@ export function InsarInversionTab({
                   )}
                 </div>
               </div>
+            )}
+
+            {step04RunCompleted && (
+              <section
+                data-testid="insar-step04-completion-summary"
+                className="rounded-sp-md border border-sp-line bg-sp-card p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <h2 className="text-[13px] font-bold text-sp-text">
+                      {t("panels.hyp3.step04CompletionTitle")}
+                    </h2>
+                    <p className="text-xs text-sp-text-muted" data-testid="insar-step04-elapsed">
+                      {t("panels.hyp3.step04ElapsedLabel", {
+                        seconds: (step04ElapsedMs / 1000).toFixed(1),
+                      })}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="insar-step04-next-btn"
+                    onClick={() => selectSubStep("05")}
+                    className="eo-settings-btn-primary h-8 px-3.5 text-[12px] whitespace-nowrap"
+                  >
+                    <span>{t("panels.hyp3.step04NextToResultsBtn")}</span>
+                    <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                </div>
+                <InsarModeQualityCard verdict={modeQualityVerdict} />
+              </section>
             )}
 
             <section
@@ -1983,11 +2090,13 @@ export function InsarInversionTab({
                     >
                       {totalStageDurationMs > 0
                         ? `${(totalStageDurationMs / 1000).toFixed(2)}s`
-                        : pipelineStatus.state}
+                        : pipelineStateLabel}
                     </span>
                   ) : (
-                    <span className="font-mono text-xs text-sp-text-muted">
-                      5 steps
+                    <span className="text-xs text-sp-text-muted">
+                      {t("panels.hyp3.pipelineStagesCountBadge", {
+                        count: String(INSAR_PIPELINE_DISPLAY_STAGES.length),
+                      })}
                     </span>
                   )}
                 </div>
@@ -1997,33 +2106,19 @@ export function InsarInversionTab({
                 data-testid="insar-pipeline-vertical-steps"
                 className="relative ml-3 pl-4 border-l border-sp-line space-y-2"
               >
-                {CANONICAL_MINTPY_STEPS.map((stepMeta, idx) => {
-                  const matched = pipelineStatus?.stages.find(
-                    (s) => s.step === stepMeta.key
-                  );
-                  const isRunningStep =
-                    runningPipeline && pipelineStatus?.current_step === stepMeta.key;
-                  const stepState = isRunningStep
-                    ? "running"
-                    : matched?.status === "completed"
-                      ? "completed"
-                      : matched?.status === "skipped_cached"
-                        ? "cached"
-                        : matched?.status === "failed"
-                          ? "failed"
-                          : matched?.status === "running"
-                            ? "running"
-                            : "pending";
-
+                {displayPipelineStages.map((stepMeta, idx) => {
+                  const stepState = stepMeta.stepState;
                   const statusLabel =
                     stepState === "running"
                       ? t("panels.hyp3.pipelineStatusRunning")
                       : stepState === "cached"
                         ? t("panels.hyp3.pipelineStatusCached")
                         : stepState === "completed"
-                          ? matched?.duration_ms
-                            ? `${matched.duration_ms}ms`
-                            : t("panels.hyp3.pipelineStatusCompleted")
+                          ? stepMeta.key === "troposphere_corrections" && tropoMethod === "no"
+                            ? t("panels.hyp3.pipelineStatusSkipped")
+                            : stepMeta.durationMs
+                              ? `${stepMeta.durationMs}ms`
+                              : t("panels.hyp3.pipelineStatusCompleted")
                           : stepState === "failed"
                             ? t("panels.hyp3.pipelineStatusFailed")
                             : t("panels.hyp3.pipelineStatusPending");
@@ -2061,7 +2156,7 @@ export function InsarInversionTab({
                             />
                           ) : (
                             <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-sp-line bg-sp-canvas font-mono text-xs font-semibold text-sp-text-muted tabular-nums">
-                              0{idx + 1}
+                              {String(idx + 1).padStart(2, "0")}
                             </span>
                           )}
                         </span>
@@ -2074,7 +2169,7 @@ export function InsarInversionTab({
                                 : "font-semibold text-sp-text"
                             )}
                           >
-                            {t(stepMeta.labelKey)}
+                            {stepMeta.label}
                           </div>
                           <div className="font-mono text-xs text-sp-text-muted truncate">
                             {stepMeta.key}
@@ -2111,20 +2206,6 @@ export function InsarInversionTab({
                     {pipelineStatus.logs_tail.slice(-30).join("\n")}
                   </pre>
                 </details>
-              )}
-
-              {overviewData && activePipelineWs && (
-                <div className="border-t border-sp-line pt-3 flex justify-end">
-                  <button
-                    type="button"
-                    data-testid="insar-step04-next-btn"
-                    onClick={() => selectSubStep("05")}
-                    className="eo-settings-btn-primary h-8 px-3.5 text-[12px]"
-                  >
-                    <span>{t("panels.hyp3.step04NextToResultsBtn")}</span>
-                    <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  </button>
-                </div>
               )}
             </section>
           </div>
@@ -2183,6 +2264,7 @@ export function InsarInversionTab({
               onExportFormat={(fmt) => void handleExportFormat(fmt)}
               lastExportInfo={lastExportInfo}
               onPreviewExportOnMap={onPreviewExportOnMap}
+              onReturnToStep04={() => selectSubStep("04")}
               onPushToMap={
                 onPushToMap
                   ? () => {
@@ -2224,10 +2306,10 @@ export function InsarInversionTab({
         </div>
       )}
 
-      {/* Bottom 24px Monospace Telemetry Status Bar */}
+      {/* Clean scientific status summary */}
       <footer
         data-testid="insar-inversion-status-bar"
-        className="h-6 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs font-mono text-sp-text-muted tabular-nums"
+        className="h-7 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs text-sp-text-secondary"
       >
         <div className="flex items-center gap-3 min-w-0 truncate">
           <span className="truncate text-sp-text-secondary">
@@ -2242,23 +2324,37 @@ export function InsarInversionTab({
             </span>
           )}
           {overviewData?.dates && overviewData.dates.length > 0 && (
-            <span>{overviewData.dates.length} epochs</span>
+            <span>
+              {t("panels.hyp3.inversionEpochsBadge", {
+                count: String(overviewData.dates.length),
+              })}
+            </span>
           )}
-          {overviewData?.reference_date && <span>Ref {overviewData.reference_date}</span>}
+          {overviewData?.reference_date && (
+            <span>
+              {t("panels.hyp3.inversionReferenceBadge", {
+                date: overviewData.reference_date,
+              })}
+            </span>
+          )}
           {pipelineStatus?.timeseries_base_sha256 && (
-            <span>base {pipelineStatus.timeseries_base_sha256.slice(0, 8)}</span>
+            <span title={`timeseries_base.h5 SHA-256: ${pipelineStatus.timeseries_base_sha256}`}>
+              base {pipelineStatus.timeseries_base_sha256.slice(0, 8)}
+            </span>
           )}
         </div>
-        <span
-          className={cn(
-            "shrink-0 font-semibold",
-            diagnosticCount > 0 ? "text-sp-danger-text" : "text-sp-text-muted"
-          )}
-        >
-          {diagnosticCount > 0
-            ? t("panels.hyp3.statusBarDiagCount", { count: String(diagnosticCount) })
-            : t("panels.hyp3.statusBarDiagZero")}
-        </span>
+        {diagnosticCount > 0 ? (
+          <details data-testid="insar-inversion-diagnostics-details" className="shrink-0 relative">
+            <summary className="cursor-pointer font-semibold text-sp-danger-text select-none">
+              {t("panels.hyp3.statusBarDiagCount", { count: String(diagnosticCount) })}
+            </summary>
+            <div className="absolute right-0 bottom-6 z-20 w-56 rounded-sp-sm border border-sp-line bg-sp-surface p-2 space-y-1 text-xs text-sp-text-secondary">
+              <div>{t("panels.hyp3.inversionLogsTitle")}</div>
+            </div>
+          </details>
+        ) : (
+          <span className="shrink-0 text-sp-text-muted">{t("panels.hyp3.statusSummaryReady")}</span>
+        )}
       </footer>
     </div>
   );

@@ -752,6 +752,8 @@ test("InsarProcessingPage vertical rail: live baseline network updates, inversio
       assert.equal(view.getByTestId("insar-module-03-btn").getAttribute("data-active"), "true");
       assert.ok(view.getByTestId("insar-module-03-view") !== null);
       assert.ok(view.getByTestId("insar-inversion-batch-hefei-ready-batch") !== null);
+      // Phase 1: standard HyP3 stack auditing must not be cluttered by the local SAFE preflight card.
+      assert.equal(view.queryByTestId("insar-local-safe-preflight"), null);
       assert.ok((view.getByTestId("insar-export-mintpy-cfg-btn") as HTMLButtonElement).disabled === false);
       assert.ok((view.getByTestId("insar-export-mintpy-prep-btn") as HTMLButtonElement).disabled === false);
     });
@@ -759,7 +761,8 @@ test("InsarProcessingPage vertical rail: live baseline network updates, inversio
     fireEvent.click(view.getByTestId("insar-step03-next-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-module-04-view") !== null);
-      assert.ok(view.getByTestId("insar-runtime-status-strip") !== null);
+      // Phase 1: the duplicated runtime status strip is gone; the workflow rail is the single env status.
+      assert.equal(view.queryByTestId("insar-runtime-status-strip"), null);
       assert.ok(view.queryByTestId("insar-bind-conda-btn") === null);
       assert.ok(view.queryByTestId("insar-install-mintpy-trigger") === null);
     });
@@ -1345,6 +1348,18 @@ test("InsarInversionTab orchestrates full MintPy pipeline, renders pixel time-se
       assert.equal(corrCalls, 1);
       assert.equal(queryResultCalls, 1);
       assert.equal(queryPixelCalls, 1);
+      // Phase 1: completion stays on Step 04 with the quality summary + CTA; no forced auto-jump.
+      assert.ok(view.getByTestId("insar-module-04-view") !== null);
+      assert.equal(view.queryByTestId("insar-module-05-view"), null);
+      assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
+      assert.ok(view.getByTestId("insar-step04-elapsed") !== null);
+      assert.ok(view.getByTestId("insar-step04-next-btn") !== null);
+      assert.equal(view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"), "completed");
+      assert.ok(view.getByTestId("insar-pipeline-step-troposphere_corrections").textContent?.includes("高程相关经验法"));
+    });
+
+    fireEvent.click(view.getByTestId("insar-step04-next-btn"));
+    await waitFor(() => {
       assert.ok(view.getByTestId("insar-module-05-view") !== null);
       assert.ok(view.getByTestId("insar-mintpy-result-panel") !== null);
       assert.ok(view.getByTestId("insar-pixel-timeseries-svg") !== null);
@@ -1620,11 +1635,17 @@ test("InSAR commercial workbench shows chronological tabs, smart MintPy-ready jo
     fireEvent.click(view.getByTestId("insar-step03-next-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-module-04-view") !== null);
-      assert.ok(view.getByTestId("insar-runtime-status-strip") !== null);
+      assert.equal(view.queryByTestId("insar-runtime-status-strip"), null);
       assert.ok(view.getByTestId("insar-run-mintpy-pipeline-btn") !== null);
     });
 
     fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    await waitFor(() => {
+      // Phase 1: completion stays on Step 04; the explicit CTA opens Step 05.
+      assert.ok(view.getByTestId("insar-module-04-view") !== null);
+      assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-step04-next-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-module-05-view") !== null);
       assert.ok(view.getByTestId("insar-mintpy-result-panel") !== null);
@@ -1920,6 +1941,10 @@ test("Phase 2: InsarInversionTab reads unified IFGProductManifest, imports local
       assert.equal(lastPreparedStackId, localStack.stack_id);
       assert.equal(runCalls, 1);
       assert.equal(lastRunInputDir, "/data/local/imported_clipped");
+      assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-step04-next-btn"));
+    await waitFor(() => {
       assert.ok(view.getByTestId("insar-mintpy-result-panel") !== null);
     });
 
@@ -2207,6 +2232,10 @@ test("InsarInversionTab renders live AG-UI-style pipeline events and distinguish
     });
 
     await waitFor(() => {
+      assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-step04-next-btn"));
+    await waitFor(() => {
       assert.ok(view.getByTestId("insar-mintpy-result-panel") !== null);
     });
 
@@ -2357,8 +2386,10 @@ test("Hyp3JobsPanel groups jobs by project batch with collapsible ledger headers
       assert.ok(view.queryByTestId("hyp3-jobs-batch-group-batch-alpha") !== null);
       assert.ok(view.queryByTestId("hyp3-jobs-batch-group-batch-beta") !== null);
       assert.ok(view.queryByTestId("hyp3-job-card-job-a1") !== null);
+      // Phase 1: the duplicate deployment selector / quota badge lives only in the page top bar.
+      assert.equal(view.queryByTestId("hyp3-panel-deployment-select"), null);
       const statusBar = view.getByTestId("hyp3-jobs-status-bar");
-      assert.ok(statusBar.textContent?.includes("batches: 2"));
+      assert.ok(statusBar.textContent?.includes("2 个批次"));
     });
 
     fireEvent.click(view.getByTestId("hyp3-jobs-batch-toggle-batch-alpha"));
@@ -2588,7 +2619,7 @@ test("Step 4 sends all five tropo modes with default unwrap no and keeps the GAC
   }
 });
 
-test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across steps 01-05, sidebar toggle, and auto-05 completion", async () => {
+test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across steps 01-05, sidebar toggle, and explicit-CTA Step 05 completion", async () => {
   setHyp3TestAdapter({
     getState: async () => ({
       earthdata_readiness: "ready",
@@ -2779,7 +2810,7 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
       assert.equal((view.getByTestId("insar-secondary-scripts-details") as HTMLDetailsElement).open, false);
     });
 
-    // 4. Advance 03 -> 04 shows ONLY 04 with 5-step vertical MintPy spine
+    // 4. Advance 03 -> 04 shows ONLY 04 with the 7-stage vertical MintPy spine
     fireEvent.click(view.getByTestId("insar-step03-next-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-module-04-view") !== null);
@@ -2802,11 +2833,17 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
     });
     fireEvent.click(view.getByTestId("floating-agent-trigger"));
 
-    // 5. Running MintPy completes and auto-transitions cleanly to full-width Step 05
+    // 5. Running MintPy completes and stays on Step 04 with the quality summary + CTA
     fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
     await waitFor(() => {
+      assert.ok(view.getByTestId("insar-module-04-view") !== null);
+      assert.equal(view.queryByTestId("insar-module-05-view"), null);
+      assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
+      assert.ok(view.getByTestId("insar-step04-next-btn") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-step04-next-btn"));
+    await waitFor(() => {
       assert.ok(view.getByTestId("insar-module-05-view") !== null);
-      assert.ok(view.queryByTestId("insar-module-04-view") === null);
       assert.ok(view.getByTestId("insar-mintpy-result-panel") !== null);
     });
 

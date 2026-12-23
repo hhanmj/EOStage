@@ -1366,14 +1366,9 @@ export function InsarProcessingPage({
       : []),
   ];
 
-  const engineOptions = [
-    { value: "hyp3", label: t("panels.hyp3.engineHyp3Option") },
-    {
-      value: "local_burst",
-      label: t("panels.hyp3.engineLocalSoonOption"),
-      disabled: true,
-    },
-  ];
+  // Only the available cloud engine is listed; the unimplemented local Burst complex
+  // stack option is intentionally hidden until that pipeline ships.
+  const engineOptions = [{ value: "hyp3", label: t("panels.hyp3.engineHyp3Option") }];
 
   const showBurstTip =
     burstCandidates.length === 0 &&
@@ -2142,7 +2137,7 @@ export function InsarProcessingPage({
                             <label className="text-[12px] font-medium text-sp-text-secondary">
                               {t("panels.hyp3.pairingModeLabel")}
                             </label>
-                            <span className="font-mono text-xs text-sp-text-muted">strategy</span>
+                            <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintPairingStrategy")}</span>
                           </div>
                           <SpSelect
                             value={pairingMode}
@@ -2165,7 +2160,7 @@ export function InsarProcessingPage({
                                 >
                                   {t("panels.hyp3.maxTemporalBaselineLabel")}
                                 </label>
-                                <span className="font-mono text-xs text-sp-text-muted">days | 0=∞</span>
+                                <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintDaysUnlimited")}</span>
                               </div>
                               <input
                                 id="hyp3-max-temporal-days"
@@ -2188,7 +2183,7 @@ export function InsarProcessingPage({
                                 >
                                   {t("panels.hyp3.maxPerpBaselineLabel")}
                                 </label>
-                                <span className="font-mono text-xs text-sp-text-muted">m | 0=∞</span>
+                                <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintMetersUnlimited")}</span>
                               </div>
                               <input
                                 id="hyp3-max-bperp-m"
@@ -2427,7 +2422,7 @@ export function InsarProcessingPage({
                           <label className="text-[12px] font-medium text-sp-text-secondary">
                             {t("panels.hyp3.engineLabel")}
                           </label>
-                          <span className="font-mono text-xs text-sp-text-muted">cloud</span>
+                          <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintCloudEngine")}</span>
                         </div>
                         <SpSelect
                           value="hyp3"
@@ -2442,7 +2437,7 @@ export function InsarProcessingPage({
                           <label className="text-[12px] font-medium text-sp-text-secondary">
                             {t("panels.hyp3.jobTypeLabel")}
                           </label>
-                          <span className="font-mono text-xs text-sp-text-muted">pipeline</span>
+                          <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintProcessingType")}</span>
                         </div>
                         <SpSelect
                           value={jobType}
@@ -2465,7 +2460,7 @@ export function InsarProcessingPage({
                           >
                             {t("panels.hyp3.jobNameLabel")}
                           </label>
-                          <span className="font-mono text-xs text-sp-text-muted">tag</span>
+                          <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintBatchTag")}</span>
                         </div>
                         <input
                           id="hyp3-job-name-input"
@@ -2517,7 +2512,7 @@ export function InsarProcessingPage({
                               <span className="text-[12px] text-sp-text-secondary">
                                 {t("panels.hyp3.resolutionLabel")}
                               </span>
-                              <span className="font-mono text-xs text-sp-text-muted">m | cr</span>
+                              <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintMetersCredits")}</span>
                             </div>
                             <SpSelect
                               value={String(rtcResolution)}
@@ -2638,7 +2633,7 @@ export function InsarProcessingPage({
                                 <span className="text-[12px] text-sp-text-secondary">
                                   {t("panels.hyp3.looksLabel")}
                                 </span>
-                                <span className="font-mono text-xs text-sp-text-muted">cr</span>
+                                <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintCreditsUnit")}</span>
                               </div>
                               <SpSelect
                                 value={insarLooks}
@@ -2664,7 +2659,7 @@ export function InsarProcessingPage({
                                 >
                                   {t("panels.hyp3.phaseFilterLabel")}
                                 </label>
-                                <span className="font-mono text-xs text-sp-text-muted">0–1</span>
+                                <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintUnitRange")}</span>
                               </div>
                               <input
                                 id="hyp3-phase-filter-input"
@@ -2765,7 +2760,7 @@ export function InsarProcessingPage({
                               <span className="text-[12px] text-sp-text-secondary">
                                 {t("panels.hyp3.looksLabel")}
                               </span>
-                              <span className="font-mono text-xs text-sp-text-muted">grid</span>
+                              <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintLooksGrid")}</span>
                             </div>
                             <SpSelect
                               value={burstLooks}
@@ -2924,36 +2919,62 @@ export function InsarProcessingPage({
             </div>
           )}
 
-          {/* Bottom 24px Monospace Telemetry Status Bar */}
+          {/* Clean scientific status summary */}
           <footer
             data-testid="insar-compose-status-bar"
-            className="h-6 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs font-mono text-sp-text-muted tabular-nums"
+            className="h-7 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs text-sp-text-secondary"
           >
             <div className="flex items-center gap-3 min-w-0 truncate">
-              <span>staged: {scenes.length}</span>
-              <span>pairs: {builtJobs.length}</span>
-              <span>credits: {estimatedCredits}</span>
+              <span>
+                {t("panels.hyp3.statusSummaryStagedPairs", {
+                  scenes: String(scenes.length),
+                  pairs: String(builtJobs.length),
+                })}
+              </span>
+              <span>
+                {t("panels.hyp3.statusSummaryCredits", {
+                  credits: String(estimatedCredits),
+                })}
+              </span>
               {baselineNetwork && jobType !== "RTC_GAMMA" && (
                 <span>
-                  network:{" "}
                   {baselineNetwork.componentCount <= 1
-                    ? "connected"
-                    : `${baselineNetwork.componentCount} components`}
+                    ? t("panels.hyp3.baselineConnected")
+                    : t("panels.hyp3.baselineDisconnected", {
+                        components: String(baselineNetwork.componentCount),
+                      })}
                 </span>
               )}
             </div>
-            <span
-              className={cn(
-                "shrink-0 font-semibold",
-                composeDiagnosticCount > 0 ? "text-sp-warning-text" : "text-sp-text-muted"
-              )}
-            >
-              {composeDiagnosticCount > 0
-                ? t("panels.hyp3.statusBarDiagCount", {
+            {composeDiagnosticCount > 0 ? (
+              <details data-testid="insar-compose-diagnostics-details" className="shrink-0 relative">
+                <summary className="cursor-pointer font-semibold text-sp-warning-text select-none">
+                  {t("panels.hyp3.statusBarDiagCount", {
                     count: String(composeDiagnosticCount),
-                  })
-                : t("panels.hyp3.statusBarDiagZero")}
-            </span>
+                  })}
+                </summary>
+                <div className="absolute right-0 bottom-6 z-20 w-56 rounded-sp-sm border border-sp-line bg-sp-surface p-2 space-y-1 text-xs text-sp-text-secondary shadow-overlay tabular-nums">
+                  <div>
+                    {t("panels.hyp3.statusSummaryStagedPairs", {
+                      scenes: String(scenes.length),
+                      pairs: String(builtJobs.length),
+                    })}
+                  </div>
+                  <div>
+                    {t("panels.hyp3.statusSummaryCredits", {
+                      credits: String(estimatedCredits),
+                    })}
+                  </div>
+                  <div>
+                    {t("panels.hyp3.statusBarDiagCount", {
+                      count: String(composeDiagnosticCount),
+                    })}
+                  </div>
+                </div>
+              </details>
+            ) : (
+              <span className="shrink-0 text-sp-text-muted">{t("panels.hyp3.statusSummaryReady")}</span>
+            )}
           </footer>
           </div>
         )}

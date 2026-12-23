@@ -348,7 +348,7 @@ export function InsarMapHudAndInspector({
               type="button"
               data-testid="insar-map-collapse-btn"
               onClick={() => setCardCollapsed((prev) => !prev)}
-              aria-label={cardCollapsed ? "Expand" : "Collapse"}
+              aria-label={cardCollapsed ? t("panels.hyp3.mapCardExpandAria") : t("panels.hyp3.mapCardCollapseAria")}
               className="h-7 w-7 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
             >
               {cardCollapsed ? (
@@ -602,7 +602,7 @@ export function InsarMapHudAndInspector({
 
               <div className="grid grid-cols-2 gap-1.5 tabular-nums">
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
-                  <div className="text-xs text-sp-text-muted">LOS Velocity</div>
+                  <div className="text-xs text-sp-text-muted">{t("panels.hyp3.kpiLosVelocity")}</div>
                   <div
                     data-testid="insar-map-pixel-velocity"
                     className="font-mono font-semibold text-sp-text"
@@ -616,7 +616,7 @@ export function InsarMapHudAndInspector({
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
-                  <div className="text-xs text-sp-text-muted">Lat / Lon · Pixel</div>
+                  <div className="text-xs text-sp-text-muted">{t("panels.hyp3.kpiLatLonPixel")}</div>
                   <div className="font-mono font-semibold text-sp-text truncate">
                     {pixelData.lat != null && pixelData.lon != null
                       ? `${pixelData.lat.toFixed(4)}, ${pixelData.lon.toFixed(4)}`
@@ -624,7 +624,7 @@ export function InsarMapHudAndInspector({
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
-                  <div className="text-xs text-sp-text-muted">Temp. Coh · RMS</div>
+                  <div className="text-xs text-sp-text-muted">{t("panels.hyp3.kpiTempCohRms")}</div>
                   <div className="font-mono font-semibold text-sp-text">
                     {formatInsarMetricNumber(pixelData.temporal_coherence, 3)} ·{" "}
                     {formatInsarMetricNumber(pixelData.fit_rms_mm, 2)} mm
@@ -632,7 +632,7 @@ export function InsarMapHudAndInspector({
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
                   <div className="text-xs text-sp-text-muted">
-                    {t("panels.hyp3.mapDemHeightLabel")} · row/col
+                    {t("panels.hyp3.kpiDemHeightRowCol")}
                   </div>
                   <div className="font-mono font-semibold text-sp-text">
                     {pixelData.dem_height_m != null && Number.isFinite(pixelData.dem_height_m)

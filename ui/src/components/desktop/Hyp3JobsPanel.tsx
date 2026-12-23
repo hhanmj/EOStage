@@ -21,7 +21,6 @@ import { formatBytes } from "@/shell/api/rowProjection";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon } from "@/components/ui/EmptyStateVisuals";
-import { SpSelect } from "@/components/ui/SpSelect";
 import {
   computeExpirationBadge,
   extractHyp3ErrorMessage,
@@ -221,25 +220,6 @@ export function Hyp3JobsPanel({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [active, hasActiveDownloads, loadLocalState]);
-
-  const handleDeploymentSwitch = async (nextDep: Hyp3Deployment) => {
-    setErrorMsg(null);
-    setUnauthorizedStopped(false);
-    setUserProfile(null);
-    setSyncTruncated(false);
-    setBatchQueue([]);
-    try {
-      const saved = await hyp3SavePrefs({
-        ...prefs,
-        deployment: nextDep,
-        default_output_dir: prefs.default_output_dir,
-      });
-      setPrefs(saved);
-      await loadLocalState();
-    } catch (err) {
-      setErrorMsg(extractHyp3ErrorMessage(err));
-    }
-  };
 
   const handleBrowseOutputDir = async () => {
     setErrorMsg(null);
@@ -572,28 +552,6 @@ export function Hyp3JobsPanel({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-            <div className="w-[224px] shrink-0">
-              <SpSelect
-                value={prefs.deployment}
-                onChange={(v) => void handleDeploymentSwitch(v as Hyp3Deployment)}
-                options={[
-                  { value: "basic", label: t("panels.hyp3.deploymentBasic") },
-                  { value: "plus", label: t("panels.hyp3.deploymentPlus") },
-                ]}
-                data-testid="hyp3-panel-deployment-select"
-              />
-            </div>
-
-            {userProfile && (
-              <span className="h-7 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface inline-flex items-center font-mono text-[12px] font-semibold text-sp-text tabular-nums shrink-0">
-                {userProfile.remaining_credits === null || userProfile.remaining_credits === undefined
-                  ? t("panels.hyp3.creditsUnlimited")
-                  : t("panels.hyp3.creditsRemaining", {
-                      remaining: String(userProfile.remaining_credits),
-                    })}
-              </span>
-            )}
-
             <button
               type="button"
               data-testid="hyp3-sync-jobs-btn"
@@ -1348,30 +1306,51 @@ export function Hyp3JobsPanel({
         )}
       </div>
 
-      {/* Bottom 24px Monospace Telemetry Status Bar */}
+      {/* Scientific status summary bar */}
       <footer
         data-testid="hyp3-jobs-status-bar"
-        className="h-6 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs font-mono text-sp-text-muted tabular-nums"
+        className="h-7 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs text-sp-text-secondary"
       >
         <div className="flex items-center gap-3 min-w-0 truncate">
-          <span>batches: {groupedBatches.length}</span>
-          <span>total: {filterCounts.all}</span>
-          <span>active: {filterCounts.active}</span>
-          <span>succeeded: {filterCounts.succeeded}</span>
-          <span>ready: {readyBatches.length}</span>
-        </div>
-        <span
-          className={cn(
-            "shrink-0 font-semibold",
-            filterCounts.failed > 0 || errorMsg ? "text-sp-danger-text" : "text-sp-text-muted"
+          <span>{t("panels.hyp3.statusSummaryBatches", { count: String(groupedBatches.length) })}</span>
+          <span>
+            {t("panels.hyp3.statusSummaryJobCounts", {
+              total: String(filterCounts.all),
+              active: String(filterCounts.active),
+              succeeded: String(filterCounts.succeeded),
+            })}
+          </span>
+          {readyBatches.length > 0 && (
+            <span>{t("panels.hyp3.statusSummaryReadyBatches", { count: String(readyBatches.length) })}</span>
           )}
-        >
-          {filterCounts.failed > 0 || errorMsg
-            ? t("panels.hyp3.statusBarDiagCount", {
+        </div>
+        {filterCounts.failed > 0 || errorMsg ? (
+          <details
+            data-testid="hyp3-jobs-diagnostics-details"
+            className="shrink-0 relative"
+          >
+            <summary
+              className={cn(
+                "cursor-pointer font-semibold select-none",
+                "text-sp-danger-text"
+              )}
+            >
+              {t("panels.hyp3.statusBarDiagCount", {
                 count: String(filterCounts.failed + (errorMsg ? 1 : 0)),
-              })
-            : t("panels.hyp3.statusBarDiagZero")}
-        </span>
+              })}
+            </summary>
+            <div className="absolute right-0 bottom-6 z-20 w-56 rounded-sp-sm border border-sp-line bg-sp-surface p-2 space-y-1 text-xs text-sp-text-secondary shadow-overlay tabular-nums">
+              <div>{t("panels.hyp3.statusSummaryJobCounts", {
+                total: String(filterCounts.all),
+                active: String(filterCounts.active),
+                succeeded: String(filterCounts.succeeded),
+              })}</div>
+              <div>{t("panels.hyp3.filterFailed")}: {filterCounts.failed}</div>
+            </div>
+          </details>
+        ) : (
+          <span className="shrink-0 text-sp-text-muted">{t("panels.hyp3.statusSummaryReady")}</span>
+        )}
       </footer>
     </div>
   );
