@@ -1562,12 +1562,25 @@ export function ManualWorkbench({
     }
   }, [activeBatchResetKey]);
 
+  const prevScrolledSelectedSceneIdRef = React.useRef<string | null>(null);
   React.useEffect(() => {
-    if (!selectedSceneId) return;
-    const virtualIdx = sceneIdToVirtualIndex.get(selectedSceneId);
-    if (virtualIdx !== undefined) {
-      resultsVirtualList.scrollToIndex(virtualIdx, { align: "auto" });
+    if (!selectedSceneId) {
+      prevScrolledSelectedSceneIdRef.current = null;
+      return;
     }
+    // Only follow selection into view when `selectedSceneId` actually changes
+    // (or once a newly selected row becomes present after stack auto-expand).
+    // Rebuilds of `sceneIdToVirtualIndex` from "Load more" pagination or group
+    // visibility toggles must preserve the user's current scroll position.
+    if (prevScrolledSelectedSceneIdRef.current === selectedSceneId) {
+      return;
+    }
+    const virtualIdx = sceneIdToVirtualIndex.get(selectedSceneId);
+    if (virtualIdx === undefined) {
+      return;
+    }
+    prevScrolledSelectedSceneIdRef.current = selectedSceneId;
+    resultsVirtualList.scrollToIndex(virtualIdx, { align: "auto" });
     const timer = setTimeout(() => {
       const escapedSceneId = window.CSS?.escape ? window.CSS.escape(selectedSceneId) : selectedSceneId.replaceAll('"', '\\"');
       const el = document.querySelector(`[data-scene-id="${escapedSceneId}"]`);

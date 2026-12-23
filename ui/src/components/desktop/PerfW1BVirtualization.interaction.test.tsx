@@ -375,3 +375,116 @@ test("DesktopDownloadDrawer P1-2 regression: focus restoration, consumed focusTa
     cleanup();
   }
 });
+
+test("useVirtualList Codex P2 regression: equal-length key swap recomputes offsets from cached per-key heights", () => {
+  const shortItems = [
+    { id: "short-0", height: 40 },
+    { id: "short-1", height: 40 },
+    { id: "short-2", height: 40 },
+  ];
+  const tallItems = [
+    { id: "tall-0", height: 120 },
+    { id: "tall-1", height: 120 },
+    { id: "tall-2", height: 120 },
+  ];
+
+  // Stable estimator matching TaskDetailView: offset differences must come from cached per-key heights.
+  const stableEstimate = () => 60;
+
+  function FilterSwapHarness({ mode }: { mode: "short" | "tall" }) {
+    const items = mode === "short" ? shortItems : tallItems;
+    const scrollRef = useRef<HTMLDivElement | null>(null);
+    const getItemKey = React.useCallback((index: number) => items[index]?.id ?? index, [items]);
+    const vList = useVirtualList({
+      count: items.length,
+      getScrollElement: () => scrollRef.current,
+      estimateSize: stableEstimate,
+      getItemKey,
+      overscan: 4,
+      fallbackViewportHeight: 600,
+    });
+
+    return (
+      <div ref={scrollRef} data-testid="swap-scroll">
+        <div data-testid="swap-total" data-total={vList.totalSize}>
+          {vList.virtualItems.map((vItem) => {
+            const item = items[vItem.index];
+            return (
+              <div
+                key={vItem.key}
+                data-item-key={String(vItem.key)}
+                data-start={vItem.start}
+                data-size={vItem.size}
+                ref={(el) => {
+                  if (el) {
+                    Object.defineProperty(el, "getBoundingClientRect", {
+                      value: () => ({ height: item.height }),
+                      configurable: true,
+                    });
+                  }
+                  vList.measureElement(vItem.index, el);
+                }}
+              />
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  const readLayout = (container: HTMLElement) => ({
+    totalSize: Number(container.querySelector('[data-testid="swap-total"]')?.getAttribute("data-total")),
+    rows: Array.from(container.querySelectorAll("[data-item-key]")).map((el) => ({
+      key: el.getAttribute("data-item-key"),
+      start: Number(el.getAttribute("data-start")),
+      size: Number(el.getAttribute("data-size")),
+    })),
+  });
+
+  try {
+    const { container, rerender } = render(<FilterSwapHarness mode="short" />);
+    assert.deepEqual(readLayout(container), {
+      totalSize: 120,
+      rows: [
+        { key: "short-0", start: 0, size: 40 },
+        { key: "short-1", start: 40, size: 40 },
+        { key: "short-2", start: 80, size: 40 },
+      ],
+    });
+
+    // Switch to equal-length tall dataset so its heights get measured & cached.
+    rerender(<FilterSwapHarness mode="tall" />);
+    assert.deepEqual(readLayout(container), {
+      totalSize: 360,
+      rows: [
+        { key: "tall-0", start: 0, size: 120 },
+        { key: "tall-1", start: 120, size: 120 },
+        { key: "tall-2", start: 240, size: 120 },
+      ],
+    });
+
+    // Swap back to short (already cached: no measureVersion bump) — offsets must update immediately.
+    rerender(<FilterSwapHarness mode="short" />);
+    assert.deepEqual(readLayout(container), {
+      totalSize: 120,
+      rows: [
+        { key: "short-0", start: 0, size: 40 },
+        { key: "short-1", start: 40, size: 40 },
+        { key: "short-2", start: 80, size: 40 },
+      ],
+    });
+
+    // Swap back to tall (already cached) — taller rows must NOT reuse shorter offsets.
+    rerender(<FilterSwapHarness mode="tall" />);
+    assert.deepEqual(readLayout(container), {
+      totalSize: 360,
+      rows: [
+        { key: "tall-0", start: 0, size: 120 },
+        { key: "tall-1", start: 120, size: 120 },
+        { key: "tall-2", start: 240, size: 120 },
+      ],
+    });
+  } finally {
+    cleanup();
+  }
+});

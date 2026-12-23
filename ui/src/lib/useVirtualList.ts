@@ -278,20 +278,22 @@ export function useVirtualList(options: UseVirtualListOptions): VirtualListResul
   }, [activeScrollEl, count > 0, fallbackViewportHeight]);
 
   // Build prefix-sum offsets table.
+  // Depend on `getItemKey` so equal-length dataset/filter swaps with cached per-key
+  // heights recompute offsets immediately instead of reusing previous-order positions.
   const offsets = useMemo(() => {
     void measureVersion;
     const measured = measuredHeightsRef.current;
     return buildVirtualOffsets(
       count,
       (index) => {
-        const key = getItemKeyRef.current ? getItemKeyRef.current(index) : index;
+        const key = getItemKey ? getItemKey(index) : index;
         const cached = measured.get(key);
         if (typeof cached === "number" && cached > 0) return cached;
         return estimateSizeRef.current(index);
       },
       gap,
     );
-  }, [count, gap, measureVersion, estimateSize]);
+  }, [count, gap, measureVersion, estimateSize, getItemKey]);
 
   const totalSize = offsets[count] ?? 0;
 
@@ -314,11 +316,11 @@ export function useVirtualList(options: UseVirtualListOptions): VirtualListResul
       const rawNext = offsets[i + 1];
       const end = i < count - 1 ? rawNext - gap : rawNext;
       const size = Math.max(1, end - start);
-      const key = getItemKeyRef.current ? getItemKeyRef.current(i) : i;
+      const key = getItemKey ? getItemKey(i) : i;
       items.push({ index: i, key, start, size, end });
     }
     return items;
-  }, [count, range.startIndex, range.endIndex, offsets, gap]);
+  }, [count, range.startIndex, range.endIndex, offsets, gap, getItemKey]);
 
   const offsetsRef = useRef(offsets);
   offsetsRef.current = offsets;
