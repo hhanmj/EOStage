@@ -343,3 +343,90 @@ fn windows_nsis_bundle_config_preserves_release_artifact_and_upgrade_continuity(
     assert!(hooks.contains("!macro NSIS_HOOK_PREINSTALL"));
     assert!(hooks.contains("!macroend"));
 }
+
+#[test]
+fn agent_session_artifact_hydration_command_and_contract_boundary() {
+    let shell = include_str!("../src/lib.rs");
+    let commands = include_str!("../src/commands.rs");
+    let schema = include_str!("../../contracts/v3/provider-contract.schema.json");
+    let session = include_str!("../../crates/insar-agent/src/session.rs");
+
+    assert!(shell.contains("commands::agent_read_session_artifact"));
+    assert!(commands.contains("pub async fn agent_read_session_artifact("));
+    assert!(commands.contains("crate::gee_cloud_suite::load_session_gee_artifact("));
+    assert!(commands.contains("\"agent_read_session_artifact\" =>"));
+    assert!(schema.contains("\"artifact_registered\""));
+    assert!(schema.contains("\"artifact_id\""));
+    assert!(schema.contains("\"artifact_kind\""));
+    assert!(schema.contains("\"auto_focus\""));
+    assert!(schema.contains("\"default_panel_tab\""));
+    assert!(session.contains("\"action\": \"artifact_registered\""));
+    assert!(session.contains("delete_session_artifacts_dir"));
+    assert!(session.contains("remove_unreferenced_artifacts"));
+}
+
+#[test]
+fn agent_cloud_audit_session_scope_cleanup_and_script_gate_boundary() {
+    let geodata = include_str!("../src/geodata_tools.rs");
+    let commands = include_str!("../src/commands.rs");
+    let agent = include_str!("../src/agent.rs");
+    let gee_mod = include_str!("../src/gee_cloud_suite/mod.rs");
+    let session = include_str!("../../crates/insar-agent/src/session.rs");
+
+    // P1-1 / card-driven executions bind session scope + originating seq.
+    assert!(geodata.contains("GEE_SCRIPT_SUBMISSION_FORBIDDEN"));
+    assert!(geodata.contains("pub session_id: Option<String>"));
+    assert!(geodata.contains("pub origin_event_seq: Option<u64>"));
+    assert!(geodata.contains("dispatch_gee_geodata_query_scoped("));
+    assert!(commands.contains(".register_session_artifact_event("));
+    assert!(commands.contains("origin_event_seq"));
+    assert!(session.contains("pub fn register_session_artifact_event("));
+    assert!(session.contains("\"action\": \"artifact_registered\""));
+
+    // P0-2 session artifact isolation + delete/truncate cache cleanup.
+    assert!(geodata.contains("crate::gee_cloud_suite::is_safe_artifact_segment(sid)"));
+    assert!(gee_mod.contains("dispatch_gee_geodata_query_scoped("));
+    assert!(gee_mod.contains("fn store_artifact_for_scope("));
+    assert!(gee_mod.contains("pub fn clear_session_artifact_cache("));
+    assert!(commands.contains("crate::gee_cloud_suite::clear_session_artifact_cache(&session_id);"));
+    assert!(agent.contains("dispatch_gee_geodata_query_scoped("));
+    assert!(agent.contains("host_session_id.as_deref(),"));
+    let loader_start = gee_mod
+        .find("pub fn load_session_gee_artifact(")
+        .expect("session loader exists");
+    let loader_end = gee_mod[loader_start..]
+        .find("pub fn clear_session_artifact_cache(")
+        .expect("cache clear follows session loader");
+    let loader = &gee_mod[loader_start..loader_start + loader_end];
+    assert!(
+        !loader.contains("gee_artifacts"),
+        "session artifact loader must never fall back to the global gee_artifacts store"
+    );
+    assert!(
+        !loader.contains("ARTIFACT_CACHE"),
+        "session artifact loader must not resolve deleted/truncated artifacts from the cache"
+    );
+
+    // Round-2: geo_vector_prepare resolves downloaded GEE artifacts via the session store.
+    let geo_vector = include_str!("../src/geo_vector_agent.rs");
+    assert!(geo_vector.contains("load_session_gee_artifact(app_data_dir, sid, art_id)"));
+    assert!(geo_vector.contains("GEE_ARTIFACT_INVALID_SESSION_ID"));
+    assert!(agent.contains("host_session_scope_from_input(input)"));
+    assert!(agent.contains("handle_geo_vector_prepare("));
+
+    // Round-2: cross-turn card artifact event survives truncation via created_at_event_seq.
+    assert!(session.contains("fn event_survives_truncate("));
+    assert!(session.contains("event_survives_truncate(&event, before_seq)"));
+    assert!(session.contains("fn attach_session_identity("));
+    let executor = include_str!("../../crates/insar-agent/src/executor.rs");
+    assert!(executor.contains("obj.remove(\"_eostage_session_id\");"));
+    assert!(executor.contains("obj.remove(\"_eostage_run_id\");"));
+
+    // Round-3 P2: card artifact registration rejects truncated origins and cleans up.
+    assert!(session.contains("pub fn session_truncate_epoch("));
+    assert!(session.contains("append_artifact_registration_event("));
+    assert!(session.contains("return Err(HostError::Expired);"));
+    assert!(commands.contains("host.session_truncate_epoch(host_sid)"));
+    assert!(commands.contains("crate::gee_cloud_suite::remove_session_gee_artifact("));
+    assert!(gee_mod.contains("pub fn remove_session_gee_artifact("));
+}
