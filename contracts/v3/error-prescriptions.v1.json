@@ -27,27 +27,51 @@
   ],
   "prescriptions": [
     {
-      "code": "DL_TIMEOUT",
-      "error_class": "timeout",
-      "retryable": true,
-      "user_guidance": "The download timed out before completing. Check network stability or proxy routing, then resume or retry the task.",
-      "agent_next_step": "Report the timeout without assuming file absence; offer to retry or resume the existing task ID.",
-      "action_route": "retry_task"
-    },
-    {
-      "code": "HTTP_416_RANGE_NOT_SATISFIABLE",
+      "code": "DL002",
       "error_class": "integrity",
       "retryable": true,
-      "user_guidance": "The remote file size or range offset no longer matches the local partial file. Start a clean re-download instead of resuming the stale partial file.",
-      "agent_next_step": "Do not loop range resume on the same partial file; recommend a clean re-download after verifying disk space.",
+      "user_guidance": "The transfer failed integrity verification or range resume validation. Start a clean re-download instead of reusing the stale partial file.",
+      "agent_next_step": "Do not loop range resume on a mismatched partial file; recommend a clean re-download after checking disk space.",
       "action_route": "clean_redownload"
     },
     {
-      "code": "OUTPUT_BUSY",
+      "code": "DL004",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "The download source rejected the configured credentials or session token. Update credentials in Settings before retrying.",
+      "agent_next_step": "Stop retrying and direct the user to verify or refresh provider credentials in Settings.",
+      "action_route": "settings_credentials"
+    },
+    {
+      "code": "DL005",
+      "error_class": "network",
+      "retryable": true,
+      "user_guidance": "A remote HTTP error, timeout, stall, or local filesystem I/O failure interrupted the download. Check network stability and destination permissions, then retry.",
+      "agent_next_step": "Report the exact transport or I/O detail without claiming data absence; offer to retry or resume the existing task ID.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "NISAR_SUBSET_V2_RANGE_NOT_SATISFIABLE",
+      "error_class": "integrity",
+      "retryable": true,
+      "user_guidance": "The remote NISAR file no longer satisfied the planned byte range offset. Re-plan or start a clean subset transfer.",
+      "agent_next_step": "Do not repeat the same stale byte-range request; recommend re-planning or cleanly re-downloading the subset.",
+      "action_route": "clean_redownload"
+    },
+    {
+      "code": "NISAR_SUBSET_RANGE_NOT_SATISFIABLE",
+      "error_class": "integrity",
+      "retryable": true,
+      "user_guidance": "The remote NISAR asset rejected the requested byte range. Re-check source metadata and start a clean subset transfer.",
+      "agent_next_step": "Avoid looping range resumes on stale offsets; recommend refreshing the plan or running a clean re-download.",
+      "action_route": "clean_redownload"
+    },
+    {
+      "code": "NISAR_SUBSET_V2_OUTPUT_BUSY",
       "error_class": "filesystem",
       "retryable": true,
-      "user_guidance": "Another transfer or application currently holds the output file path. Wait for active writes to finish and retry.",
-      "agent_next_step": "Check active tasks via task_overview before retrying so concurrent writes do not collide.",
+      "user_guidance": "Another transfer or application currently holds the NISAR subset output path. Wait for active writes to finish and retry.",
+      "agent_next_step": "Check active tasks via task_overview before retrying so concurrent writers do not collide.",
       "action_route": "retry_task"
     },
     {

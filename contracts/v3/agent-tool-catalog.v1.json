@@ -2127,7 +2127,8 @@
    "resource": "network",
    "known_limitations": [
     "Frozen against new hardcoded dataset keys; route new sources via external STAC/MCP or geo_compute.",
-    "Mixed open sources differ in vertical datum (ellipsoid vs geoid), CRS, units, and update cadence."
+    "Mixed open sources differ in vertical datum (ellipsoid vs geoid), CRS, units, and update cadence.",
+    "Static read effect applies only to allowlisted search/preview calls; download, output_path, and local compute sub-modes (such as whitebox_run or duckdb_sql) carry write/heavy side effects gated by open_geodata_query_has_side_effect until split into transfer_job and geo_compute."
    ],
    "capability_boundaries": {
     "execution_mode": "sync_read",

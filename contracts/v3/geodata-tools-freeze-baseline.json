@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "max_lines": 53175,
-  "max_pub_fns": 152,
+  "max_pub_fns": 183,
   "frozen_dataset_keys": [
     "alos_palsar_mosaic",
     "aria_s1_gunw",
@@ -65,6 +65,7 @@
     "gee_tiles",
     "gee_verify_dataset",
     "gem_active_faults",
+    "geo_vector_artifact_get",
     "igs_gim",
     "ionospheric_ionex",
     "jrc_gsw",
