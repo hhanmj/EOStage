@@ -2,14 +2,14 @@ import "../../test-utils/setup-dom";
 import React, { useRef } from "react";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { act } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { DownloadTaskRow } from "./DownloadTaskRow";
 import {
   DesktopDownloadDrawer,
   type DesktopPendingDownloadPreparation,
 } from "./DesktopDownloadDrawer";
-import { LazyChunkErrorBoundary } from "./LazyChunkErrorBoundary";
+import { LazyChunkErrorBoundary, lazyWithRetry } from "./LazyChunkErrorBoundary";
 import { useVirtualList } from "../../lib/useVirtualList";
 import {
   getActiveSecondTickerCount,
@@ -280,7 +280,7 @@ test("DownloadTaskRow P2-1 regression: duplicate scene_ids render cleanly with i
   }
 });
 
-test("DesktopDownloadDrawer P1-2 regression: focus restoration, consumed focusTaskRequest, and ErrorBoundary retry", () => {
+test("DesktopDownloadDrawer P1-2 regression: focus restoration, consumed focusTaskRequest, and lazyWithRetry recovery", async () => {
   try {
     const trigger = document.createElement("button");
     trigger.id = "drawer-trigger";
@@ -316,26 +316,60 @@ test("DesktopDownloadDrawer P1-2 regression: focus restoration, consumed focusTa
     cleanup();
   }
 
-  // LazyChunkErrorBoundary catches chunk errors and resets cleanly on Reload click.
+  // Real React.lazy rejected-then-resolved dynamic import recovery through LazyChunkErrorBoundary.
   const origError = console.error;
   console.error = () => {};
-  let shouldThrow = true;
-  function FlakyLazyChild() {
-    if (shouldThrow) throw new Error("chunk load failed");
-    return <div data-testid="recovered-lazy-child">ok</div>;
-  }
+  let importAttempts = 0;
+  const LazyRecovered = lazyWithRetry(async () => {
+    importAttempts += 1;
+    if (importAttempts === 1) {
+      throw new Error("chunk load failed");
+    }
+    return {
+      default: function RecoveredLazyChild({ label }: { label: string }) {
+        return <div data-testid="recovered-lazy-child">{label}</div>;
+      },
+    };
+  });
   try {
-    const { container } = render(
+    const { container, rerender } = render(
       <LazyChunkErrorBoundary>
-        <FlakyLazyChild />
+        <React.Suspense fallback={<div data-testid="lazy-fallback">loading</div>}>
+          <LazyRecovered label="recovered-ok" />
+        </React.Suspense>
       </LazyChunkErrorBoundary>,
     );
-    assert.ok(container.querySelector('[data-testid="lazy-chunk-error"]'));
+    await waitFor(() => {
+      assert.ok(container.querySelector('[data-testid="lazy-chunk-error"]'));
+    });
+    assert.equal(importAttempts, 1, "first dynamic import attempt should fail into ErrorBoundary");
+
     const retryBtn = container.querySelector('[data-testid="lazy-chunk-retry-btn"]') as HTMLButtonElement;
     assert.ok(retryBtn);
-    shouldThrow = false;
     fireEvent.click(retryBtn);
-    assert.ok(container.querySelector('[data-testid="recovered-lazy-child"]'));
+
+    await waitFor(() => {
+      assert.ok(container.querySelector('[data-testid="recovered-lazy-child"]'));
+    });
+    assert.equal(importAttempts, 2, "clicking Retry must swap in a fresh React.lazy instance and re-invoke import()");
+    assert.equal(
+      container.querySelector('[data-testid="recovered-lazy-child"]')?.textContent,
+      "recovered-ok",
+    );
+
+    // Subsequent rerenders reuse the resolved singleton without re-invoking import().
+    rerender(
+      <LazyChunkErrorBoundary>
+        <React.Suspense fallback={<div data-testid="lazy-fallback">loading</div>}>
+          <LazyRecovered label="recovered-rerender" />
+        </React.Suspense>
+      </LazyChunkErrorBoundary>,
+    );
+    assert.equal(importAttempts, 2, "resolved lazyWithRetry chunk must remain cached across rerenders");
+    assert.equal(
+      container.querySelector('[data-testid="recovered-lazy-child"]')?.textContent,
+      "recovered-rerender",
+    );
   } finally {
     console.error = origError;
     cleanup();

@@ -30,8 +30,8 @@ import {
   subscribeBusySendPrefs,
   type BusySendMode,
 } from "@/lib/performanceAndUsagePrefs";
-import { LazyChunkErrorBoundary } from "@/components/desktop/LazyChunkErrorBoundary";
-const RuntimeToolsSettingsSection = React.lazy(() =>
+import { LazyChunkErrorBoundary, lazyWithRetry } from "@/components/desktop/LazyChunkErrorBoundary";
+const RuntimeToolsSettingsSection = lazyWithRetry(() =>
   import("@/components/desktop/PluginsAndSkillsPage").then((m) => ({
     default: m.RuntimeToolsSettingsSection,
   })),

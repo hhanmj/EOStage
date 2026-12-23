@@ -64,6 +64,49 @@ interface LazyChunkErrorBoundaryState {
   retryKey: number;
 }
 
+const rejectedLazyResetters = new Set<() => void>();
+
+/**
+ * Wraps a dynamic import factory so that if `factory()` rejects, the rejected
+ * `React.lazy` singleton is kept intact through React 19's error propagation
+ * (preventing automatic retry loops) and only discarded when the user clicks
+ * Retry on `LazyChunkErrorBoundary`. Without this, React 19 permanently caches
+ * `_status = 2` on the module-scoped singleton and Retry synchronously re-throws.
+ */
+export function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>,
+): React.ComponentType<React.ComponentProps<T>> {
+  let currentLazy: React.LazyExoticComponent<T> | null = null;
+  let rejected = false;
+  const resetIfRejected = () => {
+    if (rejected) {
+      rejected = false;
+      currentLazy = null;
+    }
+  };
+  const ensureLazy = (): React.LazyExoticComponent<T> => {
+    if (!currentLazy) {
+      currentLazy = React.lazy(() => {
+        try {
+          return factory().catch((err) => {
+            rejected = true;
+            rejectedLazyResetters.add(resetIfRejected);
+            throw err;
+          });
+        } catch (err) {
+          rejected = true;
+          rejectedLazyResetters.add(resetIfRejected);
+          return Promise.reject(err);
+        }
+      });
+    }
+    return currentLazy;
+  };
+  return function LazyWithRetry(props: React.ComponentProps<T>) {
+    return React.createElement(ensureLazy(), props);
+  };
+}
+
 /**
  * Lightweight ErrorBoundary for React.lazy / Suspense boundaries so a failed
  * dynamic chunk import never crashes the entire desktop workbench.
@@ -79,6 +122,10 @@ export class LazyChunkErrorBoundary extends React.Component<
   }
 
   private handleRetry = () => {
+    for (const reset of rejectedLazyResetters) {
+      reset();
+    }
+    rejectedLazyResetters.clear();
     this.setState((prev) => ({ hasError: false, retryKey: prev.retryKey + 1 }));
     this.props.onReset?.();
   };

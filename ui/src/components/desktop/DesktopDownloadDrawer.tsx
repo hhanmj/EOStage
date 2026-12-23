@@ -2655,12 +2655,28 @@ export function TaskDetailView({
   }, [pageItems, itemQuery, itemStatusFilter, outputDir]);
 
   const orbitDetailScrollRef = useRef<HTMLDivElement | null>(null);
+  const [orbitDetailScrollEl, setOrbitDetailScrollEl] = useState<HTMLDivElement | null>(null);
+  const setOrbitDetailScrollRef = useCallback((el: HTMLDivElement | null) => {
+    orbitDetailScrollRef.current = el;
+    setOrbitDetailScrollEl((prev) => (prev === el ? prev : el));
+  }, []);
   const imageryDetailScrollRef = useRef<HTMLDivElement | null>(null);
+  const [imageryDetailScrollEl, setImageryDetailScrollEl] = useState<HTMLDivElement | null>(null);
+  const setImageryDetailScrollRef = useCallback((el: HTMLDivElement | null) => {
+    imageryDetailScrollRef.current = el;
+    setImageryDetailScrollEl((prev) => (prev === el ? prev : el));
+  }, []);
   const imageryFallbackScrollRef = useRef<HTMLDivElement | null>(null);
+  const [imageryFallbackScrollEl, setImageryFallbackScrollEl] = useState<HTMLDivElement | null>(null);
+  const setImageryFallbackScrollRef = useCallback((el: HTMLDivElement | null) => {
+    imageryFallbackScrollRef.current = el;
+    setImageryFallbackScrollEl((prev) => (prev === el ? prev : el));
+  }, []);
 
   const orbitDetailVirtualList = useVirtualList({
     count: detailKind === "orbit" ? pageItems.length : 0,
     getScrollElement: () => orbitDetailScrollRef.current,
+    scrollElement: orbitDetailScrollEl,
     estimateSize: useCallback(() => 64, []),
     getItemKey: useCallback((index: number) => pageItems[index]?.item.item_id ?? index, [pageItems]),
     overscan: 6,
@@ -2671,6 +2687,7 @@ export function TaskDetailView({
   const imageryDetailVirtualList = useVirtualList({
     count: detailKind === "imagery" ? filteredPageItems.length : 0,
     getScrollElement: () => imageryDetailScrollRef.current,
+    scrollElement: imageryDetailScrollEl,
     estimateSize: useCallback(() => 84, []),
     getItemKey: useCallback(
       (index: number) => filteredPageItems[index]?.item.item_id ?? index,
@@ -2688,6 +2705,7 @@ export function TaskDetailView({
   const imageryFallbackSceneItemsVirtualList = useVirtualList({
     count: imageryFallbackSceneItemsCount,
     getScrollElement: () => imageryFallbackScrollRef.current,
+    scrollElement: imageryFallbackScrollEl,
     estimateSize: useCallback(() => 64, []),
     getItemKey: useCallback(
       (index: number) => task.scene_items?.[index]?.item_id ?? task.scene_items?.[index]?.scene_id ?? index,
@@ -3606,7 +3624,7 @@ export function TaskDetailView({
           {pageLoading && pageItems.length === 0 ? (
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
           ) : pageItems.length > 0 ? (
-            <div ref={orbitDetailScrollRef} className="max-h-72 overflow-y-auto">
+            <div ref={setOrbitDetailScrollRef} className="max-h-72 overflow-y-auto">
               <div style={{ height: orbitDetailVirtualList.totalSize, position: "relative", width: "100%" }}>
                 {orbitDetailVirtualList.virtualItems.map((vItem) => {
                   const entry = pageItems[vItem.index];
@@ -4009,7 +4027,7 @@ export function TaskDetailView({
               <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
             ) : pageItems.length > 0 ? (
               filteredPageItems.length > 0 ? (
-                <div ref={imageryDetailScrollRef} className="max-h-80 overflow-y-auto">
+                <div ref={setImageryDetailScrollRef} className="max-h-80 overflow-y-auto">
                   <div style={{ height: imageryDetailVirtualList.totalSize, position: "relative", width: "100%" }}>
                   {imageryDetailVirtualList.virtualItems.map((vItem) => {
                     const entry = filteredPageItems[vItem.index];
@@ -4156,7 +4174,7 @@ export function TaskDetailView({
                 <div className="text-xs text-sp-text-muted">{t("downloads.detail.noMatchingItems")}</div>
               )
             ) : !isCurrentPageError && task.scene_items && task.scene_items.length > 0 ? (
-              <div ref={imageryFallbackScrollRef} className="max-h-72 overflow-y-auto">
+              <div ref={setImageryFallbackScrollRef} className="max-h-72 overflow-y-auto">
                 <div style={{ height: imageryFallbackSceneItemsVirtualList.totalSize, position: "relative", width: "100%" }}>
                   {imageryFallbackSceneItemsVirtualList.virtualItems.map((vItem) => {
                     const item = task.scene_items![vItem.index];

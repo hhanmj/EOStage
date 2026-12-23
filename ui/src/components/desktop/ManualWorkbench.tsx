@@ -136,8 +136,8 @@ import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import { CatalogResultRow } from "./CatalogResultRow";
 import { ManualConditionsPanel } from "./ManualConditionsPanel";
 import type { GeeSyncedResultsPayload } from "./GeeCatalogAutocomplete";
-import { LazyChunkErrorBoundary } from "./LazyChunkErrorBoundary";
-const DataSourceCatalogModal = React.lazy(() =>
+import { LazyChunkErrorBoundary, lazyWithRetry } from "./LazyChunkErrorBoundary";
+const DataSourceCatalogModal = lazyWithRetry(() =>
   import("./DataSourceCatalogModal").then((m) => ({ default: m.DataSourceCatalogModal })),
 );
 import { CompanionDownloadPopover } from "./CompanionDownloadPopover";

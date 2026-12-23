@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
+import React, { Suspense, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import { cn } from "@/lib/utils";
 import {
   getCurrentLocale,
@@ -98,9 +98,9 @@ import {
   createSessionClearGenerations,
   hydrateAgentSessionBatchIfCurrent,
 } from "@/shell/api/agentSessionHydration";
-import { LazyChunkErrorBoundary } from "./LazyChunkErrorBoundary";
+import { LazyChunkErrorBoundary, lazyWithRetry } from "./LazyChunkErrorBoundary";
 const importAgentHistoryPage = () => import("./AgentHistoryPage");
-const AgentHistoryPage = lazy(() =>
+const AgentHistoryPage = lazyWithRetry(() =>
   importAgentHistoryPage().then((m) => ({ default: m.AgentHistoryPage })),
 );
 import { ManualWorkbench } from "./ManualWorkbench";
@@ -119,7 +119,7 @@ import {
   type WorkbenchToolOptionsSnapshot,
 } from "./ManualConditionsPanel";
 const importDataSourceCatalogModal = () => import("./DataSourceCatalogModal");
-const DataSourceCatalogModal = lazy(() =>
+const DataSourceCatalogModal = lazyWithRetry(() =>
   importDataSourceCatalogModal().then((m) => ({ default: m.DataSourceCatalogModal })),
 );
 import {
@@ -235,7 +235,7 @@ import {
   type TaskOutputRef,
 } from "@/lib/pendingDownloadPreparations";
 const importDesktopDownloadDrawer = () => import("./DesktopDownloadDrawer");
-const DesktopDownloadDrawer = lazy(() =>
+const DesktopDownloadDrawer = lazyWithRetry(() =>
   importDesktopDownloadDrawer().then((m) => ({ default: m.DesktopDownloadDrawer })),
 );
 import { GlobalCommandPalette } from "./GlobalCommandPalette";
@@ -246,11 +246,11 @@ import type {
 } from "@/shell/api/types";
 import { useDownloadPrecheck } from "@/components/desktop/useDownloadPrecheck";
 const importDownloadCenterPage = () => import("./DownloadCenterPage");
-const DownloadCenterPage = lazy(() =>
+const DownloadCenterPage = lazyWithRetry(() =>
   importDownloadCenterPage().then((m) => ({ default: m.DownloadCenterPage })),
 );
 const importPluginsAndSkillsPage = () => import("./PluginsAndSkillsPage");
-const PluginsAndSkillsPage = lazy(() =>
+const PluginsAndSkillsPage = lazyWithRetry(() =>
   importPluginsAndSkillsPage().then((m) => ({ default: m.PluginsAndSkillsPage })),
 );
 
