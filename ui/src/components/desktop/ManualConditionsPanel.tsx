@@ -239,6 +239,10 @@ export interface WorkbenchToolOptionsSnapshot {
   gemSlipType?: "ALL" | "Reverse" | "Normal" | "Strike-Slip" | "Subduction" | "Spreading";
   gemMinSlipRate?: string;
   gemFaultQuery?: string;
+  swotSubtype?: string;
+  swotCycle?: string;
+  swotPass?: string;
+  swotContinent?: string;
   nisarProductLevel?: string;
   nisarReleaseTiers?: ("validated" | "provisional")[];
   geeAssetId: string;
@@ -492,6 +496,10 @@ let workbenchToolOptionsState: WorkbenchToolOptionsSnapshot = {
   gemSlipType: "ALL",
   gemMinSlipRate: "",
   gemFaultQuery: "",
+  swotSubtype: "ALL",
+  swotCycle: "",
+  swotPass: "",
+  swotContinent: "ALL",
   nisarProductLevel: "RSLC",
   nisarReleaseTiers: ["validated", "provisional"],
   geeAssetId: "ALL",
@@ -4250,6 +4258,7 @@ export function ManualConditionsPanel({
                     "science.nasa.black-marble.v1",
                     "science.nasa.emit.l2a.v1",
                     "science.nasa.ecostress.l2t.v1",
+                    "science.swot.l2-hr.hydrology.v1",
                     "science.dlr.enmap.l2a.v1",
                     "science.aws.sentinel-1-grd.v1",
                     "science.noaa.aws-weather.v1",
@@ -4599,6 +4608,128 @@ export function ManualConditionsPanel({
                           />
                         </div>
                       )}
+                      {activeResourceId === "science.swot.l2-hr.hydrology.v1" && (() => {
+                        const activeSubproduct = ["ALL", "LakeSP", "RiverSP", "Raster"].includes(
+                          toolOptions.openGeodataSubProduct,
+                        )
+                          ? toolOptions.openGeodataSubProduct
+                          : "ALL";
+                        const subtypeOptions =
+                          activeSubproduct === "LakeSP"
+                            ? [
+                                { value: "ALL", label: T.swotSubtypeAll },
+                                { value: "Obs", label: T.swotLakeObs },
+                                { value: "Prior", label: T.swotLakePrior },
+                                { value: "Unassigned", label: T.swotLakeUnassigned },
+                              ]
+                            : activeSubproduct === "RiverSP"
+                              ? [
+                                  { value: "ALL", label: T.swotSubtypeAll },
+                                  { value: "Reach", label: T.swotRiverReach },
+                                  { value: "Node", label: T.swotRiverNode },
+                                ]
+                              : activeSubproduct === "Raster"
+                                ? [
+                                    { value: "ALL", label: T.swotSubtypeAll },
+                                    { value: "100m", label: T.swotRaster100m },
+                                    { value: "250m", label: T.swotRaster250m },
+                                  ]
+                                : [];
+                        const activeSubtype = subtypeOptions.some((o) => o.value === toolOptions.swotSubtype)
+                          ? (toolOptions.swotSubtype || "ALL")
+                          : "ALL";
+                        return (
+                          <div className="flex flex-col gap-2" data-testid="nasa-swot-l2-panel">
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.swotSubproductLabel}</span>
+                              <SpSelect
+                                value={activeSubproduct}
+                                onChange={(val) =>
+                                  updateWorkbenchToolOptions({
+                                    openGeodataSubProduct: val,
+                                    swotSubtype: "ALL",
+                                    ...(val === "Raster" ? { swotContinent: "ALL" } : {}),
+                                  })
+                                }
+                                options={[
+                                  { value: "ALL", label: T.swotAll },
+                                  { value: "LakeSP", label: T.swotLakeSp },
+                                  { value: "RiverSP", label: T.swotRiverSp },
+                                  { value: "Raster", label: T.swotRaster },
+                                ]}
+                                aria-label={T.swotSubproductAria}
+                              />
+                            </div>
+                            {subtypeOptions.length > 0 && (
+                              <div className="flex flex-col gap-1">
+                                <span className="text-xs text-sp-text-secondary">{T.swotSubtypeLabel}</span>
+                                <SpSelect
+                                  value={activeSubtype}
+                                  onChange={(val) => updateWorkbenchToolOptions({ swotSubtype: val })}
+                                  options={subtypeOptions}
+                                  aria-label={T.swotSubtypeAria}
+                                />
+                              </div>
+                            )}
+                            {activeSubproduct !== "Raster" && (
+                              <div className="flex flex-col gap-1">
+                                <span className="text-xs text-sp-text-secondary">{T.swotContinentLabel}</span>
+                                <SpSelect
+                                  value={toolOptions.swotContinent || "ALL"}
+                                  onChange={(val) => updateWorkbenchToolOptions({ swotContinent: val })}
+                                  options={[
+                                    { value: "ALL", label: T.swotContinentAll },
+                                    { value: "AS", label: T.swotContinentAs },
+                                    { value: "EU", label: T.swotContinentEu },
+                                    { value: "NA", label: T.swotContinentNa },
+                                    { value: "SA", label: T.swotContinentSa },
+                                    { value: "AF", label: T.swotContinentAf },
+                                    { value: "AU", label: T.swotContinentAu },
+                                    { value: "SI", label: T.swotContinentSi },
+                                    { value: "GR", label: T.swotContinentGr },
+                                    { value: "AR", label: T.swotContinentAr },
+                                  ]}
+                                  aria-label={T.swotContinentAria}
+                                />
+                              </div>
+                            )}
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="flex flex-col gap-1">
+                                <span className="text-xs text-sp-text-secondary">{T.swotCycleLabel}</span>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={toolOptions.swotCycle || ""}
+                                  onChange={(e) =>
+                                    updateWorkbenchToolOptions({
+                                      swotCycle: e.target.value.replace(/[^0-9]/g, "").slice(0, 3),
+                                    })
+                                  }
+                                  placeholder={T.swotCyclePlaceholder}
+                                  aria-label={T.swotCycleLabel}
+                                  className="h-8 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                                />
+                              </label>
+                              <label className="flex flex-col gap-1">
+                                <span className="text-xs text-sp-text-secondary">{T.swotPassLabel}</span>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={toolOptions.swotPass || ""}
+                                  onChange={(e) =>
+                                    updateWorkbenchToolOptions({
+                                      swotPass: e.target.value.replace(/[^0-9]/g, "").slice(0, 3),
+                                    })
+                                  }
+                                  placeholder={T.swotPassPlaceholder}
+                                  aria-label={T.swotPassLabel}
+                                  className="h-8 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                                />
+                              </label>
+                            </div>
+                          </div>
+                        );
+                      })()}
                       {activeResourceId === "science.dlr.enmap.l2a.v1" && (
                         <div
                           data-testid="dlr-enmap-search-only-note"

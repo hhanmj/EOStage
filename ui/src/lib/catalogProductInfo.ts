@@ -524,6 +524,8 @@ const READABLE_DATASET_NAMES: Readonly<Record<string, string>> = {
   "bhoonidhi_irs1a_liss": "IRS-1A LISS",
   "science.isro.eos04.sm.v1": "EOS-04 Soil Moisture",
   "bhoonidhi_eos04_sm": "EOS-04 Soil Moisture",
+  "science.swot.l2-hr.hydrology.v1": "SWOT L2 HR Hydrology",
+  "swot_l2_hydrology": "SWOT L2 HR Hydrology",
   "science.opera.rtc-s1.v1": "NASA OPERA RTC-S1",
   "opera_rtc_s1": "NASA OPERA RTC-S1",
   "science.mpc.sentinel-1-rtc.v1": "MPC Sentinel-1 RTC",
@@ -589,6 +591,8 @@ const READABLE_PROVIDER_NAMES: Readonly<Record<string, string>> = {
   "aws.earth-search": "AWS Earth Search",
   "google.earth-engine": "Google Earth Engine",
   "Google Earth Engine": "Google Earth Engine",
+  "nasa.podaac.earthdata": "NASA PO.DAAC",
+  "NASA PO.DAAC": "NASA PO.DAAC",
 };
 
 function cleanString(value: unknown): string {
@@ -947,6 +951,8 @@ export function classifySceneCategory(
       "noaa_etopo_2022",
       "science.isro.eos04.sm.v1",
       "bhoonidhi_eos04_sm",
+      "science.swot.l2-hr.hydrology.v1",
+      "swot_l2_hydrology",
     ].includes(ds)
   ) {
     return "thematic";
@@ -1136,11 +1142,27 @@ export function buildSceneRowMetaDisplay(
       : "";
 
   const trackVal = resolveTrackNumber(scene);
+  const dsNormForTrack = cleanString(scene.dataset).toLowerCase();
+  const isSwot =
+    dsNormForTrack === "science.swot.l2-hr.hydrology.v1" ||
+    dsNormForTrack === "swot_l2_hydrology" ||
+    resolveAuthoritativeProductId(scene).toUpperCase().startsWith("SWOT_L2_HR_");
+  const swotCycleVal = optionalFiniteNumber(readSceneField(scene, "cycle"));
+  const swotPassVal = optionalFiniteNumber(readSceneField(scene, "pass")) || (isSwot && trackVal !== null ? trackVal : Number.NaN);
   const isNisar =
-    cleanString(scene.dataset).toLowerCase().includes("nisar") ||
+    dsNormForTrack.includes("nisar") ||
     cleanString(product?.dataset).toLowerCase().includes("nisar") ||
     resolveAuthoritativeProductId(scene).toUpperCase().startsWith("NISAR_");
-  const orbitTrackText = trackVal !== null ? `${isNisar ? "Track" : "Path"} ${trackVal}` : null;
+  const orbitTrackText = isSwot
+    ? [
+        Number.isFinite(swotCycleVal) && swotCycleVal > 0 ? `Cycle ${swotCycleVal}` : "",
+        Number.isFinite(swotPassVal) && swotPassVal > 0 ? `Pass ${swotPassVal}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ") || null
+    : trackVal !== null
+      ? `${isNisar ? "Track" : "Path"} ${trackVal}`
+      : null;
   const frameVal = resolveFrameNumber(scene);
   const frameText = frameVal !== null ? `Frame ${frameVal}` : null;
 
@@ -1164,7 +1186,13 @@ export function buildSceneRowMetaDisplay(
     }
   } else if (category === "thematic") {
     const res = cleanString(readSceneField(scene, "resolution", "spatial_resolution"));
-    if (res) scaleOrSpanText = res;
+    const fmt = cleanString(readSceneField(scene, "format_label"));
+    const cont = cleanString(readSceneField(scene, "continent_code"));
+    if (isSwot) {
+      scaleOrSpanText = [res, fmt, cont ? `Basin ${cont}` : ""].filter(Boolean).join(" · ") || null;
+    } else if (res) {
+      scaleOrSpanText = res;
+    }
   }
 
   let placeOrStation: string | null = null;
