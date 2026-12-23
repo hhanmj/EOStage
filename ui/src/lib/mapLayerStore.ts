@@ -139,6 +139,7 @@ export interface CloudMapLayerItem {
   sourceKind?: "gee" | "local_raster" | "local_vector";
   localPath?: string | null;
   aoiGeometry?: Record<string, unknown> | null;
+  aoiGeometryDeferred?: boolean;
   bbox: [number, number, number, number];
   visible: boolean;
   opacity: number;
@@ -1112,7 +1113,12 @@ export function setWorkspaceCloudSwipePair(
 
 export function updateWorkspaceCloudLayer(
   id: string,
-  patch: Partial<Pick<CloudMapLayerItem, "visible" | "opacity" | "pinned" | "title">>,
+  patch: Partial<
+    Pick<
+      CloudMapLayerItem,
+      "visible" | "opacity" | "pinned" | "title" | "tileUrlTemplate" | "visMin" | "visMax" | "palette"
+    >
+  >,
   workspaceId: MapWorkspaceId = "manual",
 ): void {
   updateWorkspace(workspaceId, (current) => {

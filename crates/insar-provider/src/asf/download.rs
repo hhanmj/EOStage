@@ -71,17 +71,32 @@ pub fn resolve_frozen_asf_asset(
     file_name: &str,
     expected_size: Option<u64>,
 ) -> ProviderResult<ResolvedDownloadSource> {
+    resolve_frozen_asf_asset_with_loopback(item_id, raw_url, file_name, expected_size, false)
+}
+
+pub fn resolve_frozen_asf_asset_with_loopback(
+    item_id: &str,
+    raw_url: &str,
+    file_name: &str,
+    expected_size: Option<u64>,
+    allow_loopback: bool,
+) -> ProviderResult<ResolvedDownloadSource> {
     validate_identity(item_id, file_name)?;
     let url = Url::parse(raw_url).ok().filter(|url| {
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.host_str().is_some_and(trusted_asf_download_host)
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        if url.scheme() == "https" && url.host_str().is_some_and(trusted_asf_download_host) {
+            return true;
+        }
+        allow_loopback
+            && url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
     });
     let Some(url) = url else {
         return Err(error(
             "DL003",
-            "ASF 下载地址必须是可信官方 HTTPS 地址",
+            "下载源地址必须是可信官方 Earthdata HTTPS 地址",
             "untrusted_download_url",
         ));
     };
@@ -99,6 +114,8 @@ fn trusted_asf_download_host(host: &str) -> bool {
         || host.ends_with(".asf.alaska.edu")
         || host == "earthdatacloud.nasa.gov"
         || host.ends_with(".earthdatacloud.nasa.gov")
+        || host == "podaac.earthdata.nasa.gov"
+        || host.ends_with(".podaac.earthdata.nasa.gov")
 }
 
 pub fn resolve_asf_download(

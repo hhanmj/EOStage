@@ -273,6 +273,7 @@ export type DesktopLocalGisInspectResult =
       preview_data_url?: string | null;
       vector_geojson?: DesktopJsonObject | null;
       aoi_geometry?: DesktopJsonObject | null;
+      aoi_geometry_deferred?: boolean;
       metadata?: DesktopLocalGisMetadata;
     }
   | {
@@ -1641,6 +1642,8 @@ export type DesktopAsfFullSceneTaskItem = {
   release_tier: string;
   short_name: string;
   collection_concept_id?: string | null;
+  checksum_algorithm?: string | null;
+  checksum_value?: string | null;
 };
 
 export type DesktopCreateAsfFullSceneTaskRequest = {
