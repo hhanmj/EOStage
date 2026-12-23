@@ -9795,25 +9795,56 @@ fn read_verified_prj_sidecar(raster_path: &Path) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn verified_canonical_path_for_external_ovr(
-    raster_path: &Path,
-    verified_file: &fs::File,
-) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    let ovr_path = appended_sidecar_path(raster_path, "ovr");
-    let _ovr_file = open_file_readonly_nofollow_capped(&ovr_path, None)?;
-    check_no_symlink_ancestors(raster_path, "父目录包含符号链接，拒绝直接打开外部金字塔").ok()?;
-    let canon = fs::canonicalize(raster_path).ok()?;
-    let vf_meta = verified_file.metadata().ok()?;
-    let canon_meta = fs::symlink_metadata(&canon).ok()?;
-    if !canon_meta.file_type().is_file()
-        || canon_meta.dev() != vf_meta.dev()
-        || canon_meta.ino() != vf_meta.ino()
-        || canon_meta.len() != vf_meta.len()
-    {
+fn unix_fd_dataset_path(file: &fs::File) -> Option<CString> {
+    use std::os::unix::io::AsRawFd;
+    CString::new(format!("/dev/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(unix)]
+fn open_raster_and_optional_ovr_unix(raster_path: &Path) -> Option<(fs::File, Option<fs::File>)> {
+    let fname = raster_path.file_name()?;
+    let parent = raster_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_fd = unix_dir_io::open_dir_anchored_nofollow(parent, false, None).ok()?;
+    let raster_file = unix_dir_io::openat_readonly_nofollow(parent_fd.as_raw_fd(), fname).ok()?;
+    let raster_meta = raster_file.metadata().ok()?;
+    if !raster_meta.file_type().is_file() {
         return None;
     }
-    Some(canon)
+    let mut ovr_name = fname.to_os_string();
+    ovr_name.push(".ovr");
+    let ovr_file = unix_dir_io::openat_readonly_nofollow(parent_fd.as_raw_fd(), &ovr_name)
+        .ok()
+        .filter(|f| {
+            f.metadata()
+                .is_ok_and(|meta| meta.file_type().is_file() && meta.len() > 0)
+        });
+    Some((raster_file, ovr_file))
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn external_ovr_dimensions_compatible(
+    src_w: c_int,
+    src_h: c_int,
+    ovr_w: c_int,
+    ovr_h: c_int,
+    out_w: c_int,
+    out_h: c_int,
+) -> bool {
+    if src_w <= 0 || src_h <= 0 || ovr_w <= 0 || ovr_h <= 0 || out_w <= 0 || out_h <= 0 {
+        return false;
+    }
+    if ovr_w > src_w || ovr_h > src_h || (ovr_w == src_w && ovr_h == src_h) {
+        return false;
+    }
+    if ovr_w < out_w || ovr_h < out_h {
+        return false;
+    }
+    let rx = f64::from(ovr_w) / f64::from(src_w);
+    let ry = f64::from(ovr_h) / f64::from(src_h);
+    (rx - ry).abs() <= 0.02
 }
 
 /// Render a lightweight RGBA PNG preview (`<= max_dim` on longest axis) and return
@@ -9821,13 +9852,23 @@ fn verified_canonical_path_for_external_ovr(
 /// Validates the input via `O_NOFOLLOW | O_NONBLOCK` regular-file opens, streams pixels
 /// directly via GDAL read-only open + overview/stride `GDALRasterIO` (supporting >1 GiB
 /// GeoTIFF/COGs with bounded RAM), and only falls back to `/vsimem/` for small sidecar-
-/// dependent rasters (<= 256 MiB).
+/// dependent rasters (<= 256 MiB). On Unix, both the raster and any external `.ovr`
+/// pyramid stay strictly bound to verified file descriptors via `/dev/fd/<fd>`.
 pub(crate) fn render_raster_preview_png(
     runtime: &NativeGisRuntime,
     raster_path: &Path,
     max_dim: u32,
 ) -> Result<(Vec<u8>, [f64; 4]), NativeGisError> {
     use std::io::{Read, Seek, SeekFrom};
+    #[cfg(unix)]
+    let (verified_file, mut verified_ovr_file) = open_raster_and_optional_ovr_unix(raster_path)
+        .ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "用于生成地图预览图的栅格文件不存在或为不安全路径",
+            )
+        })?;
+    #[cfg(not(unix))]
     let verified_file = open_file_readonly_nofollow_capped(raster_path, None).ok_or_else(|| {
         error(
             NativeGisErrorCode::DemInvalidRaster,
@@ -9916,6 +9957,7 @@ pub(crate) fn render_raster_preview_png(
         let mut verified_file_opt = Some(verified_file);
         let mut tf = [0.0f64; 6];
         let mut has_direct_tf = false;
+        let mut used_direct_fd = false;
         let mut sidecar_proj_override: Option<String> = None;
         let has_sidecar_crs = has_sibling_sidecar(raster_path, "prj", false)
             || has_sibling_sidecar(raster_path, "aux.xml", true);
@@ -9923,20 +9965,8 @@ pub(crate) fn render_raster_preview_png(
         if let Some(ref mut vf) = verified_file_opt {
             #[cfg(unix)]
             let direct_path = {
-                use std::os::unix::io::AsRawFd;
                 let _ = vf.seek(SeekFrom::Start(0));
-                if let Some(canon_with_ovr) =
-                    verified_canonical_path_for_external_ovr(raster_path, vf)
-                {
-                    c_path(
-                        &canon_with_ovr,
-                        NativeGisErrorCode::DemInvalidRaster,
-                        "无效路径",
-                    )
-                    .ok()
-                } else {
-                    CString::new(format!("/dev/fd/{}", vf.as_raw_fd())).ok()
-                }
+                unix_fd_dataset_path(vf)
             };
             #[cfg(windows)]
             let (direct_path, locked_handle) = {
@@ -9977,6 +10007,7 @@ pub(crate) fn render_raster_preview_png(
                             if file_len > MAX_PREVIEW_MEM_BYTES {
                                 sidecar_proj_override = read_verified_prj_sidecar(raster_path);
                                 has_direct_tf = true;
+                                used_direct_fd = true;
                                 guard = Some(PreviewDatasetGuard {
                                     ds: candidate,
                                     _verified_file: locked_handle
@@ -9989,6 +10020,7 @@ pub(crate) fn render_raster_preview_png(
                             // mounts the verified sidecars alongside the dataset.
                         } else {
                             has_direct_tf = true;
+                            used_direct_fd = true;
                             guard = Some(PreviewDatasetGuard {
                                 ds: candidate,
                                 _verified_file: locked_handle.or_else(|| verified_file_opt.take()),
@@ -10204,22 +10236,79 @@ pub(crate) fn render_raster_preview_png(
         }
         let dtype1 = get_dtype(b1);
 
+        #[cfg(unix)]
+        let ovr_guard: Option<(PreviewDatasetGuard, c_int, c_int)> = if used_direct_fd
+            && src_w > out_w
+            && src_h > out_h
+            && get_ov_count.is_some_and(|f| f(b1) <= 0)
+        {
+            verified_ovr_file.take().and_then(|mut ovr_file| {
+                let _ = ovr_file.seek(SeekFrom::Start(0));
+                let ovr_fd_c = unix_fd_dataset_path(&ovr_file)?;
+                let gtiff_driver_ptrs = [allowed_driver_names[0].as_ptr(), std::ptr::null()];
+                let ovr_ds = open(
+                    ovr_fd_c.as_ptr(),
+                    GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                    gtiff_driver_ptrs.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                if ovr_ds.is_null() {
+                    return None;
+                }
+                let candidate = PreviewDatasetGuard {
+                    ds: GdalDatasetGuard::new(ovr_ds, close),
+                    _verified_file: Some(ovr_file),
+                    _vsi_files: Vec::new(),
+                };
+                if get_cnt(candidate.raw()) != band_cnt {
+                    return None;
+                }
+                let ovr_w = get_w(candidate.raw());
+                let ovr_h = get_h(candidate.raw());
+                if !external_ovr_dimensions_compatible(src_w, src_h, ovr_w, ovr_h, out_w, out_h) {
+                    return None;
+                }
+                let check_bands = if band_cnt >= 3 { band_cnt.min(4) } else { 1 };
+                for idx in 1..=check_bands {
+                    let ob = get_band(candidate.raw(), idx);
+                    let sb = get_band(guard.raw(), idx);
+                    if ob.is_null() || sb.is_null() || get_dtype(ob) != get_dtype(sb) {
+                        return None;
+                    }
+                }
+                Some((candidate, ovr_w, ovr_h))
+            })
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let ovr_guard: Option<(PreviewDatasetGuard, c_int, c_int)> = None;
+        #[cfg(not(unix))]
+        let _ = used_direct_fd;
+
+        let (pixel_ds, pixel_w, pixel_h) = match ovr_guard.as_ref() {
+            Some((og, ow, oh)) => (og.raw(), *ow, *oh),
+            None => (guard.raw(), src_w, src_h),
+        };
+
         if band_cnt >= 3 && dtype1 == GDAL_BYTE {
             let mut r_buf = vec![0u8; npx];
             let mut g_buf = vec![0u8; npx];
             let mut b_buf = vec![0u8; npx];
-            let b2 = get_band(guard.raw(), 2);
-            let b3 = get_band(guard.raw(), 3);
-            if b2.is_null() || b3.is_null() {
+            let pb1 = get_band(pixel_ds, 1);
+            let b2 = get_band(pixel_ds, 2);
+            let b3 = get_band(pixel_ds, 3);
+            if pb1.is_null() || b2.is_null() || b3.is_null() {
                 return Err(error(
                     NativeGisErrorCode::DemInvalidRaster,
                     "无法读取 RGB 波段",
                 ));
             }
             let (rb1, rw1, rh1) = select_preview_overview_band(
-                b1,
-                src_w,
-                src_h,
+                pb1,
+                pixel_w,
+                pixel_h,
                 out_w,
                 out_h,
                 get_ov_count,
@@ -10229,8 +10318,8 @@ pub(crate) fn render_raster_preview_png(
             );
             let (rb2, rw2, rh2) = select_preview_overview_band(
                 b2,
-                src_w,
-                src_h,
+                pixel_w,
+                pixel_h,
                 out_w,
                 out_h,
                 get_ov_count,
@@ -10240,8 +10329,8 @@ pub(crate) fn render_raster_preview_png(
             );
             let (rb3, rw3, rh3) = select_preview_overview_band(
                 b3,
-                src_w,
-                src_h,
+                pixel_w,
+                pixel_h,
                 out_w,
                 out_h,
                 get_ov_count,
@@ -10299,12 +10388,12 @@ pub(crate) fn render_raster_preview_png(
             }
             let mut a_buf = vec![255u8; npx];
             if band_cnt >= 4 {
-                let b4 = get_band(guard.raw(), 4);
+                let b4 = get_band(pixel_ds, 4);
                 if !b4.is_null() {
                     let (rb4, rw4, rh4) = select_preview_overview_band(
                         b4,
-                        src_w,
-                        src_h,
+                        pixel_w,
+                        pixel_h,
                         out_w,
                         out_h,
                         get_ov_count,
@@ -10338,20 +10427,21 @@ pub(crate) fn render_raster_preview_png(
             let mut chans: Vec<Vec<f32>> = Vec::with_capacity(3);
             let mut nds: Vec<Option<f64>> = Vec::with_capacity(3);
             for idx in 1..=3 {
-                let b = get_band(guard.raw(), idx);
-                if b.is_null() {
+                let meta_b = get_band(guard.raw(), idx);
+                let pb = get_band(pixel_ds, idx);
+                if meta_b.is_null() || pb.is_null() {
                     return Err(error(
                         NativeGisErrorCode::DemInvalidRaster,
                         "无法读取多波段预览数据",
                     ));
                 }
                 let mut has_nd = 0;
-                let nd_val = get_nd(b, &mut has_nd);
+                let nd_val = get_nd(meta_b, &mut has_nd);
                 nds.push((has_nd != 0).then_some(nd_val));
                 let (rb, rw, rh) = select_preview_overview_band(
-                    b,
-                    src_w,
-                    src_h,
+                    pb,
+                    pixel_w,
+                    pixel_h,
                     out_w,
                     out_h,
                     get_ov_count,
@@ -10409,10 +10499,17 @@ pub(crate) fn render_raster_preview_png(
             let mut has_nd = 0;
             let nd_val = get_nd(b1, &mut has_nd);
             let nodata = (has_nd != 0).then_some(nd_val);
+            let pb1 = get_band(pixel_ds, 1);
+            if pb1.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "无法获取栅格第一波段",
+                ));
+            }
             let (rb1, rw1, rh1) = select_preview_overview_band(
-                b1,
-                src_w,
-                src_h,
+                pb1,
+                pixel_w,
+                pixel_h,
                 out_w,
                 out_h,
                 get_ov_count,
@@ -13187,12 +13284,25 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::io::Read;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::AsRawFd;
+
             let ovr = dir.join("scene.tif.ovr");
-            fs::write(&ovr, b"ovr").unwrap();
-            let vf = open_file_readonly_nofollow_capped(&tif, None).unwrap();
-            assert!(
-                verified_canonical_path_for_external_ovr(&tif, &vf).is_some(),
-                "regular non-symlink .ovr sidecar must allow verified canonical path"
+            fs::write(&ovr, b"original-ovr-bytes").unwrap();
+            let (mut vf, ovr_opt) = open_raster_and_optional_ovr_unix(&tif).unwrap();
+            let mut ovr_file = ovr_opt.expect("regular non-symlink .ovr sidecar must be opened");
+            let orig_raster_ino = vf.metadata().unwrap().ino();
+            let orig_ovr_ino = ovr_file.metadata().unwrap().ino();
+
+            // Direct preview path must remain strictly bound to /dev/fd/<fd>, never a pathname.
+            assert_eq!(
+                unix_fd_dataset_path(&vf).unwrap().to_str().unwrap(),
+                format!("/dev/fd/{}", vf.as_raw_fd())
+            );
+            assert_eq!(
+                unix_fd_dataset_path(&ovr_file).unwrap().to_str().unwrap(),
+                format!("/dev/fd/{}", ovr_file.as_raw_fd())
             );
 
             // Symlinked .prj must be rejected by read_verified_prj_sidecar.
@@ -13205,16 +13315,64 @@ mod tests {
                 "symlinked .prj sidecar must be refused"
             );
 
-            // Symlinked .ovr must cause verified_canonical_path_for_external_ovr to fall back to /dev/fd.
-            let real_ovr = dir.join("real.ovr");
-            fs::write(&real_ovr, b"ovr").unwrap();
+            // Replacing both raster and .ovr pathnames with symlinks after open must leave
+            // both already-verified handles reading strictly from their original inodes.
+            let swapped_raster = dir.join("swapped.tif");
+            let swapped_ovr = dir.join("swapped.ovr");
+            fs::write(&swapped_raster, b"attacker-raster").unwrap();
+            fs::write(&swapped_ovr, b"attacker-ovr").unwrap();
+            fs::remove_file(&tif).unwrap();
             fs::remove_file(&ovr).unwrap();
-            std::os::unix::fs::symlink(&real_ovr, &ovr).unwrap();
+            std::os::unix::fs::symlink(&swapped_raster, &tif).unwrap();
+            std::os::unix::fs::symlink(&swapped_ovr, &ovr).unwrap();
+
+            assert_eq!(vf.metadata().unwrap().ino(), orig_raster_ino);
+            assert_eq!(ovr_file.metadata().unwrap().ino(), orig_ovr_ino);
+            let mut raster_bytes = Vec::new();
+            let mut ovr_bytes = Vec::new();
+            vf.read_to_end(&mut raster_bytes).unwrap();
+            ovr_file.read_to_end(&mut ovr_bytes).unwrap();
+            assert_eq!(raster_bytes, b"placeholder");
+            assert_eq!(ovr_bytes, b"original-ovr-bytes");
+
+            // Symlinked raster or .ovr must be rejected on fresh open.
+            assert!(open_raster_and_optional_ovr_unix(&tif).is_none());
+            fs::remove_file(&tif).unwrap();
+            fs::write(&tif, b"fresh-raster").unwrap();
+            let (_vf2, ovr_opt2) = open_raster_and_optional_ovr_unix(&tif).unwrap();
             assert!(
-                verified_canonical_path_for_external_ovr(&tif, &vf).is_none(),
-                "symlinked .ovr sidecar must force /dev/fd fallback"
+                ovr_opt2.is_none(),
+                "symlinked .ovr sidecar must be ignored when opening verified handles"
+            );
+
+            // Empty .ovr sidecar must be ignored on fresh open.
+            fs::remove_file(&ovr).unwrap();
+            fs::write(&ovr, b"").unwrap();
+            let (_vf3, ovr_opt3) = open_raster_and_optional_ovr_unix(&tif).unwrap();
+            assert!(
+                ovr_opt3.is_none(),
+                "empty .ovr sidecar must be ignored when opening verified handles"
             );
         }
+
+        assert!(external_ovr_dimensions_compatible(
+            4096, 2048, 2048, 1024, 512, 256
+        ));
+        assert!(external_ovr_dimensions_compatible(
+            4001, 2001, 2000, 1000, 512, 256
+        ));
+        assert!(!external_ovr_dimensions_compatible(
+            4096, 2048, 4096, 2048, 512, 256
+        ));
+        assert!(!external_ovr_dimensions_compatible(
+            4096, 2048, 256, 128, 512, 256
+        ));
+        assert!(!external_ovr_dimensions_compatible(
+            4096, 2048, 2048, 2048, 512, 256
+        ));
+        assert!(!external_ovr_dimensions_compatible(
+            4096, 2048, 0, 1024, 512, 256
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
