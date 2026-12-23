@@ -220,6 +220,9 @@ test("3. GeoVectorArtifactCard displays unverified badge, QA overlay, pushes vec
     <I18nProvider>
       <GeoVectorArtifactCard
         toolId="geo_vector_vectorize"
+        sessionId="sess-vec"
+        eventSeq={14}
+        runId="run-vec"
         summary={{
           job_id: "gv-e2e-42",
           status: "candidate_unverified",
@@ -254,6 +257,7 @@ test("3. GeoVectorArtifactCard displays unverified badge, QA overlay, pushes vec
   assert.equal(snap.layers[0].id, "geo-vector:gv-e2e-42");
   assert.ok(snap.layers[0].vectorGeoJson !== null && snap.layers[0].vectorGeoJson !== undefined);
   assert.equal(snap.layers[0].previewDataUrl, null);
+  assert.equal(snap.layers[0].createdAtEventSeq, 14);
 
   // Add one raster layer alongside the pure vector layer -> HUD must NOT show swipe toggle (only 1 raster layer)
   pushGeeMapLayer({

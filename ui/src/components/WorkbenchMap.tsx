@@ -2244,6 +2244,7 @@ function WorkbenchMapComponent({
   const legendPopoverRef = useRef<HTMLDivElement | null>(null);
   const topRightDockRef = useRef<HTMLDivElement | null>(null);
   const [horizontalDockBottomPx, setHorizontalDockBottomPx] = useState<number>(0);
+  const [geeBottomDockOffsetPx, setGeeBottomDockOffsetPx] = useState<number>(44);
   const legendButtonRef = useRef<HTMLButtonElement | null>(null);
   const legendTriggerLeftRef = useRef<HTMLSpanElement | null>(null);
   const legendGridContentRef = useRef<HTMLDivElement | null>(null);
@@ -3914,6 +3915,27 @@ function WorkbenchMapComponent({
     setHorizontalDockBottomPx(0);
   }, [hasDeclutterTopRightDock, verticalTopRightControls, legendOpen, containerWidth, topOverlayOffsetClass]);
 
+  useEffect(() => {
+    if (!declutter) {
+      setGeeBottomDockOffsetPx(44);
+      return;
+    }
+    const dockEl = topRightDockRef.current;
+    if (!dockEl) {
+      setGeeBottomDockOffsetPx(44);
+      return;
+    }
+    const updateOffset = () => {
+      const h = Math.ceil(dockEl.getBoundingClientRect().height || dockEl.offsetHeight || 0);
+      setGeeBottomDockOffsetPx(h > 0 ? 44 + h + 8 : 44);
+    };
+    updateOffset();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateOffset);
+    ro.observe(dockEl);
+    return () => ro.disconnect();
+  }, [declutter, topControls, geodataOverlayToggleChip, mapStatus, globeMode, globeBasemapFallback, hasGlobeGeeConflict, hideDefaultLegend, declutterLegendItems.length]);
+
   const isShortHeight = containerHeight > 0 && containerHeight < 340;
   const isNarrowMap = containerWidth > 0 && containerWidth < 420;
   const compactVerticalDockForShortNarrow = Boolean(
@@ -4051,13 +4073,6 @@ function WorkbenchMapComponent({
         images.push({ id: "catalog-preview", bbox: displayPreviewBbox, url: preview.url });
       }
     }
-    if (adminPreviewGeometry) {
-      externalVectors.push({
-        id: "admin-boundary-preview",
-        geojson: adminPreviewGeometry,
-        opacity: 0.9,
-      });
-    }
     const hasControlledPair = Boolean(
       swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id,
     );
@@ -4182,6 +4197,26 @@ function WorkbenchMapComponent({
         lineWidth: 1.5,
         dashArray: [5, 5],
       });
+    }
+    if (adminPreviewGeometry && typeof adminPreviewGeometry === "object") {
+      const raw = adminPreviewGeometry as Record<string, unknown>;
+      const features: Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: any }> =
+        raw.type === "FeatureCollection" && Array.isArray(raw.features)
+          ? (raw.features as Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: any }>)
+          : raw.type === "Feature" && raw.geometry && typeof raw.geometry === "object"
+            ? [{ type: "Feature", properties: { kind: "admin-boundary-preview" }, geometry: raw.geometry }]
+            : [{ type: "Feature", properties: { kind: "admin-boundary-preview" }, geometry: raw }];
+      if (features.length > 0) {
+        extraVectorLayers.push({
+          id: "admin-boundary-preview",
+          geojson: { type: "FeatureCollection", features },
+          strokeColor: "#0891b2",
+          fillColor: "#0891b2",
+          fillOpacity: 0.06,
+          lineWidth: 2,
+          dashArray: [6, 4],
+        });
+      }
     }
     for (const extra of extraFootprintLayers) {
       if (!extra.visible || !gisEffectiveVisible(`agent:${extra.id}`)) continue;
@@ -4562,6 +4597,7 @@ function WorkbenchMapComponent({
         onSwipePositionChange={onSwipePositionChange}
         onClearSwipe={onClearSwipe}
         onSetLayerAsAoi={handleSetLayerAsAoi}
+        bottomOffsetPx={geeBottomDockOffsetPx}
       />
       )}
 

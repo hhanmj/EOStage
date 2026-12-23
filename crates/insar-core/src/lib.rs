@@ -45,7 +45,11 @@ pub use coordinate::{
     MIN_COORDINATE_PRECISION_M,
 };
 pub use dataset_presentation::{project_dataset_presentation, DatasetPresentation};
-pub use error::{sanitize_external_error_message, validate_debug_context, SENSITIVE_CONTEXT_KEYS};
+pub use error::{
+    sanitize_external_error_message, validate_debug_context, CredentialPresenceReport,
+    CredentialSource, DiagnosticContractError, ErrorDiagnosticContext, ServiceHealth,
+    UpstreamOutageReport, MAX_BANNER_SUMMARY_CHARS, SENSITIVE_CONTEXT_KEYS,
+};
 pub use frozen_task_graph::{
     validate_frozen_task_snapshot_v3, validate_frozen_task_snapshot_v3_graph,
     FrozenTaskSnapshotV3CompanionCoverageSubject, FrozenTaskSnapshotV3GraphError,
