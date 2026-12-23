@@ -154,6 +154,8 @@ export type DesktopAgentBridge = {
   send(sessionId: string, text: string, context?: AgentSendContext | null): Promise<string>;
   streamPoll(sessionId: string, cursor: number): Promise<AgentStreamPage>;
   readSessionAttachment?(sessionId: string, attachmentId: string): Promise<AgentSessionAttachmentData>;
+  /** Reads a sanitized session-scoped cloud analysis artifact payload for workspace map hydration. */
+  readSessionArtifact?(sessionId: string, artifactId: string): Promise<Record<string, unknown>>;
   planApprove(planId: string, snapshot: unknown, outputDir?: string | null): Promise<void>;
   planReject(planId: string): Promise<void>;
   questionAnswer?(

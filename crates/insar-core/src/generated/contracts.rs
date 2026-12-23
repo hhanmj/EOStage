@@ -7724,12 +7724,16 @@ pub enum AgentWorkspaceSyncAction {
     AoiChanged,
     #[serde(rename = "search_updated")]
     SearchUpdated,
+    #[serde(rename = "artifact_registered")]
+    ArtifactRegistered,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentWorkspaceSyncPayload {
     pub run_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub action: AgentWorkspaceSyncAction,
     #[serde(default)]
     pub scene_id: Option<String>,
@@ -7753,6 +7757,14 @@ pub struct AgentWorkspaceSyncPayload {
     pub loaded_count: Option<u64>,
     #[serde(default)]
     pub total_count: Option<u64>,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub artifact_kind: Option<String>,
+    #[serde(default)]
+    pub auto_focus: Option<bool>,
+    #[serde(default)]
+    pub default_panel_tab: Option<String>,
 }
 
 impl AgentWorkspaceSyncPayload {

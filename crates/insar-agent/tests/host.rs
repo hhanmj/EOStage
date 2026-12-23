@@ -720,3 +720,121 @@ fn search_start_plan_schema_documents_sentinel1_land_polarizations_in_plain_text
     assert!(description.contains("单极化"), "{description}");
     assert!(!description.contains('"'), "{description}");
 }
+
+struct EnrichedReadinessService;
+impl UnifiedApplication for EnrichedReadinessService {
+    fn application_service_readiness(&self) -> Result<Value, ErrorClass> {
+        Ok(json!({
+            "contract": "application_service_readonly_v1",
+            "status": "store_ready",
+            "store_schema_version": 6,
+            "credential_presence": [
+                {
+                    "provider_id": "asf_earthdata",
+                    "auth_mode": "bearer_token",
+                    "configured": true,
+                    "source": "keyring",
+                    "missing_fields": []
+                }
+            ],
+            "upstream_status": [
+                {
+                    "provider_id": "asf_earthdata",
+                    "status": "degraded",
+                    "banner_summary": "Scheduled maintenance",
+                    "status_page_url": "https://search.asf.alaska.edu/",
+                    "checked_at_utc": "2026-12-22T00:00:00Z"
+                }
+            ]
+        }))
+    }
+    fn application_provider_capabilities(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_working_aoi(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_workbench_page(&self, _: u64, _: u64) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_download_task_page(&self, _: &str, _: u64, _: u64) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_download_task_event_page(&self, _: &str, _: u64) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_credential_categories(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_list_sources(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_search_start(
+        &self,
+        _: &str,
+        _: &Value,
+        _: &str,
+        _: &Value,
+        _: &Value,
+        _: &str,
+    ) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_search_progress(&self, _: &str) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_batch_page(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+        _: u32,
+        _: Option<&[String]>,
+    ) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_create_task(
+        &self,
+        _: &str,
+        _: u64,
+        _: &[String],
+        _: &Value,
+    ) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_task_action(
+        &self,
+        _: &str,
+        _: u64,
+        _: &str,
+        _: &str,
+    ) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_update_download_task(&self, _: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_task_overview(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_account_session_statuses(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_task_event_state(&self, _: &str, _: &str) -> Result<Option<Value>, ErrorClass> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn service_readiness_keeps_the_closed_agent_category_projection() {
+    let mut port = HostPort::new(EnrichedReadinessService);
+    let observed = port
+        .read("application_service_readiness", &json!({}))
+        .unwrap();
+    // The application readiness payload carries sanitized credential presence
+    // and upstream status, but the agent-facing `AgentReadinessOutput` contract
+    // is closed to `category`, so those diagnostics never enter an agent trace.
+    assert_eq!(observed.summary, json!({"category": "ready"}));
+    assert!(observed.summary.get("credential_presence").is_none());
+    assert!(observed.summary.get("upstream_status").is_none());
+}

@@ -1027,7 +1027,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "按照 Olofsson (2014) 分层误差矩阵计算各土地覆盖类型的无偏真实面积与 95% 置信区间"
     ],
     "fileCount": 16,
-    "totalBytes": 61681,
+    "totalBytes": 61765,
     "files": [
       {
         "path": "SKILL.md",
@@ -1066,7 +1066,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "references/gee-workflow-review-and-routing.md",
-        "sizeBytes": 4978,
+        "sizeBytes": 5062,
         "kind": "reference"
       },
       {

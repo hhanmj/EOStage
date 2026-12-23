@@ -1432,6 +1432,14 @@ export function peekAgentSessionWorkspaceState(
   return memoryWorkspaceBySession.get(sessionId.trim()) ?? null;
 }
 
+/** Drops cached per-session workspace state after that session was deleted. */
+export function dropAgentSessionWorkspaceCache(sessionId: string | null | undefined): void {
+  const sid = sessionId?.trim();
+  if (!sid) return;
+  memoryWorkspaceBySession.delete(sid);
+  clearGenerationBySession.delete(sid);
+}
+
 /** Clears test/fixture cache (primarily for unit tests). */
 export function clearAgentSessionWorkspaceCache(): void {
   memoryWorkspaceBySession.clear();
