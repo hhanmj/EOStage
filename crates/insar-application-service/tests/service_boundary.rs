@@ -183,7 +183,7 @@ fn readiness_exposes_cached_presence_and_upstream_status_without_reprobing() {
 
     insar_provider::diagnostics::global_upstream_status_cache().insert(
         insar_core::UpstreamOutageReport {
-            provider_id: "asf".to_owned(),
+            provider_id: "asf_earthdata".to_owned(),
             status: insar_core::ServiceHealth::Outage,
             banner_summary: Some("Scheduled maintenance".to_owned()),
             status_page_url: "https://search.asf.alaska.edu/".to_owned(),
@@ -193,7 +193,10 @@ fn readiness_exposes_cached_presence_and_upstream_status_without_reprobing() {
     );
     let restored = service.core_restore(false).expect("core restore");
     let serialized = serde_json::to_value(&restored.readiness).expect("readiness serializes");
-    assert_eq!(serialized["upstream_status"][0]["provider_id"], "asf");
+    assert_eq!(
+        serialized["upstream_status"][0]["provider_id"],
+        "asf_earthdata"
+    );
     assert_eq!(
         serialized["upstream_status"][0]["banner_summary"],
         "Scheduled maintenance"
@@ -201,6 +204,12 @@ fn readiness_exposes_cached_presence_and_upstream_status_without_reprobing() {
     assert_eq!(
         serialized["credential_presence"][0]["provider_id"],
         "asf_earthdata"
+    );
+    // The same canonical provider id joins readiness credential presence and
+    // upstream outage entries.
+    assert_eq!(
+        serialized["upstream_status"][0]["provider_id"],
+        serialized["credential_presence"][0]["provider_id"]
     );
     insar_provider::diagnostics::global_upstream_status_cache().clear();
     cleanup(&path);

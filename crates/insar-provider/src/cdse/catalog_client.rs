@@ -51,7 +51,7 @@ impl CdseODataCatalogClient {
                 RouteUse::Production,
             )?
             .with_upstream_status_probe(
-                crate::diagnostics::UpstreamStatusProbe::for_provider("cdse"),
+                crate::diagnostics::UpstreamStatusProbe::for_provider("cdse", network_policy),
             ),
         })
     }

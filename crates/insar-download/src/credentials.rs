@@ -2336,6 +2336,9 @@ pub fn scrub_local_vault_services(
     if is_isolated_empty_keychain_mode() {
         return Err(DesktopCredentialError::StoreUnavailable);
     }
+    // Scrubbing the local vault can remove any provider's stored fields, so the
+    // cached presence snapshot must be re-probed on the next readiness poll.
+    invalidate_credential_presence_cache();
     #[cfg(target_os = "macos")]
     {
         platform_keyring::scrub_vault_file_services(vault_path, &should_remove)
@@ -5083,6 +5086,66 @@ mod credential_presence_tests {
             }
         }
         panic!("no stable credential revision window to observe the cached snapshot");
+    }
+
+    #[test]
+    fn field_editor_and_vault_scrub_invalidate_the_credential_presence_cache() {
+        let _guard = PRESENCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Clear any leftover GACOS email, then warm the presence cache.
+        let _ = clear_desktop_gacos_email();
+        invalidate_credential_presence_cache();
+        let warm = probe_all_credential_presence();
+        assert!(
+            !warm
+                .iter()
+                .find(|report| report.provider_id == "gacos")
+                .expect("gacos report")
+                .configured,
+            "GACOS email was cleared before warming"
+        );
+
+        // The Settings field editor path must invalidate immediately.
+        update_desktop_credential_field(
+            DesktopCredentialField::GacosEmail,
+            "field-editor-presence@example.test".to_owned(),
+        )
+        .expect("field edit stores the email");
+        let after_edit = probe_all_credential_presence();
+        let gacos = after_edit
+            .iter()
+            .find(|report| report.provider_id == "gacos")
+            .expect("gacos report");
+        assert!(gacos.configured, "field edit must be visible immediately");
+        assert_eq!(gacos.source, insar_core::CredentialSource::Keyring);
+
+        // Clearing through the field editor invalidates again.
+        update_desktop_credential_field(DesktopCredentialField::GacosEmail, String::new())
+            .expect("field edit clears the email");
+        let after_clear = probe_all_credential_presence();
+        assert!(
+            !after_clear
+                .iter()
+                .find(|report| report.provider_id == "gacos")
+                .expect("gacos report")
+                .configured,
+            "cleared field must be visible immediately"
+        );
+
+        // scrub_local_vault_services always invalidates the cached snapshot.
+        let revision = credential_presence_cache_revision();
+        let vault = std::env::temp_dir().join(format!(
+            "eostage-presence-vault-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&vault, b"{}").expect("write temp vault placeholder");
+        let _ = scrub_local_vault_services(&vault, |_| false);
+        let _ = std::fs::remove_file(&vault);
+        assert!(
+            credential_presence_cache_revision() > revision,
+            "vault scrub must invalidate the credential presence cache"
+        );
     }
 
     #[test]

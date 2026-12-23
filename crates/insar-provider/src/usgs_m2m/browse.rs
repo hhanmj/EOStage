@@ -210,7 +210,10 @@ impl UsgsM2mBrowseClient {
         Ok(Self {
             client,
             network_policy,
-            upstream_status: crate::diagnostics::UpstreamStatusProbe::for_provider("usgs_m2m"),
+            upstream_status: crate::diagnostics::UpstreamStatusProbe::for_provider(
+                "usgs_m2m",
+                network_policy,
+            ),
             #[cfg(test)]
             fixture_origin: None,
         })
@@ -225,11 +228,6 @@ impl UsgsM2mBrowseClient {
     ) -> Self {
         self.upstream_status = probe;
         self
-    }
-
-    fn record_upstream_failure(&self, failure: crate::diagnostics::UpstreamFailureKind) {
-        let scrubber = crate::diagnostics::SecretScrubber::new();
-        let _ = self.upstream_status.record(failure, &scrubber);
     }
 
     pub const fn network_policy(&self) -> ProviderNetworkPolicy {
@@ -247,7 +245,9 @@ impl UsgsM2mBrowseClient {
         }
         let response = self.client.get(endpoint.clone()).send().map_err(|error| {
             // Shared USGS M2M browse transport classification point.
-            self.record_upstream_failure(crate::diagnostics::classify_transport_failure(&error));
+            let _ = self
+                .upstream_status
+                .record_with_secrets(crate::diagnostics::classify_transport_failure(&error), &[]);
             browse_error(if error.is_timeout() {
                 UsgsM2mErrorCode::Timeout
             } else {
@@ -266,9 +266,10 @@ impl UsgsM2mBrowseClient {
         if !response.status().is_success() {
             let status_code = response.status().as_u16();
             if (500..=599).contains(&status_code) {
-                self.record_upstream_failure(crate::diagnostics::classify_status_failure(
-                    status_code,
-                ));
+                let _ = self.upstream_status.record_with_secrets(
+                    crate::diagnostics::classify_status_failure(status_code),
+                    &[],
+                );
             }
             return Err(browse_error(UsgsM2mErrorCode::RemoteError).with_http_status(status_code));
         }
@@ -282,7 +283,13 @@ impl UsgsM2mBrowseClient {
         if declared_length.is_some_and(|length| length > LANDSAT_BROWSE_MAX_BYTES) {
             return Err(browse_error(UsgsM2mErrorCode::ResponseTooLarge));
         }
-        let bytes = read_bounded_body(response, cancelled)?;
+        let bytes = read_bounded_body(response, cancelled).inspect_err(|error| {
+            let failure = match error.code() {
+                UsgsM2mErrorCode::Timeout => crate::diagnostics::UpstreamFailureKind::Timeout,
+                _ => crate::diagnostics::UpstreamFailureKind::TransportFailure,
+            };
+            let _ = self.upstream_status.record_with_secrets(failure, &[]);
+        })?;
         if bytes.is_empty() {
             return Err(
                 browse_error(UsgsM2mErrorCode::ResponseInvalid).with_detail("browse_body_empty")
@@ -446,9 +453,15 @@ fn read_bounded_body(
         if cancelled() {
             return Err(browse_error(UsgsM2mErrorCode::Cancelled));
         }
-        let count = response
-            .read(&mut chunk)
-            .map_err(|_| browse_error(UsgsM2mErrorCode::ResponseInvalid))?;
+        let count = response.read(&mut chunk).map_err(|error| {
+            // Body-read timeouts and disconnects are upstream transport
+            // failures, not image-format validation errors.
+            browse_error(if crate::diagnostics::io_error_is_timeout(&error) {
+                UsgsM2mErrorCode::Timeout
+            } else {
+                UsgsM2mErrorCode::TransportFailed
+            })
+        })?;
         if count == 0 {
             return Ok(bytes);
         }
@@ -516,6 +529,44 @@ mod tests {
             .retarget_for_loopback_fixture(origin)
             .expect("literal loopback origin");
         client
+    }
+
+    #[test]
+    fn browse_body_read_failure_records_the_upstream_probe() {
+        let _guard = crate::diagnostics::test_support::lock_upstream_status_cache_for_test();
+        let probe = crate::diagnostics::test_support::LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"major","description":"USGS browse outage"}}"#,
+        );
+        let adapter = crate::diagnostics::UpstreamAdapterConfig {
+            provider_id: "usgs_m2m".to_owned(),
+            probe_url: probe.url("/api/api/json/stable/"),
+            status_page_url: "https://earthexplorer.usgs.gov/".to_owned(),
+            timeout: Duration::from_secs(5),
+            accepted_status: vec![200],
+            network_policy: ProviderNetworkPolicy::direct(),
+        };
+        // The server announces a JPEG body but closes after the prefix, so the
+        // body read fails as an upstream transport failure.
+        let response = b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n\xFF\xD8\xFF".to_vec();
+        let (origin, _captured, handle) = serve_once(response);
+        let client = fixture_client(&origin).with_upstream_status_probe(
+            crate::diagnostics::UpstreamStatusProbe::with_adapter(adapter),
+        );
+        let error = client
+            .fetch(LOCATOR, &|| false)
+            .expect_err("truncated browse body fails");
+        handle.join().expect("server thread");
+        assert_eq!(error.code(), UsgsM2mErrorCode::TransportFailed);
+        assert_eq!(
+            probe.hits(),
+            1,
+            "browse body read failure must record the probe"
+        );
+        let cached = crate::diagnostics::cached_upstream_outage_reports();
+        assert!(cached.iter().any(|report| report.provider_id == "usgs_m2m"
+            && report.status == crate::diagnostics::ServiceHealth::Outage));
     }
 
     #[test]

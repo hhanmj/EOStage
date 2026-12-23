@@ -236,7 +236,10 @@ impl ReqwestUsgsM2mEndpoint {
             network_policy: std::sync::RwLock::new(network_policy),
             origin_policy: OriginPolicy::Production,
             timeout,
-            upstream_status: crate::diagnostics::UpstreamStatusProbe::for_provider("usgs_m2m"),
+            upstream_status: crate::diagnostics::UpstreamStatusProbe::for_provider(
+                "usgs_m2m",
+                network_policy,
+            ),
         })
     }
 
@@ -249,20 +252,6 @@ impl ReqwestUsgsM2mEndpoint {
     ) -> Self {
         self.upstream_status = probe;
         self
-    }
-
-    /// Shared USGS M2M failure classification point: a qualifying transport or
-    /// 5xx failure records the on-failure upstream status probe (300s TTL).
-    fn record_upstream_failure(
-        &self,
-        failure: crate::diagnostics::UpstreamFailureKind,
-        api_key: Option<&UsgsM2mApiKey>,
-    ) {
-        let mut scrubber = crate::diagnostics::SecretScrubber::new();
-        if let Some(api_key) = api_key {
-            scrubber.add_secret(api_key.expose());
-        }
-        let _ = self.upstream_status.record(failure, &scrubber);
     }
 
     #[cfg(test)]
@@ -317,6 +306,7 @@ impl ReqwestUsgsM2mEndpoint {
         endpoint: UsgsM2mEndpoint,
         payload: &T,
         api_key: Option<&UsgsM2mApiKey>,
+        secrets: &[&str],
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<SensitiveJson, UsgsM2mError> {
         if cancelled() {
@@ -351,10 +341,8 @@ impl ReqwestUsgsM2mEndpoint {
         let response = request.send().map_err(|error| {
             // Shared USGS M2M transport classification point for on-failure
             // upstream status probing.
-            self.record_upstream_failure(
-                crate::diagnostics::classify_transport_failure(&error),
-                api_key,
-            );
+            let failure = crate::diagnostics::classify_transport_failure(&error);
+            self.record_probe_failure(failure, api_key, secrets);
             let (message, redacted) = sanitize_external_error_message(&error.to_string());
             UsgsM2mError::new(
                 if error.is_timeout() {
@@ -366,7 +354,30 @@ impl ReqwestUsgsM2mEndpoint {
             )
             .with_transport_error(message, redacted)
         })?;
-        self.parse_response(endpoint, response, cancelled)
+        let outcome = self.parse_response(endpoint, response, cancelled);
+        if let Err(error) = &outcome {
+            // Covers HTTP 5xx envelopes, body-read timeouts and body-read
+            // disconnects in one shared classification point.
+            if let Some(failure) = classify_usgs_m2m_failure(error) {
+                self.record_probe_failure(failure, api_key, secrets);
+            }
+        }
+        outcome
+    }
+
+    fn record_probe_failure(
+        &self,
+        failure: crate::diagnostics::UpstreamFailureKind,
+        api_key: Option<&UsgsM2mApiKey>,
+        secrets: &[&str],
+    ) {
+        let mut all_secrets: Vec<&str> = secrets.to_vec();
+        if let Some(api_key) = api_key {
+            all_secrets.push(api_key.expose());
+        }
+        let _ = self
+            .upstream_status
+            .record_with_secrets(failure, &all_secrets);
     }
 
     fn parse_response(
@@ -387,13 +398,6 @@ impl ReqwestUsgsM2mEndpoint {
 
         let limit = endpoint.response_limit();
         if status != StatusCode::OK {
-            if (500..=599).contains(&status.as_u16()) {
-                // Shared USGS M2M HTTP 5xx classification point for probing.
-                self.record_upstream_failure(
-                    crate::diagnostics::classify_status_failure(status.as_u16()),
-                    None,
-                );
-            }
             let fallback = status_error(endpoint, status, retry_after);
             if !has_json_content_type(&response)
                 || response
@@ -474,7 +478,13 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
             username: material.username(),
             token: material.application_token(),
         };
-        let mut data = self.post_json(UsgsM2mEndpoint::LoginToken, &payload, None, cancelled)?;
+        let mut data = self.post_json(
+            UsgsM2mEndpoint::LoginToken,
+            &payload,
+            None,
+            &[material.username(), material.application_token()],
+            cancelled,
+        )?;
         match data.take() {
             Value::String(api_key) => UsgsM2mApiKey::from_wire(api_key),
             mut invalid => {
@@ -496,6 +506,7 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
             UsgsM2mEndpoint::Logout,
             &Option::<()>::None,
             Some(api_key),
+            &[],
             cancelled,
         )?;
         match data.take() {
@@ -519,6 +530,7 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
             UsgsM2mEndpoint::Permissions,
             &Option::<()>::None,
             Some(api_key),
+            &[],
             cancelled,
         )
     }
@@ -540,6 +552,7 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
                 dataset_name: "Landsat 8-9",
             },
             Some(api_key),
+            &[],
             cancelled,
         )
     }
@@ -560,6 +573,7 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
             UsgsM2mEndpoint::DatasetFilters,
             &DatasetFiltersPayload { dataset_name },
             Some(api_key),
+            &[],
             cancelled,
         )
     }
@@ -574,6 +588,7 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
             UsgsM2mEndpoint::SceneSearch,
             payload,
             Some(api_key),
+            &[],
             cancelled,
         )
     }
@@ -588,6 +603,7 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
             UsgsM2mEndpoint::DownloadOptions,
             payload,
             Some(api_key),
+            &[],
             cancelled,
         )
     }
@@ -602,6 +618,7 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
             UsgsM2mEndpoint::DownloadRequest,
             payload,
             Some(api_key),
+            &[],
             cancelled,
         )
     }
@@ -616,6 +633,7 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
             UsgsM2mEndpoint::DownloadRetrieve,
             payload,
             Some(api_key),
+            &[],
             cancelled,
         )
     }
@@ -713,6 +731,24 @@ fn retry_after_seconds(response: &Response) -> Option<u64> {
     .flatten()
 }
 
+/// Classifies a USGS M2M error into the shared on-failure probe gate.
+fn classify_usgs_m2m_failure(
+    error: &UsgsM2mError,
+) -> Option<crate::diagnostics::UpstreamFailureKind> {
+    use crate::diagnostics::UpstreamFailureKind;
+    match error.code() {
+        UsgsM2mErrorCode::Timeout => Some(UpstreamFailureKind::Timeout),
+        UsgsM2mErrorCode::TransportFailed => Some(UpstreamFailureKind::TransportFailure),
+        UsgsM2mErrorCode::RemoteError => {
+            let status = error.http_status()?;
+            (500..=599)
+                .contains(&status)
+                .then_some(UpstreamFailureKind::Http5xx(status))
+        }
+        _ => None,
+    }
+}
+
 fn status_error(
     endpoint: UsgsM2mEndpoint,
     status: StatusCode,
@@ -789,8 +825,12 @@ fn read_bounded_body(
         }
         let read = response.read(&mut chunk).map_err(|error| {
             let (message, redacted) = sanitize_external_error_message(&error.to_string());
-            UsgsM2mError::new(UsgsM2mErrorCode::TransportFailed, endpoint)
-                .with_transport_error(message, redacted)
+            let code = if crate::diagnostics::io_error_is_timeout(&error) {
+                UsgsM2mErrorCode::Timeout
+            } else {
+                UsgsM2mErrorCode::TransportFailed
+            };
+            UsgsM2mError::new(code, endpoint).with_transport_error(message, redacted)
         })?;
         if read == 0 {
             break;
@@ -1817,6 +1857,8 @@ mod upstream_status_tests {
             probe_url: probe.url("/api/api/json/stable/"),
             status_page_url: "https://earthexplorer.usgs.gov/".to_owned(),
             timeout: Duration::from_secs(5),
+            accepted_status: vec![200],
+            network_policy: insar_core::ProviderNetworkPolicy::direct(),
         }
     }
 
@@ -1992,5 +2034,71 @@ mod upstream_status_tests {
             .expect("usgs_m2m outage report cached");
         assert_eq!(report.status, ServiceHealth::Degraded);
         assert_eq!(report.banner_summary.as_deref(), Some("slow M2M"));
+    }
+    /// Raw loopback server that announces a JSON body, writes a partial body
+    /// and then either closes (disconnect) or stalls (body-read timeout).
+    fn spawn_partial_body_server(stall: Option<Duration>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0_u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{\"partial\":",
+            );
+            let _ = stream.flush();
+            if let Some(stall) = stall {
+                std::thread::sleep(stall);
+            }
+        });
+        (format!("http://{addr}/api/api/json/stable/"), handle)
+    }
+
+    #[test]
+    fn body_read_disconnect_and_timeout_record_the_probe() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"major","description":"M2M outage"}}"#,
+        );
+        let seat = UpstreamStatusProbe::with_adapter(adapter(&probe));
+
+        // Disconnect during the response body read.
+        let (origin, handle) = spawn_partial_body_server(None);
+        let endpoint = ReqwestUsgsM2mEndpoint::new_for_loopback(
+            Url::parse(&origin).expect("origin"),
+            Duration::from_secs(2),
+        )
+        .expect("loopback endpoint")
+        .with_upstream_status_probe(seat.clone());
+        let error = endpoint
+            .login_token(&login_material(), &|| false)
+            .expect_err("truncated body fails");
+        handle.join().expect("server thread");
+        assert_eq!(error.code(), UsgsM2mErrorCode::TransportFailed);
+        assert_eq!(probe.hits(), 1, "body disconnect must record the probe");
+        let cached = cached_upstream_outage_reports();
+        assert!(cached.iter().any(
+            |report| report.provider_id == "usgs_m2m" && report.status == ServiceHealth::Outage
+        ));
+
+        // Body-read timeout: the server stalls after the status line/headers.
+        crate::diagnostics::global_upstream_status_cache().clear();
+        let (origin, handle) = spawn_partial_body_server(Some(Duration::from_millis(600)));
+        let endpoint = ReqwestUsgsM2mEndpoint::new_for_loopback(
+            Url::parse(&origin).expect("origin"),
+            Duration::from_millis(120),
+        )
+        .expect("loopback endpoint")
+        .with_upstream_status_probe(seat);
+        let error = endpoint
+            .login_token(&login_material(), &|| false)
+            .expect_err("body timeout fails");
+        handle.join().expect("server thread");
+        assert_eq!(error.code(), UsgsM2mErrorCode::Timeout);
+        assert_eq!(probe.hits(), 2, "body timeout must record the probe");
     }
 }

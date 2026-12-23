@@ -181,11 +181,6 @@ impl StacTransport {
         self
     }
 
-    fn record_upstream_failure(&self, failure: crate::diagnostics::UpstreamFailureKind) {
-        let scrubber = crate::diagnostics::SecretScrubber::new();
-        let _ = self.upstream_status.record(failure, &scrubber);
-    }
-
     pub(crate) fn new_with_network_policy(
         route: StacRouteProfile,
         binding: StacCollectionBinding,
@@ -219,7 +214,12 @@ impl StacTransport {
             .map_err(|_| network_error("client_construction"))?;
         let upstream_status =
             crate::diagnostics::canonical_upstream_provider_id(&route.provider_id)
-                .map(crate::diagnostics::UpstreamStatusProbe::for_provider)
+                .map(|provider_id| {
+                    crate::diagnostics::UpstreamStatusProbe::for_provider(
+                        provider_id,
+                        network_policy,
+                    )
+                })
                 .unwrap_or_else(crate::diagnostics::UpstreamStatusProbe::disabled);
         Ok(Self {
             client,
@@ -790,7 +790,11 @@ impl StacTransport {
         let mut response = sent.map_err(|err| {
             // Shared STAC (Planetary Computer / Earth Search) transport
             // classification point for on-failure upstream status probing.
-            self.record_upstream_failure(crate::diagnostics::classify_transport_failure(&err));
+            // Catalog search requests are keyless; no request credential exists
+            // to register on the scrubber.
+            let _ = self
+                .upstream_status
+                .record_with_secrets(crate::diagnostics::classify_transport_failure(&err), &[]);
             if err.is_timeout() {
                 timeout_error("request_deadline")
             } else {
@@ -801,7 +805,9 @@ impl StacTransport {
         if status != 200 {
             if (500..=599).contains(&status) {
                 // Shared STAC HTTP 5xx classification point for probing.
-                self.record_upstream_failure(crate::diagnostics::classify_status_failure(status));
+                let _ = self
+                    .upstream_status
+                    .record_with_secrets(crate::diagnostics::classify_status_failure(status), &[]);
             }
             return Err(status_error(status));
         }
@@ -850,7 +856,9 @@ impl StacTransport {
                 if err.kind() == std::io::ErrorKind::TimedOut
                     || request_started.elapsed() >= timeout
                 {
-                    self.record_upstream_failure(crate::diagnostics::UpstreamFailureKind::Timeout);
+                    let _ = self
+                        .upstream_status
+                        .record_with_secrets(crate::diagnostics::UpstreamFailureKind::Timeout, &[]);
                     timeout_error("body_deadline")
                 } else {
                     network_error("body_read")

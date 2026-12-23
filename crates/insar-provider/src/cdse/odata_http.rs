@@ -204,11 +204,6 @@ impl ODataHttpEngine {
         self
     }
 
-    fn record_upstream_failure(&self, failure: crate::diagnostics::UpstreamFailureKind) {
-        let scrubber = crate::diagnostics::SecretScrubber::new();
-        let _ = self.upstream_status.record(failure, &scrubber);
-    }
-
     pub(crate) const fn network_policy(&self) -> ProviderNetworkPolicy {
         self.network_policy
     }
@@ -1374,7 +1369,13 @@ impl ODataHttpEngine {
         type SkipPageFuture<'a> = std::pin::Pin<
             Box<dyn std::future::Future<Output = ProviderResult<(ODataPage, usize)>> + 'a>,
         >;
-        self.runtime.block_on(async {
+        // Records the first qualifying wave failure. The blocking on-failure
+        // probe must run after `block_on` returns: building or dropping a
+        // `reqwest::blocking::Client` runtime inside an active Tokio context
+        // panics ("Cannot drop a runtime in a context where blocking is not
+        // allowed") and would stall the sibling futures in this wave.
+        let failure = std::cell::Cell::new(None);
+        let result = self.runtime.block_on(async {
             let mut futures: Vec<SkipPageFuture<'_>> = skips
                 .iter()
                 .map(|(skip, include_count)| {
@@ -1385,6 +1386,7 @@ impl ODataHttpEngine {
                         cancelled,
                         timeout,
                         max_response_bytes,
+                        &failure,
                     )) as _
                 })
                 .collect();
@@ -1418,9 +1420,16 @@ impl ODataHttpEngine {
                 }
             })
             .await
-        })
+        });
+        if let Some(kind) = failure.take() {
+            // CDSE OData catalogue search is keyless; the scrubber still
+            // redacts headers, userinfo and signed/secret query parameters.
+            let _ = self.upstream_status.record_with_secrets(kind, &[]);
+        }
+        result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_skip_page_async(
         &self,
         request: &ODataRequest,
@@ -1429,6 +1438,7 @@ impl ODataHttpEngine {
         cancelled: &dyn Fn() -> bool,
         timeout: Duration,
         max_response_bytes: u64,
+        failure: &std::cell::Cell<Option<crate::diagnostics::UpstreamFailureKind>>,
     ) -> ProviderResult<(ODataPage, usize)> {
         if cancelled() {
             return Err(odata_error(
@@ -1438,10 +1448,25 @@ impl ODataHttpEngine {
             ));
         }
         let url = request.url_for_skip(&self.endpoint, skip, include_count)?;
-        let response = self
+        let response = match self
             .fetch_response_async(url, cancelled, timeout, max_response_bytes)
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let kind = classify_odata_transport_failure(&error);
+                if kind.should_probe_upstream_status() {
+                    failure.set(Some(kind));
+                }
+                return Err(error);
+            }
+        };
         if !(200..=299).contains(&response.status_code) {
+            if (500..=599).contains(&response.status_code) {
+                failure.set(Some(crate::diagnostics::classify_status_failure(
+                    response.status_code,
+                )));
+            }
             return Err(
                 self.status_error_contract(response.status_code, response.retry_after_seconds)
             );
@@ -1558,7 +1583,9 @@ impl ODataHttpEngine {
             // Shared CDSE transport classification point for on-failure
             // upstream status probing. The probe runs here, outside the async
             // runtime context, because it uses the blocking HTTP client.
-            self.record_upstream_failure(classify_odata_transport_failure(error));
+            let _ = self
+                .upstream_status
+                .record_with_secrets(classify_odata_transport_failure(error), &[]);
         }
         result
     }
@@ -1666,14 +1693,18 @@ impl ODataHttpEngine {
     }
 
     fn status_error(&self, status_code: u16, retry_after: Option<u64>) -> ProviderResult<RawPage> {
+        if (500..=599).contains(&status_code) {
+            // Shared CDSE HTTP 5xx classification point for on-failure probing
+            // on the synchronous single-page path.
+            let _ = self.upstream_status.record_with_secrets(
+                crate::diagnostics::classify_status_failure(status_code),
+                &[],
+            );
+        }
         Err(self.status_error_contract(status_code, retry_after))
     }
 
     fn status_error_contract(&self, status_code: u16, retry_after: Option<u64>) -> ContractError {
-        if (500..=599).contains(&status_code) {
-            // Shared CDSE HTTP 5xx classification point for on-failure probing.
-            self.record_upstream_failure(crate::diagnostics::classify_status_failure(status_code));
-        }
         let code = match status_code {
             300..=399 => "CDSE_ODATA_HTTP_REDIRECT",
             401 => "CDSE_ODATA_HTTP_UNAUTHORIZED",
@@ -2307,6 +2338,8 @@ mod upstream_status_tests {
             probe_url: probe.url("/odata/v1/"),
             status_page_url: "https://dataspace.copernicus.eu/".to_owned(),
             timeout: Duration::from_secs(5),
+            accepted_status: vec![200],
+            network_policy: insar_core::ProviderNetworkPolicy::direct(),
         }
     }
 
@@ -2458,5 +2491,151 @@ mod upstream_status_tests {
             .expect("cdse outage report cached");
         assert_eq!(report.status, ServiceHealth::Degraded);
         assert_eq!(report.banner_summary.as_deref(), Some("slow OData"));
+    }
+    fn production_query(result_limit: u64, multipolygon: bool) -> CatalogSearchQuery {
+        let aoi = if multipolygon {
+            json!({
+                "type": "MultiPolygon",
+                "coordinates": [
+                    [[[110.0, 30.0], [111.0, 30.0], [111.0, 31.0], [110.0, 31.0], [110.0, 30.0]]],
+                    [[[112.0, 31.0], [113.0, 31.0], [113.0, 32.0], [112.0, 32.0], [112.0, 31.0]]]
+                ]
+            })
+        } else {
+            json!({
+                "type": "Polygon",
+                "coordinates": [[[110.0, 30.0], [111.0, 30.0], [111.0, 31.0], [110.0, 30.0]]]
+            })
+        };
+        serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-2",
+            "aoi_geojson": aoi,
+            "cursor": null,
+            "result_limit": result_limit,
+            "filters": {
+                "product_type": "S2MSI2A",
+                "datetime": {
+                    "start": "2026-01-01T00:00:00Z",
+                    "end": "2026-01-02T00:00:00Z"
+                }
+            }
+        }))
+        .expect("valid production OData query")
+    }
+
+    fn production_engine(
+        primary: &LoopbackHttpServer,
+        probe: &UpstreamStatusProbe,
+        timeout: Duration,
+    ) -> ODataHttpEngine {
+        let endpoint =
+            Url::parse(&format!("{}/odata/v1/", primary.origin())).expect("loopback endpoint");
+        ODataHttpEngine::new_for_route(
+            endpoint,
+            timeout,
+            ProviderNetworkPolicy::direct(),
+            RouteUse::Production,
+        )
+        .expect("production engine")
+        .with_upstream_status_probe(probe.clone())
+    }
+
+    #[test]
+    fn production_concurrent_wave_503_probes_once_outside_the_runtime_without_panicking() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"major","description":"OData outage"}}"#,
+        );
+        let primary = LoopbackHttpServer::spawn(503, "application/json", r#"{"error":"busy"}"#);
+        let engine = production_engine(
+            &primary,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_secs(5),
+        );
+
+        // Result limit above one page forces the concurrent skip-wave path
+        // (fetch_concurrent_skip_wave -> block_on -> fetch_skip_page_async).
+        let error = engine
+            .search_all(&production_query(250, false), &|| false)
+            .expect_err("5xx wave fails closed without panicking");
+        assert_eq!(error.code, "CDSE_ODATA_HTTP_SERVER");
+        assert_eq!(probe.hits(), 1, "one probe per wave, outside block_on");
+
+        let second = engine
+            .search_all(&production_query(250, false), &|| false)
+            .expect_err("still failing");
+        assert_eq!(second.code, "CDSE_ODATA_HTTP_SERVER");
+        assert_eq!(probe.hits(), 1, "second wave reuses the 300s TTL cache");
+
+        let cached = cached_upstream_outage_reports();
+        let report = cached
+            .iter()
+            .find(|report| report.provider_id == "cdse")
+            .expect("cdse outage report cached");
+        assert_eq!(report.status, ServiceHealth::Outage);
+        assert_eq!(report.banner_summary.as_deref(), Some("OData outage"));
+    }
+
+    #[test]
+    fn production_concurrent_wave_timeout_records_the_timeout_failure_without_panicking() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"minor","description":"slow OData"}}"#,
+        );
+        let primary = LoopbackHttpServer::spawn_delayed(
+            Duration::from_millis(600),
+            200,
+            "application/json",
+            r#"{"@odata.count":0,"value":[]}"#,
+        );
+        let engine = production_engine(
+            &primary,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_millis(120),
+        );
+
+        let error = engine
+            .search_all(&production_query(250, false), &|| false)
+            .expect_err("timeout wave fails closed without panicking");
+        assert_eq!(error.code, "CDSE_ODATA_TIMEOUT");
+        assert_eq!(probe.hits(), 1, "timeout must be recorded for the wave");
+
+        let cached = cached_upstream_outage_reports();
+        let report = cached
+            .iter()
+            .find(|report| report.provider_id == "cdse")
+            .expect("cdse report cached");
+        assert_eq!(report.status, ServiceHealth::Degraded);
+        assert_eq!(report.banner_summary.as_deref(), Some("slow OData"));
+    }
+
+    #[test]
+    fn production_spatial_concurrent_wave_503_probes_once_without_panicking() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"major","description":"Spatial OData outage"}}"#,
+        );
+        let primary = LoopbackHttpServer::spawn(503, "application/json", r#"{"error":"busy"}"#);
+        let engine = production_engine(
+            &primary,
+            &UpstreamStatusProbe::with_adapter(adapter(&probe)),
+            Duration::from_secs(5),
+        );
+
+        // A MultiPolygon AOI takes the spatial planner, which also drives
+        // fetch_concurrent_skip_wave from inside its block_on wave.
+        let error = engine
+            .search_all(&production_query(250, true), &|| false)
+            .expect_err("spatial 5xx wave fails closed without panicking");
+        assert_eq!(error.code, "CDSE_ODATA_HTTP_SERVER");
+        assert_eq!(probe.hits(), 1);
     }
 }

@@ -2201,8 +2201,13 @@ pub struct ServiceReadiness {
     pub status: ServiceStatus,
     #[serde(default)]
     pub store_schema_version: Option<i64>,
+    /// Presence-only credential snapshot, keyed by the same canonical provider
+    /// ids as `upstream_status` (Earthdata/ASF is `asf_earthdata`) so the two
+    /// lists join.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_presence: Option<Vec<insar_core::CredentialPresenceReport>>,
+    /// Confirmed degraded/outage upstream reports only. `Operational` and
+    /// `Unknown` probe outcomes stay diagnostic-only and never appear here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_status: Option<Vec<insar_core::UpstreamOutageReport>>,
 }

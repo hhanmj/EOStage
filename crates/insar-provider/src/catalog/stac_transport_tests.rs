@@ -1393,6 +1393,8 @@ mod upstream_status_tests {
             probe_url: probe.url("/stac/v1/"),
             status_page_url: "https://planetarycomputer.microsoft.com/".to_owned(),
             timeout: Duration::from_secs(5),
+            accepted_status: vec![200],
+            network_policy: insar_core::ProviderNetworkPolicy::direct(),
         }
     }
 

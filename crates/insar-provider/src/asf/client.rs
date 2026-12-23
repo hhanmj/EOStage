@@ -439,7 +439,10 @@ impl AsfHttpClient {
             upstream_status: if test_endpoint {
                 crate::diagnostics::UpstreamStatusProbe::disabled()
             } else {
-                crate::diagnostics::UpstreamStatusProbe::for_provider("asf")
+                crate::diagnostics::UpstreamStatusProbe::for_provider(
+                    "asf",
+                    insar_core::ProviderNetworkPolicy::from(proxy_policy),
+                )
             },
             #[cfg(feature = "s1-live-acceptance")]
             live_trace,
@@ -457,28 +460,21 @@ impl AsfHttpClient {
         self
     }
 
-    fn upstream_scrubber(&self) -> crate::diagnostics::SecretScrubber {
-        let mut scrubber = crate::diagnostics::SecretScrubber::new();
-        if let Some(token) = self
-            .legacy_cmr_token
-            .as_ref()
-            .and_then(|provider| provider())
-        {
-            scrubber.add_secret(token);
-        }
-        scrubber
-    }
-
     /// Shared ASF failure classification point: a qualifying transport or 5xx
     /// failure records the on-failure upstream status probe (300s TTL cache).
-    fn record_upstream_failure(&self, failure: crate::diagnostics::UpstreamFailureKind) {
-        let scrubber = self.upstream_scrubber();
-        let _ = self.upstream_status.record(failure, &scrubber);
+    /// The legacy CMR bearer token, when present, is registered on the scrubber.
+    fn record_failure(&self, failure: crate::diagnostics::UpstreamFailureKind) {
+        let token = self
+            .legacy_cmr_token
+            .as_ref()
+            .and_then(|provider| provider());
+        let secrets: Vec<&str> = token.iter().map(String::as_str).collect();
+        let _ = self.upstream_status.record_with_secrets(failure, &secrets);
     }
 
     fn transport_error(&self, error: reqwest::Error) -> ContractError {
         let failure = crate::diagnostics::classify_transport_failure(&error);
-        self.record_upstream_failure(failure);
+        self.record_failure(failure);
         sanitized_transport_error(error)
     }
 
@@ -1518,8 +1514,7 @@ fn read_bounded_response(
         let status_code = status.as_u16();
         if (500..=599).contains(&status_code) {
             // Shared ASF HTTP 5xx classification point for on-failure probing.
-            upstream
-                .record_upstream_failure(crate::diagnostics::classify_status_failure(status_code));
+            upstream.record_failure(crate::diagnostics::classify_status_failure(status_code));
         }
         let retry_after_seconds = parse_retry_after_seconds(&response);
         let mut diagnostic = read_redacted_error_body(&mut response, cancelled)?;
@@ -1563,17 +1558,24 @@ fn read_bounded_response(
             return Err(cancelled_error());
         }
         let count = response.read(&mut buffer).map_err(|error| {
-            let category = if error.kind() == std::io::ErrorKind::TimedOut {
-                "timeout"
+            // reqwest wraps body-read timeouts in an `io::Error` whose inner
+            // error is a timeout `reqwest::Error`; disconnects are transport
+            // failures. Both qualify for the on-failure probe.
+            let timeout = crate::diagnostics::io_error_is_timeout(&error);
+            let (category, code, failure) = if timeout {
+                (
+                    "timeout",
+                    "ASF_TIMEOUT",
+                    crate::diagnostics::UpstreamFailureKind::Timeout,
+                )
             } else {
-                "response_read"
+                (
+                    "response_read",
+                    "ASF_TRANSPORT_FAILED",
+                    crate::diagnostics::UpstreamFailureKind::TransportFailure,
+                )
             };
-            let code = if category == "timeout" {
-                upstream.record_upstream_failure(crate::diagnostics::UpstreamFailureKind::Timeout);
-                "ASF_TIMEOUT"
-            } else {
-                "ASF_TRANSPORT_FAILED"
-            };
+            upstream.record_failure(failure);
             http_error(code, "元数据服务响应读取失败", category, None)
         })?;
         if count == 0 {
@@ -2512,10 +2514,12 @@ mod upstream_status_tests {
 
     fn adapter(probe: &LoopbackHttpServer) -> UpstreamAdapterConfig {
         UpstreamAdapterConfig {
-            provider_id: "asf".to_owned(),
+            provider_id: "asf_earthdata".to_owned(),
             probe_url: probe.url("/status"),
             status_page_url: "https://search.asf.alaska.edu/".to_owned(),
             timeout: Duration::from_secs(5),
+            accepted_status: vec![200],
+            network_policy: insar_core::ProviderNetworkPolicy::direct(),
         }
     }
 
@@ -2608,7 +2612,7 @@ mod upstream_status_tests {
         let cached = cached_upstream_outage_reports();
         let report = cached
             .iter()
-            .find(|report| report.provider_id == "asf")
+            .find(|report| report.provider_id == "asf_earthdata")
             .expect("asf outage report cached");
         assert_eq!(report.status, ServiceHealth::Outage);
         // The keyless probe request carries no credential material.
@@ -2689,11 +2693,66 @@ mod upstream_status_tests {
         let cached = cached_upstream_outage_reports();
         let report = cached
             .iter()
-            .find(|report| report.provider_id == "asf")
+            .find(|report| report.provider_id == "asf_earthdata")
             .expect("asf outage report cached");
         assert_eq!(report.status, ServiceHealth::Degraded);
         assert_eq!(report.banner_summary.as_deref(), Some("slow upstream"));
         // No secret was registered for this keyless search path.
         assert!(SecretScrubber::new().scrub("plain text") == "plain text");
+    }
+    #[test]
+    fn body_read_timeout_and_disconnect_record_the_asf_probe() {
+        let _guard = lock_upstream_status_cache_for_test();
+        let probe = LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"major","description":"ASF outage"}}"#,
+        );
+        let seat = UpstreamStatusProbe::with_adapter(adapter(&probe));
+
+        // Server announces a JSON body, writes a prefix and stalls: the body
+        // read hits the request timeout rather than a clean EOF.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let worker = std::thread::spawn(move || {
+            use std::io::Write;
+            // ASF retries the metadata request; every attempt sees the same
+            // stalled body so the final error stays ASF_TIMEOUT.
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                std::thread::spawn(move || {
+                    let mut buf = [0_u8; 2048];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"features\":[",
+                    );
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(600));
+                });
+            }
+        });
+        let origin = format!("http://{addr}");
+        let endpoints = RemoteEndpoints::loopback_for_tests(&origin, &origin).expect("endpoints");
+        let limits = HttpLimits {
+            connect_timeout: Duration::from_millis(200),
+            request_timeout: Duration::from_millis(120),
+            ..HttpLimits::default()
+        };
+        let client = AsfHttpClient::with_test_endpoints(endpoints, limits)
+            .expect("client")
+            .with_upstream_status_probe(seat);
+        let error = client
+            .asf_geojson(&BTreeMap::new(), &|| false)
+            .expect_err("stalled body fails closed");
+        worker.join().expect("server thread");
+        assert_eq!(error.code, "ASF_TIMEOUT");
+        assert_eq!(probe.hits(), 1, "body timeout must record the ASF probe");
+        let cached = cached_upstream_outage_reports();
+        assert!(cached
+            .iter()
+            .any(|report| report.provider_id == "asf_earthdata"
+                && report.status == ServiceHealth::Outage));
     }
 }
