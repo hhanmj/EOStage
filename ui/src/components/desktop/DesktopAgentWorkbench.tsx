@@ -200,6 +200,7 @@ import {
   bboxesMatchClosely,
   buildBboxPolygonGeometry,
   isRealNonRectangularPolygon,
+  isValidFiniteBbox,
 } from "./agent/boundaryLocate";
 import { notifyEOStageAccountChanged } from "@/shell/api/eostageAccount";
 import { invalidateSubscriptionQuotaCache } from "@/shell/components/settings/ModelChannelsSettingsTab";
@@ -1358,12 +1359,7 @@ export function DesktopAgentWorkbench({
   const [localFocusBoundsRequest, setLocalFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const focusNonceRef = useRef(0);
   const triggerFocusBounds = useCallback((bbox: Bbox | null | undefined) => {
-    if (
-      !bbox ||
-      ![bbox.west, bbox.south, bbox.east, bbox.north].every(Number.isFinite) ||
-      bbox.west >= bbox.east ||
-      bbox.south >= bbox.north
-    ) {
+    if (!isValidFiniteBbox(bbox)) {
       return;
     }
     focusNonceRef.current += 1;
@@ -1737,6 +1733,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   useEffect(() => {
     if (!layersClearNonce) return;
+    boundaryPreviewSeqRef.current += 1;
+    setAdminBoundaryPreview(null);
     setHydratedBatchScenes([]);
     setHydratedBatchTotalCount(null);
     setLocalHydratedBatches([]);
@@ -1893,6 +1891,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
     key: string;
   } | null>(null);
   const boundaryPreviewSeqRef = useRef(0);
+  const workingGeometryRef = useRef(workingGeometry);
+  workingGeometryRef.current = workingGeometry;
+  const workbenchAoiRef = useRef(workbenchAoi);
+  workbenchAoiRef.current = workbenchAoi;
 
   useEffect(() => {
     boundaryPreviewSeqRef.current += 1;
@@ -2079,18 +2081,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
         round.preview_bbox.length === 4
       ) {
         const [west, south, east, north] = round.preview_bbox.map(Number);
-        if ([west, south, east, north].every(Number.isFinite) && west < east && south < north) {
+        const previewBbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
+        if (isValidFiniteBbox(previewBbox)) {
           openSplitPanel("map");
-          const previewBbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
           // 若当前工作区已绑定同区域的真实多边形 AOI，直接聚焦真实黄色 AOI 并清除任何过期预览，
           // 绝不叠加粗糙矩形框或重复边界图层。
           if (
-            isRealNonRectangularPolygon(workingGeometry) &&
-            bboxesMatchClosely(previewBbox, workbenchAoi)
+            isRealNonRectangularPolygon(workingGeometryRef.current) &&
+            bboxesMatchClosely(previewBbox, workbenchAoiRef.current)
           ) {
             boundaryPreviewSeqRef.current += 1;
             setAdminBoundaryPreview(null);
-            triggerFocusBounds(workbenchAoi);
+            triggerFocusBounds(workbenchAoiRef.current);
             return;
           }
           triggerFocusBounds(previewBbox);
@@ -2124,7 +2126,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 typeof resolvedGeom === "object"
               ) {
                 const rb = resolved.bbox;
-                const resolvedBbox: Bbox =
+                const candidateResolvedBbox: Bbox | null =
                   rb && [rb.west, rb.south, rb.east, rb.north].every(Number.isFinite)
                     ? {
                         west: rb.west,
@@ -2133,7 +2135,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         north: rb.north,
                         crs: rb.crs ?? "EPSG:4326",
                       }
-                    : previewBbox;
+                    : null;
+                const resolvedBbox: Bbox = isValidFiniteBbox(candidateResolvedBbox)
+                  ? candidateResolvedBbox
+                  : previewBbox;
+                // 异步返回后再次核对最新真实 AOI，防止粗检索框与精确包络容差未命中入口短路时叠加重复边界层
+                if (
+                  isRealNonRectangularPolygon(workingGeometryRef.current) &&
+                  bboxesMatchClosely(resolvedBbox, workbenchAoiRef.current)
+                ) {
+                  setAdminBoundaryPreview(null);
+                  triggerFocusBounds(workbenchAoiRef.current);
+                  return;
+                }
                 setAdminBoundaryPreview({
                   geometry: resolvedGeom as Record<string, unknown>,
                   bbox: resolvedBbox,
@@ -2147,7 +2161,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
             }
           }
           if (reqSeq === boundaryPreviewSeqRef.current) {
-            if (!bboxesMatchClosely(previewBbox, workbenchAoi)) {
+            if (
+              !(
+                isRealNonRectangularPolygon(workingGeometryRef.current) &&
+                bboxesMatchClosely(previewBbox, workbenchAoiRef.current)
+              ) &&
+              !bboxesMatchClosely(previewBbox, workbenchAoiRef.current)
+            ) {
               setAdminBoundaryPreview({
                 geometry: buildBboxPolygonGeometry(previewBbox),
                 bbox: previewBbox,
@@ -4056,6 +4076,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     >();
     const suppressedConclusionIndices = new Set<number>();
+    const keepInlineThinkingIndices = new Set<number>();
     const suppressedDuplicateTerminalIndices = new Set<number>();
     const finalReplyIdxByItemIdx = new Map<number, number>();
     const renderItemIndices: number[] = [];
@@ -4069,6 +4090,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         turnHasProcessBlockByItemIdx,
         byRunId,
         suppressedConclusionIndices,
+        keepInlineThinkingIndices,
         suppressedDuplicateTerminalIndices,
         finalReplyIdxByItemIdx,
         renderItemIndices: classifiedItems.map((_, idx) => idx),
@@ -4107,8 +4129,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
             (r.status === "failed" || r.status === "cancelled")
         );
 
+      const questionIndices: number[] = [];
+      for (let i = range.start; i <= range.end; i++) {
+        if (classifiedItems[i].kind === "question_card") {
+          questionIndices.push(i);
+        }
+      }
+      const hasQuestionInTurn = questionIndices.length > 0;
+      const lastQuestionIdx = hasQuestionInTurn ? questionIndices[questionIndices.length - 1] : -1;
+
       // 完成态按事件顺序选择最后一条终态：混合 message/conclusion 终态可能分别到达。
       // 同文终态保留结论表示以保留 claims 与引用核验元数据；运行中只把已到达的 conclusion 视作终态。
+      // 若本轮存在 question_card，任何 idx <= lastQuestionIdx 的提问前口播/结论均不得被选为整轮 finalReplyIdx。
       const terminalReplyIndices: number[] = [];
       let activeConclusionIdx = -1;
       for (let i = range.start; i <= range.end; i++) {
@@ -4121,14 +4153,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
           if (it.kind === "conclusion") activeConclusionIdx = i;
         }
       }
+      const postQuestionTerminalIndices =
+        lastQuestionIdx >= 0
+          ? terminalReplyIndices.filter((i) => i > lastQuestionIdx)
+          : terminalReplyIndices;
+      const activePostQuestionConclusionIdx =
+        lastQuestionIdx >= 0
+          ? activeConclusionIdx > lastQuestionIdx
+            ? activeConclusionIdx
+            : -1
+          : activeConclusionIdx;
       let finalReplyIdx = isTurnActive
-        ? activeConclusionIdx
-        : (terminalReplyIndices.at(-1) ?? -1);
+        ? activePostQuestionConclusionIdx
+        : (postQuestionTerminalIndices.at(-1) ?? -1);
       if (!isTurnActive && finalReplyIdx >= 0) {
         const selectedFinalText = terminalReplyText(classifiedItems[finalReplyIdx]);
         if (selectedFinalText !== null) {
-          for (let i = terminalReplyIndices.length - 1; i >= 0; i--) {
-            const candidateIdx = terminalReplyIndices[i];
+          for (let i = postQuestionTerminalIndices.length - 1; i >= 0; i--) {
+            const candidateIdx = postQuestionTerminalIndices[i];
             const candidate = classifiedItems[candidateIdx];
             if (
               candidate.kind === "conclusion" &&
@@ -4141,7 +4183,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         }
       }
-      // 异常/取消回合保护：若候选终稿是在工具调用或后续思考之前发出的中间口播 message，
+      // 异常/取消回合保护：若候选终稿是在工具调用、后续思考或提问卡之前发出的中间口播 message，
       // 严禁将其误判为最终回答脱离工作过程树，必须一并收纳进 <TurnWorkProcessTree>。
       if (
         !isTurnActive &&
@@ -4155,7 +4197,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
           if (
             afterIt.kind === "thinking" ||
             afterIt.kind === "tool_group" ||
-            afterIt.kind === "plan_card"
+            afterIt.kind === "plan_card" ||
+            afterIt.kind === "question_card"
           ) {
             hasSubsequentProcessAfterCandidate = true;
             break;
@@ -4428,50 +4471,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
 
-      let leadingInlineThinking: { text: string; durationMs: number | null } | null = null;
-      let trailingInlineThinking: { text: string; durationMs: number | null } | null = null;
-      if (finalReplyIdx >= 0) {
-        const finalIt = classifiedItems[finalReplyIdx];
-        if (finalIt.kind === "conclusion") {
-          suppressedConclusionIndices.add(finalReplyIdx);
-        }
-        if (finalIt.kind === "conclusion" || finalIt.kind === "message") {
-          const rawFinalThinking =
-            typeof finalIt.thinking_text === "string" ? finalIt.thinking_text.trim() : "";
-          const isDuplicateStandalone =
-            rawFinalThinking.length > 0 &&
-            Boolean(
-              standaloneThinkingTextsByRunId
-                .get(finalIt.run_id)
-                ?.has(normalizeInlineReasoning(rawFinalThinking))
-            );
-          if (rawFinalThinking.length > 0 && !isDuplicateStandalone) {
-            const node = {
-              text: finalIt.thinking_text as string,
-              durationMs: typeof finalIt.thinking_ms === "number" ? finalIt.thinking_ms : null,
-            };
-            if (!hasStandaloneThinking && intermediateAssistantReplyIndices.length === 0) {
-              leadingInlineThinking = node;
-            } else {
-              trailingInlineThinking = node;
-            }
-          }
-        }
-      }
-
-      for (let i = range.start; i <= range.end; i++) {
-        turnHasProcessBlockByItemIdx.add(i);
-      }
-
       const hasSubsequentUserInput = range.end < classifiedItems.length - 1;
-      const questionIndices: number[] = [];
-      for (let i = range.start; i <= range.end; i++) {
-        if (classifiedItems[i].kind === "question_card") {
-          questionIndices.push(i);
-        }
-      }
-      const hasQuestionInTurn = questionIndices.length > 0;
-      const lastQuestionIdx = hasQuestionInTurn ? questionIndices[questionIndices.length - 1] : -1;
 
       // 按 question_card 边界切分工作过程时间线，保证用户回答后的所有思考、工具步骤与回复
       // 严格按时间顺序渲染在已回答提问卡的下方，绝不折叠回提问卡上方。
@@ -4498,6 +4498,57 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
       const lastSeg = segments[segments.length - 1] ?? [];
       const lastSegAfterAllQuestions = !hasQuestionInTurn || (lastSeg.length > 0 && lastSeg[0] > lastQuestionIdx);
+
+      let leadingInlineThinking: { text: string; durationMs: number | null } | null = null;
+      let trailingInlineThinking: { text: string; durationMs: number | null } | null = null;
+      let finalReplyKeepsOwnThinking = false;
+      if (finalReplyIdx >= 0) {
+        const finalIt = classifiedItems[finalReplyIdx];
+        const rawFinalThinking =
+          (finalIt.kind === "conclusion" || finalIt.kind === "message") &&
+          typeof finalIt.thinking_text === "string"
+            ? finalIt.thinking_text.trim()
+            : "";
+        const isDuplicateStandalone =
+          (finalIt.kind === "conclusion" || finalIt.kind === "message") &&
+          rawFinalThinking.length > 0 &&
+          Boolean(
+            standaloneThinkingTextsByRunId
+              .get(finalIt.run_id)
+              ?.has(normalizeInlineReasoning(rawFinalThinking))
+          );
+        if (!lastSegAfterAllQuestions && rawFinalThinking.length > 0 && !isDuplicateStandalone) {
+          // 提问卡下方没有新的 TurnWorkProcessTree 分段承载该终稿内联思考时，
+          // 保留终稿自身的 <AgentThinkingCard>（不压制、不塞回提问卡上方）。
+          finalReplyKeepsOwnThinking = true;
+          keepInlineThinkingIndices.add(finalReplyIdx);
+        } else {
+          if (finalIt.kind === "conclusion") {
+            suppressedConclusionIndices.add(finalReplyIdx);
+          }
+          if (
+            (finalIt.kind === "conclusion" || finalIt.kind === "message") &&
+            rawFinalThinking.length > 0 &&
+            !isDuplicateStandalone
+          ) {
+            const node = {
+              text: finalIt.thinking_text as string,
+              durationMs: typeof finalIt.thinking_ms === "number" ? finalIt.thinking_ms : null,
+            };
+            if (!hasStandaloneThinking && intermediateAssistantReplyIndices.length === 0) {
+              leadingInlineThinking = node;
+            } else {
+              trailingInlineThinking = node;
+            }
+          }
+        }
+      }
+
+      for (let i = range.start; i <= range.end; i++) {
+        if (i === finalReplyIdx && finalReplyKeepsOwnThinking) continue;
+        turnHasProcessBlockByItemIdx.add(i);
+      }
+
       const effectiveLeadingInlineThinking = lastSegAfterAllQuestions ? leadingInlineThinking : null;
       const effectiveTrailingInlineThinking = lastSegAfterAllQuestions ? trailingInlineThinking : null;
 
@@ -4658,6 +4709,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       turnHasProcessBlockByItemIdx,
       byRunId,
       suppressedConclusionIndices,
+      keepInlineThinkingIndices,
       suppressedDuplicateTerminalIndices,
       finalReplyIdxByItemIdx,
       renderItemIndices,
@@ -5524,7 +5576,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     ...(ev.payload as Record<string, unknown>),
                     status: "dismissed",
                     answers: [],
-                    answer_summary_zh: t("agent.question.dismissedBadge"),
+                    answer_summary_zh: null,
                   },
                 }
               : ev
@@ -7364,9 +7416,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 onStopRun={() => handleCancelRun()}
                                 fallbackDurationMs={turnDurationMsByRun.get(item.run_id) ?? null}
                                 suppressThinkingHeader={
-                                  runsWithStandaloneThinkingCard.has(item.run_id) ||
-                                  turnProcessMeta.suppressedConclusionIndices.has(idx) ||
-                                  (!foldMeta && turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx))
+                                  turnProcessMeta.keepInlineThinkingIndices.has(idx)
+                                    ? false
+                                    : runsWithStandaloneThinkingCard.has(item.run_id) ||
+                                      turnProcessMeta.suppressedConclusionIndices.has(idx) ||
+                                      (!foldMeta && turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx))
                                 }
                                 embeddedInTurn={Boolean(foldMeta)}
                                 usageTotal={
@@ -7586,7 +7640,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 status={effectiveStatus}
                                 questions={item.questions ?? null}
                                 answers={item.answers ?? null}
-                                answerSummaryZh={item.answer_summary_zh ?? settled?.label ?? null}
+                                answerSummaryZh={
+                                  effectiveStatus === "dismissed"
+                                    ? null
+                                    : (item.answer_summary_zh ?? settled?.label ?? null)
+                                }
                                 selectedValue={settled?.value ?? null}
                                 selectedValues={settled?.values}
                                 dismissed={effectiveStatus === "dismissed"}

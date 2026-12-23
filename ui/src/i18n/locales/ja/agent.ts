@@ -447,6 +447,7 @@ export const agent: Messages["agent"] = {
     otherOption: "その他・自由入力",
     customPlaceholder: "具体的な条件や補足を入力…",
     submitButton: "回答を送信",
+    submitMultiCount: "回答を送信（{count}）",
     submitProgressButton: "回答を送信（{answered}/{total}）",
     skipButton: "スキップ",
     submitting: "送信中…",

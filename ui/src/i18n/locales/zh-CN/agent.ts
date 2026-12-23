@@ -445,6 +445,7 @@ export const agent = {
     otherOption: "其他 / 补充说明",
     customPlaceholder: "输入您的具体条件或补充说明…",
     submitButton: "提交回答",
+    submitMultiCount: "提交回答（{count}）",
     submitProgressButton: "提交回答（{answered}/{total}）",
     skipButton: "暂不补充 / 跳过",
     submitting: "提交中…",

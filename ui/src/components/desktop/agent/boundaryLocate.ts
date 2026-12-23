@@ -1,20 +1,26 @@
 import type { Bbox } from "@/lib/bridge";
 
 /**
- * Checks whether a bbox has finite ordered coordinates.
+ * Checks whether a bbox has finite ordered latitude bounds and valid longitudes,
+ * including antimeridian-crossing bboxes where `west > east`.
  */
 export function isValidFiniteBbox(bbox: Bbox | null | undefined): bbox is Bbox {
-  return Boolean(
-    bbox &&
-      [bbox.west, bbox.south, bbox.east, bbox.north].every(Number.isFinite) &&
-      bbox.west < bbox.east &&
-      bbox.south < bbox.north
-  );
+  if (!bbox) return false;
+  const { west, south, east, north } = bbox;
+  if (![west, south, east, north].every(Number.isFinite)) return false;
+  if (south >= north || south < -90 || north > 90) return false;
+  if (west < -180 || west > 180 || east < -180 || east > 180) return false;
+  return west !== east;
+}
+
+function normalizeLonInterval(bbox: Bbox): { w: number; e: number; span: number } {
+  const span = bbox.east >= bbox.west ? bbox.east - bbox.west : bbox.east + 360 - bbox.west;
+  return { w: bbox.west, e: bbox.west + span, span };
 }
 
 /**
  * Checks whether two bboxes represent essentially the same region
- * (handling minor coordinate rounding differences across providers).
+ * (handling minor coordinate rounding differences and antimeridian crossing).
  */
 export function bboxesMatchClosely(
   a: Bbox | null | undefined,
@@ -22,25 +28,41 @@ export function bboxesMatchClosely(
 ): boolean {
   if (!isValidFiniteBbox(a) || !isValidFiniteBbox(b)) return false;
 
-  const spanLon = Math.max(a.east - a.west, b.east - b.west);
+  const ia = normalizeLonInterval(a);
+  const ibRaw = normalizeLonInterval(b);
+  // Align b's longitudinal interval to the closest world copy relative to a.
+  const candidates = [ibRaw.w, ibRaw.w + 360, ibRaw.w - 360];
+  const centerA = ia.w + ia.span / 2;
+  let bestW = ibRaw.w;
+  let bestDist = Infinity;
+  for (const cw of candidates) {
+    const dist = Math.abs(cw + ibRaw.span / 2 - centerA);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestW = cw;
+    }
+  }
+  const ib = { w: bestW, e: bestW + ibRaw.span, span: ibRaw.span };
+
+  const spanLon = Math.max(ia.span, ib.span);
   const spanLat = Math.max(a.north - a.south, b.north - b.south);
   const tolLon = Math.max(0.02, spanLon * 0.05);
   const tolLat = Math.max(0.02, spanLat * 0.05);
   if (
-    Math.abs(a.west - b.west) <= tolLon &&
-    Math.abs(a.east - b.east) <= tolLon &&
+    Math.abs(ia.w - ib.w) <= tolLon &&
+    Math.abs(ia.e - ib.e) <= tolLon &&
     Math.abs(a.south - b.south) <= tolLat &&
     Math.abs(a.north - b.north) <= tolLat
   ) {
     return true;
   }
 
-  const interW = Math.max(0, Math.min(a.east, b.east) - Math.max(a.west, b.west));
+  const interW = Math.max(0, Math.min(ia.e, ib.e) - Math.max(ia.w, ib.w));
   const interH = Math.max(0, Math.min(a.north, b.north) - Math.max(a.south, b.south));
   const interArea = interW * interH;
   if (interArea <= 0) return false;
-  const areaA = (a.east - a.west) * (a.north - a.south);
-  const areaB = (b.east - b.west) * (b.north - b.south);
+  const areaA = ia.span * (a.north - a.south);
+  const areaB = ib.span * (b.north - b.south);
   const unionArea = areaA + areaB - interArea;
   return unionArea > 0 && interArea / unionArea >= 0.85;
 }
@@ -112,13 +134,14 @@ export function isRealNonRectangularPolygon(raw: unknown): boolean {
 }
 
 export function buildBboxPolygonGeometry(bbox: Bbox): Record<string, unknown> {
+  const eastUnwrapped = bbox.east >= bbox.west ? bbox.east : bbox.east + 360;
   return {
     type: "Polygon",
     coordinates: [
       [
         [bbox.west, bbox.south],
-        [bbox.east, bbox.south],
-        [bbox.east, bbox.north],
+        [eastUnwrapped, bbox.south],
+        [eastUnwrapped, bbox.north],
         [bbox.west, bbox.north],
         [bbox.west, bbox.south],
       ],

@@ -448,6 +448,7 @@ export const agent: Messages["agent"] = {
     otherOption: "Other / custom note",
     customPlaceholder: "Enter custom criteria or details…",
     submitButton: "Submit",
+    submitMultiCount: "Submit ({count})",
     submitProgressButton: "Submit ({answered}/{total})",
     skipButton: "Skip",
     submitting: "Submitting…",

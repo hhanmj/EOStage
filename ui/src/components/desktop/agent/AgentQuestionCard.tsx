@@ -8,7 +8,7 @@
  *   superseded, cancelled, or viewed in history.
  */
 
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { Check, CheckCircle2, CornerDownLeft, HelpCircle, Lock, MessageSquarePlus, MinusCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -103,6 +103,7 @@ export function AgentQuestionCard({
   const [internalMulti, setInternalMulti] = useState<string[]>([]);
   const [draftByQid, setDraftByQid] = useState<Record<string, QuestionDraft>>({});
   const [activeOptionIdx, setActiveOptionIdx] = useState<number>(-1);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const normalizedQuestions: AgentQuestionItem[] = useMemo(() => {
     if (questions && questions.length > 0) {
@@ -307,17 +308,28 @@ export function AgentQuestionCard({
 
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setActiveOptionIdx((prev) => (prev < 0 ? 0 : (prev + 1) % q.options.length));
+      const nextIdx = activeOptionIdx < 0 ? 0 : (activeOptionIdx + 1) % q.options.length;
+      setActiveOptionIdx(nextIdx);
+      optionRefs.current[nextIdx]?.focus();
       return;
     }
     if (e.key === "ArrowUp") {
       e.preventDefault();
-      setActiveOptionIdx((prev) =>
-        prev < 0 ? q.options.length - 1 : (prev - 1 + q.options.length) % q.options.length
-      );
+      const nextIdx =
+        activeOptionIdx < 0
+          ? q.options.length - 1
+          : (activeOptionIdx - 1 + q.options.length) % q.options.length;
+      setActiveOptionIdx(nextIdx);
+      optionRefs.current[nextIdx]?.focus();
       return;
     }
-    if (e.key === "Enter" && e.target === e.currentTarget && activeOptionIdx >= 0) {
+    if (
+      e.key === "Enter" &&
+      !e.repeat &&
+      !e.nativeEvent.isComposing &&
+      e.target === e.currentTarget &&
+      activeOptionIdx >= 0
+    ) {
       e.preventDefault();
       handleOptionClick(q, q.options[activeOptionIdx]);
       return;
@@ -397,6 +409,7 @@ export function AgentQuestionCard({
       <Lock className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
     );
 
+  const isDismissed = Boolean(dismissed || settledStatus === "dismissed");
   const headerTitleText =
     titleZh && titleZh.trim().length > 0 ? titleZh : t("agent.question.badge");
   const normalizedSummary = answerSummaryZh?.trim() ?? "";
@@ -408,7 +421,7 @@ export function AgentQuestionCard({
       data-status={settledStatus ?? (readOnly ? "readonly" : "waiting")}
       data-question-id={questionId ?? undefined}
       data-readonly={isLocked ? "true" : "false"}
-      data-dismissed={dismissed || settledStatus === "dismissed" ? "true" : "false"}
+      data-dismissed={isDismissed ? "true" : "false"}
       tabIndex={isLocked ? undefined : -1}
       onKeyDown={handleCardKeyDown}
       className={cn(
@@ -416,7 +429,7 @@ export function AgentQuestionCard({
         isLocked
           ? "border-sp-line/80 bg-sp-surface/60"
           : isDocked
-            ? "border-sp-line-strong bg-sp-card shadow-overlay"
+            ? "border-sp-text-muted/35 bg-sp-card shadow-overlay"
             : "border-sp-line bg-sp-card shadow-card",
         className
       )}
@@ -452,7 +465,7 @@ export function AgentQuestionCard({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {isLocked && normalizedSummary.length > 0 && (
+          {isLocked && !isDismissed && normalizedSummary.length > 0 && (
             <span
               data-testid="agent-question-answer-summary"
               className="max-w-[320px] truncate rounded-md border border-sp-accent/25 bg-sp-accent/10 px-2 py-0.5 text-xs font-medium text-sp-text select-text"
@@ -579,24 +592,30 @@ export function AgentQuestionCard({
                     return (
                       <button
                         key={`${opt.value}-${idx}`}
+                        ref={(el) => {
+                          if (qIdx === 0) optionRefs.current[idx] = el;
+                        }}
                         type="button"
                         data-testid={testId}
                         data-option-value={opt.value}
                         aria-pressed={isSelected}
                         disabled={interactionDisabled}
+                        onFocus={() => {
+                          if (!isMultiQuestion && qIdx === 0) setActiveOptionIdx(idx);
+                        }}
                         onMouseEnter={() => {
                           if (!isMultiQuestion && qIdx === 0) setActiveOptionIdx(idx);
                         }}
                         onClick={() => handleOptionClick(q, opt)}
                         className={cn(
-                          "group flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors duration-fast ease-sp",
+                          "group flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors duration-fast ease-sp focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent/50",
                           !interactionDisabled && "cursor-pointer",
                           interactionDisabled && "cursor-not-allowed opacity-55",
                           isSelected
                             ? "border-sp-accent bg-sp-accent/10 text-sp-text"
                             : isKeyFocused
-                              ? "border-sp-line-strong bg-sp-hover text-sp-text"
-                              : "border-sp-line bg-sp-surface/40 text-sp-text hover:border-sp-line-strong hover:bg-sp-hover"
+                              ? "border-sp-accent/45 bg-sp-hover text-sp-text"
+                              : "border-sp-line bg-sp-surface/40 text-sp-text hover:border-sp-text-muted/40 hover:bg-sp-hover"
                         )}
                       >
                         <span
@@ -606,7 +625,7 @@ export function AgentQuestionCard({
                             qMulti ? "rounded-[5px]" : "rounded-md",
                             isSelected
                               ? "border-sp-accent bg-sp-accent text-sp-canvas"
-                              : "border-sp-line bg-sp-card text-sp-text-secondary group-hover:border-sp-line-strong group-hover:text-sp-text"
+                              : "border-sp-line bg-sp-card text-sp-text-secondary group-hover:border-sp-text-muted/45 group-hover:text-sp-text"
                           )}
                         >
                           {isSelected ? (
@@ -647,7 +666,7 @@ export function AgentQuestionCard({
                         "flex w-full items-center gap-2.5 rounded-lg border border-dashed px-3 py-2 text-left text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
                         draft.customActive
                           ? "border-sp-accent bg-sp-accent/10 text-sp-accent"
-                          : "border-sp-line-strong bg-transparent text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                          : "border-sp-text-muted/40 bg-transparent text-sp-text-secondary hover:border-sp-accent/45 hover:bg-sp-hover hover:text-sp-text",
                         interactionDisabled && "opacity-55 cursor-not-allowed"
                       )}
                     >
@@ -730,7 +749,7 @@ export function AgentQuestionCard({
                 onClick={handleConfirmLegacyMulti}
                 className="inline-flex items-center gap-1 rounded-lg bg-sp-accent px-3 py-1 text-xs font-semibold text-sp-canvas hover:opacity-95 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed transition-opacity duration-fast"
               >
-                {t("agent.question.submitButton")}（{effectiveMulti.length}）
+                {t("agent.question.submitMultiCount", { count: effectiveMulti.length })}
               </button>
             )}
             {showSubmitAction && (

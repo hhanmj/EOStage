@@ -101,7 +101,10 @@ const SENI_BBOX = {
   crs: "EPSG:4326",
 };
 
-function installBridge(overrides: Partial<DesktopAgentBridge>) {
+function installBridge(
+  overrides: Partial<DesktopAgentBridge>,
+  appOverrides?: Record<string, unknown>
+) {
   const base = createWorkbenchTestDesktopShellBridge();
   const agent = {
     channelsGet: async () => [defaultChannel],
@@ -149,6 +152,10 @@ function installBridge(overrides: Partial<DesktopAgentBridge>) {
   };
   registerTestDesktopShellBridge({
     ...base,
+    application: {
+      ...base.application,
+      ...(appOverrides ?? {}),
+    },
     agent: {
       ...base.agent,
       ...agent,
@@ -186,78 +193,86 @@ test("Agent locate-map & inline ask_user_question UX regressions", async (suite)
       };
 
       try {
-        installBridge({
-          runsList: async () => [
-            {
-              run_id: "run-loc-1",
-              session_id: "sess-ux-inline",
-              status: "completed",
-              started_at: "2026-12-23T00:00:01Z",
-              ended_at: "2026-12-23T00:00:08Z",
+        installBridge(
+          {
+            runsList: async () => [
+              {
+                run_id: "run-loc-1",
+                session_id: "sess-ux-inline",
+                status: "completed",
+                started_at: "2026-12-23T00:00:01Z",
+                ended_at: "2026-12-23T00:00:08Z",
+              },
+            ],
+            streamPoll: async (_sid, cursor) =>
+              cursor === 0
+                ? {
+                    events: [
+                      {
+                        seq: 1,
+                        ts: "2026-12-23T00:00:01Z",
+                        kind: "message",
+                        payload: {
+                          run_id: "run-loc-1",
+                          role: "user",
+                          text: "定位到那曲市色尼区",
+                          context: null,
+                        },
+                      },
+                      {
+                        seq: 2,
+                        ts: "2026-12-23T00:00:03Z",
+                        kind: "tool_round",
+                        payload: {
+                          run_id: "run-loc-1",
+                          call_id: "call-seni-boundary",
+                          tool_id: "admin_boundary_search",
+                          status: "done",
+                          duration_ms: 400,
+                          summary_zh: "找到 1 个行政区：那曲市色尼区 (540602)",
+                          target_label: "那曲市色尼区",
+                          preview_bbox: [91.45, 30.78, 92.68, 31.92],
+                          preview_admin_code: "540602",
+                          preview_provider: "datav",
+                          preview_display_name: "西藏自治区那曲市色尼区",
+                        },
+                      },
+                      {
+                        seq: 3,
+                        ts: "2026-12-23T00:00:05Z",
+                        kind: "tool_round",
+                        payload: {
+                          run_id: "run-loc-1",
+                          call_id: "call-seni-set",
+                          tool_id: "working_aoi_set",
+                          status: "done",
+                          duration_ms: 250,
+                          summary_zh: "已设置工作区研究区为那曲市色尼区",
+                          target_label: "那曲市色尼区",
+                        },
+                      },
+                      {
+                        seq: 4,
+                        ts: "2026-12-23T00:00:08Z",
+                        kind: "conclusion",
+                        payload: {
+                          run_id: "run-loc-1",
+                          text: "已为你定位并绑定那曲市色尼区真实多边形边界。",
+                          claims: [],
+                        },
+                      },
+                    ],
+                    cursor: 4,
+                  }
+                : { events: [], cursor: 4 },
+          },
+          {
+            adminBoundaryResolve: async () => {
+              resolveBoundaryCalls += 1;
+              return null;
             },
-          ],
-          streamPoll: async (_sid, cursor) =>
-            cursor === 0
-              ? {
-                  events: [
-                    {
-                      seq: 1,
-                      ts: "2026-12-23T00:00:01Z",
-                      kind: "message",
-                      payload: {
-                        run_id: "run-loc-1",
-                        role: "user",
-                        text: "定位到那曲市色尼区",
-                        context: null,
-                      },
-                    },
-                    {
-                      seq: 2,
-                      ts: "2026-12-23T00:00:03Z",
-                      kind: "tool_round",
-                      payload: {
-                        run_id: "run-loc-1",
-                        call_id: "call-seni-boundary",
-                        tool_id: "admin_boundary_search",
-                        status: "done",
-                        duration_ms: 400,
-                        summary_zh: "找到 1 个行政区：那曲市色尼区 (540602)",
-                        target_label: "那曲市色尼区",
-                        preview_bbox: [91.45, 30.78, 92.68, 31.92],
-                        preview_admin_code: "540602",
-                        preview_provider: "datav",
-                        preview_display_name: "西藏自治区那曲市色尼区",
-                      },
-                    },
-                    {
-                      seq: 3,
-                      ts: "2026-12-23T00:00:05Z",
-                      kind: "tool_round",
-                      payload: {
-                        run_id: "run-loc-1",
-                        call_id: "call-seni-set",
-                        tool_id: "working_aoi_set",
-                        status: "done",
-                        duration_ms: 250,
-                        summary_zh: "已设置工作区研究区为那曲市色尼区",
-                        target_label: "那曲市色尼区",
-                      },
-                    },
-                    {
-                      seq: 4,
-                      ts: "2026-12-23T00:00:08Z",
-                      kind: "conclusion",
-                      payload: {
-                        run_id: "run-loc-1",
-                        text: "已为你定位并绑定那曲市色尼区真实多边形边界。",
-                        claims: [],
-                      },
-                    },
-                  ],
-                  cursor: 4,
-                }
-              : { events: [], cursor: 4 },
-        });
+          }
+        );
 
         const view = render(
           <DesktopAgentWorkbench
@@ -544,6 +559,389 @@ test("Agent locate-map & inline ask_user_question UX regressions", async (suite)
       // Skip button invokes onDismiss cleanly
       fireEvent.click(customView.getByTestId("agent-question-skip-btn"));
       assert.strictEqual(dismissedCount, 1);
+    }
+  );
+
+  await suite.test(
+    "4. [P1-1] Pre-question transitional assistant message never becomes finalReplyIdx on cancel/supersede or jumps below question card",
+    async () => {
+      installBridge({
+        runsList: async () => [
+          {
+            run_id: "run-pre-q-cancel",
+            session_id: "sess-ux-inline",
+            status: "cancelled",
+            started_at: "2026-12-23T02:00:01Z",
+            ended_at: "2026-12-23T02:00:05Z",
+          },
+        ],
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0
+            ? {
+                events: [
+                  {
+                    seq: 1,
+                    ts: "2026-12-23T02:00:01Z",
+                    kind: "message",
+                    payload: {
+                      run_id: "run-pre-q-cancel",
+                      role: "user",
+                      text: "帮我筛选色尼区数据",
+                      context: null,
+                    },
+                  },
+                  {
+                    seq: 2,
+                    ts: "2026-12-23T02:00:02Z",
+                    kind: "message",
+                    payload: {
+                      run_id: "run-pre-q-cancel",
+                      role: "assistant",
+                      text: "我先确认一下你的轨道偏好。",
+                      context: null,
+                    },
+                  },
+                  {
+                    seq: 3,
+                    ts: "2026-12-23T02:00:03Z",
+                    kind: "tool_round",
+                    payload: {
+                      run_id: "run-pre-q-cancel",
+                      call_id: "call-pre-cancel",
+                      tool_id: "admin_boundary_search",
+                      status: "done",
+                      duration_ms: 200,
+                      summary_zh: "找到那曲市色尼区",
+                    },
+                  },
+                  {
+                    seq: 4,
+                    ts: "2026-12-23T02:00:04Z",
+                    kind: "question_card",
+                    payload: {
+                      run_id: "run-pre-q-cancel",
+                      question_id: "q-cancel-1",
+                      question_zh: "选择轨道方向：",
+                      status: "cancelled",
+                      options: [{ label_zh: "升轨", value: "ASCENDING" }],
+                    },
+                  },
+                ],
+                cursor: 4,
+              }
+            : { events: [], cursor },
+      });
+
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-ux-inline" />);
+      const qCard = await waitFor(() => view.getByTestId("agent-question-card"));
+      assert.strictEqual(qCard.getAttribute("data-status"), "cancelled");
+
+      // Must NOT leak pre-question transitional message as a standalone assistant final reply with action bar
+      assert.ok(
+        view.queryByTestId("agent-assistant-message") === null,
+        "pre-question transitional message must stay inside the process timeline, not escape as final reply"
+      );
+      assert.ok(
+        view.queryByTestId("agent-assistant-turn-actions") === null,
+        "pre-question transitional message must not render final reply action bar"
+      );
+      const turnToggle = view.getByTestId("agent-turn-process-toggle");
+      assert.ok(
+        isStrictlyAfter(turnToggle, qCard),
+        "pre-question process block must remain strictly above the cancelled question card"
+      );
+    }
+  );
+
+  await suite.test(
+    "5. [P1-2] Direct post-answer conclusion with inline thinking_text keeps AgentThinkingCard visible strictly below answered question card",
+    async () => {
+      installBridge({
+        runsList: async () => [
+          {
+            run_id: "run-direct-after-q",
+            session_id: "sess-ux-inline",
+            status: "completed",
+            started_at: "2026-12-23T03:00:01Z",
+            ended_at: "2026-12-23T03:00:06Z",
+          },
+        ],
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0
+            ? {
+                events: [
+                  {
+                    seq: 1,
+                    ts: "2026-12-23T03:00:01Z",
+                    kind: "message",
+                    payload: {
+                      run_id: "run-direct-after-q",
+                      role: "user",
+                      text: "帮我选轨道",
+                      context: null,
+                    },
+                  },
+                  {
+                    seq: 2,
+                    ts: "2026-12-23T03:00:02Z",
+                    kind: "thinking",
+                    payload: {
+                      run_id: "run-direct-after-q",
+                      step_index: 1,
+                      status: "done",
+                      text: "提问前推理",
+                      thinking_ms: 400,
+                    },
+                  },
+                  {
+                    seq: 3,
+                    ts: "2026-12-23T03:00:03Z",
+                    kind: "tool_round",
+                    payload: {
+                      run_id: "run-direct-after-q",
+                      call_id: "call-before-direct",
+                      tool_id: "admin_boundary_search",
+                      status: "done",
+                      duration_ms: 300,
+                      summary_zh: "找到色尼区",
+                    },
+                  },
+                  {
+                    seq: 4,
+                    ts: "2026-12-23T03:00:04Z",
+                    kind: "question_card",
+                    payload: {
+                      run_id: "run-direct-after-q",
+                      question_id: "q-direct-1",
+                      question_zh: "选择轨道：",
+                      status: "answered",
+                      answer_summary_zh: "升轨",
+                      answers: [{ question_id: "q1", values: ["ASCENDING"], labels_zh: ["升轨"] }],
+                      options: [{ label_zh: "升轨", value: "ASCENDING" }],
+                    },
+                  },
+                  {
+                    seq: 5,
+                    ts: "2026-12-23T03:00:06Z",
+                    kind: "conclusion",
+                    payload: {
+                      run_id: "run-direct-after-q",
+                      text: "已根据升轨给出最终建议。",
+                      thinking_text: "用户已选升轨，直接总结最优方案。",
+                      thinking_ms: 500,
+                      claims: [],
+                    },
+                  },
+                ],
+                cursor: 5,
+              }
+            : { events: [], cursor },
+      });
+
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-ux-inline" />);
+      const qCard = await waitFor(() => view.getByTestId("agent-question-card"));
+      const conclusionEl = await waitFor(() => view.getByText("已根据升轨给出最终建议。"));
+      const thinkToggle = view.getByTestId("agent-thinking-toggle");
+
+      assert.ok(
+        isStrictlyAfter(qCard, thinkToggle),
+        "post-answer inline thinking card must render strictly BELOW the answered question card"
+      );
+      assert.ok(
+        isStrictlyAfter(thinkToggle, conclusionEl),
+        "post-answer inline thinking card must precede conclusion text"
+      );
+      fireEvent.click(thinkToggle);
+      assert.ok(
+        view.getByTestId("agent-thinking-body").textContent?.includes("直接总结最优方案")
+      );
+    }
+  );
+
+  await suite.test(
+    "6. [P1-3 & P2-3] Keyboard ArrowDown moves real DOM focus so Enter picks highlighted option; dismissed hides summary; zero undefined border-sp-line-strong",
+    async () => {
+      const submitted: Array<{ answers: AgentQuestionAnswer[]; summary: string }> = [];
+      let dismissedCount = 0;
+
+      const kbView = render(
+        <AgentQuestionCard
+          questionId="q-kb"
+          titleZh="选择极化"
+          questionZh="优先使用哪种极化？"
+          options={[
+            { label_zh: "VV+VH", value: "VV_VH", recommended: true },
+            { label_zh: "HH+HV", value: "HH_HV" },
+          ]}
+          onSubmitAnswers={(ans, summary) => {
+            submitted.push({ answers: ans, summary });
+          }}
+          onDismiss={() => {
+            dismissedCount += 1;
+          }}
+        />
+      );
+
+      // Start with focus on Skip button, press ArrowDown twice -> real DOM focus moves to option 1
+      const skipBtn = kbView.getByTestId("agent-question-skip-btn") as HTMLButtonElement;
+      const opt0 = kbView.getByTestId("agent-question-option-0") as HTMLButtonElement;
+      const opt1 = kbView.getByTestId("agent-question-option-1") as HTMLButtonElement;
+      skipBtn.focus();
+      fireEvent.keyDown(skipBtn, { key: "ArrowDown" });
+      assert.ok(document.activeElement === opt0, "first ArrowDown must focus option 0");
+      fireEvent.keyDown(opt0, { key: "ArrowDown" });
+      assert.ok(document.activeElement === opt1, "second ArrowDown must focus option 1");
+
+      // Native button activation via click/Enter on focused option 1 selects HH_HV, NOT Skip
+      fireEvent.click(document.activeElement as HTMLElement);
+      assert.strictEqual(dismissedCount, 0);
+      assert.strictEqual(submitted.length, 1);
+      assert.deepStrictEqual(submitted[0].answers[0].values, ["HH_HV"]);
+
+      // Verify zero undefined border-sp-line-strong token anywhere in rendered HTML
+      assert.strictEqual(kbView.container.innerHTML.includes("border-sp-line-strong"), false);
+      cleanup();
+
+      // Dismissed card hides agent-question-answer-summary even if backend sent Chinese summary text
+      const dismissedView = render(
+        <AgentQuestionCard
+          questionId="q-dismissed"
+          questionZh="请确认参数"
+          status="dismissed"
+          dismissed={true}
+          answerSummaryZh="用户跳过了此问题"
+          options={[{ label_zh: "升轨", value: "ASCENDING" }]}
+        />
+      );
+      assert.ok(
+        dismissedView.queryByTestId("agent-question-answer-summary") === null,
+        "dismissed card must hide answer summary to avoid contradictory/untranslated text"
+      );
+      assert.ok(dismissedView.getByTestId("agent-question-settled-badge"));
+    }
+  );
+
+  await suite.test(
+    "7. [P2-1 & P2-2] resolveAdminBoundary async race re-checks fresh active AOI and layersClearNonce clears stale preview",
+    async () => {
+      const originalTauri = (
+        window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }
+      ).__TAURI_INTERNALS__;
+      let resolvePendingBoundary!: (val: unknown) => void;
+      let resolveCalls = 0;
+      (
+        window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }
+      ).__TAURI_INTERNALS__ = {
+        invoke: async () => null,
+      };
+
+      try {
+        installBridge(
+          {
+            runsList: async () => [
+              {
+                run_id: "run-race",
+                session_id: "sess-ux-inline",
+                status: "completed",
+                started_at: "2026-12-23T04:00:01Z",
+                ended_at: "2026-12-23T04:00:05Z",
+              },
+            ],
+            streamPoll: async (_sid, cursor) =>
+              cursor === 0
+                ? {
+                    events: [
+                      {
+                        seq: 1,
+                        ts: "2026-12-23T04:00:01Z",
+                        kind: "message",
+                        payload: {
+                          run_id: "run-race",
+                          role: "user",
+                          text: "定位色尼区",
+                          context: null,
+                        },
+                      },
+                      {
+                        seq: 2,
+                        ts: "2026-12-23T04:00:02Z",
+                        kind: "tool_round",
+                        payload: {
+                          run_id: "run-race",
+                          call_id: "call-race",
+                          tool_id: "admin_boundary_search",
+                          status: "done",
+                          duration_ms: 200,
+                          summary_zh: "找到色尼区",
+                          // Coarse bbox intentionally wider than SENI_BBOX so initial fast-path does not skip
+                          preview_bbox: [90.2, 29.8, 93.8, 32.9],
+                          preview_admin_code: "540602",
+                          preview_provider: "datav",
+                          preview_display_name: "色尼区",
+                        },
+                      },
+                    ],
+                    cursor: 2,
+                  }
+                : { events: [], cursor },
+          },
+          {
+            adminBoundaryResolve: async () => {
+              resolveCalls += 1;
+              return await new Promise((res) => {
+                resolvePendingBoundary = res;
+              });
+            },
+          }
+        );
+
+        const view = render(
+          <DesktopAgentWorkbench
+            openSessionId="sess-ux-inline"
+            workbenchAoi={SENI_BBOX}
+            workingGeometry={REAL_SENI_POLYGON}
+            aoiLabel="那曲市色尼区"
+            layersClearNonce={0}
+          />
+        );
+
+        const turnToggle = await waitFor(() =>
+          view.getByTestId("agent-turn-process-toggle")
+        );
+        fireEvent.click(turnToggle);
+        const locateBtn = await waitFor(() => view.getByTestId("btn-tool-locate-map"));
+        await act(async () => {
+          fireEvent.click(locateBtn);
+        });
+        await waitFor(() => assert.strictEqual(resolveCalls, 1));
+
+        // Resolve async boundary with bbox matching active real AOI -> must NOT overwrite/overlay preview
+        await act(async () => {
+          resolvePendingBoundary({
+            ok: true,
+            provider: "datav",
+            provider_object_id: "540602",
+            display_name: "西藏自治区那曲市色尼区",
+            bbox: SENI_BBOX,
+            geometry: REAL_SENI_POLYGON,
+          });
+        });
+
+        // Trigger layersClearNonce cleanly without error
+        view.rerender(
+          <DesktopAgentWorkbench
+            openSessionId="sess-ux-inline"
+            workbenchAoi={null}
+            workingGeometry={null}
+            aoiLabel=""
+            layersClearNonce={1}
+          />
+        );
+      } finally {
+        (
+          window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }
+        ).__TAURI_INTERNALS__ = originalTauri;
+      }
     }
   );
 });

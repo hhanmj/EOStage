@@ -4,6 +4,7 @@ import {
   bboxesMatchClosely,
   buildBboxPolygonGeometry,
   isRealNonRectangularPolygon,
+  isValidFiniteBbox,
 } from "./boundaryLocate.ts";
 
 describe("boundaryLocate helpers", () => {
@@ -68,5 +69,25 @@ describe("boundaryLocate helpers", () => {
     assert.equal(bboxesMatchClosely(seni, hefei), false);
     assert.equal(bboxesMatchClosely(seni, neighbor), false);
     assert.equal(bboxesMatchClosely(seni, null), false);
+  });
+
+  it("supports antimeridian-crossing bboxes (west > east) and rejects invalid bounds", () => {
+    const fiji = { west: 177.2, south: -20.5, east: -178.1, north: -15.8, crs: "EPSG:4326" };
+    const fijiRounded = { west: 177.21, south: -20.49, east: -178.09, north: -15.81, crs: "EPSG:4326" };
+    const tonga = { west: -176.5, south: -22.0, east: -173.5, north: -15.0, crs: "EPSG:4326" };
+
+    assert.equal(isValidFiniteBbox(fiji), true);
+    assert.equal(isValidFiniteBbox({ west: 10, south: 0, east: 10, north: 5 }), false);
+    assert.equal(isValidFiniteBbox({ west: 10, south: 5, east: 20, north: 5 }), false);
+    assert.equal(isValidFiniteBbox({ west: 10, south: -95, east: 20, north: 5 }), false);
+    assert.equal(isValidFiniteBbox({ west: -185, south: 0, east: 20, north: 5 }), false);
+
+    assert.equal(bboxesMatchClosely(fiji, fijiRounded), true);
+    assert.equal(bboxesMatchClosely(fiji, tonga), false);
+
+    const geom = buildBboxPolygonGeometry(fiji) as { coordinates: number[][][] };
+    const xs = geom.coordinates[0].map((p) => p[0]);
+    assert.ok(xs[1] > xs[0], "antimeridian bbox polygon must unwrap east longitude past 180");
+    assert.equal(xs[1], -178.1 + 360);
   });
 });
