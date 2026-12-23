@@ -325,12 +325,18 @@ pub fn shell_window_toggle_maximize(
 }
 
 #[tauri::command]
-pub fn application_service_readiness(
+pub async fn application_service_readiness(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<insar_application_service::ServiceReadiness, ShellError> {
     validate_application_window(&window)?;
-    state.readiness().map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .readiness()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1428,12 +1434,21 @@ pub async fn application_record_source_view_batch(
 }
 
 #[tauri::command]
-pub fn application_provider_capabilities(
+pub async fn application_provider_capabilities(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<ProviderCapabilitiesResponse, ShellError> {
     validate_application_window(&window)?;
-    state.provider_capabilities().map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(warmup) = app.try_state::<crate::StartupRuntimeWarmup>() {
+            let _ = warmup.wait_ready(Duration::from_secs(5));
+        }
+        app.state::<ApplicationServiceState>()
+            .provider_capabilities()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 /// Read-only typed capability projection. It does not search, authenticate,
@@ -1622,12 +1637,18 @@ pub async fn application_account_session_statuses(
 }
 
 #[tauri::command]
-pub fn application_cdse_session_status(
+pub async fn application_cdse_session_status(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<CdseSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    state.cdse_session_status().map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .cdse_session_status()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1656,7 +1677,9 @@ pub fn application_cdse_login(
             totp,
         }
     };
-    state.cdse_login(request).map_err(application_error)
+    let status = state.cdse_login(request).map_err(application_error)?;
+    invalidate_credential_status_cache();
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1665,7 +1688,9 @@ pub fn application_cdse_logout(
     state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<CdseSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    state.cdse_logout().map_err(application_error)
+    let status = state.cdse_logout().map_err(application_error)?;
+    invalidate_credential_status_cache();
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1760,12 +1785,18 @@ pub async fn application_sentinel2_map_preview(
 }
 
 #[tauri::command]
-pub fn application_usgs_session_status(
+pub async fn application_usgs_session_status(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<UsgsM2mDesktopSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    state.usgs_m2m_session_status().map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .usgs_m2m_session_status()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1792,7 +1823,9 @@ pub fn application_usgs_login(
             application_token,
         }
     };
-    state.usgs_m2m_login(request).map_err(application_error)
+    let status = state.usgs_m2m_login(request).map_err(application_error)?;
+    invalidate_credential_status_cache();
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1801,7 +1834,9 @@ pub fn application_usgs_logout(
     state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<UsgsM2mDesktopSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    state.usgs_m2m_logout().map_err(application_error)
+    let status = state.usgs_m2m_logout().map_err(application_error)?;
+    invalidate_credential_status_cache();
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1903,8 +1938,103 @@ pub struct DesktopEarthdataAuth {
     pub message: &'static str,
 }
 
-fn credential_status_payload() -> DesktopCredentialStatus {
-    let earthdata = desktop_earthdata_status();
+struct CredentialStatusCache {
+    generation: std::sync::atomic::AtomicU64,
+    snapshot: std::sync::RwLock<Option<(u64, DesktopCredentialStatus)>>,
+}
+
+impl CredentialStatusCache {
+    const fn new() -> Self {
+        Self {
+            generation: std::sync::atomic::AtomicU64::new(0),
+            snapshot: std::sync::RwLock::new(None),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    fn get_or_load(
+        &self,
+        loader: impl FnOnce() -> DesktopCredentialStatus,
+    ) -> DesktopCredentialStatus {
+        let gen = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        {
+            let guard = self
+                .snapshot
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_gen, status)) = guard.as_ref() {
+                if *cached_gen == gen {
+                    return status.clone();
+                }
+            }
+        }
+        let fresh = loader();
+        if self.generation.load(std::sync::atomic::Ordering::SeqCst) == gen {
+            let mut guard = self
+                .snapshot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.generation.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                *guard = Some((gen, fresh.clone()));
+            }
+        }
+        fresh
+    }
+}
+
+static CREDENTIAL_STATUS_CACHE: CredentialStatusCache = CredentialStatusCache::new();
+
+pub(crate) fn invalidate_credential_status_cache() {
+    CREDENTIAL_STATUS_CACHE.invalidate();
+}
+
+fn load_credential_status_parallel<F1, F2, F3, F4, F5, F6>(
+    earthdata_fn: F1,
+    cdse_fn: F2,
+    usgs_fn: F3,
+    bhoonidhi_fn: F4,
+    opentopography_fn: F5,
+    gacos_fn: F6,
+) -> DesktopCredentialStatus
+where
+    F1: FnOnce() -> String + Send,
+    F2: FnOnce() -> String + Send,
+    F3: FnOnce() -> String + Send,
+    F4: FnOnce() -> String + Send,
+    F5: FnOnce() -> String + Send,
+    F6: FnOnce() -> String + Send,
+{
+    let (earthdata, cdse, usgs, bhoonidhi, opentopography, gacos) = std::thread::scope(|scope| {
+        let h_earthdata = scope.spawn(earthdata_fn);
+        let h_cdse = scope.spawn(cdse_fn);
+        let h_usgs = scope.spawn(usgs_fn);
+        let h_bhoonidhi = scope.spawn(bhoonidhi_fn);
+        let h_opentopography = scope.spawn(opentopography_fn);
+        let h_gacos = scope.spawn(gacos_fn);
+        (
+            h_earthdata
+                .join()
+                .unwrap_or_else(|_| "unavailable".to_owned()),
+            h_cdse.join().unwrap_or_else(|_| "unavailable".to_owned()),
+            h_usgs.join().unwrap_or_else(|_| "unavailable".to_owned()),
+            h_bhoonidhi
+                .join()
+                .unwrap_or_else(|_| "unavailable".to_owned()),
+            h_opentopography
+                .join()
+                .unwrap_or_else(|_| "unavailable".to_owned()),
+            h_gacos.join().unwrap_or_else(|_| "unavailable".to_owned()),
+        )
+    });
     let mode = if earthdata == "token" || earthdata == "env-token" {
         "token"
     } else if earthdata.starts_with("login:") {
@@ -1916,8 +2046,8 @@ fn credential_status_payload() -> DesktopCredentialStatus {
     };
     DesktopCredentialStatus {
         ok: true,
-        cdse: desktop_cdse_status(),
-        usgs: desktop_usgs_status(),
+        cdse,
+        usgs,
         earthdata,
         earthdata_input: DesktopEarthdataInput {
             mode,
@@ -1925,10 +2055,23 @@ fn credential_status_payload() -> DesktopCredentialStatus {
             username: "",
             password: "",
         },
-        bhoonidhi: desktop_bhoonidhi_status(),
-        opentopography: desktop_opentopography_status(),
-        gacos: desktop_gacos_status(),
+        bhoonidhi,
+        opentopography,
+        gacos,
     }
+}
+
+fn credential_status_payload() -> DesktopCredentialStatus {
+    CREDENTIAL_STATUS_CACHE.get_or_load(|| {
+        load_credential_status_parallel(
+            desktop_earthdata_status,
+            desktop_cdse_status,
+            desktop_usgs_status,
+            desktop_bhoonidhi_status,
+            desktop_opentopography_status,
+            desktop_gacos_status,
+        )
+    })
 }
 
 fn credential_error(error: DesktopCredentialError) -> ShellError {
@@ -1936,6 +2079,7 @@ fn credential_error(error: DesktopCredentialError) -> ShellError {
 }
 
 fn credential_mutation(removed: bool) -> DesktopCredentialMutation {
+    invalidate_credential_status_cache();
     DesktopCredentialMutation {
         ok: true,
         status: credential_status_payload(),
@@ -1967,15 +2111,18 @@ pub async fn credential_bhoonidhi_auth(window: tauri::WebviewWindow) -> Result<V
 }
 
 #[tauri::command]
-pub fn credential_bhoonidhi_session_status(
+pub async fn credential_bhoonidhi_session_status(
     window: tauri::WebviewWindow,
 ) -> Result<BhoonidhiDesktopSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    window
-        .app_handle()
-        .state::<ApplicationServiceState>()
-        .bhoonidhi_session_status()
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .bhoonidhi_session_status()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[cfg(feature = "bhoonidhi-auth-revoke-acceptance")]
@@ -2109,6 +2256,7 @@ pub async fn credential_update_field(
     validate_application_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         insar_download::update_desktop_credential_field(field, value).map_err(credential_error)?;
+        invalidate_credential_status_cache();
         Ok(DesktopCredentialEditAcknowledgement { ok: true })
     })
     .await
@@ -5610,9 +5758,12 @@ pub async fn eostage_account_logout(
     tauri::async_runtime::spawn_blocking(move || {
         let host_state = app.state::<AgentHostState>();
         let application = host_state.application().clone();
-        crate::eostage_account::account_logout(&application, &host_state).map_err(|msg| {
-            ShellError::application_service_with_context("EOSTAGE_LOGOUT_FAILED", msg)
-        })
+        let status =
+            crate::eostage_account::account_logout(&application, &host_state).map_err(|msg| {
+                ShellError::application_service_with_context("EOSTAGE_LOGOUT_FAILED", msg)
+            })?;
+        invalidate_credential_status_cache();
+        Ok(status)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -7104,10 +7255,7 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_service_readiness" => {
-            match application_service_readiness(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-            ) {
+            match tauri::async_runtime::block_on(application_service_readiness(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8118,10 +8266,8 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_provider_capabilities" => {
-            match application_provider_capabilities(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-            ) {
+            match tauri::async_runtime::block_on(application_provider_capabilities(window.clone()))
+            {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8308,10 +8454,7 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_cdse_session_status" => {
-            match application_cdse_session_status(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-            ) {
+            match tauri::async_runtime::block_on(application_cdse_session_status(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8447,10 +8590,7 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_usgs_session_status" => {
-            match application_usgs_session_status(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-            ) {
+            match tauri::async_runtime::block_on(application_usgs_session_status(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8564,7 +8704,9 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "credential_bhoonidhi_session_status" => {
-            match credential_bhoonidhi_session_status(window.clone()) {
+            match tauri::async_runtime::block_on(credential_bhoonidhi_session_status(
+                window.clone(),
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -11816,4 +11958,177 @@ pub async fn application_reveal_local_directory(
         "ok": true,
         "path": path_for_ack.to_string_lossy().to_string(),
     }))
+}
+
+#[cfg(test)]
+mod perf_w1a_credential_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn credential_status_parallel_runs_6_lookups_concurrently() {
+        let start = Instant::now();
+        let status = load_credential_status_parallel(
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "token".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "login:cdse".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "login:usgs".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "none".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "key".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "email".to_owned()
+            },
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(status.earthdata, "token");
+        assert_eq!(status.earthdata_input.mode, "token");
+        assert_eq!(status.cdse, "login:cdse");
+        assert_eq!(status.usgs, "login:usgs");
+        assert_eq!(status.bhoonidhi, "none");
+        assert_eq!(status.opentopography, "key");
+        assert_eq!(status.gacos, "email");
+        assert!(
+            elapsed < Duration::from_millis(160),
+            "6x40ms parallel keyring lookups took {elapsed:?} (expected <160ms vs 240ms serial)"
+        );
+    }
+
+    #[test]
+    fn credential_status_cache_hit_is_sub_200us_and_invalidation_is_strict() {
+        let cache = CredentialStatusCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make_status = |tag: String| DesktopCredentialStatus {
+            ok: true,
+            cdse: tag,
+            usgs: "none".to_owned(),
+            earthdata: "none".to_owned(),
+            earthdata_input: DesktopEarthdataInput {
+                mode: "none",
+                token: "",
+                username: "",
+                password: "",
+            },
+            bhoonidhi: "none".to_owned(),
+            opentopography: "none".to_owned(),
+            gacos: "none".to_owned(),
+        };
+
+        let first = cache.get_or_load(|| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            make_status(format!("v{n}"))
+        });
+        assert_eq!(first.cdse, "v1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let hit_start = Instant::now();
+        for _ in 0..20 {
+            let cached = cache.get_or_load(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                make_status("stale".to_owned())
+            });
+            assert_eq!(cached.cdse, "v1");
+        }
+        let avg_hit_ms = (hit_start.elapsed().as_secs_f64() * 1000.0) / 20.0;
+        println!("PERF_W1A_CREDENTIAL_CACHE_HIT_AVG_MS={avg_hit_ms:.4}");
+        assert!(
+            avg_hit_ms < 0.2,
+            "average cache hit latency {avg_hit_ms:.4}ms exceeded 0.2ms"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        cache.invalidate();
+        let refreshed = cache.get_or_load(|| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            make_status(format!("v{n}"))
+        });
+        assert_eq!(refreshed.cdse, "v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn credential_status_cache_refuses_stale_inflight_population_after_invalidate() {
+        let cache = Arc::new(CredentialStatusCache::new());
+        let entered = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+        let cache_bg = Arc::clone(&cache);
+        let entered_bg = Arc::clone(&entered);
+        let release_bg = Arc::clone(&release);
+        let reader = std::thread::spawn(move || {
+            cache_bg.get_or_load(|| {
+                {
+                    let (lock, cvar) = &*entered_bg;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                {
+                    let (lock, cvar) = &*release_bg;
+                    let guard = lock.lock().unwrap();
+                    drop(cvar.wait_while(guard, |go| !*go).unwrap());
+                }
+                DesktopCredentialStatus {
+                    ok: true,
+                    cdse: "old-before-save".to_owned(),
+                    usgs: "none".to_owned(),
+                    earthdata: "none".to_owned(),
+                    earthdata_input: DesktopEarthdataInput {
+                        mode: "none",
+                        token: "",
+                        username: "",
+                        password: "",
+                    },
+                    bhoonidhi: "none".to_owned(),
+                    opentopography: "none".to_owned(),
+                    gacos: "none".to_owned(),
+                }
+            })
+        });
+
+        {
+            let (lock, cvar) = &*entered;
+            let guard = lock.lock().unwrap();
+            drop(cvar.wait_while(guard, |flag| !*flag).unwrap());
+        }
+        cache.invalidate();
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let _ = reader.join().unwrap();
+
+        let next = cache.get_or_load(|| DesktopCredentialStatus {
+            ok: true,
+            cdse: "new-after-save".to_owned(),
+            usgs: "none".to_owned(),
+            earthdata: "none".to_owned(),
+            earthdata_input: DesktopEarthdataInput {
+                mode: "none",
+                token: "",
+                username: "",
+                password: "",
+            },
+            bhoonidhi: "none".to_owned(),
+            opentopography: "none".to_owned(),
+            gacos: "none".to_owned(),
+        });
+        assert_eq!(next.cdse, "new-after-save");
+    }
 }

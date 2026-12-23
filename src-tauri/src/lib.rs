@@ -1767,21 +1767,73 @@ pub fn smoke_test_payload() -> Result<serde_json::Value, String> {
     })
 }
 
+#[derive(Clone)]
+pub(crate) struct StartupRuntimeWarmup {
+    inner: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl StartupRuntimeWarmup {
+    pub(crate) fn pending() -> Self {
+        Self {
+            inner: std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        }
+    }
+
+    pub(crate) fn ready() -> Self {
+        Self {
+            inner: std::sync::Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+        }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn mark_ready(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut ready = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *ready = true;
+        cvar.notify_all();
+    }
+
+    pub(crate) fn wait_ready(&self, timeout: std::time::Duration) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard {
+            return true;
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |ready| !*ready)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard
+    }
+}
+
+struct MarkWarmupReadyOnDrop(StartupRuntimeWarmup);
+
+impl Drop for MarkWarmupReadyOnDrop {
+    fn drop(&mut self) {
+        self.0.mark_ready();
+    }
+}
+
 pub fn run() -> tauri::Result<()> {
-    application::recover_interrupted_runtime_swaps(&insar_gis::default_user_runtime_root());
-    let native_gis = insar_gis::LazyNativeGisEngine::discover_product();
-    let capability_observations = application::native_gis_capability_observations(&native_gis);
+    let initial_native_gis = insar_gis::LazyNativeGisEngine::unavailable();
+    let initial_observations = application::native_gis_capability_observations(&initial_native_gis);
+    let warmup = StartupRuntimeWarmup::pending();
     run_desktop_with_application_service(
         application::ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis(
             // Upgrading users keep their Store, credentials vault, settings,
             // custom skills and connectors under a legacy brand folder;
             // resolution must still find that data instead of starting empty.
             insar_application_service::resolve_existing_store_path(),
-            capability_observations,
-            native_gis,
+            initial_observations,
+            initial_native_gis,
         ),
         None,
         ui_smoke::UiSmokeState::disabled(),
+        warmup,
     )
 }
 
@@ -1814,6 +1866,7 @@ pub fn run_ui_smoke_test(
         application_state,
         Some(compat_worker),
         ui_smoke_state.clone(),
+        StartupRuntimeWarmup::ready(),
     )
     .map_err(|error| format!("tauri_ui_smoke_runtime:{error}"))?;
     match phase {
@@ -2120,11 +2173,13 @@ fn run_desktop_with_application_service(
     state: application::ApplicationServiceState,
     compat_worker: Option<std::sync::Arc<compat_worker::CompatWorkerState>>,
     ui_smoke_state: ui_smoke::UiSmokeState,
+    startup_warmup: StartupRuntimeWarmup,
 ) -> tauri::Result<()> {
     let agent_state = agent::AgentHostState::new(state.agent_application());
     let mut builder = tauri::Builder::default()
         .manage(state)
         .manage(agent_state)
+        .manage(startup_warmup)
         .manage(commands::SavedWindowBounds::default())
         .manage(local_file_actions::VerifiedLocalOutputDirectories::default());
     if let Some(compat_worker) = compat_worker {
@@ -2196,6 +2251,30 @@ fn run_desktop_with_application_service(
                 )
             {
                 eprintln!("DESKTOP_TRANSFER_PREFS_LOAD_WARNING {err}");
+            }
+            if let Some(warmup_state) = app.try_state::<StartupRuntimeWarmup>() {
+                if !warmup_state.is_ready() {
+                    let warmup_handle = app.handle().clone();
+                    let warmup_signal = warmup_state.inner().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _mark_ready = MarkWarmupReadyOnDrop(warmup_signal);
+                        let started = std::time::Instant::now();
+                        application::recover_interrupted_runtime_swaps(
+                            &insar_gis::default_user_runtime_root(),
+                        );
+                        let discovered = warmup_handle
+                            .state::<application::ApplicationServiceState>()
+                            .refresh_native_gis_runtime();
+                        emit_host_event(
+                            &warmup_handle,
+                            "runtime:ready",
+                            serde_json::json!({
+                                "native_gis_discovered": discovered,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }),
+                        );
+                    });
+                }
             }
             let ui_smoke_state = app.state::<ui_smoke::UiSmokeState>().inner().clone();
             if ui_smoke_state.is_enabled() {

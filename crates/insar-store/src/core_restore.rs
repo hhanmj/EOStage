@@ -227,7 +227,7 @@ struct TaskFailureCodeFacts {
     network: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct StoreTaskTelemetrySummary {
     terminal_bytes: u64,
     active_bytes: u64,
@@ -831,16 +831,25 @@ impl TaskStore {
             .iter()
             .map(|task| task.task_id.clone())
             .collect::<Vec<_>>();
-        let telemetry_by_task = load_task_telemetries(&self.connection, &task_ids)?;
+        let telemetry_by_task =
+            load_task_telemetries_cached(&self.connection, &task_ids, !self.read_only)?;
         let nisar_subset_task_ids = tasks
             .iter()
             .filter(|task| task.task_type.as_deref() == Some("nisar_subset"))
             .map(|task| task.task_id.clone())
             .collect::<Vec<_>>();
-        let mut failure_codes_by_task =
-            load_task_failure_codes(&self.connection, &task_ids, &nisar_subset_task_ids)?;
-        let recovery_by_task =
-            load_nisar_subset_recovery_telemetries(&self.connection, &nisar_subset_task_ids)?;
+        let mut failure_codes_by_task = load_task_failure_codes_cached(
+            &self.connection,
+            &task_ids,
+            &nisar_subset_task_ids,
+            !self.read_only,
+        )?;
+        let recovery_by_task = load_nisar_subset_recovery_telemetries_with_mode(
+            &self.connection,
+            &nisar_subset_task_ids,
+            true,
+            !self.read_only,
+        )?;
         let mut local_scan_by_task =
             crate::local_reuse::load_task_local_scan_summaries(&self.connection, &task_ids)?;
         for summary in &mut tasks {
@@ -876,6 +885,27 @@ impl TaskStore {
             legacy_task_warnings,
             workbench: load_workbench_summary(&self.connection)?,
         })
+    }
+
+    /// Run full canonical JSON re-serialization and SHA-256 verification on one
+    /// NISAR subset task's science checkpoint anchors (deferred during cold
+    /// `core_restore` for large >256 KiB anchors) and cache the verified summary.
+    pub fn verify_nisar_subset_recovery_telemetry(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(u64, u64)>, StoreError> {
+        let mut map = load_nisar_subset_recovery_telemetries_with_mode(
+            &self.connection,
+            &[task_id.to_owned()],
+            false,
+            !self.read_only,
+        )?;
+        Ok(map.remove(task_id).map(|summary| {
+            (
+                summary.reusable_verified_bytes,
+                summary.reused_verified_bytes,
+            )
+        }))
     }
 
     /// Persist one canonical selection under the Store's single mutation
@@ -915,12 +945,11 @@ impl TaskStore {
                 "DEM conversion source identity is invalid",
             ));
         }
-        let row = self
-            .connection
-            .query_row(
-                r#"WITH candidates(
+        let mut statement = self.connection.prepare(
+            r#"WITH candidates(
                     task_id, revision, observed_epoch_ms, region_id, dataset, provider,
-                    resource_id, capability_id, input_path, output_root
+                    resource_id, capability_id, input_path, output_root,
+                    live_status, live_updated_at, live_state_json
                 ) AS (
                     SELECT s.task_id, r.revision,
                            CAST(ROUND((julianday(r.updated_at) - 2440587.5) * 86400000.0) AS INTEGER),
@@ -930,7 +959,10 @@ impl TaskStore {
                            json_extract(s.snapshot_json, '$.operation.payload.resource_id'),
                            json_extract(s.snapshot_json, '$.operation.payload.capability_id'),
                            json_extract(s.snapshot_json, '$.operation.payload.input_path'),
-                           s.output_root
+                           s.output_root,
+                           r.status,
+                           r.updated_at,
+                           r.state_json
                     FROM task_snapshots s
                     JOIN task_runtime r ON r.task_id = s.task_id
                     LEFT JOIN task_history h ON h.task_id = s.task_id
@@ -991,69 +1023,12 @@ impl TaskStore {
                       AND instr(s.output_root, char(0)) = 0
                       AND s.output_root NOT GLOB
                             ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*')
-                      AND json_valid(r.state_json) AND json_type(r.state_json, '$') = 'object'
-                      AND json_extract(r.state_json, '$.task_id') = r.task_id
-                      AND json_extract(r.state_json, '$.status') = r.status
-                      AND json_type(r.state_json, '$.revision') = 'integer'
-                      AND json_extract(r.state_json, '$.revision') = r.revision
-                      AND json_extract(r.state_json, '$.updated_at') = r.updated_at
-                      AND json_type(r.state_json, '$.selected_item_ids') = 'array'
-                      AND json_array_length(r.state_json, '$.selected_item_ids') > 0
-                      AND json_type(r.state_json, '$.checked_item_ids') = 'array'
-                      AND json_type(r.state_json, '$.active_item_ids') = 'array'
-                      AND json_type(r.state_json, '$.paused_item_ids') = 'array'
-                      AND json_type(r.state_json, '$.queued_item_ids') = 'array'
-                      AND json_type(r.state_json, '$.completed_item_ids') = 'array'
-                      AND json_type(r.state_json, '$.failed_item_ids') = 'array'
-                      AND json_type(r.state_json, '$.skipped_item_ids') = 'array'
-                      AND json_type(r.state_json, '$.cancelled_item_ids') = 'array'
-                      AND json_type(r.state_json, '$.page_index') = 'integer'
-                      AND json_extract(r.state_json, '$.page_index') >= 0
-                      AND json_type(r.state_json, '$.page_size') = 'integer'
-                      AND json_extract(r.state_json, '$.page_size') >= 1
-                      AND json_type(r.state_json, '$.concurrency') = 'integer'
-                      AND json_extract(r.state_json, '$.concurrency') >= 1
-                      AND json_array_length(r.state_json, '$.active_item_ids')
-                            <= json_extract(r.state_json, '$.concurrency')
-                      AND (
-                        json_array_length(r.state_json, '$.active_item_ids')
-                        + json_array_length(r.state_json, '$.paused_item_ids')
-                        + json_array_length(r.state_json, '$.queued_item_ids')
-                        + json_array_length(r.state_json, '$.completed_item_ids')
-                        + json_array_length(r.state_json, '$.failed_item_ids')
-                        + json_array_length(r.state_json, '$.skipped_item_ids')
-                        + json_array_length(r.state_json, '$.cancelled_item_ids')
-                      ) = json_array_length(r.state_json, '$.selected_item_ids')
-                      AND NOT EXISTS (
-                        SELECT 1 FROM json_each(r.state_json, '$.selected_item_ids') selected
-                        WHERE selected.type <> 'text'
-                           OR (SELECT COUNT(*) FROM json_each(r.state_json, '$.selected_item_ids') duplicate
-                               WHERE duplicate.value = selected.value) <> 1
-                           OR (
-                             (SELECT COUNT(*) FROM json_each(r.state_json, '$.active_item_ids') state WHERE state.value = selected.value)
-                             + (SELECT COUNT(*) FROM json_each(r.state_json, '$.paused_item_ids') state WHERE state.value = selected.value)
-                             + (SELECT COUNT(*) FROM json_each(r.state_json, '$.queued_item_ids') state WHERE state.value = selected.value)
-                             + (SELECT COUNT(*) FROM json_each(r.state_json, '$.completed_item_ids') state WHERE state.value = selected.value)
-                             + (SELECT COUNT(*) FROM json_each(r.state_json, '$.failed_item_ids') state WHERE state.value = selected.value)
-                             + (SELECT COUNT(*) FROM json_each(r.state_json, '$.skipped_item_ids') state WHERE state.value = selected.value)
-                             + (SELECT COUNT(*) FROM json_each(r.state_json, '$.cancelled_item_ids') state WHERE state.value = selected.value)
-                           ) <> 1
-                      )
-                      AND NOT EXISTS (
-                        SELECT 1 FROM json_each(r.state_json, '$.checked_item_ids') checked
-                        WHERE checked.type <> 'text'
-                           OR NOT EXISTS (
-                             SELECT 1 FROM json_each(r.state_json, '$.selected_item_ids') selected
-                             WHERE selected.value = checked.value
-                           )
-                           OR (SELECT COUNT(*) FROM json_each(r.state_json, '$.checked_item_ids') duplicate
-                               WHERE duplicate.value = checked.value) <> 1
-                      )
                     UNION ALL
                     SELECT summary.task_id, summary.revision, summary.archived_at_epoch_ms,
                            authority.region_id, authority.dataset, authority.provider,
                            authority.resource_id, authority.capability_id,
-                           authority.input_path, authority.output_root
+                           authority.input_path, authority.output_root,
+                           NULL, NULL, NULL
                     FROM task_history_summary summary
                     JOIN task_history h ON h.task_id = summary.task_id
                     JOIN task_history_dem_source_authority authority
@@ -1092,31 +1067,83 @@ impl TaskStore {
                             ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*')
                 )
                 SELECT task_id, revision, region_id, dataset, provider, resource_id,
-                       capability_id, input_path, output_root
+                       capability_id, input_path, output_root,
+                       live_status, live_updated_at, live_state_json
                 FROM candidates
-                ORDER BY observed_epoch_ms DESC, task_id ASC LIMIT 1"#,
-                params![
-                    request.region_id,
-                    request.dataset,
-                    request.provider,
-                    request.resource_id,
-                    request.capability_id,
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, String>(8)?,
-                    ))
-                },
-            )
-            .optional()?;
+                ORDER BY observed_epoch_ms DESC, task_id ASC"#,
+        )?;
+        let rows = statement.query_map(
+            params![
+                request.region_id,
+                request.dataset,
+                request.provider,
+                request.resource_id,
+                request.capability_id,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                ))
+            },
+        )?;
+        let mut selected = None;
+        for candidate in rows {
+            let (
+                task_id,
+                revision,
+                region_id,
+                dataset,
+                provider,
+                resource_id,
+                capability_id,
+                input_path,
+                output_root,
+                live_status,
+                live_updated_at,
+                live_state_json,
+            ) = candidate?;
+            if let Some(state_json) = live_state_json {
+                let Some(status) = live_status.as_deref() else {
+                    continue;
+                };
+                let Some(updated_at) = live_updated_at.as_deref() else {
+                    continue;
+                };
+                if !validate_live_dem_runtime_json(
+                    &state_json,
+                    &task_id,
+                    status,
+                    revision,
+                    updated_at,
+                ) {
+                    continue;
+                }
+            }
+            selected = Some((
+                task_id,
+                revision,
+                region_id,
+                dataset,
+                provider,
+                resource_id,
+                capability_id,
+                input_path,
+                output_root,
+            ));
+            break;
+        }
+        let row = selected;
         row.map(
             |(
                 task_id,
@@ -1273,7 +1300,8 @@ impl TaskStore {
             }
         }
         let task_ids: Vec<String> = items.iter().map(|item| item.task.task_id.clone()).collect();
-        let telemetry_by_task = load_task_telemetries(&self.connection, &task_ids)?;
+        let telemetry_by_task =
+            load_task_telemetries_cached(&self.connection, &task_ids, !self.read_only)?;
         for item in &mut items {
             if let Some(telemetry) = telemetry_by_task.get(&item.task.task_id) {
                 item.task.terminal_bytes = telemetry.terminal_bytes;
@@ -5385,6 +5413,177 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
           LEFT JOIN task_transfer_telemetry t ON t.task_id=p.task_id
           GROUP BY p.task_id, t.transfer_active_millis, t.network_bytes_received"#;
 
+fn validate_live_dem_runtime_json(
+    state_json: &str,
+    task_id: &str,
+    status: &str,
+    revision: i64,
+    updated_at: &str,
+) -> bool {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(state_json) else {
+        return false;
+    };
+    if obj.get("task_id").and_then(Value::as_str) != Some(task_id)
+        || obj.get("status").and_then(Value::as_str) != Some(status)
+        || obj.get("revision").and_then(Value::as_i64) != Some(revision)
+        || obj.get("updated_at").and_then(Value::as_str) != Some(updated_at)
+    {
+        return false;
+    }
+    let Some(page_index) = obj.get("page_index").and_then(Value::as_i64) else {
+        return false;
+    };
+    let Some(page_size) = obj.get("page_size").and_then(Value::as_i64) else {
+        return false;
+    };
+    let Some(concurrency) = obj.get("concurrency").and_then(Value::as_i64) else {
+        return false;
+    };
+    if page_index < 0 || page_size < 1 || concurrency < 1 {
+        return false;
+    }
+    let (
+        Some(selected),
+        Some(checked),
+        Some(active),
+        Some(paused),
+        Some(queued),
+        Some(completed),
+        Some(failed),
+        Some(skipped),
+        Some(cancelled),
+    ) = (
+        obj.get("selected_item_ids").and_then(Value::as_array),
+        obj.get("checked_item_ids").and_then(Value::as_array),
+        obj.get("active_item_ids").and_then(Value::as_array),
+        obj.get("paused_item_ids").and_then(Value::as_array),
+        obj.get("queued_item_ids").and_then(Value::as_array),
+        obj.get("completed_item_ids").and_then(Value::as_array),
+        obj.get("failed_item_ids").and_then(Value::as_array),
+        obj.get("skipped_item_ids").and_then(Value::as_array),
+        obj.get("cancelled_item_ids").and_then(Value::as_array),
+    )
+    else {
+        return false;
+    };
+    if selected.is_empty() || (active.len() as i64) > concurrency {
+        return false;
+    }
+    let lifecycle_total = active.len()
+        + paused.len()
+        + queued.len()
+        + completed.len()
+        + failed.len()
+        + skipped.len()
+        + cancelled.len();
+    if lifecycle_total != selected.len() {
+        return false;
+    }
+    let mut selected_set = HashSet::with_capacity(selected.len());
+    for entry in selected {
+        let Some(id) = entry.as_str() else {
+            return false;
+        };
+        if !selected_set.insert(id) {
+            return false;
+        }
+    }
+    let mut seen_lifecycle = HashSet::with_capacity(selected.len());
+    for bucket in [
+        active, paused, queued, completed, failed, skipped, cancelled,
+    ] {
+        for entry in bucket {
+            let Some(id) = entry.as_str() else {
+                return false;
+            };
+            if !selected_set.contains(id) || !seen_lifecycle.insert(id) {
+                return false;
+            }
+        }
+    }
+    if seen_lifecycle.len() != selected_set.len() {
+        return false;
+    }
+    let mut checked_set = HashSet::with_capacity(checked.len());
+    for entry in checked {
+        let Some(id) = entry.as_str() else {
+            return false;
+        };
+        if !selected_set.contains(id) || !checked_set.insert(id) {
+            return false;
+        }
+    }
+    true
+}
+
+fn load_task_telemetries_cached(
+    connection: &Connection,
+    task_ids: &[String],
+    persist_cache: bool,
+) -> Result<HashMap<String, StoreTaskTelemetrySummary>, StoreError> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let task_ids_json = serde_json::to_string(task_ids).map_err(StoreError::Corrupt)?;
+    let mut cached = HashMap::new();
+    let mut missing = Vec::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT r.task_id, r.telemetry_summary_json
+             FROM json_each(?1) i
+             JOIN task_runtime r ON r.task_id = i.value",
+        )?;
+        let rows = statement.query_map([&task_ids_json], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (task_id, summary_json) = row?;
+            if let Some(summary) = summary_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<StoreTaskTelemetrySummary>(raw).ok())
+            {
+                cached.insert(task_id, summary);
+            } else {
+                missing.push(task_id);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(cached);
+    }
+    let computed = load_task_telemetries(connection, &missing)?;
+    if persist_cache
+        && !computed.is_empty()
+        && connection
+            .execute_batch("SAVEPOINT telemetry_summary_backfill")
+            .is_ok()
+    {
+        let write_res = (|| -> Result<(), rusqlite::Error> {
+            let mut stmt = connection.prepare(
+                "UPDATE task_runtime SET telemetry_summary_json = ?1 WHERE task_id = ?2",
+            )?;
+            for (task_id, summary) in &computed {
+                if let Ok(json) = serde_json::to_string(summary) {
+                    stmt.execute(params![json, task_id])?;
+                }
+            }
+            Ok(())
+        })();
+        match write_res {
+            Ok(()) => {
+                let _ = connection.execute_batch("RELEASE SAVEPOINT telemetry_summary_backfill");
+            }
+            Err(_) => {
+                let _ = connection.execute_batch(
+                    "ROLLBACK TO SAVEPOINT telemetry_summary_backfill; RELEASE SAVEPOINT telemetry_summary_backfill",
+                );
+            }
+        }
+    }
+    cached.extend(computed);
+    Ok(cached)
+}
+
 fn load_task_telemetries(
     connection: &Connection,
     task_ids: &[String],
@@ -5513,9 +5712,9 @@ const TASK_FAILURE_CODES_SQL: &str = r#"
          ),
          latest_failed_event AS (
            SELECT e.task_id, e.item_id, MAX(e.sequence) AS sequence
-           FROM included s
-           JOIN task_events e ON e.task_id = s.task_id
-           WHERE e.event_type = 'mark_failed' AND e.item_id IS NOT NULL
+           FROM (SELECT DISTINCT task_id, item_id FROM failed) s
+           JOIN task_events e ON e.task_id = s.task_id AND e.item_id = s.item_id
+           WHERE e.event_type = 'mark_failed'
            GROUP BY e.task_id, e.item_id
          ),
          current_failure AS (
@@ -5568,6 +5767,85 @@ fn valid_task_failure_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn load_task_failure_codes_cached(
+    connection: &Connection,
+    task_ids: &[String],
+    event_scoped_task_ids: &[String],
+    persist_cache: bool,
+) -> Result<HashMap<String, Vec<StoreTaskFailureCode>>, StoreError> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let task_ids_json = serde_json::to_string(task_ids).map_err(StoreError::Corrupt)?;
+    let mut cached = HashMap::new();
+    let mut missing = Vec::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT r.task_id, r.failure_codes_summary_json
+             FROM json_each(?1) i
+             JOIN task_runtime r ON r.task_id = i.value",
+        )?;
+        let rows = statement.query_map([&task_ids_json], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (task_id, summary_json) = row?;
+            if let Some(codes) = summary_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<StoreTaskFailureCode>>(raw).ok())
+            {
+                if !codes.is_empty() {
+                    cached.insert(task_id, codes);
+                }
+            } else {
+                missing.push(task_id);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(cached);
+    }
+    let missing_set: HashSet<&str> = missing.iter().map(String::as_str).collect();
+    let event_scoped_missing: Vec<String> = event_scoped_task_ids
+        .iter()
+        .filter(|id| missing_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let computed = load_task_failure_codes(connection, &missing, &event_scoped_missing)?;
+    if persist_cache
+        && connection
+            .execute_batch("SAVEPOINT failure_codes_summary_backfill")
+            .is_ok()
+    {
+        let write_res = (|| -> Result<(), rusqlite::Error> {
+            let mut stmt = connection.prepare(
+                "UPDATE task_runtime SET failure_codes_summary_json = ?1 WHERE task_id = ?2",
+            )?;
+            for task_id in &missing {
+                let json = match computed.get(task_id) {
+                    Some(codes) => serde_json::to_string(codes).unwrap_or_else(|_| "[]".to_owned()),
+                    None => "[]".to_owned(),
+                };
+                stmt.execute(params![json, task_id])?;
+            }
+            Ok(())
+        })();
+        match write_res {
+            Ok(()) => {
+                let _ =
+                    connection.execute_batch("RELEASE SAVEPOINT failure_codes_summary_backfill");
+            }
+            Err(_) => {
+                let _ = connection.execute_batch(
+                    "ROLLBACK TO SAVEPOINT failure_codes_summary_backfill; RELEASE SAVEPOINT failure_codes_summary_backfill",
+                );
+            }
+        }
+    }
+    cached.extend(computed);
+    Ok(cached)
 }
 
 fn load_task_failure_codes(
@@ -5766,7 +6044,19 @@ mod failure_code_tests {
     }
 }
 
-const NISAR_SUBSET_RECOVERY_TELEMETRY_SQL: &str = r#"
+const NISAR_RECOVERY_COLD_VERIFY_MAX_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum CachedNisarRecoveryTelemetry {
+    Known {
+        reusable_verified_bytes: u64,
+        reused_verified_bytes: u64,
+    },
+    Unknown,
+}
+
+const NISAR_SUBSET_RECOVERY_TELEMETRY_META_SQL: &str = r#"
     WITH included(task_id) AS (SELECT value FROM json_each(?1)),
          selected AS (
            SELECT r.task_id, member.value AS item_id
@@ -5776,7 +6066,15 @@ const NISAR_SUBSET_RECOVERY_TELEMETRY_SQL: &str = r#"
            WHERE member.type = 'text'
          )
     SELECT s.task_id, s.item_id, a.lineage_key_sha256,
-           a.record_sha256, a.canonical_json
+           a.record_sha256, a.verified_record_sha256,
+           a.recovery_telemetry_json,
+           CASE
+             WHEN a.canonical_json IS NULL THEN NULL
+             WHEN a.verified_record_sha256 = a.record_sha256
+                  AND a.recovery_telemetry_json IS NOT NULL THEN 0
+             WHEN length(substr(a.canonical_json, 262145, 1)) > 0 THEN 262145
+             ELSE 0
+           END
     FROM selected s
     LEFT JOIN nisar_subset_execution_anchors_v2 a
       ON a.task_id = s.task_id
@@ -5785,9 +6083,19 @@ const NISAR_SUBSET_RECOVERY_TELEMETRY_SQL: &str = r#"
     ORDER BY s.task_id, s.item_id
 "#;
 
+#[cfg(test)]
 fn load_nisar_subset_recovery_telemetries(
     connection: &Connection,
     task_ids: &[String],
+) -> Result<HashMap<String, StoreNisarSubsetRecoveryTelemetrySummary>, StoreError> {
+    load_nisar_subset_recovery_telemetries_with_mode(connection, task_ids, false, false)
+}
+
+fn load_nisar_subset_recovery_telemetries_with_mode(
+    connection: &Connection,
+    task_ids: &[String],
+    defer_large_anchors: bool,
+    persist_cache: bool,
 ) -> Result<HashMap<String, StoreNisarSubsetRecoveryTelemetrySummary>, StoreError> {
     if task_ids.is_empty() {
         return Ok(HashMap::new());
@@ -5812,25 +6120,33 @@ fn load_nisar_subset_recovery_telemetries(
             )
         })
         .collect::<HashMap<_, _>>();
+    let anchor_kind = crate::repository::NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND;
     let task_ids_json = serde_json::to_string(task_ids).map_err(StoreError::Corrupt)?;
-    let mut statement = connection.prepare(NISAR_SUBSET_RECOVERY_TELEMETRY_SQL)?;
-    let rows = statement.query_map(
-        params![
-            task_ids_json,
-            crate::repository::NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND
-        ],
-        |row| {
+    let mut statement = connection.prepare(NISAR_SUBSET_RECOVERY_TELEMETRY_META_SQL)?;
+    let rows = statement
+        .query_map(params![task_ids_json, anchor_kind], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
             ))
-        },
-    )?;
-    for row in rows {
-        let (task_id, _item_id, lineage_key_sha256, record_sha256, canonical_json) = row?;
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut pending_cache_updates: Vec<(String, String, String, String)> = Vec::new();
+    for (
+        task_id,
+        item_id,
+        lineage_key_sha256,
+        record_sha256,
+        verified_record_sha256,
+        recovery_telemetry_json,
+        canonical_len,
+    ) in rows
+    {
         let aggregate = aggregates
             .get_mut(&task_id)
             .ok_or(StoreError::NisarSubsetExecutionAnchorInvalid)?;
@@ -5838,15 +6154,84 @@ fn load_nisar_subset_recovery_telemetries(
             .seen
             .checked_add(1)
             .ok_or(StoreError::NisarSubsetExecutionAnchorInvalid)?;
-        let telemetry = match (lineage_key_sha256, record_sha256, canonical_json) {
-            (None, None, None) => {
+        let (lineage, record, canonical_bytes) =
+            match (lineage_key_sha256, record_sha256, canonical_len) {
+                (None, None, None) => {
+                    aggregate.complete = false;
+                    continue;
+                }
+                (Some(lineage), Some(record), Some(len)) if len >= 0 => {
+                    (lineage, record, len as usize)
+                }
+                _ => return Err(StoreError::NisarSubsetExecutionAnchorInvalid),
+            };
+        let telemetry = if verified_record_sha256.as_deref() == Some(record.as_str()) {
+            match recovery_telemetry_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<CachedNisarRecoveryTelemetry>(raw).ok())
+            {
+                Some(CachedNisarRecoveryTelemetry::Known {
+                    reusable_verified_bytes,
+                    reused_verified_bytes,
+                }) => Some(StoreNisarSubsetRecoveryTelemetrySummary {
+                    reusable_verified_bytes,
+                    reused_verified_bytes,
+                }),
+                Some(CachedNisarRecoveryTelemetry::Unknown) => None,
+                None => {
+                    if defer_large_anchors && canonical_bytes > NISAR_RECOVERY_COLD_VERIFY_MAX_BYTES
+                    {
+                        aggregate.complete = false;
+                        continue;
+                    }
+                    let canonical: String = connection.query_row(
+                        "SELECT canonical_json FROM nisar_subset_execution_anchors_v2
+                         WHERE task_id = ?1 AND item_id = ?2 AND anchor_kind = ?3",
+                        params![&task_id, &item_id, anchor_kind],
+                        |r| r.get(0),
+                    )?;
+                    let parsed =
+                        parse_nisar_subset_recovery_telemetry(&lineage, &record, &canonical)?;
+                    if persist_cache {
+                        let cached_value = match parsed {
+                            Some(t) => CachedNisarRecoveryTelemetry::Known {
+                                reusable_verified_bytes: t.reusable_verified_bytes,
+                                reused_verified_bytes: t.reused_verified_bytes,
+                            },
+                            None => CachedNisarRecoveryTelemetry::Unknown,
+                        };
+                        if let Ok(json) = serde_json::to_string(&cached_value) {
+                            pending_cache_updates.push((task_id.clone(), item_id, record, json));
+                        }
+                    }
+                    parsed
+                }
+            }
+        } else {
+            if defer_large_anchors && canonical_bytes > NISAR_RECOVERY_COLD_VERIFY_MAX_BYTES {
                 aggregate.complete = false;
                 continue;
             }
-            (Some(lineage), Some(record), Some(canonical)) => {
-                parse_nisar_subset_recovery_telemetry(&lineage, &record, &canonical)?
+            let canonical: String = connection.query_row(
+                "SELECT canonical_json FROM nisar_subset_execution_anchors_v2
+                 WHERE task_id = ?1 AND item_id = ?2 AND anchor_kind = ?3",
+                params![&task_id, &item_id, anchor_kind],
+                |r| r.get(0),
+            )?;
+            let parsed = parse_nisar_subset_recovery_telemetry(&lineage, &record, &canonical)?;
+            if persist_cache {
+                let cached_value = match parsed {
+                    Some(t) => CachedNisarRecoveryTelemetry::Known {
+                        reusable_verified_bytes: t.reusable_verified_bytes,
+                        reused_verified_bytes: t.reused_verified_bytes,
+                    },
+                    None => CachedNisarRecoveryTelemetry::Unknown,
+                };
+                if let Ok(json) = serde_json::to_string(&cached_value) {
+                    pending_cache_updates.push((task_id.clone(), item_id, record, json));
+                }
             }
-            _ => return Err(StoreError::NisarSubsetExecutionAnchorInvalid),
+            parsed
         };
         let Some(telemetry) = telemetry else {
             aggregate.complete = false;
@@ -5860,6 +6245,43 @@ fn load_nisar_subset_recovery_telemetries(
             .reused_verified_bytes
             .checked_add(telemetry.reused_verified_bytes)
             .ok_or(StoreError::NisarSubsetExecutionAnchorInvalid)?;
+    }
+
+    if persist_cache
+        && !pending_cache_updates.is_empty()
+        && connection
+            .execute_batch("SAVEPOINT nisar_recovery_telemetry_backfill")
+            .is_ok()
+    {
+        let write_res = (|| -> Result<(), rusqlite::Error> {
+            let mut stmt = connection.prepare(
+                "UPDATE nisar_subset_execution_anchors_v2
+                 SET verified_record_sha256 = ?1, recovery_telemetry_json = ?2
+                 WHERE task_id = ?3 AND item_id = ?4 AND anchor_kind = ?5
+                   AND record_sha256 = ?1",
+            )?;
+            for (task_id, item_id, record_sha256, cached_json) in &pending_cache_updates {
+                stmt.execute(params![
+                    record_sha256,
+                    cached_json,
+                    task_id,
+                    item_id,
+                    anchor_kind
+                ])?;
+            }
+            Ok(())
+        })();
+        match write_res {
+            Ok(()) => {
+                let _ =
+                    connection.execute_batch("RELEASE SAVEPOINT nisar_recovery_telemetry_backfill");
+            }
+            Err(_) => {
+                let _ = connection.execute_batch(
+                    "ROLLBACK TO SAVEPOINT nisar_recovery_telemetry_backfill; RELEASE SAVEPOINT nisar_recovery_telemetry_backfill",
+                );
+            }
+        }
     }
 
     Ok(aggregates
@@ -6344,7 +6766,8 @@ mod telemetry_query_tests {
         store
             .connection
             .execute(
-                "INSERT INTO task_runtime VALUES (?1, 'running', 0, '2026-10-15T00:00:00Z', ?2)",
+                "INSERT INTO task_runtime(task_id, status, revision, updated_at, state_json) \
+                 VALUES (?1, 'running', 0, '2026-10-15T00:00:00Z', ?2)",
                 params![task_id, runtime],
             )
             .unwrap();
@@ -6482,7 +6905,8 @@ mod telemetry_query_tests {
         store
             .connection
             .execute(
-                "INSERT INTO task_runtime VALUES ('task', 'paused', 0, '2026-09-25T00:00:00Z', ?1)",
+                "INSERT INTO task_runtime(task_id, status, revision, updated_at, state_json) \
+                 VALUES ('task', 'paused', 0, '2026-09-25T00:00:00Z', ?1)",
                 [&runtime],
             )
             .unwrap();
