@@ -4118,12 +4118,16 @@ fn reconcile_orbit_recheck_cancellations(store: &mut TaskStore, orbit_gate: &Orb
         match store.load_scheduler_task(&entry.task_id) {
             Ok(Some(stored)) => {
                 // A pause (task-level keeps items queued; item-level moves
-                // them to paused) is a scheduling hold, not a cancellation:
-                // the row survives so a later resume keeps the attempt and
-                // backoff. Only an item that left the schedulable sets
-                // entirely (cancelled, terminal, task removed) clears it.
+                // them to paused) is a scheduling hold, not a cancellation,
+                // and an active in-flight recheck still owns its row until its
+                // finish updates or clears it: the row survives so a later
+                // resume or finish keeps the attempt and backoff instead of
+                // resetting to attempt 1. Only an item that left the
+                // active/schedulable sets entirely (cancelled, terminal, task
+                // removed) clears it.
                 if !stored.runtime.queued_item_ids.contains(&entry.item_id)
                     && !stored.runtime.paused_item_ids.contains(&entry.item_id)
+                    && !stored.runtime.active_item_ids.contains(&entry.item_id)
                 {
                     item_clears.push((entry.task_id.clone(), entry.item_id.clone()));
                 }
