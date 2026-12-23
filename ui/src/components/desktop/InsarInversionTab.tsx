@@ -84,7 +84,11 @@ import {
 } from "./InsarMintpyResultPanel";
 import { BurstSafePreflightCard } from "./BurstSafePreflightCard";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
-import { INSAR_PIPELINE_DISPLAY_STAGES } from "@/lib/insarPipelineStages";
+import {
+  INSAR_PIPELINE_DISPLAY_STAGES,
+  resolveInsarEffectiveRunState,
+  type InsarRunStageFailure,
+} from "@/lib/insarPipelineStages";
 
 export type InsarInversionSubStep = "03" | "04" | "05";
 
@@ -116,6 +120,8 @@ export interface InsarInversionRuntimeSummary {
 
 export interface InsarInversionTabProps {
   active: boolean;
+  /** Whether the parent InSAR page route is currently visible (false while hidden in #/settings). */
+  pageActive?: boolean;
   deployment?: Hyp3Deployment;
   jobs: Hyp3TrackedJob[];
   defaultOutputDir?: string | null;
@@ -201,6 +207,7 @@ function manifestSourceLabelKey(kind: IfgSourceKind) {
 
 export function InsarInversionTab({
   active,
+  pageActive = active,
   deployment = "basic",
   jobs,
   defaultOutputDir = null,
@@ -260,6 +267,8 @@ export function InsarInversionTab({
   const [pipelinePrepDone, setPipelinePrepDone] = useState<boolean>(false);
   const [lastRunElapsedMs, setLastRunElapsedMs] = useState<number | null>(null);
   const [localSafePreflightOpen, setLocalSafePreflightOpen] = useState<boolean>(false);
+  const [runStageFailure, setRunStageFailure] = useState<InsarRunStageFailure | null>(null);
+  const [runCancelled, setRunCancelled] = useState<boolean>(false);
 
   // Full MintPy pipeline + result interactive state
   const [runningPipeline, setRunningPipeline] = useState<boolean>(false);
@@ -292,6 +301,7 @@ export function InsarInversionTab({
   } | null>(null);
 
   const probedOnceRef = useRef<boolean>(false);
+  const wasPageActiveRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
   const runStartedAtRef = useRef<number | null>(null);
   const unsubPipelineRef = useRef<(() => void) | null>(null);
@@ -374,6 +384,8 @@ export function InsarInversionTab({
     setWorkspaceErrorCode(null);
     setPipelinePrepDone(false);
     setLastRunElapsedMs(null);
+    setRunStageFailure(null);
+    setRunCancelled(false);
     if (!runningPipeline) {
       setActivePipelineWs("");
     }
@@ -424,7 +436,10 @@ export function InsarInversionTab({
         );
         const chosen = preferredMatch ?? mintpyMatch ?? envs[0];
         if (chosen) {
-          setSelectedCondaPrefix((prev) => prev || chosen.env_prefix);
+          setSelectedCondaPrefix((prev) => {
+            if (prev && envs.some((e) => e.env_prefix === prev)) return prev;
+            return chosen.env_prefix;
+          });
         }
       }
     } catch {
@@ -433,12 +448,6 @@ export function InsarInversionTab({
       setProbingEnv(false);
     }
   }, [inspectExternalGisOverride]);
-
-  useEffect(() => {
-    if (!active || probedOnceRef.current) return;
-    probedOnceRef.current = true;
-    void runProbe();
-  }, [active, runProbe]);
 
   const detectedPackages = useMemo(() => {
     const set = new Set<string>();
@@ -480,6 +489,23 @@ export function InsarInversionTab({
     return detectedPackages.has("mintpy");
   }, [activeCondaEnvInfo, detectedPackages]);
 
+  useEffect(() => {
+    if (!pageActive) {
+      wasPageActiveRef.current = false;
+      return;
+    }
+    const firstProbe = !probedOnceRef.current;
+    const returningWhileMissing =
+      !wasPageActiveRef.current && probedOnceRef.current && !hasMintpy;
+    wasPageActiveRef.current = true;
+    if (firstProbe) {
+      probedOnceRef.current = true;
+      void runProbe();
+    } else if (returningWhileMissing) {
+      void runProbe();
+    }
+  }, [pageActive, runProbe, hasMintpy]);
+
   const resultMetaText = useMemo(() => {
     if (!overviewData?.shape || overviewData.shape.length < 2) return null;
     return t("panels.hyp3.workflowStep05ReadyMeta", {
@@ -490,6 +516,12 @@ export function InsarInversionTab({
   }, [overviewData?.dates?.length, overviewData?.shape, t]);
 
   useEffect(() => {
+    const effectiveState = resolveInsarEffectiveRunState({
+      runningPipeline,
+      pipelineState: pipelineStatus?.state ?? null,
+      runStageFailure,
+      runCancelled,
+    });
     onRuntimeStatusChange?.({
       mintpyReady: hasMintpy,
       envLabel:
@@ -498,7 +530,7 @@ export function InsarInversionTab({
       probing: probingEnv,
       stackCount: manifestStacks.length,
       activeStackName: activeStack?.name ?? null,
-      pipelineState: runningPipeline ? "running" : (pipelineStatus?.state ?? null),
+      pipelineState: effectiveState === "idle" ? null : effectiveState,
       hasResults: Boolean(overviewData && activePipelineWs),
       resultMeta: resultMetaText,
       activeError: pipelinePrescription?.summary ?? pipelineError ?? manifestError ?? workspaceError ?? null,
@@ -550,6 +582,8 @@ export function InsarInversionTab({
     pipelineStatus?.mode_quality,
     probingEnv,
     resultMetaText,
+    runCancelled,
+    runStageFailure,
     runningPipeline,
     t,
     workspaceError,
@@ -783,6 +817,10 @@ export function InsarInversionTab({
     setPipelineStatus(null);
     setPipelinePrepDone(false);
     setLastRunElapsedMs(null);
+    setRunStageFailure(null);
+    setRunCancelled(false);
+    setWorkspaceError(null);
+    setWorkspaceErrorCode(null);
     setOverviewData(null);
     setPixelData(null);
     setWeatherReport(null);
@@ -791,6 +829,7 @@ export function InsarInversionTab({
 
     let targetInputDir = "";
     let targetWsDir = "";
+    let phase: "prepare" | "mintpy" | "post" = "prepare";
 
     const cleanupStream = () => {
       unsubPipelineRef.current?.();
@@ -814,6 +853,7 @@ export function InsarInversionTab({
       setPipelinePrepDone(true);
       targetInputDir = prep.effective_input_dir || prep.workspace_dir;
       targetWsDir = prep.workspace_dir;
+      phase = "mintpy";
 
       setActivePipelineWs(targetWsDir);
 
@@ -864,6 +904,17 @@ export function InsarInversionTab({
       });
       if (!mountedRef.current) return;
       setPipelineStatus(runStatus);
+      if (runStatus.state === "cancelled") {
+        setRunCancelled(true);
+        return;
+      }
+      if (runStatus.state === "failed") {
+        if (runStatus.error) {
+          setPipelinePrescription(runStatus.error);
+        }
+        return;
+      }
+      phase = "post";
 
       // Pipeline finalizes the selected tropospheric correction into timeseries_base.h5; chain reversible corrections before querying results.
       const tempCohNum = Number.parseFloat(tempCohText.trim());
@@ -914,13 +965,31 @@ export function InsarInversionTab({
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      setPipelineErrorCode(extractInsarErrorCode(err));
-      setPipelineError(extractHyp3ErrorMessage(err));
-      if (targetWsDir) {
+      const errCode = extractInsarErrorCode(err);
+      const errMessage = extractHyp3ErrorMessage(err);
+      const cancelled = errCode === "INSAR_RUN_CANCELLED";
+      setPipelineErrorCode(errCode);
+      setPipelineError(errMessage);
+      if (cancelled) {
+        setRunCancelled(true);
+      }
+      if (phase === "prepare") {
+        setWorkspaceErrorCode(errCode);
+        setWorkspaceError(errMessage);
+        setRunStageFailure({ stage: "workspace_prepare", cancelled });
+      } else if (phase === "post") {
+        setRunStageFailure({ stage: "troposphere_corrections", cancelled });
+      }
+      // Post-processing failures must never be overwritten by the on-disk MintPy
+      // snapshot, which legitimately reports stages 2-6 as completed.
+      if (phase !== "post" && targetWsDir) {
         try {
           const finalSnap = await insarMintpyGetRunStatus(targetWsDir);
           if (!mountedRef.current) return;
           setPipelineStatus(finalSnap);
+          if (finalSnap.state === "cancelled") {
+            setRunCancelled(true);
+          }
           if (finalSnap.error) {
             setPipelinePrescription(finalSnap.error);
           }
@@ -1148,8 +1217,19 @@ export function InsarInversionTab({
     [overviewData?.mode_quality, correctionsReport?.mode_quality, pipelineStatus?.mode_quality],
   );
 
+  const effectiveRunState = useMemo(
+    () =>
+      resolveInsarEffectiveRunState({
+        runningPipeline,
+        pipelineState: pipelineStatus?.state ?? null,
+        runStageFailure,
+        runCancelled,
+      }),
+    [pipelineStatus?.state, runCancelled, runStageFailure, runningPipeline],
+  );
+
   const step04RunCompleted =
-    Boolean(overviewData && activePipelineWs) && pipelineStatus?.state !== "failed";
+    effectiveRunState === "completed" && Boolean(overviewData && activePipelineWs);
 
   const troposphereModeLabel = useMemo(() => {
     if (tropoMethod === "no") return t("panels.hyp3.pipelineStepTroposphereSkipped");
@@ -1165,85 +1245,129 @@ export function InsarInversionTab({
     const prepRunning =
       preparingWorkspace || (runningPipeline && !pipelinePrepDone && !anyStageStarted);
     const prepCompleted = pipelinePrepDone || Boolean(workspaceResult) || anyStageStarted;
-    const tropoRunning =
-      runningPipeline && pipelineStatus?.state === "completed" && !step04RunCompleted;
-    const tropoCompleted =
-      step04RunCompleted || (!runningPipeline && Boolean(correctionsReport));
+    const prepFailed =
+      runStageFailure?.stage === "workspace_prepare" ||
+      (Boolean(workspaceError) && !prepCompleted);
+    const tropoRunning = runningPipeline && pipelineStatus?.state === "completed";
+    const tropoFailed =
+      runStageFailure?.stage === "troposphere_corrections" && !runStageFailure.cancelled;
+    const tropoCancelled =
+      (runStageFailure?.stage === "troposphere_corrections" &&
+        Boolean(runStageFailure.cancelled)) ||
+      (effectiveRunState === "cancelled" && pipelineStatus?.state === "completed");
+    const tropoCompleted = effectiveRunState === "completed";
 
     return INSAR_PIPELINE_DISPLAY_STAGES.map((meta) => {
       if (meta.key === "workspace_prepare") {
-        const stepState = prepRunning
-          ? "running"
-          : prepCompleted
-            ? "completed"
-            : workspaceError
-              ? "failed"
+        const stepState = prepFailed
+          ? "failed"
+          : prepRunning
+            ? "running"
+            : prepCompleted
+              ? "completed"
               : "pending";
         return {
           key: meta.key,
           label: t(meta.labelKey),
-          stepState: stepState as "pending" | "running" | "completed" | "cached" | "failed",
+          stepState: stepState as
+            | "pending"
+            | "running"
+            | "completed"
+            | "cached"
+            | "failed"
+            | "cancelled",
           durationMs: undefined as number | undefined,
         };
       }
       if (meta.key === "troposphere_corrections") {
-        const stepState = tropoRunning
-          ? "running"
-          : tropoCompleted
-            ? "completed"
-            : pipelineStatus?.state === "failed"
-              ? "failed"
-              : "pending";
+        // Stage 7 only turns failed when the post-MintPy corrections/query failed;
+        // an earlier MintPy stage failure leaves it pending.
+        const stepState = tropoFailed
+          ? "failed"
+          : tropoCancelled
+            ? "cancelled"
+            : tropoRunning
+              ? "running"
+              : tropoCompleted
+                ? "completed"
+                : "pending";
         return {
           key: meta.key,
           label: `${t(meta.labelKey)} · ${troposphereModeLabel}`,
-          stepState: stepState as "pending" | "running" | "completed" | "cached" | "failed",
+          stepState: stepState as
+            | "pending"
+            | "running"
+            | "completed"
+            | "cached"
+            | "failed"
+            | "cancelled",
           durationMs: undefined as number | undefined,
         };
       }
       const matched = stageRecords.find((s) => s.step === meta.key);
       const isRunningStep = runningPipeline && pipelineStatus?.current_step === meta.key;
-      const isFailedStep = pipelineStatus?.state === "failed" && pipelineStatus?.current_step === meta.key;
-      const stepState = isRunningStep
-        ? "running"
-        : matched?.status === "completed"
-          ? "completed"
-          : matched?.status === "skipped_cached"
-            ? "cached"
-            : matched?.status === "failed"
-              ? "failed"
-              : isFailedStep
+      const isFailedStep =
+        effectiveRunState === "failed" &&
+        pipelineStatus?.state === "failed" &&
+        pipelineStatus?.current_step === meta.key;
+      const isCancelledStep =
+        effectiveRunState === "cancelled" &&
+        (pipelineStatus?.current_step === meta.key ||
+          matched?.status === "cancelled" ||
+          matched?.status === "running");
+      const stepState = isCancelledStep
+        ? "cancelled"
+        : isRunningStep
+          ? "running"
+          : matched?.status === "completed"
+            ? "completed"
+            : matched?.status === "skipped_cached"
+              ? "cached"
+              : matched?.status === "failed"
                 ? "failed"
-                : matched?.status === "running"
-                  ? "running"
-                  : "pending";
+                : matched?.status === "cancelled"
+                  ? "cancelled"
+                  : isFailedStep
+                    ? "failed"
+                    : matched?.status === "running"
+                      ? "running"
+                      : "pending";
       return {
         key: meta.key,
         label: t(meta.labelKey),
-        stepState: stepState as "pending" | "running" | "completed" | "cached" | "failed",
+        stepState: stepState as
+          | "pending"
+          | "running"
+          | "completed"
+          | "cached"
+          | "failed"
+          | "cancelled",
         durationMs: matched?.duration_ms,
       };
     });
   }, [
-    correctionsReport,
+    effectiveRunState,
     pipelinePrepDone,
     pipelineStatus,
     preparingWorkspace,
+    runStageFailure,
     runningPipeline,
-    step04RunCompleted,
     t,
     troposphereModeLabel,
     workspaceError,
     workspaceResult,
   ]);
 
-  const pipelineStateLabel = pipelineStatus
-    ? pipelineStatus.state === "completed"
+  const pipelineStateLabel =
+    effectiveRunState === "completed"
       ? t("panels.hyp3.pipelineStatusCompleted")
-      : pipelineStatus.state === "failed"
+      : effectiveRunState === "failed"
         ? t("panels.hyp3.pipelineStatusFailed")
-        : t("panels.hyp3.pipelineStatusRunning")
-    : null;
+        : effectiveRunState === "cancelled"
+          ? t("panels.hyp3.pipelineStatusCancelled")
+          : effectiveRunState === "running"
+            ? t("panels.hyp3.pipelineStatusRunning")
+            : null;
 
   const step04ElapsedMs = lastRunElapsedMs ?? totalStageDurationMs;
 
@@ -1836,6 +1960,23 @@ export function InsarInversionTab({
                   : t("panels.hyp3.inversionNoBatchSelectedHint")}
               </div>
 
+              {condaEnvs.length > 1 && (
+                <div className="space-y-1" data-testid="insar-conda-env-picker">
+                  <label className="text-[12px] font-medium text-sp-text-secondary">
+                    {t("panels.hyp3.envMintpyLabel")}
+                  </label>
+                  <SpSelect
+                    data-testid="insar-conda-env-select"
+                    value={effectiveCondaPrefix ?? ""}
+                    onChange={(v) => setSelectedCondaPrefix(v)}
+                    options={condaEnvs.map((e) => ({
+                      value: e.env_prefix,
+                      label: `${e.name} (${e.geo_packages.join(",") || "py"})`,
+                    }))}
+                  />
+                </div>
+              )}
+
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <label
@@ -1996,6 +2137,20 @@ export function InsarInversionTab({
                     <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
                   </button>
                 )}
+                <button
+                  type="button"
+                  data-testid="insar-probe-env-btn"
+                  disabled={probingEnv}
+                  onClick={() => void runProbe()}
+                  title={t("panels.hyp3.inversionRefreshEnvBtn")}
+                  aria-label={t("panels.hyp3.inversionRefreshEnvBtn")}
+                  className="eo-settings-btn-secondary h-9 w-9 !px-0 shrink-0"
+                >
+                  <RefreshCw
+                    className={cn("h-3.5 w-3.5", probingEnv && "animate-spin")}
+                    strokeWidth={1.75}
+                  />
+                </button>
               </div>
             </div>
           </aside>
@@ -2077,18 +2232,21 @@ export function InsarInversionTab({
                       base {pipelineStatus.timeseries_base_sha256.slice(0, 12)}
                     </span>
                   )}
-                  {pipelineStatus ? (
+                  {effectiveRunState !== "idle" ? (
                     <span
+                      data-testid="insar-pipeline-state-badge"
                       className={cn(
                         "rounded-sp-sm px-2 py-0.5 font-mono text-xs font-semibold tabular-nums",
-                        pipelineStatus.state === "completed"
+                        effectiveRunState === "completed"
                           ? "bg-sp-success-bg text-sp-success-text"
-                          : pipelineStatus.state === "failed"
+                          : effectiveRunState === "failed"
                             ? "bg-sp-danger-bg text-sp-danger-text"
-                            : "bg-sp-warning-bg text-sp-warning-text"
+                            : effectiveRunState === "cancelled"
+                              ? "border border-sp-line bg-sp-surface text-sp-text-muted"
+                              : "bg-sp-warning-bg text-sp-warning-text"
                       )}
                     >
-                      {totalStageDurationMs > 0
+                      {effectiveRunState === "completed" && totalStageDurationMs > 0
                         ? `${(totalStageDurationMs / 1000).toFixed(2)}s`
                         : pipelineStateLabel}
                     </span>
@@ -2111,17 +2269,19 @@ export function InsarInversionTab({
                   const statusLabel =
                     stepState === "running"
                       ? t("panels.hyp3.pipelineStatusRunning")
-                      : stepState === "cached"
-                        ? t("panels.hyp3.pipelineStatusCached")
-                        : stepState === "completed"
-                          ? stepMeta.key === "troposphere_corrections" && tropoMethod === "no"
-                            ? t("panels.hyp3.pipelineStatusSkipped")
-                            : stepMeta.durationMs
-                              ? `${stepMeta.durationMs}ms`
-                              : t("panels.hyp3.pipelineStatusCompleted")
-                          : stepState === "failed"
-                            ? t("panels.hyp3.pipelineStatusFailed")
-                            : t("panels.hyp3.pipelineStatusPending");
+                      : stepState === "cancelled"
+                        ? t("panels.hyp3.pipelineStatusCancelled")
+                        : stepState === "cached"
+                          ? t("panels.hyp3.pipelineStatusCached")
+                          : stepState === "completed"
+                            ? stepMeta.key === "troposphere_corrections" && tropoMethod === "no"
+                              ? t("panels.hyp3.pipelineStatusSkipped")
+                              : stepMeta.durationMs
+                                ? `${stepMeta.durationMs}ms`
+                                : t("panels.hyp3.pipelineStatusCompleted")
+                            : stepState === "failed"
+                              ? t("panels.hyp3.pipelineStatusFailed")
+                              : t("panels.hyp3.pipelineStatusPending");
 
                   return (
                     <li
@@ -2134,7 +2294,9 @@ export function InsarInversionTab({
                           ? "border-sp-accent-fill bg-sp-selected"
                           : stepState === "failed"
                             ? "border-sp-line bg-sp-danger-bg/60"
-                            : "border-sp-line bg-sp-surface"
+                            : stepState === "cancelled"
+                              ? "border-sp-line bg-sp-warning-bg/50"
+                              : "border-sp-line bg-sp-surface"
                       )}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
@@ -2147,6 +2309,11 @@ export function InsarInversionTab({
                           ) : stepState === "running" ? (
                             <RefreshCw
                               className="h-4 w-4 text-sp-text animate-spin"
+                              strokeWidth={1.75}
+                            />
+                          ) : stepState === "cancelled" ? (
+                            <Square
+                              className="h-4 w-4 text-sp-warning-text"
                               strokeWidth={1.75}
                             />
                           ) : stepState === "failed" ? (
@@ -2184,9 +2351,11 @@ export function InsarInversionTab({
                             ? "text-sp-success-text font-semibold"
                             : stepState === "running"
                               ? "text-sp-text font-semibold"
-                              : stepState === "failed"
-                                ? "text-sp-danger-text font-semibold"
-                                : "text-sp-text-muted"
+                              : stepState === "cancelled"
+                                ? "text-sp-warning-text font-semibold"
+                                : stepState === "failed"
+                                  ? "text-sp-danger-text font-semibold"
+                                  : "text-sp-text-muted"
                         )}
                       >
                         {statusLabel}

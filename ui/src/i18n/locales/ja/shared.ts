@@ -455,7 +455,7 @@ export const shared: Messages["shared"] = {
       service_unavailable: "サービス到達不能",
       not_required: "認証不要",
     },
-    agentNotConnectedReason: "InSAR 知微サービスはまだ本番環境に接続されていません",
+    agentNotConnectedReason: "EOStage アシスタントサービスはまだ本番環境に接続されていません",
   },
   searchCardSource: {
     timeRange: "{start} 〜 {end}",

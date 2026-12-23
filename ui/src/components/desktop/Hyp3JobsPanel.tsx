@@ -46,6 +46,8 @@ import {
 
 export interface Hyp3JobsPanelProps {
   active: boolean;
+  /** Parent-owned live deployment; keeps the panel in sync without stale prefs. */
+  deployment?: Hyp3Deployment;
   hideHeader?: boolean;
   onOpenAccountSettings?: () => void;
   onDownloadCompleted?: () => void;
@@ -60,6 +62,7 @@ type JobFilter = "all" | "active" | "succeeded" | "failed";
 
 export function Hyp3JobsPanel({
   active,
+  deployment,
   hideHeader = false,
   onOpenAccountSettings,
   onDownloadCompleted,
@@ -73,6 +76,7 @@ export function Hyp3JobsPanel({
     deployment: "basic",
     default_output_dir: null,
   });
+  const activeDeployment = deployment ?? prefs.deployment;
   const [jobs, setJobs] = useState<Hyp3TrackedJob[]>([]);
   const [activeDownloads, setActiveDownloads] = useState<Hyp3DownloadProgress[]>([]);
   const [userProfile, setUserProfile] = useState<Hyp3UserProfile | null>(null);
@@ -120,7 +124,7 @@ export function Hyp3JobsPanel({
       active_downloads: Hyp3DownloadProgress[];
     }) => {
       setReadiness(snap.earthdata_readiness);
-      setPrefs(snap.prefs);
+      setPrefs({ ...snap.prefs, ...(deployment ? { deployment } : {}) });
       setJobs(snap.jobs);
       setActiveDownloads(snap.active_downloads);
       reportJobs(snap.jobs);
@@ -139,8 +143,15 @@ export function Hyp3JobsPanel({
         onDownloadCompleted?.();
       }
     },
-    [onDownloadCompleted, reportJobs]
+    [deployment, onDownloadCompleted, reportJobs]
   );
+
+  useEffect(() => {
+    if (!deployment) return;
+    setPrefs((prev) =>
+      prev.deployment === deployment ? prev : { ...prev, deployment }
+    );
+  }, [deployment]);
 
   const loadLocalState = useCallback(async () => {
     try {
@@ -190,10 +201,10 @@ export function Hyp3JobsPanel({
     () =>
       jobs.some(
         (item) =>
-          item.deployment === prefs.deployment &&
+          item.deployment === activeDeployment &&
           (item.job.status_code === "PENDING" || item.job.status_code === "RUNNING")
       ),
-    [jobs, prefs.deployment]
+    [jobs, activeDeployment]
   );
 
   const hasActiveDownloads = useMemo(
@@ -207,10 +218,10 @@ export function Hyp3JobsPanel({
       return;
     }
     const timer = window.setInterval(() => {
-      void handleSync(prefs.deployment);
+      void handleSync(activeDeployment);
     }, 15000);
     return () => window.clearInterval(timer);
-  }, [active, handleSync, hasNonTerminalJobs, prefs.deployment, readiness, unauthorizedStopped]);
+  }, [active, handleSync, hasNonTerminalJobs, activeDeployment, readiness, unauthorizedStopped]);
 
   // Fast 1s local state refresh ONLY while a file download is actively streaming
   useEffect(() => {
@@ -228,7 +239,7 @@ export function Hyp3JobsPanel({
     try {
       const saved = await hyp3SavePrefs({
         ...prefs,
-        deployment: prefs.deployment,
+        deployment: activeDeployment,
         default_output_dir: picked.path,
       });
       setPrefs(saved);
@@ -246,13 +257,13 @@ export function Hyp3JobsPanel({
         if (!picked?.ok || !picked.path) return;
         const saved = await hyp3SavePrefs({
           ...prefs,
-          deployment: prefs.deployment,
+          deployment: activeDeployment,
           default_output_dir: picked.path,
         });
         setPrefs(saved);
         dir = saved.default_output_dir;
       }
-      await hyp3DownloadFile(prefs.deployment, jobId, filename, dir);
+      await hyp3DownloadFile(activeDeployment, jobId, filename, dir);
       await loadLocalState();
     } catch (err) {
       setErrorMsg(extractHyp3ErrorMessage(err));
@@ -261,7 +272,7 @@ export function Hyp3JobsPanel({
 
   const handleCancelDownload = async (jobId: string, filename: string) => {
     try {
-      await hyp3CancelDownload(prefs.deployment, jobId, filename);
+      await hyp3CancelDownload(activeDeployment, jobId, filename);
       await loadLocalState();
     } catch (err) {
       setErrorMsg(extractHyp3ErrorMessage(err));
@@ -271,14 +282,14 @@ export function Hyp3JobsPanel({
   const handleOpenFolder = async (jobId: string) => {
     setErrorMsg(null);
     try {
-      await hyp3OpenOutputDir(prefs.deployment, jobId);
+      await hyp3OpenOutputDir(activeDeployment, jobId);
     } catch (err) {
       setErrorMsg(extractHyp3ErrorMessage(err));
     }
   };
 
   const handleInspectProduct = async (jobId: string, filename: string) => {
-    const key = `${prefs.deployment}:${jobId}:${filename}`;
+    const key = `${activeDeployment}:${jobId}:${filename}`;
     if (inspectExpandedByKey[key]) {
       setInspectExpandedByKey((prev) => ({ ...prev, [key]: false }));
       return;
@@ -292,7 +303,7 @@ export function Hyp3JobsPanel({
       return next;
     });
     try {
-      const details = await hyp3InspectLocalProduct(prefs.deployment, jobId, filename);
+      const details = await hyp3InspectLocalProduct(activeDeployment, jobId, filename);
       setInspectedByKey((prev) => ({ ...prev, [key]: details }));
     } catch (err) {
       setInspectErrorByKey((prev) => ({
@@ -305,8 +316,8 @@ export function Hyp3JobsPanel({
   };
 
   const deploymentJobs = useMemo(
-    () => jobs.filter((item) => item.deployment === prefs.deployment),
-    [jobs, prefs.deployment]
+    () => jobs.filter((item) => item.deployment === activeDeployment),
+    [jobs, activeDeployment]
   );
 
   const filterCounts = useMemo(() => {
@@ -388,12 +399,12 @@ export function Hyp3JobsPanel({
     }
     for (const item of jobs) {
       const displayName = item.local_project_name?.trim() || item.job.name?.trim();
-      if (item.deployment === prefs.deployment && displayName) {
+      if (item.deployment === activeDeployment && displayName) {
         names.add(displayName);
       }
     }
     return [...names].slice(0, 20);
-  }, [jobs, prefs.deployment, userProfile?.job_names]);
+  }, [jobs, activeDeployment, userProfile?.job_names]);
 
   const pendingBatchItems = useMemo(() => {
     const list: Array<{ jobId: string; filename: string }> = [];
@@ -404,7 +415,7 @@ export function Hyp3JobsPanel({
         const isOnDisk = Boolean(local_downloads[file.filename]?.exists_on_disk);
         const isDownloading = activeDownloads.some(
           (d) =>
-            d.deployment === prefs.deployment &&
+            d.deployment === activeDeployment &&
             d.job_id === job.job_id &&
             d.filename === file.filename &&
             d.status === "downloading"
@@ -415,12 +426,12 @@ export function Hyp3JobsPanel({
       }
     }
     return list;
-  }, [activeDownloads, filteredJobs, prefs.deployment]);
+  }, [activeDownloads, filteredJobs, activeDeployment]);
 
   useEffect(() => {
     if (!active || batchQueue.length === 0 || batchDispatchingRef.current) return;
     const activeCount = activeDownloads.filter(
-      (d) => d.deployment === prefs.deployment && d.status === "downloading"
+      (d) => d.deployment === activeDeployment && d.status === "downloading"
     ).length;
     if (activeCount >= 2) return;
     const dir = prefs.default_output_dir;
@@ -433,7 +444,7 @@ export function Hyp3JobsPanel({
     void (async () => {
       try {
         for (const item of nextSlice) {
-          await hyp3DownloadFile(prefs.deployment, item.jobId, item.filename, dir);
+          await hyp3DownloadFile(activeDeployment, item.jobId, item.filename, dir);
         }
         setBatchQueue(restSlice);
         await loadLocalState();
@@ -450,7 +461,7 @@ export function Hyp3JobsPanel({
     batchQueue,
     loadLocalState,
     prefs.default_output_dir,
-    prefs.deployment,
+    activeDeployment,
   ]);
 
   const handleStartBatchDownload = async () => {
@@ -463,7 +474,7 @@ export function Hyp3JobsPanel({
       try {
         const saved = await hyp3SavePrefs({
           ...prefs,
-          deployment: prefs.deployment,
+          deployment: activeDeployment,
           default_output_dir: picked.path,
         });
         setPrefs(saved);
@@ -556,7 +567,7 @@ export function Hyp3JobsPanel({
               type="button"
               data-testid="hyp3-sync-jobs-btn"
               disabled={readiness !== "ready" || syncing}
-              onClick={() => void handleSync(prefs.deployment, remoteNameFilter)}
+              onClick={() => void handleSync(activeDeployment, remoteNameFilter)}
               className="eo-settings-btn-secondary h-7 px-2.5 text-[12px] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <RefreshCw className={cn("w-3.5 h-3.5", showSyncSpinner && "animate-spin")} strokeWidth={1.75} />
@@ -585,7 +596,7 @@ export function Hyp3JobsPanel({
                 type="button"
                 data-testid="hyp3-sync-project-btn"
                 disabled={readiness !== "ready" || syncing}
-                onClick={() => void handleSync(prefs.deployment, remoteNameFilter)}
+                onClick={() => void handleSync(activeDeployment, remoteNameFilter)}
                 className="eo-settings-btn-secondary h-7 px-2.5 text-[12px] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {t("panels.hyp3.syncByProjectBtn")}
@@ -887,7 +898,7 @@ export function Hyp3JobsPanel({
 
                         return (
                           <div
-                            key={`${prefs.deployment}:${job.job_id}`}
+                            key={`${activeDeployment}:${job.job_id}`}
                             data-testid={`hyp3-job-card-${job.job_id}`}
                             className="px-3 py-2 hover:bg-sp-hover/60 transition-colors space-y-1.5"
                           >
@@ -932,7 +943,7 @@ export function Hyp3JobsPanel({
                                 {job.files.map((file) => {
                                   const activeDl = activeDownloads.find(
                                     (d) =>
-                                      d.deployment === prefs.deployment &&
+                                      d.deployment === activeDeployment &&
                                       d.job_id === job.job_id &&
                                       d.filename === file.filename
                                   );
@@ -953,7 +964,7 @@ export function Hyp3JobsPanel({
                                         )
                                       : null;
                                   const pairDates = extractPairDatesFromFilename(file.filename);
-                                  const inspectKey = `${prefs.deployment}:${job.job_id}:${file.filename}`;
+                                  const inspectKey = `${activeDeployment}:${job.job_id}:${file.filename}`;
 
                                   return (
                                     <div key={file.filename} className="space-y-1.5">

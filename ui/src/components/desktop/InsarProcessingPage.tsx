@@ -108,6 +108,8 @@ function resolveModuleFromFocus(
 
 export interface InsarProcessingPageProps {
   scenes: readonly SceneRow[];
+  /** Whether the InSAR route is currently visible (false while hidden behind #/settings). */
+  active?: boolean;
   allMatchingSelected?: boolean;
   defaultJobName?: string | null;
   workbenchCheckedCount?: number;
@@ -155,6 +157,7 @@ function suggestJobName(seed?: string | null): string {
 
 export function InsarProcessingPage({
   scenes,
+  active = true,
   allMatchingSelected = false,
   defaultJobName,
   workbenchCheckedCount = 0,
@@ -193,6 +196,7 @@ export function InsarProcessingPage({
     useState<InsarInversionRuntimeSummary | null>(null);
 
   useEffect(() => {
+    if (!active) return;
     let cancelled = false;
     setEntryMintpyProbing(true);
     const probePromise = inspectExternalGisOverride
@@ -231,7 +235,7 @@ export function InsarProcessingPage({
     return () => {
       cancelled = true;
     };
-  }, [inspectExternalGisOverride]);
+  }, [active, inspectExternalGisOverride]);
 
   useEffect(() => {
     if (focusTabRequest?.tab) {
@@ -1669,7 +1673,7 @@ export function InsarProcessingPage({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {activeModule === "01" ? (
+            {activeModule === "01" || activeModule === "02" ? (
               <>
                 <div className="w-[clamp(120px,18vw,205px)] min-w-0">
                   <SpSelect
@@ -1711,7 +1715,7 @@ export function InsarProcessingPage({
                     strokeWidth={1.75}
                   />
                 </button>
-                {scenes.length > 0 && (
+                {activeModule === "01" && scenes.length > 0 && (
                   <button
                     type="button"
                     data-testid="insar-compose-toggle-right-btn"
@@ -1783,9 +1787,16 @@ export function InsarProcessingPage({
           </div>
         )}
 
-        {activeTab === "inversion" ? (
+        <div
+          data-testid="insar-inversion-canvas"
+          className={cn(
+            "flex-1 min-h-0 flex-col overflow-hidden",
+            activeTab === "inversion" ? "flex" : "hidden"
+          )}
+        >
           <InsarInversionTab
             active={activeTab === "inversion"}
+            pageActive={active}
             controlledByParent={true}
             activeSubStep={activeModule as "03" | "04" | "05"}
             onSelectSubStep={(s) => setActiveModule(s)}
@@ -1803,10 +1814,13 @@ export function InsarProcessingPage({
             onPreviewExportOnMap={onPreviewExportOnMap}
             inspectExternalGisOverride={inspectExternalGisOverride}
           />
-        ) : composeView === "jobs" ? (
+        </div>
+        {activeTab === "compose" &&
+          (composeView === "jobs" ? (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <Hyp3JobsPanel
               active={activeTab === "compose" && composeView === "jobs"}
+              deployment={deployment}
               hideHeader={true}
               onOpenAccountSettings={onOpenAccountSettings}
               onJobsChange={setLocalJobs}
@@ -1819,7 +1833,7 @@ export function InsarProcessingPage({
               }}
             />
           </div>
-        ) : (
+          ) : (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-sp-surface">
           {/* Compact Contextual Banners when Active */}
           {(readiness !== "ready" ||
@@ -2977,7 +2991,7 @@ export function InsarProcessingPage({
             )}
           </footer>
           </div>
-        )}
+          ))}
 
         <FloatingAgentDialog
           moduleTitle={t("panels.hyp3.floatingAgentTitle")}

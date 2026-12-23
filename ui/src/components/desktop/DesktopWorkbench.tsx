@@ -1675,7 +1675,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setSidebarExpanded(false);
       } else if (!compact && wasCompactAgentSplitRef.current) {
         wasCompactAgentSplitRef.current = false;
-        if (route !== "workbench") {
+        if (!isAutoCollapsedSidebarRoute(route)) {
           setSidebarExpanded(route === "settings" ? true : preferredSidebarExpandedRef.current);
         }
       }
@@ -15171,6 +15171,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             >
               <InsarProcessingPage
                 scenes={insarStagedScenes}
+                active={effectivePageRoute === "insar" && route !== "settings"}
                 allMatchingSelected={insarStagedAllMatching}
                 defaultJobName={insarStagedDefaultName}
                 workbenchCheckedCount={checkedScenes.length}

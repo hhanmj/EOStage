@@ -74,9 +74,11 @@ export function InsarWorkflowPhase1Rail({
         ? t("panels.hyp3.pipelineStatusRunning")
         : pipelineState === "failed"
           ? t("panels.hyp3.pipelineStatusFailed")
-          : t("panels.hyp3.workflowStep04PendingMeta", {
-              count: String(INSAR_PIPELINE_DISPLAY_STAGE_COUNT),
-            });
+          : pipelineState === "cancelled"
+            ? t("panels.hyp3.pipelineStatusCancelled")
+            : t("panels.hyp3.workflowStep04PendingMeta", {
+                count: String(INSAR_PIPELINE_DISPLAY_STAGE_COUNT),
+              });
 
   const step05Meta = hasResults && resultMeta ? resultMeta : t("panels.hyp3.workflowStep05PendingMeta");
 

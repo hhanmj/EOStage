@@ -20,3 +20,31 @@ export const INSAR_PIPELINE_DISPLAY_STAGES = [
 export const INSAR_PIPELINE_DISPLAY_STAGE_COUNT = INSAR_PIPELINE_DISPLAY_STAGES.length;
 
 export type InsarPipelineDisplayStageKey = (typeof INSAR_PIPELINE_DISPLAY_STAGES)[number]["key"];
+
+export type InsarRunStageFailureStage = "workspace_prepare" | "troposphere_corrections";
+
+export interface InsarRunStageFailure {
+  stage: InsarRunStageFailureStage;
+  cancelled?: boolean;
+}
+
+export type InsarEffectiveRunState = "idle" | "running" | "completed" | "failed" | "cancelled";
+
+/**
+ * Single source of truth for the Step 04 run outcome. Local post-processing
+ * failures (`runStageFailure`) and user cancellation (`runCancelled`) always
+ * win over a stale on-disk `pipelineStatus.state === "completed"`, so the
+ * header badge, timeline and workflow rail can never show a fake green 7/7.
+ */
+export function resolveInsarEffectiveRunState(input: {
+  runningPipeline: boolean;
+  pipelineState: string | null | undefined;
+  runStageFailure: InsarRunStageFailure | null;
+  runCancelled: boolean;
+}): InsarEffectiveRunState {
+  if (input.runningPipeline) return "running";
+  if (input.runCancelled || input.pipelineState === "cancelled") return "cancelled";
+  if (input.runStageFailure !== null || input.pipelineState === "failed") return "failed";
+  if (input.pipelineState === "completed") return "completed";
+  return "idle";
+}

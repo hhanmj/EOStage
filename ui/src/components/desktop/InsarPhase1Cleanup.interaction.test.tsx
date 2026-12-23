@@ -13,18 +13,23 @@ import {
   registerTestDesktopShellBridge,
 } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
-import { setHyp3TestAdapter } from "@/shell/api/hyp3";
+import { setHyp3TestAdapter, type Hyp3TestAdapter } from "@/shell/api/hyp3";
 import {
   setInsarMintpyTestAdapterForTests,
+  type InsarMintpyTestAdapter,
   type InsarModeQualityVerdict,
+  type InsarPipelineRunStatus,
 } from "@/shell/api/insarMintpy";
 import {
   setIfgManifestTestAdapterForTests,
+  type IfgManifestTestAdapter,
   type IfgStackSummary,
 } from "@/shell/api/ifgManifest";
 import { setCurrentLocale } from "@/i18n";
 import { MESSAGES } from "../../i18n/locales.ts";
 import { InsarInversionTab } from "./InsarInversionTab";
+import { InsarProcessingPage } from "./InsarProcessingPage";
+import type { ExternalGisInspectReport } from "@/lib/bridge";
 import { InsarMapHudAndInspector } from "./InsarMapOverlay";
 import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
@@ -89,8 +94,16 @@ function installInertWorkbenchBridge() {
   });
 }
 
-function installInsarAdapters(stack: IfgStackSummary, modeQuality?: InsarModeQualityVerdict) {
-  setHyp3TestAdapter({
+function installInsarAdapters(
+  stack: IfgStackSummary,
+  modeQuality?: InsarModeQualityVerdict,
+  overrides?: {
+    hyp3?: Partial<Hyp3TestAdapter>;
+    mintpy?: Partial<InsarMintpyTestAdapter>;
+    ifg?: Partial<IfgManifestTestAdapter>;
+  },
+) {
+  const baseHyp3: Hyp3TestAdapter = {
     getState: async () => ({
       earthdata_readiness: "ready",
       prefs: {
@@ -112,8 +125,9 @@ function installInsarAdapters(stack: IfgStackSummary, modeQuality?: InsarModeQua
       },
       costs_from_server: true,
     }),
-  });
-  setIfgManifestTestAdapterForTests({
+  };
+  setHyp3TestAdapter({ ...baseHyp3, ...(overrides?.hyp3 ?? {}) });
+  const baseIfg: IfgManifestTestAdapter = {
     listManifests: async () => ({
       manifest_path: "/tmp/ifg_product_manifest.v1.json",
       reconciled_hyp3_count: 0,
@@ -135,8 +149,9 @@ function installInsarAdapters(stack: IfgStackSummary, modeQuality?: InsarModeQua
       generated_files: ["smallbaselineApp.cfg"],
       warnings: [],
     }),
-  });
-  setInsarMintpyTestAdapterForTests({
+  };
+  setIfgManifestTestAdapterForTests({ ...baseIfg, ...(overrides?.ifg ?? {}) });
+  const baseMintpy: InsarMintpyTestAdapter = {
     runPipeline: async (request) => ({
       run_id: "run-phase1",
       workspace_dir: request.workspace_dir,
@@ -188,7 +203,8 @@ function installInsarAdapters(stack: IfgStackSummary, modeQuality?: InsarModeQua
       corrected_mm: [0, -1.5, -3.2],
       fitted_mm: [0, -1.6, -3.1],
     }),
-  });
+  };
+  setInsarMintpyTestAdapterForTests({ ...baseMintpy, ...(overrides?.mintpy ?? {}) });
 }
 
 test("Phase 1 (d): Step 04 replaces the duplicate runtime strip with one compact MintPy blocking hint above Run", async () => {
@@ -286,14 +302,19 @@ const PASS_VERDICT: InsarModeQualityVerdict = {
 function StatefulPhase1Tab({
   initialStep = "04",
   withMintpy = true,
+  pageActive = true,
+  inspectOverride,
 }: {
   initialStep?: "04" | "05";
   withMintpy?: boolean;
+  pageActive?: boolean;
+  inspectOverride?: () => Promise<ExternalGisInspectReport | null>;
 }) {
   const [step, setStep] = React.useState<"03" | "04" | "05">(initialStep);
   return (
     <InsarInversionTab
       active
+      pageActive={pageActive}
       controlledByParent
       activeSubStep={step}
       onSelectSubStep={setStep}
@@ -301,12 +322,16 @@ function StatefulPhase1Tab({
       jobs={[]}
       selectedBatchName={null}
       onSelectBatchName={() => {}}
-      inspectExternalGisOverride={async () => ({
-        installed: true,
-        conda_environments: withMintpy
-          ? [{ id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] }]
-          : [],
-      })}
+      onOpenRuntimeSettings={() => {}}
+      inspectExternalGisOverride={
+        inspectOverride ??
+        (async () => ({
+          installed: true,
+          conda_environments: withMintpy
+            ? [{ id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] }]
+            : [],
+        }))
+      }
     />
   );
 }
@@ -570,4 +595,550 @@ test("Phase 1 (c): Step 05 / InsarMapOverlay render localized scientific labels 
   assert.equal(MESSAGES.ja.panels.hyp3.kpiTemporalCoherence, "時間コヒーレンス");
   assert.equal(MESSAGES.ja.panels.hyp3.kpiFitRms, "フィット残差 (RMS)");
   assert.equal(MESSAGES.ja.panels.hyp3.inversionDerampLabel, "位相デトレンド");
+});
+
+const STAGE_KEYS = [
+  "workspace_prepare",
+  "load_data",
+  "modify_network",
+  "reference_point",
+  "correct_unwrap_error",
+  "invert_network",
+  "troposphere_corrections",
+] as const;
+
+const MINTBY_ENV_REPORT: ExternalGisInspectReport = {
+  ok: true,
+  platform: "darwin",
+  prefs: { custom_paths: {} },
+  toolchains: [],
+  conda_environments: [
+    {
+      id: "mintpy",
+      name: "mintpy",
+      source: "conda",
+      env_prefix: "/opt/conda/envs/mintpy",
+      python_path: "/opt/conda/envs/mintpy/bin/python",
+      python_version: "3.11.8",
+      geo_packages: ["mintpy"],
+      verified: true,
+      detail: "ready",
+    },
+  ],
+} as unknown as ExternalGisInspectReport;
+
+function baseHyp3Jobs(): { basic: any; plus: any } {
+  const make = (deployment: "basic" | "plus", id: string, project: string) => ({
+    deployment,
+    last_synced_at: "2026-12-23T00:00:00Z",
+    local_project_name: project,
+    job: {
+      job_id: id,
+      job_type: "INSAR_GAMMA",
+      name: project,
+      status_code: "SUCCEEDED",
+      credit_cost: 10,
+      job_parameters: {},
+      files: [],
+    },
+    local_downloads: {},
+  });
+  return {
+    basic: make("basic", "job-basic", "basic-batch"),
+    plus: make("plus", "job-plus", "plus-batch"),
+  };
+}
+
+test("Phase 1 (e): InsarProcessingPage keeps InsarInversionTab mounted across 04 -> 02 -> 04, preserving results, 7-stage state and tropoMethod", async () => {
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT);
+  const view = render(
+    <InsarProcessingPage
+      scenes={[]}
+      focusTabRequest={{ tab: "inversion", nonce: 1 }}
+      onOpenAccountSettings={() => {}}
+      inspectExternalGisOverride={async () => MINTBY_ENV_REPORT}
+    />,
+  );
+  try {
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-module-03-view") !== null);
+      assert.ok(view.getByTestId("insar-inversion-batch-batch-phase1") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-step03-next-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-module-04-view") !== null);
+      assert.ok(view.getByTestId("insar-tropo-method-select") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-tropo-method-select"));
+    fireEvent.click(view.getByRole("option", { name: "高程相关经验法" }));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-tropo-method-select").textContent?.includes("高程相关经验法"));
+    });
+    fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
+    });
+
+    // Leave Step 04 for Step 02 (unmounts Step 04 JSX but keeps InsarInversionTab state).
+    fireEvent.click(view.getByTestId("insar-compose-subview-jobs"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("hyp3-jobs-panel") !== null);
+      assert.equal(view.queryByTestId("insar-module-04-view"), null);
+    });
+
+    // Return to Step 04: completion summary, 7-stage state and modified tropoMethod survive.
+    fireEvent.click(view.getByTestId("insar-module-04-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-module-04-view") !== null);
+      assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
+      assert.ok(view.getByTestId("insar-step04-elapsed").textContent?.includes("总耗时"));
+      assert.ok(
+        view.getByTestId("insar-step04-completion-summary").querySelector('[data-testid="insar-mode-quality-card"]') !== null,
+      );
+      for (const key of STAGE_KEYS) {
+        assert.equal(
+          view.getByTestId(`insar-pipeline-step-${key}`).getAttribute("data-step-state"),
+          "completed",
+          `stage ${key} should stay completed across step switching`,
+        );
+      }
+      assert.ok(
+        view.getByTestId("insar-pipeline-step-troposphere_corrections").textContent?.includes("高程相关经验法"),
+      );
+      assert.ok(view.getByTestId("insar-tropo-method-select").textContent?.includes("高程相关经验法"));
+    });
+
+    // Results also survive when advancing to Step 05 via the explicit CTA.
+    fireEvent.click(view.getByTestId("insar-step04-next-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-module-05-view") !== null);
+      assert.ok(view.getByTestId("insar-mintpy-result-panel") !== null);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Phase 1 (f1): tropoMethod=no renders the troposphere stage as 已跳过", async () => {
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT);
+  const view = render(renderTab("04"));
+  try {
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-tropo-method-select") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-tropo-method-select"));
+    fireEvent.click(view.getByRole("option", { name: "关闭 (no)" }));
+    fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
+      const troposphere = view.getByTestId("insar-pipeline-step-troposphere_corrections");
+      assert.equal(troposphere.getAttribute("data-step-state"), "completed");
+      assert.ok(troposphere.textContent?.includes("已跳过"));
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Phase 1 (f2): mid-stage MintPy failure marks the failed stage failed but keeps Stage 7 pending", async () => {
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT, {
+    mintpy: {
+      runPipeline: async (request) => ({
+        run_id: "run-mid-fail",
+        workspace_dir: request.workspace_dir,
+        mintpy_dir: `${request.workspace_dir}/mintpy`,
+        state: "failed",
+        current_step: "load_data",
+        stages: [
+          {
+            step: "load_data",
+            status: "failed",
+            fingerprint: "f1",
+            duration_ms: 12,
+            skipped_cached: false,
+            finished_at: "2026-12-23T00:00:01Z",
+          },
+        ],
+        cfg_path: `${request.workspace_dir}/mintpy/smallbaselineApp.cfg`,
+        updated_at: "2026-12-23T00:00:01Z",
+        error: { code: "MINT_LOAD_FAILED", summary: "load_data failed", actionable_fix: "check stack" },
+        logs_tail: ["load_data failed"],
+      }),
+    },
+  });
+  const view = render(renderTab("04"));
+  try {
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-run-mintpy-pipeline-btn") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("insar-pipeline-step-load_data").getAttribute("data-step-state"),
+        "failed",
+      );
+      // Stage 7 must stay pending: the run never reached post-MintPy corrections.
+      assert.equal(
+        view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"),
+        "pending",
+      );
+      assert.ok(view.getByTestId("insar-pipeline-state-badge").textContent?.includes("失败"));
+      assert.equal(view.queryByTestId("insar-step04-completion-summary"), null);
+      assert.ok(view.getByTestId("insar-pipeline-error-alert") !== null);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Phase 1 (f3): post-MintPy queryResult failure shows failed, never a fake green completed", async () => {
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT, {
+    mintpy: {
+      queryResult: async () => {
+        throw new Error("queryResult backend timeout");
+      },
+    },
+  });
+  const view = render(renderTab("04"));
+  try {
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-run-mintpy-pipeline-btn") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    await waitFor(() => {
+      const badge = view.getByTestId("insar-pipeline-state-badge");
+      assert.ok(badge.textContent?.includes("失败"));
+      assert.equal(badge.textContent?.includes("已完成"), false);
+      assert.equal(
+        view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"),
+        "failed",
+      );
+      assert.equal(
+        view.getByTestId("insar-pipeline-step-invert_network").getAttribute("data-step-state"),
+        "completed",
+      );
+      assert.equal(view.queryByTestId("insar-step04-completion-summary"), null);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Phase 1 (f4): cancelling a run shows 已取消 on the interrupted stage and never falls back to running", async () => {
+  let resolveRun!: (status: InsarPipelineRunStatus) => void;
+  let cancelCalls = 0;
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT, {
+    mintpy: {
+      runPipeline: () =>
+        new Promise<InsarPipelineRunStatus>((resolve) => {
+          resolveRun = resolve;
+        }),
+      cancelRun: async () => {
+        cancelCalls += 1;
+        return true;
+      },
+    },
+  });
+  const view = render(renderTab("04"));
+  try {
+    await waitFor(() => assert.ok(view.getByTestId("insar-run-mintpy-pipeline-btn") !== null));
+    fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    await waitFor(() => {
+      assert.equal(typeof resolveRun, "function");
+      assert.ok(view.getByTestId("insar-cancel-mintpy-btn") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-cancel-mintpy-btn"));
+    await waitFor(() => assert.equal(cancelCalls, 1));
+    resolveRun({
+      run_id: "run-cancelled",
+      workspace_dir: "/workspace/batch-phase1",
+      mintpy_dir: "/workspace/batch-phase1/mintpy",
+      state: "cancelled",
+      current_step: "load_data",
+      stages: [
+        {
+          step: "load_data",
+          status: "running",
+          fingerprint: "f1",
+          duration_ms: 0,
+          skipped_cached: false,
+          finished_at: "2026-12-23T00:00:01Z",
+        },
+      ],
+      cfg_path: "/workspace/batch-phase1/mintpy/smallbaselineApp.cfg",
+      updated_at: "2026-12-23T00:00:01Z",
+      logs_tail: [],
+    });
+    await waitFor(() => {
+      const badge = view.getByTestId("insar-pipeline-state-badge");
+      assert.ok(badge.textContent?.includes("已取消"));
+      assert.equal(badge.textContent?.includes("运行中"), false);
+      assert.equal(
+        view.getByTestId("insar-pipeline-step-load_data").getAttribute("data-step-state"),
+        "cancelled",
+      );
+      assert.equal(
+        view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"),
+        "pending",
+      );
+      assert.equal(view.queryByTestId("insar-step04-completion-summary"), null);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Phase 1 (g): Step 02 keeps the single top-bar deployment selector/quota and passes live deployment to Hyp3JobsPanel", async () => {
+  const { basic, plus } = baseHyp3Jobs();
+  const synced: string[] = [];
+  const saved: string[] = [];
+  const accountRequests: string[] = [];
+  installInsarAdapters(PHASE1_STACK, undefined, {
+    hyp3: {
+      getState: async () => ({
+        earthdata_readiness: "ready",
+        prefs: { deployment: "basic", default_output_dir: "/tmp/hyp3" },
+        jobs: [basic, plus],
+        active_downloads: [],
+      }),
+      refreshAccountAndCosts: async (dep) => {
+        accountRequests.push(dep);
+        return {
+          user: {
+            user_id: `user-${dep}`,
+            credits_per_month: 8000,
+            remaining_credits: dep === "plus" ? 7000 : 5000,
+          },
+          costs: {
+            rtc_gamma_by_resolution: { "30": 5 },
+            insar_gamma_by_looks: { "20x4": 10, "10x2": 15 },
+            insar_isce_burst_cost: 1,
+            insar_isce_multi_burst_by_looks: {},
+          },
+          costs_from_server: true,
+        };
+      },
+      savePrefs: async (prefs) => {
+        saved.push(prefs.deployment);
+        return prefs;
+      },
+      syncJobs: async (dep) => {
+        synced.push(dep);
+        return { jobs: dep === "plus" ? [plus] : [basic], truncated: false, synced_at: "2026-12-23T00:00:00Z" };
+      },
+    },
+  });
+  const view = render(
+    <InsarProcessingPage
+      scenes={[]}
+      focusTabRequest={{ tab: "compose", composeView: "jobs", nonce: 1 }}
+      onOpenAccountSettings={() => {}}
+      inspectExternalGisOverride={async () => MINTBY_ENV_REPORT}
+    />,
+  );
+  try {
+    await waitFor(() => {
+      assert.ok(view.getByTestId("hyp3-jobs-panel") !== null);
+      assert.ok(view.getByTestId("hyp3-deployment-select") !== null);
+      assert.ok(view.getByTestId("hyp3-credits-badge") !== null);
+      assert.ok(view.getByTestId("hyp3-refresh-credits-btn") !== null);
+      assert.equal(view.queryByTestId("hyp3-panel-deployment-select"), null);
+      assert.ok(view.getByTestId("hyp3-job-card-job-basic") !== null);
+    });
+    assert.equal(view.queryByTestId("hyp3-job-card-job-plus"), null);
+
+    fireEvent.click(view.getByTestId("hyp3-deployment-select"));
+    fireEvent.click(view.getByRole("option", { name: /HyP3\+/ }));
+    await waitFor(() => {
+      assert.ok(saved.includes("plus"));
+      assert.ok(view.getByTestId("hyp3-job-card-job-plus") !== null);
+      assert.equal(view.queryByTestId("hyp3-job-card-job-basic"), null);
+    });
+
+    // Panel sync actions immediately target the new deployment (no stale prefs.deployment).
+    fireEvent.click(view.getByTestId("hyp3-sync-jobs-btn"));
+    await waitFor(() => {
+      assert.ok(synced.includes("plus"));
+      assert.equal(synced.includes("basic"), false);
+    });
+    await waitFor(() => assert.ok(accountRequests.includes("plus")));
+  } finally {
+    cleanup();
+  }
+});
+
+test("Phase 1 (h1): insar-probe-env-btn recovers from the missing-MintPy blocking hint without restart", async () => {
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT);
+  let probeCalls = 0;
+  const inspectOverride = async (): Promise<ExternalGisInspectReport> => {
+    probeCalls += 1;
+    if (probeCalls === 1) {
+      return { ...MINTBY_ENV_REPORT, conda_environments: [] } as ExternalGisInspectReport;
+    }
+    return MINTBY_ENV_REPORT;
+  };
+  const view = render(
+    <StatefulPhase1Tab initialStep="04" inspectOverride={inspectOverride} />,
+  );
+  try {
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-mintpy-blocking-hint") !== null);
+      assert.ok(view.getByTestId("insar-probe-env-btn") !== null);
+    });
+    assert.equal(probeCalls, 1);
+    fireEvent.click(view.getByTestId("insar-probe-env-btn"));
+    await waitFor(() => {
+      assert.equal(probeCalls, 2);
+      assert.equal(view.queryByTestId("insar-mintpy-blocking-hint"), null);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Phase 1 (h2): returning to #/insar from #/settings re-probes MintPy automatically when it was missing", async () => {
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT);
+  let probeCalls = 0;
+  const inspectOverride = async (): Promise<ExternalGisInspectReport> => {
+    probeCalls += 1;
+    if (probeCalls === 1) {
+      return { ...MINTBY_ENV_REPORT, conda_environments: [] } as ExternalGisInspectReport;
+    }
+    return MINTBY_ENV_REPORT;
+  };
+  const view = render(
+    <StatefulPhase1Tab initialStep="04" pageActive={true} inspectOverride={inspectOverride} />,
+  );
+  try {
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-mintpy-blocking-hint") !== null);
+    });
+    assert.equal(probeCalls, 1);
+    // Page hidden behind #/settings, then re-activated: probe must run again without a restart.
+    view.rerender(
+      <StatefulPhase1Tab initialStep="04" pageActive={false} inspectOverride={inspectOverride} />,
+    );
+    view.rerender(
+      <StatefulPhase1Tab initialStep="04" pageActive={true} inspectOverride={inspectOverride} />,
+    );
+    await waitFor(() => {
+      assert.equal(probeCalls, 2);
+      assert.equal(view.queryByTestId("insar-mintpy-blocking-hint"), null);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Phase 1 (i): narrow-viewport compact Agent split does not re-expand the activity rail on entering #/insar", async () => {
+  installInertWorkbenchBridge();
+  const originalWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
+  try {
+    window.history.replaceState({}, "", "/?panel=open#/agent");
+    const view = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+    await waitFor(() => {
+      const rail = view.container.querySelector("[data-sidebar-state]") as HTMLElement | null;
+      assert.ok(rail !== null);
+    });
+    // Enter #/insar from the compact Agent split.
+    await waitFor(() => assert.ok(view.getByTestId("rail-nav-insar") !== null));
+    fireEvent.click(view.getByTestId("rail-nav-insar"));
+    await waitFor(() => {
+      const rail = view.container.querySelector("[data-sidebar-state]") as HTMLElement;
+      assert.equal(rail.dataset.sidebarState, "collapsed");
+      assert.equal(rail.style.width, "52px");
+    });
+    cleanup();
+  } finally {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+    window.history.replaceState({}, "", "/");
+  }
+});
+
+test("Phase 1 (f5): workspace_prepare failure during Run renders Stage 1 failed and the workflow rail shows failed", async () => {
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT, {
+    ifg: {
+      prepareWorkspace: async () => {
+        throw new Error("prepare workspace boom");
+      },
+    },
+  });
+  const view = render(
+    <InsarProcessingPage
+      scenes={[]}
+      focusTabRequest={{ tab: "inversion", nonce: 1 }}
+      onOpenAccountSettings={() => {}}
+      inspectExternalGisOverride={async () => MINTBY_ENV_REPORT}
+    />,
+  );
+  try {
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-module-03-view") !== null);
+      assert.ok(view.getByTestId("insar-inversion-batch-batch-phase1") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-step03-next-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-run-mintpy-pipeline-btn") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("insar-pipeline-step-workspace_prepare").getAttribute("data-step-state"),
+        "failed",
+      );
+      // Stages 2-7 stay pending; the run never started the MintPy stages.
+      for (const key of STAGE_KEYS.slice(1)) {
+        assert.equal(
+          view.getByTestId(`insar-pipeline-step-${key}`).getAttribute("data-step-state"),
+          "pending",
+          `stage ${key} must stay pending after workspace_prepare failure`,
+        );
+      }
+      assert.ok(view.getByTestId("insar-pipeline-state-badge").textContent?.includes("失败"));
+      // Workflow rail step 04 reflects failed instead of the idle "7 stages · MintPy SBAS" meta.
+      assert.ok(view.getByTestId("insar-module-04-btn").textContent?.includes("失败"));
+      assert.equal(view.queryByTestId("insar-step04-completion-summary"), null);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Phase 1 (h3): multi-Conda machines keep the insar-conda-env-select accessible in Step 04", async () => {
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT);
+  const multiEnvReport = {
+    ...MINTBY_ENV_REPORT,
+    conda_environments: [
+      {
+        id: "base",
+        name: "base",
+        source: "conda",
+        env_prefix: "/opt/conda/envs/base",
+        python_path: "/opt/conda/envs/base/bin/python",
+        python_version: "3.11.8",
+        geo_packages: ["gdal"],
+        verified: true,
+        detail: "ready",
+      },
+      ...(MINTBY_ENV_REPORT.conda_environments ?? []),
+    ],
+  } as unknown as ExternalGisInspectReport;
+  const view = render(
+    <StatefulPhase1Tab initialStep="04" inspectOverride={async () => multiEnvReport} />,
+  );
+  try {
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-conda-env-select") !== null);
+    });
+    const select = view.getByTestId("insar-conda-env-select");
+    assert.ok(select.textContent?.includes("mintpy"));
+    fireEvent.click(select);
+    fireEvent.click(view.getByRole("option", { name: /^base / }));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-conda-env-select").textContent?.includes("base"));
+    });
+  } finally {
+    cleanup();
+  }
 });
