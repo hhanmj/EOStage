@@ -317,10 +317,24 @@ fn perf_w1a_1000_sequential_progress_writes() {
         assert_eq!(rev, i);
     }
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    println!("PERF_W1A_PROGRESS_1000_MS={elapsed_ms:.2}");
+    let verify_conn = Connection::open(database.path()).expect("open verify");
+    let journal_mode: String = verify_conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .expect("journal_mode");
+    assert_eq!(journal_mode, "wal");
+    // PRAGMA synchronous is per-connection and asserted directly in
+    // perf_w1a_pragmas_and_summary_invalidation_triggers; keep the ceiling
+    // tight in release while allowing loaded Windows debug CI runners headroom
+    // above synchronous=FULL (10s+ for 1,000 commits).
+    let limit_ms = if cfg!(debug_assertions) {
+        3_000.0
+    } else {
+        300.0
+    };
+    println!("PERF_W1A_PROGRESS_1000_MS={elapsed_ms:.2} limit_ms={limit_ms:.0}");
     assert!(
-        elapsed_ms < 300.0,
-        "1,000 sequential progress writes took {elapsed_ms:.2}ms (target <300ms)"
+        elapsed_ms < limit_ms,
+        "1,000 sequential progress writes took {elapsed_ms:.2}ms (target <{limit_ms:.0}ms)"
     );
 }
 
@@ -611,8 +625,9 @@ fn perf_w1a_p1_1_tampered_large_nisar_anchor_rejected_and_cas_populates_cache() 
         })
         .expect("create task");
 
-    // 1. Valid >256 KiB anchor inserted directly with NULL cache columns:
-    //    core_restore defers it, then load_task_page verifies & materializes it.
+    // 1. Valid >256 KiB anchor inserted directly with NULL cache columns (simulating v45 upgrade):
+    //    core_restore defers it, a read-only WAL handle still verifies and returns totals,
+    //    and a writer handle backfills the cache so subsequent core_restore calls project them.
     let (lineage, record_sha256, canonical) = build_large_nisar_anchor(300 * 1024);
     drop(store);
     let conn = Connection::open(database.path()).expect("raw insert");
@@ -630,7 +645,33 @@ fn perf_w1a_p1_1_tampered_large_nisar_anchor_rejected_and_cas_populates_cache() 
     .expect("insert large anchor");
     drop(conn);
 
-    let store = TaskStore::open(database.path()).expect("reopen");
+    let ro_store = TaskStore::open_wal_read_only(database.path()).expect("open read-only WAL");
+    assert!(ro_store.is_read_only());
+    assert!(ro_store
+        .task_has_uncached_large_nisar_anchor("nisar-p1-1-task")
+        .expect("check uncached large anchor"));
+    let ro_cold = ro_store.core_restore(false).expect("ro cold core_restore");
+    assert_eq!(ro_cold.tasks[0].reusable_verified_bytes, None);
+    let ro_verified = ro_store
+        .verify_nisar_subset_recovery_telemetry("nisar-p1-1-task")
+        .expect("read-only handle must still verify >256 KiB anchor");
+    assert_eq!(ro_verified, Some((4_096, 1_024)));
+    let ro_page = ro_store
+        .load_task_page(&insar_core::StoreTaskPageRequest {
+            task_id: "nisar-p1-1-task".to_owned(),
+            expected_revision: 0,
+            page_index: 0,
+            page_size: 10,
+        })
+        .expect("read-only load_task_page must verify without writing");
+    assert_eq!(ro_page.task_id, "nisar-p1-1-task");
+    // Read-only handle must not have mutated the cache columns.
+    assert!(ro_store
+        .task_has_uncached_large_nisar_anchor("nisar-p1-1-task")
+        .expect("still uncached after read-only verify"));
+    drop(ro_store);
+
+    let store = TaskStore::open(database.path()).expect("reopen writer");
     let page = store
         .load_task_page(&insar_core::StoreTaskPageRequest {
             task_id: "nisar-p1-1-task".to_owned(),
@@ -640,6 +681,9 @@ fn perf_w1a_p1_1_tampered_large_nisar_anchor_rejected_and_cas_populates_cache() 
         })
         .expect("load_task_page must verify & cache >256 KiB anchor");
     assert_eq!(page.task_id, "nisar-p1-1-task");
+    assert!(!store
+        .task_has_uncached_large_nisar_anchor("nisar-p1-1-task")
+        .expect("cache populated after writer backfill"));
     let after_page = store.core_restore(false).expect("core_restore after page");
     assert_eq!(after_page.tasks[0].reusable_verified_bytes, Some(4_096));
     assert_eq!(after_page.tasks[0].reused_verified_bytes, Some(1_024));

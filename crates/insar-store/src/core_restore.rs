@@ -888,9 +888,37 @@ impl TaskStore {
         })
     }
 
+    /// Whether this `TaskStore` handle is read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Cheap indexed check for whether a task has any large (>256 KiB) NISAR
+    /// science checkpoint anchor whose verified recovery telemetry cache is
+    /// still missing or stale (e.g. upgraded from schema v45).
+    pub fn task_has_uncached_large_nisar_anchor(&self, task_id: &str) -> Result<bool, StoreError> {
+        let anchor_kind = crate::repository::NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND;
+        let threshold = i64::try_from(NISAR_RECOVERY_COLD_VERIFY_MAX_BYTES)
+            .map_err(|_| StoreError::invalid("NISAR cold verify threshold overflow"))?;
+        let exists: i64 = self.connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM nisar_subset_execution_anchors_v2
+                WHERE task_id = ?1
+                  AND anchor_kind = ?2
+                  AND octet_length(canonical_json) > ?3
+                  AND (verified_record_sha256 IS NULL OR verified_record_sha256 != record_sha256)
+            )",
+            params![task_id, anchor_kind, threshold],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// Run full canonical JSON re-serialization and SHA-256 verification on one
     /// NISAR subset task's science checkpoint anchors (deferred during cold
-    /// `core_restore` for large >256 KiB anchors) and cache the verified summary.
+    /// `core_restore` for large >256 KiB anchors) and cache the verified summary
+    /// when called on a writable autocommit handle. On read-only handles this
+    /// still verifies and returns the exact recovery totals without writing.
     pub fn verify_nisar_subset_recovery_telemetry(
         &self,
         task_id: &str,
@@ -1504,13 +1532,11 @@ impl TaskStore {
         request.validate().map_err(StoreError::invalid)?;
         let task = load_compact_task_connection(&self.connection, &request.task_id)?
             .ok_or(StoreError::NotFound)?;
-        if !self.read_only
-            && self.connection.is_autocommit()
-            && task.snapshot.candidates.iter().any(is_nisar_subset_v2_item)
-        {
-            // Verify and materialize any cold-migrated >256 KiB NISAR anchors when
-            // expanding the task detail page so future core_restore calls project
-            // verified reusable_verified_bytes without re-hashing on startup.
+        if task.snapshot.candidates.iter().any(is_nisar_subset_v2_item) {
+            // Verify any cold-migrated >256 KiB NISAR anchors on both read-only
+            // and writable handles; persistence happens automatically when this
+            // handle is writable and in autocommit mode so future core_restore
+            // calls project verified reusable_verified_bytes without re-hashing.
             let _ = self.verify_nisar_subset_recovery_telemetry(&request.task_id)?;
         }
         let source_total_bytes = frozen_selected_source_total_bytes(
