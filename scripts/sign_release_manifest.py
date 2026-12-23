@@ -533,7 +533,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build, sign, and verify EOStage release-manifest.v1.json with Ed25519."
     )

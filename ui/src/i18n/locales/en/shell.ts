@@ -934,6 +934,7 @@ export const shell: Messages["shell"] = {
     downloadedFallback: "Installer verified and saved locally. Run it to overwrite or reinstall this version.",
     launchedSuccess: "Installer verified and launched. Follow the system installer prompt to finish updating.",
     launchedWindowsExit: "Installer verified and launched. EOStage will close automatically to finish updating.",
+    launchedMacosRestart: "Update verified. EOStage will replace itself in place and relaunch automatically.",
     launchedMacosDmg: "Installer verified and launched. Drag EOStage into Applications to replace and relaunch.",
     alreadyInProgress: "An update download is already in progress.",
     notificationBadge: "Update",

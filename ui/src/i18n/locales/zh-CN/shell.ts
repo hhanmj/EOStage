@@ -932,6 +932,7 @@ export const shell = {
     downloadedFallback: "安装包已校验保存至本机，请运行安装包覆盖安装当前版本。",
     launchedSuccess: "安装包校验通过并已启动安装程序，请按系统提示完成更新。",
     launchedWindowsExit: "安装包校验通过并已启动安装程序，EOStage 将自动退出以便完成更新。",
+    launchedMacosRestart: "新版应用校验通过，正在原地替换并自动重启。",
     launchedMacosDmg: "已打开安装包，请拖入「应用程序」替换并重新启动",
     alreadyInProgress: "正在下载并校验安装包，请勿重复提交。",
     notificationBadge: "更新",

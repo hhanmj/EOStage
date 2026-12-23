@@ -652,7 +652,9 @@ export function canInstallInApp(update: AppUpdateCheckResultView | null | undefi
   if (!update) return false;
   const strategy = (update.install_strategy ?? "").trim();
   return (
-    (strategy === "macos_installer" || strategy === "windows_installer") &&
+    (strategy === "macos_app_tar_gz" ||
+      strategy === "macos_installer" ||
+      strategy === "windows_installer") &&
     Boolean(update.latest_version?.trim()) &&
     Boolean(update.installer_asset_name?.trim()) &&
     Boolean(update.installer_download_url?.trim()) &&
@@ -663,6 +665,7 @@ export function canInstallInApp(update: AppUpdateCheckResultView | null | undefi
 export type AppUpdateInstallMessageKey =
   | "shell.appUpdate.downloadedFallback"
   | "shell.appUpdate.launchedMacosDmg"
+  | "shell.appUpdate.launchedMacosRestart"
   | "shell.appUpdate.launchedWindowsExit"
   | "shell.appUpdate.launchedSuccess";
 
@@ -672,6 +675,9 @@ export function resolveInstallSuccessMessage(
 ): string {
   if (!res.launched) {
     return translateFn("shell.appUpdate.downloadedFallback");
+  }
+  if (res.install_strategy === "macos_app_tar_gz") {
+    return translateFn("shell.appUpdate.launchedMacosRestart");
   }
   if (res.install_strategy === "macos_installer") {
     return translateFn("shell.appUpdate.launchedMacosDmg");

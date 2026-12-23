@@ -934,6 +934,7 @@ export const shell: Messages["shell"] = {
     downloadedFallback: "インストーラーをローカルに保存しました。実行して上書き更新してください。",
     launchedSuccess: "インストーラーを検証し起動しました。画面の指示に従って更新を完了してください。",
     launchedWindowsExit: "インストーラーを検証し起動しました。更新を完了するため EOStage を自動終了します。",
+    launchedMacosRestart: "アップデートを検証しました。アプリを置き換えて自動的に再起動します。",
     launchedMacosDmg: "インストーラーを検証し開きました。「アプリケーション」にドラッグして置き換え、再起動してください。",
     alreadyInProgress: "アップデートのダウンロードと検証が進行中です。",
     notificationBadge: "更新",

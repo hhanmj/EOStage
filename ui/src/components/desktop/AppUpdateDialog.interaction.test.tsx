@@ -656,7 +656,7 @@ test("AppUpdateDialog renders theme-aware EOStage logo in Light & Dark modes and
   root.removeAttribute("data-theme");
 
   const base = createWorkbenchTestDesktopShellBridge();
-  let nextStrategy: "macos_installer" | "windows_installer" = "macos_installer";
+  let nextStrategy: "macos_app_tar_gz" | "macos_installer" | "windows_installer" = "macos_installer";
   let nextShouldExit = false;
   registerTestDesktopShellBridge({
     ...base,
@@ -666,7 +666,9 @@ test("AppUpdateDialog renders theme-aware EOStage logo in Light & Dark modes and
         downloaded_path:
           nextStrategy === "windows_installer"
             ? "/tmp/updates/EOStage_0.2.0_x64-setup.exe"
-            : "/tmp/updates/EOStage_0.2.0_aarch64.dmg",
+            : nextStrategy === "macos_app_tar_gz"
+              ? "/tmp/updates/EOStage_0.2.0_aarch64.app.tar.gz"
+              : "/tmp/updates/EOStage_0.2.0_aarch64.dmg",
         sha256: req.expected_sha256 ?? "a".repeat(64),
         size_bytes: 52_000_000,
         launched: true,
@@ -751,6 +753,66 @@ test("AppUpdateDialog renders theme-aware EOStage logo in Light & Dark modes and
     );
   });
   root.classList.remove("dark");
+});
+
+test("AppUpdateDialog accepts macos_app_tar_gz for in-app update and shows restart message", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  let calledInAppMacTar = false;
+  let openedExternal = false;
+  registerTestDesktopShellBridge({
+    ...base,
+    openExternalUrl: async () => {
+      openedExternal = true;
+    },
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: async (req) => {
+        calledInAppMacTar = true;
+        return {
+          downloaded_path: "/tmp/updates/EOStage_0.1.9_aarch64.app.tar.gz",
+          sha256: req.expected_sha256 ?? "b".repeat(64),
+          size_bytes: 48_000_000,
+          launched: true,
+          should_exit: true,
+          install_strategy: "macos_app_tar_gz",
+          message_zh: "ok",
+        };
+      },
+    },
+  });
+  const view = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({
+          latest_version: "v0.1.9",
+          installer_asset_name: "EOStage_0.1.9_aarch64.app.tar.gz",
+          installer_download_url:
+            "https://github.com/hhanmj/EOStage/releases/download/v0.1.9/EOStage_0.1.9_aarch64.app.tar.gz",
+          install_strategy: "macos_app_tar_gz",
+        })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(
+    () => {
+      const btn = view.getByTestId("update-dialog-download-btn") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+    },
+    { timeout: 3000 },
+  );
+  await act(async () => {
+    fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+  });
+  await waitFor(() => {
+    assert.equal(calledInAppMacTar, true);
+    assert.equal(openedExternal, false);
+    const status = view.getByTestId("update-dialog-status");
+    assert.equal(status.textContent, "新版应用校验通过，正在原地替换并自动重启。");
+  });
+  view.unmount();
 });
 
 test("AppUpdateDialog supports live progress phases, background minimize with topbar/notification progress, responsive cancel/skip, idle background start, and stalled retry fallback", async () => {

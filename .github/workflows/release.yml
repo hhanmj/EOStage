@@ -603,12 +603,24 @@ jobs:
         env:
           EOSTAGE_UPDATE_ED25519_PRIVATE_KEY: ${{ secrets.EOSTAGE_UPDATE_ED25519_PRIVATE_KEY }}
           EOSTAGE_UPDATE_ED25519_KEY_ID: ${{ secrets.EOSTAGE_UPDATE_ED25519_KEY_ID }}
+          CREATE_DRAFT_RELEASE: ${{ inputs.create_draft_release }}
         run: |
           set -euo pipefail
           KEY_ID="${EOSTAGE_UPDATE_ED25519_KEY_ID:-eostage-release-2026-primary}"
           TAG_FOR_MANIFEST="${EOSTAGE_TARGET_TAG:-v${EOSTAGE_VERSION}}"
           V1_MANIFEST="release-bundle/release-manifest.v1.json"
           V1_SIG="release-bundle/release-manifest.v1.json.sig"
+
+          if [ -z "${EOSTAGE_UPDATE_ED25519_PRIVATE_KEY:-}" ]; then
+            if [ "${CREATE_DRAFT_RELEASE:-false}" = "true" ]; then
+              echo "ERROR: EOSTAGE_UPDATE_ED25519_PRIVATE_KEY secret is required when create_draft_release=true." >&2
+              exit 1
+            fi
+            echo "Notice: EOSTAGE_UPDATE_ED25519_PRIVATE_KEY secret is not configured; skipping release-manifest.v1.json and .sig generation so no unpaired manifest is produced."
+            echo "EOSTAGE_RELEASE_MANIFEST_V1=" >> "$GITHUB_ENV"
+            echo "EOSTAGE_RELEASE_MANIFEST_SIG=" >> "$GITHUB_ENV"
+            exit 0
+          fi
 
           python3 scripts/sign_release_manifest.py build \
             --version "$EOSTAGE_VERSION" \
@@ -620,22 +632,68 @@ jobs:
             --macos-dmg "$EOSTAGE_MAC_DMG" \
             --output "$V1_MANIFEST"
 
-          echo "EOSTAGE_RELEASE_MANIFEST_V1=${V1_MANIFEST}" >> "$GITHUB_ENV"
+          python3 scripts/sign_release_manifest.py sign \
+            --manifest "$V1_MANIFEST" \
+            --output "$V1_SIG" \
+            --private-key-env EOSTAGE_UPDATE_ED25519_PRIVATE_KEY
 
-          if [ -n "${EOSTAGE_UPDATE_ED25519_PRIVATE_KEY:-}" ]; then
-            python3 scripts/sign_release_manifest.py sign \
-              --manifest "$V1_MANIFEST" \
-              --output "$V1_SIG" \
-              --private-key-env EOSTAGE_UPDATE_ED25519_PRIVATE_KEY
-            python3 scripts/sign_release_manifest.py verify \
-              --manifest "$V1_MANIFEST" \
-              --signature "$V1_SIG" \
-              --derive-from-private-key-env EOSTAGE_UPDATE_ED25519_PRIVATE_KEY
-            echo "EOSTAGE_RELEASE_MANIFEST_SIG=${V1_SIG}" >> "$GITHUB_ENV"
-          else
-            echo "Notice: EOSTAGE_UPDATE_ED25519_PRIVATE_KEY secret is not configured; skipping .sig generation."
-            echo "EOSTAGE_RELEASE_MANIFEST_SIG=" >> "$GITHUB_ENV"
+          python3 scripts/sign_release_manifest.py verify \
+            --manifest "$V1_MANIFEST" \
+            --signature "$V1_SIG" \
+            --derive-from-private-key-env EOSTAGE_UPDATE_ED25519_PRIVATE_KEY
+
+          if [ "${CREATE_DRAFT_RELEASE:-false}" = "true" ]; then
+            python3 - "$KEY_ID" "$V1_MANIFEST" "$V1_SIG" <<'PY'
+          import base64
+          import re
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import sign_release_manifest as srm
+
+          key_id, manifest_path, sig_path = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+          trust_rs = Path("src-tauri/src/app_update_trust.rs").read_text(encoding="utf-8")
+          key_consts = dict(re.findall(r'pub const (KEY_ID_[A-Z_]+):\s*&str\s*=\s*"([^"]+)";', trust_rs))
+
+          block_match = re.search(r"pub const TRUSTED_ED25519_KEYS:.*?=\s*&\[(.*?)\];", trust_rs, re.S)
+          if not block_match:
+              sys.exit("Could not locate TRUSTED_ED25519_KEYS in src-tauri/src/app_update_trust.rs")
+
+          matched_pub = None
+          for entry in re.finditer(r"TrustedUpdateKey\s*\{(.*?)\}", block_match.group(1), re.S):
+              body = entry.group(1)
+              id_match = re.search(r'key_id:\s*("([^"]+)"|(KEY_ID_[A-Z_]+))', body)
+              active_match = re.search(r"active:\s*(true|false)", body)
+              bytes_match = re.search(r"public_key_bytes:\s*\[([^\]]+)\]", body)
+              if not id_match or not active_match or not bytes_match:
+                  continue
+              resolved_id = id_match.group(2) or key_consts.get(id_match.group(3), "")
+              if resolved_id != key_id:
+                  continue
+              if active_match.group(1) != "true":
+                  sys.exit(f"TRUSTED_ED25519_KEYS slot '{key_id}' is not active (active: false).")
+              raw_spec = bytes_match.group(1).strip()
+              if raw_spec.startswith("0u8;"):
+                  sys.exit(f"TRUSTED_ED25519_KEYS slot '{key_id}' still contains an all-zero placeholder key.")
+              nums = [int(tok.strip().removesuffix("u8"), 0) for tok in raw_spec.split(",") if tok.strip()]
+              if len(nums) != 32 or all(b == 0 for b in nums):
+                  sys.exit(f"TRUSTED_ED25519_KEYS slot '{key_id}' does not contain a valid active 32-byte key.")
+              matched_pub = bytes(nums)
+              break
+
+          if matched_pub is None:
+              sys.exit(f"key_id '{key_id}' is not present as an active entry in TRUSTED_ED25519_KEYS.")
+
+          sig_bytes = base64.b64decode(sig_path.read_text(encoding="utf-8").strip())
+          if not srm.ed25519_verify(matched_pub, manifest_path.read_bytes(), sig_bytes):
+              sys.exit(f"Generated signature does not verify against embedded public key for '{key_id}'.")
+          print(f"Verified .sig against active embedded TRUSTED_ED25519_KEYS slot '{key_id}'.")
+          PY
           fi
+
+          echo "EOSTAGE_RELEASE_MANIFEST_V1=${V1_MANIFEST}" >> "$GITHUB_ENV"
+          echo "EOSTAGE_RELEASE_MANIFEST_SIG=${V1_SIG}" >> "$GITHUB_ENV"
 
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@v4
@@ -647,6 +705,15 @@ jobs:
             ${{ env.EOSTAGE_MAC_APP_TAR_GZ }}
             ${{ env.EOSTAGE_COMBINED_SHA256 }}
             ${{ env.EOSTAGE_LATEST_MANIFEST }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload signed release manifest pair artifact
+        if: env.EOSTAGE_RELEASE_MANIFEST_V1 != '' && env.EOSTAGE_RELEASE_MANIFEST_SIG != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: eostage-release-manifest-v1-signed
+          path: |
             ${{ env.EOSTAGE_RELEASE_MANIFEST_V1 }}
             ${{ env.EOSTAGE_RELEASE_MANIFEST_SIG }}
           if-no-files-found: error
@@ -767,6 +834,10 @@ jobs:
 
           VIEW_ERR_FILE="$(mktemp)"
           trap 'rm -f "$VIEW_ERR_FILE"' EXIT
+          if [ -z "${EOSTAGE_RELEASE_MANIFEST_V1:-}" ] || [ -z "${EOSTAGE_RELEASE_MANIFEST_SIG:-}" ] || [ ! -f "$EOSTAGE_RELEASE_MANIFEST_V1" ] || [ ! -f "$EOSTAGE_RELEASE_MANIFEST_SIG" ]; then
+            echo "Refusing draft release: both release-manifest.v1.json and release-manifest.v1.json.sig are required." >&2
+            exit 1
+          fi
           RELEASE_ASSETS=(
             "$WIN_EXE"
             "$MAC_DMG"
@@ -774,10 +845,8 @@ jobs:
             "$COMBINED_SHA256"
             "$LATEST_MANIFEST"
             "$EOSTAGE_RELEASE_MANIFEST_V1"
+            "$EOSTAGE_RELEASE_MANIFEST_SIG"
           )
-          if [ -n "${EOSTAGE_RELEASE_MANIFEST_SIG:-}" ] && [ -f "$EOSTAGE_RELEASE_MANIFEST_SIG" ]; then
-            RELEASE_ASSETS+=("$EOSTAGE_RELEASE_MANIFEST_SIG")
-          fi
 
           if IS_DRAFT="$(gh release view "$TARGET_TAG" --json isDraft --jq '.isDraft' 2>"$VIEW_ERR_FILE")"; then
             if [ "$IS_DRAFT" != "true" ]; then

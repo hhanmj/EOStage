@@ -2241,7 +2241,49 @@ enum MacosBundleUpdateMode {
     DmgFallback,
 }
 
+thread_local! {
+    static FORCE_MACOS_DMG_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static REQUIRE_SIGNED_MANIFEST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ForceMacosDmgFallbackGuard(bool);
+
+impl ForceMacosDmgFallbackGuard {
+    fn acquire() -> Self {
+        let prev = FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for ForceMacosDmgFallbackGuard {
+    fn drop(&mut self) {
+        FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.set(self.0));
+    }
+}
+
+fn allow_unsigned_legacy_fallback(allow_test_loopback: bool) -> bool {
+    #[cfg(test)]
+    {
+        allow_test_loopback && !REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.get())
+    }
+    #[cfg(not(test))]
+    {
+        let _ = allow_test_loopback;
+        false
+    }
+}
+
+fn clear_verified_release_cache() {
+    if let Ok(mut guard) = verified_release_cache().lock() {
+        guard.record = None;
+    }
+}
+
 fn detect_macos_bundle_update_mode(bundle_override: Option<&Path>) -> MacosBundleUpdateMode {
+    if bundle_override.is_none() && FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.get()) {
+        return MacosBundleUpdateMode::DmgFallback;
+    }
     #[cfg(target_os = "macos")]
     {
         let candidate = bundle_override
@@ -3208,8 +3250,13 @@ fn check_latest_release_via_github_web(
                 return Err(DirectFetchError::Terminal(trust_err.to_string()));
             }
         }
+    } else if !allow_unsigned_legacy_fallback(allow_test_loopback) {
+        return Err(DirectFetchError::Terminal(format!(
+            "{}: Release is missing required Ed25519 signed manifest (release-manifest.v1.json + .sig).",
+            crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+        )));
     } else if let Some(asset_name) = expected_official_asset_name(&latest_tag, host_os, host_arch) {
-        // Legacy pre-Ed25519 releases (neither release-manifest.v1.json nor .sig present).
+        // Test-only legacy pre-Ed25519 fixture path (disabled unconditionally in production builds).
         let sums_url = format!(
             "{}/{}/SHA256SUMS.txt",
             endpoints.github_download_base_url.trim_end_matches('/'),
@@ -3810,8 +3857,16 @@ fn check_latest_release_json_endpoint_inner(
                 return (make_offline(fetch_err.into_message()), None);
             }
         }
+    } else if has_update && !allow_unsigned_legacy_fallback(allow_test_loopback) {
+        return (
+            make_offline(format!(
+                "{}: Release is missing required Ed25519 signed manifest (release-manifest.v1.json + .sig).",
+                crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+            )),
+            None,
+        );
     } else if has_update {
-        // Legacy pre-Ed25519 release path (neither release-manifest.v1.json nor .sig listed).
+        // Test-only legacy pre-Ed25519 fixture path (disabled unconditionally in production builds).
         if let Some(expected_asset) = expected_official_asset_name(latest_tag, host_os, host_arch) {
             if let Some(sums_url) =
                 find_asset_download_url_by_name(&payload, "SHA256SUMS.txt", allow_test_loopback)
@@ -5477,11 +5532,46 @@ extern "C" {
     fn fchdir(fd: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
+fn ensure_private_macos_staging_parent(app_data_dir: &Path) -> Result<PathBuf, String> {
+    ensure_not_symlink(app_data_dir)?;
+    let root = app_data_dir.join("macos-update-staging");
+    match fs::symlink_metadata(&root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(
+                    "UPDATE_MACOS_SWAP_SPAWN_FAILED: 私有更新暂存根目录不是普通目录".to_owned(),
+                );
+            }
+            #[cfg(unix)]
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("收紧私有更新暂存根目录权限失败: {e}"))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&root)
+                .map_err(|e| format!("创建私有更新暂存根目录失败: {e}"))?;
+        }
+        Err(err) => {
+            return Err(format!("检查私有更新暂存根目录失败: {err}"));
+        }
+    }
+    Ok(root)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_os_installer(
     path: &Path,
     asset_name: &str,
     #[cfg(unix)] stage_dir_fd: &File,
     #[cfg(unix)] expected_stage_dev_ino: (u64, u64),
+    #[cfg(target_os = "macos")] verified_archive_file: Option<&mut File>,
+    #[cfg(target_os = "macos")] macos_staging_parent: Option<&Path>,
 ) -> Result<bool, String> {
     if std::env::var("EOSTAGE_DISABLE_INSTALLER_LAUNCH")
         .ok()
@@ -5514,10 +5604,21 @@ fn spawn_os_installer(
                 .strip_prefix("EOStage_")
                 .and_then(|rest| rest.split('_').next())
                 .unwrap_or("");
-            let _outcome = crate::macos_self_update::stage_and_launch_macos_self_update(
-                path,
+            let staging_parent = macos_staging_parent.ok_or_else(|| {
+                "UPDATE_MACOS_SWAP_SPAWN_FAILED: 缺少私有更新暂存根目录".to_owned()
+            })?;
+            let _ = crate::macos_self_update::cleanup_stale_staging_dirs_in_dir(
+                staging_parent,
+                crate::macos_self_update::STALE_ARTIFACT_MIN_AGE,
+            );
+            let archive_file = verified_archive_file.ok_or_else(|| {
+                "UPDATE_POST_PUBLISH_MISMATCH: 缺少已校验的归档文件句柄".to_owned()
+            })?;
+            let _outcome = crate::macos_self_update::stage_and_launch_macos_self_update_from_file(
+                archive_file,
                 &current_app,
                 expected_version,
+                staging_parent,
             )
             .map_err(|e| e.to_string())?;
             return Ok(true);
@@ -6038,6 +6139,43 @@ fn download_and_apply_app_update_with_source_and_controls(
     attempt_id: Option<String>,
     user_cancelled: Option<Arc<AtomicBool>>,
     on_progress: Option<AppUpdateProgressCallback>,
+) -> Result<AppUpdateInstallResult, String> {
+    download_and_apply_app_update_with_source_and_controls_inner(
+        application,
+        app_data_dir,
+        current_version,
+        request,
+        metadata_source,
+        in_flight_flag,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        max_bytes,
+        system_proxy_lookup,
+        stall_timeout,
+        attempt_id,
+        user_cancelled,
+        on_progress,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_and_apply_app_update_with_source_and_controls_inner(
+    application: &AgentApplication,
+    app_data_dir: &Path,
+    current_version: &str,
+    request: &AppUpdateInstallRequest,
+    metadata_source: MetadataDiscoverySource<'_>,
+    in_flight_flag: &AtomicBool,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    max_bytes: u64,
+    system_proxy_lookup: &SystemProxyLookup,
+    stall_timeout: Duration,
+    attempt_id: Option<String>,
+    user_cancelled: Option<Arc<AtomicBool>>,
+    on_progress: Option<AppUpdateProgressCallback>,
+    allow_macos_dmg_fallback: bool,
 ) -> Result<AppUpdateInstallResult, String> {
     // Redline #1: Validate EVERY caller field strictly BEFORE touching filesystem or network.
     if parse_version(&request.version).is_none() {
@@ -6870,7 +7008,8 @@ fn download_and_apply_app_update_with_source_and_controls(
         (dir_fd, (fd_meta.dev(), fd_meta.ino()))
     };
 
-    let locked_published = match verify_published_file_identity(
+    #[allow(unused_mut)]
+    let mut locked_published = match verify_published_file_identity(
         &final_path,
         staged.written,
         &expected_sha256,
@@ -6912,6 +7051,12 @@ fn download_and_apply_app_update_with_source_and_controls(
             None,
             None,
         );
+        #[cfg(target_os = "macos")]
+        let macos_staging_parent = if asset_name.to_ascii_lowercase().ends_with(".app.tar.gz") {
+            Some(ensure_private_macos_staging_parent(app_data_dir)?)
+        } else {
+            None
+        };
         let res = spawn_os_installer(
             &final_path,
             &asset_name,
@@ -6919,7 +7064,46 @@ fn download_and_apply_app_update_with_source_and_controls(
             &stage_dir_fd,
             #[cfg(unix)]
             stage_dev_ino,
+            #[cfg(target_os = "macos")]
+            Some(&mut locked_published),
+            #[cfg(target_os = "macos")]
+            macos_staging_parent.as_deref(),
         );
+        #[cfg(target_os = "macos")]
+        if let Err(ref err_msg) = res {
+            if err_msg.starts_with(crate::macos_self_update::ERR_MACOS_READONLY_BUNDLE)
+                && asset_name.to_ascii_lowercase().ends_with(".app.tar.gz")
+            {
+                clear_verified_release_cache();
+                if allow_macos_dmg_fallback {
+                    drop(locked_published);
+                    drop(stage_dir_fd);
+                    drop(_updates_unlock_guard);
+                    drop(_flight_guard);
+                    let _fallback_guard = ForceMacosDmgFallbackGuard::acquire();
+                    let mut dmg_request = request.clone();
+                    dmg_request.asset_name = None;
+                    dmg_request.expected_sha256 = None;
+                    return download_and_apply_app_update_with_source_and_controls_inner(
+                        application,
+                        app_data_dir,
+                        current_version,
+                        &dmg_request,
+                        metadata_source,
+                        in_flight_flag,
+                        allow_test_loopback,
+                        allow_loopback_proxy_in_test,
+                        max_bytes,
+                        system_proxy_lookup,
+                        stall_timeout,
+                        attempt_id,
+                        user_cancelled,
+                        on_progress,
+                        false,
+                    );
+                }
+            }
+        }
         #[cfg(unix)]
         if res.is_ok() {
             let post_dir_meta = stage_dir_fd
@@ -11985,6 +12169,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>org.eostage.desktop</string>
 <key>CFBundleShortVersionString</key><string>0.1.3</string>
+<key>CFBundleExecutable</key><string>EOStage</string>
 </dict></plist>"#,
             )
             .expect("write plist");
@@ -12119,5 +12304,76 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         );
         let _ = std::net::TcpStream::connect(base_bad.trim_start_matches("http://"));
         let _ = server_bad.join();
+    }
+
+    #[test]
+    fn unsigned_release_missing_both_manifest_and_sig_fails_closed_when_required() {
+        struct RequireSignedGuard(bool);
+        impl Drop for RequireSignedGuard {
+            fn drop(&mut self) {
+                REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.set(self.0));
+            }
+        }
+        let prev = REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.replace(true));
+        let _guard = RequireSignedGuard(prev);
+
+        let tmp = TestTempDir::new("upd-unsigned-both-missing");
+        let app = test_application(tmp.path());
+        let valid_sha = "e".repeat(64);
+        let asset_name =
+            expected_official_asset_name("v0.2.0", current_host_os_tag(), std::env::consts::ARCH)
+                .expect("asset name");
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+
+        // Channel 1 serves valid SHA256SUMS.txt but returns 404 for both manifest & .sig.
+        let (base, server) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.2.0"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.2.0/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_body.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base}/gh/latest"),
+            github_download_base_url: format!("{base}/gh/download"),
+            gitcode_api_latest_url: format!("{base}/gc/latest"),
+            gitcode_download_base_url: format!("{base}/gc/download"),
+            github_api_latest_url: format!("{base}/gh/api"),
+        };
+        let (res, rec) = check_latest_release_multi_channel(
+            &app,
+            "0.1.3",
+            &eps,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        );
+        assert!(
+            rec.is_none(),
+            "unsigned release must never produce verified record"
+        );
+        assert_eq!(res.status, "offline_error");
+        assert!(
+            res.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+        let _ = server.join();
     }
 }

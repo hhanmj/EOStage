@@ -17,7 +17,8 @@
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use ring::signature::{UnparsedPublicKey, ED25519};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -95,7 +96,43 @@ pub struct ReleaseManifestV1 {
     pub min_supported_version: Option<String>,
     #[serde(default)]
     pub notes_summary_zh: Option<String>,
+    #[serde(deserialize_with = "deserialize_unique_artifact_map")]
     pub artifacts: BTreeMap<String, ReleaseArtifactV1>,
+}
+
+fn deserialize_unique_artifact_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ReleaseArtifactV1>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct UniqueArtifactMapVisitor;
+
+    impl<'de> Visitor<'de> for UniqueArtifactMapVisitor {
+        type Value = BTreeMap<String, ReleaseArtifactV1>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of platform keys to artifact entries without duplicate keys")
+        }
+
+        fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+        where
+            M: MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<String, ReleaseArtifactV1>()? {
+                if map.contains_key(&key) {
+                    return Err(de::Error::custom(format!(
+                        "duplicate artifact key '{key}' in release manifest"
+                    )));
+                }
+                map.insert(key, value);
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueArtifactMapVisitor)
 }
 
 /// Single platform artifact entry inside `ReleaseManifestV1`.
@@ -732,6 +769,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn duplicate_artifact_keys_in_manifest_rejected() {
+        let (kp, pub_bytes) = test_keypair(0x88);
+        let keys = [TrustedUpdateKey {
+            key_id: KEY_ID_PRIMARY,
+            public_key_bytes: pub_bytes,
+            active: true,
+        }];
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let dup_json = format!(
+            r#"{{
+  "schema_version": 1,
+  "key_id": "{KEY_ID_PRIMARY}",
+  "version": "0.1.4",
+  "tag": "v0.1.4",
+  "published_at": "2026-12-25T10:00:00Z",
+  "artifacts": {{
+    "darwin-aarch64-app-tar": {{
+      "filename": "EOStage_0.1.4_aarch64.app.tar.gz",
+      "sha256": "{sha_a}",
+      "size": 1000,
+      "install_kind": "macos_app_tar_gz"
+    }},
+    "darwin-aarch64-app-tar": {{
+      "filename": "EOStage_0.1.4_aarch64.app.tar.gz",
+      "sha256": "{sha_b}",
+      "size": 2000,
+      "install_kind": "macos_app_tar_gz"
+    }}
+  }}
+}}"#
+        );
+        let sig = sign_bytes(&kp, dup_json.as_bytes());
+        let err = verify_release_manifest_with_keys(dup_json.as_bytes(), &sig, "0.1.3", &keys)
+            .expect_err("duplicate artifact keys must be rejected");
+        assert_eq!(err.code, ERR_UPDATE_MANIFEST_INVALID);
     }
 
     #[test]
