@@ -1615,11 +1615,60 @@ pub(crate) fn inspect_raster_file_handle(
                 );
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            file.seek(SeekFrom::Start(0)).map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "无法重置栅格文件读取位置",
+                )
+            })?;
+            let (final_path, _locked_handle) =
+                windows_handle_io::verify_handle_matches_path_identity(file).ok_or_else(|| {
+                    error(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "无法校验大栅格文件句柄身份，拒绝直接打开",
+                    )
+                })?;
+            let final_c = c_path(
+                &final_path,
+                NativeGisErrorCode::DemInvalidRaster,
+                "栅格规范路径无效",
+            )?;
+            let final_label = final_path.to_string_lossy().into_owned();
+            unsafe {
+                configure_gdal_runtime_for_source(runtime, false)?;
+                let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
+                let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+                let dataset = open(
+                    final_c.as_ptr(),
+                    GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                    allowed_driver_ptrs.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                if dataset.is_null() {
+                    return Err(error(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "目标源不是可读取的栅格或远程 COG",
+                    ));
+                }
+                let guard = GdalDatasetGuard::new(dataset, close);
+                return inspect_open_gdal_dataset(
+                    runtime,
+                    &guard,
+                    &source_label,
+                    final_label,
+                    false,
+                    Some(file_len),
+                );
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             return Err(error(
                 NativeGisErrorCode::DemInvalidRaster,
-                "预览栅格体积超出安全内存上限，拒绝直接读取",
+                "当前平台不支持无拷贝大栅格只读流式检测",
             ));
         }
     }
@@ -7609,8 +7658,125 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
     }
 }
 
+#[cfg(windows)]
+mod windows_handle_io {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_READ, VOLUME_NAME_DOS,
+    };
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct WindowsFileIdentity {
+        volume_serial: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+        file_size: u64,
+    }
+
+    pub(super) fn file_identity_from_handle(file: &fs::File) -> Option<(WindowsFileIdentity, u32)> {
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        let ok = unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as HANDLE, info.as_mut_ptr())
+        };
+        if ok == 0 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+        {
+            return None;
+        }
+        let file_size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        Some((
+            WindowsFileIdentity {
+                volume_serial: info.dwVolumeSerialNumber,
+                file_index_high: info.nFileIndexHigh,
+                file_index_low: info.nFileIndexLow,
+                file_size,
+            },
+            info.dwFileAttributes,
+        ))
+    }
+
+    fn normalize_windows_final_path(path: PathBuf) -> PathBuf {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            if rest.len() < 248 {
+                PathBuf::from(rest)
+            } else {
+                path
+            }
+        } else {
+            path
+        }
+    }
+
+    pub(super) fn final_path_from_handle(file: &fs::File) -> Option<PathBuf> {
+        let handle = file.as_raw_handle() as HANDLE;
+        let flags = VOLUME_NAME_DOS | FILE_NAME_NORMALIZED;
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, flags) };
+        if needed == 0 || needed > 32_768 {
+            return None;
+        }
+        let mut buf = vec![0_u16; needed as usize + 1];
+        let written =
+            unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) };
+        if written == 0 || (written as usize) >= buf.len() {
+            return None;
+        }
+        buf.truncate(written as usize);
+        Some(normalize_windows_final_path(PathBuf::from(
+            OsString::from_wide(&buf),
+        )))
+    }
+
+    /// Open a regular file read-only while blocking concurrent rename/delete/write
+    /// (`FILE_SHARE_READ` only) and refusing reparse points (`FILE_FLAG_OPEN_REPARSE_POINT`).
+    pub(super) fn open_file_readonly_share_read_nofollow(path: &Path) -> Option<fs::File> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let _ = file_identity_from_handle(&file)?;
+        if !file.metadata().ok()?.file_type().is_file() {
+            return None;
+        }
+        Some(file)
+    }
+
+    /// Resolve the normalized path strictly from the already-open handle and
+    /// confirm that reopening that path yields the identical volume serial and
+    /// file index before handing the path to GDAL (while `file` remains open
+    /// with `FILE_SHARE_READ` so the target cannot be swapped or mutated).
+    pub(super) fn verify_handle_matches_path_identity(
+        file: &fs::File,
+    ) -> Option<(PathBuf, fs::File)> {
+        let (orig_id, _) = file_identity_from_handle(file)?;
+        let final_path = final_path_from_handle(file)?;
+        let reopened = open_file_readonly_share_read_nofollow(&final_path)?;
+        let (reopened_id, _) = file_identity_from_handle(&reopened)?;
+        (reopened_id == orig_id).then_some((final_path, reopened))
+    }
+}
+
 const MAX_VERIFY_TILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PREVIEW_MEM_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PREVIEW_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn open_file_readonly_nofollow_capped(
     path: &Path,
@@ -7645,6 +7811,9 @@ pub(crate) fn open_file_readonly_nofollow_capped(
         if is_reparse_or_symlink_meta(&sym_meta) || !sym_meta.file_type().is_file() {
             return None;
         }
+        #[cfg(windows)]
+        let f = windows_handle_io::open_file_readonly_share_read_nofollow(path)?;
+        #[cfg(not(windows))]
         let f = fs::File::open(path).ok()?;
         let meta = f.metadata().ok()?;
         if !meta.file_type().is_file() {
@@ -9588,6 +9757,65 @@ fn compute_percentile_stretch_bounds(vals: &[f32], is_valid: impl Fn(f32) -> boo
     (min_v, max_v)
 }
 
+fn appended_sidecar_path(raster_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = raster_path.as_os_str().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn has_sibling_sidecar(raster_path: &Path, ext: &str, allow_appended: bool) -> bool {
+    let replaced = raster_path.with_extension(ext);
+    if fs::symlink_metadata(&replaced).is_ok() {
+        return true;
+    }
+    if allow_appended {
+        let appended = appended_sidecar_path(raster_path, ext);
+        if fs::symlink_metadata(&appended).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_verified_prj_sidecar(raster_path: &Path) -> Option<String> {
+    use std::io::Read;
+    let prj_path = raster_path.with_extension("prj");
+    let mut file = open_file_readonly_nofollow_capped(&prj_path, Some(MAX_PREVIEW_SIDECAR_BYTES))?;
+    let mut buf = Vec::new();
+    (&mut file)
+        .take(MAX_PREVIEW_SIDECAR_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || (buf.len() as u64) > MAX_PREVIEW_SIDECAR_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[cfg(unix)]
+fn verified_canonical_path_for_external_ovr(
+    raster_path: &Path,
+    verified_file: &fs::File,
+) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let ovr_path = appended_sidecar_path(raster_path, "ovr");
+    let _ovr_file = open_file_readonly_nofollow_capped(&ovr_path, None)?;
+    check_no_symlink_ancestors(raster_path, "父目录包含符号链接，拒绝直接打开外部金字塔").ok()?;
+    let canon = fs::canonicalize(raster_path).ok()?;
+    let vf_meta = verified_file.metadata().ok()?;
+    let canon_meta = fs::symlink_metadata(&canon).ok()?;
+    if !canon_meta.file_type().is_file()
+        || canon_meta.dev() != vf_meta.dev()
+        || canon_meta.ino() != vf_meta.ino()
+        || canon_meta.len() != vf_meta.len()
+    {
+        return None;
+    }
+    Some(canon)
+}
+
 /// Render a lightweight RGBA PNG preview (`<= max_dim` on longest axis) and return
 /// `(png_bytes, wgs84_bbox_[west, south, east, north])` for Leaflet `<ImageOverlay>`.
 /// Validates the input via `O_NOFOLLOW | O_NONBLOCK` regular-file opens, streams pixels
@@ -9688,26 +9916,48 @@ pub(crate) fn render_raster_preview_png(
         let mut verified_file_opt = Some(verified_file);
         let mut tf = [0.0f64; 6];
         let mut has_direct_tf = false;
+        let mut sidecar_proj_override: Option<String> = None;
+        let has_sidecar_crs = has_sibling_sidecar(raster_path, "prj", false)
+            || has_sibling_sidecar(raster_path, "aux.xml", true);
 
         if let Some(ref mut vf) = verified_file_opt {
             #[cfg(unix)]
             let direct_path = {
                 use std::os::unix::io::AsRawFd;
                 let _ = vf.seek(SeekFrom::Start(0));
-                CString::new(format!("/dev/fd/{}", vf.as_raw_fd())).ok()
+                if let Some(canon_with_ovr) =
+                    verified_canonical_path_for_external_ovr(raster_path, vf)
+                {
+                    c_path(
+                        &canon_with_ovr,
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "无效路径",
+                    )
+                    .ok()
+                } else {
+                    CString::new(format!("/dev/fd/{}", vf.as_raw_fd())).ok()
+                }
             };
-            #[cfg(not(unix))]
-            let direct_path = {
+            #[cfg(windows)]
+            let (direct_path, locked_handle) = {
                 let _ = vf.seek(SeekFrom::Start(0));
-                fs::canonicalize(raster_path).ok().and_then(|canon| {
-                    let canon_meta = fs::metadata(&canon).ok()?;
-                    if !canon_meta.file_type().is_file() || canon_meta.len() != verified_meta.len()
-                    {
-                        return None;
-                    }
-                    c_path(&canon, NativeGisErrorCode::DemInvalidRaster, "无效路径").ok()
-                })
+                match windows_handle_io::verify_handle_matches_path_identity(vf) {
+                    Some((final_path, locked)) => (
+                        c_path(
+                            &final_path,
+                            NativeGisErrorCode::DemInvalidRaster,
+                            "无效路径",
+                        )
+                        .ok(),
+                        Some(locked),
+                    ),
+                    None => (None, None),
+                }
             };
+            #[cfg(not(windows))]
+            let locked_handle: Option<fs::File> = None;
+            #[cfg(all(not(unix), not(windows)))]
+            let direct_path: Option<CString> = None;
 
             if let Some(ref direct_c) = direct_path {
                 let ds = open(
@@ -9720,12 +9970,31 @@ pub(crate) fn render_raster_preview_png(
                 if !ds.is_null() {
                     let candidate = GdalDatasetGuard::new(ds, close);
                     if get_tf(candidate.raw(), tf.as_mut_ptr()) == 0 {
-                        has_direct_tf = true;
-                        guard = Some(PreviewDatasetGuard {
-                            ds: candidate,
-                            _verified_file: verified_file_opt.take(),
-                            _vsi_files: Vec::new(),
-                        });
+                        let proj_ptr = get_proj(candidate.raw());
+                        let embedded_proj_empty =
+                            proj_ptr.is_null() || CStr::from_ptr(proj_ptr).to_bytes().is_empty();
+                        if embedded_proj_empty && has_sidecar_crs {
+                            if file_len > MAX_PREVIEW_MEM_BYTES {
+                                sidecar_proj_override = read_verified_prj_sidecar(raster_path);
+                                has_direct_tf = true;
+                                guard = Some(PreviewDatasetGuard {
+                                    ds: candidate,
+                                    _verified_file: locked_handle
+                                        .or_else(|| verified_file_opt.take()),
+                                    _vsi_files: Vec::new(),
+                                });
+                            }
+                            // For <= 256 MiB rasters with missing embedded CRS and sibling
+                            // `.prj`/`.aux.xml` sidecars, fall through to `/vsimem/` so GDAL
+                            // mounts the verified sidecars alongside the dataset.
+                        } else {
+                            has_direct_tf = true;
+                            guard = Some(PreviewDatasetGuard {
+                                ds: candidate,
+                                _verified_file: locked_handle.or_else(|| verified_file_opt.take()),
+                                _vsi_files: Vec::new(),
+                            });
+                        }
                     }
                 }
             }
@@ -9798,19 +10067,18 @@ pub(crate) fn render_raster_preview_png(
                 unlink_fn: vsi_unlink,
                 _buf: mem_buf,
             }];
-            const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
             for side_ext in ["jgw", "pgw", "wld", "tfw", "prj", "hdr"] {
                 let side_path = raster_path.with_extension(side_ext);
                 if let Some(mut sf) =
-                    open_file_readonly_nofollow_capped(&side_path, Some(MAX_SIDECAR_BYTES))
+                    open_file_readonly_nofollow_capped(&side_path, Some(MAX_PREVIEW_SIDECAR_BYTES))
                 {
                     let mut side_buf = Vec::new();
                     if (&mut sf)
-                        .take(MAX_SIDECAR_BYTES + 1)
+                        .take(MAX_PREVIEW_SIDECAR_BYTES + 1)
                         .read_to_end(&mut side_buf)
                         .is_ok()
                         && !side_buf.is_empty()
-                        && (side_buf.len() as u64) <= MAX_SIDECAR_BYTES
+                        && (side_buf.len() as u64) <= MAX_PREVIEW_SIDECAR_BYTES
                     {
                         if let Ok(side_c) = CString::new(format!("{vsi_stem}.{side_ext}")) {
                             let sfp = vsi_from_mem(
@@ -9827,6 +10095,36 @@ pub(crate) fn render_raster_preview_png(
                                     _buf: side_buf,
                                 });
                             }
+                        }
+                    }
+                }
+            }
+            let aux_path = appended_sidecar_path(raster_path, "aux.xml");
+            if let Some(mut af) =
+                open_file_readonly_nofollow_capped(&aux_path, Some(MAX_PREVIEW_SIDECAR_BYTES))
+            {
+                let mut aux_buf = Vec::new();
+                if (&mut af)
+                    .take(MAX_PREVIEW_SIDECAR_BYTES + 1)
+                    .read_to_end(&mut aux_buf)
+                    .is_ok()
+                    && !aux_buf.is_empty()
+                    && (aux_buf.len() as u64) <= MAX_PREVIEW_SIDECAR_BYTES
+                {
+                    if let Ok(aux_c) = CString::new(format!("{vsi_stem}.{ext}.aux.xml")) {
+                        let afp = vsi_from_mem(
+                            aux_c.as_ptr(),
+                            aux_buf.as_mut_ptr(),
+                            aux_buf.len() as u64,
+                            0,
+                        );
+                        if !afp.is_null() {
+                            let _ = vsi_close(afp);
+                            vsi_guards.push(VsiMemBufferGuard {
+                                vsi_c: aux_c,
+                                unlink_fn: vsi_unlink,
+                                _buf: aux_buf,
+                            });
                         }
                     }
                 }
@@ -9863,9 +10161,14 @@ pub(crate) fn render_raster_preview_png(
         }
         let proj_ptr = get_proj(guard.raw());
         let projection = if proj_ptr.is_null() {
-            String::new()
+            sidecar_proj_override.unwrap_or_default()
         } else {
-            CStr::from_ptr(proj_ptr).to_string_lossy().to_string()
+            let embedded = CStr::from_ptr(proj_ptr).to_string_lossy().to_string();
+            if embedded.trim().is_empty() {
+                sidecar_proj_override.unwrap_or(embedded)
+            } else {
+                embedded
+            }
         };
         if !has_direct_tf && get_tf(guard.raw(), tf.as_mut_ptr()) != 0 {
             return Err(error(
@@ -12857,6 +13160,112 @@ mod tests {
             compute_percentile_stretch_bounds(&nans, |v| v.is_finite()),
             (0.0, 1.0)
         );
+    }
+
+    #[test]
+    fn sidecar_helpers_detect_prj_aux_ovr_and_reject_symlink_prj() {
+        let dir =
+            std::env::temp_dir().join(format!("insar-gis-sidecar-helpers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tif = dir.join("scene.tif");
+        fs::write(&tif, b"placeholder").unwrap();
+        assert!(!has_sibling_sidecar(&tif, "prj", false));
+        assert!(!has_sibling_sidecar(&tif, "aux.xml", true));
+        assert!(read_verified_prj_sidecar(&tif).is_none());
+
+        let prj = dir.join("scene.prj");
+        let wkt = "PROJCS[\"WGS 84 / UTM zone 50N\",GEOGCS[\"WGS 84\"]]";
+        fs::write(&prj, wkt).unwrap();
+        assert!(has_sibling_sidecar(&tif, "prj", false));
+        assert_eq!(read_verified_prj_sidecar(&tif).as_deref(), Some(wkt));
+
+        let aux = dir.join("scene.tif.aux.xml");
+        fs::write(&aux, b"<PAMDataset/>").unwrap();
+        assert!(has_sibling_sidecar(&tif, "aux.xml", true));
+
+        #[cfg(unix)]
+        {
+            let ovr = dir.join("scene.tif.ovr");
+            fs::write(&ovr, b"ovr").unwrap();
+            let vf = open_file_readonly_nofollow_capped(&tif, None).unwrap();
+            assert!(
+                verified_canonical_path_for_external_ovr(&tif, &vf).is_some(),
+                "regular non-symlink .ovr sidecar must allow verified canonical path"
+            );
+
+            // Symlinked .prj must be rejected by read_verified_prj_sidecar.
+            let real_secret = dir.join("secret.txt");
+            fs::write(&real_secret, wkt).unwrap();
+            fs::remove_file(&prj).unwrap();
+            std::os::unix::fs::symlink(&real_secret, &prj).unwrap();
+            assert!(
+                read_verified_prj_sidecar(&tif).is_none(),
+                "symlinked .prj sidecar must be refused"
+            );
+
+            // Symlinked .ovr must cause verified_canonical_path_for_external_ovr to fall back to /dev/fd.
+            let real_ovr = dir.join("real.ovr");
+            fs::write(&real_ovr, b"ovr").unwrap();
+            fs::remove_file(&ovr).unwrap();
+            std::os::unix::fs::symlink(&real_ovr, &ovr).unwrap();
+            assert!(
+                verified_canonical_path_for_external_ovr(&tif, &vf).is_none(),
+                "symlinked .ovr sidecar must force /dev/fd fallback"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn native_prj_sidecar_geotiff_preview_projects_to_wgs84() {
+        let runtime = require_runtime();
+        let dir = std::env::temp_dir().join(format!(
+            "insar-gis-prj-sidecar-preview-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tif_path = dir.join("utm_no_embedded_crs.tif");
+        let prj_path = dir.join("utm_no_embedded_crs.prj");
+        let mut tf = [500_000.0_f64, 100.0, 0.0, 3_550_000.0, 0.0, -100.0];
+        let utm50n_wkt = r#"PROJCS["WGS 84 / UTM zone 50N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",117],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32650"]]"#;
+        fs::write(&prj_path, utm50n_wkt).unwrap();
+
+        unsafe {
+            configure_gdal_runtime_for_source(&runtime, false).unwrap();
+            let get_driver = *runtime
+                .gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")
+                .unwrap();
+            let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0").unwrap();
+            let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0").unwrap();
+            let set_tf = *runtime
+                .gdal_symbol::<GdalSetGeoTransform>(b"GDALSetGeoTransform\0")
+                .unwrap();
+            let flush = *runtime
+                .gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")
+                .unwrap();
+            let drv_name = CString::new("GTiff").unwrap();
+            let drv = get_driver(drv_name.as_ptr());
+            let pc = c_path(&tif_path, NativeGisErrorCode::DemInvalidRaster, "test path").unwrap();
+            let ds = create(drv, pc.as_ptr(), 64, 64, 1, GDAL_FLOAT32, std::ptr::null());
+            let g = GdalDatasetGuard::new(ds, close);
+            set_tf(g.raw(), tf.as_mut_ptr());
+            flush(g.raw());
+            drop(g);
+        }
+
+        let (png, bbox) =
+            render_raster_preview_png(&runtime, &tif_path, 64).expect("preview with .prj sidecar");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            (116.5..=117.5).contains(&bbox[0]) && (31.5..=32.5).contains(&bbox[3]),
+            "expected UTM 50N meters reprojected to WGS84 near Hefei, got {bbox:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

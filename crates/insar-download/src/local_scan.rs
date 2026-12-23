@@ -336,7 +336,13 @@ fn run_scan_job(
     authority: &NisarExecutionPlanFreezeAuthority,
     reporter: &(dyn Fn(LocalScanReport) + Send + Sync),
 ) {
-    let concurrency = effective_scan_concurrency().min(items.len().max(1));
+    // Keep parallel Rayon scanning strictly scoped to cheap metadata/stat scans;
+    // multi-GB full-file SHA-256 hashing stays serialized at concurrency=1 so it
+    // never thrashes the target volume alongside active download writers.
+    let concurrency = match kind {
+        LocalScanJobKind::Scan => effective_scan_concurrency().min(items.len().max(1)),
+        LocalScanJobKind::Digest => 1,
+    };
     run_scan_job_with_concurrency(
         kind,
         worker,
@@ -388,13 +394,29 @@ fn run_scan_job_with_concurrency(
         return;
     }
 
-    let threads = concurrency.clamp(1, 64).min(items.len());
+    // Defense-in-depth: never run parallel full-file digests even if a caller
+    // passes concurrency > 1 for LocalScanJobKind::Digest.
+    let threads = if kind == LocalScanJobKind::Digest {
+        1
+    } else {
+        concurrency.clamp(1, 64).min(items.len())
+    };
     let stopped = AtomicBool::new(false);
     let state = Mutex::new(ScanBatchState {
         pending: PendingReport::default(),
         scanned: 0,
         last_report: Instant::now(),
     });
+    // Dedicated report gate enforces FIFO delivery and strictly non-decreasing
+    // `scanned` progress across concurrent Rayon batch flushes. Lock order is
+    // strictly non-nested: `state` is always released before acquiring `report_gate`.
+    let report_gate = Mutex::new(0_u64);
+    let emit_report = |pending: PendingReport, scanned: u64, end: Option<LocalScanEnd>| {
+        let mut max_sent = report_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let monotonic_scanned = (*max_sent).max(scanned);
+        *max_sent = monotonic_scanned;
+        reporter(make_report(pending, monotonic_scanned, end));
+    };
 
     let process_item =
         |item: SnapshotItem, local_authority: Option<&NisarExecutionPlanFreezeAuthority>| {
@@ -442,7 +464,7 @@ fn run_scan_job_with_concurrency(
                 }
             };
             if let Some((batch, scanned)) = flush {
-                reporter(make_report(batch, scanned, None));
+                emit_report(batch, scanned, None);
             }
         };
 
@@ -486,7 +508,7 @@ fn run_scan_job_with_concurrency(
     } else {
         LocalScanEnd::Done
     };
-    reporter(make_report(final_pending, final_scanned, Some(end)));
+    emit_report(final_pending, final_scanned, Some(end));
 }
 
 /// Decisions not yet reported. A report holds at most REPORT_ITEMS of them,
@@ -619,7 +641,7 @@ mod tests {
             let reports = Mutex::new(Vec::<LocalScanReport>::new());
             let started = Instant::now();
             run_scan_job_with_concurrency(
-                LocalScanJobKind::Digest,
+                LocalScanJobKind::Scan,
                 &worker,
                 task.clone(),
                 items.clone(),
@@ -645,6 +667,16 @@ mod tests {
         assert_eq!(seq_ids.len(), file_count);
         assert_eq!(par_ids, seq_ids);
         assert!(par_reports.iter().all(|r| r.reused.len() <= REPORT_ITEMS));
+        assert!(
+            par_reports
+                .windows(2)
+                .all(|pair| pair[0].scanned <= pair[1].scanned),
+            "parallel scan progress must be strictly non-decreasing"
+        );
+        assert_eq!(
+            par_reports.last().map(|r| r.scanned),
+            Some(file_count as u64)
+        );
         assert_eq!(
             par_reports.last().and_then(|r| r.end),
             Some(LocalScanEnd::Done)
@@ -704,5 +736,139 @@ mod tests {
             cancel_reports.iter().map(|r| r.reused.len()).sum::<usize>(),
             0
         );
+    }
+
+    #[test]
+    fn digest_job_enforces_single_worker_while_scan_job_runs_parallel() {
+        struct ConcurrencyProbeWorker {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            sleep: Duration,
+        }
+
+        impl DownloadWorker for ConcurrencyProbeWorker {
+            fn execute(
+                &self,
+                _work: DownloadWork,
+                _control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                unreachable!("not used by concurrency probe test")
+            }
+
+            fn scan_local(
+                &self,
+                _work: &DownloadWork,
+                _phase: LocalScanPhase,
+                _control: &WorkerControl,
+                _store: Option<&NisarExecutionPlanFreezeAuthority>,
+            ) -> LocalScanVerdict {
+                let now = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+                self.max_active.fetch_max(now, Ordering::AcqRel);
+                thread::sleep(self.sleep);
+                self.active.fetch_sub(1, Ordering::AcqRel);
+                LocalScanVerdict::Release
+            }
+        }
+
+        let (task, items) = make_task_and_items(16);
+
+        let digest_worker = ConcurrencyProbeWorker {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            sleep: Duration::from_millis(10),
+        };
+        run_scan_job_with_concurrency(
+            LocalScanJobKind::Digest,
+            &digest_worker,
+            task.clone(),
+            items.clone(),
+            &WorkerControl::default(),
+            None,
+            &|_| {},
+            8,
+        );
+        assert_eq!(
+            digest_worker.max_active.load(Ordering::Acquire),
+            1,
+            "LocalScanJobKind::Digest must enforce concurrency=1 even when caller requests 8"
+        );
+
+        let scan_worker = ConcurrencyProbeWorker {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            sleep: Duration::from_millis(20),
+        };
+        run_scan_job_with_concurrency(
+            LocalScanJobKind::Scan,
+            &scan_worker,
+            task,
+            items,
+            &WorkerControl::default(),
+            None,
+            &|_| {},
+            4,
+        );
+        assert!(
+            scan_worker.max_active.load(Ordering::Acquire) > 1,
+            "LocalScanJobKind::Scan should execute concurrently across the bounded Rayon pool"
+        );
+    }
+
+    #[test]
+    fn parallel_scan_progress_reports_are_strictly_monotonic() {
+        struct FastBatchWorker;
+        impl DownloadWorker for FastBatchWorker {
+            fn execute(
+                &self,
+                _work: DownloadWork,
+                _control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                unreachable!("not used by monotonic progress test")
+            }
+
+            fn scan_local(
+                &self,
+                _work: &DownloadWork,
+                _phase: LocalScanPhase,
+                _control: &WorkerControl,
+                _store: Option<&NisarExecutionPlanFreezeAuthority>,
+            ) -> LocalScanVerdict {
+                LocalScanVerdict::Release
+            }
+        }
+
+        let (task, items) = make_task_and_items(REPORT_ITEMS * 10);
+        let reports = Mutex::new(Vec::<LocalScanReport>::new());
+        run_scan_job_with_concurrency(
+            LocalScanJobKind::Scan,
+            &FastBatchWorker,
+            task,
+            items,
+            &WorkerControl::default(),
+            None,
+            &|report| {
+                // Force slight jitter so out-of-order delivery would appear without report_gate.
+                thread::yield_now();
+                reports.lock().unwrap().push(report);
+            },
+            8,
+        );
+        let reports = reports.into_inner().unwrap();
+        assert!(reports.len() >= 2, "expected multiple flushed batches");
+        for pair in reports.windows(2) {
+            assert!(
+                pair[0].scanned <= pair[1].scanned,
+                "scanned_items regressed from {} to {}",
+                pair[0].scanned,
+                pair[1].scanned
+            );
+        }
+        assert_eq!(
+            reports.last().map(|r| r.scanned),
+            Some((REPORT_ITEMS * 10) as u64)
+        );
+        assert_eq!(reports.last().and_then(|r| r.end), Some(LocalScanEnd::Done));
     }
 }

@@ -995,6 +995,7 @@ fn resolved_redirect_allowed(
     ) && candidate_allowed_by_host_policy
 }
 
+#[cfg(test)]
 fn apply_resolved_asset_access(
     asset: &ResolvedAsset,
     initial_url: &Url,
@@ -1003,18 +1004,38 @@ fn apply_resolved_asset_access(
     builder: RequestBuilder,
     uncredentialed_client: Client,
 ) -> RequestBuilder {
+    apply_resolved_asset_access_lazy(
+        asset,
+        initial_url,
+        current_url,
+        runtime_bearer,
+        builder,
+        || Ok(uncredentialed_client),
+    )
+    .ok()
+    .expect("pre-built uncredentialed client")
+}
+
+fn apply_resolved_asset_access_lazy(
+    asset: &ResolvedAsset,
+    initial_url: &Url,
+    current_url: &Url,
+    runtime_bearer: Option<&SecretString>,
+    builder: RequestBuilder,
+    uncredentialed_client: impl FnOnce() -> Result<Client, AttemptError>,
+) -> Result<RequestBuilder, AttemptError> {
     let carries_asset_access = current_url == initial_url
         || asset.host_policy().is_some_and(|policy| {
             policy.allows_authenticated_request_url(current_url)
                 && auth_allowed_redirect(initial_url, current_url)
         });
     if !carries_asset_access {
-        return uncredentialed_client.get(current_url.clone());
+        return Ok(uncredentialed_client()?.get(current_url.clone()));
     }
-    match runtime_bearer {
+    Ok(match runtime_bearer {
         Some(token) => asset.apply_request_access_with_bearer(builder, token.expose()),
         None => asset.apply_request_access(builder),
-    }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1661,10 +1682,10 @@ impl HttpTransfer {
                 }
             }
             TransferAuth::None => {
-                let response = self
-                    .uncredentialed_client()
-                    .get(EARTHDATA_REACHABILITY_ENDPOINT)
-                    .send();
+                let Ok(client) = self.uncredentialed_client() else {
+                    return EarthdataAuthProbeOutcome::Unavailable;
+                };
+                let response = client.get(EARTHDATA_REACHABILITY_ENDPOINT).send();
                 match response {
                     Ok(response)
                         if !response.status().is_server_error()
@@ -1766,26 +1787,45 @@ impl HttpTransfer {
             .clone()
     }
 
-    fn uncredentialed_client(&self) -> Client {
+    fn try_build_uncredentialed_client_with<F>(&self, build: F) -> Result<Client, AttemptError>
+    where
+        F: FnOnce(reqwest::blocking::ClientBuilder) -> Result<Client, reqwest::Error>,
+    {
         let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
-        clients
-            .uncredentialed_client
-            .get_or_init(|| {
-                let read_timeout = effective_client_read_timeout(
-                    self.options.timeout,
-                    self.engine_config.no_byte_stall_timeout,
-                );
-                let uncredentialed_client = pooled_client_builder()
-                    .timeout(read_timeout)
-                    .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
-                insar_provider::network_proxy::blocking_builder_with_proxy(
-                    uncredentialed_client,
-                    self.proxy_policy(),
-                )
+        if let Some(client) = clients.uncredentialed_client.get() {
+            return Ok(client.clone());
+        }
+        let read_timeout = effective_client_read_timeout(
+            self.options.timeout,
+            self.engine_config.no_byte_stall_timeout,
+        );
+        let builder = pooled_client_builder()
+            .timeout(read_timeout)
+            .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
+        // Never fail open to the credentialed `clients.client` (which carries
+        // `self.cookie_jar`). On builder error, leave the OnceLock unset and
+        // return an explicit retryable transport error.
+        let built = build(builder).map_err(|_| {
+            AttemptError::from_parts(
+                DownloadFailure {
+                    code: "DL005".to_string(),
+                    reason_zh: "无法初始化无凭证 HTTP 下载客户端，已拒绝回退到带凭证连接池。"
+                        .to_string(),
+                    retryable: true,
+                },
+                true,
+                PartAction::Keep,
+            )
+        })?;
+        Ok(clients.uncredentialed_client.get_or_init(|| built).clone())
+    }
+
+    fn uncredentialed_client(&self) -> Result<Client, AttemptError> {
+        let proxy_policy = self.proxy_policy();
+        self.try_build_uncredentialed_client_with(|builder| {
+            insar_provider::network_proxy::blocking_builder_with_proxy(builder, proxy_policy)
                 .build()
-                .unwrap_or_else(|_| clients.client.clone())
-            })
-            .clone()
+        })
     }
 
     /// Rebuild all connection pools when the effective route changes. Existing
@@ -2707,7 +2747,19 @@ impl HttpTransfer {
                 let request_client = if carries_asset_access {
                     self.range_client()
                 } else {
-                    self.uncredentialed_client()
+                    match self.uncredentialed_client() {
+                        Ok(client) => client,
+                        Err(_) => {
+                            return ExactRangeSendOutcome::RetryableExhausted {
+                                request_count,
+                                diagnostic: ExactRangeTransportDiagnostic {
+                                    cause: ExactRangeTransportCause::RequestConnect,
+                                    http_status: None,
+                                    retry_after: None,
+                                },
+                            };
+                        }
+                    }
                 };
                 let mut builder = request_client
                     .get(current.clone())
@@ -2911,7 +2963,7 @@ impl HttpTransfer {
         redirect_allowed: R,
     ) -> Result<Option<Response>, AttemptError>
     where
-        F: FnMut(RequestBuilder, &Url) -> RequestBuilder,
+        F: FnMut(RequestBuilder, &Url) -> Result<RequestBuilder, AttemptError>,
         R: FnMut(&Url, &Url) -> bool,
     {
         let range_header = (resume_from > 0).then(|| format!("bytes={resume_from}-"));
@@ -2938,7 +2990,7 @@ impl HttpTransfer {
         mut redirect_allowed: R,
     ) -> Result<Option<Response>, AttemptError>
     where
-        F: FnMut(RequestBuilder, &Url) -> RequestBuilder,
+        F: FnMut(RequestBuilder, &Url) -> Result<RequestBuilder, AttemptError>,
         R: FnMut(&Url, &Url) -> bool,
     {
         let mut current_url = initial_url.clone();
@@ -2961,7 +3013,7 @@ impl HttpTransfer {
             ) {
                 return Ok(None);
             }
-            let mut builder = apply_access(client.get(current_url.clone()), &current_url);
+            let mut builder = apply_access(client.get(current_url.clone()), &current_url)?;
             if let Some(range) = range_header {
                 builder = builder
                     .header(RANGE, range)
@@ -3728,13 +3780,13 @@ impl HttpTransfer {
                     paused,
                     progress,
                     &|builder, current_url| {
-                        apply_resolved_asset_access(
+                        apply_resolved_asset_access_lazy(
                             asset,
                             &initial_url,
                             current_url,
                             runtime_bearer,
                             builder,
-                            self.uncredentialed_client(),
+                            || self.uncredentialed_client(),
                         )
                     },
                     &|_, candidate| {
@@ -3813,13 +3865,13 @@ impl HttpTransfer {
                     if_range,
                     cancelled,
                     |builder, current_url| {
-                        apply_resolved_asset_access(
+                        apply_resolved_asset_access_lazy(
                             asset,
                             &initial_url,
                             current_url,
                             runtime_bearer,
                             builder,
-                            self.uncredentialed_client(),
+                            || self.uncredentialed_client(),
                         )
                     },
                     |_, candidate| {
@@ -4521,15 +4573,15 @@ impl HttpTransfer {
                         if *current_url == initial_url
                             || auth_allowed_redirect(&initial_url, current_url)
                         {
-                            match auth {
+                            Ok(match auth {
                                 TransferAuth::None => builder,
                                 TransferAuth::Bearer(token) => builder.bearer_auth(token.expose()),
                                 TransferAuth::Basic { username, password } => {
                                     builder.basic_auth(username.expose(), Some(password.expose()))
                                 }
-                            }
+                            })
                         } else {
-                            builder
+                            Ok(self.uncredentialed_client()?.get(current_url.clone()))
                         }
                     },
                     &crate::redirect_policy::default_redirect_target_allowed,
@@ -4574,15 +4626,15 @@ impl HttpTransfer {
                         if *current_url == initial_url
                             || auth_allowed_redirect(&initial_url, current_url)
                         {
-                            match auth {
+                            Ok(match auth {
                                 TransferAuth::None => builder,
                                 TransferAuth::Bearer(token) => builder.bearer_auth(token.expose()),
                                 TransferAuth::Basic { username, password } => {
                                     builder.basic_auth(username.expose(), Some(password.expose()))
                                 }
-                            }
+                            })
                         } else {
-                            builder
+                            Ok(self.uncredentialed_client()?.get(current_url.clone()))
                         }
                     },
                     crate::redirect_policy::default_redirect_target_allowed,
@@ -5628,7 +5680,8 @@ impl HttpTransfer {
         cancelled: &(dyn Fn() -> bool + Sync),
         paused: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(TransferUpdate),
-        apply_access: &(dyn Fn(RequestBuilder, &Url) -> RequestBuilder + Sync),
+        apply_access: &(dyn Fn(RequestBuilder, &Url) -> Result<RequestBuilder, AttemptError>
+              + Sync),
         redirect_allowed: &(dyn Fn(&Url, &Url) -> bool + Sync),
     ) -> Result<SegmentedAttemptOutcome, AttemptError> {
         self.try_segmented_download_with_authority(
@@ -5670,7 +5723,8 @@ impl HttpTransfer {
         cancelled: &(dyn Fn() -> bool + Sync),
         paused: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(TransferUpdate),
-        apply_access: &(dyn Fn(RequestBuilder, &Url) -> RequestBuilder + Sync),
+        apply_access: &(dyn Fn(RequestBuilder, &Url) -> Result<RequestBuilder, AttemptError>
+              + Sync),
         redirect_allowed: &(dyn Fn(&Url, &Url) -> bool + Sync),
     ) -> Result<SegmentedAttemptOutcome, AttemptError> {
         let probe_url_digest = part_url_sha256(request.url.as_str());
@@ -6427,7 +6481,8 @@ impl HttpTransfer {
         worker_abort: &Arc<AtomicBool>,
         cancelled: &(dyn Fn() -> bool + Sync),
         paused: &(dyn Fn() -> bool + Sync),
-        apply_access: &(dyn Fn(RequestBuilder, &Url) -> RequestBuilder + Sync),
+        apply_access: &(dyn Fn(RequestBuilder, &Url) -> Result<RequestBuilder, AttemptError>
+              + Sync),
         redirect_allowed: &(dyn Fn(&Url, &Url) -> bool + Sync),
     ) -> Result<(), SegmentedWorkerOutcome> {
         let mut stall_reconnects: u32 = 0;
@@ -9362,7 +9417,10 @@ mod tests {
             &source,
             None,
             transfer.active_streaming_client().get(source.clone()),
-            transfer.uncredentialed_client(),
+            transfer
+                .uncredentialed_client()
+                .ok()
+                .expect("uncredentialed client"),
         )
         .build()
         .unwrap();
@@ -9375,7 +9433,10 @@ mod tests {
             transfer
                 .active_streaming_client()
                 .get(signed_object.clone()),
-            transfer.uncredentialed_client(),
+            transfer
+                .uncredentialed_client()
+                .ok()
+                .expect("uncredentialed client"),
         )
         .build()
         .unwrap();
@@ -12621,12 +12682,16 @@ mod tests {
         assert_eq!(r1.status(), reqwest::StatusCode::OK);
         let r2 = transfer
             .uncredentialed_client()
+            .ok()
+            .expect("uncredentialed client")
             .get(&url)
             .send()
             .expect("uncred req 1");
         assert_eq!(r2.status(), reqwest::StatusCode::OK);
         let r3 = transfer
             .uncredentialed_client()
+            .ok()
+            .expect("uncredentialed client")
             .get(&url)
             .send()
             .expect("uncred req 2");
@@ -12638,6 +12703,98 @@ mod tests {
             1,
             "only the credentialed range_client may send cookies; uncredentialed_client must stay isolated"
         );
+    }
+
+    #[test]
+    fn uncredentialed_client_fails_closed_instead_of_falling_back_to_credentialed_pool() {
+        let transfer = HttpTransfer::new(TransferOptions::default()).expect("transfer");
+        let jar_url = Url::parse("http://127.0.0.1/").unwrap();
+        transfer
+            .cookie_jar
+            .add_cookie_str("asf-urs=must-never-leak", &jar_url);
+
+        // Trigger a builder error by configuring an invalid proxy URL.
+        let Err(err) = transfer.try_build_uncredentialed_client_with(|builder| {
+            builder
+                .proxy(reqwest::Proxy::all("://not-a-valid-proxy")?)
+                .build()
+        }) else {
+            panic!("builder failure must fail closed");
+        };
+        assert!(err.retryable);
+        assert!(
+            err.failure.reason_zh.contains("无凭证"),
+            "unexpected failure reason: {}",
+            err.failure.reason_zh
+        );
+        let clients = transfer.clients.read().unwrap();
+        assert!(
+            clients.uncredentialed_client.get().is_none(),
+            "failed build must never cache the credentialed fallback client"
+        );
+    }
+
+    #[test]
+    fn legacy_download_authenticated_uses_uncredentialed_client_on_cross_origin_redirect() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target");
+        let target_addr = target_listener.local_addr().unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        let origin_addr = origin_listener.local_addr().unwrap();
+        assert_ne!(origin_addr.port(), target_addr.port());
+
+        let saw_auth_on_target = Arc::new(AtomicBool::new(false));
+        let saw_cookie_on_target = Arc::new(AtomicBool::new(false));
+        let auth_flag = Arc::clone(&saw_auth_on_target);
+        let cookie_flag = Arc::clone(&saw_cookie_on_target);
+
+        let target_thread = thread::spawn(move || {
+            let (mut stream, _) = target_listener.accept().expect("accept target");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if req.contains("\r\nauthorization:") {
+                auth_flag.store(true, Ordering::Release);
+            }
+            if req.contains("asf-urs=legacy-secret") {
+                cookie_flag.store(true, Ordering::Release);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata",
+            );
+        });
+        let origin_thread = thread::spawn(move || {
+            let (mut stream, _) = origin_listener.accept().expect("accept origin");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/signed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let destination = dir.path().join("legacy.bin");
+        let origin_url = format!("http://{origin_addr}/start");
+        let transfer = HttpTransfer::new(TransferOptions::default()).expect("transfer");
+        transfer
+            .cookie_jar
+            .add_cookie_str("asf-urs=legacy-secret", &Url::parse(&origin_url).unwrap());
+        let request =
+            TransferRequest::new("t-leg", "i-leg", &origin_url, destination.clone(), Some(4))
+                .expect("request");
+        let auth = crate::TransferAuth::bearer("tok-secret").expect("auth");
+        let result =
+            transfer.download_authenticated(&request, &auth, &|| false, &|| false, &mut |_| {});
+
+        origin_thread.join().expect("origin");
+        target_thread.join().expect("target");
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert_eq!(fs::read(&destination).expect("read"), b"data");
+        assert!(!saw_auth_on_target.load(Ordering::Acquire));
+        assert!(!saw_cookie_on_target.load(Ordering::Acquire));
     }
 }
 
