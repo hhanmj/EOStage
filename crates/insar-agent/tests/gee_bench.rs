@@ -2,9 +2,10 @@
 use insar_agent::{
     eval_harness::{validate_case_id, EvalTranscript},
     guardrails::{
-        evaluate_pre_execution_guardrails, CODE_GEE_EMPTY_OR_SILENT_DEGRADE,
-        CODE_GEE_SAR_DB_LINEAR_AVERAGE, CODE_GEE_SCENE_CLOUD_ONLY_MASK,
-        CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT, CODE_GEE_UNSCALED_LANDSAT_DN,
+        evaluate_gee_scientific_guardrails, evaluate_pre_execution_guardrails,
+        CODE_GEE_EMPTY_OR_SILENT_DEGRADE, CODE_GEE_SAR_DB_LINEAR_AVERAGE,
+        CODE_GEE_SCENE_CLOUD_ONLY_MASK, CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT,
+        CODE_GEE_UNSCALED_LANDSAT_DN,
     },
 };
 use serde_json::Value;
@@ -56,13 +57,31 @@ fn gee_bench_v1_exercises_all_eighteen_cases_and_five_guardrails() {
             let expected_code = probe["expected_code"]
                 .as_str()
                 .expect("probe expected_code");
-            let rejection = evaluate_pre_execution_guardrails(tool_id, &probe["input"])
-                .unwrap_or_else(|| panic!("{expected_id}: guardrail probe did not reject"));
-            assert_eq!(
-                rejection.code, expected_code,
-                "{expected_id} probe code mismatch"
-            );
-            probed_codes.insert(rejection.code);
+            if tool_id == "gee_script_inspect" {
+                // Read-only linter passes pre-execution so it can report all findings.
+                assert!(
+                    evaluate_pre_execution_guardrails(tool_id, &probe["input"]).is_none(),
+                    "{expected_id}: read-only gee_script_inspect must not be short-circuited"
+                );
+                let direct = evaluate_gee_scientific_guardrails(tool_id, &probe["input"]);
+                assert!(
+                    direct.iter().any(|rej| rej.code == expected_code),
+                    "{expected_id}: direct guardrail check missed {expected_code}"
+                );
+                probed_codes.insert(expected_code.to_owned());
+            } else {
+                let rejection = evaluate_pre_execution_guardrails(tool_id, &probe["input"])
+                    .unwrap_or_else(|| panic!("{expected_id}: guardrail probe did not reject"));
+                assert_eq!(
+                    rejection.code, expected_code,
+                    "{expected_id} probe code mismatch"
+                );
+                assert_ne!(
+                    rejection.suggested_tool_id, rejection.tool_id,
+                    "{expected_id}: rejection must not self-redirect"
+                );
+                probed_codes.insert(rejection.code);
+            }
         }
     }
 

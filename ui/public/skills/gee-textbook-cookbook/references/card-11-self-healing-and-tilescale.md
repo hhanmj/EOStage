@@ -1,10 +1,10 @@
-# Self-Healing Earth Engine Execution & `tileScale` Escalation
+# Earth Engine Error Recovery & `tileScale` Escalation
 
-EOStage Phase 2–3 wraps Earth Engine REST v1 computation and chunked raster downloads in a deterministic self-healing state machine so transient memory limits, timeouts, narrow empty collections, and HTTP 429 throttling recover transparently without silently altering scientific resolution.
+Earth Engine computations and chunked downloads should handle transient memory limits, timeouts, narrow empty collections, and HTTP 429 throttling deterministically and transparently without silently altering scientific resolution.
 
 ## 1. Error Classification & Deterministic Recovery Ladder
 
-| Error Class | Signature | Recovery Ladder | Provenance Record (`healing_log`) |
+| Error Class | Signature | Recovery Ladder | Provenance Note |
 | --- | --- | --- | --- |
 | `MemoryLimit` | `User memory limit exceeded`, `Computed value is too large` | 1. Preserve native `scale_m`, escalate `tileScale` (`1 -> 2 -> 4 -> 8 -> 16`).<br>2. If `tileScale=16` still overflows, execute quadtree spatial chunked reduction (`2x2` or `4x4` sub-boxes merged via `Reducer.count`-weighted mean).<br>3. Use `bestEffort: true` only when the user explicitly approved exploratory downsampling. | `escalate_tile_scale` or `spatial_chunked_reduce` |
 | `Timeout` | `Computation timed out`, `Deadline exceeded`, HTTP 504 | Reduce batch concurrency (`4 -> 2`), extend per-request timeout (`60s -> 120s`), escalate `tileScale`, or cap redundant cloudy scenes when `> 80` scenes match (disclosing kept vs dropped counts). | `limit_cloudy_scenes` or `escalate_tile_scale` |

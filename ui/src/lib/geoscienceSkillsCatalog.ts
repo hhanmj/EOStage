@@ -1015,8 +1015,8 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
     "license": "Apache-2.0",
     "version": "1.4.0",
     "slashCommand": "/gee-textbook-cookbook",
-    "shortDescriptionZh": "系统讲解 GEE 云端架构、Cloud Score+ 与 SCL 选型、谐波与趋势对比、Olofsson 无偏面积估计及 EECU 配额、自愈执行、论文制图与五大科学护栏 17 篇规程。",
-    "overviewZh": "面向 Google Earth Engine Python 与声明式云端分析的统一手册（5 章方法学教材 + 12 张工程实战守则卡）：覆盖光学去云与基线对齐、谐波回归与趋势/断点选型、空间独立交叉验证与 Olofsson (2014) 无偏面积、水文地形与预演分块导出，以及 EECU 150h 配额与自愈执行（tileScale / 空集合放宽 / 429 退避）、论文级制图、复现脚本、直接 COG 落盘与五大负向科学护栏；与 99 项即用配方库 eo-analysis-recipes 互补。",
+    "shortDescriptionZh": "系统讲解 GEE 云端架构、Cloud Score+ 与 SCL 选型、谐波与趋势对比、Olofsson 无偏面积估计及 EECU 配额、自愈重试、论文制图与五大科学护栏 17 篇规程。",
+    "overviewZh": "面向 Google Earth Engine Python 与云端分析的统一手册（5 章方法学教材 + 12 张工程实战守则卡）：覆盖光学去云与基线对齐、谐波回归与趋势/断点选型、空间独立交叉验证与 Olofsson (2014) 无偏面积、水文地形与预演分块导出，以及 EECU 150h 配额与 tileScale/空集合/429 恢复原则、论文级制图规范与五大负向科学护栏；与 99 项即用配方库 eo-analysis-recipes 互补。",
     "sharedComponents": [
       "native-gis-runtime"
     ],
@@ -1027,11 +1027,11 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "按照 Olofsson (2014) 分层误差矩阵计算各土地覆盖类型的无偏真实面积与 95% 置信区间"
     ],
     "fileCount": 18,
-    "totalBytes": 70031,
+    "totalBytes": 69764,
     "files": [
       {
         "path": "SKILL.md",
-        "sizeBytes": 8643,
+        "sizeBytes": 8645,
         "kind": "skill_md"
       },
       {
@@ -1041,12 +1041,12 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "references/card-11-self-healing-and-tilescale.md",
-        "sizeBytes": 3610,
+        "sizeBytes": 3523,
         "kind": "reference"
       },
       {
         "path": "references/card-12-publication-cartography-standards.md",
-        "sizeBytes": 3542,
+        "sizeBytes": 3360,
         "kind": "reference"
       },
       {
@@ -1340,10 +1340,10 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
     "badge": "内置",
     "author": "EOStage",
     "license": "Apache-2.0",
-    "version": "1.1.0",
+    "version": "1.3.0",
     "slashCommand": "/eo-analysis-recipes",
-    "shortDescriptionZh": "涵盖 83 项 GEE Python 云端算子（含 Cloud Score+、Dynamic World、LandTrendr/CCDC）与 16 项本地 GeoTIFF 统计配方。",
-    "overviewZh": "集成 83 项 Google Earth Engine 云端分析配方（Sentinel-1/2、Cloud Score+、Dynamic World、Landsat RSEI 生态指数、MODIS GPP/NPP、Sentinel-5P 大气 NO2、ERA5-Land 气候距平、TerraClimate、LandTrendr/CCDC 与服务端 Join）及 16 项本地 GeoTIFF 分块流式统计配方，共 99 项即用卡片。",
+    "shortDescriptionZh": "涵盖 83 项 GEE Python 云端算子（含 Cloud Score+、Dynamic World、LandTrendr/CCDC 与科学护栏）及 16 项本地 GeoTIFF 统计配方。",
+    "overviewZh": "集成 83 项 Google Earth Engine 云端分析配方（含与 EOStage 现有云端分析工具对接的科学定标、像元级去云、线性功率滤波与直接分块导出规范）及 16 项本地 GeoTIFF 分块流式统计配方，共 99 项即用卡片。",
     "sharedComponents": [
       "native-gis-runtime"
     ],
@@ -1355,11 +1355,11 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "对本地多时相 GeoTIFF 执行谐波拟合填补缺测（HANTS）与逐像元 Sen 斜率趋势分析"
     ],
     "fileCount": 100,
-    "totalBytes": 206810,
+    "totalBytes": 206947,
     "files": [
       {
         "path": "SKILL.md",
-        "sizeBytes": 18373,
+        "sizeBytes": 18510,
         "kind": "skill_md"
       },
       {
@@ -1879,11 +1879,11 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "评估当前可用工具链能否直接完成某县月度无云 NDVI 栅格交付并列出缺失前提"
     ],
     "fileCount": 2,
-    "totalBytes": 8086,
+    "totalBytes": 8255,
     "files": [
       {
         "path": "SKILL.md",
-        "sizeBytes": 6863,
+        "sizeBytes": 7032,
         "kind": "skill_md"
       },
       {

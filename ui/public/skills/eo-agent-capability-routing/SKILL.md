@@ -50,13 +50,13 @@ license: Apache-2.0
 
 ## GEE scientific negative guardrails
 
-Before invoking any `gee_*` analysis, inspection, or export tool, verify these five hard boundaries (enforced deterministically in `guardrails.rs`):
+Before invoking any `gee_*` analysis, export, or `open_geodata_query` call dispatching into `gee_*`, verify these five hard boundaries (enforced deterministically in `guardrails.rs`; read-only `gee_script_inspect` is allowed through so its static linter can report all security and scientific findings):
 
 1. **No unscaled Landsat C2 L2 DN (`GEE_UNSCALED_LANDSAT_DN`)**: Require `SR_B* * 0.0000275 - 0.2` and `ST_B10 * 0.00341802 + 149.0 - 273.15` before physical thresholds, indices, or LST.
 2. **No scene-level cloud filter claimed as pixel masking (`GEE_SCENE_CLOUD_ONLY_MASK`)**: `CLOUDY_PIXEL_PERCENTAGE` alone only pre-filters scenes; require Cloud Score+ (`cs_cdf`) or `SCL` + `updateMask()`.
 3. **No Sentinel-1 dB-domain linear averaging (`GEE_SAR_DB_LINEAR_AVERAGE`)**: Convert `COPERNICUS/S1_GRD` to linear power `10^(dB/10)` before averaging or mean speckle filtering, or use `COPERNICUS/S1_GRD_FLOAT`.
-4. **No silent degradation or fabricated empty statistics (`GEE_EMPTY_OR_SILENT_DEGRADE`)**: Never silently enable `bestEffort` or fabricate metrics when `scene_count == 0`; record self-healing adjustments in `healing_log` or report empty results honestly.
-5. **No unbounded `getInfo()` or unnecessary Drive export (`GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT`)**: Block mapped/looped or large pixel-array `getInfo()`, and route `tile_safe` `<= 64`-chunk exports through direct `gee_chunked_download` instead of forcing Google Drive.
+4. **No silent degradation or fabricated empty statistics (`GEE_EMPTY_OR_SILENT_DEGRADE`)**: Never silently enable `bestEffort` or fabricate metrics when `scene_count == 0`; report empty results honestly or disclose any parameter relaxation explicitly.
+5. **No unbounded `getInfo()` or unnecessary Drive export (`GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT`)**: Block mapped/looped or large pixel-array `getInfo()`, and route `tile_safe` `<= 64`-chunk exports through direct `gee_chunked_download` (Float32 GeoTIFF) instead of forcing Google Drive.
 
 ## Boundaries
 

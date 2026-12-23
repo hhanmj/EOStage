@@ -35,7 +35,7 @@ Follow this sequential pipeline using only the enabled native EOStage GEE tools:
 
 ## Companion Built-in Skills
 
-- `gee-textbook-cookbook`: Consult via `skill_read` for 5 methodology handbook chapters and 10 engineering guardrail cards (Cloud Score+ vs SCL, harmonic/Theil-Sen trends, Olofsson 2014 unbiased area estimation, EECU quota safety, provenance ledger, DAG debugging).
+- `gee-textbook-cookbook`: Consult via `skill_read` for 5 methodology handbook chapters and 12 engineering guardrail cards (Cloud Score+ vs SCL, harmonic/Theil-Sen trends, Olofsson 2014 unbiased area estimation, EECU quota safety, provenance ledger, DAG debugging, self-healing retry ladder, and publication cartography standards).
 - `eo-analysis-recipes`: Consult for 83 runnable GEE Python recipes covering specific sensors and environmental indices.
 
 ## Failure & Stop Conditions

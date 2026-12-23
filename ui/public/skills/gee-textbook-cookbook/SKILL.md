@@ -51,8 +51,8 @@ Call `skill_read(skill_id="gee-textbook-cookbook", file_path=...)` or `skill_rea
 | `references/sentinel1-sar-method-boundaries.md` | Sentinel-1 `COPERNICUS/S1_GRD` linear-power averaging invariant, incidence/orbit stratification, and speckle/terrain limits |
 | `references/temporal-compositing-semantics.md` | Temporal aggregation semantics (median vs medoid vs greenest-pixel vs quantile), window symmetry, and empty-pixel safeguards |
 | `references/data-layer-provenance-ledger.md` | Mandatory data-layer provenance tracking (collection ID, date filters, mask bitmask/threshold, scale factor, pixel count, CRS) |
-| `references/card-11-self-healing-and-tilescale.md` | Self-Healing EE Runtime (`tileScale` escalation, quadtree count-weighted chunking, empty-window ladder relaxation, HTTP 429 throttling) and 150 EECU-h/month quota communication |
-| `references/card-12-publication-cartography-standards.md` | Publication cartography (colorblind-friendly ramps, discrete class guards, 300/600 DPI journal layout), dynamic restyle/probe, reproducible `ee.py` scripts, and direct COG/QGIS handoff |
+| `references/card-11-self-healing-and-tilescale.md` | Deterministic recovery ladder (`tileScale` escalation, quadtree count-weighted chunking, empty-window relaxation, HTTP 429 throttling) and 150 EECU-h/month quota communication |
+| `references/card-12-publication-cartography-standards.md` | Publication cartography (colorblind-friendly ramps, discrete class guards, 300/600 DPI journal layout), reproducible Python provenance, and direct Float32 GeoTIFF export handoff |
 
 ## Decision Rules & Invariants
 
@@ -60,8 +60,8 @@ Call `skill_read(skill_id="gee-textbook-cookbook", file_path=...)` or `skill_rea
 2. **Radiometric Level Discipline**: Never combine `TOA` and `SR` collections in a single temporal stack or change metric; standardize on `COPERNICUS/S2_SR_HARMONIZED` and `LANDSAT/LC08/C02/T1_L2` / `LC09/C02/T1_L2` (applying official C2 L2 scale/offset once).
 3. **No Double Baseline Shift on Post-2022 Sentinel-2**: `COPERNICUS/S2_SR_HARMONIZED` already aligns scenes after `2022-01-25` to the pre-2022 baseline; **never** manually add or subtract `1000` (`PB 04.00` offset) on `_HARMONIZED` assets.
 4. **Compute & Export Safety**: Filter early in space and time, defer `.clip()` / `.reproject()`, tune `tileScale` when approaching user memory limits, and run preflight scale/pixel checks before large exports.
-5. **Provenance Discipline**: Record exact dataset IDs, mask rules, scale factors, nominal resolution, CRS, any `healing_log` adjustments, and attach the read-only `reproducible_script` (`ee.py`) so every map layer or table is reproducible.
-6. **Five Scientific Negative Guardrails**: Enforce hard rejections against (a) unscaled Landsat C2 L2 DN (`SR_B*` / `ST_B10`) in physical thresholds or LST, (b) Sentinel-2 scene-level `CLOUDY_PIXEL_PERCENTAGE` alone claimed as pixel-level cloud masking, (c) Sentinel-1 GRD dB-domain linear averaging (require linear power `10^(dB/10)` before returning to dB), (d) silent resolution degradation (`bestEffort`) or fabricated statistics on empty collections, and (e) unbounded `getInfo()` on large pixel arrays/loops or Drive-required exports when EOStage `gee_chunked_download` (`tile_safe`, `<= 64` chunks) handles direct Float32 GeoTIFF/COG delivery.
+5. **Provenance Discipline**: Record exact dataset IDs, mask rules, scale factors, nominal resolution, CRS, and any recovery parameter adjustments (for example relaxed cloud threshold or escalated `tileScale`) so every map layer or table is reproducible.
+6. **Five Scientific Negative Guardrails**: Enforce hard rejections against (a) unscaled Landsat C2 L2 DN (`SR_B*` / `ST_B10`) in physical thresholds or LST, (b) Sentinel-2 scene-level `CLOUDY_PIXEL_PERCENTAGE` alone claimed as pixel-level cloud masking, (c) Sentinel-1 GRD dB-domain linear averaging (require linear power `10^(dB/10)` before returning to dB), (d) silent resolution degradation (`bestEffort`) or fabricated statistics on empty collections, and (e) unbounded `getInfo()` on large pixel arrays/loops or Drive-required exports when EOStage `gee_chunked_download` (`tile_safe`, `<= 64` chunks) handles direct Float32 GeoTIFF delivery.
 
 ## Failure & Stop Conditions
 

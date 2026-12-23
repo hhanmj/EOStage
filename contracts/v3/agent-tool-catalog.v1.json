@@ -1255,6 +1255,16 @@
      {
       "scenario": "downloading imagery or writing GeoTIFF files to local disk",
       "redirect_to": "gee_chunked_download"
+     },
+     {
+      "scenario": "claiming Sentinel-2 scene-level CLOUDY_PIXEL_PERCENTAGE filtering alone is pixel-level cloud masking",
+      "redirect_to": "gee_dataset_advisor",
+      "code": "GEE_SCENE_CLOUD_ONLY_MASK"
+     },
+     {
+      "scenario": "forcing Google Drive export when direct chunked download handles a tile_safe <= 64 chunk request",
+      "redirect_to": "gee_chunked_download",
+      "code": "GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT"
      }
     ]
    }
@@ -1268,6 +1278,11 @@
      {
       "scenario": "downloading imagery or writing GeoTIFF files to local disk",
       "redirect_to": "gee_chunked_download"
+     },
+     {
+      "scenario": "fabricating summary statistics on an empty collection or silently downsampling",
+      "redirect_to": "gee_dataset_advisor",
+      "code": "GEE_EMPTY_OR_SILENT_DEGRADE"
      }
     ]
    }
@@ -1286,6 +1301,26 @@
      {
       "scenario": "running a user-authored Python Earth Engine script",
       "redirect_to": "gee_script_inspect"
+     },
+     {
+      "scenario": "using raw uncalibrated Landsat Collection 2 DN without official scaling factors",
+      "redirect_to": "gee_dataset_advisor",
+      "code": "GEE_UNSCALED_LANDSAT_DN"
+     },
+     {
+      "scenario": "claiming Sentinel-2 scene-level CLOUDY_PIXEL_PERCENTAGE filtering alone is pixel-level cloud masking",
+      "redirect_to": "gee_dataset_advisor",
+      "code": "GEE_SCENE_CLOUD_ONLY_MASK"
+     },
+     {
+      "scenario": "averaging Sentinel-1 GRD backscatter directly in the dB domain",
+      "redirect_to": "gee_script_inspect",
+      "code": "GEE_SAR_DB_LINEAR_AVERAGE"
+     },
+     {
+      "scenario": "silently degrading resolution or fabricating statistics on empty collections",
+      "redirect_to": "gee_check_availability",
+      "code": "GEE_EMPTY_OR_SILENT_DEGRADE"
      }
     ]
    }
@@ -1303,6 +1338,11 @@
      {
       "scenario": "searching provider scene catalogs for an area",
       "redirect_to": "search_start"
+     },
+     {
+      "scenario": "calling unbounded getInfo() or forcing Drive export when direct chunked download applies",
+      "redirect_to": "gee_export_preflight",
+      "code": "GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT"
      }
     ]
    }
