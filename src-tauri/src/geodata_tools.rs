@@ -1223,13 +1223,18 @@ pub(crate) fn filter_open_geodata_items_by_aoi(
         return;
     };
     items.retain(|item| {
-        if let Some(geom_obj) = item
-            .get("geometry")
-            .and_then(closed_geojson_geometry_for_aoi_check)
-        {
-            if insar_core::validated_polygonal_geojson(&geom_obj).is_some() {
-                return prepared.intersects_footprint(&geom_obj);
+        // Fail closed: an item whose own footprint is present but not a valid
+        // polygonal geometry is dropped instead of silently falling back to
+        // its bounding box, and an item with neither a valid footprint nor a
+        // usable bounding box is dropped instead of passing the AOI filter.
+        if let Some(raw_geom) = item.get("geometry").filter(|geom| !geom.is_null()) {
+            let Some(geom_obj) = closed_geojson_geometry_for_aoi_check(raw_geom) else {
+                return false;
+            };
+            if insar_core::validated_polygonal_geojson(&geom_obj).is_none() {
+                return false;
             }
+            return prepared.intersects_footprint(&geom_obj);
         }
         if let Some(arr) = item.get("bbox").and_then(Value::as_array) {
             if arr.len() >= 4 {
@@ -1251,7 +1256,7 @@ pub(crate) fn filter_open_geodata_items_by_aoi(
                 }
             }
         }
-        true
+        false
     });
 }
 
@@ -3391,6 +3396,8 @@ pub(crate) mod gem_active_faults_catalog;
 pub(crate) mod mpc_s1_rtc_catalog;
 #[path = "opera_rtc_catalog.rs"]
 pub(crate) mod opera_rtc_catalog;
+#[path = "swot_l2_catalog.rs"]
+pub(crate) mod swot_l2_catalog;
 
 pub(crate) fn xyz_source_max_zoom(source_key: &str) -> u32 {
     if wayback::parse_wayback_version_id(source_key).is_some() {
@@ -12051,6 +12058,152 @@ pub(crate) fn read_json_response_bounded(
         .map_err(|e| format!("{context_tag}: JSON_PARSE_FAILED ({e})"))
 }
 
+struct ActiveExternalTransferContext {
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    dataset: String,
+    task_id: String,
+    item_id: String,
+    output_root: PathBuf,
+}
+
+thread_local! {
+    static ACTIVE_EXTERNAL_TRANSFER: std::cell::RefCell<Option<ActiveExternalTransferContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveExternalTransferGuard {
+    prev: Option<ActiveExternalTransferContext>,
+}
+
+impl ActiveExternalTransferGuard {
+    fn enter(
+        service: std::sync::Arc<insar_application_service::ApplicationService>,
+        dataset: String,
+        task_id: String,
+        item_id: String,
+        output_root: PathBuf,
+    ) -> Self {
+        let prev = ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+            slot.borrow_mut().replace(ActiveExternalTransferContext {
+                service,
+                dataset,
+                task_id,
+                item_id,
+                output_root,
+            })
+        });
+        Self { prev }
+    }
+}
+
+fn active_external_transfer_meta_path() -> Option<PathBuf> {
+    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+        slot.borrow().as_ref().and_then(|ctx| {
+            insar_application_service::external_part_meta_path(
+                &ctx.output_root,
+                &ctx.task_id,
+                &ctx.item_id,
+            )
+        })
+    })
+}
+
+impl Drop for ActiveExternalTransferGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(crate) fn active_external_transfer_control_state(
+) -> Option<insar_application_service::ExternalDownloadTaskControlState> {
+    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+        slot.borrow().as_ref().map(|ctx| {
+            ctx.service
+                .pending_external_download_item_control_state(&ctx.task_id, &ctx.item_id)
+        })
+    })
+}
+
+pub(crate) fn report_active_external_transfer_progress(
+    bytes_completed: u64,
+    total_bytes: Option<u64>,
+    bytes_per_second: f64,
+) {
+    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+        if let Some(ctx) = slot.borrow().as_ref() {
+            ctx.service.report_pending_external_download_progress(
+                &ctx.dataset,
+                &ctx.task_id,
+                &ctx.item_id,
+                bytes_completed,
+                total_bytes,
+                bytes_per_second,
+            );
+        }
+    });
+}
+
+pub(crate) fn parse_content_range_start_and_total(header_val: &str) -> Option<(u64, Option<u64>)> {
+    let rest = header_val.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, _end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some((start, total))
+}
+
+fn active_external_transfer_owner() -> Option<(String, String)> {
+    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|ctx| (ctx.task_id.clone(), ctx.item_id.clone()))
+    })
+}
+
+fn short_sha256_hex_12(input: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(12);
+    for byte in &digest[..6] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[cfg(test)]
+pub(crate) fn deterministic_external_part_path(dest: &Path) -> Option<PathBuf> {
+    deterministic_external_part_path_for_owner(dest, None, None)
+}
+
+pub(crate) fn deterministic_external_part_path_for_owner(
+    dest: &Path,
+    task_id: Option<&str>,
+    item_id: Option<&str>,
+) -> Option<PathBuf> {
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let name = dest.file_name().and_then(|s| s.to_str())?;
+    let trimmed_task = task_id.map(str::trim).filter(|t| !t.is_empty());
+    let trimmed_item = item_id.map(str::trim).filter(|i| !i.is_empty());
+    if let Some(tid) = trimmed_task {
+        let owner_key = match trimmed_item {
+            Some(iid) => format!("{tid}\0{iid}"),
+            None => tid.to_owned(),
+        };
+        let suffix = short_sha256_hex_12(&owner_key);
+        Some(parent.join(format!(".{name}.{suffix}.eostage.part")))
+    } else {
+        Some(parent.join(format!(".{name}.eostage.part")))
+    }
+}
+
 fn stream_resp_into_open_file_with_cancel(
     resp: &mut reqwest::blocking::Response,
     file: &mut fs::File,
@@ -12059,14 +12212,72 @@ fn stream_resp_into_open_file_with_cancel(
     context_tag: &str,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<u64, String> {
+    stream_resp_into_open_file_with_cancel_and_offset(
+        resp,
+        file,
+        expected_len,
+        0,
+        expected_len,
+        max_bytes,
+        context_tag,
+        cancel_flag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_resp_into_open_file_with_cancel_and_offset(
+    resp: &mut reqwest::blocking::Response,
+    file: &mut fs::File,
+    expected_chunk_len: Option<u64>,
+    initial_written: u64,
+    total_expected_len: Option<u64>,
+    max_bytes: u64,
+    context_tag: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<u64, String> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let started_at = std::time::Instant::now();
     let max_elapsed = Duration::from_secs(1800);
     let mut buf = [0u8; 65536];
-    let mut written: u64 = 0;
+    let mut session_written: u64 = 0;
+    let mut window_started = std::time::Instant::now();
+    let mut window_bytes: u64 = 0;
+    let mut last_report = std::time::Instant::now();
+    let mut last_control_check = std::time::Instant::now();
+    let mut reported_once = false;
+    let mut ema_bps: f64 = 0.0;
+    if let Some(ctrl) = active_external_transfer_control_state() {
+        match ctrl {
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
+                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Paused => {
+                let _ = file.flush();
+                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_PAUSED"));
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Active => {
+                report_active_external_transfer_progress(initial_written, total_expected_len, 0.0);
+            }
+        }
+    }
     loop {
         if is_geodata_cancelled(cancel_flag) {
             return Err(format!("{context_tag}: CANCELLED"));
+        }
+        if last_control_check.elapsed() >= Duration::from_millis(120) {
+            last_control_check = std::time::Instant::now();
+            if let Some(ctrl) = active_external_transfer_control_state() {
+                match ctrl {
+                    insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
+                        return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+                    }
+                    insar_application_service::ExternalDownloadTaskControlState::Paused => {
+                        let _ = file.flush();
+                        return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_PAUSED"));
+                    }
+                    insar_application_service::ExternalDownloadTaskControlState::Active => {}
+                }
+            }
         }
         if started_at.elapsed() > max_elapsed {
             return Err(format!("{context_tag}: STREAM_TOTAL_TIMEOUT"));
@@ -12077,30 +12288,55 @@ fn stream_resp_into_open_file_with_cancel(
         if n == 0 {
             break;
         }
-        written += n as u64;
-        if written > max_bytes {
+        session_written = session_written.saturating_add(n as u64);
+        window_bytes = window_bytes.saturating_add(n as u64);
+        let cumulative = initial_written.saturating_add(session_written);
+        if cumulative > max_bytes {
             return Err(format!(
-                "{context_tag}: PAYLOAD_TOO_LARGE (传输字节数 {written} 超过单文件上限 {max_bytes} bytes)"
+                "{context_tag}: PAYLOAD_TOO_LARGE (传输字节数 {cumulative} 超过单文件上限 {max_bytes} bytes)"
             ));
         }
         file.write_all(&buf[..n])
             .map_err(|e| format!("{context_tag}: 写入磁盘失败 ({e})"))?;
+        let report_due = !reported_once || last_report.elapsed() >= Duration::from_millis(250);
+        if report_due {
+            let win_secs = window_started.elapsed().as_secs_f64().max(0.05);
+            let inst_bps = window_bytes as f64 / win_secs;
+            ema_bps = if ema_bps <= 0.0 {
+                inst_bps
+            } else {
+                ema_bps * 0.6 + inst_bps * 0.4
+            };
+            report_active_external_transfer_progress(cumulative, total_expected_len, ema_bps);
+            reported_once = true;
+            last_report = std::time::Instant::now();
+            if window_started.elapsed() >= Duration::from_millis(500) {
+                window_started = std::time::Instant::now();
+                window_bytes = 0;
+            }
+        }
     }
-    if written == 0 {
+    let cumulative = initial_written.saturating_add(session_written);
+    if cumulative == 0 {
         return Err(format!("{context_tag}: 下载内容为空"));
     }
-    if let Some(cl) = expected_len {
-        if written != cl {
+    if let Some(cl) = expected_chunk_len {
+        if session_written != cl {
             return Err(format!(
-                "{context_tag}: INCOMPLETE_TRANSFER (仅接收 {written}/{cl} bytes)"
+                "{context_tag}: INCOMPLETE_TRANSFER (仅接收 {session_written}/{cl} bytes)"
             ));
         }
     }
+    report_active_external_transfer_progress(
+        cumulative,
+        total_expected_len.or(Some(cumulative)),
+        ema_bps,
+    );
     file.sync_all()
         .map_err(|e| format!("{context_tag}: 刷盘同步失败 ({e})"))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("{context_tag}: 重置文件偏移失败 ({e})"))?;
-    Ok(written)
+    Ok(cumulative)
 }
 
 pub(crate) fn stream_http_to_verified_open_file(
@@ -12200,6 +12436,25 @@ pub(crate) fn stream_http_to_validated_dest<F>(
 where
     F: FnOnce(&mut fs::File) -> Result<(), String>,
 {
+    stream_http_to_validated_dest_with_path(resp, dest, max_bytes, context_tag, |file, _| {
+        validator(file)
+    })
+}
+
+/// Same as [`stream_http_to_validated_dest`] but hands the validator the
+/// unique staging path beside `dest` too, so a caller can run path-based
+/// checks (checksum, structural probe) on the un-promoted bytes before the
+/// existing destination is replaced.
+pub(crate) fn stream_http_to_validated_dest_with_path<F>(
+    resp: reqwest::blocking::Response,
+    dest: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    validator: F,
+) -> Result<u64, String>
+where
+    F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
+{
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -12211,7 +12466,7 @@ where
     let staging_path = make_unique_tmp_path(parent, stem, "download.tmp");
     let (mut open_file, written) =
         stream_http_to_verified_open_file(resp, &staging_path, max_bytes, context_tag)?;
-    if let Err(err) = validator(&mut open_file) {
+    if let Err(err) = validator(&mut open_file, &staging_path) {
         drop(open_file);
         let _ = fs::remove_file(&staging_path);
         return Err(err);
@@ -12226,6 +12481,395 @@ where
     )?;
     #[cfg(unix)]
     drop(open_file);
+    Ok(written)
+}
+
+fn extract_response_validators(
+    resp: &reqwest::blocking::Response,
+) -> (Option<String>, Option<String>) {
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("W/"))
+        .map(str::to_owned);
+    let last_modified = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (etag, last_modified)
+}
+
+fn load_external_part_metadata(
+    meta_path: &Path,
+) -> Option<insar_application_service::ExternalPartMetadata> {
+    let meta = fs::symlink_metadata(meta_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let bytes = fs::read(meta_path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_external_part_metadata(
+    meta_path: &Path,
+    meta: &insar_application_service::ExternalPartMetadata,
+) {
+    let Some(parent) = meta_path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(meta) {
+        let _ = fs::write(meta_path, bytes);
+    }
+}
+
+fn remove_external_part_meta(meta_path: Option<&Path>) {
+    if let Some(mp) = meta_path {
+        let _ = fs::remove_file(mp);
+        insar_application_service::cleanup_external_part_meta_dirs(mp);
+    }
+}
+
+fn remove_external_part_and_meta(part_path: &Path, meta_path: Option<&Path>) {
+    if let Ok(m) = fs::symlink_metadata(part_path) {
+        if m.is_file() && !m.file_type().is_symlink() {
+            let _ = fs::remove_file(part_path);
+        }
+    }
+    remove_external_part_meta(meta_path);
+}
+
+fn open_external_part_file_nofollow(
+    #[cfg_attr(not(unix), allow(unused_variables))] parent: &Path,
+    part_path: &Path,
+    resume: bool,
+    context_tag: &str,
+) -> Result<fs::File, String> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let Some(part_name) = part_path.file_name() else {
+            return Err(format!("{context_tag}: 无效暂存文件名"));
+        };
+        let name_c = CString::new(part_name.as_bytes())
+            .map_err(|_| format!("{context_tag}: 暂存文件名含非法空字符"))?;
+        let dir_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, context_tag)?;
+        let flags = if resume {
+            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        } else {
+            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name_c.as_ptr(), flags, 0o644) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("{context_tag}: 打开断点暂存文件失败 ({err})"));
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{context_tag}: 读取断点暂存文件属性失败 ({e})"))?;
+        if !meta.is_file() {
+            return Err(format!("{context_tag}: 断点暂存路径不是普通文件"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        preflight_safe_output_file(part_path, context_tag)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true);
+        if !resume {
+            opts.create(true).truncate(true);
+        }
+        opts.open(part_path)
+            .map_err(|e| format!("{context_tag}: 打开断点暂存文件失败 ({e})"))
+    }
+}
+
+/// Resumable SSRF-guarded HTTPS download to a validated destination file.
+/// Preserves a deterministic `.eostage.part` sibling file (plus validator
+/// sidecar) on Pause and resumes via HTTP `Range` + `If-Range` on Resume/Retry;
+/// cleans up `.eostage.part` on Cancel, history deletion, or validation failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_ssrf_guarded_resumable_to_validated_dest<F>(
+    app_data_dir: &Path,
+    raw_url: &str,
+    bearer_token: Option<&str>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    allow_debug_loopback: bool,
+    timeout_secs: u64,
+    dest: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    validator: F,
+) -> Result<u64, String>
+where
+    F: FnOnce(&mut fs::File) -> Result<(), String>,
+{
+    use std::io::{Seek, SeekFrom};
+    let meta_path = active_external_transfer_meta_path();
+    let owner = active_external_transfer_owner();
+    let part_path = deterministic_external_part_path_for_owner(
+        dest,
+        owner.as_ref().map(|(tid, _)| tid.as_str()),
+        owner.as_ref().map(|(_, iid)| iid.as_str()),
+    )
+    .ok_or_else(|| format!("{context_tag}: 无效暂存路径"))?;
+    if let Some(ctrl) = active_external_transfer_control_state() {
+        match ctrl {
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
+                remove_external_part_and_meta(&part_path, meta_path.as_deref());
+                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Paused => {
+                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_PAUSED"));
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Active => {}
+        }
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("{context_tag}: 无效目标输出路径"))?;
+    preflight_safe_output_file(dest, context_tag)?;
+    fs::create_dir_all(parent).map_err(|e| format!("{context_tag}: 创建目标目录失败 ({e})"))?;
+    preflight_safe_output_file(&part_path, context_tag)?;
+
+    let existing_offset = fs::symlink_metadata(&part_path)
+        .ok()
+        .filter(|m| m.is_file() && !m.file_type().is_symlink())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let saved_meta = meta_path.as_deref().and_then(load_external_part_metadata);
+    let saved_validator_header = saved_meta.as_ref().and_then(|m| {
+        m.etag
+            .as_deref()
+            .filter(|e| !e.is_empty() && !e.starts_with("W/"))
+            .or_else(|| m.last_modified.as_deref().filter(|l| !l.is_empty()))
+            .map(str::to_owned)
+    });
+
+    let mut range_header =
+        (existing_offset > 0 && existing_offset < max_bytes && saved_validator_header.is_some())
+            .then(|| format!("bytes={existing_offset}-"));
+    let if_range_headers: Option<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>> =
+        if range_header.is_some() {
+            saved_validator_header.as_deref().and_then(|val| {
+                reqwest::header::HeaderValue::from_str(val)
+                    .ok()
+                    .map(|hv| vec![(reqwest::header::IF_RANGE, hv)])
+            })
+        } else {
+            None
+        };
+    let cleanup_if_cancelled = || {
+        if active_external_transfer_control_state()
+            == Some(insar_application_service::ExternalDownloadTaskControlState::Cancelled)
+        {
+            remove_external_part_and_meta(&part_path, meta_path.as_deref());
+        }
+    };
+
+    let mut resp = execute_ssrf_guarded_get_with_headers(
+        app_data_dir,
+        raw_url,
+        bearer_token,
+        range_header.as_deref(),
+        if_range_headers.as_deref(),
+        host_allowlist_fn,
+        allow_debug_loopback,
+        timeout_secs,
+        context_tag,
+    )
+    .inspect_err(|_| cleanup_if_cancelled())?;
+    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && range_header.is_some() {
+        remove_external_part_and_meta(&part_path, meta_path.as_deref());
+        range_header = None;
+        resp = execute_ssrf_guarded_get(
+            app_data_dir,
+            raw_url,
+            bearer_token,
+            None,
+            host_allowlist_fn,
+            allow_debug_loopback,
+            timeout_secs,
+            context_tag,
+        )
+        .inspect_err(|_| cleanup_if_cancelled())?;
+    }
+    let status = resp.status();
+    if !status.is_success() {
+        cleanup_if_cancelled();
+        return Err(format!("{context_tag}: HTTP {status}"));
+    }
+    if let Err(err) = check_response_headers_safe(&resp, context_tag, false) {
+        cleanup_if_cancelled();
+        return Err(err);
+    }
+
+    let (resume_offset, total_expected) =
+        if status == reqwest::StatusCode::PARTIAL_CONTENT && range_header.is_some() {
+            let (resp_etag, resp_lm) = extract_response_validators(&resp);
+            let validator_mismatch = saved_meta.as_ref().is_some_and(|sm| {
+                let etag_bad = sm
+                    .etag
+                    .as_deref()
+                    .zip(resp_etag.as_deref())
+                    .is_some_and(|(a, b)| a != b);
+                let lm_bad = sm
+                    .last_modified
+                    .as_deref()
+                    .zip(resp_lm.as_deref())
+                    .is_some_and(|(a, b)| a != b);
+                etag_bad || lm_bad
+            });
+            let cr = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_start_and_total);
+            match cr {
+                Some((start, total)) if start == existing_offset && !validator_mismatch => {
+                    let total_len = total.or_else(|| {
+                        resp.content_length()
+                            .map(|cl| existing_offset.saturating_add(cl))
+                    });
+                    (existing_offset, total_len)
+                }
+                _ => {
+                    // Server returned unexpected range or mismatched validator; restart cleanly from 0.
+                    remove_external_part_and_meta(&part_path, meta_path.as_deref());
+                    resp = execute_ssrf_guarded_get(
+                        app_data_dir,
+                        raw_url,
+                        bearer_token,
+                        None,
+                        host_allowlist_fn,
+                        allow_debug_loopback,
+                        timeout_secs,
+                        context_tag,
+                    )
+                    .inspect_err(|_| cleanup_if_cancelled())?
+                    .error_for_status()
+                    .map_err(|e| format!("{context_tag}: HTTP_ERROR ({e})"))
+                    .inspect_err(|_| cleanup_if_cancelled())?;
+                    if let Err(err) = check_response_headers_safe(&resp, context_tag, false) {
+                        cleanup_if_cancelled();
+                        return Err(err);
+                    }
+                    (0, resp.content_length())
+                }
+            }
+        } else {
+            (0, resp.content_length())
+        };
+
+    if let Some(total) = total_expected {
+        if total == 0 {
+            remove_external_part_and_meta(&part_path, meta_path.as_deref());
+            return Err(format!("{context_tag}: 远端响应长度为 0 字节"));
+        }
+        if total > max_bytes {
+            remove_external_part_and_meta(&part_path, meta_path.as_deref());
+            return Err(format!(
+                "{context_tag}: PAYLOAD_TOO_LARGE (Content-Length {total} bytes 超过上限 {max_bytes} bytes)"
+            ));
+        }
+    }
+
+    let (resp_etag, resp_lm) = extract_response_validators(&resp);
+    if let Some(mp) = meta_path.as_deref() {
+        let etag = if resume_offset > 0 {
+            resp_etag.or_else(|| saved_meta.as_ref().and_then(|m| m.etag.clone()))
+        } else {
+            resp_etag
+        };
+        let last_modified = if resume_offset > 0 {
+            resp_lm.or_else(|| saved_meta.as_ref().and_then(|m| m.last_modified.clone()))
+        } else {
+            resp_lm
+        };
+        save_external_part_metadata(
+            mp,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: part_path.to_string_lossy().to_string(),
+                etag,
+                last_modified,
+            },
+        );
+    }
+
+    let mut open_file = match open_external_part_file_nofollow(
+        parent,
+        &part_path,
+        resume_offset > 0,
+        context_tag,
+    ) {
+        Ok(mut f) => {
+            if resume_offset > 0 {
+                if let Err(e) = f.seek(SeekFrom::Start(resume_offset)) {
+                    drop(f);
+                    cleanup_if_cancelled();
+                    return Err(format!("{context_tag}: 定位断点偏移失败 ({e})"));
+                }
+            }
+            f
+        }
+        Err(err) => {
+            cleanup_if_cancelled();
+            return Err(err);
+        }
+    };
+
+    let expected_chunk_len = resp.content_length();
+    let written = match stream_resp_into_open_file_with_cancel_and_offset(
+        &mut resp,
+        &mut open_file,
+        expected_chunk_len,
+        resume_offset,
+        total_expected,
+        max_bytes,
+        context_tag,
+        None,
+    ) {
+        Ok(w) => w,
+        Err(err) => {
+            drop(open_file);
+            let is_paused = err.contains("EXTERNAL_DOWNLOAD_PAUSED")
+                && active_external_transfer_control_state()
+                    != Some(insar_application_service::ExternalDownloadTaskControlState::Cancelled);
+            if !is_paused {
+                remove_external_part_and_meta(&part_path, meta_path.as_deref());
+            }
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = validator(&mut open_file) {
+        drop(open_file);
+        remove_external_part_and_meta(&part_path, meta_path.as_deref());
+        return Err(err);
+    }
+    let expected_dev_ino = file_dev_ino(&open_file);
+    #[cfg(not(unix))]
+    drop(open_file);
+    atomic_replace_verified_file(&part_path, dest, expected_dev_ino, context_tag).inspect_err(
+        |_e| {
+            remove_external_part_and_meta(&part_path, meta_path.as_deref());
+        },
+    )?;
+    #[cfg(unix)]
+    drop(open_file);
+    remove_external_part_meta(meta_path.as_deref());
     Ok(written)
 }
 
@@ -13794,6 +14438,94 @@ fn parse_opera_umm_items(
         }));
     }
     items
+}
+
+struct NisarTierFetchParams<'a> {
+    tier_short_names: &'a [&'a str],
+    bbox: [f64; 4],
+    temporal: Option<(&'a str, &'a str)>,
+    req_orbit: Option<&'a str>,
+    req_track: Option<u32>,
+    req_frame: Option<&'a str>,
+    aoi_geojson: Option<&'a Value>,
+    page_size: usize,
+    max_pages: usize,
+    include_validated: bool,
+    include_provisional: bool,
+}
+
+fn collect_nisar_tier_pages<F>(
+    params: &NisarTierFetchParams<'_>,
+    mut fetch_page: F,
+) -> Result<Vec<Value>, String>
+where
+    F: FnMut(&str, &str, usize) -> Result<Value, String>,
+{
+    let has_track_or_frame_filter = params.req_track.is_some() || params.req_frame.is_some();
+    let has_nisar_orbit_filter = params.req_orbit.is_some();
+    let mut combined: Vec<Value> = Vec::new();
+    for tier_short_name in params.tier_short_names {
+        let tier_base_url = insar_provider::asf::nisar_catalog::build_cmr_umm_search_url_with_orbit(
+            &[*tier_short_name],
+            params.bbox,
+            params.temporal,
+            params.req_orbit,
+            params.page_size,
+        );
+        let mut tier_items: Vec<Value> = Vec::new();
+        for page_num in 1..=params.max_pages {
+            let page_url = if page_num == 1 {
+                tier_base_url.clone()
+            } else {
+                format!("{tier_base_url}&page_num={page_num}")
+            };
+            let cmr_resp = fetch_page(tier_short_name, &page_url, page_num)?;
+            let raw_page_count = cmr_resp["items"].as_array().map(|a| a.len()).unwrap_or(0);
+            let mut page_items =
+                insar_provider::asf::nisar_catalog::filter_nisar_items_by_release_tier(
+                    insar_provider::asf::nisar_catalog::parse_nisar_l_band_umm_items(
+                        &cmr_resp,
+                        tier_short_name,
+                        params.bbox,
+                    ),
+                    params.include_validated,
+                    params.include_provisional,
+                );
+            filter_open_geodata_items_by_aoi(&mut page_items, params.aoi_geojson);
+            if let Some(orbit) = params.req_orbit {
+                page_items.retain(|it| {
+                    it.get("flight_direction")
+                        .and_then(Value::as_str)
+                        .is_some_and(|dir| dir.eq_ignore_ascii_case(orbit))
+                });
+            }
+            if params.req_track.is_some() || params.req_frame.is_some() {
+                page_items
+                    .retain(|it| item_matches_track_frame(it, params.req_track, params.req_frame));
+            }
+            tier_items.extend(page_items);
+            tier_items = insar_provider::asf::nisar_catalog::deduplicate_nisar_items(tier_items);
+            if raw_page_count < params.page_size
+                || (has_track_or_frame_filter && tier_items.len() >= 25)
+                || (has_nisar_orbit_filter && tier_items.len() >= 50)
+            {
+                break;
+            }
+        }
+        combined.extend(tier_items);
+    }
+    let mut deduped = insar_provider::asf::nisar_catalog::deduplicate_nisar_items(combined);
+    deduped.sort_by(|a, b| {
+        let dt_a = a["datetime"].as_str().unwrap_or("");
+        let dt_b = b["datetime"].as_str().unwrap_or("");
+        dt_b.cmp(dt_a).then_with(|| {
+            a["id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["id"].as_str().unwrap_or(""))
+        })
+    });
+    Ok(deduped)
 }
 
 fn item_matches_track_frame(item: &Value, req_track: Option<u32>, req_frame: Option<&str>) -> bool {
@@ -16667,9 +17399,19 @@ const GEODATA_PREVIEW_ALLOWED_HOSTS: &[&str] = &[
     "sentinel-s1-l1c.s3.eu-central-1.amazonaws.com",
     "sentinel-s1-l1c.s3.amazonaws.com",
     "gws-access.jasmin.ac.uk",
+    "ims.cr.usgs.gov",
+    "earthexplorer.usgs.gov",
+    "archive.swot.podaac.earthdata.nasa.gov",
+    "archive.podaac.earthdata.nasa.gov",
+    "data.podaac.earthdatacloud.nasa.gov",
+    "data.lpdaac.earthdatacloud.nasa.gov",
+    "podaac-tools.jpl.nasa.gov",
 ];
 const GEODATA_PREVIEW_CACHE_MAX_ENTRIES: usize = 64;
 const GEODATA_PREVIEW_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Timeout for the proxied Earthdata quicklook fallback (never the 30-minute
+/// science-transfer timeout).
+const PREVIEW_EDL_TIMEOUT_SECS: u64 = 20;
 
 #[derive(Default)]
 struct GeodataPreviewCache {
@@ -16764,8 +17506,40 @@ pub fn fetch_allowlisted_preview_data_url(
         10,
         None,
     )?;
-    let data_url = fetch_preview_png_data_url(&hop.client, &key)
-        .ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
+    let maybe_data_url = fetch_preview_png_data_url(&hop.client, &key).or_else(|| {
+        let host = validated.host_str().unwrap_or("").to_ascii_lowercase();
+        let is_nasa_edl_host = host.ends_with(".earthdata.nasa.gov")
+            || host.ends_with(".earthdatacloud.nasa.gov")
+            || host.ends_with(".jpl.nasa.gov");
+        if !is_nasa_edl_host {
+            return None;
+        }
+        let auth = resolve_earthdata_auth_materials("PREVIEW_EDL_AUTH_UNAVAILABLE").ok()?;
+        // Previews are small quicklook images: bound the proxied Earthdata
+        // fallback to a preview timeout instead of the 30-minute transfer one.
+        let resp = execute_edl_manual_get_with_loopback_timeout(
+            app_data_dir,
+            &key,
+            &auth,
+            "PREVIEW_EDL_AUTH_REJECTED",
+            false,
+            PREVIEW_EDL_TIMEOUT_SECS,
+        )
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        if let Some(len) = resp.content_length() {
+            if !(16..=2_500_000).contains(&len) {
+                return None;
+            }
+        }
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(65_536);
+        resp.take(2_500_001).read_to_end(&mut bytes).ok()?;
+        preview_bytes_to_data_url(&bytes)
+    });
+    let data_url = maybe_data_url.ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
     if let Ok(mut guard) = geodata_preview_cache().lock() {
         guard.insert(key, data_url.clone());
     }
@@ -17672,6 +18446,24 @@ fn execute_edl_manual_get_with_loopback(
     auth_err_msg: &str,
     allow_debug_loopback: bool,
 ) -> Result<reqwest::blocking::Response, String> {
+    execute_edl_manual_get_with_loopback_timeout(
+        app_data_dir,
+        data_url,
+        auth,
+        auth_err_msg,
+        allow_debug_loopback,
+        1800,
+    )
+}
+
+fn execute_edl_manual_get_with_loopback_timeout(
+    app_data_dir: &Path,
+    data_url: &str,
+    auth: &EarthdataAuthMaterials,
+    auth_err_msg: &str,
+    allow_debug_loopback: bool,
+    timeout_secs: u64,
+) -> Result<reqwest::blocking::Response, String> {
     let mut current_url = data_url.to_owned();
     let cookie_jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
     for hop_idx in 0..10 {
@@ -17691,7 +18483,7 @@ fn execute_edl_manual_get_with_loopback(
             &parsed_url,
             Some(host_guard),
             allow_debug_loopback,
-            1800,
+            timeout_secs,
             Some(cookie_jar.clone()),
         )?;
         let host = hop.host.as_str();
@@ -18437,6 +19229,9 @@ pub(crate) fn preflight_validate_open_geodata_request(
         "gem_active_faults" => {
             gem_active_faults_catalog::validate_gem_active_faults_request_stateless(req)?;
         }
+        "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => {
+            swot_l2_catalog::validate_swot_l2_request_stateless(req)?;
+        }
         _ => {}
     }
     Ok(())
@@ -18457,6 +19252,55 @@ pub fn execute_open_geodata_query_with_cancel(
     with_geodata_cancel_scope(cancel_flag, || {
         execute_open_geodata_query_with_progress(app_data_dir, req, &|_| {})
     })
+}
+
+pub fn execute_gee_restyle_query_with_guard(
+    app_data_dir: &Path,
+    req: &OpenGeodataQueryRequest,
+    can_persist: &dyn Fn() -> bool,
+) -> Result<Value, String> {
+    let session_scope = match req.session_id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(sid) => {
+            if !crate::gee_cloud_suite::is_safe_artifact_segment(sid) {
+                return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+            }
+            Some(sid)
+        }
+    };
+    if let Some(bb) = req.bbox {
+        validate_wgs84_bbox(bb)?;
+    }
+    validate_optional_absolute_output_path(req.output_path.as_deref(), "GEE_RESTYLE_LAYER")?;
+    validate_supported_tool_name(req, &["search", "preview", "restyle"], "gee_restyle_layer")?;
+    let p = req
+        .gee_params
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let art_id = p["artifact_id"]
+        .as_str()
+        .or(req.keyword.as_deref())
+        .ok_or_else(|| "GEE_ARTIFACT_ID_REQUIRED".to_owned())?;
+    let vis_min = p.get("vis_min").and_then(Value::as_f64);
+    let vis_max = p.get("vis_max").and_then(Value::as_f64);
+    let palette: Option<Vec<String>> = p.get("palette").and_then(|v| {
+        v.as_array().map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+    });
+    crate::gee_cloud_suite::execute_gee_restyle_layer_guarded(
+        app_data_dir,
+        session_scope,
+        art_id,
+        vis_min,
+        vis_max,
+        palette.as_deref(),
+        Some(can_persist),
+    )
 }
 
 pub fn execute_open_geodata_query_with_progress(
@@ -18511,6 +19355,8 @@ pub fn execute_open_geodata_query_with_progress(
             | "gee_chunked_download"
             | "gee_download"
             | "gee_artifact_get"
+            | "gee_restyle_layer"
+            | "gee_probe_pixel"
             | "gee_script_env_status"
             | "gee_script_preview"
             | "gee_script_execute"
@@ -18552,6 +19398,8 @@ pub fn execute_open_geodata_query_with_progress(
             "gee_export_preflight" => &["search", "preview", "preflight"],
             "gee_cloud_analyze" => &["search", "preview", "analyze"],
             "gee_verify_dataset" => &["search", "preview", "verify"],
+            "gee_restyle_layer" => &["search", "preview", "restyle"],
+            "gee_probe_pixel" => &["search", "preview", "probe"],
             _ => &["search", "preview"],
         };
         validate_supported_tool_name(req, allowed_tools, &dataset)?;
@@ -24023,9 +24871,23 @@ pub fn execute_open_geodata_query_with_progress(
                 insar_core::NetworkSourceChannel::Earthdata,
                 30,
             )?;
+            let req_orbit = parse_orbit_filter_token(req.keyword.as_deref());
             let has_track_or_frame_filter = req_track.is_some() || req_frame.is_some();
-            let page_size = if has_track_or_frame_filter { 100 } else { 25 };
-            let max_pages = if has_track_or_frame_filter { 5 } else { 1 };
+            let has_nisar_orbit_filter = nisar_resolved.is_some() && req_orbit.is_some();
+            let page_size = if has_track_or_frame_filter || has_nisar_orbit_filter {
+                100
+            } else if nisar_resolved.is_some() {
+                50
+            } else {
+                25
+            };
+            let max_pages = if has_track_or_frame_filter || has_nisar_orbit_filter {
+                5
+            } else if nisar_resolved.is_some() {
+                2
+            } else {
+                1
+            };
             let use_opera_umm_json = has_track_or_frame_filter && short_name.starts_with("OPERA_");
             let use_umm_json =
                 short_name == "ARIA_S1_GUNW" || nisar_resolved.is_some() || use_opera_umm_json;
@@ -24038,10 +24900,15 @@ pub fn execute_open_geodata_query_with_progress(
                     (Some(s), Some(e)) => Some((s, e)),
                     _ => None,
                 };
-                insar_provider::asf::nisar_catalog::build_cmr_umm_search_url(
+                insar_provider::asf::nisar_catalog::build_cmr_umm_search_url_with_orbit(
                     &query_short_names,
                     bbox,
                     temporal,
+                    if nisar_resolved.is_some() {
+                        req_orbit
+                    } else {
+                        None
+                    },
                     page_size,
                 )
             } else {
@@ -24069,9 +24936,59 @@ pub fn execute_open_geodata_query_with_progress(
                     )
                 })
                 .transpose()?;
-            let req_orbit = parse_orbit_filter_token(req.keyword.as_deref());
-            let mut items: Vec<Value> = Vec::new();
-            for page_num in 1..=max_pages {
+            let items: Vec<Value> = if let Some((_, ref tier_names)) = nisar_resolved {
+                let temporal = match (start_d.as_deref(), end_d.as_deref()) {
+                    (Some(s), Some(e)) => Some((s, e)),
+                    _ => None,
+                };
+                let params = NisarTierFetchParams {
+                    tier_short_names: tier_names,
+                    bbox,
+                    temporal,
+                    req_orbit,
+                    req_track,
+                    req_frame: req_frame.as_deref(),
+                    aoi_geojson: req.aoi_geojson.as_ref(),
+                    page_size,
+                    max_pages,
+                    include_validated,
+                    include_provisional,
+                };
+                let mut fetched = collect_nisar_tier_pages(&params, |tier_short_name, page_url, _| {
+                    let cmr_http = http_get_with_retry(&client, page_url, None, 3)
+                        .map_err(|err| format!("CMR_SEARCH_FAILED ({tier_short_name}): {err}"))?;
+                    if !cmr_http.status().is_success() {
+                        return Err(format!(
+                            "CMR_SEARCH_HTTP_ERROR ({tier_short_name}): HTTP {}",
+                            cmr_http.status()
+                        ));
+                    }
+                    read_json_response_bounded(
+                        cmr_http,
+                        MAX_JSON_METADATA_BYTES,
+                        &format!("CMR_JSON ({tier_short_name})"),
+                    )
+                    .map_err(|err| format!("CMR_JSON_FAILED ({tier_short_name}): {err}"))
+                })?;
+                for item in &mut fetched {
+                    if let (Some(dir), Some(id)) = (check_out_dir.as_ref(), item["id"].as_str()) {
+                        let safe_id = safe_canonical_asset_stem(id, "granule");
+                        let cand = dir.join(format!("{safe_id}.h5"));
+                        if let Some(local_p) = existing_valid_science_file_bytes(&cand)
+                            .map(|_| cand.to_string_lossy().to_string())
+                        {
+                            item["already_downloaded"] = json!(true);
+                            item["local_file_path"] = json!(local_p);
+                        } else {
+                            item["already_downloaded"] = json!(false);
+                            item["local_file_path"] = Value::Null;
+                        }
+                    }
+                }
+                fetched
+            } else {
+                let mut non_nisar_items: Vec<Value> = Vec::new();
+                for page_num in 1..=max_pages {
                 let page_url = if page_num == 1 {
                     base_cmr_url.clone()
                 } else {
@@ -24305,11 +25222,15 @@ pub fn execute_open_geodata_query_with_progress(
                 if req_track.is_some() || req_frame.is_some() {
                     page_items.retain(|it| item_matches_track_frame(it, req_track, req_frame.as_deref()));
                 }
-                items.extend(page_items);
-                if raw_page_count < page_size || (has_track_or_frame_filter && items.len() >= 25) {
+                non_nisar_items.extend(page_items);
+                if raw_page_count < page_size
+                    || (has_track_or_frame_filter && non_nisar_items.len() >= 25)
+                {
                     break;
                 }
             }
+            non_nisar_items
+            };
 
             let mut downloaded_file: Option<String> = None;
             let mut downloaded_bytes: u64 = 0;
@@ -24406,6 +25327,8 @@ pub fn execute_open_geodata_query_with_progress(
                     Some(insar_provider::asf::nisar_catalog::ARIA_S1_GUNW_EMPTY_REASON_ZH.to_owned())
                 } else if nisar_resolved.is_some() && include_validated && !include_provisional {
                     Some("当前研究区与时间窗口内暂无 NASA ASF Validated 正式版 NISAR 产品，可勾选 Provisional 后重试。".to_owned())
+                } else if nisar_resolved.is_some() && !include_validated && include_provisional {
+                    Some("当前研究区与时间窗口内暂无 NASA ASF Provisional 过渡版 NISAR 产品（多数 L 波段产品于 2026-10-21 后已切换至 Validated 正式版），请勾选 Validated 后重试。".to_owned())
                 } else {
                     Some(format!("当前研究区与时间窗口内暂无 NASA CMR {short_name} 公开科学产品。"))
                 }
@@ -28528,8 +29451,11 @@ pub fn execute_open_geodata_query_with_progress(
         "gem_active_faults" => {
             gem_active_faults_catalog::execute_gem_active_faults_query(app_data_dir, req)
         }
+        "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => {
+            swot_l2_catalog::execute_swot_l2_query(app_data_dir, req)
+        }
         other => Err(format!(
-            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / opera_rtc_s1 / mpc_s1_rtc / gem_active_faults / usgs_declass / bhoonidhi_eos04_mrs_l2b / bhoonidhi_resourcesat_liss4 / bhoonidhi_irs1a_liss / bhoonidhi_eos04_sm)"
+            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / opera_rtc_s1 / mpc_s1_rtc / gem_active_faults / usgs_declass / swot_l2_hydrology / bhoonidhi_eos04_mrs_l2b / bhoonidhi_resourcesat_liss4 / bhoonidhi_irs1a_liss / bhoonidhi_eos04_sm)"
         )),
     }
 }
@@ -31507,6 +32433,664 @@ pub fn install_nisar_rslc_concat_rearm_hook(
     }));
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalDownloadBatchItemRequest {
+    pub item_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub estimated_bytes: u64,
+    #[serde(default)]
+    pub acquisition_datetime: Option<String>,
+    pub request: OpenGeodataQueryRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitExternalDownloadBatchRequest {
+    pub dataset: String,
+    #[serde(default)]
+    pub provider_label: Option<String>,
+    pub output_root: String,
+    #[serde(default)]
+    pub bbox: Option<[f64; 4]>,
+    pub items: Vec<ExternalDownloadBatchItemRequest>,
+}
+
+fn external_provider_label_for_dataset(dataset: &str) -> &'static str {
+    match dataset {
+        "comet_licsar" => "COMET_LICSAR",
+        "open_meteo_era5" => "OPEN_METEO_ERA5",
+        "mpc_stac_science" | "esa_worldcover" | "jrc_gsw" | "alos_palsar_mosaic" | "modis_ndvi"
+        | "sentinel_5p" | "mpc_s1_rtc" => "MPC_SCIENCE",
+        "asf_cmr_science" | "opera_disp_s1" | "opera_rtc_s1" | "aria_s1_gunw" | "nisar_asf_cmr"
+        | "nisar_products" => "ASF_CMR",
+        "nasa_black_marble" | "black_marble" | "viirs_black_marble" => "NASA_LAADS_CMR",
+        "nasa_emit" | "emit" | "emit_l2a" | "nasa_ecostress" | "ecostress" | "ecostress_l2t" => {
+            "NASA_LPDAAC_CMR"
+        }
+        "bhoonidhi_sband_products"
+        | "bhoonidhi_eos04_mrs_l2b"
+        | "bhoonidhi_resourcesat_liss4"
+        | "bhoonidhi_irs1a_liss"
+        | "bhoonidhi_eos04_sm" => "ISRO_BHOONIDHI",
+        "nisar_hdf5_subset" => "NISAR_SUBSET",
+        "usgs_earthquake" => "USGS_FDSN",
+        "ngl_gnss" => "UNR_NGL",
+        "gem_active_faults" => "GEM_GAF_DB",
+        "ionospheric_ionex" | "igs_gim" => "IGS_IONEX",
+        "gee_catalog" | "gee_chunked_download" | "gee_download" => "GEE_CLOUD",
+        "xyz_satellite_tiles" => "XYZ_TILES",
+        "whu_clcd" => "ZENODO_WHU_CLCD",
+        "tum_eot20" => "SEANOE_TUM_EOT20",
+        "gebco_2026" => "BODC_GEBCO",
+        "noaa_etopo_2022" => "NOAA_ETOPO2022",
+        "aws_sentinel1_grd" | "sentinel1_grd_aws" => "AWS_SENTINEL1_GRD",
+        "noaa_aws_weather" | "noaa_gfs" | "noaa_goes" => "NOAA_AWS_WEATHER",
+        "overture_maps" | "overture" => "OVERTURE_MAPS_AWS",
+        "usgs_declass" | "usgs_keyhole" | "corona2" | "declassii" | "declassiii" => "USGS_DECLASS",
+        _ => "OPEN_GEODATA",
+    }
+}
+
+fn active_external_download_workers(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, bool>> {
+    static WORKERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    WORKERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct ActiveExternalWorkerGuard {
+    task_id: String,
+    released: bool,
+}
+
+impl ActiveExternalWorkerGuard {
+    fn try_acquire(task_id: &str) -> Option<Self> {
+        Self::try_acquire_in(active_external_download_workers(), task_id)
+    }
+
+    fn try_acquire_in(
+        registry: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
+        task_id: &str,
+    ) -> Option<Self> {
+        let mut guard = registry.lock().ok()?;
+        if let Some(rearm_pending) = guard.get_mut(task_id) {
+            *rearm_pending = true;
+            None
+        } else {
+            guard.insert(task_id.to_owned(), false);
+            Some(Self {
+                task_id: task_id.to_owned(),
+                released: false,
+            })
+        }
+    }
+
+    /// Atomically consume a pending re-arm flag if a Resume/Retry arrived while
+    /// this worker was unwinding. Returns `true` to keep ownership and loop;
+    /// returns `false` after unregistering the worker cleanly.
+    fn take_rearm_or_release(&mut self) -> bool {
+        self.take_rearm_or_release_in(active_external_download_workers())
+    }
+
+    fn take_rearm_or_release_in(
+        &mut self,
+        registry: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    ) -> bool {
+        if self.released {
+            return false;
+        }
+        if let Ok(mut guard) = registry.lock() {
+            if let Some(rearm_pending) = guard.get_mut(&self.task_id) {
+                if *rearm_pending {
+                    *rearm_pending = false;
+                    return true;
+                }
+            }
+            guard.remove(&self.task_id);
+        }
+        self.released = true;
+        false
+    }
+}
+
+impl Drop for ActiveExternalWorkerGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            if let Ok(mut guard) = active_external_download_workers().lock() {
+                guard.remove(&self.task_id);
+            }
+            self.released = true;
+        }
+    }
+}
+
+fn extract_external_saved_file_path(result: &serde_json::Value) -> Option<PathBuf> {
+    [
+        "downloaded_file",
+        "downloaded_path",
+        "pmtiles_path",
+        "mbtiles_path",
+        "zip_archive_path",
+        "exported_mosaic_path",
+        "mosaic_geotiff_path",
+        "mosaic_vrt_path",
+        "output_path",
+    ]
+    .iter()
+    .find_map(|key| {
+        let path = result
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)?;
+        let meta = fs::metadata(&path).ok()?;
+        (meta.is_file() && meta.len() > 0).then_some(path)
+    })
+}
+
+/// Immediately persist one visible managed task in `tasks.sqlite3` for a single
+/// or multi-scene external direct-download submission (AWS GRD / MPC RTC COG /
+/// other open-geodata direct downloads) and spawn the background worker so the
+/// UI never blocks waiting for bytes to land.
+pub fn submit_external_download_batch_background(
+    app: &tauri::AppHandle,
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    request: &SubmitExternalDownloadBatchRequest,
+) -> Result<serde_json::Value, String> {
+    let dataset = request.dataset.trim();
+    if dataset.is_empty() {
+        return Err("EXTERNAL_DOWNLOAD_INVALID_REQUEST: dataset 不能为空".to_owned());
+    }
+    if request.items.is_empty() || request.items.len() > 250 {
+        return Err(
+            "EXTERNAL_DOWNLOAD_INVALID_REQUEST: 批量直下任务必须包含 1..=250 条目".to_owned(),
+        );
+    }
+    let output_root_str = request.output_root.trim();
+    let output_root = PathBuf::from(output_root_str);
+    if output_root_str.is_empty()
+        || !output_root.is_absolute()
+        || output_root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(
+            "EXTERNAL_DOWNLOAD_INVALID_OUTPUT_ROOT: 输出目录必须是绝对路径且不含 ..".to_owned(),
+        );
+    }
+    let provider_label = request
+        .provider_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| external_provider_label_for_dataset(dataset))
+        .to_owned();
+
+    let mut pending_items = Vec::with_capacity(request.items.len());
+    let mut payloads = Vec::with_capacity(request.items.len());
+    for item in &request.items {
+        let mut frozen_req = item.request.clone();
+        if frozen_req.dataset.trim().is_empty() {
+            frozen_req.dataset = dataset.to_owned();
+        }
+        if frozen_req
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            frozen_req.output_path = Some(output_root_str.to_owned());
+        }
+        let delivery_mode = frozen_req
+            .tool_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+            .to_owned();
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "open_geodata_request".to_owned(),
+            serde_json::to_value(&frozen_req)
+                .map_err(|e| format!("EXTERNAL_DOWNLOAD_SERIALIZE_FAILED: {e}"))?,
+        );
+        payload.insert(
+            "delivery_mode".to_owned(),
+            serde_json::Value::String(delivery_mode),
+        );
+        payloads.push(payload);
+        pending_items.push(
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: dataset.to_owned(),
+                provider_label: provider_label.clone(),
+                item_id: item.item_id.clone(),
+                display_name: item.display_name.clone(),
+                acquisition_datetime: item.acquisition_datetime.clone(),
+                bbox: frozen_req.bbox.or(request.bbox),
+                output_root: output_root.clone(),
+                estimated_bytes: item.estimated_bytes.max(1),
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        );
+    }
+
+    let recorded = service
+        .record_pending_external_download_batch_with_payloads(&pending_items, Some(&payloads))
+        .map_err(|err| {
+            format!("EXTERNAL_DOWNLOAD_TASK_RECORD_FAILED: 无法创建后台下载任务 ({err})")
+        })?;
+
+    if !recorded.already_recorded {
+        spawn_external_download_batch_worker(
+            app.clone(),
+            service.clone(),
+            recorded.task_id.clone(),
+        );
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "queued": true,
+        "already_recorded": recorded.already_recorded,
+        "dataset": dataset,
+        "task_id": recorded.task_id,
+        "task_revision": recorded.revision,
+        "output_root": recorded.output_root.to_string_lossy().to_string(),
+        "total_items": request.items.len(),
+    }))
+}
+
+pub(crate) fn spawn_external_download_batch_worker(
+    app: tauri::AppHandle,
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: String,
+) {
+    let Some(mut worker_guard) = ActiveExternalWorkerGuard::try_acquire(&task_id) else {
+        return;
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::{Emitter, Manager};
+        let state = app.state::<crate::application::ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        loop {
+            run_external_download_batch_worker(&app_data, &service, &task_id, |event| {
+                let _ = app.emit("geodata:external-download-updated", event);
+            });
+            if !worker_guard.take_rearm_or_release() {
+                break;
+            }
+        }
+    });
+}
+
+fn cleanup_external_item_part_safely(output_root: &Path, task_id: &str, item_id: &str) {
+    let Some(meta_path) =
+        insar_application_service::external_part_meta_path(output_root, task_id, item_id)
+    else {
+        return;
+    };
+    if let Some(meta) = load_external_part_metadata(&meta_path) {
+        let part_path = PathBuf::from(meta.part_path.trim());
+        let name_ok = part_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.') && n.ends_with(".eostage.part"));
+        let under_root = part_path.is_absolute()
+            && !part_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            && part_path.parent().is_some_and(|parent| {
+                parent.starts_with(output_root)
+                    || match (fs::canonicalize(output_root), fs::canonicalize(parent)) {
+                        (Ok(cr), Ok(cp)) => cp.starts_with(cr),
+                        _ => false,
+                    }
+            });
+        if name_ok && under_root {
+            remove_external_part_and_meta(&part_path, Some(&meta_path));
+            return;
+        }
+    }
+    remove_external_part_meta(Some(&meta_path));
+}
+
+/// Pure testable worker loop for external background direct-download tasks.
+/// Runs remaining queued/active items sequentially, reporting live byte/speed
+/// progress into SQLite and respecting both task-level and item-level Pause
+/// (preserves `.part`), Cancel (removes partial/concurrent files), and Retry.
+pub(crate) fn run_external_download_batch_worker<F>(
+    app_data_dir: &Path,
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: &str,
+    on_event: F,
+) where
+    F: FnMut(serde_json::Value),
+{
+    run_external_download_batch_worker_with_exec(service, task_id, on_event, |item_req| {
+        execute_open_geodata_query_with_progress(app_data_dir, item_req, &|_| {})
+    });
+}
+
+fn run_external_download_batch_worker_with_exec<F, E>(
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: &str,
+    mut on_event: F,
+    mut exec_item: E,
+) where
+    F: FnMut(serde_json::Value),
+    E: FnMut(&OpenGeodataQueryRequest) -> Result<serde_json::Value, String>,
+{
+    let Ok(Some(plan)) = service.load_external_background_resume_plan(task_id) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let mut settled_results: Vec<insar_core::DownloadItemResult> = Vec::new();
+    let mut stopped_by_control = false;
+
+    for item in &plan.items {
+        let task_ctrl = service.pending_external_download_task_control_state(task_id);
+        if task_ctrl != insar_application_service::ExternalDownloadTaskControlState::Active {
+            stopped_by_control = true;
+            break;
+        }
+        let item_ctrl =
+            service.pending_external_download_item_control_state(task_id, &item.item_id);
+        match item_ctrl {
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
+                // Skip cancelled or already-terminal item without starting transfer.
+                cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
+                continue;
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Paused => {
+                // Preserve .part + validator sidecar for paused item and proceed to active siblings.
+                continue;
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Active => {}
+        }
+        let Some(req_val) = item.payload.get("open_geodata_request") else {
+            let fail_res = insar_core::DownloadItemResult {
+                task_id: task_id.to_owned(),
+                item_id: item.item_id.clone(),
+                outcome: insar_core::DownloadOutcome::Failed,
+                destination: plan.output_root.clone(),
+                bytes_written: 0,
+                attempt_count: 1,
+                failure: Some(insar_core::DownloadFailure {
+                    code: "EXTERNAL_DOWNLOAD_MISSING_PAYLOAD".to_owned(),
+                    reason_zh: "缺少冻结的外部直下请求参数，无法继续执行。".to_owned(),
+                    retryable: false,
+                }),
+                finished_at: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    .replace("+00:00", "Z"),
+            };
+            let _ = service.finalize_pending_external_download_batch_item(
+                &plan.dataset,
+                task_id,
+                &fail_res,
+            );
+            settled_results.push(fail_res);
+            continue;
+        };
+        let item_req: OpenGeodataQueryRequest = match serde_json::from_value(req_val.clone()) {
+            Ok(req) => req,
+            Err(err) => {
+                let fail_res = insar_core::DownloadItemResult {
+                    task_id: task_id.to_owned(),
+                    item_id: item.item_id.clone(),
+                    outcome: insar_core::DownloadOutcome::Failed,
+                    destination: plan.output_root.clone(),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: Some(insar_core::DownloadFailure {
+                        code: "EXTERNAL_DOWNLOAD_INVALID_PAYLOAD".to_owned(),
+                        reason_zh: format!("外部直下请求参数解析失败：{err}"),
+                        retryable: false,
+                    }),
+                    finished_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        .replace("+00:00", "Z"),
+                };
+                let _ = service.finalize_pending_external_download_batch_item(
+                    &plan.dataset,
+                    task_id,
+                    &fail_res,
+                );
+                settled_results.push(fail_res);
+                continue;
+            }
+        };
+
+        // Mark item Active immediately so Download Center displays active status
+        // before the first HTTP response body chunk arrives.
+        service.report_pending_external_download_progress(
+            &plan.dataset,
+            task_id,
+            &item.item_id,
+            0,
+            (item.estimated_bytes > 1).then_some(item.estimated_bytes),
+            0.0,
+        );
+
+        let transfer_guard = ActiveExternalTransferGuard::enter(
+            service.clone(),
+            plan.dataset.clone(),
+            task_id.to_owned(),
+            item.item_id.clone(),
+            plan.output_root.clone(),
+        );
+        let exec_res = exec_item(&item_req);
+        drop(transfer_guard);
+
+        let post_task_ctrl = service.pending_external_download_task_control_state(task_id);
+        let post_item_ctrl =
+            service.pending_external_download_item_control_state(task_id, &item.item_id);
+        match exec_res {
+            Ok(result_json) => {
+                let saved_path = extract_external_saved_file_path(&result_json);
+                let already_exists = result_json
+                    .get("already_exists")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if post_task_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                {
+                    if !already_exists {
+                        if let Some(path) = saved_path.as_ref() {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                    cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
+                    stopped_by_control = true;
+                    break;
+                }
+                if post_task_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Paused
+                {
+                    stopped_by_control = true;
+                    break;
+                }
+                if post_item_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                {
+                    if !already_exists {
+                        if let Some(path) = saved_path.as_ref() {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                    cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
+                    on_event(serde_json::json!({
+                        "task_id": task_id,
+                        "dataset": plan.dataset,
+                        "item_id": item.item_id,
+                    }));
+                    continue;
+                }
+                if post_item_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Paused
+                {
+                    on_event(serde_json::json!({
+                        "task_id": task_id,
+                        "dataset": plan.dataset,
+                        "item_id": item.item_id,
+                    }));
+                    continue;
+                }
+                if let Some(path) = saved_path {
+                    let bytes_written = result_json
+                        .get("downloaded_bytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&b| b > 0)
+                        .or_else(|| fs::metadata(&path).ok().map(|m| m.len()))
+                        .unwrap_or(1)
+                        .max(1);
+                    let completed_res = insar_core::DownloadItemResult {
+                        task_id: task_id.to_owned(),
+                        item_id: item.item_id.clone(),
+                        outcome: insar_core::DownloadOutcome::Completed,
+                        destination: path,
+                        bytes_written,
+                        attempt_count: 1,
+                        failure: None,
+                        finished_at: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                            .replace("+00:00", "Z"),
+                    };
+                    let _ = service.finalize_pending_external_download_batch_item(
+                        &plan.dataset,
+                        task_id,
+                        &completed_res,
+                    );
+                    settled_results.push(completed_res);
+                } else {
+                    let fail_res = insar_core::DownloadItemResult {
+                        task_id: task_id.to_owned(),
+                        item_id: item.item_id.clone(),
+                        outcome: insar_core::DownloadOutcome::Failed,
+                        destination: plan.output_root.clone(),
+                        bytes_written: 0,
+                        attempt_count: 1,
+                        failure: Some(insar_core::DownloadFailure {
+                            code: "EXTERNAL_DOWNLOAD_NO_OUTPUT".to_owned(),
+                            reason_zh: "外部直下完成但未生成有效本地文件。".to_owned(),
+                            retryable: true,
+                        }),
+                        finished_at: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                            .replace("+00:00", "Z"),
+                    };
+                    let _ = service.finalize_pending_external_download_batch_item(
+                        &plan.dataset,
+                        task_id,
+                        &fail_res,
+                    );
+                    settled_results.push(fail_res);
+                }
+            }
+            Err(err) => {
+                if post_task_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Paused
+                {
+                    stopped_by_control = true;
+                    break;
+                }
+                if post_task_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                {
+                    cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
+                    stopped_by_control = true;
+                    break;
+                }
+                if err.contains("EXTERNAL_DOWNLOAD_PAUSED")
+                    || post_item_ctrl
+                        == insar_application_service::ExternalDownloadTaskControlState::Paused
+                {
+                    on_event(serde_json::json!({
+                        "task_id": task_id,
+                        "dataset": plan.dataset,
+                        "item_id": item.item_id,
+                    }));
+                    continue;
+                }
+                if err.contains("EXTERNAL_DOWNLOAD_CANCELLED")
+                    || post_item_ctrl
+                        == insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                {
+                    cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
+                    on_event(serde_json::json!({
+                        "task_id": task_id,
+                        "dataset": plan.dataset,
+                        "item_id": item.item_id,
+                    }));
+                    continue;
+                }
+                let fail_res = insar_core::DownloadItemResult {
+                    task_id: task_id.to_owned(),
+                    item_id: item.item_id.clone(),
+                    outcome: insar_core::DownloadOutcome::Failed,
+                    destination: plan.output_root.clone(),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: Some(insar_core::DownloadFailure {
+                        code: "EXTERNAL_DOWNLOAD_FAILED".to_owned(),
+                        reason_zh: err,
+                        retryable: true,
+                    }),
+                    finished_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        .replace("+00:00", "Z"),
+                };
+                let _ = service.finalize_pending_external_download_batch_item(
+                    &plan.dataset,
+                    task_id,
+                    &fail_res,
+                );
+                settled_results.push(fail_res);
+            }
+        }
+        on_event(serde_json::json!({
+            "task_id": task_id,
+            "dataset": plan.dataset,
+            "item_id": item.item_id,
+        }));
+    }
+
+    if !stopped_by_control && !settled_results.is_empty() {
+        let _ = service.finalize_pending_external_download_batch(
+            task_id,
+            &settled_results,
+            started.elapsed().as_millis().max(1) as u64,
+        );
+        on_event(serde_json::json!({
+            "task_id": task_id,
+            "dataset": plan.dataset,
+            "finished": true,
+        }));
+    }
+}
+
+/// Install the host Resume/Retry re-arm hook on `service` so clicking Resume
+/// or Retry on an external background direct-download task in Download Center
+/// idempotently re-spawns the background worker (resuming from `.part` via HTTP Range).
+pub fn install_external_download_rearm_hook(
+    app: tauri::AppHandle,
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+) {
+    let weak_service = std::sync::Arc::downgrade(&service);
+    service.set_external_download_rearm_hook(std::sync::Arc::new(move |task_id| {
+        let Some(svc) = weak_service.upgrade() else {
+            return;
+        };
+        spawn_external_download_batch_worker(app.clone(), svc, task_id.to_owned());
+    }));
+}
+
 /// Writes `multiframe_manifest.json` for pass-grouped L1 RSLC tasks submitted via the V2 Store path.
 /// Only writes once actual completed writer output paths are provided (never predicts `*_SUBSET.h5`).
 pub fn write_nisar_multiframe_manifest_for_granules(
@@ -31662,6 +33246,9 @@ pub fn maybe_record_geodata_download_task_on_service(
                     | "modis_ndvi" | "sentinel_5p" | "mpc_s1_rtc" => "MPC_SCIENCE",
                     "asf_cmr_science" | "opera_disp_s1" | "opera_rtc_s1" | "aria_s1_gunw"
                     | "nisar_asf_cmr" | "nisar_products" => "ASF_CMR",
+                    "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => {
+                        "NASA_PODAAC_CMR"
+                    }
                     "nasa_black_marble" | "black_marble" | "viirs_black_marble" => "NASA_LAADS_CMR",
                     "nasa_emit" | "emit" | "emit_l2a" | "nasa_ecostress" | "ecostress"
                     | "ecostress_l2t" => "NASA_LPDAAC_CMR",
@@ -31973,21 +33560,30 @@ fn bind_aws_filename_identity(safe_fname: &str, id_tag: &str) -> String {
 }
 
 fn validate_required_bbox(raw_bbox: Option<[f64; 4]>, dataset: &str) -> Result<[f64; 4], String> {
+    validate_required_bbox_with_antimeridian(raw_bbox, dataset, false)
+}
+
+/// `allow_antimeridian` accepts `west > east` as a valid research area that
+/// crosses the 180° meridian (the CMR `bounding_box` convention).
+fn validate_required_bbox_with_antimeridian(
+    raw_bbox: Option<[f64; 4]>,
+    dataset: &str,
+    allow_antimeridian: bool,
+) -> Result<[f64; 4], String> {
     let bb = raw_bbox.ok_or_else(|| {
         format!("MISSING_BBOX: 数据集 {dataset} 需要明确的空间范围 bbox=[west, south, east, north]")
     })?;
     let [w, s, e, n] = bb;
-    if !w.is_finite()
-        || !s.is_finite()
-        || !e.is_finite()
-        || !n.is_finite()
-        || w < -180.0
-        || e > 180.0
-        || s < -90.0
-        || n > 90.0
-        || w >= e
-        || s >= n
-    {
+    let longitude_ok = w.is_finite()
+        && e.is_finite()
+        && w >= -180.0
+        && e <= 180.0
+        && if allow_antimeridian {
+            (w < e) || (w > e && (w - e) < 360.0)
+        } else {
+            w < e
+        };
+    if !longitude_ok || !s.is_finite() || !n.is_finite() || s < -90.0 || n > 90.0 || s >= n {
         return Err(format!(
             "INVALID_BBOX: 数据集 {dataset} 的空间范围 bbox={bb:?} 非法（需满足 -180<=west<east<=180, -90<=south<north<=90）"
         ));
@@ -33002,20 +34598,13 @@ fn execute_aws_sentinel1_grd_query(
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else {
-            let resp = execute_ssrf_guarded_get(
+            let written = download_ssrf_guarded_resumable_to_validated_dest(
                 app_data_dir,
                 &dl_url,
-                None,
                 None,
                 Some(is_trusted_builtin_geodata_host),
                 false,
                 300,
-                "AWS_S1_GRD",
-            )?
-            .error_for_status()
-            .map_err(|e| format!("AWS_S1_GRD_HTTP_ERROR ({dl_url}): {e}"))?;
-            let written = stream_http_to_validated_dest(
-                resp,
                 &dest,
                 2 * 1024 * 1024 * 1024,
                 &format!("AWS_S1_GRD ({canonical_pol_id})"),
@@ -36000,7 +37589,20 @@ files = [\n\
         for code in ["RSLC", "GSLC", "GCOV", "GUNW", "SME2"] {
             assert!(selectable.iter().any(|v| v.as_str() == Some(code)));
         }
-        assert!(out["catalog"].as_array().is_some_and(|arr| arr.len() >= 18));
+        let catalog = out["catalog"].as_array().expect("catalog array");
+        assert!(catalog.len() >= 18);
+        for code in [
+            "RSLC", "GSLC", "GCOV", "GUNW", "GOFF", "RIFG", "RUNW", "ROFF",
+        ] {
+            let entry = catalog
+                .iter()
+                .find(|e| e["band"] == "L" && e["tier"] == "Validated" && e["product_type"] == code)
+                .unwrap_or_else(|| panic!("missing Validated {code} entry"));
+            assert_eq!(
+                entry["availability"], "live_asf_cmr",
+                "Validated {code} should be live_asf_cmr"
+            );
+        }
         assert!(out["s_band_bhoonidhi"]
             .as_array()
             .is_some_and(|arr| arr.len() >= 4));
@@ -36041,6 +37643,164 @@ files = [\n\
             .as_str()
             .is_some_and(|s| s.contains("Validated") && s.contains("Provisional")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_collect_nisar_tier_pages_dedups_incrementally_and_prefers_validated_across_boundaries()
+    {
+        let make_umm_item = |short_name: &str,
+                             collection_id: &str,
+                             granule_id: &str,
+                             dt: &str,
+                             crid: &str| {
+            json!({
+                "meta": {
+                    "concept-id": format!("G-{granule_id}"),
+                    "collection-concept-id": collection_id,
+                    "provider-id": "ASF",
+                },
+                "umm": {
+                    "GranuleUR": granule_id,
+                    "CollectionReference": {
+                        "ShortName": short_name,
+                        "Version": "1"
+                    },
+                    "DataGranule": {
+                        "Identifiers": [
+                            { "IdentifierType": "CRID", "Identifier": crid }
+                        ],
+                        "ArchiveAndDistributionInformation": [
+                            { "Name": format!("{granule_id}.h5"), "SizeInBytes": 1000 }
+                        ]
+                    },
+                    "TemporalExtent": {
+                        "RangeDateTime": {
+                            "BeginningDateTime": dt,
+                            "EndingDateTime": dt
+                        }
+                    },
+                    "OrbitCalculatedSpatialDomains": [
+                        { "OrbitNumber": 141 }
+                    ],
+                    "AdditionalAttributes": [
+                        { "Name": "TRACK_NUMBER", "Values": ["141"] },
+                        { "Name": "FRAME_NUMBER", "Values": ["17"] },
+                        { "Name": "ASCENDING_DESCENDING", "Values": ["ASCENDING"] }
+                    ],
+                    "RelatedUrls": [
+                        {
+                            "Type": "GET DATA",
+                            "URL": format!("https://nisar.asf.earthdatacloud.nasa.gov/NISAR/{short_name}/{granule_id}/{granule_id}.h5")
+                        }
+                    ],
+                    "SpatialExtent": {
+                        "HorizontalSpatialDomain": {
+                            "Geometry": {
+                                "BoundingRectangles": [
+                                    { "WestBoundingCoordinate": 91.5, "EastBoundingCoordinate": 92.5, "NorthBoundingCoordinate": 31.8, "SouthBoundingCoordinate": 30.8 }
+                                ]
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        // 1) Track-filtered paging must count unique deduplicated passes, not raw duplicates:
+        //    page 1 holds 15 unique passes duplicated twice (30 raw items), page 2 holds 12 more.
+        let mut val_p1 = Vec::new();
+        for idx in 1..=15_u32 {
+            let gid = format!(
+                "NISAR_L1_PR_RSLC_{idx:03}_141_A_017_4005_DHDH_A_202610{idx:02}T231453_202610{idx:02}T231528_P05036_N_F_J_001"
+            );
+            let dt = format!("2026-10-{idx:02}T23:14:53Z");
+            let item = make_umm_item("NISAR_L1_RSLC_V1", "C3622236985-ASF", &gid, &dt, "P05036");
+            val_p1.push(item.clone());
+            val_p1.push(item);
+        }
+        let mut val_p2 = Vec::new();
+        for idx in 16..=27_u32 {
+            let gid = format!(
+                "NISAR_L1_PR_RSLC_{idx:03}_141_A_017_4005_DHDH_A_202610{idx:02}T231453_202610{idx:02}T231528_P05036_N_F_J_001"
+            );
+            let dt = format!("2026-10-{idx:02}T23:14:53Z");
+            val_p2.push(make_umm_item(
+                "NISAR_L1_RSLC_V1",
+                "C3622236985-ASF",
+                &gid,
+                &dt,
+                "P05036",
+            ));
+        }
+        // Provisional overlaps pass 20 (same acquisition key) and adds pass 28 (older-tier only).
+        let prov_overlap = make_umm_item(
+            "NISAR_L1_RSLC_PROVISIONAL_V1",
+            "C2853145197-ASF",
+            "NISAR_L1_PR_RSLC_020_141_A_017_4005_DHDH_A_20261020T231453_20261020T231528_P05023_N_F_J_001",
+            "2026-10-20T23:14:53Z",
+            "P05023",
+        );
+        let prov_only = make_umm_item(
+            "NISAR_L1_RSLC_PROVISIONAL_V1",
+            "C2853145197-ASF",
+            "NISAR_L1_PR_RSLC_028_141_A_017_4005_DHDH_A_20260928T231453_20260928T231528_P05023_N_F_J_001",
+            "2026-09-28T23:14:53Z",
+            "P05023",
+        );
+
+        let params = NisarTierFetchParams {
+            tier_short_names: &["NISAR_L1_RSLC_V1", "NISAR_L1_RSLC_PROVISIONAL_V1"],
+            bbox: [91.2, 30.5, 93.0, 32.1],
+            temporal: Some(("2026-09-01", "2026-11-01")),
+            req_orbit: None,
+            req_track: Some(141),
+            req_frame: None,
+            aoi_geojson: None,
+            page_size: 30,
+            max_pages: 3,
+            include_validated: true,
+            include_provisional: true,
+        };
+        let mut calls: Vec<(String, usize)> = Vec::new();
+        let items = collect_nisar_tier_pages(&params, |short_name, _url, page_num| {
+            calls.push((short_name.to_owned(), page_num));
+            let page = match (short_name, page_num) {
+                ("NISAR_L1_RSLC_V1", 1) => val_p1.clone(),
+                ("NISAR_L1_RSLC_V1", 2) => val_p2.clone(),
+                ("NISAR_L1_RSLC_PROVISIONAL_V1", 1) => {
+                    vec![prov_overlap.clone(), prov_only.clone()]
+                }
+                other => panic!("unexpected fetch: {other:?}"),
+            };
+            Ok(json!({ "items": page }))
+        })
+        .expect("tier paging succeeds");
+
+        // Must fetch Validated page 2 because page 1 only had 15 unique passes despite 30 raw items.
+        assert_eq!(
+            calls,
+            vec![
+                ("NISAR_L1_RSLC_V1".to_owned(), 1),
+                ("NISAR_L1_RSLC_V1".to_owned(), 2),
+                ("NISAR_L1_RSLC_PROVISIONAL_V1".to_owned(), 1),
+            ]
+        );
+        // 27 unique Validated passes + 1 unique Provisional-only pass.
+        assert_eq!(items.len(), 28);
+        let pass20 = items
+            .iter()
+            .find(|it| it["datetime"] == "2026-10-20T23:14:53Z")
+            .expect("pass 20 present");
+        assert_eq!(pass20["release_tier"], "validated");
+        assert_eq!(pass20["crid"], "P05036");
+        let pass28 = items
+            .iter()
+            .find(|it| it["datetime"] == "2026-09-28T23:14:53Z")
+            .expect("provisional-only pass present");
+        assert_eq!(pass28["release_tier"], "provisional");
+        // Final ordering is newest-first.
+        assert_eq!(items[0]["datetime"], "2026-10-27T23:14:53Z");
+        assert_eq!(items[27]["datetime"], "2026-09-28T23:14:53Z");
     }
 
     #[test]
@@ -50783,6 +52543,616 @@ mod raster_probe_source_tests {
             !is_geodata_cancelled(None),
             "cancel scope guard must restore slot"
         );
+    }
+
+    #[test]
+    fn parse_content_range_and_deterministic_part_path_behave_cleanly() {
+        assert_eq!(
+            parse_content_range_start_and_total("bytes 1024-2047/4096"),
+            Some((1024, Some(4096)))
+        );
+        assert_eq!(
+            parse_content_range_start_and_total("bytes 0-511/*"),
+            Some((0, None))
+        );
+        assert_eq!(parse_content_range_start_and_total("items 0-10/20"), None);
+        assert_eq!(parse_content_range_start_and_total("bytes invalid"), None);
+
+        let dest = Path::new("/tmp/eostage/S1A_IW_GRDH.tiff");
+        let part = deterministic_external_part_path(dest).expect("part path");
+        assert_eq!(
+            part,
+            PathBuf::from("/tmp/eostage/.S1A_IW_GRDH.tiff.eostage.part")
+        );
+        // Same destination always maps to the same .part path so Pause -> Resume continues via Range.
+        assert_eq!(deterministic_external_part_path(dest), Some(part));
+
+        // Distinct tasks targeting the same destination get isolated .part paths.
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-part-isolation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let shared_dest = root.join("S1A_IW_GRDH.tiff");
+        let part_a = deterministic_external_part_path_for_owner(
+            &shared_dest,
+            Some("task-a"),
+            Some("item-1"),
+        )
+        .expect("part A");
+        let part_b = deterministic_external_part_path_for_owner(
+            &shared_dest,
+            Some("task-b"),
+            Some("item-1"),
+        )
+        .expect("part B");
+        let part_a_repeat = deterministic_external_part_path_for_owner(
+            &shared_dest,
+            Some("task-a"),
+            Some("item-1"),
+        )
+        .expect("part A repeat");
+        let part_a_other_item = deterministic_external_part_path_for_owner(
+            &shared_dest,
+            Some("task-a"),
+            Some("item-2"),
+        )
+        .expect("part A item 2");
+        assert_eq!(
+            part_a, part_a_repeat,
+            "same task+item must be deterministic"
+        );
+        assert_ne!(
+            part_a, part_b,
+            "concurrent tasks must not share a .part path"
+        );
+        assert_ne!(
+            part_a, part_a_other_item,
+            "distinct items sharing a dest must not share a .part path"
+        );
+        for candidate in [&part_a, &part_b, &part_a_other_item] {
+            let name = candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("utf-8 part name");
+            assert!(name.starts_with('.'));
+            assert!(name.ends_with(".eostage.part"));
+        }
+
+        let meta_a = insar_application_service::external_part_meta_path(&root, "task-a", "item-1")
+            .expect("meta A");
+        let meta_b = insar_application_service::external_part_meta_path(&root, "task-b", "item-1")
+            .expect("meta B");
+        fs::write(&part_a, b"partial-from-task-a").expect("write part A");
+        fs::write(&part_b, b"partial-from-task-b").expect("write part B");
+        save_external_part_metadata(
+            &meta_a,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: part_a.to_string_lossy().to_string(),
+                etag: Some("\"etag-a\"".to_owned()),
+                last_modified: None,
+            },
+        );
+        save_external_part_metadata(
+            &meta_b,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: part_b.to_string_lossy().to_string(),
+                etag: Some("\"etag-b\"".to_owned()),
+                last_modified: None,
+            },
+        );
+
+        // Cancelling/removing task A must leave task B's partial file and sidecar intact.
+        cleanup_external_item_part_safely(&root, "task-a", "item-1");
+        assert!(!part_a.exists());
+        assert!(!meta_a.exists());
+        assert_eq!(
+            fs::read(&part_b).expect("task B part preserved"),
+            b"partial-from-task-b"
+        );
+        assert!(meta_b.exists());
+        cleanup_external_item_part_safely(&root, "task-b", "item-1");
+        assert!(!part_b.exists());
+        assert!(!meta_b.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_external_transfer_guard_reports_live_progress_and_honors_pause_and_cancel() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-transfer-stream-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let db_path = root.join("tasks.sqlite3");
+
+        let service = Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&db_path),
+        ));
+        let reqs = vec![
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_OPEN_DATA".to_owned(),
+                item_id: "S1A_STREAM_TEST".to_owned(),
+                display_name: "S1A_STREAM_TEST.tiff".to_owned(),
+                acquisition_datetime: None,
+                bbox: None,
+                output_root: root.clone(),
+                estimated_bytes: 4096,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        ];
+        let payloads = vec![serde_json::json!({
+            "dataset": "aws_sentinel1_grd",
+            "delivery_mode": "download"
+        })
+        .as_object()
+        .cloned()
+        .expect("payload object")];
+        let recorded = service
+            .record_pending_external_download_batch_with_payloads(&reqs, Some(&payloads))
+            .expect("record pending task");
+        let task_id = recorded.task_id;
+        let item_id = "S1A_STREAM_TEST".to_owned();
+
+        // Scope guard wires active transfer control state + progress reporting.
+        {
+            let _guard = ActiveExternalTransferGuard::enter(
+                Arc::clone(&service),
+                "aws_sentinel1_grd".to_owned(),
+                task_id.clone(),
+                item_id,
+                root.clone(),
+            );
+            assert_eq!(
+                active_external_transfer_control_state(),
+                Some(insar_application_service::ExternalDownloadTaskControlState::Active)
+            );
+            report_active_external_transfer_progress(2048, Some(4096), 1024.0);
+
+            let overview = service.task_overview().expect("task overview");
+            let row = overview
+                .queue
+                .iter()
+                .find(|t| t.task_id == task_id)
+                .expect("task visible in overview");
+            assert_eq!(row.active_bytes, 2048);
+            assert_eq!(row.bytes_per_second, 1024.0);
+            let rev = row.revision;
+
+            // Pausing the task updates thread-local control state to Paused.
+            service
+                .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                    task_id: task_id.clone(),
+                    expected_revision: rev,
+                    command: insar_core::StoreTaskCommand {
+                        kind: insar_core::TaskStateCommandKind::PauseTask,
+                        item_ids: vec![],
+                    },
+                    event_id: "evt-stream-pause-1".to_owned(),
+                    occurred_at: "2026-12-22T23:05:00Z".to_owned(),
+                })
+                .expect("pause task");
+            assert_eq!(
+                active_external_transfer_control_state(),
+                Some(insar_application_service::ExternalDownloadTaskControlState::Paused)
+            );
+        }
+
+        // Guard drop clears thread-local slot cleanly.
+        assert_eq!(active_external_transfer_control_state(), None);
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_external_worker_guard_rearms_when_resume_arrives_during_unwind() {
+        let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            bool,
+        >::new()));
+        let task_id = "geodata-race-task-1";
+        let mut guard =
+            ActiveExternalWorkerGuard::try_acquire_in(&registry, task_id).expect("first acquire");
+
+        let reg_clone = std::sync::Arc::clone(&registry);
+        let resume_handle = std::thread::spawn(move || {
+            // Simulates rapid Resume arriving while exiting worker still holds the guard.
+            ActiveExternalWorkerGuard::try_acquire_in(&reg_clone, task_id).is_none()
+        });
+        assert!(
+            resume_handle.join().expect("resume thread"),
+            "concurrent Resume must defer via rearm_pending instead of spawning a second worker"
+        );
+
+        assert!(
+            guard.take_rearm_or_release_in(&registry),
+            "exiting worker must observe rearm_pending and stay registered for another pass"
+        );
+        assert!(
+            !guard.take_rearm_or_release_in(&registry),
+            "second pass with no new Resume must release the worker slot cleanly"
+        );
+        assert!(
+            ActiveExternalWorkerGuard::try_acquire_in(&registry, task_id).is_some(),
+            "after release, a subsequent submit/resume must acquire immediately"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_external_part_file_nofollow_rejects_symlink_and_preserves_target() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-part-nofollow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let target = root.join("innocent.txt");
+        fs::write(&target, b"keep-me").expect("write target");
+        let part_link = root.join(".scene.tiff.eostage.part");
+        std::os::unix::fs::symlink(&target, &part_link).expect("create symlink");
+
+        let err_fresh = open_external_part_file_nofollow(&root, &part_link, false, "TEST_NOFOLLOW")
+            .expect_err("fresh open must reject symlink");
+        assert!(!err_fresh.is_empty());
+        assert_eq!(
+            fs::read(&target).expect("target intact"),
+            b"keep-me",
+            "symlink target must never be truncated"
+        );
+
+        let err_resume = open_external_part_file_nofollow(&root, &part_link, true, "TEST_NOFOLLOW")
+            .expect_err("resume open must reject symlink");
+        assert!(!err_resume.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_external_saved_file_path_rejects_directory_and_missing_or_empty_files() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-saved-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let empty = root.join("empty.tif");
+        fs::write(&empty, b"").expect("write empty");
+        let valid = root.join("valid.tif");
+        fs::write(&valid, b"TIFF").expect("write valid");
+        let missing = root.join("missing.tif");
+
+        assert_eq!(
+            extract_external_saved_file_path(&serde_json::json!({
+                "output_path": root.to_string_lossy()
+            })),
+            None,
+            "directory output_path must never be accepted as completed file"
+        );
+        assert_eq!(
+            extract_external_saved_file_path(&serde_json::json!({
+                "output_path": missing.to_string_lossy()
+            })),
+            None
+        );
+        assert_eq!(
+            extract_external_saved_file_path(&serde_json::json!({
+                "output_path": empty.to_string_lossy()
+            })),
+            None
+        );
+        assert_eq!(
+            extract_external_saved_file_path(&serde_json::json!({
+                "output_path": valid.to_string_lossy()
+            })),
+            Some(valid)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_item_worker_honors_item_level_cancel_and_pause_while_completing_sibling() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-item-ctrl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let db_path = root.join("tasks.sqlite3");
+
+        let service = Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&db_path),
+        ));
+
+        let make_req =
+            |item_id: &str| insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: item_id.to_owned(),
+                display_name: format!("{item_id}.tiff"),
+                acquisition_datetime: None,
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: root.clone(),
+                estimated_bytes: 512,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            };
+        let make_payload = |item_id: &str, keyword: &str| {
+            serde_json::json!({
+                "delivery_mode": "download",
+                "open_geodata_request": {
+                    "dataset": "aws_sentinel1_grd",
+                    "code": item_id,
+                    "keyword": keyword,
+                    "output_path": root.to_string_lossy(),
+                }
+            })
+            .as_object()
+            .cloned()
+            .expect("payload object")
+        };
+
+        // Scenario A: item-level CancelItems concurrent with completion deletes final + .part
+        // and still completes the remaining queued sibling.
+        let cancel_reqs = vec![make_req("S1A_ITEM_CANCEL"), make_req("S1A_ITEM_KEEP")];
+        let cancel_payloads = vec![
+            make_payload("S1A_ITEM_CANCEL", "pol:VV"),
+            make_payload("S1A_ITEM_KEEP", "pol:VV"),
+        ];
+        let cancel_task_id = service
+            .record_pending_external_download_batch_with_payloads(
+                &cancel_reqs,
+                Some(&cancel_payloads),
+            )
+            .expect("record cancel test task")
+            .task_id;
+        let cancel_part = root.join(".S1A_ITEM_CANCEL.tiff.eostage.part");
+        let cancel_final = root.join("S1A_ITEM_CANCEL.tiff");
+        let keep_final = root.join("S1A_ITEM_KEEP.tiff");
+        fs::write(&cancel_part, b"partial-cancel").expect("write cancel part");
+        let cancel_meta = insar_application_service::external_part_meta_path(
+            &root,
+            &cancel_task_id,
+            "S1A_ITEM_CANCEL",
+        )
+        .expect("cancel meta path");
+        save_external_part_metadata(
+            &cancel_meta,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: cancel_part.to_string_lossy().into_owned(),
+                etag: Some("\"c-etag\"".to_owned()),
+                last_modified: None,
+            },
+        );
+
+        let mut cancel_executed = Vec::new();
+        run_external_download_batch_worker_with_exec(
+            &service,
+            &cancel_task_id,
+            |_| {},
+            |req| {
+                let code = req.code.clone().unwrap_or_default();
+                cancel_executed.push(code.clone());
+                if code == "S1A_ITEM_CANCEL" {
+                    assert_eq!(
+                        active_external_transfer_control_state(),
+                        Some(insar_application_service::ExternalDownloadTaskControlState::Active)
+                    );
+                    let rev = service
+                        .task_overview()
+                        .expect("overview")
+                        .queue
+                        .iter()
+                        .find(|t| t.task_id == cancel_task_id)
+                        .expect("task row")
+                        .revision;
+                    service
+                        .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                            task_id: cancel_task_id.clone(),
+                            expected_revision: rev,
+                            command: insar_core::StoreTaskCommand {
+                                kind: insar_core::TaskStateCommandKind::CancelItems,
+                                item_ids: vec!["S1A_ITEM_CANCEL".to_owned()],
+                            },
+                            event_id: "evt-item-cancel-live-1".to_owned(),
+                            occurred_at: "2026-12-23T03:00:00Z".to_owned(),
+                        })
+                        .expect("cancel single item");
+                    assert_eq!(
+                        active_external_transfer_control_state(),
+                        Some(
+                            insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                        )
+                    );
+                    // Simulate concurrent completion landing right as CancelItems committed.
+                    fs::write(&cancel_final, vec![0x11u8; 512]).expect("write cancelled final");
+                    Ok(serde_json::json!({
+                        "downloaded_file": cancel_final.to_string_lossy(),
+                        "downloaded_bytes": 512,
+                        "already_exists": false,
+                    }))
+                } else {
+                    fs::write(&keep_final, vec![0x22u8; 512]).expect("write keep final");
+                    Ok(serde_json::json!({
+                        "downloaded_file": keep_final.to_string_lossy(),
+                        "downloaded_bytes": 512,
+                        "already_exists": false,
+                    }))
+                }
+            },
+        );
+        assert_eq!(cancel_executed, vec!["S1A_ITEM_CANCEL", "S1A_ITEM_KEEP"]);
+        assert!(
+            !cancel_final.exists(),
+            "cancelled item final file must be removed"
+        );
+        assert!(
+            !cancel_part.exists(),
+            "cancelled item .part must be removed"
+        );
+        assert!(!cancel_meta.exists(), "cancelled item meta must be removed");
+        assert!(keep_final.exists(), "sibling item must still complete");
+        assert_eq!(
+            service
+                .pending_external_download_item_control_state(&cancel_task_id, "S1A_ITEM_CANCEL"),
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled
+        );
+        assert_eq!(
+            service.pending_external_download_item_control_state(&cancel_task_id, "S1A_ITEM_KEEP"),
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled,
+            "completed item reports terminal Cancelled control state"
+        );
+
+        // Scenario B: item-level PauseItems preserves .part + sidecar, resists finalize overwrite,
+        // and still completes the remaining queued sibling.
+        let pause_reqs = vec![make_req("S1A_ITEM_PAUSE"), make_req("S1A_ITEM_RUN")];
+        let pause_payloads = vec![
+            make_payload("S1A_ITEM_PAUSE", "pol:VH"),
+            make_payload("S1A_ITEM_RUN", "pol:VH"),
+        ];
+        let pause_task_id = service
+            .record_pending_external_download_batch_with_payloads(
+                &pause_reqs,
+                Some(&pause_payloads),
+            )
+            .expect("record pause test task")
+            .task_id;
+        let pause_part = root.join(".S1A_ITEM_PAUSE.tiff.eostage.part");
+        let run_final = root.join("S1A_ITEM_RUN.tiff");
+        fs::write(&pause_part, b"partial-pause").expect("write pause part");
+        let pause_meta = insar_application_service::external_part_meta_path(
+            &root,
+            &pause_task_id,
+            "S1A_ITEM_PAUSE",
+        )
+        .expect("pause meta path");
+        save_external_part_metadata(
+            &pause_meta,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: pause_part.to_string_lossy().into_owned(),
+                etag: Some("\"p-etag\"".to_owned()),
+                last_modified: None,
+            },
+        );
+
+        let mut pause_executed = Vec::new();
+        run_external_download_batch_worker_with_exec(
+            &service,
+            &pause_task_id,
+            |_| {},
+            |req| {
+                let code = req.code.clone().unwrap_or_default();
+                pause_executed.push(code.clone());
+                if code == "S1A_ITEM_PAUSE" {
+                    let rev = service
+                        .task_overview()
+                        .expect("overview")
+                        .queue
+                        .iter()
+                        .find(|t| t.task_id == pause_task_id)
+                        .expect("task row")
+                        .revision;
+                    service
+                        .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                            task_id: pause_task_id.clone(),
+                            expected_revision: rev,
+                            command: insar_core::StoreTaskCommand {
+                                kind: insar_core::TaskStateCommandKind::PauseItems,
+                                item_ids: vec!["S1A_ITEM_PAUSE".to_owned()],
+                            },
+                            event_id: "evt-item-pause-live-1".to_owned(),
+                            occurred_at: "2026-12-23T03:01:00Z".to_owned(),
+                        })
+                        .expect("pause single item");
+                    assert_eq!(
+                        active_external_transfer_control_state(),
+                        Some(insar_application_service::ExternalDownloadTaskControlState::Paused)
+                    );
+                    Err("AWS_S1_GRD: EXTERNAL_DOWNLOAD_PAUSED".to_owned())
+                } else {
+                    fs::write(&run_final, vec![0x33u8; 512]).expect("write run final");
+                    Ok(serde_json::json!({
+                        "downloaded_file": run_final.to_string_lossy(),
+                        "downloaded_bytes": 512,
+                        "already_exists": false,
+                    }))
+                }
+            },
+        );
+        assert_eq!(pause_executed, vec!["S1A_ITEM_PAUSE", "S1A_ITEM_RUN"]);
+        assert!(pause_part.exists(), "paused item .part must be preserved");
+        assert!(pause_meta.exists(), "paused item sidecar must be preserved");
+        assert!(
+            run_final.exists(),
+            "sibling item must complete while item 1 is paused"
+        );
+        assert_eq!(
+            service.pending_external_download_item_control_state(&pause_task_id, "S1A_ITEM_PAUSE"),
+            insar_application_service::ExternalDownloadTaskControlState::Paused
+        );
+
+        // Guard check: finalizing a paused item must return Ok(false) and preserve Paused state.
+        let overwritten = service
+            .finalize_pending_external_download_batch_item(
+                "aws_sentinel1_grd",
+                &pause_task_id,
+                &insar_core::DownloadItemResult {
+                    task_id: pause_task_id.clone(),
+                    item_id: "S1A_ITEM_PAUSE".to_owned(),
+                    outcome: insar_core::DownloadOutcome::Completed,
+                    destination: pause_part.clone(),
+                    bytes_written: 13,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-12-23T03:02:00Z".to_owned(),
+                },
+            )
+            .expect("finalize paused item returns cleanly");
+        assert!(
+            !overwritten,
+            "paused item must never be overwritten by MarkCompleted"
+        );
+        assert_eq!(
+            service.pending_external_download_item_control_state(&pause_task_id, "S1A_ITEM_PAUSE"),
+            insar_application_service::ExternalDownloadTaskControlState::Paused
+        );
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

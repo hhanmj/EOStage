@@ -940,6 +940,7 @@ export function inferUnifiedDatasetFamily(
         || effectiveRid.startsWith("event.")
         || effectiveRid.startsWith("geodesy.")
         || effectiveRid.includes("black-marble")
+        || effectiveRid.includes("swot")
       )
     ) {
       return "other";

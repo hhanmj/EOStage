@@ -1,4 +1,5 @@
 import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
+import type { MapWorkspaceId } from "../../lib/mapLayerStore.ts";
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   X,
@@ -202,6 +203,8 @@ export interface DesktopDownloadDrawerProps {
   ) => void;
   /** 抽屉右上角「进入完整下载中心」入口；未提供时不渲染。 */
   onOpenFullPage?: () => void;
+  /** 当前地图工作区（manual 或当前 Agent 分屏），「加载至地图」写入该工作区。 */
+  mapWorkspaceId?: MapWorkspaceId;
 }
 
 function getOptionalApplicationBridge() {
@@ -248,6 +251,7 @@ export function DesktopDownloadDrawer({
   onConfigureAccount,
   onInstallRuntimeComponents,
   onOpenFullPage,
+  mapWorkspaceId = "manual",
 }: DesktopDownloadDrawerProps) {
   const { t } = useI18n();
   const isPage = variant === "page";
@@ -1361,6 +1365,7 @@ export function DesktopDownloadDrawer({
                         <DownloadTaskRow
                           key={task.task_id}
                           task={task}
+                          mapWorkspaceId={mapWorkspaceId}
                           compact={!isPage}
                           canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
                           companions={EMPTY_COMPANIONS}
@@ -1445,6 +1450,7 @@ export function DesktopDownloadDrawer({
                         <div key={task.task_id} id={`task-card-${task.task_id}`} data-task-status={task.status}>
                           <DownloadTaskRow
                             task={task}
+                            mapWorkspaceId={mapWorkspaceId}
                             compact={!isPage}
                             canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
                             companions={EMPTY_COMPANIONS}
@@ -1726,6 +1732,8 @@ export interface TaskCardProps {
     missing: RequiredRuntimeComponentId[],
     reason: RuntimeComponentPromptReason
   ) => void;
+  /** 当前地图工作区；「加载至地图」必须写入用户正在查看的地图。 */
+  mapWorkspaceId?: MapWorkspaceId;
 }
 
 export function TaskCard({
@@ -1808,7 +1816,7 @@ export function TaskCard({
                     </>
                   ) : (
                     <span className="font-mono text-xs text-sp-text-muted truncate">
-                      {(normalizeTaskProviderLabel(task.provider) || t("downloads.task.unknownSource"))} · {compactTypeLabel}
+                      {(normalizeTaskProviderLabel(task.provider, task) || t("downloads.task.unknownSource"))} · {compactTypeLabel}
                     </span>
                   )}
                 </div>
@@ -2210,7 +2218,7 @@ export function TaskDetailView({
   const supportsSourceBatch = useMemo(() => hasSupportedCatalogSourceBatch(task), [task]);
   const pendingNisarRecovery = hasPendingNisarRecovery(task.task_id);
   const displayTitle = normalizeTaskDisplayName(task);
-  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const providerLabel = normalizeTaskProviderLabel(task.provider, task);
   const durationLabel = formatTaskDuration(task.created_at, task.updated_at);
 
   const copyText = async (value: string, setter: (state: "idle" | "copied" | "failed") => void) => {

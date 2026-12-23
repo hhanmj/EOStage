@@ -2085,5 +2085,38 @@
       "本产品交付地理编码 10 m Gamma0 后向散射强度 COG，不包含 InSAR 复数相位信息（如需干涉或形变监测，请选择 Sentinel-1 SLC / OPERA CSLC-S1 / DISP-S1）。",
       "已启用内置 GDAL 引擎按研究区 AOI 在线局部裁剪（通常数 MB）；也可显式下载单极化整景 COG（约 1.5–1.9 GB）。"
     ]
+  },
+  "science.swot.l2-hr.hydrology.v1": {
+    "name": "SWOT L2 陆地水文 (NASA PO.DAAC)",
+    "subtitle": "Ka 波段高分干涉雷达高度计 · 湖泊/河网矢量与 100m/250m 水面高程栅格 · PO.DAAC",
+    "band": "Ka 波段 KaRIn 宽幅干涉高度计 (35.75 GHz · L2 HR Version D)",
+    "bandTag": "other",
+    "era": "2023–至今",
+    "provider": "NASA PO.DAAC",
+    "group": "orbiting",
+    "category": "primary-thematic",
+    "subcategories": [
+      "primary-all",
+      "primary-thematic"
+    ],
+    "defaultStatus": "available",
+    "supportsOnlineCropping": false,
+    "description": "NASA PO.DAAC 分发的 SWOT 卫星 KaRIn 宽幅干涉雷达高度计 L2 级高分辨率陆地水文产品（Version D），完整覆盖三大核心集合：湖泊水位/面积/蓄水量矢量（SWOT_L2_HR_LakeSP_D，Shapefile .zip）、河网河段/节点矢量（SWOT_L2_HR_RiverSP_D，Shapefile .zip）与 100m / 250m 水面高程及水体掩膜栅格（SWOT_L2_HR_Raster_D，NetCDF-4 .nc）。支持免账号 CMR 空间精确检索与落盘后一键加载至本地地图图层栈。",
+    "satellites": "SWOT (KaRIn High-Rate Version D)",
+    "timeRange": "2023-03 至今",
+    "accountRequirement": "account_required",
+    "requiredAccountIds": [
+      "earthdata"
+    ],
+    "accountText": "Earthdata（免账号检索）",
+    "filters": [
+      "子产品类型 (LakeSP / RiverSP / Raster)",
+      "子类型与分辨率 (Obs/Prior / Reach/Node / 100m/250m)",
+      "Cycle 周期号 / Pass 轨道号 / 大陆流域代码"
+    ],
+    "usageNotes": [
+      "检索阶段直连 NASA CMR UMM-G 接口（无需账号），始终以研究区外包矩形查询远端并在本地执行精确多边形相交过滤。",
+      "下载阶段复用 NASA Earthdata Bearer 凭据与断点续传校验引擎，落盘后的 .zip 矢量与 .nc 水面高程栅格均支持一键加载至地图图层栈预览。"
+    ]
   }
 }

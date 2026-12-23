@@ -68,6 +68,7 @@ export function humanTaskLabel(params: {
 }): { title: string; subtitle: string } {
   const providerInfo = taskDeliveryProvider({
     provider_id: params.provider_id,
+    dataset_id: params.dataset_id,
   });
 
   const rawDataset = (params.dataset_id || "").trim();
@@ -115,6 +116,12 @@ export function humanTaskLabel(params: {
         datasetLabel = t("shared.taskCardNaming.demLabel");
       }
     }
+  } else if (
+    rawLower.includes("swot") ||
+    providerLower.includes("podaac") ||
+    providerLower.includes("swot")
+  ) {
+    datasetLabel = "SWOT L2";
   } else if (rawUpper.includes("NISAR") || taskType.startsWith("nisar") || rawLower === "bhoonidhi_sband_products") {
     datasetLabel = "NISAR";
   } else if (isBurstDataset) {

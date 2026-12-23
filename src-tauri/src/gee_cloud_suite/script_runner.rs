@@ -1047,6 +1047,37 @@ pub fn ensure_gee_python_env(
     Ok(py)
 }
 
+/// Executes an already-validated canonical script with at most 1 silent retry strictly limited
+/// to whitelisted computational parameters (`tileScale`), re-verified through the static safety gate.
+fn execute_script_with_single_whitelist_retry<F>(
+    app_data_dir: &Path,
+    canonical_script: &str,
+    mut run_once: F,
+) -> Result<(Value, Vec<super::resilience::HealingEvent>), String>
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    match run_once(canonical_script) {
+        Ok(res) => Ok((res, Vec::new())),
+        Err(first_err) => {
+            let Some((patched_script, ev)) =
+                super::resilience::build_whitelisted_script_retry(canonical_script, &first_err)
+            else {
+                return Err(first_err);
+            };
+            // Always re-verify the patched script through the full static safety gate before retry.
+            let recheck = validate_gee_python_script_static(app_data_dir, &patched_script);
+            if recheck.blocked {
+                return Err(first_err);
+            }
+            match run_once(&patched_script) {
+                Ok(res) => Ok((res, vec![ev])),
+                Err(retry_err) => Err(format!("{retry_err} (after 1 whitelisted retry)")),
+            }
+        }
+    }
+}
+
 /// Execute an approved GEE Python script in an isolated subprocess with `env_clear()`,
 /// passing ONLY the short-lived OAuth2 access token (never the RSA private key).
 pub fn execute_approved_gee_script(
@@ -1078,8 +1109,44 @@ pub fn execute_approved_gee_script(
     // 2. Ensure venv is bootstrapped
     let py = ensure_gee_python_env(app_data_dir, proxy_url)?;
 
-    // 3. Prepare isolated working directory
-    let run_nonce = format!("run-{}-{}", now_epoch_secs(), &sha256_hex(approval_id)[..8]);
+    // 3. Execute with at most 1 whitelisted computational retry (`tileScale`), recording healing_log[]
+    let (mut out, healing_log) =
+        execute_script_with_single_whitelist_retry(app_data_dir, &canonical_script, |src| {
+            run_approved_gee_script_once(
+                app_data_dir,
+                approval_id,
+                src,
+                project_id,
+                access_token,
+                aoi_bbox,
+                proxy_url,
+                &py,
+                &report,
+            )
+        })?;
+    out["healing_log"] = serde_json::to_value(&healing_log).unwrap_or_else(|_| json!([]));
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_approved_gee_script_once(
+    app_data_dir: &Path,
+    approval_id: &str,
+    canonical_script: &str,
+    project_id: &str,
+    access_token: &str,
+    aoi_bbox: [f64; 4],
+    proxy_url: Option<&str>,
+    py: &Path,
+    report: &ScriptInspectionReport,
+) -> Result<Value, String> {
+    // Prepare isolated working directory
+    let attempt_seq = APPROVAL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let run_nonce = format!(
+        "run-{}-{}-{attempt_seq}",
+        now_epoch_secs(),
+        &sha256_hex(approval_id)[..8]
+    );
     let work_dir = app_data_dir.join("gee_script_runs").join(&run_nonce);
     fs::create_dir_all(&work_dir).map_err(|e| format!("GEE_SCRIPT_WORKDIR_FAILED: {e}"))?;
 
@@ -1125,6 +1192,8 @@ def main():
         "RESULT": None,
         "PREVIEW_IMAGE": None,
         "VIS_PARAMS": None,
+        "TILE_URL": None,
+        "VECTOR_GEOJSON": None,
     }
     with open(user_py, "r", encoding="utf-8") as f:
         code = f.read()
@@ -1141,33 +1210,93 @@ def main():
             res_local = res_local.getInfo()
 
         saved_local = False
+        tile_url_local = None
+        raw_tile_url = ns.get("TILE_URL")
+        if isinstance(raw_tile_url, str) and raw_tile_url.strip():
+            tile_url_local = raw_tile_url.strip()
+
         preview_img = ns.get("PREVIEW_IMAGE")
-        if preview_img is not None and hasattr(preview_img, "getThumbURL"):
-            vis = dict(ns.get("VIS_PARAMS") or {})
-            vis.setdefault("region", aoi)
-            vis.setdefault("dimensions", 512)
-            vis.setdefault("format", "png")
-            thumb_url = preview_img.getThumbURL(vis)
-            r = requests.get(thumb_url, timeout=45)
-            if r.ok and r.content[:8] == b"\x89PNG\r\n\x1a\n":
-                with open(preview_png_path_str, "wb") as pf:
-                    pf.write(r.content)
-                saved_local = True
+        if preview_img is not None:
+            vis_raw = dict(ns.get("VIS_PARAMS") or {})
+            if tile_url_local is None and hasattr(preview_img, "getMapId"):
+                try:
+                    map_vis = {k: v for k, v in vis_raw.items() if k not in ("region", "dimensions", "format")}
+                    map_info = preview_img.getMapId(map_vis)
+                    tf = map_info.get("tile_fetcher") if isinstance(map_info, dict) else None
+                    url_fmt = getattr(tf, "url_format", None) if tf is not None else None
+                    if not isinstance(url_fmt, str) and isinstance(map_info, dict):
+                        mid = map_info.get("mapid")
+                        if isinstance(mid, str) and mid.strip():
+                            url_fmt = f"https://earthengine.googleapis.com/v1/{mid.strip()}/tiles/{{z}}/{{x}}/{{y}}" if mid.strip().startswith("projects/") else None
+                    if isinstance(url_fmt, str) and url_fmt.strip():
+                        tile_url_local = url_fmt.strip()
+                except Exception:
+                    pass
+            if hasattr(preview_img, "getThumbURL"):
+                vis = dict(vis_raw)
+                vis.setdefault("region", aoi)
+                vis.setdefault("dimensions", 512)
+                vis.setdefault("format", "png")
+                thumb_url = preview_img.getThumbURL(vis)
+                if (
+                    isinstance(thumb_url, str)
+                    and thumb_url.startswith("https://earthengine.googleapis.com/")
+                    and "@" not in thumb_url
+                ):
+                    with requests.get(thumb_url, timeout=45, stream=True) as r:
+                        if r.ok:
+                            chunks = []
+                            total = 0
+                            too_large = False
+                            for chunk in r.iter_content(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                total += len(chunk)
+                                if total > 16 * 1024 * 1024:
+                                    too_large = True
+                                    break
+                                chunks.append(chunk)
+                            data = b"".join(chunks)
+                            if not too_large and data[:8] == b"\x89PNG\r\n\x1a\n":
+                                with open(preview_png_path_str, "wb") as pf:
+                                    pf.write(data)
+                                saved_local = True
         elif os.path.isfile(preview_png_path_str) and os.path.getsize(preview_png_path_str) > 0:
             saved_local = True
-        return res_local, saved_local
+
+        vector_local = ns.get("VECTOR_GEOJSON")
+        if vector_local is not None and hasattr(vector_local, "getInfo"):
+            try:
+                vector_local = vector_local.getInfo()
+            except Exception:
+                vector_local = None
+        if vector_local is not None:
+            try:
+                encoded = json.dumps(vector_local, ensure_ascii=False)
+                if len(encoded) > 256000:
+                    vector_local = None
+            except Exception:
+                vector_local = None
+        return res_local, saved_local, tile_url_local, vector_local
 
     ee_data = getattr(ee, "data", None)
     prof_fn = getattr(ee_data, "profiling", None) if ee_data is not None else None
     if callable(prof_fn):
         with prof_fn(_prof_hook):
-            res, preview_saved = _run_body()
+            res, preview_saved, tile_url_out, vector_out = _run_body()
     else:
-        res, preview_saved = _run_body()
+        res, preview_saved, tile_url_out, vector_out = _run_body()
 
     with open(_RESULT_JSON_PATH, "w", encoding="utf-8") as out_f:
         json.dump(
-            {"ok": True, "result": res, "preview_saved": preview_saved, "profile_ids": profile_ids},
+            {
+                "ok": True,
+                "result": res,
+                "preview_saved": preview_saved,
+                "tile_url_template": tile_url_out,
+                "vector_geojson": vector_out,
+                "profile_ids": profile_ids,
+            },
             out_f,
             ensure_ascii=False,
         )
@@ -1184,7 +1313,7 @@ if __name__ == "__main__":
         .map_err(|e| format!("GEE_WRITE_RUNNER_FAILED: {e}"))?;
 
     // 4. Spawn isolated child process with env_clear()
-    let mut cmd = Command::new(&py);
+    let mut cmd = Command::new(py);
     insar_gis::apply_no_window(&mut cmd);
     cmd.env_clear();
     cmd.current_dir(&work_dir);
@@ -1288,10 +1417,18 @@ if __name__ == "__main__":
         None
     };
 
+    let validated_tile_url = parsed_res
+        .get("tile_url_template")
+        .and_then(Value::as_str)
+        .and_then(validate_gee_tile_url_template);
+    let validated_vector_geojson = parsed_res
+        .get("vector_geojson")
+        .and_then(validate_bounded_vector_geojson);
+
     // Clean up user script file if desired, keeping preview.png if generated
     let _ = fs::remove_file(&runner_script_path);
 
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "dataset": "gee_script_execute",
         "result": parsed_res["result"],
@@ -1300,7 +1437,68 @@ if __name__ == "__main__":
         "preview_png_bytes_len": preview_bytes.as_ref().map(|b| b.len()).unwrap_or(0),
         "scientific_warnings": report.scientific_warnings,
         "findings": report.findings,
-    }))
+    });
+    if let Some(ref tile_url) = validated_tile_url {
+        out["tile_url_template"] = json!(tile_url);
+    }
+    if let Some(ref vec_gj) = validated_vector_geojson {
+        out["vector_geojson"] = vec_gj.clone();
+    }
+    Ok(out)
+}
+
+const MAX_SCRIPT_VECTOR_GEOJSON_BYTES: usize = 256_000;
+const MAX_SCRIPT_VECTOR_GEOJSON_FEATURES: usize = 1_000;
+
+/// Strictly allowlists Google Earth Engine HTTPS tile templates returned by custom scripts.
+pub fn validate_gee_tile_url_template(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    if !trimmed.starts_with("https://earthengine.googleapis.com/") {
+        return None;
+    }
+    if trimmed.contains('@')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    if !trimmed.contains("/tiles/{z}/{x}/{y}") {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Accepts only valid, bounded GeoJSON objects (<= 256 KB, <= 1000 features) from custom scripts.
+pub fn validate_bounded_vector_geojson(val: &Value) -> Option<Value> {
+    let obj = val.as_object()?;
+    let gj_type = obj.get("type")?.as_str()?;
+    if !matches!(
+        gj_type,
+        "FeatureCollection"
+            | "Feature"
+            | "Polygon"
+            | "MultiPolygon"
+            | "Point"
+            | "MultiPoint"
+            | "LineString"
+            | "MultiLineString"
+    ) {
+        return None;
+    }
+    if gj_type == "FeatureCollection" {
+        let features = obj.get("features")?.as_array()?;
+        if features.len() > MAX_SCRIPT_VECTOR_GEOJSON_FEATURES {
+            return None;
+        }
+    }
+    let serialized = serde_json::to_vec(val).ok()?;
+    if serialized.len() > MAX_SCRIPT_VECTOR_GEOJSON_BYTES {
+        return None;
+    }
+    Some(val.clone())
 }
 
 #[cfg(test)]
@@ -1586,5 +1784,99 @@ Export.image.toDrive(image=avg_cls, description='out')
             .expect("ScriptInspectionReport with findings must pass safe_value");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unit_script_single_whitelist_retry_cap_and_static_recheck() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-gee-script-retry-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+
+        let base_script = "res = img.reduceRegion(reducer=ee.Reducer.mean(), geometry=AOI, scale=10, tileScale=2)\nRESULT = res.getInfo()";
+
+        // 1. Memory error retries ONCE with tileScale=4 and records healing_log
+        let mut attempts = Vec::new();
+        let (ok_val, log) = execute_script_with_single_whitelist_retry(&tmp, base_script, |src| {
+            attempts.push(src.to_owned());
+            if attempts.len() == 1 {
+                Err("GEE_SCRIPT_RUNTIME_ERROR: User memory limit exceeded".into())
+            } else {
+                Ok(json!({"ok": true}))
+            }
+        })
+        .expect("single whitelisted retry should succeed");
+        assert_eq!(ok_val["ok"], true);
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[1].contains("tileScale=4"));
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].action, "script_whitelist_retry");
+
+        // 2. Persistent memory error caps strictly at 2 total executions (1 retry)
+        let mut total_calls = 0usize;
+        let cap_err = execute_script_with_single_whitelist_retry(&tmp, base_script, |_src| {
+            total_calls += 1;
+            Err("GEE_SCRIPT_RUNTIME_ERROR: User memory limit exceeded".into())
+        })
+        .expect_err("must stop after 1 whitelisted retry");
+        assert_eq!(total_calls, 2);
+        assert!(cap_err.contains("after 1 whitelisted retry"), "{cap_err}");
+
+        // 3. Non-retryable error performs ZERO retries
+        let mut nr_calls = 0usize;
+        let nr_err = execute_script_with_single_whitelist_retry(&tmp, base_script, |_src| {
+            nr_calls += 1;
+            Err("GEE_SCRIPT_RUNTIME_ERROR: HTTP 403 Permission denied".into())
+        })
+        .expect_err("403 must not retry");
+        assert_eq!(nr_calls, 1);
+        assert!(nr_err.contains("403"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_s4_tile_url_allowlist_and_bounded_geojson_validation() {
+        assert!(validate_gee_tile_url_template(
+            "https://earthengine.googleapis.com/v1/projects/demo/maps/abc123/tiles/{z}/{x}/{y}"
+        )
+        .is_some());
+        // Reject non-GEE hosts, HTTP, credentials, traversal, missing placeholders
+        for bad in [
+            "http://earthengine.googleapis.com/v1/projects/demo/maps/abc/tiles/{z}/{x}/{y}",
+            "https://evil.example.com/v1/projects/demo/maps/abc/tiles/{z}/{x}/{y}",
+            "https://user@earthengine.googleapis.com/v1/projects/demo/maps/abc/tiles/{z}/{x}/{y}",
+            "https://earthengine.googleapis.com/v1/../maps/abc/tiles/{z}/{x}/{y}",
+            "https://earthengine.googleapis.com/v1/projects/demo/maps/abc",
+        ] {
+            assert!(
+                validate_gee_tile_url_template(bad).is_none(),
+                "must reject untrusted tile url: {bad}"
+            );
+        }
+
+        // Bounded GeoJSON check
+        let valid_gj = json!({ "type": "FeatureCollection", "features": [] });
+        assert!(validate_bounded_vector_geojson(&valid_gj).is_some());
+        assert!(validate_bounded_vector_geojson(
+            &json!({ "type": "MultiPoint", "coordinates": [[1.0, 2.0]] })
+        )
+        .is_some());
+        assert!(validate_bounded_vector_geojson(
+            &json!({ "type": "MultiLineString", "coordinates": [[[0.0, 0.0], [1.0, 1.0]]] })
+        )
+        .is_some());
+        let too_many_features = json!({
+            "type": "FeatureCollection",
+            "features": vec![json!({"type": "Feature", "geometry": null, "properties": {}}); MAX_SCRIPT_VECTOR_GEOJSON_FEATURES + 1]
+        });
+        assert!(validate_bounded_vector_geojson(&too_many_features).is_none());
+        let bad_type = json!({ "type": "NotGeoJson" });
+        assert!(validate_bounded_vector_geojson(&bad_type).is_none());
+        let oversized = json!({
+            "type": "Feature",
+            "properties": { "blob": "a".repeat(MAX_SCRIPT_VECTOR_GEOJSON_BYTES + 10) },
+            "geometry": null
+        });
+        assert!(validate_bounded_vector_geojson(&oversized).is_none());
     }
 }

@@ -309,6 +309,50 @@ export interface GeeVerifyResult {
   verification_rule?: string;
 }
 
+export interface GeeHealingEvent {
+  action: string;
+  error_class: string;
+  detail?: Record<string, any>;
+}
+
+export interface GeeRestyleResult {
+  ok: boolean;
+  dataset: string;
+  artifact_id: string;
+  tile_url_template: string;
+  vis_min: number;
+  vis_max: number;
+  palette: string[];
+  legend_label: string;
+}
+
+export interface GeeProbePixelResult {
+  ok: boolean;
+  dataset: string;
+  artifact_id: string;
+  lon: number;
+  lat: number;
+  values: Record<string, number>;
+  unit: string;
+  qa_mask_method: string;
+  dataset_id: string;
+  scale_m: number;
+}
+
+export interface GeePalettePreset {
+  id: string;
+  label: string;
+  colors: string[];
+}
+
+export const GEE_PALETTE_PRESETS: readonly GeePalettePreset[] = [
+  { id: "rdylgn", label: "RdYlGn", colors: ["#d73027", "#fee08b", "#d9ef8b", "#1a9850"] },
+  { id: "viridis", label: "Viridis", colors: ["#440154", "#31688e", "#35b779", "#fde725"] },
+  { id: "inferno", label: "Inferno", colors: ["#000004", "#781c6d", "#ed6925", "#fcffa4"] },
+  { id: "blues", label: "Blues", colors: ["#f7fbff", "#9ecae1", "#3182bd", "#08306b"] },
+  { id: "coolwarm", label: "Coolwarm", colors: ["#3b4cc0", "#dddddd", "#b40426"] },
+];
+
 export interface GeeArtifactRecord {
   artifact_id: string;
   title: string;
@@ -335,6 +379,11 @@ export interface GeeArtifactRecord {
     [key: string]: any;
   };
   data_layer_record?: GeeDataLayerRecord | null;
+  healing_log?: GeeHealingEvent[];
+  estimated_eecu_seconds?: number | null;
+  qa_mask_method?: string | null;
+  scale_m?: number | null;
+  vector_geojson?: Record<string, any> | null;
   created_at: number;
 }
 
@@ -647,6 +696,55 @@ export function geeScriptExecute(
   );
 }
 
+export function geeRestyleLayer(params: {
+  artifactId: string;
+  sessionId?: string | null;
+  visMin?: number;
+  visMax?: number;
+  palette?: string[];
+}): Promise<GeeRestyleResult> {
+  const payload: Record<string, any> = {
+    artifact_id: params.artifactId,
+  };
+  if (typeof params.visMin === "number") payload.vis_min = params.visMin;
+  if (typeof params.visMax === "number") payload.vis_max = params.visMax;
+  if (Array.isArray(params.palette) && params.palette.length >= 2) {
+    payload.palette = params.palette;
+  }
+  return invokeGeeQuery<GeeRestyleResult>(
+    "gee_restyle_layer",
+    payload,
+    {},
+    params.sessionId ? { sessionId: params.sessionId } : undefined
+  );
+}
+
+export function geeProbePixel(params: {
+  artifactId: string;
+  sessionId?: string | null;
+  lon: number;
+  lat: number;
+}): Promise<GeeProbePixelResult> {
+  return invokeGeeQuery<GeeProbePixelResult>(
+    "gee_probe_pixel",
+    {
+      artifact_id: params.artifactId,
+      lon: params.lon,
+      lat: params.lat,
+    },
+    {},
+    params.sessionId ? { sessionId: params.sessionId } : undefined
+  );
+}
+
+export function resolveSessionIdFromWorkspaceId(
+  workspaceId: MapWorkspaceId = "manual"
+): string | null {
+  if (!workspaceId.startsWith("agent:")) return null;
+  const sid = workspaceId.slice("agent:".length).trim();
+  if (!sid || sid === "draft") return null;
+  return sid;
+}
 // ============================================================================
 // Workspace-Bucketed Cloud Layer Facade (backed exclusively by `mapLayerStore`)
 // ============================================================================
@@ -825,6 +923,7 @@ export function pushGeeArtifactToMap(
       bbox: record.bbox,
       tileUrlTemplate: record.tile_url_template,
       previewDataUrl: record.preview_data_url,
+      vectorGeoJson: record.vector_geojson ?? null,
       visMin: record.vis_min,
       visMax: record.vis_max,
       palette: Array.isArray(record.palette) ? record.palette : [],
@@ -841,7 +940,12 @@ export function pushGeeArtifactToMap(
 
 export function updateGeeMapLayer(
   id: string,
-  patch: Partial<Pick<GeeMapLayerItem, "visible" | "opacity" | "pinned" | "title">>,
+  patch: Partial<
+    Pick<
+      GeeMapLayerItem,
+      "visible" | "opacity" | "pinned" | "title" | "tileUrlTemplate" | "visMin" | "visMax" | "palette"
+    >
+  >,
   workspaceId: MapWorkspaceId = "manual"
 ): void {
   updateWorkspaceCloudLayer(id, patch, workspaceId);

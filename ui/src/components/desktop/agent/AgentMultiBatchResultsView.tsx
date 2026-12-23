@@ -8,13 +8,8 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
   CheckSquare,
   ChevronDown,
-  ChevronRight,
-  ChevronsDownUp,
-  ChevronsUpDown,
   Download,
   ExternalLink,
   FolderOpen,
@@ -33,12 +28,10 @@ import {
   canonicalAgentDatasetShortName,
   type AgentSessionBatchEntry,
 } from "@/shell/api/agentSessionWorkspace";
-import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
-import { isUnconfirmedStackLabel } from "@/shell/api/mapLinkLogic";
+import { groupScenesByMode } from "@/shell/api/resultGrouping";
 import {
   DEFAULT_SORT_STATE,
   extractSceneMagnitude,
-  nextSort,
   sortKeysFor,
   sortScenes,
   type SortState,
@@ -46,11 +39,23 @@ import {
 import {
   defaultSortForDomain,
   hasPositiveRemoteSize,
-  isSceneStackable,
   resolveEffectiveSortState,
+  resolveMixedGroupingCapabilities,
+  resolveResultListCapabilities,
   resolveResultListDomain,
 } from "@/shell/api/resultListContract";
 import { extractCloudCover } from "@/shell/api/rowProjection";
+import {
+  useSceneResultGrouping,
+  type SceneResultGroupingState,
+} from "@/hooks/useSceneResultGrouping";
+import {
+  SceneGroupedResultsList,
+  SceneGroupingDock,
+  SceneMapHiddenGroupsBanner,
+  SceneSortButtons,
+  type GroupCheckState,
+} from "../SceneResultGrouping";
 import { CatalogResultRow } from "../CatalogResultRow";
 import { inferResourceIdFromSceneId } from "./AgentMapSceneDrawer";
 import { EO_MONOCHROME_ICON_CLASS } from "./agentToolSemantics";
@@ -98,7 +103,7 @@ export function AgentMultiBatchPillBar({
     <div
       data-testid="agent-multi-batch-bar"
       role="tablist"
-      aria-label="多数据源结果切换"
+      aria-label={t("agent.multiBatch.datasetTabsAria")}
       className={cn(
         "flex shrink-0 items-center gap-1 overflow-x-auto no-scrollbar select-none",
         compact ? "py-0.5" : "px-3 py-1.5 border-b border-sp-divider bg-sp-surface",
@@ -148,8 +153,6 @@ export function AgentMultiBatchPillBar({
   );
 }
 
-type AgentSortKey = "date" | "source" | "size";
-
 export interface AgentUnifiedResultsDeckProps {
   scenes: SceneRow[];
   totalCount: number | null;
@@ -188,6 +191,11 @@ export interface AgentUnifiedResultsDeckProps {
   isFullscreenDock?: boolean;
   onToggleFullscreenDock?: () => void;
   onCollapseSplit?: () => void;
+  /** Optional controlled SSOT grouping state owned by `DesktopAgentWorkbench` so map Eye/Solo stays live. */
+  grouping?: SceneResultGroupingState;
+  /** Optional controlled sort state (`null` means use the active domain default) so sort order survives split-dock collapse/tab switches. */
+  sortState?: SortState | null;
+  onSortStateChange?: (next: SortState | null) => void;
   className?: string;
 }
 
@@ -225,6 +233,9 @@ export function AgentUnifiedResultsDeck({
   isFullscreenDock = false,
   onToggleFullscreenDock,
   onCollapseSplit,
+  grouping: controlledGrouping,
+  sortState: controlledSortState,
+  onSortStateChange,
   className,
 }: AgentUnifiedResultsDeckProps) {
   const { t, locale } = useI18n();
@@ -242,28 +253,26 @@ export function AgentUnifiedResultsDeck({
     () => (activeDomain ? defaultSortForDomain(activeDomain) : DEFAULT_SORT_STATE),
     [activeDomain]
   );
-  const [sortState, setSortState] = useState<SortState>(() => domainDefaultSort);
+  const [internalSortState, setInternalSortState] = useState<SortState>(() => domainDefaultSort);
+  const isControlledSort = onSortStateChange !== undefined;
+  const sortState = isControlledSort
+    ? (controlledSortState ?? domainDefaultSort)
+    : internalSortState;
+  const setSortState = onSortStateChange ?? setInternalSortState;
   const prevActiveDomainRef = useRef(activeDomain);
   useEffect(() => {
     if (prevActiveDomainRef.current !== activeDomain) {
       prevActiveDomainRef.current = activeDomain;
-      setSortState(domainDefaultSort);
+      if (isControlledSort) {
+        onSortStateChange(null);
+      } else {
+        setInternalSortState(domainDefaultSort);
+      }
     }
-  }, [activeDomain, domainDefaultSort]);
-  const [stackGrouped, setStackGrouped] = useState<boolean>(false);
-  const [collapsedStackKeys, setCollapsedStackKeys] = useState<Set<string>>(new Set());
+  }, [activeDomain, domainDefaultSort, isControlledSort, onSortStateChange]);
   const [expandedFailureIds, setExpandedFailureIds] = useState<Set<string>>(new Set());
   const [highlightedLocateId, setHighlightedLocateId] = useState<string | null>(null);
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);
-
-  const toggleStackCollapse = (key: string) => {
-    setCollapsedStackKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
 
   const batchResourceById = useMemo(() => {
     const map = new Map<string, string>();
@@ -296,19 +305,26 @@ export function AgentUnifiedResultsDeck({
     () => scenes.some((sc) => extractSceneMagnitude(sc) !== null),
     [scenes]
   );
-  const hasStackableScenes = useMemo(
-    () =>
-      scenes.length === 0 ||
-      scenes.some((sc) => {
-        const scBatchId = resolveBatchIdForScene?.(sc);
-        const authoritativeRid =
-          activeBatchResourceId ??
-          (scBatchId ? batchResourceById.get(scBatchId) : null) ??
-          inferResourceIdFromSceneId(sc.scene_id);
-        return isSceneStackable(sc, authoritativeRid);
-      }),
-    [scenes, activeBatchResourceId, resolveBatchIdForScene, batchResourceById]
-  );
+  const groupingCapabilities = useMemo(() => {
+    if (activeBatchResourceId) {
+      const caps = resolveResultListCapabilities({
+        resourceId: activeBatchResourceId,
+        scenes,
+      });
+      return {
+        supportsStackGrouping: caps.supportsStackGrouping,
+        supportsTrackGrouping: caps.supportsTrackGrouping,
+      };
+    }
+    return resolveMixedGroupingCapabilities(scenes, (sc) => {
+      const scBatchId = resolveBatchIdForScene?.(sc);
+      return (
+        (scBatchId ? batchResourceById.get(scBatchId) : null) ??
+        inferResourceIdFromSceneId(sc.scene_id)
+      );
+    });
+  }, [activeBatchResourceId, scenes, resolveBatchIdForScene, batchResourceById]);
+  const { supportsStackGrouping, supportsTrackGrouping } = groupingCapabilities;
   const availableSortKeys = useMemo(
     () =>
       sortKeysFor("mixed", hasOpticalCloud, {
@@ -318,7 +334,7 @@ export function AgentUnifiedResultsDeck({
         hasSizeKey: scenes.length === 0 || hasSize,
         hasMagnitudeKey: hasMagnitude,
       }),
-    [activeFilter, batches.length, hasOpticalCloud, hasSarOrbitOrFrame, hasSize, hasMagnitude, scenes.length]
+    [activeFilter, batches.length, hasOpticalCloud, hasSarOrbitOrFrame, hasSize, hasMagnitude, scenes.length, locale]
   );
   const effectiveSort = useMemo<SortState>(
     () => resolveEffectiveSortState(sortState, availableSortKeys, domainDefaultSort),
@@ -329,12 +345,6 @@ export function AgentUnifiedResultsDeck({
       setSortState(effectiveSort);
     }
   }, [sortState.key, sortState.dir, effectiveSort]);
-
-  useEffect(() => {
-    if (!hasStackableScenes && stackGrouped) {
-      setStackGrouped(false);
-    }
-  }, [hasStackableScenes, stackGrouped]);
 
   const toggleFailureExpand = (id: string) => {
     setExpandedFailureIds((prev) => {
@@ -356,10 +366,33 @@ export function AgentUnifiedResultsDeck({
     [effectiveSort.dir, effectiveSort.key, scenes]
   );
 
-  const sortedGroups = useMemo(() => {
-    if (!stackGrouped || !hasStackableScenes) return [];
-    return groupScenesByStack(sortedScenes, { sortByStackSize: true });
-  }, [sortedScenes, stackGrouped, hasStackableScenes, locale]);
+  const internalGrouping = useSceneResultGrouping({
+    scenes: controlledGrouping ? [] : sortedScenes,
+    mapBaseScenes: controlledGrouping ? [] : scenes,
+    supportsStackGrouping: controlledGrouping ? false : supportsStackGrouping,
+    supportsTrackGrouping: controlledGrouping ? false : supportsTrackGrouping,
+    visibilityResetKey: `${activeFilter}::${defaultBatchId ?? ""}`,
+    autoExpandSceneId: controlledGrouping ? null : (locateRequest?.sceneId ?? selectedSceneId ?? null),
+    autoExpandSeq: controlledGrouping ? 0 : (locateRequest?.seq ?? 0),
+  });
+  const grouping = controlledGrouping ?? internalGrouping;
+
+  const effectiveGroups = useMemo(() => {
+    if (!controlledGrouping) return internalGrouping.groups;
+    return groupScenesByMode(sortedScenes, grouping.effectiveGroupingMode, {
+      sortByStackSize: true,
+    });
+  }, [controlledGrouping, internalGrouping.groups, sortedScenes, grouping.effectiveGroupingMode, locale]);
+  const effectiveGroupKeys = useMemo(
+    () => (effectiveGroups ? effectiveGroups.map((g) => g.key) : []),
+    [effectiveGroups]
+  );
+  const canToggleAllGroups = Boolean(effectiveGroups && effectiveGroups.length > 1);
+  const allGroupsCollapsed = Boolean(
+    effectiveGroups &&
+      effectiveGroups.length > 1 &&
+      effectiveGroups.every((g) => grouping.collapsedKeys.has(g.key))
+  );
 
   useEffect(() => {
     if (!locateRequest?.sceneId) return;
@@ -368,15 +401,6 @@ export function AgentUnifiedResultsDeck({
     if (!inCurrent && activeFilter !== "all") {
       onSelectFilter("all");
       return;
-    }
-    if (inCurrent && stackGrouped) {
-      const targetGroupKey = sceneStackGroupKey(inCurrent);
-      setCollapsedStackKeys((prev) => {
-        if (!prev.has(targetGroupKey)) return prev;
-        const next = new Set(prev);
-        next.delete(targetGroupKey);
-        return next;
-      });
     }
     setHighlightedLocateId(targetId);
     const clearHighlight = window.setTimeout(() => {
@@ -403,7 +427,7 @@ export function AgentUnifiedResultsDeck({
       window.clearTimeout(clearHighlight);
       window.clearTimeout(scrollTimer);
     };
-  }, [locateRequest?.seq, locateRequest?.sceneId, scenes, activeFilter, onSelectFilter, stackGrouped]);
+  }, [locateRequest?.seq, locateRequest?.sceneId, scenes, activeFilter, onSelectFilter]);
 
   const activeOrRecentTasks = useMemo(
     () =>
@@ -414,6 +438,17 @@ export function AgentUnifiedResultsDeck({
         .slice(0, 2),
     [sessionTasks]
   );
+
+  const getGroupCheckState = (sceneIds: string[]): GroupCheckState => {
+    if (sceneIds.length === 0) return "none";
+    let checkedCount = 0;
+    for (const id of sceneIds) {
+      if (checkedSceneIds.has(id)) checkedCount += 1;
+    }
+    if (checkedCount === 0) return "none";
+    if (checkedCount >= sceneIds.length) return "all";
+    return "some";
+  };
 
   return (
     <div
@@ -433,9 +468,9 @@ export function AgentUnifiedResultsDeck({
         onSelectFilter={onSelectFilter}
       />
 
-      {/* 2. 全选 + 排序（日期 / 数据源 / 大小）+ 批量下载 + 在地图工作台打开 */}
+      {/* 2. Row 1: 全选 + 计数 + 统一排序 + 右侧动作栏（批量下载 / 同步检索台 / 全屏 / 收起） */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-sp-divider text-xs text-sp-text-secondary bg-sp-surface-muted shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={onToggleCheckAll}
@@ -456,75 +491,12 @@ export function AgentUnifiedResultsDeck({
               : ""}
           </span>
 
-          {/* 同幅归组开关 + 统一排序胶囊 */}
-          {hasStackableScenes && (
-            <button
-              type="button"
-              data-testid="btn-agent-dock-stack-toggle"
-              aria-pressed={stackGrouped}
-              onClick={() => setStackGrouped((prev) => !prev)}
-              title={t("mapWorkbench.results.groupByFrameTitle")}
-              className={cn(
-                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs transition-colors cursor-pointer select-none border",
-                stackGrouped
-                  ? "bg-sp-text text-sp-surface border-sp-text font-medium"
-                  : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
-              )}
-            >
-              <Layers className="h-3 w-3 shrink-0" />
-              <span>{t("mapWorkbench.results.groupByFrame")}</span>
-            </button>
-          )}
-          {stackGrouped && hasStackableScenes && sortedGroups.length > 1 && (() => {
-            const allCollapsed = sortedGroups.every((g) => collapsedStackKeys.has(g.key));
-            const title = allCollapsed ? "全部展开" : "全部收起";
-            return (
-              <button
-                type="button"
-                data-testid="agent-toggle-all-stack-groups-btn"
-                onClick={() =>
-                  setCollapsedStackKeys(
-                    allCollapsed ? new Set() : new Set(sortedGroups.map((g) => g.key))
-                  )
-                }
-                title={title}
-                aria-label={title}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
-              >
-                {allCollapsed ? (
-                  <ChevronsUpDown className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <ChevronsDownUp className="h-3.5 w-3.5 shrink-0" />
-                )}
-              </button>
-            );
-          })()}
-
-          <div className="hidden sm:inline-flex items-center gap-0.5 pl-1 border-l border-sp-line">
-            {availableSortKeys.map((item) => {
-              const active = effectiveSort.key === item.key;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => setSortState(nextSort(effectiveSort, item.key))}
-                  className={cn(
-                    "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-xs transition-colors cursor-pointer select-none whitespace-nowrap",
-                    active
-                      ? "bg-sp-hover font-medium text-sp-text"
-                      : "text-sp-text-muted hover:text-sp-text"
-                  )}
-                >
-                  <span>{item.label}</span>
-                  {active &&
-                    (effectiveSort.dir === "asc" ? (
-                      <ArrowUp className="h-3 w-3" />
-                    ) : (
-                      <ArrowDown className="h-3 w-3" />
-                    ))}
-                </button>
-              );
-            })}
+          <div className="inline-flex items-center gap-0.5 pl-1 border-l border-sp-line">
+            <SceneSortButtons
+              availableSortKeys={availableSortKeys}
+              effectiveSort={effectiveSort}
+              onChangeSort={setSortState}
+            />
           </div>
         </div>
 
@@ -547,8 +519,8 @@ export function AgentUnifiedResultsDeck({
               type="button"
               data-testid="btn-open-in-map-workbench"
               onClick={onOpenInMapWorkbench}
-              title="同步至手动检索台"
-              aria-label="同步至手动检索台"
+              title={t("agent.multiBatch.syncToManualWorkbench")}
+              aria-label={t("agent.multiBatch.syncToManualWorkbench")}
               className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >
               <ExternalLink className={cn("h-3.5 w-3.5 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
@@ -560,8 +532,16 @@ export function AgentUnifiedResultsDeck({
               type="button"
               data-testid="btn-toggle-dock-fullscreen"
               onClick={onToggleFullscreenDock}
-              title={isFullscreenDock ? "还原分屏高度" : "全屏展开数据坞"}
-              aria-label={isFullscreenDock ? "还原分屏高度" : "全屏展开数据坞"}
+              title={
+                isFullscreenDock
+                  ? t("agent.multiBatch.restoreDockSplit")
+                  : t("agent.multiBatch.expandDockFullscreen")
+              }
+              aria-label={
+                isFullscreenDock
+                  ? t("agent.multiBatch.restoreDockSplit")
+                  : t("agent.multiBatch.expandDockFullscreen")
+              }
               className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >
               {isFullscreenDock ? (
@@ -587,6 +567,32 @@ export function AgentUnifiedResultsDeck({
         </div>
       </div>
 
+      {/* 2b. Row 2: 共享固定三态分组坞（平铺 / 同幅 / 同轨 + 批量折叠按钮，零位移） */}
+      {grouping.supportsStackGrouping && (
+        <div
+          data-testid="result-quick-filter-bar"
+          role="group"
+          aria-label={t("mapWorkbench.results.groupingModeAria")}
+          className="shrink-0 flex flex-wrap items-center gap-1 px-3 py-1.5 bg-sp-surface-muted border-b border-sp-line text-xs select-none"
+        >
+          <SceneGroupingDock
+            effectiveGroupingMode={grouping.effectiveGroupingMode}
+            supportsTrackGrouping={grouping.supportsTrackGrouping}
+            onChangeMode={grouping.setGroupingMode}
+            canToggleAll={canToggleAllGroups}
+            allCollapsed={allGroupsCollapsed}
+            onToggleAll={() => grouping.handleToggleAllGroups(effectiveGroupKeys)}
+          />
+        </div>
+      )}
+
+      {/* 2c. 组级地图范围隐藏/Solo 提醒横幅 */}
+      <SceneMapHiddenGroupsBanner
+        hiddenCount={grouping.hiddenMapGroupCount}
+        isSolo={Boolean(grouping.soloGroup)}
+        onRestoreAll={grouping.handleRestoreAllMapGroups}
+      />
+
       {/* 3. 本会话关联下载任务内联状态条（消除切去「任务与成果」才能看进度的割裂感） */}
       {activeOrRecentTasks.length > 0 && (
         <div
@@ -605,15 +611,16 @@ export function AgentUnifiedResultsDeck({
                 </span>
                 <span className="text-sp-text-muted tabular-nums">
                   {tk.status === "completed"
-                    ? "已完成"
+                    ? t("mapWorkbench.row.completed")
                     : tk.status === "paused"
-                      ? "已暂停"
-                      : "下载中"}
+                      ? t("mapWorkbench.row.paused")
+                      : t("agent.multiBatch.taskStatusDownloading")}
                 </span>
                 {onTaskAction && tk.status === "running" && (
                   <button
                     type="button"
-                    title="暂停"
+                    title={t("mapWorkbench.row.pause")}
+                    aria-label={t("mapWorkbench.row.pause")}
                     onClick={() => void onTaskAction(tk.task_id, tk.revision, "pause")}
                     className="text-sp-text-secondary hover:text-sp-text cursor-pointer"
                   >
@@ -623,7 +630,8 @@ export function AgentUnifiedResultsDeck({
                 {onTaskAction && tk.status === "paused" && (
                   <button
                     type="button"
-                    title="继续"
+                    title={t("mapWorkbench.row.resume")}
+                    aria-label={t("mapWorkbench.row.resume")}
                     onClick={() => void onTaskAction(tk.task_id, tk.revision, "resume")}
                     className="text-sp-text-secondary hover:text-sp-text cursor-pointer"
                   >
@@ -633,7 +641,8 @@ export function AgentUnifiedResultsDeck({
                 {onOpenDownloadCenter && (
                   <button
                     type="button"
-                    title="查看任务详情"
+                    title={t("agent.multiBatch.viewTaskDetail")}
+                    aria-label={t("agent.multiBatch.viewTaskDetail")}
                     onClick={() => onOpenDownloadCenter(tk.task_id)}
                     className="text-sp-text-secondary hover:text-sp-text cursor-pointer"
                   >
@@ -646,14 +655,39 @@ export function AgentUnifiedResultsDeck({
         </div>
       )}
 
-      {/* 4. 逐景科学结果列表（支持平铺与可折叠同幅归组、整组全选、快视图预览、i 信息卡与行内下载状态） */}
+      {/* 4. 逐景科学结果列表（共享 SSOT 平铺 / 同幅 / 同轨 + Eye / Solo 地图显隐联动） */}
       <div
         ref={resultsScrollRef}
         data-testid="agent-results-scroll-container"
-        className="flex-1 min-h-0 overflow-y-auto p-2 flex flex-col gap-1.5"
+        className="flex-1 min-h-0 overflow-y-auto flex flex-col"
       >
-        {(() => {
-          const renderSceneRow = (scene: SceneRow) => {
+        <SceneGroupedResultsList
+          scenes={sortedScenes}
+          groups={effectiveGroups}
+          groupingMode={grouping.effectiveGroupingMode}
+          collapsedKeys={grouping.collapsedKeys}
+          groupMapVisibility={grouping.groupMapVisibility}
+          rowStates={rowStates}
+          getGroupCheckState={getGroupCheckState}
+          onToggleCollapse={grouping.toggleGroupCollapse}
+          onToggleGroupCheck={
+            onToggleCheckScene
+              ? (selectableGroupIds, checkState) => {
+                  const allChecked = checkState === "all";
+                  for (const id of selectableGroupIds) {
+                    const checked = checkedSceneIds.has(id);
+                    if (allChecked ? checked : !checked) {
+                      onToggleCheckScene(id);
+                    }
+                  }
+                }
+              : undefined
+          }
+          onToggleMapVisibility={(key) =>
+            grouping.handleToggleGroupMapVisibility(key, effectiveGroupKeys)
+          }
+          onToggleMapSolo={grouping.handleToggleGroupMapSolo}
+          renderRow={(scene) => {
             const rState = rowStates?.get(scene.scene_id);
             const linkedTask = rState?.task_id ? tasksById?.get(rState.task_id) : undefined;
             const sceneBatchId = resolveBatchIdForScene?.(scene) ?? defaultBatchId ?? undefined;
@@ -679,73 +713,8 @@ export function AgentUnifiedResultsDeck({
                 onTogglePinPreview={onTogglePinPreview ?? onPreviewScene}
               />
             );
-          };
-
-          if (!stackGrouped || !hasStackableScenes) {
-            return sortedScenes.map(renderSceneRow);
-          }
-
-          return sortedGroups.map((group) => {
-            const groupCollapsed = collapsedStackKeys.has(group.key);
-            const groupIds = group.items.map((sc) => sc.scene_id);
-            const allGroupChecked =
-              groupIds.length > 0 && groupIds.every((id) => checkedSceneIds.has(id));
-            return (
-              <div
-                key={group.key}
-                data-testid="agent-dock-stack-group"
-                className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface/60 overflow-hidden"
-              >
-                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs text-sp-text bg-sp-surface-muted border-b border-sp-line/60">
-                  <button
-                    type="button"
-                    onClick={() => toggleStackCollapse(group.key)}
-                    aria-expanded={!groupCollapsed}
-                    className="flex items-center gap-1.5 min-w-0 flex-1 text-left font-medium cursor-pointer select-none hover:opacity-85"
-                  >
-                    {groupCollapsed ? (
-                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-                    )}
-                    <span className="truncate">{group.label}</span>
-                    <span className="shrink-0 rounded-full bg-sp-hover px-2 py-0.5 text-xs font-medium text-sp-text-secondary tabular-nums">
-                      {group.confirmed
-                        ? t("mapWorkbench.results.frameGroupCount", { count: group.items.length })
-                        : isUnconfirmedStackLabel(group.label)
-                          ? ""
-                          : t("mapWorkbench.results.unconfirmedStack")}
-                    </span>
-                  </button>
-                  {onToggleCheckScene && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        for (const id of groupIds) {
-                          const checked = checkedSceneIds.has(id);
-                          if (allGroupChecked ? checked : !checked) {
-                            onToggleCheckScene(id);
-                          }
-                        }
-                      }}
-                      className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
-                    >
-                      {allGroupChecked
-                        ? t("mapWorkbench.results.unselectGroup")
-                        : t("mapWorkbench.results.selectGroup")}
-                    </button>
-                  )}
-                </div>
-                {!groupCollapsed && (
-                  <div className="p-1.5 flex flex-col gap-1">
-                    {group.items.map(renderSceneRow)}
-                  </div>
-                )}
-              </div>
-            );
-          });
-        })()}
+          }}
+        />
       </div>
     </div>
   );
