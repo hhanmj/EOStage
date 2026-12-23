@@ -25,8 +25,8 @@ use crate::catalog::{
 use super::alos2::map_alos2_umm_granule;
 use super::client::AsfHttpClient;
 use super::nisar::{
-    build_nisar_rslc_query, build_nisar_rslc_query_for_active, build_nisar_rslc_validated_query,
-    map_nisar_rslc_umm_granule, map_nisar_rslc_umm_granule_any_tier,
+    build_nisar_rslc_query, build_nisar_rslc_query_for_active,
+    build_nisar_rslc_query_for_collection, map_nisar_rslc_umm_granule,
     map_nisar_rslc_umm_granule_for_active,
 };
 use super::nisar_catalog::ActiveNisarOverlayRouteSpec;
@@ -477,66 +477,63 @@ impl AsfCatalogClient {
     ) -> ProviderResult<CatalogSearchResponse> {
         let query = &insar_core::clamp_catalogue_search_query(query);
         self.resolve_route(query).map_err(route_policy_error)?;
-        let validated_plan = build_nisar_rslc_validated_query(query, profile)?;
-        let provisional_plan = build_nisar_rslc_query(query, profile)?;
-        let mapper = |item: &Value| {
-            let envelope = CmrGranuleEnvelope::try_from(item)?;
-            match map_nisar_rslc_umm_granule_any_tier(&envelope, profile) {
-                Ok(product) => Ok(CatalogMapperOutcome::Product(product)),
-                Err(error) if error.code == "ASF_PRODUCT_SCOPE_MISMATCH" => {
-                    Ok(CatalogMapperOutcome::ItemError(error))
-                }
-                Err(error) => Err(error),
-            }
-        };
-        let validated_resp = self.search_complete(
-            collection_descriptor(profile),
-            &validated_plan,
-            mapper,
-            |product| {
-                nisar_product_matches_complete_batch_filters(
-                    product,
-                    &validated_plan.complete_batch_local_filters,
-                ) && (!validated_plan.requires_exact_spatial_post_filter
-                    || validated_plan
-                        .canonical_geometry
-                        .as_ref()
-                        .is_some_and(|aoi| {
+        let (validated_specs, provisional_specs) =
+            super::nisar_catalog::active_nisar_rslc_tier_specs_for_combined();
+        let active_specs: Vec<ActiveNisarOverlayRouteSpec> = validated_specs
+            .into_iter()
+            .chain(provisional_specs)
+            .collect();
+        if active_specs.is_empty() {
+            return Err(ContractError::new(
+                "CATALOGUE_ROUTE_UNAVAILABLE",
+                "当前目录集合已停用",
+                Map::from_iter([(
+                    "reason".to_owned(),
+                    Value::String("all_compiled_nisar_rslc_deprecated".to_owned()),
+                )]),
+            )
+            .expect("bounded route unavailable error"));
+        }
+        let mut responses = Vec::with_capacity(active_specs.len());
+        for spec in &active_specs {
+            let plan =
+                build_nisar_rslc_query_for_collection(query, profile, &spec.native_collection_id)?;
+            let resp = self.search_complete(
+                collection_descriptor(profile),
+                &plan,
+                |item| {
+                    let envelope = CmrGranuleEnvelope::try_from(item)?;
+                    match map_nisar_rslc_umm_granule_for_active(&envelope, spec) {
+                        Ok(product) => Ok(CatalogMapperOutcome::Product(product)),
+                        Err(error) if error.code == "ASF_PRODUCT_SCOPE_MISMATCH" => {
+                            Ok(CatalogMapperOutcome::ItemError(error))
+                        }
+                        Err(error) => Err(error),
+                    }
+                },
+                |product| {
+                    nisar_product_matches_complete_batch_filters(
+                        product,
+                        &plan.complete_batch_local_filters,
+                    ) && (!plan.requires_exact_spatial_post_filter
+                        || plan.canonical_geometry.as_ref().is_some_and(|aoi| {
                             product.footprint_geojson.as_ref().is_some_and(|footprint| {
                                 footprint_intersects_exact_catalogue_aoi(footprint, aoi)
                             })
                         }))
-            },
-            IntraPartDuplicatePolicy::Reject,
-            cancelled,
-            progress,
-        )?;
-        // Always query Provisional as well because CMR sorts ascending by start_date:
-        // Validated reaching result_limit can omit older Provisional-only acquisitions
-        // and would otherwise freeze a Validated-only response into sar_cache.
-        let provisional_resp = self.search_complete(
-            collection_descriptor(profile),
-            &provisional_plan,
-            mapper,
-            |product| {
-                nisar_product_matches_complete_batch_filters(
-                    product,
-                    &provisional_plan.complete_batch_local_filters,
-                ) && (!provisional_plan.requires_exact_spatial_post_filter
-                    || provisional_plan
-                        .canonical_geometry
-                        .as_ref()
-                        .is_some_and(|aoi| {
-                            product.footprint_geojson.as_ref().is_some_and(|footprint| {
-                                footprint_intersects_exact_catalogue_aoi(footprint, aoi)
-                            })
-                        }))
-            },
-            IntraPartDuplicatePolicy::Reject,
-            cancelled,
-            progress,
-        )?;
-        merge_nisar_validated_and_provisional_responses(query, validated_resp, provisional_resp)
+                },
+                IntraPartDuplicatePolicy::Reject,
+                cancelled,
+                progress,
+            )?;
+            responses.push(resp);
+        }
+        let mut iter = responses.into_iter();
+        let mut acc = iter.next().expect("active_specs is non-empty");
+        for next in iter {
+            acc = merge_nisar_validated_and_provisional_responses(query, acc, next)?;
+        }
+        Ok(acc)
     }
 
     #[cfg(feature = "nisar-subset-live-acceptance")]

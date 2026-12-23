@@ -377,6 +377,29 @@ fn derived_nisar_rslc_logical_dataset(entry: &NisarProductCatalogRecord) -> Stri
     }
 }
 
+/// Return the live (non-deprecated) NISAR L-band RSLC Validated and Provisional
+/// route specs in active catalog order so the combined Manual Workbench route
+/// honors control-plane deprecations and collection replacements.
+pub fn active_nisar_rslc_tier_specs_for_combined() -> (
+    Vec<ActiveNisarOverlayRouteSpec>,
+    Vec<ActiveNisarOverlayRouteSpec>,
+) {
+    let active = nisar_product_catalog_active();
+    let mut validated = Vec::new();
+    let mut provisional = Vec::new();
+    for entry in active.iter() {
+        let Some(spec) = build_active_nisar_rslc_spec(entry) else {
+            continue;
+        };
+        match entry.tier {
+            NisarReleaseTier::Validated => validated.push(spec),
+            NisarReleaseTier::Provisional => provisional.push(spec),
+            NisarReleaseTier::AgencyStandard => {}
+        }
+    }
+    (validated, provisional)
+}
+
 /// Look up an active NISAR L-band RSLC catalog record by `logical_dataset`,
 /// returning `true` when `logical_dataset` is registered in the live active catalog.
 pub fn is_active_nisar_rslc_logical_dataset(logical_dataset: &str) -> bool {

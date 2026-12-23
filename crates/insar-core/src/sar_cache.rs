@@ -182,12 +182,43 @@ fn has_aoi(query: &SarSearchQuery) -> bool {
 }
 
 pub fn catalog_search_cache_key(query: &CatalogSearchQuery) -> ProviderResult<String> {
-    catalog_search_cache_key_with_route(query, catalog_route_generation(query))
+    catalog_search_cache_key_with_route_and_overlay(
+        query,
+        catalog_route_generation(query),
+        active_control_plane_overlay_revision(),
+    )
 }
 
+/// Compute the typed-catalogue cache key against an explicit control-plane
+/// overlay revision so an in-flight search spanning a hot update keeps one
+/// consistent cache identity across lookup and sealing.
+pub fn catalog_search_cache_key_with_overlay_revision(
+    query: &CatalogSearchQuery,
+    overlay_revision: u64,
+) -> ProviderResult<String> {
+    catalog_search_cache_key_with_route_and_overlay(
+        query,
+        catalog_route_generation(query),
+        overlay_revision,
+    )
+}
+
+#[cfg(test)]
 fn catalog_search_cache_key_with_route(
     query: &CatalogSearchQuery,
     route: u64,
+) -> ProviderResult<String> {
+    catalog_search_cache_key_with_route_and_overlay(
+        query,
+        route,
+        active_control_plane_overlay_revision(),
+    )
+}
+
+fn catalog_search_cache_key_with_route_and_overlay(
+    query: &CatalogSearchQuery,
+    route: u64,
+    overlay_revision: u64,
 ) -> ProviderResult<String> {
     query.validate().map_err(|reason| {
         cache_error(
@@ -226,10 +257,7 @@ fn catalog_search_cache_key_with_route(
             .to_owned(),
         result_limit: query.result_limit,
         filters: Value::Object(query.filters.clone()),
-        overlay_revision: {
-            let rev = active_control_plane_overlay_revision();
-            (rev > 0).then_some(rev)
-        },
+        overlay_revision: (overlay_revision > 0).then_some(overlay_revision),
     };
     let raw = serde_json::to_vec(&identity).expect("catalogue cache identity always serializes");
     Ok(format!("{:x}", Sha256::digest(raw)))
@@ -464,10 +492,30 @@ pub fn is_complete_catalog_superset(
     candidates_len: usize,
     complete_flag: bool,
 ) -> bool {
+    is_complete_catalog_superset_with_overlay_revision(
+        cached_query,
+        cached_key,
+        stats,
+        candidates_len,
+        complete_flag,
+        active_control_plane_overlay_revision(),
+    )
+}
+
+pub fn is_complete_catalog_superset_with_overlay_revision(
+    cached_query: &CatalogSearchQuery,
+    cached_key: &str,
+    stats: Option<&FrozenSearchStats>,
+    candidates_len: usize,
+    complete_flag: bool,
+    overlay_revision: u64,
+) -> bool {
     if !complete_flag || cached_query.cursor.is_some() || cached_query.validate().is_err() {
         return false;
     }
-    let Ok(expected_key) = catalog_search_cache_key(cached_query) else {
+    let Ok(expected_key) =
+        catalog_search_cache_key_with_overlay_revision(cached_query, overlay_revision)
+    else {
         return false;
     };
     if expected_key != cached_key {

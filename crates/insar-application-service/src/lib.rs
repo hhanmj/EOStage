@@ -194,9 +194,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 pub use insar_core::{
-    catalog_search_cache_key, provider_product_key, sar_search_cache_key, stable_asset_key,
-    validate_debug_context, validated_authoritative_polygonal_geojson, wrapped_aoi_envelope,
-    AppendTaskFromSourceBatchRequest, AppendTaskFromWorkbenchRequest,
+    active_control_plane_overlay_revision, catalog_search_cache_key,
+    catalog_search_cache_key_with_overlay_revision, provider_product_key, sar_search_cache_key,
+    stable_asset_key, validate_debug_context, validated_authoritative_polygonal_geojson,
+    wrapped_aoi_envelope, AppendTaskFromSourceBatchRequest, AppendTaskFromWorkbenchRequest,
     ApplicationBindRegionAoiRequest, ApplicationClearRegionAoiRequest, ApplicationSearchProgress,
     ApplicationSearchProgressStage, AsfSearchStats, AssetAccessDescriptor, AssetAccessScheme,
     AssetExecutionAuthority, AssetExecutionPolicy, AssetResolverParameters, AssetRole, BBox,
@@ -12139,8 +12140,10 @@ impl ApplicationService {
             )
             .with_elapsed(started),
         );
+        let overlay_revision = active_control_plane_overlay_revision();
         let mut cache_key =
-            catalog_search_cache_key(&request.search).map_err(ApplicationServiceError::Provider)?;
+            catalog_search_cache_key_with_overlay_revision(&request.search, overlay_revision)
+                .map_err(ApplicationServiceError::Provider)?;
         let cache_now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| ApplicationServiceError::InvalidRequest {
@@ -12175,7 +12178,12 @@ impl ApplicationService {
                     .lock()
                     .map_err(|_| ApplicationServiceError::StatePoisoned)?;
                 store
-                    .load_catalog_cache_hit(&request.search, cache_now, max_cache_age_seconds)
+                    .load_catalog_cache_hit_with_overlay_revision(
+                        &request.search,
+                        cache_now,
+                        max_cache_age_seconds,
+                        overlay_revision,
+                    )
                     .map_err(ApplicationServiceError::from)
             })?
         };
@@ -12627,8 +12635,9 @@ impl ApplicationService {
         self.ensure_running()?;
         if operation_query != request.search {
             request.search = operation_query.clone();
-            cache_key = catalog_search_cache_key(&request.search)
-                .map_err(ApplicationServiceError::Provider)?;
+            cache_key =
+                catalog_search_cache_key_with_overlay_revision(&request.search, overlay_revision)
+                    .map_err(ApplicationServiceError::Provider)?;
         }
 
         // Both outcome kinds deliver their products through the sink in
@@ -12744,13 +12753,14 @@ impl ApplicationService {
             }
             self.mutate_business_store(|store| {
                 store
-                    .seal_catalog_search_batch_staging_with_cache_streaming(
+                    .seal_catalog_search_batch_staging_with_cache_streaming_with_overlay_revision(
                         &request.request_id,
                         Some(search_stats),
                         activate_workbench,
                         &request.search,
                         &cache_key,
                         cache_now,
+                        overlay_revision,
                     )
                     .map_err(ApplicationServiceError::from)
             })
@@ -19839,35 +19849,20 @@ fn map_nisar_rslc_catalogue_product(
             &query.native_collection_id,
         )
     };
-    let (
-        expected_logical_dataset,
-        expected_native_collection_id,
-        expected_short_name,
-        expected_collection_version,
-        expected_profile_id,
-        expected_quality_status,
-        expected_resolver_policy_id,
-    ) = if let Some(ref spec) = active_spec {
-        (
-            spec.logical_dataset.as_str(),
-            spec.native_collection_id.as_str(),
-            spec.short_name.as_str(),
-            spec.collection_version.as_str(),
-            spec.profile_id.as_str(),
-            spec.quality_status.as_str(),
-            spec.resolver_policy_id.as_str(),
-        )
-    } else {
-        (
-            NISAR_LOGICAL_DATASET,
-            NISAR_NATIVE_COLLECTION_ID,
-            NISAR_COLLECTION_SHORT_NAME,
-            NISAR_COLLECTION_VERSION,
-            NISAR_PROFILE_ID,
-            NISAR_QUALITY_STATUS,
-            NISAR_RESOLVER_POLICY_ID,
-        )
-    };
+    let (expected_logical_dataset, expected_native_collection_id, expected_resolver_policy_id) =
+        if let Some(ref spec) = active_spec {
+            (
+                spec.logical_dataset.as_str(),
+                spec.native_collection_id.as_str(),
+                spec.resolver_policy_id.as_str(),
+            )
+        } else {
+            (
+                NISAR_LOGICAL_DATASET,
+                NISAR_NATIVE_COLLECTION_ID,
+                NISAR_RESOLVER_POLICY_ID,
+            )
+        };
     if query.validate().is_err()
         || query.logical_dataset != expected_logical_dataset
         || query.provider_id != NISAR_PROVIDER_ID
@@ -19923,6 +19918,22 @@ fn map_nisar_rslc_catalogue_product(
             "properties",
         ));
     }
+    let combined_overlay_spec = if active_spec.is_none() {
+        let prop_cid = properties
+            .get("collection_concept_id")
+            .and_then(Value::as_str);
+        let prop_short = properties
+            .get("collection_short_name")
+            .and_then(Value::as_str);
+        prop_cid.zip(prop_short).and_then(|(cid, short)| {
+            insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_short_name(
+                cid, short,
+            )
+        })
+    } else {
+        None
+    };
+    let effective_spec = active_spec.as_ref().or(combined_overlay_spec.as_ref());
     let (
         expected_logical_dataset,
         expected_native_collection_id,
@@ -19931,8 +19942,9 @@ fn map_nisar_rslc_catalogue_product(
         expected_profile_id,
         expected_quality_status,
         disallowed_crid,
-    ) = if active_spec.is_some() {
-        if properties.get("quality_status").and_then(Value::as_str) != Some(expected_quality_status)
+    ) = if let Some(spec) = effective_spec {
+        if properties.get("quality_status").and_then(Value::as_str)
+            != Some(spec.quality_status.as_str())
         {
             return Err(catalogue_provider_error(
                 "NISAR_QUALITY_STATUS_MISMATCH",
@@ -19940,20 +19952,20 @@ fn map_nisar_rslc_catalogue_product(
                 "quality_status",
             ));
         }
-        let disallowed_crid = if expected_native_collection_id == NISAR_NATIVE_COLLECTION_ID {
+        let disallowed_crid = if spec.native_collection_id == NISAR_NATIVE_COLLECTION_ID {
             Some(NISAR_P05036_CRID)
-        } else if expected_native_collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID {
+        } else if spec.native_collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID {
             Some(NISAR_P05023_CRID)
         } else {
             None
         };
         (
-            expected_logical_dataset,
-            expected_native_collection_id,
-            expected_short_name,
-            expected_collection_version,
-            expected_profile_id,
-            expected_quality_status,
+            spec.logical_dataset.as_str(),
+            spec.native_collection_id.as_str(),
+            spec.short_name.as_str(),
+            spec.collection_version.as_str(),
+            spec.profile_id.as_str(),
+            spec.quality_status.as_str(),
             disallowed_crid,
         )
     } else {
@@ -19999,23 +20011,45 @@ fn map_nisar_rslc_catalogue_product(
                 "product_specification_profile_registry_version",
             )
         })?;
-    let product_specification_profile = NisarRslcProductSpecificationProfileRegistry
-        .resolve_v2_release(
-            crid,
-            Some(product_specification_version),
-            product_specification_profile_registry_version,
-        )
-        .filter(|profile| {
-            disallowed_crid != Some(profile.crid.as_str())
-                && profile.resolver_policy_id == expected_resolver_policy_id
-        })
-        .ok_or_else(|| {
-            catalogue_provider_error(
-                "ASF_PRODUCT_SCOPE_MISMATCH",
-                "NISAR CRID 与产品规范版本不匹配",
-                "product_specification_profile",
+    let has_overlay_crid_pin = effective_spec
+        .is_some_and(|spec| spec.crid.is_some() || spec.product_specification_version.is_some());
+    let product_specification_profile = if has_overlay_crid_pin {
+        let spec = effective_spec.expect("effective_spec is Some when pinned");
+        NisarRslcProductSpecificationProfileRegistry
+            .resolve_v2_release(
+                crid,
+                Some(product_specification_version),
+                product_specification_profile_registry_version,
             )
-        })?;
+            .filter(|profile| {
+                spec.crid
+                    .as_deref()
+                    .is_none_or(|expected| profile.crid == expected)
+                    && spec
+                        .product_specification_version
+                        .as_deref()
+                        .is_none_or(|expected| profile.product_specification_version == expected)
+                    && disallowed_crid != Some(profile.crid.as_str())
+                    && profile.resolver_policy_id == expected_resolver_policy_id
+            })
+    } else {
+        NisarRslcProductSpecificationProfileRegistry
+            .for_crid(crid)
+            .filter(|known| {
+                disallowed_crid != Some(known.crid)
+                    && known.product_specification_version == product_specification_version
+                    && known.registry_version == product_specification_profile_registry_version
+                    && known.resolver_policy_id == expected_resolver_policy_id
+            })
+            .map(insar_provider::catalog::NisarRslcResolvedSpecificationProfile::from)
+    }
+    .ok_or_else(|| {
+        catalogue_provider_error(
+            "ASF_PRODUCT_SCOPE_MISMATCH",
+            "NISAR CRID 与产品规范版本不匹配",
+            "product_specification_profile",
+        )
+    })?;
     let frequency_a = properties
         .get("frequency_a_polarization")
         .and_then(Value::as_str);

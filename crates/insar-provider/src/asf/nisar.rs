@@ -188,13 +188,34 @@ pub fn map_nisar_rslc_umm_granule_for_active(
     }
     let spec_version = optional_scope_text(&envelope.granule, "product_specification_version")?
         .or_else(|| spec.product_specification_version.clone());
-    let product_specification_profile = NisarRslcProductSpecificationProfileRegistry
-        .resolve_v2_release(
-            &crid,
-            spec_version.as_deref(),
-            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
-        )
-        .ok_or_else(|| scope_error("crid"))?;
+    let has_overlay_crid_pin = spec.crid.is_some() || spec.product_specification_version.is_some();
+    let product_specification_profile = if has_overlay_crid_pin {
+        NisarRslcProductSpecificationProfileRegistry
+            .resolve_v2_release(
+                &crid,
+                spec_version.as_deref(),
+                NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+            )
+            .filter(|profile| {
+                spec.crid
+                    .as_deref()
+                    .is_none_or(|expected| profile.crid == expected)
+                    && spec
+                        .product_specification_version
+                        .as_deref()
+                        .is_none_or(|expected| profile.product_specification_version == expected)
+            })
+    } else {
+        NisarRslcProductSpecificationProfileRegistry
+            .for_crid(&crid)
+            .filter(|known| {
+                spec_version
+                    .as_deref()
+                    .is_none_or(|version| version == known.product_specification_version)
+            })
+            .map(crate::catalog::NisarRslcResolvedSpecificationProfile::from)
+    }
+    .ok_or_else(|| scope_error("crid"))?;
 
     let frame_coverage = required_scope_text(&envelope.granule, "frame_coverage")?;
     if !NISAR_FRAME_COVERAGES.contains(&frame_coverage.as_str()) {
@@ -421,7 +442,7 @@ pub fn build_nisar_rslc_validated_query(
     build_nisar_rslc_query_for_collection(query, profile, NISAR_VALIDATED_NATIVE_COLLECTION_ID)
 }
 
-fn build_nisar_rslc_query_for_collection(
+pub fn build_nisar_rslc_query_for_collection(
     query: &CatalogSearchQuery,
     profile: &CollectionProfile,
     collection_concept_id: &str,
