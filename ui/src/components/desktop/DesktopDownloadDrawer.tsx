@@ -188,6 +188,8 @@ export interface DesktopDownloadDrawerProps {
   variant?: "drawer" | "page";
   /** 打开时直接进入该任务详情；nonce 变化即为一次新请求 */
   focusTaskRequest?: { taskId: string; nonce: number } | null;
+  /** 消费掉 focusTaskRequest 后通知宿主清理，避免下次常规打开抽屉被旧通知劫持 */
+  onConsumeFocusTask?: (nonce: number) => void;
   onHistoricalMutationApplied?: () => void | Promise<void>;
   newTaskPolicy?: { concurrency: number; layout: DownloadLayout } | null;
   defaultOutputRoot?: string | null;
@@ -226,6 +228,8 @@ function isDeterministicTypedError(err: unknown): boolean {
   return true;
 }
 
+const EMPTY_COMPANIONS: ApplicationTask[] = [];
+
 export function DesktopDownloadDrawer({
   open,
   onClose = () => {},
@@ -235,6 +239,7 @@ export function DesktopDownloadDrawer({
   harnessData,
   variant = "drawer",
   focusTaskRequest = null,
+  onConsumeFocusTask,
   onHistoricalMutationApplied,
   newTaskPolicy = null,
   defaultOutputRoot = null,
@@ -324,7 +329,16 @@ export function DesktopDownloadDrawer({
     }
   }, [open, reloadTasks, resetFallbackState]);
 
+  const panelElementRef = useRef<HTMLDivElement | null>(null);
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  // Capture trigger focus synchronously before commit/autoFocus when mounted already open (e.g. first lazy open).
+  const initialFocusCapturedRef = useRef(false);
+  if (!initialFocusCapturedRef.current) {
+    initialFocusCapturedRef.current = true;
+    if (open && !isPage && typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      previousActiveElementRef.current = document.activeElement;
+    }
+  }
   const prevOpenRef = useRef(open);
 
   const returnFocus = useCallback(() => {
@@ -339,7 +353,10 @@ export function DesktopDownloadDrawer({
     if (isPage) return;
     if (open && !prevOpenRef.current) {
       if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
-        previousActiveElementRef.current = document.activeElement;
+        const active = document.activeElement;
+        if (!panelElementRef.current?.contains(active)) {
+          previousActiveElementRef.current = active;
+        }
       }
     } else if (!open && prevOpenRef.current) {
       returnFocus();
@@ -406,7 +423,8 @@ export function DesktopDownloadDrawer({
     if (!target) return;
     appliedFocusNonceRef.current = focusTaskRequest.nonce;
     setSelectedTaskDetail(target);
-  }, [open, focusTaskRequest, allTasks]);
+    onConsumeFocusTask?.(focusTaskRequest.nonce);
+  }, [open, focusTaskRequest, allTasks, onConsumeFocusTask]);
   const latestTasks = useRef(allTasks);
   latestTasks.current = allTasks;
   fallbackDialogTaskRef.current = fallbackConfirmTask;
@@ -752,47 +770,57 @@ export function DesktopDownloadDrawer({
     [onTaskAction]
   );
 
+  // Keep stable refs for row action callbacks so 1s prepNowMs ticks never invalidate DownloadTaskRow React.memo.
+  const reloadTasksRef = useRef(reloadTasks);
+  reloadTasksRef.current = reloadTasks;
+  const onHistoricalMutationAppliedRef = useRef(onHistoricalMutationApplied);
+  onHistoricalMutationAppliedRef.current = onHistoricalMutationApplied;
+  const selectedTaskDetailRef = useRef(selectedTaskDetail);
+  selectedTaskDetailRef.current = selectedTaskDetail;
+  const tRef = useRef(t);
+  tRef.current = t;
+
   // 任务动作触发：统一经 taskActionRunner 执行（使用最新修订号，遇冲突自动刷新重试一次）
-  const handlePause = async (taskId: string) => {
-    const task = allTasks.find((t) => t.task_id === taskId);
+  const handlePause = useCallback(async (taskId: string) => {
+    const task = latestTasks.current.find((t) => t.task_id === taskId);
     await actionRunner.run(taskId, "pause", task?.revision);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, [actionRunner]);
 
-  const handleResume = async (taskId: string) => {
-    const task = allTasks.find((t) => t.task_id === taskId);
+  const handleResume = useCallback(async (taskId: string) => {
+    const task = latestTasks.current.find((t) => t.task_id === taskId);
     await actionRunner.run(taskId, "resume", task?.revision);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, [actionRunner]);
 
-  const handleRetry = async (taskId: string) => {
-    const task = allTasks.find((t) => t.task_id === taskId);
+  const handleRetry = useCallback(async (taskId: string) => {
+    const task = latestTasks.current.find((t) => t.task_id === taskId);
     await actionRunner.run(taskId, "retry", task?.revision);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, [actionRunner]);
 
-  const handleCancel = async (taskId: string) => {
-    const task = allTasks.find((t) => t.task_id === taskId);
+  const handleCancel = useCallback(async (taskId: string) => {
+    const task = latestTasks.current.find((t) => t.task_id === taskId);
     await actionRunner.run(taskId, "cancel", task?.revision);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, [actionRunner]);
 
-  const handleOrbitAction = async (task: ApplicationTask, item: Parameters<typeof orbitItemAction>[1], action: OrbitRowAction) => {
+  const handleOrbitAction = useCallback(async (task: ApplicationTask, item: Parameters<typeof orbitItemAction>[1], action: OrbitRowAction) => {
     await orbitItemAction(task, item, action);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, []);
 
-  const handleItemAction = async (
+  const handleItemAction = useCallback(async (
     task: ApplicationTask,
     item: TaskSceneItem,
     action: UnifiedTaskItemAction
   ) => {
-    if (!item.item_id) throw new Error(t("downloads.drawer.missingItemIdError"));
+    if (!item.item_id) throw new Error(tRef.current("downloads.drawer.missingItemIdError"));
     const unified = getOptionalUnifiedBridge();
     if (unified?.taskItemAction) {
       await unified.taskItemAction(task.task_id, task.revision, item.item_id, action);
@@ -819,11 +847,11 @@ export function DesktopDownloadDrawer({
         });
       }
     }
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, []);
 
-  const handleDeleteHistoryTask = async (taskId: string) => {
+  const handleDeleteHistoryTask = useCallback(async (taskId: string) => {
     const appBridge = getOptionalApplicationBridge();
     if (appBridge?.unified?.taskDeleteHistory) {
       await appBridge.unified.taskDeleteHistory(taskId);
@@ -833,15 +861,80 @@ export function DesktopDownloadDrawer({
         deleted_at: new Date().toISOString(),
       });
     } else {
-      throw new Error(t("downloads.drawer.deleteHistoryItemUnsupportedError"));
+      throw new Error(tRef.current("downloads.drawer.deleteHistoryItemUnsupportedError"));
     }
-    if (selectedTaskDetail?.task_id === taskId) {
+    if (selectedTaskDetailRef.current?.task_id === taskId) {
       setSelectedTaskDetail(null);
     }
     setInternalTasks((prev) => prev.filter((t) => t.task_id !== taskId));
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, []);
+
+  const rowDispatchRef = useRef({
+    toggleTaskPriority,
+    handlePause,
+    handleResume,
+    handleRetry,
+    openFallback,
+    handleCancel,
+    handleDeleteHistoryTask,
+  });
+  rowDispatchRef.current = {
+    toggleTaskPriority,
+    handlePause,
+    handleResume,
+    handleRetry,
+    openFallback,
+    handleCancel,
+    handleDeleteHistoryTask,
   };
+
+  type CachedRowHandlers = {
+    onTogglePriority: () => Promise<void>;
+    onPause: () => Promise<void>;
+    onResume: () => Promise<void>;
+    onRetry: () => Promise<void>;
+    onRetryFallback: () => void;
+    onViewDetails: () => void;
+    onCancel: () => Promise<void>;
+    onDeleteHistory: () => Promise<void>;
+  };
+  const rowHandlersCacheRef = useRef<Map<string, CachedRowHandlers>>(new Map());
+  const getRowHandlers = useCallback((taskId: string): CachedRowHandlers => {
+    let cached = rowHandlersCacheRef.current.get(taskId);
+    if (!cached) {
+      cached = {
+        onTogglePriority: () => rowDispatchRef.current.toggleTaskPriority(taskId),
+        onPause: () => rowDispatchRef.current.handlePause(taskId),
+        onResume: () => rowDispatchRef.current.handleResume(taskId),
+        onRetry: () => rowDispatchRef.current.handleRetry(taskId),
+        onRetryFallback: () => {
+          const target = latestTasks.current.find((t) => t.task_id === taskId);
+          if (target) rowDispatchRef.current.openFallback(target);
+        },
+        onViewDetails: () => {
+          const target = latestTasks.current.find((t) => t.task_id === taskId);
+          if (target) setSelectedTaskDetail(target);
+        },
+        onCancel: () => rowDispatchRef.current.handleCancel(taskId),
+        onDeleteHistory: () => rowDispatchRef.current.handleDeleteHistoryTask(taskId),
+      };
+      rowHandlersCacheRef.current.set(taskId, cached);
+    }
+    return cached;
+  }, []);
+
+  useEffect(() => {
+    const cache = rowHandlersCacheRef.current;
+    if (cache.size <= allTasks.length + 32) return;
+    const activeIds = new Set(allTasks.map((t) => t.task_id));
+    for (const id of cache.keys()) {
+      if (!activeIds.has(id)) {
+        cache.delete(id);
+      }
+    }
+  }, [allTasks]);
 
   const handleFirstStepRetryFallback = async () => {
     if (!fallbackConfirmTask || fallbackLoading || fallbackUncertain) return;
@@ -983,6 +1076,7 @@ export function DesktopDownloadDrawer({
 
   const panelBody = (
     <div
+      ref={panelElementRef}
       tabIndex={-1}
       className={cn(
         "flex h-full flex-col relative outline-none",
@@ -1262,23 +1356,24 @@ export function DesktopDownloadDrawer({
                     ))}
                     {queueRows.map(({ task }) => {
                       const isHighPriority = prioritizedTaskIds.includes(task.task_id);
+                      const rowHandlers = getRowHandlers(task.task_id);
                       return (
                         <DownloadTaskRow
                           key={task.task_id}
                           task={task}
                           compact={!isPage}
                           canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
-                          companions={[]}
+                          companions={EMPTY_COMPANIONS}
                           independentOrbit={isOrbitTaskRecord(task)}
                           priority={isHighPriority ? "high" : "normal"}
-                          onTogglePriority={isPage ? () => toggleTaskPriority(task.task_id) : undefined}
-                          onPause={() => handlePause(task.task_id)}
-                          onResume={() => handleResume(task.task_id)}
-                          onRetry={() => handleRetry(task.task_id)}
-                          onRetryFallback={() => openFallback(task)}
-                          onViewDetails={() => setSelectedTaskDetail(task)}
+                          onTogglePriority={isPage ? rowHandlers.onTogglePriority : undefined}
+                          onPause={rowHandlers.onPause}
+                          onResume={rowHandlers.onResume}
+                          onRetry={rowHandlers.onRetry}
+                          onRetryFallback={rowHandlers.onRetryFallback}
+                          onViewDetails={rowHandlers.onViewDetails}
                           onOpenFolder={onOpenFolder}
-                          onCancel={() => handleCancel(task.task_id)}
+                          onCancel={rowHandlers.onCancel}
                           onItemAction={isPage ? handleItemAction : undefined}
                           onOrbitAction={handleOrbitAction}
                           onOrbitAnnouncement={setOrbitAnnouncement}
@@ -1345,24 +1440,25 @@ export function DesktopDownloadDrawer({
                 ) : (
                   <div className="space-y-1">
                     {historyRows.map(({ task }) => {
+                      const rowHandlers = getRowHandlers(task.task_id);
                       return (
                         <div key={task.task_id} id={`task-card-${task.task_id}`} data-task-status={task.status}>
                           <DownloadTaskRow
                             task={task}
                             compact={!isPage}
                             canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
-                            companions={[]}
+                            companions={EMPTY_COMPANIONS}
                             independentOrbit={isOrbitTaskRecord(task)}
                             priority="normal"
                             onTogglePriority={undefined}
-                            onPause={() => handlePause(task.task_id)}
-                            onResume={() => handleResume(task.task_id)}
-                            onRetry={() => handleRetry(task.task_id)}
-                            onRetryFallback={() => openFallback(task)}
-                            onViewDetails={() => setSelectedTaskDetail(task)}
+                            onPause={rowHandlers.onPause}
+                            onResume={rowHandlers.onResume}
+                            onRetry={rowHandlers.onRetry}
+                            onRetryFallback={rowHandlers.onRetryFallback}
+                            onViewDetails={rowHandlers.onViewDetails}
                             onOpenFolder={onOpenFolder}
-                            onCancel={() => handleCancel(task.task_id)}
-                            onDeleteHistory={isPage ? () => handleDeleteHistoryTask(task.task_id) : undefined}
+                            onCancel={rowHandlers.onCancel}
+                            onDeleteHistory={isPage ? rowHandlers.onDeleteHistory : undefined}
                             onItemAction={isPage ? handleItemAction : undefined}
                             onOrbitAction={handleOrbitAction}
                             onOrbitAnnouncement={setOrbitAnnouncement}

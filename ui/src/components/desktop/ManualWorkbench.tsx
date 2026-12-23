@@ -136,7 +136,10 @@ import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import { CatalogResultRow } from "./CatalogResultRow";
 import { ManualConditionsPanel } from "./ManualConditionsPanel";
 import type { GeeSyncedResultsPayload } from "./GeeCatalogAutocomplete";
-import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
+import { LazyChunkErrorBoundary } from "./LazyChunkErrorBoundary";
+const DataSourceCatalogModal = React.lazy(() =>
+  import("./DataSourceCatalogModal").then((m) => ({ default: m.DataSourceCatalogModal })),
+);
 import { CompanionDownloadPopover } from "./CompanionDownloadPopover";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { CatalogSkeletonRows } from "@/components/ui/Skeleton";
@@ -1423,8 +1426,10 @@ export function ManualWorkbench({
   }
   const identityIndexRef = React.useRef(identityIndex);
   identityIndexRef.current = identityIndex;
+  const hoveredFromRowIdRef = React.useRef<string | null>(null);
   const handleHoverSceneChange = useCallback((id: string | null) => {
     const resolved = id ? (identityIndexRef.current.toIdentity.get(id) ?? id) : null;
+    hoveredFromRowIdRef.current = resolved;
     sceneHoverStoreRef.current?.setHoveredSceneId(resolved);
   }, []);
   const handleSelectSceneRow = useCallback((id: string) => {
@@ -1432,6 +1437,11 @@ export function ManualWorkbench({
   }, [onSelectScene]);
 
   const resultsScrollRef = React.useRef<HTMLDivElement | null>(null);
+  const [resultsScrollEl, setResultsScrollEl] = useState<HTMLDivElement | null>(null);
+  const setResultsScrollRef = useCallback((el: HTMLDivElement | null) => {
+    resultsScrollRef.current = el;
+    setResultsScrollEl((prev) => (prev === el ? prev : el));
+  }, []);
   const firstSceneId = scenes[0]?.scene_id ?? null;
   const activeBatchResetKey = `${activeResourceId}::${activeSourceView?.batch_id ?? ""}::${firstSceneId ?? ""}`;
 
@@ -1508,10 +1518,43 @@ export function ManualWorkbench({
   const resultsVirtualList = useVirtualList({
     count: virtualResultRows.length,
     getScrollElement: () => resultsScrollRef.current,
+    scrollElement: resultsScrollEl,
     estimateSize: estimateResultRowSize,
     getItemKey: getResultRowKey,
     overscan: 6,
   });
+
+  // Clear row-initiated hover state when virtual scrolling, filtering, sorting,
+  // collapsing a SAR stack, clearing results, or collapsing the results pane
+  // unmounts the hovered row without firing `onMouseLeave`.
+  React.useEffect(() => {
+    const hoveredRowId = hoveredFromRowIdRef.current;
+    if (!hoveredRowId) return;
+    const store = sceneHoverStoreRef.current;
+    if (!store || store.getSnapshot() !== hoveredRowId) {
+      hoveredFromRowIdRef.current = null;
+      return;
+    }
+    if (columnLayout.collapsed.results) {
+      hoveredFromRowIdRef.current = null;
+      store.setHoveredSceneId(null);
+      return;
+    }
+    let stillRendered = false;
+    for (const vItem of resultsVirtualList.virtualItems) {
+      const row = virtualResultRows[vItem.index];
+      if (!row || (row.kind !== "scene" && row.kind !== "stack-scene")) continue;
+      const identity = identityIndexRef.current.toIdentity.get(row.scene.scene_id) ?? row.scene.scene_id;
+      if (identity === hoveredRowId) {
+        stillRendered = true;
+        break;
+      }
+    }
+    if (!stillRendered) {
+      hoveredFromRowIdRef.current = null;
+      store.setHoveredSceneId(null);
+    }
+  }, [resultsVirtualList.virtualItems, virtualResultRows, columnLayout.collapsed.results]);
 
   React.useLayoutEffect(() => {
     if (resultsScrollRef.current) {
@@ -1557,6 +1600,7 @@ export function ManualWorkbench({
   React.useEffect(() => {
     if (prevResourceIdRef.current !== activeResourceId) {
       prevResourceIdRef.current = activeResourceId;
+      hoveredFromRowIdRef.current = null;
       sceneHoverStoreRef.current?.setHoveredSceneId(null);
     }
   }, [activeResourceId]);
@@ -2911,7 +2955,7 @@ export function ManualWorkbench({
             );
           })()
         ) : (
-          <div ref={resultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto sp-scroll-gutter pb-20">
+          <div ref={setResultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto sp-scroll-gutter pb-20">
             <div className="flex flex-col">
               {/* Virtualized scenes.map (flat list & grouped SAR stacks) */}
               <div
@@ -3330,28 +3374,34 @@ export function ManualWorkbench({
       </section>
       )}
 
-      <DataSourceCatalogModal
-        isOpen={catalogOpen}
-        lockedToGee={catalogGeeOnly || scientificMode === "gee"}
-        onClose={() => {
-          setCatalogOpen(false);
-          setCatalogGeeOnly(false);
-        }}
-        availableSources={availableSources}
-        activeResourceId={activeResourceId}
-        onSelectSource={(resourceId) => {
-          void Promise.resolve(onSelectSource(resourceId)).catch(() => {});
-        }}
-        workingBbox={workingAoi}
-        onOpenAccountSettings={
-          onOpenSettings
-            ? () => {
+      {catalogOpen && (
+        <LazyChunkErrorBoundary compact>
+          <React.Suspense fallback={null}>
+            <DataSourceCatalogModal
+              isOpen={catalogOpen}
+              lockedToGee={catalogGeeOnly || scientificMode === "gee"}
+              onClose={() => {
                 setCatalogOpen(false);
-                onOpenSettings();
+                setCatalogGeeOnly(false);
+              }}
+              availableSources={availableSources}
+              activeResourceId={activeResourceId}
+              onSelectSource={(resourceId) => {
+                void Promise.resolve(onSelectSource(resourceId)).catch(() => {});
+              }}
+              workingBbox={workingAoi}
+              onOpenAccountSettings={
+                onOpenSettings
+                  ? () => {
+                      setCatalogOpen(false);
+                      onOpenSettings();
+                    }
+                  : undefined
               }
-            : undefined
-        }
-      />
+            />
+          </React.Suspense>
+        </LazyChunkErrorBoundary>
+      )}
 
       {/* 就地登录引导弹窗（Component 自身已是 fixed z-[2600] 模态层，避免外层 stacking context 压低层级） */}
       {inlineLoginError && onCloseInlineLogin && onSuccessInlineLogin && onOpenSettings && (

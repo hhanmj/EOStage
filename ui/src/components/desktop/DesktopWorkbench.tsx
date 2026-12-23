@@ -98,9 +98,10 @@ import {
   createSessionClearGenerations,
   hydrateAgentSessionBatchIfCurrent,
 } from "@/shell/api/agentSessionHydration";
+import { LazyChunkErrorBoundary } from "./LazyChunkErrorBoundary";
 const importAgentHistoryPage = () => import("./AgentHistoryPage");
 const AgentHistoryPage = lazy(() =>
-  importAgentHistoryPage().then((m) => ({ default: m.AgentHistoryPage })), 
+  importAgentHistoryPage().then((m) => ({ default: m.AgentHistoryPage })),
 );
 import { ManualWorkbench } from "./ManualWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
@@ -119,7 +120,7 @@ import {
 } from "./ManualConditionsPanel";
 const importDataSourceCatalogModal = () => import("./DataSourceCatalogModal");
 const DataSourceCatalogModal = lazy(() =>
-  importDataSourceCatalogModal().then((m) => ({ default: m.DataSourceCatalogModal })), 
+  importDataSourceCatalogModal().then((m) => ({ default: m.DataSourceCatalogModal })),
 );
 import {
   canonicalSourceDisplayName,
@@ -235,7 +236,7 @@ import {
 } from "@/lib/pendingDownloadPreparations";
 const importDesktopDownloadDrawer = () => import("./DesktopDownloadDrawer");
 const DesktopDownloadDrawer = lazy(() =>
-  importDesktopDownloadDrawer().then((m) => ({ default: m.DesktopDownloadDrawer })), 
+  importDesktopDownloadDrawer().then((m) => ({ default: m.DesktopDownloadDrawer })),
 );
 import { GlobalCommandPalette } from "./GlobalCommandPalette";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
@@ -246,11 +247,11 @@ import type {
 import { useDownloadPrecheck } from "@/components/desktop/useDownloadPrecheck";
 const importDownloadCenterPage = () => import("./DownloadCenterPage");
 const DownloadCenterPage = lazy(() =>
-  importDownloadCenterPage().then((m) => ({ default: m.DownloadCenterPage })), 
+  importDownloadCenterPage().then((m) => ({ default: m.DownloadCenterPage })),
 );
 const importPluginsAndSkillsPage = () => import("./PluginsAndSkillsPage");
 const PluginsAndSkillsPage = lazy(() =>
-  importPluginsAndSkillsPage().then((m) => ({ default: m.PluginsAndSkillsPage })), 
+  importPluginsAndSkillsPage().then((m) => ({ default: m.PluginsAndSkillsPage })),
 );
 
 function LazySurfaceFallback() {
@@ -2285,7 +2286,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       h.includes("clear-history")
     );
   });
+  const [hasOpenedDownloadDrawer, setHasOpenedDownloadDrawer] = useState(() => downloadDrawerOpen);
+  useEffect(() => {
+    if (downloadDrawerOpen) setHasOpenedDownloadDrawer(true);
+  }, [downloadDrawerOpen]);
   const [drawerFocusTask, setDrawerFocusTask] = useState<{ taskId: string; nonce: number } | null>(null);
+  const handleConsumeDrawerFocusTask = useCallback((nonce: number) => {
+    setDrawerFocusTask((prev) => (prev && prev.nonce === nonce ? null : prev));
+  }, []);
   const downloadDrawerOpenRef = React.useRef(downloadDrawerOpen);
   downloadDrawerOpenRef.current = downloadDrawerOpen;
   const [downloadBusy, setDownloadBusy] = useState(false);
@@ -14388,52 +14396,56 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           {effectivePageRoute === "history" && (
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
-              <Suspense fallback={<LazySurfaceFallback />}>
-                <AgentHistoryPage
-                  onOpenSession={(sessionId) => {
-                    setAgentOpenSessionId(sessionId);
-                    agentSessionMemory.remember(sessionId);
-                    setHasActiveAgentSession(true);
-                    handleAgentActiveSessionChangeIsolated(sessionId);
-                    navigate("agent");
-                  }}
-                  onSessionDeleted={(deletedId) => {
-                    if (agentOpenSessionId === deletedId) {
-                      setAgentOpenSessionId(null);
-                    }
-                    if (agentSessionMemory.recall() === deletedId) {
-                      agentSessionMemory.clear();
-                      setHasActiveAgentSession(false);
-                    }
-                  }}
-                />
-              </Suspense>
+              <LazyChunkErrorBoundary>
+                <Suspense fallback={<LazySurfaceFallback />}>
+                  <AgentHistoryPage
+                    onOpenSession={(sessionId) => {
+                      setAgentOpenSessionId(sessionId);
+                      agentSessionMemory.remember(sessionId);
+                      setHasActiveAgentSession(true);
+                      handleAgentActiveSessionChangeIsolated(sessionId);
+                      navigate("agent");
+                    }}
+                    onSessionDeleted={(deletedId) => {
+                      if (agentOpenSessionId === deletedId) {
+                        setAgentOpenSessionId(null);
+                      }
+                      if (agentSessionMemory.recall() === deletedId) {
+                        agentSessionMemory.clear();
+                        setHasActiveAgentSession(false);
+                      }
+                    }}
+                  />
+                </Suspense>
+              </LazyChunkErrorBoundary>
             </div>
           )}
 
           {effectivePageRoute === "downloads" && (
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
-              <Suspense fallback={<LazySurfaceFallback />}>
-                <DownloadCenterPage
-                  tasks={c1Tasks}
-                  onOpenFolder={handleOpenTaskOutput}
-                  onHistoricalMutationApplied={() => taskOverviewSource.refreshNow()}
-                  newTaskPolicy={sarDownloadPolicy ? { concurrency: sarDownloadPolicy.max_concurrent_items,
-                    layout: sarDownloadPolicy.organize_by_product ? "sar_dataset_processing" : "direct" } : null}
-                  defaultOutputRoot={
-                    nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-                    nonTemporaryOutputDir(storageRootPath)
-                  }
-                  pendingPreparations={pendingDownloadPreparations}
-                  onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
-                  onConfigureAccount={(accountId) => {
-                    dispatchPendingAccountCardFocus(accountId);
-                    setSettingsCategory("auth");
-                    navigate("settings");
-                  }}
-                  onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
-                />
-              </Suspense>
+              <LazyChunkErrorBoundary>
+                <Suspense fallback={<LazySurfaceFallback />}>
+                  <DownloadCenterPage
+                    tasks={c1Tasks}
+                    onOpenFolder={handleOpenTaskOutput}
+                    onHistoricalMutationApplied={() => taskOverviewSource.refreshNow()}
+                    newTaskPolicy={sarDownloadPolicy ? { concurrency: sarDownloadPolicy.max_concurrent_items,
+                      layout: sarDownloadPolicy.organize_by_product ? "sar_dataset_processing" : "direct" } : null}
+                    defaultOutputRoot={
+                      nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+                      nonTemporaryOutputDir(storageRootPath)
+                    }
+                    pendingPreparations={pendingDownloadPreparations}
+                    onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
+                    onConfigureAccount={(accountId) => {
+                      dispatchPendingAccountCardFocus(accountId);
+                      setSettingsCategory("auth");
+                      navigate("settings");
+                    }}
+                    onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
+                  />
+                </Suspense>
+              </LazyChunkErrorBoundary>
             </div>
           )}
 
@@ -14823,15 +14835,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           {effectivePageRoute === "plugins" && (
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
-              <Suspense fallback={<LazySurfaceFallback />}>
-                <PluginsAndSkillsPage
-                  onNavigate={navigate}
-                  onOpenRuntimeSettings={() => {
-                    setSettingsCategory("runtime_tools");
-                    navigate("settings");
-                  }}
-                />
-              </Suspense>
+              <LazyChunkErrorBoundary>
+                <Suspense fallback={<LazySurfaceFallback />}>
+                  <PluginsAndSkillsPage
+                    onNavigate={navigate}
+                    onOpenRuntimeSettings={() => {
+                      setSettingsCategory("runtime_tools");
+                      navigate("settings");
+                    }}
+                  />
+                </Suspense>
+              </LazyChunkErrorBoundary>
             </div>
           )}
 
@@ -14918,30 +14932,32 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           {/* 全局数据清单模态对话框（支持从左侧栏「数据清单」、顶栏菜单或 Ctrl+K 直接打开） */}
           {dataCatalogOpen && (
-            <Suspense fallback={null}>
-              <DataSourceCatalogModal
-                isOpen={dataCatalogOpen}
-                lockedToGee={dataCatalogGeeOnly}
-                onClose={() => {
-                  setDataCatalogOpen(false);
-                  setDataCatalogGeeOnly(false);
-                }}
-                availableSources={availableSources}
-                activeResourceId={activeResourceId}
-                onSelectSource={(resourceId) => {
-                  void handleSelectSource(resourceId).catch(() => {});
-                  if (effectivePageRoute !== "workbench") {
-                    navigate("workbench");
-                  }
-                }}
-                workingBbox={workingAoi}
-                onOpenAccountSettings={() => {
-                  setDataCatalogOpen(false);
-                  setSettingsCategory("auth");
-                  navigate("settings");
-                }}
-              />
-            </Suspense>
+            <LazyChunkErrorBoundary compact>
+              <Suspense fallback={null}>
+                <DataSourceCatalogModal
+                  isOpen={dataCatalogOpen}
+                  lockedToGee={dataCatalogGeeOnly}
+                  onClose={() => {
+                    setDataCatalogOpen(false);
+                    setDataCatalogGeeOnly(false);
+                  }}
+                  availableSources={availableSources}
+                  activeResourceId={activeResourceId}
+                  onSelectSource={(resourceId) => {
+                    void handleSelectSource(resourceId).catch(() => {});
+                    if (effectivePageRoute !== "workbench") {
+                      navigate("workbench");
+                    }
+                  }}
+                  workingBbox={workingAoi}
+                  onOpenAccountSettings={() => {
+                    setDataCatalogOpen(false);
+                    setSettingsCategory("auth");
+                    navigate("settings");
+                  }}
+                />
+              </Suspense>
+            </LazyChunkErrorBoundary>
           )}
 
           <GlobalCommandPalette
@@ -16601,36 +16617,39 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       />
 
       {/* 3. 抽屉式任务与下载中心 */}
-      {downloadDrawerOpen && (
-        <Suspense fallback={null}>
-          <DesktopDownloadDrawer
-            open={downloadDrawerOpen}
-            onClose={() => setDownloadDrawerOpen(false)}
-            tasks={c1Tasks}
-            onOpenFolder={handleOpenTaskOutput}
-            focusTaskRequest={drawerFocusTask}
-            onHistoricalMutationApplied={() => taskOverviewSource.refreshNow()}
-            newTaskPolicy={sarDownloadPolicy ? { concurrency: sarDownloadPolicy.max_concurrent_items,
-              layout: sarDownloadPolicy.organize_by_product ? "sar_dataset_processing" : "direct" } : null}
-            defaultOutputRoot={
-              nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-              nonTemporaryOutputDir(storageRootPath)
-            }
-            pendingPreparations={pendingDownloadPreparations}
-            onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
-            onConfigureAccount={(accountId) => {
-              dispatchPendingAccountCardFocus(accountId);
-              setDownloadDrawerOpen(false);
-              setSettingsCategory("auth");
-              navigate("settings");
-            }}
-            onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
-            onOpenFullPage={() => {
-              setDownloadDrawerOpen(false);
-              navigate("downloads");
-            }}
-          />
-        </Suspense>
+      {(hasOpenedDownloadDrawer || downloadDrawerOpen) && (
+        <LazyChunkErrorBoundary compact>
+          <Suspense fallback={null}>
+            <DesktopDownloadDrawer
+              open={downloadDrawerOpen}
+              onClose={() => setDownloadDrawerOpen(false)}
+              tasks={c1Tasks}
+              onOpenFolder={handleOpenTaskOutput}
+              focusTaskRequest={drawerFocusTask}
+              onConsumeFocusTask={handleConsumeDrawerFocusTask}
+              onHistoricalMutationApplied={() => taskOverviewSource.refreshNow()}
+              newTaskPolicy={sarDownloadPolicy ? { concurrency: sarDownloadPolicy.max_concurrent_items,
+                layout: sarDownloadPolicy.organize_by_product ? "sar_dataset_processing" : "direct" } : null}
+              defaultOutputRoot={
+                nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+                nonTemporaryOutputDir(storageRootPath)
+              }
+              pendingPreparations={pendingDownloadPreparations}
+              onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
+              onConfigureAccount={(accountId) => {
+                dispatchPendingAccountCardFocus(accountId);
+                setDownloadDrawerOpen(false);
+                setSettingsCategory("auth");
+                navigate("settings");
+              }}
+              onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
+              onOpenFullPage={() => {
+                setDownloadDrawerOpen(false);
+                navigate("downloads");
+              }}
+            />
+          </Suspense>
+        </LazyChunkErrorBoundary>
       )}
 
       {/* 4. 首次启动欢迎引导页（真实多源遥感影像方格 + 真实应用图标 + 语言自动识别与缓存目录设置） */}

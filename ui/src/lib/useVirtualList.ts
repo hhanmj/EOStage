@@ -21,11 +21,15 @@ export interface ScrollToIndexOptions {
 export interface UseVirtualListOptions {
   count: number;
   getScrollElement: () => HTMLElement | null;
+  /** Optional reactive scroll container element (from callback ref / state) so listeners rebind across remounts even when `count > 0` stays true. */
+  scrollElement?: HTMLElement | null;
   estimateSize: (index: number) => number;
   overscan?: number;
   gap?: number;
   fallbackViewportHeight?: number;
   getItemKey?: (index: number) => string | number;
+  /** Maximum number of measured row heights retained in the LRU cache. */
+  maxMeasuredCacheSize?: number;
 }
 
 export interface VirtualListResult {
@@ -34,7 +38,11 @@ export interface VirtualListResult {
   range: VirtualRange;
   scrollToIndex: (index: number, options?: ScrollToIndexOptions) => void;
   measureElement: (index: number, el: HTMLElement | null) => void;
+  /** Callback ref that tracks DOM node identity and rebinds scroll/ResizeObserver on unmount/remount. */
+  scrollElementRef: (el: HTMLElement | null) => void;
 }
+
+const DEFAULT_MAX_MEASURED_CACHE_SIZE = 2_000;
 
 /**
  * Pure prefix-sum offset table builder.
@@ -161,12 +169,20 @@ export function useVirtualList(options: UseVirtualListOptions): VirtualListResul
   const {
     count,
     getScrollElement,
+    scrollElement,
     estimateSize,
     overscan = 6,
     gap = 0,
     fallbackViewportHeight = 600,
     getItemKey,
+    maxMeasuredCacheSize = DEFAULT_MAX_MEASURED_CACHE_SIZE,
   } = options;
+
+  const [trackedScrollEl, setTrackedScrollEl] = useState<HTMLElement | null>(null);
+  const scrollElementRef = useCallback((el: HTMLElement | null) => {
+    setTrackedScrollEl((prev) => (prev === el ? prev : el));
+  }, []);
+  const activeScrollEl = scrollElement !== undefined ? scrollElement : trackedScrollEl;
 
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(fallbackViewportHeight);
@@ -179,10 +195,43 @@ export function useVirtualList(options: UseVirtualListOptions): VirtualListResul
   getItemKeyRef.current = getItemKey;
   const getScrollElementRef = useRef(getScrollElement);
   getScrollElementRef.current = getScrollElement;
+  const activeScrollElRef = useRef<HTMLElement | null>(activeScrollEl);
+  activeScrollElRef.current = activeScrollEl;
 
-  // Bind scroll listener + ResizeObserver to the scroll element.
+  // Clear measured height cache when dataset empties so stale keys never accumulate.
   useEffect(() => {
-    const el = getScrollElementRef.current();
+    if (count <= 0 && measuredHeightsRef.current.size > 0) {
+      measuredHeightsRef.current.clear();
+    }
+  }, [count]);
+
+  const setCachedHeight = useCallback(
+    (key: string | number, height: number): boolean => {
+      const cache = measuredHeightsRef.current;
+      const prev = cache.get(key);
+      if (prev !== undefined && Math.abs(prev - height) < 1) {
+        return false;
+      }
+      if (prev !== undefined) {
+        cache.delete(key);
+      }
+      cache.set(key, height);
+      const limit = Math.max(64, maxMeasuredCacheSize);
+      while (cache.size > limit) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
+      return true;
+    },
+    [maxMeasuredCacheSize],
+  );
+
+  // Bind scroll listener + ResizeObserver to the active scroll DOM element.
+  // Tracking the actual DOM element guarantees clean detach/rebind when a container
+  // unmounts and remounts while `count > 0` remains unchanged.
+  useEffect(() => {
+    const el = activeScrollEl ?? getScrollElementRef.current();
     if (!el) return;
 
     const syncMetrics = () => {
@@ -226,7 +275,7 @@ export function useVirtualList(options: UseVirtualListOptions): VirtualListResul
       }
       resizeObserver?.disconnect();
     };
-  }, [count > 0, fallbackViewportHeight]);
+  }, [activeScrollEl, count > 0, fallbackViewportHeight]);
 
   // Build prefix-sum offsets table.
   const offsets = useMemo(() => {
@@ -282,7 +331,7 @@ export function useVirtualList(options: UseVirtualListOptions): VirtualListResul
 
   const scrollToIndex = useCallback(
     (index: number, scrollOptions?: ScrollToIndexOptions) => {
-      const el = getScrollElementRef.current();
+      const el = activeScrollElRef.current ?? getScrollElementRef.current();
       const currentTop = el ? el.scrollTop || scrollTopRef.current : scrollTopRef.current;
       const currentViewport =
         el && el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current;
@@ -312,17 +361,70 @@ export function useVirtualList(options: UseVirtualListOptions): VirtualListResul
     [gap],
   );
 
-  const measureElement = useCallback((index: number, el: HTMLElement | null) => {
-    if (!el) return;
-    const height = el.getBoundingClientRect().height || el.offsetHeight;
-    if (!Number.isFinite(height) || height <= 0) return;
-    const key = getItemKeyRef.current ? getItemKeyRef.current(index) : index;
-    const prev = measuredHeightsRef.current.get(key);
-    if (prev === undefined || Math.abs(prev - height) >= 1) {
-      measuredHeightsRef.current.set(key, height);
-      setMeasureVersion((v) => v + 1);
+  // Shared ResizeObserver for rendered rows so async height growth updates offsets cleanly.
+  const rowResizeObserverRef = useRef<ResizeObserver | null>(null);
+  const rowKeyByElementRef = useRef<WeakMap<Element, string | number>>(new WeakMap());
+  const rowElementByKeyRef = useRef<Map<string | number, Element>>(new Map());
+
+  const ensureRowResizeObserver = useCallback((): ResizeObserver | null => {
+    if (typeof ResizeObserver === "undefined") return null;
+    if (!rowResizeObserverRef.current) {
+      rowResizeObserverRef.current = new ResizeObserver((entries) => {
+        let changed = false;
+        for (const entry of entries) {
+          const el = entry.target as HTMLElement;
+          const key = rowKeyByElementRef.current.get(el);
+          if (key === undefined) continue;
+          const height = el.getBoundingClientRect().height || el.offsetHeight;
+          if (!Number.isFinite(height) || height <= 0) continue;
+          if (setCachedHeight(key, height)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          setMeasureVersion((v) => v + 1);
+        }
+      });
     }
+    return rowResizeObserverRef.current;
+  }, [setCachedHeight]);
+
+  useEffect(() => {
+    return () => {
+      rowResizeObserverRef.current?.disconnect();
+      rowResizeObserverRef.current = null;
+      rowElementByKeyRef.current.clear();
+    };
   }, []);
+
+  const measureElement = useCallback(
+    (index: number, el: HTMLElement | null) => {
+      const key = getItemKeyRef.current ? getItemKeyRef.current(index) : index;
+      const obs = ensureRowResizeObserver();
+      if (!el) {
+        const prevEl = rowElementByKeyRef.current.get(key);
+        if (prevEl) {
+          obs?.unobserve(prevEl);
+          rowElementByKeyRef.current.delete(key);
+        }
+        return;
+      }
+      const prevEl = rowElementByKeyRef.current.get(key);
+      if (prevEl && prevEl !== el) {
+        obs?.unobserve(prevEl);
+      }
+      rowKeyByElementRef.current.set(el, key);
+      rowElementByKeyRef.current.set(key, el);
+      obs?.observe(el);
+
+      const height = el.getBoundingClientRect().height || el.offsetHeight;
+      if (!Number.isFinite(height) || height <= 0) return;
+      if (setCachedHeight(key, height)) {
+        setMeasureVersion((v) => v + 1);
+      }
+    },
+    [ensureRowResizeObserver, setCachedHeight],
+  );
 
   return {
     virtualItems,
@@ -330,5 +432,6 @@ export function useVirtualList(options: UseVirtualListOptions): VirtualListResul
     range,
     scrollToIndex,
     measureElement,
+    scrollElementRef,
   };
 }

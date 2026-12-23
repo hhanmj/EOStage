@@ -270,6 +270,14 @@ function syncSceneCollection(
   const existing = map.getSource(sourceId);
   if (existing?.type === "geojson") {
     (existing as GeoJSONSource).setData(data as never);
+    // GeoJSONSource.setData does not clear MapLibre SourceCache feature-state.
+    if (typeof map.removeFeatureState === "function") {
+      try {
+        map.removeFeatureState({ source: sourceId });
+      } catch {
+        // Style may be mid-reload or runtime mock may not implement removal.
+      }
+    }
   } else {
     map.addSource(sourceId, { type: "geojson", data: data as never, promoteId: "sceneId" });
   }
@@ -817,13 +825,18 @@ export function WorkbenchGlobeMap({
   const styleReadyRef = useRef(false);
   const [styleVersion, setStyleVersion] = useState(0);
 
-  // O(1) lookup map from sceneId -> GeoJSON Feature for the tiny 1-2 feature highlight overlay.
+  // O(1) lookup map from sceneId -> GeoJSON Feature[] so multi-feature scenes all glow.
   const sceneFeatureByIdMap = useMemo(() => {
-    const lookup = new Map<string, Feature>();
+    const lookup = new Map<string, Feature[]>();
     for (const feat of layers.scenes.features) {
       const id = (feat.properties as { sceneId?: unknown } | null)?.sceneId;
       if (typeof id === "string" && id.length > 0) {
-        lookup.set(id, feat);
+        const existing = lookup.get(id);
+        if (existing) {
+          existing.push(feat);
+        } else {
+          lookup.set(id, [feat]);
+        }
       }
     }
     return lookup;
@@ -832,7 +845,9 @@ export function WorkbenchGlobeMap({
   sceneFeatureByIdRef.current = sceneFeatureByIdMap;
 
   const selectedSceneIdRef = useRef<string | null>(selectedSceneId ?? null);
-  const hoveredSceneIdRef = useRef<string | null>(hoveredSceneId ?? hoverStore?.getSnapshot() ?? null);
+  const hoveredSceneIdRef = useRef<string | null>(
+    hoverStore ? hoverStore.getSnapshot() : (hoveredSceneId ?? null),
+  );
   const appliedSelectedIdRef = useRef<string | null>(null);
   const appliedHoveredIdRef = useRef<string | null>(null);
   const swipePositionRef = useRef<number | undefined>(swipePosition);
@@ -841,8 +856,8 @@ export function WorkbenchGlobeMap({
   const buildSelectedOverlayCollection = useCallback((selId: string | null): FeatureCollection => {
     if (selId) {
       const matched = sceneFeatureByIdRef.current.get(selId);
-      if (matched) {
-        return { type: "FeatureCollection", features: [matched] };
+      if (matched && matched.length > 0) {
+        return { type: "FeatureCollection", features: matched };
       }
     }
     return layersRef.current.selectedScenes;
@@ -1716,8 +1731,10 @@ export function WorkbenchGlobeMap({
   }, [selectedSceneId, styleVersion, applySelectedInteractionState]);
 
   // O(1) hovered scene highlight via feature-state (zero setData on any GeoJSON source).
+  // When `hoverStore` is provided it is the sole authoritative live channel, preventing
+  // dual-source fallback back to a stale scene ID on pointer leave.
   useEffect(() => {
-    const resolvedHover = hoveredSceneId ?? hoverStore?.getSnapshot() ?? null;
+    const resolvedHover = hoverStore ? hoverStore.getSnapshot() : (hoveredSceneId ?? null);
     hoveredSceneIdRef.current = resolvedHover;
     const map = mapRef.current;
     if (map && styleReadyRef.current) {
@@ -1725,7 +1742,7 @@ export function WorkbenchGlobeMap({
     }
     if (!hoverStore) return;
     return hoverStore.subscribe(() => {
-      const nextHover = hoveredSceneId ?? hoverStore.getSnapshot() ?? null;
+      const nextHover = hoverStore.getSnapshot();
       hoveredSceneIdRef.current = nextHover;
       const activeMap = mapRef.current;
       if (!activeMap || !styleReadyRef.current) return;

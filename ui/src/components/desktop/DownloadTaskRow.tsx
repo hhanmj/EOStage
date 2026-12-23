@@ -1753,6 +1753,11 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   const pauseLine = pauseReasonLine(task.pause_reason);
 
   const expandedPanelRef = useRef<HTMLDivElement | null>(null);
+  const [expandedPanelEl, setExpandedPanelEl] = useState<HTMLDivElement | null>(null);
+  const setExpandedPanelRef = useCallback((el: HTMLDivElement | null) => {
+    expandedPanelRef.current = el;
+    setExpandedPanelEl((prev) => (prev === el ? prev : el));
+  }, []);
   const expandedSceneItemsCount = detailExpanded && sceneItems ? sceneItems.length : 0;
   const expandedSceneIdsCount =
     detailExpanded && (!sceneItems || sceneItems.length === 0) && task.scene_ids
@@ -1779,6 +1784,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   const expandedSceneVirtualList = useVirtualList({
     count: expandedSceneItemsCount,
     getScrollElement: () => expandedPanelRef.current,
+    scrollElement: expandedPanelEl,
     estimateSize: estimateExpandedSceneItemSize,
     getItemKey: getExpandedSceneItemKey,
     overscan: 6,
@@ -1787,12 +1793,16 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   });
   const estimateExpandedSceneIdSize = useCallback(() => 28, []);
   const getExpandedSceneIdKey = useCallback(
-    (index: number) => task.scene_ids?.[index] ?? index,
+    (index: number) => {
+      const id = task.scene_ids?.[index];
+      return id ? `${id}-${index}` : index;
+    },
     [task.scene_ids],
   );
   const expandedSceneIdsVirtualList = useVirtualList({
     count: expandedSceneIdsCount,
     getScrollElement: () => expandedPanelRef.current,
+    scrollElement: expandedPanelEl,
     estimateSize: estimateExpandedSceneIdSize,
     getItemKey: getExpandedSceneIdKey,
     overscan: 6,
@@ -2297,7 +2307,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
 
       {/* 展开的分景进度面板 */}
       {detailExpanded && (
-        <div id={panelId} ref={expandedPanelRef} role="list" aria-label={t(orbitTasks.length > 0 ? "downloads.row.orbitList" : "downloads.row.sceneList")} className="mt-1 mb-2 ml-6 rounded-[10px] bg-sp-surface-muted/70 p-1.5 max-h-64 overflow-y-auto overflow-x-hidden space-y-0.5">
+        <div id={panelId} ref={setExpandedPanelRef} role="list" aria-label={t(orbitTasks.length > 0 ? "downloads.row.orbitList" : "downloads.row.sceneList")} className="mt-1 mb-2 ml-6 rounded-[10px] bg-sp-surface-muted/70 p-1.5 max-h-64 overflow-y-auto overflow-x-hidden space-y-0.5">
           <TaskConflictCleanup task={task} expanded={detailExpanded} />
           {isCurrentScenePageError && scenePageError && (
             <div
@@ -2654,7 +2664,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                   const readableId = formatReadableSceneId(id) || id;
                   return (
                     <div
-                      key={id}
+                      key={vItem.key}
                       style={{
                         position: "absolute",
                         top: 0,

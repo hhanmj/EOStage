@@ -72,7 +72,12 @@ test("WorkbenchGlobeMap W1-B: 1,500 scenes hover/select/swipe use O(1) setFeatur
     ) {
       featureStateCalls.push({ source: target.source, id: target.id, state });
     }
+
+    removeFeatureState(target: { source: string; id?: string | number }) {
+      removedFeatureStateSources.push(target.source);
+    }
   }
+  const removedFeatureStateSources: string[] = [];
   const instrumentedRuntime = { ...runtime, Map: InstrumentedMap };
 
   const scenes = buildSyntheticScenes(1_500);
@@ -185,6 +190,7 @@ test("WorkbenchGlobeMap W1-B: 1,500 scenes hover/select/swipe use O(1) setFeatur
 
     // 5. Re-apply selected & hover feature states cleanly after style.load / basemap reload
     featureStateCalls.length = 0;
+    removedFeatureStateSources.length = 0;
     act(() => {
       emit("style.load");
     });
@@ -198,6 +204,58 @@ test("WorkbenchGlobeMap W1-B: 1,500 scenes hover/select/swipe use O(1) setFeatur
         "hovered feature-state must be re-applied after style.load",
       );
     });
+
+    // 6. P1-3 & P2-1 regression: scenes update calls removeFeatureState, and duplicate
+    // sceneId features all appear in globe-selected overlay.
+    removedFeatureStateSources.length = 0;
+    const dupFeature = {
+      ...layers.scenes.features[777],
+      id: `${targetSelectedId}-dup`,
+    };
+    const updatedLayers = {
+      ...layers,
+      scenes: {
+        type: "FeatureCollection" as const,
+        features: [...layers.scenes.features, dupFeature],
+      },
+    };
+    rerender(
+      <WorkbenchGlobeMap
+        basemapKey="osm"
+        layers={updatedLayers}
+        selectedSceneId={targetSelectedId}
+        hoveredSceneId="stale-fallback-should-not-win"
+        hoverStore={hoverStore}
+        swipePosition={50}
+        loadRuntime={async () => instrumentedRuntime as never}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(
+        removedFeatureStateSources.includes("globe-scenes"),
+        "syncAllLayers setData must call removeFeatureState on globe-scenes",
+      );
+      assert.equal(
+        selectedOverlayFeatureCount,
+        2,
+        "multi-feature same-sceneId scenes must all appear in globe-selected overlay",
+      );
+    });
+
+    // Clearing hoverStore must clear feature-state hover instead of falling back to stale hoveredSceneId prop.
+    featureStateCalls.length = 0;
+    act(() => {
+      hoverStore.setHoveredSceneId(null);
+    });
+    assert.ok(
+      featureStateCalls.some((c) => c.id === promotedIds[49] && c.state.hover === false),
+      "clearing hoverStore must emit hover=false without falling back to stale prop",
+    );
+    assert.equal(
+      featureStateCalls.some((c) => c.id === "stale-fallback-should-not-win" && c.state.hover === true),
+      false,
+      "stale hoveredSceneId prop must not override active hoverStore",
+    );
   } finally {
     cleanup();
   }

@@ -1,7 +1,7 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
-import React from "react";
+import React, { act } from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
 import { registerHooks } from "node:module";
@@ -146,13 +146,30 @@ test("load more reaches the second batch page (250/page) and select-all covers e
   await waitFor(() => assert.ok(view.getByText("250 / 288 景", { exact: true })));
   await waitFor(() => assert.ok(calls.some((call) => call.page === 0 && call.pageSize === 250)));
   assert.ok(view.container.querySelector('[data-scene-id="s2-item-001"]'));
-  assert.ok(view.container.querySelector('[data-scene-id="s2-item-250"]'));
   assert.equal(view.container.querySelector('[data-scene-id="s2-item-251"]'), null);
   assert.equal(view.queryByText(/第 .* 页/), null, "accumulated view removes bottom page switcher");
   assert.ok(view.getByRole("button", { name: "加载全部", exact: true }));
   assert.match(view.container.querySelector('[data-scene-id="s2-item-001"]')?.textContent ?? "", /Sentinel-2A/);
   assert.match(view.container.querySelector('[data-scene-id="s2-item-001"]')?.textContent ?? "", /Tile T48RXQ/);
   assert.doesNotMatch(view.container.querySelector('[data-scene-id="s2-item-001"]')?.textContent ?? "", /Path --|未知/);
+
+  const scrollResults = async (top: number) => {
+    const scroller = view.getByTestId("results-scroll-container") as HTMLDivElement;
+    await act(async () => {
+      scroller.scrollTop = top;
+      fireEvent.scroll(scroller);
+      await new Promise<void>((resolve) => {
+        if (typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
+    });
+  };
+  await scrollResults(250 * 96);
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s2-item-250"]')));
+  await scrollResults(0);
 
   fireEvent.click(view.getByRole("button", { name: "全选已加载", exact: true }));
   assert.ok(view.getByText(/^已勾选 250/));
@@ -164,7 +181,8 @@ test("load more reaches the second batch page (250/page) and select-all covers e
   assert.equal(view.queryByRole("button", { name: "加载全部", exact: true }), null);
 
   assert.ok(view.container.querySelector('[data-scene-id="s2-item-001"]'), "earlier page stays mounted after loading next page");
-  assert.ok(view.container.querySelector('[data-scene-id="s2-item-251"]'));
+  await scrollResults(252 * 96);
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s2-item-251"]')));
 
   fireEvent.click(view.getByRole("button", { name: "全选已加载", exact: true }));
   assert.ok(view.getByText(/^已勾选 288/));
@@ -251,7 +269,19 @@ test("load all appends every remaining page into the list and updates displayed/
   assert.ok(calls.some((call) => call.page === 1 && call.pageSize === 250));
   assert.ok(calls.some((call) => call.page === 2 && call.pageSize === 250));
   assert.ok(view.container.querySelector('[data-scene-id="s2-item-001"]'));
-  assert.ok(view.container.querySelector('[data-scene-id="s2-item-560"]'));
+  const scroller = view.getByTestId("results-scroll-container") as HTMLDivElement;
+  await act(async () => {
+    scroller.scrollTop = 560 * 96;
+    fireEvent.scroll(scroller);
+    await new Promise<void>((resolve) => {
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
+  });
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s2-item-560"]')));
   assert.equal(view.queryByTestId("btn-load-all-results"), null);
 });
 

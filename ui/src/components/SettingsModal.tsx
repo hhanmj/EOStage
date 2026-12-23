@@ -30,9 +30,12 @@ import {
   subscribeBusySendPrefs,
   type BusySendMode,
 } from "@/lib/performanceAndUsagePrefs";
-import {
-  RuntimeToolsSettingsSection,
-} from "@/components/desktop/PluginsAndSkillsPage";
+import { LazyChunkErrorBoundary } from "@/components/desktop/LazyChunkErrorBoundary";
+const RuntimeToolsSettingsSection = React.lazy(() =>
+  import("@/components/desktop/PluginsAndSkillsPage").then((m) => ({
+    default: m.RuntimeToolsSettingsSection,
+  })),
+);
 
 export {
   LAST_SETTINGS_CATEGORY_STORAGE_KEY,
@@ -601,7 +604,11 @@ export function SettingsModal({
                 </h2>
               </div>
               <div className="rounded-card border border-sp-line bg-sp-card overflow-hidden p-5">
-                <RuntimeToolsSettingsSection />
+                <LazyChunkErrorBoundary compact>
+                  <React.Suspense fallback={null}>
+                    <RuntimeToolsSettingsSection />
+                  </React.Suspense>
+                </LazyChunkErrorBoundary>
               </div>
             </div>
           )}

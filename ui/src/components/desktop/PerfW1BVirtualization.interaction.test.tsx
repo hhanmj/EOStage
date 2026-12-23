@@ -9,6 +9,7 @@ import {
   DesktopDownloadDrawer,
   type DesktopPendingDownloadPreparation,
 } from "./DesktopDownloadDrawer";
+import { LazyChunkErrorBoundary } from "./LazyChunkErrorBoundary";
 import { useVirtualList } from "../../lib/useVirtualList";
 import {
   getActiveSecondTickerCount,
@@ -48,12 +49,7 @@ function makeLargeSceneTask(sceneCount: number): ApplicationTask {
 test("DownloadTaskRow W1-B: expanded 1,200 sub-scenes render bounded virtual DOM with zero idle timers", () => {
   try {
     const task = makeLargeSceneTask(1_200);
-    const { container } = render(
-      <DownloadTaskRow
-        task={task}
-        onAction={async () => {}}
-      />,
-    );
+    const { container } = render(<DownloadTaskRow task={task} />);
 
     // Expand the task row's sub-scene list
     const expandBtn = container.querySelector('button[aria-expanded="false"]');
@@ -177,6 +173,171 @@ test("useVirtualList React hook: 1,500 grouped items render bounded DOM and scro
       "scrollToIndex(900) must render scene-900 in DOM",
     );
   } finally {
+    cleanup();
+  }
+});
+
+test("useVirtualList P0-1 regression: remounting scroll container while count > 0 rebinds scroll listener", async () => {
+  function RemountHarness({ containerKey }: { containerKey: number }) {
+    const scrollRef = useRef<HTMLDivElement | null>(null);
+    const items = Array.from({ length: 200 }, (_, i) => `row-${i}`);
+    const vList = useVirtualList({
+      count: items.length,
+      getScrollElement: () => scrollRef.current,
+      estimateSize: () => 50,
+      getItemKey: (i) => items[i],
+      overscan: 2,
+      fallbackViewportHeight: 200,
+    });
+
+    const handleRef = React.useCallback(
+      (el: HTMLDivElement | null) => {
+        scrollRef.current = el;
+        vList.scrollElementRef(el);
+      },
+      [vList.scrollElementRef],
+    );
+
+    return (
+      <div
+        key={containerKey}
+        ref={handleRef}
+        data-testid="remount-scroll"
+        style={{ height: 200, overflowY: "auto" }}
+      >
+        <div style={{ height: vList.totalSize, position: "relative" }}>
+          {vList.virtualItems.map((vItem) => (
+            <div
+              key={vItem.key}
+              data-row-id={items[vItem.index]}
+              style={{ position: "absolute", top: 0, transform: `translateY(${vItem.start}px)` }}
+            >
+              {items[vItem.index]}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  try {
+    const { container, rerender } = render(<RemountHarness containerKey={1} />);
+    assert.ok(container.querySelector('[data-row-id="row-0"]'));
+    assert.equal(container.querySelector('[data-row-id="row-120"]'), null);
+
+    // Remount the scroll container with a brand-new DOM node while count > 0 stays true.
+    rerender(<RemountHarness containerKey={2} />);
+    const scroller = container.querySelector('[data-testid="remount-scroll"]') as HTMLDivElement;
+    assert.ok(scroller, "expected remounted scroll container");
+
+    // Simulate scrolling well past initial overscan on the NEW DOM element.
+    await act(async () => {
+      Object.defineProperty(scroller, "clientHeight", { value: 200, configurable: true });
+      scroller.scrollTop = 120 * 50;
+      fireEvent.scroll(scroller);
+      await new Promise<void>((resolve) => {
+        if (typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
+    });
+    assert.ok(
+      container.querySelector('[data-row-id="row-120"]'),
+      "scrolling remounted container past initial overscan must render row-120 (not blank)",
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("DownloadTaskRow P2-1 regression: duplicate scene_ids render cleanly with index-qualified keys", () => {
+  const consoleErrors: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => {
+    consoleErrors.push(args.map(String).join(" "));
+  };
+  try {
+    const task = makeLargeSceneTask(0);
+    task.items_count = 4;
+    task.scene_ids = ["DUP_SCENE_A", "DUP_SCENE_A", "DUP_SCENE_B", "DUP_SCENE_A"];
+    const { container } = render(<DownloadTaskRow task={task} />);
+    const expandBtn = container.querySelector('button[aria-expanded="false"]');
+    assert.ok(expandBtn);
+    fireEvent.click(expandBtn);
+    const panel = container.querySelector('[role="list"]');
+    assert.ok(panel);
+    assert.equal(panel.querySelectorAll(".font-mono").length, 4);
+    assert.equal(
+      consoleErrors.some((msg) => msg.includes("same key")),
+      false,
+      `unexpected duplicate key warning: ${consoleErrors.join(" | ")}`,
+    );
+  } finally {
+    console.error = origError;
+    cleanup();
+  }
+});
+
+test("DesktopDownloadDrawer P1-2 regression: focus restoration, consumed focusTaskRequest, and ErrorBoundary retry", () => {
+  try {
+    const trigger = document.createElement("button");
+    trigger.id = "drawer-trigger";
+    document.body.appendChild(trigger);
+    trigger.focus();
+    assert.equal(document.activeElement, trigger);
+
+    const consumedNonces: number[] = [];
+    const task = makeLargeSceneTask(3);
+    task.task_id = "task-focus-1";
+    const { rerender } = render(
+      <DesktopDownloadDrawer
+        open={true}
+        tasks={[task]}
+        focusTaskRequest={{ taskId: "task-focus-1", nonce: 7 }}
+        onConsumeFocusTask={(nonce) => consumedNonces.push(nonce)}
+      />,
+    );
+    assert.deepEqual(consumedNonces, [7], "focusTaskRequest nonce must be consumed via callback");
+
+    // Closing drawer returns focus to the trigger button even on initial mount-while-open.
+    rerender(
+      <DesktopDownloadDrawer
+        open={false}
+        tasks={[task]}
+        focusTaskRequest={null}
+        onConsumeFocusTask={(nonce) => consumedNonces.push(nonce)}
+      />,
+    );
+    assert.equal(document.activeElement, trigger, "closing drawer must restore focus to trigger button");
+    trigger.remove();
+  } finally {
+    cleanup();
+  }
+
+  // LazyChunkErrorBoundary catches chunk errors and resets cleanly on Reload click.
+  const origError = console.error;
+  console.error = () => {};
+  let shouldThrow = true;
+  function FlakyLazyChild() {
+    if (shouldThrow) throw new Error("chunk load failed");
+    return <div data-testid="recovered-lazy-child">ok</div>;
+  }
+  try {
+    const { container } = render(
+      <LazyChunkErrorBoundary>
+        <FlakyLazyChild />
+      </LazyChunkErrorBoundary>,
+    );
+    assert.ok(container.querySelector('[data-testid="lazy-chunk-error"]'));
+    const retryBtn = container.querySelector('[data-testid="lazy-chunk-retry-btn"]') as HTMLButtonElement;
+    assert.ok(retryBtn);
+    shouldThrow = false;
+    fireEvent.click(retryBtn);
+    assert.ok(container.querySelector('[data-testid="recovered-lazy-child"]'));
+  } finally {
+    console.error = origError;
     cleanup();
   }
 });
