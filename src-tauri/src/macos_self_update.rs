@@ -31,7 +31,9 @@
 //!    and with no live `helper.pid`, preventing races against an active swap helper.
 
 use flate2::read::GzDecoder;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -50,6 +52,7 @@ pub const STAGING_DIR_PREFIX: &str = "eostage-macos-stage-";
 pub const HELPER_PID_FILENAME: &str = "helper.pid";
 pub const SWAP_LOG_FILENAME: &str = "eostage-apply-update.log";
 pub const STALE_ARTIFACT_MIN_AGE: Duration = Duration::from_secs(120);
+#[cfg(unix)]
 const MAX_SYMLINK_CHAIN_DEPTH: usize = 16;
 
 pub const ERR_MACOS_READONLY_BUNDLE: &str = "UPDATE_MACOS_READONLY_BUNDLE";
@@ -340,6 +343,7 @@ pub fn read_bundle_info_plist_full(app_bundle: &Path) -> Result<BundleInfoPlist,
 }
 
 fn create_exclusive_private_dir(dir: &Path) -> Result<(), MacosUpdateError> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
@@ -1504,11 +1508,11 @@ fn is_older_than(path: &Path, min_age: Duration) -> bool {
     };
     let now = SystemTime::now();
     let mtime_old = now.duration_since(modified).is_ok_and(|age| age >= min_age);
-    if !mtime_old {
-        return false;
-    }
     #[cfg(unix)]
     {
+        if !mtime_old {
+            return false;
+        }
         use std::os::unix::fs::MetadataExt;
         let ctime_secs = meta.ctime();
         if ctime_secs > 0 {
@@ -1518,8 +1522,12 @@ fn is_older_than(path: &Path, min_age: Duration) -> bool {
                 return false;
             }
         }
+        true
     }
-    true
+    #[cfg(not(unix))]
+    {
+        mtime_old
+    }
 }
 
 /// Cleans up stale `.eostage-update.bak`, `.eostage-new`, and temporary staging

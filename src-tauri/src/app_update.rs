@@ -3164,8 +3164,10 @@ thread_local! {
     static REQUIRE_SIGNED_MANIFEST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(target_os = "macos")]
 struct ForceMacosDmgFallbackGuard(bool);
 
+#[cfg(target_os = "macos")]
 impl ForceMacosDmgFallbackGuard {
     fn acquire() -> Self {
         let prev = FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.replace(true));
@@ -3173,6 +3175,7 @@ impl ForceMacosDmgFallbackGuard {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for ForceMacosDmgFallbackGuard {
     fn drop(&mut self) {
         FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.set(self.0));
@@ -3191,6 +3194,7 @@ fn allow_unsigned_legacy_fallback(allow_test_loopback: bool) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn clear_verified_release_cache() {
     if let Ok(mut guard) = verified_release_cache().lock() {
         guard.record = None;
@@ -6455,6 +6459,7 @@ extern "C" {
     fn fchdir(fd: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
+#[cfg(target_os = "macos")]
 fn ensure_private_macos_staging_parent(app_data_dir: &Path) -> Result<PathBuf, String> {
     ensure_not_symlink(app_data_dir)?;
     let root = app_data_dir.join("macos-update-staging");
@@ -7204,7 +7209,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
     attempt_id: Option<String>,
     user_cancelled: Option<Arc<AtomicBool>>,
     on_progress: Option<AppUpdateProgressCallback>,
-    allow_macos_dmg_fallback: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] allow_macos_dmg_fallback: bool,
 ) -> Result<AppUpdateInstallResult, String> {
     // Redline #1: Validate EVERY caller field strictly BEFORE touching filesystem or network.
     if parse_version(&request.version).is_none() {

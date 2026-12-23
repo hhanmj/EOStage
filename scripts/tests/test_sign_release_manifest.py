@@ -286,6 +286,32 @@ class TestManifestBuildSignVerify(unittest.TestCase):
                 artifacts={},
             )
 
+    def test_gitcode_mirror_workflow_syncs_signed_manifest_and_mac_tar(self) -> None:
+        workflow_path = (
+            Path(__file__).resolve().parents[2]
+            / ".github"
+            / "workflows"
+            / "sync-gitcode-release.yml"
+        )
+        content = workflow_path.read_text(encoding="utf-8")
+        self.assertIn('mac_tar_name = f"EOStage_{version}_aarch64.app.tar.gz"', content)
+        self.assertIn('manifest_v1_name = "release-manifest.v1.json"', content)
+        self.assertIn('manifest_v1_sig_name = "release-manifest.v1.json.sig"', content)
+        self.assertIn("if has_v1_manifest != has_v1_sig:", content)
+        self.assertIn("target_semver >= (0, 1, 4)", content)
+        self.assertIn("reject_duplicate_keys", content)
+        self.assertLess(
+            content.index("manifest_v1_name,"),
+            content.index("manifest_v1_sig_name,"),
+        )
+        # Ensure embedded Python block compiles cleanly.
+        marker = "python3 - <<'PY'\n"
+        start = content.index(marker) + len(marker)
+        end = content.index("\n          PY", start)
+        lines = content[start:end].splitlines()
+        dedented = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in lines)
+        compile(dedented, str(workflow_path), "exec")
+
 
 if __name__ == "__main__":
     unittest.main()
