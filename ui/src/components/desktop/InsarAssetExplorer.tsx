@@ -40,6 +40,7 @@ export interface InsarAssetExplorerProps {
   onToggleCompareRunId: (runId: string) => void;
   onOpenProjectDir: (dirPath: string) => void;
   onCreateProject: (request: InsarProjectCreateRequest) => Promise<void>;
+  onAdoptProject: (rootDir: string) => Promise<void>;
   createDialogOpen: boolean;
   onSetCreateDialogOpen: (open: boolean) => void;
   creatingProject?: boolean;
@@ -83,6 +84,7 @@ export function InsarAssetExplorer({
   onToggleCompareRunId,
   onOpenProjectDir,
   onCreateProject,
+  onAdoptProject,
   createDialogOpen,
   onSetCreateDialogOpen,
   creatingProject = false,
@@ -90,6 +92,7 @@ export function InsarAssetExplorer({
 }: InsarAssetExplorerProps) {
   const { t } = useI18n();
   const [collapsedBuckets, setCollapsedBuckets] = useState<Record<string, boolean>>({});
+  const [dialogMode, setDialogMode] = useState<"create" | "adopt">("create");
   const [draftName, setDraftName] = useState("");
   const [draftRootDir, setDraftRootDir] = useState("");
   const [draftRecipeId, setDraftRecipeId] = useState<InsarSopRecipeId>("sop_03_hyp3_mintpy_sbas");
@@ -122,9 +125,14 @@ export function InsarAssetExplorer({
 
   const handleSubmitCreate = async (event: React.FormEvent) => {
     event.preventDefault();
-    const trimmedName = draftName.trim();
     const trimmedRoot = draftRootDir.trim();
-    if (!trimmedName || !trimmedRoot) return;
+    if (!trimmedRoot) return;
+    if (dialogMode === "adopt") {
+      await onAdoptProject(trimmedRoot);
+      return;
+    }
+    const trimmedName = draftName.trim();
+    if (!trimmedName) return;
     await onCreateProject({
       name: trimmedName,
       root_dir: trimmedRoot,
@@ -388,21 +396,59 @@ export function InsarAssetExplorer({
               </button>
             </div>
 
+            <div
+              role="tablist"
+              className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 text-xs"
+            >
+              <button
+                type="button"
+                role="tab"
+                data-testid="insar-project-mode-create-tab"
+                aria-selected={dialogMode === "create"}
+                onClick={() => setDialogMode("create")}
+                className={cn(
+                  "h-6 rounded-sp-sm px-2.5 font-medium cursor-pointer",
+                  dialogMode === "create"
+                    ? "bg-sp-surface text-sp-text"
+                    : "text-sp-text-secondary hover:text-sp-text",
+                )}
+              >
+                {t("panels.insarWorkbench.createTabNew")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="insar-project-mode-adopt-tab"
+                aria-selected={dialogMode === "adopt"}
+                onClick={() => setDialogMode("adopt")}
+                className={cn(
+                  "h-6 rounded-sp-sm px-2.5 font-medium cursor-pointer",
+                  dialogMode === "adopt"
+                    ? "bg-sp-surface text-sp-text"
+                    : "text-sp-text-secondary hover:text-sp-text",
+                )}
+              >
+                {t("panels.insarWorkbench.createTabAdopt")}
+              </button>
+            </div>
+
             <div className="space-y-3 text-xs">
-              <label className="block space-y-1">
-                <span className="font-medium text-sp-text-secondary">
-                  {t("panels.insarWorkbench.projectNameLabel")}
-                </span>
-                <input
-                  type="text"
-                  data-testid="insar-project-name-input"
-                  value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  placeholder={t("panels.insarWorkbench.projectNamePlaceholder")}
-                  required
-                  className="eo-settings-input h-8 w-full text-xs"
-                />
-              </label>
+              {dialogMode === "create" && (
+                <label className="block space-y-1">
+                  <span className="font-medium text-sp-text-secondary">
+                    {t("panels.insarWorkbench.projectNameLabel")}
+                  </span>
+                  <input
+                    type="text"
+                    data-testid="insar-project-name-input"
+                    value={draftName}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    placeholder={t("panels.insarWorkbench.projectNamePlaceholder")}
+                    required
+                    className="eo-settings-input h-8 w-full text-xs"
+                  />
+                </label>
+              )}
 
               <label className="block space-y-1">
                 <span className="font-medium text-sp-text-secondary">
@@ -428,54 +474,58 @@ export function InsarAssetExplorer({
                 </div>
               </label>
 
-              <div className="space-y-1">
-                <span className="block font-medium text-sp-text-secondary">
-                  {t("panels.insarWorkbench.initialSopLabel")}
-                </span>
-                <SpSelect
-                  data-testid="insar-project-initial-sop-select"
-                  value={draftRecipeId}
-                  options={recipeSelectOptions}
-                  onChange={(val) => setDraftRecipeId(val as InsarSopRecipeId)}
-                />
-              </div>
+              {dialogMode === "create" && (
+                <>
+                  <div className="space-y-1">
+                    <span className="block font-medium text-sp-text-secondary">
+                      {t("panels.insarWorkbench.initialSopLabel")}
+                    </span>
+                    <SpSelect
+                      data-testid="insar-project-initial-sop-select"
+                      value={draftRecipeId}
+                      options={recipeSelectOptions}
+                      onChange={(val) => setDraftRecipeId(val as InsarSopRecipeId)}
+                    />
+                  </div>
 
-              {availableStacks.length > 0 && (
-                <div className="space-y-1">
-                  <span className="block font-medium text-sp-text-secondary">
-                    {t("panels.insarWorkbench.linkManifestLabel")}
-                  </span>
-                  <SpSelect
-                    data-testid="insar-project-link-manifest-select"
-                    value={draftManifestId}
-                    options={manifestSelectOptions}
-                    onChange={setDraftManifestId}
-                  />
-                </div>
+                  {availableStacks.length > 0 && (
+                    <div className="space-y-1">
+                      <span className="block font-medium text-sp-text-secondary">
+                        {t("panels.insarWorkbench.linkManifestLabel")}
+                      </span>
+                      <SpSelect
+                        data-testid="insar-project-link-manifest-select"
+                        value={draftManifestId}
+                        options={manifestSelectOptions}
+                        onChange={setDraftManifestId}
+                      />
+                    </div>
+                  )}
+
+                  <label className="block space-y-1">
+                    <span className="font-medium text-sp-text-secondary">
+                      {t("panels.insarWorkbench.linkWorkspaceLabel")}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        data-testid="insar-project-link-ws-input"
+                        value={draftMintpyWs}
+                        onChange={(e) => setDraftMintpyWs(e.target.value)}
+                        placeholder={t("panels.insarWorkbench.projectLinkNone")}
+                        className="eo-settings-input h-8 flex-1 min-w-0 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handlePickWorkspaceDir()}
+                        className="eo-settings-btn-secondary h-8 px-2.5 text-xs shrink-0"
+                      >
+                        {t("panels.insarWorkbench.browseDirBtn")}
+                      </button>
+                    </div>
+                  </label>
+                </>
               )}
-
-              <label className="block space-y-1">
-                <span className="font-medium text-sp-text-secondary">
-                  {t("panels.insarWorkbench.linkWorkspaceLabel")}
-                </span>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    data-testid="insar-project-link-ws-input"
-                    value={draftMintpyWs}
-                    onChange={(e) => setDraftMintpyWs(e.target.value)}
-                    placeholder={t("panels.insarWorkbench.projectLinkNone")}
-                    className="eo-settings-input h-8 flex-1 min-w-0 font-mono text-xs"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handlePickWorkspaceDir()}
-                    className="eo-settings-btn-secondary h-8 px-2.5 text-xs shrink-0"
-                  >
-                    {t("panels.insarWorkbench.browseDirBtn")}
-                  </button>
-                </div>
-              </label>
 
               {createProjectError && (
                 <div
@@ -498,10 +548,16 @@ export function InsarAssetExplorer({
               <button
                 type="submit"
                 data-testid="insar-project-create-submit-btn"
-                disabled={creatingProject || !draftName.trim() || !draftRootDir.trim()}
+                disabled={
+                  creatingProject ||
+                  !draftRootDir.trim() ||
+                  (dialogMode === "create" && !draftName.trim())
+                }
                 className="eo-settings-btn-primary h-8 px-3 text-xs disabled:opacity-45"
               >
-                {t("panels.insarWorkbench.confirmCreateBtn")}
+                {dialogMode === "adopt"
+                  ? t("panels.insarWorkbench.confirmOpenBtn")
+                  : t("panels.insarWorkbench.confirmCreateBtn")}
               </button>
             </div>
           </form>

@@ -3,7 +3,7 @@ import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { isTauriDesktopHost, type SceneRow } from "@/lib/bridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
-import { ifgManifestOpenDir, type IfgStackSummary } from "@/shell/api/ifgManifest";
+import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import {
   computePipelineNodeStaleSet,
   createInsarProject,
@@ -11,7 +11,7 @@ import {
   inspectInsarProject,
   listInsarProjects,
   openInsarProject,
-  recordInsarProjectRun,
+  openInsarProjectDir,
   updateInsarProjectRecipe,
   type InsarAssetNode,
   type InsarL2EngineKind,
@@ -44,9 +44,6 @@ export interface InsarStandardWorkbenchViewProps {
   availableStacks: readonly IfgStackSummary[];
   jobsPanelNode: React.ReactNode;
   pipelineState: string | null;
-  runId: string | null;
-  pairCount: number;
-  epochCount: number;
   hasResults: boolean;
   resultMeta: string | null;
   modeQuality: InsarModeQualityVerdict | null;
@@ -55,6 +52,22 @@ export interface InsarStandardWorkbenchViewProps {
   logsByStep: ReadonlyArray<{ step: string; line: string }>;
   onDiagnoseError?: (summary?: string | null) => void;
   onInterpretResults?: () => void;
+  /** External refresh counter incremented when persistent parent records a run or binding. */
+  projectRefreshNonce?: number;
+  /** Notifies persistent parent of active project inspection so run recording survives view switches. */
+  onActiveProjectChange?: (inspection: InsarProjectInspection | null) => void;
+  /** Real IPC actions delegated straight to the persistent InsarInversionTab controller. */
+  onRequestRunPipeline?: (
+    effectiveParams: Record<string, unknown>,
+    linkedWorkspaceDir: string | null,
+  ) => void;
+  onRequestCancelPipeline?: (linkedWorkspaceDir: string | null) => void;
+  onHydrateWorkspace?: (workspaceDir: string) => void;
+  onSyncEffectiveParams?: (effectiveParams: Record<string, unknown>) => void;
+  onRequestImportLocalDir?: () => void;
+  onRequestVerifyStack?: (stackId: string) => void;
+  onRequestPrepareWorkspace?: (stackId: string) => void;
+  onRequestPushToMap?: () => void;
 }
 
 const DEFAULT_FALLBACK_NODE_ID = "l2_stack_prepare";
@@ -80,9 +93,6 @@ export function InsarStandardWorkbenchView({
   availableStacks,
   jobsPanelNode,
   pipelineState,
-  runId,
-  pairCount,
-  epochCount,
   hasResults,
   resultMeta,
   modeQuality,
@@ -91,6 +101,16 @@ export function InsarStandardWorkbenchView({
   logsByStep,
   onDiagnoseError,
   onInterpretResults,
+  projectRefreshNonce = 0,
+  onActiveProjectChange,
+  onRequestRunPipeline,
+  onRequestCancelPipeline,
+  onHydrateWorkspace,
+  onSyncEffectiveParams,
+  onRequestImportLocalDir,
+  onRequestVerifyStack,
+  onRequestPrepareWorkspace,
+  onRequestPushToMap,
 }: InsarStandardWorkbenchViewProps) {
   const { t } = useI18n();
   const [projects, setProjects] = useState<InsarProjectIndexEntry[]>([]);
@@ -106,9 +126,34 @@ export function InsarStandardWorkbenchView({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [createProjectError, setCreateProjectError] = useState<string | null>(null);
-  const prevPipelineStateRef = useRef<string | null>(null);
+  const lastHydratedWsRef = useRef<string | null>(null);
 
   const canCallProjectApi = isTauriDesktopHost() || hasInsarProjectTestAdapterForTests();
+
+  const applyInspection = useCallback(
+    (next: InsarProjectInspection | null, resetNode = false) => {
+      setInspection(next);
+      onActiveProjectChange?.(next);
+      if (next) {
+        onSyncEffectiveParams?.(next.effective_params);
+        if (resetNode) {
+          setSelectedNodeId(next.recipe.nodes[0]?.node_id ?? null);
+        } else {
+          setSelectedNodeId((prev) =>
+            prev && next.recipe.nodes.some((n) => n.node_id === prev)
+              ? prev
+              : (next.recipe.nodes[0]?.node_id ?? null),
+          );
+        }
+        const ws = next.manifest.linked_mintpy_workspace_dir?.trim() || null;
+        if (ws && ws !== lastHydratedWsRef.current) {
+          lastHydratedWsRef.current = ws;
+          onHydrateWorkspace?.(ws);
+        }
+      }
+    },
+    [onActiveProjectChange, onHydrateWorkspace, onSyncEffectiveParams],
+  );
 
   // Mutual exclusion with right assistant drawer on <1440px viewports.
   useEffect(() => {
@@ -130,85 +175,19 @@ export function InsarStandardWorkbenchView({
           null;
         if (targetId) {
           const next = await inspectInsarProject({ project_id: targetId });
-          setInspection(next);
-          setSelectedNodeId((prev) =>
-            prev && next.recipe.nodes.some((n) => n.node_id === prev)
-              ? prev
-              : (next.recipe.nodes[0]?.node_id ?? null),
-          );
+          applyInspection(next);
         }
       } catch {
         // Non-fatal; empty state remains visible.
       }
     },
-    [canCallProjectApi, inspection?.manifest.project_id],
+    [applyInspection, canCallProjectApi, inspection?.manifest.project_id],
   );
 
   useEffect(() => {
     if (!active) return;
     void refreshProjectListAndActive();
-  }, [active]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Auto-record settled MintPy runs into active project (best-effort, zero fake metrics).
-  useEffect(() => {
-    const prev = prevPipelineStateRef.current;
-    prevPipelineStateRef.current = pipelineState;
-    if (!canCallProjectApi || !inspection) return;
-    const settled =
-      pipelineState === "completed" ||
-      pipelineState === "failed" ||
-      pipelineState === "cancelled";
-    if (prev !== "running" || !settled) return;
-
-    const projectId = inspection.manifest.project_id;
-    const effectiveRunId = runId || `run_${Date.now()}`;
-    void recordInsarProjectRun({
-      project_id: projectId,
-      run: {
-        run_id: effectiveRunId,
-        recipe_id: inspection.manifest.active_recipe_id,
-        l2_engine: inspection.manifest.active_l2_engine,
-        created_at: new Date().toISOString(),
-        finished_at: new Date().toISOString(),
-        final_state: pipelineState,
-        workspace_dir: workspaceDir,
-        mintpy_dir: workspaceDir ? `${workspaceDir}/mintpy` : null,
-        snapshot_dir: null,
-        param_overrides_snapshot: { ...inspection.manifest.param_overrides },
-        metrics: {
-          pair_count: pairCount > 0 ? pairCount : null,
-          epoch_count: epochCount > 0 ? epochCount : null,
-          min_mm_yr: null,
-          max_mm_yr: null,
-          mean_mm_yr: null,
-          p98_abs_mm_yr: null,
-          valid_sampled_pixels: null,
-          duration_ms_total: null,
-        },
-        mode_quality_status: modeQuality?.status ?? null,
-        mode_quality_verdict_id: modeQuality?.verdict_id ?? null,
-        preview_png_path: null,
-        map_overlay_png_path: null,
-        map_overlay_bounds_latlon: null,
-        timeseries_base_sha256: null,
-      },
-    })
-      .then(() => inspectInsarProject({ project_id: projectId }))
-      .then((updated) => setInspection(updated))
-      .catch(() => {
-        // Best-effort run recording must never disrupt pipeline completion.
-      });
-  }, [
-    canCallProjectApi,
-    epochCount,
-    inspection,
-    modeQuality?.status,
-    modeQuality?.verdict_id,
-    pairCount,
-    pipelineState,
-    runId,
-    workspaceDir,
-  ]);
+  }, [active, projectRefreshNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSelectProject = useCallback(
     async (projectId: string) => {
@@ -216,16 +195,22 @@ export function InsarStandardWorkbenchView({
       try {
         await openInsarProject({ project_id: projectId });
         const next = await inspectInsarProject({ project_id: projectId });
-        setInspection(next);
+        lastHydratedWsRef.current = null;
         setSelectedAssetId(null);
         setSelectedCompareRunIds([]);
         setCompareMode(false);
-        setSelectedNodeId(next.recipe.nodes[0]?.node_id ?? null);
-      } catch {
-        // Keep current selection intact on failure.
+        applyInspection(next, true);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text:
+            err instanceof Error
+              ? err.message
+              : t("panels.insarWorkbench.openProjectError"),
+        });
       }
     },
-    [canCallProjectApi],
+    [applyInspection, canCallProjectApi, t],
   );
 
   const handleCreateProject = useCallback(
@@ -241,8 +226,8 @@ export function InsarStandardWorkbenchView({
         const list = await listInsarProjects();
         const next = await inspectInsarProject({ project_id: manifest.project_id });
         setProjects(list);
-        setInspection(next);
-        setSelectedNodeId(next.recipe.nodes[0]?.node_id ?? null);
+        lastHydratedWsRef.current = null;
+        applyInspection(next, true);
         setCreateDialogOpen(false);
         emitTopToast({
           tone: "success",
@@ -252,13 +237,53 @@ export function InsarStandardWorkbenchView({
         });
       } catch (err) {
         setCreateProjectError(
-          err instanceof Error ? err.message : t("panels.insarWorkbench.createProjectError"),
+          err instanceof Error
+            ? err.message
+            : t("panels.insarWorkbench.createProjectError"),
         );
       } finally {
         setCreatingProject(false);
       }
     },
-    [canCallProjectApi, t],
+    [applyInspection, canCallProjectApi, t],
+  );
+
+  const handleAdoptProject = useCallback(
+    async (rootDir: string) => {
+      if (!canCallProjectApi) {
+        setCreateProjectError(t("panels.insarWorkbench.openProjectError"));
+        return;
+      }
+      setCreatingProject(true);
+      setCreateProjectError(null);
+      try {
+        const manifest = await openInsarProject({ root_dir: rootDir });
+        const list = await listInsarProjects();
+        const next = await inspectInsarProject({ project_id: manifest.project_id });
+        setProjects(list);
+        lastHydratedWsRef.current = null;
+        setSelectedAssetId(null);
+        setSelectedCompareRunIds([]);
+        setCompareMode(false);
+        applyInspection(next, true);
+        setCreateDialogOpen(false);
+        emitTopToast({
+          tone: "success",
+          text: t("panels.insarWorkbench.projectOpenedToast", {
+            name: manifest.name,
+          }),
+        });
+      } catch (err) {
+        setCreateProjectError(
+          err instanceof Error
+            ? err.message
+            : t("panels.insarWorkbench.openProjectError"),
+        );
+      } finally {
+        setCreatingProject(false);
+      }
+    },
+    [applyInspection, canCallProjectApi, t],
   );
 
   const handleSelectRecipe = useCallback(
@@ -269,13 +294,15 @@ export function InsarStandardWorkbenchView({
           project_id: inspection.manifest.project_id,
           active_recipe_id: recipeId,
         });
-        setInspection(next);
-        setSelectedNodeId(next.recipe.nodes[0]?.node_id ?? null);
-      } catch {
-        // Preserve previous recipe on backend rejection.
+        applyInspection(next, true);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
+        });
       }
     },
-    [canCallProjectApi, inspection],
+    [applyInspection, canCallProjectApi, inspection, t],
   );
 
   const handleSelectL2Engine = useCallback(
@@ -286,12 +313,12 @@ export function InsarStandardWorkbenchView({
           project_id: inspection.manifest.project_id,
           active_l2_engine: engine,
         });
-        setInspection(next);
+        applyInspection(next);
       } catch {
         // Preserve previous engine on backend rejection.
       }
     },
-    [canCallProjectApi, inspection],
+    [applyInspection, canCallProjectApi, inspection],
   );
 
   const handleUpdateParam = useCallback(
@@ -303,12 +330,12 @@ export function InsarStandardWorkbenchView({
           project_id: inspection.manifest.project_id,
           param_overrides: merged,
         });
-        setInspection(next);
+        applyInspection(next);
       } catch {
         // Locked parameter rejections keep state truthful.
       }
     },
-    [canCallProjectApi, inspection],
+    [applyInspection, canCallProjectApi, inspection],
   );
 
   const handleResetSopDefaults = useCallback(async () => {
@@ -318,11 +345,50 @@ export function InsarStandardWorkbenchView({
         project_id: inspection.manifest.project_id,
         param_overrides: {},
       });
-      setInspection(next);
+      applyInspection(next);
     } catch {
       // Preserve previous overrides on failure.
     }
-  }, [canCallProjectApi, inspection]);
+  }, [applyInspection, canCallProjectApi, inspection]);
+
+  const handleBindStack = useCallback(
+    async (manifestId: string | null) => {
+      if (!canCallProjectApi || !inspection) return;
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: inspection.manifest.project_id,
+          linked_manifest_id: manifestId,
+        });
+        applyInspection(next);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
+        });
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection, t],
+  );
+
+  const handleBindWorkspace = useCallback(
+    async (nextWs: string | null) => {
+      if (!canCallProjectApi || !inspection) return;
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: inspection.manifest.project_id,
+          linked_mintpy_workspace_dir: nextWs,
+        });
+        lastHydratedWsRef.current = null;
+        applyInspection(next);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
+        });
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection, t],
+  );
 
   const handleSelectAsset = useCallback((asset: InsarAssetNode) => {
     setSelectedAssetId(asset.asset_id);
@@ -349,12 +415,24 @@ export function InsarStandardWorkbenchView({
     });
   }, []);
 
-  const handleOpenDir = useCallback((dirPath: string) => {
-    if (!isTauriDesktopHost()) return;
-    void ifgManifestOpenDir({ dir_path: dirPath }).catch(() => {
-      // Best-effort OS reveal
-    });
-  }, []);
+  const handleOpenDir = useCallback(
+    (targetPath: string) => {
+      if (!canCallProjectApi || !inspection) return;
+      void openInsarProjectDir({
+        project_id: inspection.manifest.project_id,
+        target_path: targetPath || null,
+      }).catch((err) => {
+        emitTopToast({
+          tone: "danger",
+          text:
+            err instanceof Error
+              ? err.message
+              : t("panels.insarWorkbench.openDirError"),
+        });
+      });
+    },
+    [canCallProjectApi, inspection, t],
+  );
 
   const activeRecipe = inspection?.recipe ?? null;
   const activeNode = useMemo(() => {
@@ -380,13 +458,11 @@ export function InsarStandardWorkbenchView({
     return inspection.qc_reports.find((r) => r.node_id === activeNode.node_id) ?? null;
   }, [activeNode, inspection]);
 
+  // STRICTLY bound to manifest.linked_manifest_id — never silently fall back to availableStacks[0].
   const linkedStack = useMemo(() => {
     const mid = inspection?.manifest.linked_manifest_id;
-    if (mid) {
-      const matched = availableStacks.find((st) => st.stack_id === mid);
-      if (matched) return matched;
-    }
-    return availableStacks[0] ?? null;
+    if (!mid) return null;
+    return availableStacks.find((st) => st.stack_id === mid) ?? null;
   }, [availableStacks, inspection?.manifest.linked_manifest_id]);
 
   const handleSwitchToHyp3Cloud = useCallback(() => {
@@ -418,7 +494,10 @@ export function InsarStandardWorkbenchView({
         projects={projects}
         activeProjectId={inspection?.manifest.project_id ?? null}
         onSelectProject={(id) => void handleSelectProject(id)}
-        onRequestCreateProject={() => setCreateDialogOpen(true)}
+        onRequestCreateProject={() => {
+          setCreateProjectError(null);
+          setCreateDialogOpen(true);
+        }}
         availableRecipes={inspection?.available_recipes ?? []}
         activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
         onSelectRecipe={(id) => void handleSelectRecipe(id)}
@@ -447,8 +526,19 @@ export function InsarStandardWorkbenchView({
         selectedNodeId={activeNode?.node_id ?? null}
         onSelectNode={(nid) => setSelectedNodeId(nid)}
         runningPipeline={pipelineState === "running"}
-        onRunPipeline={() => onSwitchToClassicStep("04")}
-        onCancelPipeline={() => onSwitchToClassicStep("04")}
+        onRunPipeline={() => {
+          if (!inspection || !onRequestRunPipeline) return;
+          onRequestRunPipeline(
+            inspection.effective_params,
+            inspection.manifest.linked_mintpy_workspace_dir ?? workspaceDir,
+          );
+        }}
+        onCancelPipeline={() => {
+          if (!onRequestCancelPipeline) return;
+          onRequestCancelPipeline(
+            inspection?.manifest.linked_mintpy_workspace_dir ?? workspaceDir,
+          );
+        }}
         canRunPipeline={canRunCurrentPipeline}
       />
 
@@ -499,6 +589,7 @@ export function InsarStandardWorkbenchView({
           onToggleCompareRunId={handleToggleCompareRunId}
           onOpenProjectDir={handleOpenDir}
           onCreateProject={handleCreateProject}
+          onAdoptProject={handleAdoptProject}
           createDialogOpen={createDialogOpen}
           onSetCreateDialogOpen={setCreateDialogOpen}
           creatingProject={creatingProject}
@@ -528,6 +619,22 @@ export function InsarStandardWorkbenchView({
             onDiagnoseError={onDiagnoseError}
             onInterpretResults={onInterpretResults}
             modeQuality={modeQuality}
+            availableStacks={availableStacks}
+            linkedManifestId={inspection?.manifest.linked_manifest_id ?? null}
+            linkedWorkspaceDir={inspection?.manifest.linked_mintpy_workspace_dir ?? null}
+            onBindStack={(mid) => void handleBindStack(mid)}
+            onBindWorkspace={(ws) => void handleBindWorkspace(ws)}
+            onImportLocalDir={onRequestImportLocalDir}
+            onVerifyBoundStack={
+              linkedStack && onRequestVerifyStack
+                ? () => onRequestVerifyStack(linkedStack.stack_id)
+                : undefined
+            }
+            onPrepareBoundWorkspace={
+              linkedStack && onRequestPrepareWorkspace
+                ? () => onRequestPrepareWorkspace(linkedStack.stack_id)
+                : undefined
+            }
           />
         </div>
 
@@ -554,6 +661,7 @@ export function InsarStandardWorkbenchView({
             workspaceDir={workspaceDir}
             onOpenClassicStep={(step) => onSwitchToClassicStep(step)}
             onInterpretResults={onInterpretResults}
+            onPushToMap={onRequestPushToMap}
           />
         </div>
       </div>

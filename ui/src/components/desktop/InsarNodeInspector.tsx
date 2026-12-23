@@ -15,6 +15,7 @@ import {
 } from "@/lib/insarPipelineFormatting";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
+import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
 import type {
   InsarL2EngineKind,
@@ -42,6 +43,14 @@ export interface InsarNodeInspectorProps {
   onDiagnoseError?: (summary?: string | null) => void;
   onInterpretResults?: () => void;
   modeQuality?: InsarModeQualityVerdict | null;
+  availableStacks?: readonly IfgStackSummary[];
+  linkedManifestId?: string | null;
+  linkedWorkspaceDir?: string | null;
+  onBindStack?: (manifestId: string | null) => void;
+  onBindWorkspace?: (workspaceDir: string | null) => void;
+  onImportLocalDir?: () => void;
+  onVerifyBoundStack?: () => void;
+  onPrepareBoundWorkspace?: () => void;
 }
 
 function qcToneClass(status: StageQcStatus, isStale: boolean): string {
@@ -102,9 +111,18 @@ export function InsarNodeInspector({
   onDiagnoseError,
   onInterpretResults,
   modeQuality = null,
+  availableStacks = [],
+  linkedManifestId = null,
+  linkedWorkspaceDir = null,
+  onBindStack,
+  onBindWorkspace,
+  onImportLocalDir,
+  onVerifyBoundStack,
+  onPrepareBoundWorkspace,
 }: InsarNodeInspectorProps) {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<InspectorTab>("params");
+  const [workspaceDraft, setWorkspaceDraft] = useState<string>(linkedWorkspaceDir ?? "");
 
   if (!recipe || !node) {
     return (
@@ -244,7 +262,11 @@ export function InsarNodeInspector({
     }
 
     if (key === "unwrap_error_method") {
-      const strVal = typeof val === "string" ? val : "no";
+      const rawVal = typeof val === "string" ? val : "no";
+      const strVal =
+        rawVal.toLowerCase().replace(/-/g, "_") === "bridging_phase_closure"
+          ? "bridging+phase_closure"
+          : rawVal;
       return (
         <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
           <div className="flex items-center justify-between gap-2">
@@ -288,6 +310,7 @@ export function InsarNodeInspector({
               { value: "height_correlation", label: "height_correlation" },
               { value: "pyaps", label: "pyaps (ERA5)" },
               { value: "gacos", label: "gacos" },
+              { value: "opera", label: t("panels.insarWorkbench.operaTropoLabel") },
             ]}
             onChange={(v) => onUpdateParam(key, v)}
           />
@@ -385,15 +408,94 @@ export function InsarNodeInspector({
       );
     }
     if (node.node_id === "l2_stack_prepare" || node.node_id === "l1_external_import") {
+      const stackOpts = [
+        { value: "", label: t("panels.insarWorkbench.projectLinkNone") },
+        ...availableStacks.map((st) => ({
+          value: st.stack_id,
+          label: `${st.name} (${st.ready_product_count})`,
+        })),
+      ];
       return (
-        <button
-          type="button"
-          onClick={() => onOpenClassicStep("03")}
-          className="eo-settings-btn-secondary h-8 w-full justify-between px-3 text-xs"
-        >
-          <span>{t("panels.insarWorkbench.prepareWorkspaceBtn")}</span>
-          <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-        </button>
+        <div className="space-y-3">
+          {onBindStack && (
+            <div className="space-y-1">
+              <span className="block text-xs font-medium text-sp-text-secondary">
+                {t("panels.insarWorkbench.bindStackLabel")}
+              </span>
+              <SpSelect
+                data-testid="insar-node-bind-stack-select"
+                value={linkedManifestId ?? ""}
+                options={stackOpts}
+                onChange={(v) => onBindStack(v || null)}
+              />
+            </div>
+          )}
+          {onBindWorkspace && (
+            <div className="space-y-1">
+              <span className="block text-xs font-medium text-sp-text-secondary">
+                {t("panels.insarWorkbench.bindWorkspaceLabel")}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="insar-node-bind-ws-input"
+                  value={workspaceDraft}
+                  onChange={(e) => setWorkspaceDraft(e.target.value)}
+                  placeholder={linkedWorkspaceDir || t("panels.insarWorkbench.projectLinkNone")}
+                  className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  data-testid="insar-node-bind-ws-apply-btn"
+                  onClick={() => onBindWorkspace(workspaceDraft.trim() || null)}
+                  className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
+                >
+                  {t("panels.insarWorkbench.applyBindingBtn")}
+                </button>
+              </div>
+            </div>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            {onImportLocalDir && (
+              <button
+                type="button"
+                data-testid="insar-node-import-local-btn"
+                onClick={onImportLocalDir}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+              >
+                {t("panels.insarWorkbench.importLocalDirBtn")}
+              </button>
+            )}
+            {onVerifyBoundStack && linkedManifestId && (
+              <button
+                type="button"
+                data-testid="insar-node-verify-stack-btn"
+                onClick={onVerifyBoundStack}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+              >
+                {t("panels.insarWorkbench.verifyStackBtn")}
+              </button>
+            )}
+            {onPrepareBoundWorkspace && linkedManifestId && (
+              <button
+                type="button"
+                data-testid="insar-node-prepare-ws-btn"
+                onClick={onPrepareBoundWorkspace}
+                className="eo-settings-btn-primary h-7 px-2.5 text-xs"
+              >
+                {t("panels.insarWorkbench.prepareWorkspaceBtn")}
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenClassicStep("03")}
+            className="eo-settings-btn-secondary h-8 w-full justify-between px-3 text-xs"
+          >
+            <span>{t("panels.insarWorkbench.openDetailStepBtn")}</span>
+            <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+          </button>
+        </div>
       );
     }
     if (node.node_id === "post_process") {

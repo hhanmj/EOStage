@@ -5,11 +5,16 @@ import React from "react";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { setCurrentLocale } from "@/i18n";
 import {
+  setInsarMintpyTestAdapterForTests,
+  type InsarPipelineRunRequest,
+} from "@/shell/api/insarMintpy";
+import {
   setInsarProjectTestAdapterForTests,
   type InsarL2EngineKind,
   type InsarProjectIndexEntry,
   type InsarProjectInspection,
   type InsarProjectManifest,
+  type InsarProjectRecordRunRequest,
   type InsarSopRecipe,
   type InsarSopRecipeId,
   type StageQcReport,
@@ -535,6 +540,7 @@ const mintpyReadyReport = async () => ({
 afterEach(() => {
   cleanup();
   setInsarProjectTestAdapterForTests(null);
+  setInsarMintpyTestAdapterForTests(null);
   setCurrentLocale("zh-CN");
 });
 
@@ -805,6 +811,421 @@ test("View mode switch toggles cleanly between Workbench and Classic 01-05 Steps
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-standard-workbench") !== null);
     });
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+  }
+});
+
+test("Carbon R1: adopt dialog preserves existing project, openDir uses managed IPC, opera tropo exists, unbound stack is honest, and preview data URL renders", async () => {
+  setCurrentLocale("zh-CN");
+  let adoptedRoot: string | null = null;
+  let openDirCall: { project_id: string; target_path?: string | null } | null = null;
+  const baseRecipe = BUILTIN_RECIPES[2];
+  const manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_r1",
+    name: "R1 Audit Case",
+    root_dir: "/virtual/proj_r1",
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T01:00:00Z",
+    active_recipe_id: "sop_03_hyp3_mintpy_sbas",
+    active_l2_engine: "hyp3_cloud",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: null,
+    aoi_summary: null,
+    param_overrides: {},
+    runs: [
+      {
+        run_id: "run_r1_a",
+        recipe_id: "sop_03_hyp3_mintpy_sbas",
+        l2_engine: "hyp3_cloud",
+        created_at: "2026-12-23T00:10:00Z",
+        finished_at: "2026-12-23T00:11:00Z",
+        final_state: "completed",
+        workspace_dir: null,
+        mintpy_dir: null,
+        snapshot_dir: "/virtual/proj_r1/04_Inversion_Runs/run_r1_a",
+        param_overrides_snapshot: {},
+        metrics: { pair_count: 10, epoch_count: 5 },
+        mode_quality_status: "PASS",
+        mode_quality_verdict_id: "vq_a",
+        preview_png_path: "/virtual/proj_r1/04_Inversion_Runs/run_r1_a/velocity_preview.png",
+        preview_png_data_url: "data:image/png;base64,iVBORw0KGgo=",
+      },
+      {
+        run_id: "run_r1_b",
+        recipe_id: "sop_03_hyp3_mintpy_sbas",
+        l2_engine: "hyp3_cloud",
+        created_at: "2026-12-23T00:20:00Z",
+        finished_at: "2026-12-23T00:21:00Z",
+        final_state: "completed",
+        workspace_dir: null,
+        mintpy_dir: null,
+        snapshot_dir: "/virtual/proj_r1/04_Inversion_Runs/run_r1_b",
+        param_overrides_snapshot: {},
+        metrics: { pair_count: 10, epoch_count: 5 },
+        mode_quality_status: "RISK",
+        mode_quality_verdict_id: "vq_b",
+        preview_png_path: null,
+        preview_png_data_url: null,
+      },
+    ],
+  };
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    openProject: async (req) => {
+      if (req.root_dir) adoptedRoot = req.root_dir;
+      return manifest;
+    },
+    inspectProject: async () => ({
+      manifest,
+      recipe: baseRecipe,
+      available_recipes: BUILTIN_RECIPES,
+      assets: {
+        project_root: manifest.root_dir,
+        scanned_at: "2026-12-23T01:00:00Z",
+        buckets: [
+          {
+            bucket_key: "04_inversion_runs",
+            dir_name: "04_Inversion_Runs",
+            dir_path: `${manifest.root_dir}/04_Inversion_Runs`,
+            exists_on_disk: true,
+            items: manifest.runs.map((r) => ({
+              asset_id: `run:${r.run_id}`,
+              bucket: "04_inversion_runs",
+              label: `${r.run_id} [${r.final_state}]`,
+              abs_path: r.snapshot_dir ?? "",
+              size_bytes: null,
+              exists_on_disk: true,
+              producer_node_id: "post_process",
+              run_id: r.run_id,
+              metadata_hint: r.mode_quality_status ?? null,
+            })),
+            empty_reason: null,
+            truncated: false,
+          },
+        ],
+        total_entries_scanned: 2,
+        truncated: false,
+      },
+      qc_reports: [],
+      effective_params: { tropo_method: "no", network_min_coherence: 0.45 },
+    }),
+    openDir: async (req) => {
+      openDirCall = req;
+      return { opened_dir: req.target_path ?? manifest.root_dir };
+    },
+  });
+
+  const originalWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: mintpyReadyReport,
+      }),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-project-open-dir-btn") !== null);
+    });
+
+    // Managed openDir IPC is called with project_id
+    fireEvent.click(view.getByTestId("insar-project-open-dir-btn"));
+    await waitFor(() => {
+      assert.deepEqual(openDirCall, {
+        project_id: "proj_r1",
+        target_path: "/virtual/proj_r1",
+      });
+    });
+
+    // Unbound stack shows honest prompt (no implicit fallback to availableStacks[0])
+    fireEvent.click(view.getByTestId("insar-pipeline-node-l2_stack_prepare"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-viewport-unbound-stack-hint") !== null);
+    });
+
+    // tropo_method selector includes 'opera' option
+    fireEvent.click(view.getByTestId("insar-pipeline-node-correct_troposphere"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-param-tropo_method") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-param-tropo_method"));
+    await waitFor(() => {
+      assert.ok(view.getByRole("option", { name: /opera/i }) !== null);
+    });
+    fireEvent.click(view.getByRole("option", { name: /opera/i }));
+
+    // Compare runs renders data:image/png;base64 preview safely
+    fireEvent.click(view.getByTestId("insar-compare-runs-toggle"));
+    fireEvent.click(view.getByTestId("insar-compare-run-checkbox-run_r1_a"));
+    fireEvent.click(view.getByTestId("insar-compare-run-checkbox-run_r1_b"));
+    await waitFor(() => {
+      const img = view.getByTestId("insar-run-compare-img-run_r1_a") as HTMLImageElement;
+      assert.ok(img.getAttribute("src")?.startsWith("data:image/png;base64,"));
+    });
+
+    // Adopt existing project mode calls openProject({ root_dir })
+    fireEvent.click(view.getByTestId("insar-project-create-btn"));
+    fireEvent.click(view.getByTestId("insar-project-mode-adopt-tab"));
+    fireEvent.change(view.getByTestId("insar-project-root-input"), {
+      target: { value: "/virtual/existing_proj" },
+    });
+    fireEvent.click(view.getByTestId("insar-project-create-submit-btn"));
+    await waitFor(() => {
+      assert.equal(adoptedRoot, "/virtual/existing_proj");
+      assert.ok(view.queryByTestId("insar-project-create-dialog") === null);
+    });
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+  }
+});
+
+test("Carbon R1: quick Run/Cancel execute real MintPy IPC with all 7 SOP params and record real run metrics", async () => {
+  setCurrentLocale("zh-CN");
+  let capturedRunReq: InsarPipelineRunRequest | null = null;
+  let capturedCancelWs: string | null = null;
+  let capturedRecordedRun: InsarProjectRecordRunRequest | null = null;
+  let resolveRunPromise: ((value: {
+    run_id: string;
+    state: "completed";
+    workspace_dir: string;
+    mintpy_dir: string;
+    current_step: null;
+    started_at: string;
+    updated_at: string;
+    finished_at: string;
+    steps: never[];
+    logs_tail: never[];
+    error: null;
+    mode_quality: {
+      schema_version: number;
+      verdict_id: string;
+      status: "RISK";
+      mode: string;
+      reason_codes: string[];
+      summary_zh: string;
+      summary_en: string;
+      metrics: Record<string, unknown>;
+    };
+  }) => void) | null = null;
+
+  const baseRecipe = BUILTIN_RECIPES[2];
+  const manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_ipc",
+    name: "IPC Run Case",
+    root_dir: "/virtual/proj_ipc",
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T01:00:00Z",
+    active_recipe_id: "sop_03_hyp3_mintpy_sbas",
+    active_l2_engine: "hyp3_cloud",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: "/virtual/ws_ipc",
+    aoi_summary: null,
+    param_overrides: {
+      network_coherence_based: false,
+      network_min_coherence: 0.38,
+      network_keep_min_span_tree: false,
+      reference_lalo: "35.12,139.65",
+      unwrap_error_method: "bridging_phase_closure",
+      tropo_method: "opera",
+      inversion_weight_func: "fim",
+    },
+    runs: [],
+  };
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    openProject: async () => manifest,
+    inspectProject: async () => ({
+      manifest,
+      recipe: baseRecipe,
+      available_recipes: BUILTIN_RECIPES,
+      assets: {
+        project_root: manifest.root_dir,
+        scanned_at: "2026-12-23T01:00:00Z",
+        buckets: [],
+        total_entries_scanned: 0,
+        truncated: false,
+      },
+      qc_reports: [],
+      effective_params: { ...manifest.param_overrides },
+    }),
+    recordRun: async (req) => {
+      capturedRecordedRun = req;
+      manifest.runs = [req.run];
+      return manifest;
+    },
+  });
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: async () => ({
+      run_id: "",
+      state: "idle",
+      workspace_dir: "/virtual/ws_ipc",
+      mintpy_dir: "/virtual/ws_ipc/mintpy",
+      current_step: null,
+      started_at: null,
+      updated_at: null,
+      finished_at: null,
+      steps: [],
+      logs_tail: [],
+      error: null,
+    }),
+    runPipeline: async (req) => {
+      capturedRunReq = req;
+      return new Promise((resolve) => {
+        resolveRunPromise = resolve;
+      });
+    },
+    cancelRun: async (ws) => {
+      capturedCancelWs = ws;
+      return true;
+    },
+    applyCorrections: async () => ({
+      mode_quality: {
+        schema_version: 1,
+        verdict_id: "vq_ipc_1",
+        status: "RISK",
+        mode: "sbas",
+        reason_codes: [],
+        summary_zh: "ok",
+        summary_en: "ok",
+        metrics: {},
+      },
+    }),
+    queryResult: async () => ({
+      status: "ok",
+      shape: [0, 0],
+      stats: {
+        min_mm_yr: -31.5,
+        max_mm_yr: 12.4,
+        mean_mm_yr: -1.8,
+        p98_abs_mm_yr: 24.0,
+        valid_sampled_pixels: 8420,
+      },
+      preview_png_path: "/virtual/ws_ipc/mintpy/derived/velocity_preview.png",
+      map_overlay_png_path: "/virtual/ws_ipc/mintpy/derived/velocity_overlay.png",
+      map_overlay_bounds_latlon: [34.9, 139.4, 35.4, 139.9],
+      provenance: {
+        timeseries_base_sha256: "abc123def456",
+      },
+      mode_quality: {
+        schema_version: 1,
+        verdict_id: "vq_ipc_1",
+        status: "RISK",
+        mode: "sbas",
+        reason_codes: [],
+        summary_zh: "ok",
+        summary_en: "ok",
+        metrics: {},
+      },
+    }),
+  });
+
+  const originalWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: mintpyReadyReport,
+      }),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-pipeline-quick-run-btn") !== null);
+      assert.equal(
+        (view.getByTestId("insar-pipeline-quick-run-btn") as HTMLButtonElement).disabled,
+        false,
+      );
+    });
+
+    fireEvent.click(view.getByTestId("insar-pipeline-quick-run-btn"));
+
+    await waitFor(() => {
+      assert.ok(capturedRunReq !== null);
+      assert.ok(view.getByTestId("insar-pipeline-quick-cancel-btn") !== null);
+    });
+
+    assert.equal(capturedRunReq!.workspace_dir, "/virtual/ws_ipc");
+    assert.equal(capturedRunReq!.params?.network_coherence_based, false);
+    assert.equal(capturedRunReq!.params?.network_min_coherence, 0.38);
+    assert.equal(capturedRunReq!.params?.network_keep_min_span_tree, false);
+    assert.equal(capturedRunReq!.params?.reference_lalo, "35.12,139.65");
+    assert.equal(capturedRunReq!.params?.unwrap_error_method, "bridging+phase_closure");
+    assert.equal(capturedRunReq!.params?.tropo_method, "opera");
+    assert.equal(capturedRunReq!.params?.inversion_weight_func, "fim");
+
+    // Cancel IPC invokes real cancelRun on bound workspace
+    fireEvent.click(view.getByTestId("insar-pipeline-quick-cancel-btn"));
+    await waitFor(() => {
+      assert.equal(capturedCancelWs, "/virtual/ws_ipc");
+    });
+
+    // Resolve run and verify persistent run recording populates real metrics
+    resolveRunPromise!({
+      run_id: "run_ipc_2026",
+      state: "completed",
+      workspace_dir: "/virtual/ws_ipc",
+      mintpy_dir: "/virtual/ws_ipc/mintpy",
+      current_step: null,
+      started_at: "2026-12-23T01:00:00Z",
+      updated_at: "2026-12-23T01:01:00Z",
+      finished_at: "2026-12-23T01:01:00Z",
+      steps: [],
+      logs_tail: [],
+      error: null,
+      mode_quality: {
+        schema_version: 1,
+        verdict_id: "vq_ipc_1",
+        status: "RISK",
+        mode: "sbas",
+        reason_codes: [],
+        summary_zh: "ok",
+        summary_en: "ok",
+        metrics: {},
+      },
+    });
+
+    await waitFor(() => {
+      assert.ok(capturedRecordedRun !== null);
+    });
+    assert.equal(capturedRecordedRun!.project_id, "proj_ipc");
+    assert.equal(capturedRecordedRun!.run.run_id, "run_ipc_2026");
+    assert.equal(capturedRecordedRun!.run.mintpy_dir, "/virtual/ws_ipc/mintpy");
+    assert.equal(capturedRecordedRun!.run.metrics.min_mm_yr, -31.5);
+    assert.equal(capturedRecordedRun!.run.metrics.max_mm_yr, 12.4);
+    assert.equal(capturedRecordedRun!.run.metrics.mean_mm_yr, -1.8);
+    assert.equal(capturedRecordedRun!.run.metrics.p98_abs_mm_yr, 24.0);
+    assert.equal(capturedRecordedRun!.run.metrics.valid_sampled_pixels, 8420);
+    assert.equal(capturedRecordedRun!.run.mode_quality_status, "RISK");
+    assert.equal(capturedRecordedRun!.run.mode_quality_verdict_id, "vq_ipc_1");
+    assert.equal(capturedRecordedRun!.run.timeseries_base_sha256, "abc123def456");
+    assert.deepEqual(capturedRecordedRun!.run.map_overlay_bounds_latlon, [34.9, 139.4, 35.4, 139.9]);
   } finally {
     Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
   }

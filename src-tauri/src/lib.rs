@@ -2836,6 +2836,7 @@ fn run_desktop_with_application_service(
             commands::insar_project_inspect,
             commands::insar_project_update_recipe,
             commands::insar_project_record_run,
+            commands::insar_project_open_dir,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
             commands::desktop_last_download_dir_get,

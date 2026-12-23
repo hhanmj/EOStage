@@ -80,7 +80,15 @@ import { InsarBaselineNetworkChart } from "./InsarBaselineNetworkChart";
 import {
   InsarInversionTab,
   type InsarInversionRuntimeSummary,
+  type InsarInversionWorkbenchController,
+  type InsarPipelineSettledEvent,
 } from "./InsarInversionTab";
+import {
+  hasInsarProjectTestAdapterForTests,
+  recordInsarProjectRun,
+  updateInsarProjectRecipe,
+  type InsarProjectInspection,
+} from "@/shell/api/insarProject";
 import { Hyp3JobsPanel } from "./Hyp3JobsPanel";
 import {
   InsarWorkflowStepper,
@@ -235,6 +243,90 @@ export function InsarProcessingPage({
   const [entryStacks, setEntryStacks] = useState<IfgStackSummary[]>([]);
   const [inversionRuntime, setInversionRuntime] =
     useState<InsarInversionRuntimeSummary | null>(null);
+  const [projectRefreshNonce, setProjectRefreshNonce] = useState<number>(0);
+  const workbenchControllerRef = useRef<InsarInversionWorkbenchController | null>(null);
+  const activeProjectRef = useRef<InsarProjectInspection | null>(null);
+
+  const handlePipelineSettled = useCallback(
+    (evt: InsarPipelineSettledEvent) => {
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      if (!(isTauriDesktopHost() || hasInsarProjectTestAdapterForTests())) return;
+      const projectId = proj.manifest.project_id;
+      void recordInsarProjectRun({
+        project_id: projectId,
+        run: {
+          run_id: evt.runId,
+          recipe_id: proj.manifest.active_recipe_id,
+          l2_engine: proj.manifest.active_l2_engine,
+          created_at: new Date().toISOString(),
+          finished_at: new Date().toISOString(),
+          final_state: evt.finalState,
+          workspace_dir: evt.workspaceDir,
+          mintpy_dir: evt.mintpyDir,
+          snapshot_dir: null,
+          param_overrides_snapshot: evt.paramsSnapshot,
+          metrics: {
+            pair_count: evt.pairCount,
+            epoch_count: evt.epochCount,
+            min_mm_yr: evt.minMmYr,
+            max_mm_yr: evt.maxMmYr,
+            mean_mm_yr: evt.meanMmYr,
+            p98_abs_mm_yr: evt.p98AbsMmYr,
+            valid_sampled_pixels: evt.validSampledPixels,
+            duration_ms_total: evt.durationMsTotal,
+          },
+          mode_quality_status: evt.modeQualityStatus,
+          mode_quality_verdict_id: evt.modeQualityVerdictId,
+          preview_png_path: evt.previewPngPath,
+          map_overlay_png_path: evt.mapOverlayPngPath,
+          map_overlay_bounds_latlon: evt.mapOverlayBoundsLatLon,
+          timeseries_base_sha256: evt.timeseriesBaseSha256,
+        },
+      })
+        .then(() => {
+          setProjectRefreshNonce((n) => n + 1);
+        })
+        .catch(() => {
+          // Best-effort run recording must never disrupt pipeline completion.
+        });
+    },
+    [],
+  );
+
+  const handleStackOrWorkspaceBound = useCallback(
+    (binding: { stackId?: string | null; workspaceDir?: string | null }) => {
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      if (!(isTauriDesktopHost() || hasInsarProjectTestAdapterForTests())) return;
+      const req: {
+        project_id: string;
+        linked_manifest_id?: string | null;
+        linked_mintpy_workspace_dir?: string | null;
+      } = { project_id: proj.manifest.project_id };
+      let changed = false;
+      if (binding.stackId && binding.stackId !== proj.manifest.linked_manifest_id) {
+        req.linked_manifest_id = binding.stackId;
+        changed = true;
+      }
+      if (
+        binding.workspaceDir &&
+        binding.workspaceDir !== proj.manifest.linked_mintpy_workspace_dir
+      ) {
+        req.linked_mintpy_workspace_dir = binding.workspaceDir;
+        changed = true;
+      }
+      if (!changed) return;
+      void updateInsarProjectRecipe(req)
+        .then(() => {
+          setProjectRefreshNonce((n) => n + 1);
+        })
+        .catch(() => {
+          // Non-fatal auto-link attempt.
+        });
+    },
+    [],
+  );
 
   const refreshEntryStackCount = useCallback(async () => {
     if (!(isTauriDesktopHost() || hasIfgManifestTestAdapterForTests())) return;
@@ -1813,9 +1905,6 @@ export function InsarProcessingPage({
             />
           }
           pipelineState={inversionRuntime?.pipelineState ?? null}
-          runId={inversionRuntime?.runId ?? null}
-          pairCount={inversionRuntime?.pairCount ?? 0}
-          epochCount={inversionRuntime?.epochCount ?? 0}
           hasResults={Boolean(inversionRuntime?.hasResults)}
           resultMeta={inversionRuntime?.resultMeta ?? null}
           modeQuality={inversionRuntime?.modeQuality ?? null}
@@ -1826,6 +1915,40 @@ export function InsarProcessingPage({
             triggerAssistantScenario("pipeline_error", summary)
           }
           onInterpretResults={() => triggerAssistantScenario("interpret_result")}
+          projectRefreshNonce={projectRefreshNonce}
+          onActiveProjectChange={(insp) => {
+            activeProjectRef.current = insp;
+          }}
+          onRequestRunPipeline={(eff, linkedWs) => {
+            void workbenchControllerRef.current?.runPipeline(eff, linkedWs);
+          }}
+          onRequestCancelPipeline={(linkedWs) => {
+            void workbenchControllerRef.current?.cancelPipeline(linkedWs);
+          }}
+          onHydrateWorkspace={(ws) => {
+            void workbenchControllerRef.current?.hydrateWorkspace(ws);
+          }}
+          onSyncEffectiveParams={(eff) => {
+            workbenchControllerRef.current?.syncEffectiveParams(eff);
+          }}
+          onRequestImportLocalDir={() => {
+            void workbenchControllerRef.current?.importLocalDir();
+            setActiveModule("03");
+            setViewMode("classic_steps");
+          }}
+          onRequestVerifyStack={(stackId) => {
+            void workbenchControllerRef.current?.verifyStack(stackId);
+          }}
+          onRequestPrepareWorkspace={(stackId) => {
+            void workbenchControllerRef.current?.prepareWorkspace(stackId);
+          }}
+          onRequestPushToMap={
+            onPushToMap
+              ? () => {
+                  workbenchControllerRef.current?.pushOverviewToMap();
+                }
+              : undefined
+          }
         />
       )}
 
@@ -2062,6 +2185,9 @@ export function InsarProcessingPage({
             externalParamPatch={step04ParamPatch}
             step03RightPaneOpen={step03RightPaneOpen}
             step04LeftPaneOpen={step04LeftPaneOpen}
+            workbenchControllerRef={workbenchControllerRef}
+            onPipelineSettled={handlePipelineSettled}
+            onStackOrWorkspaceBound={handleStackOrWorkspaceBound}
           />
         </div>
         {activeTab === "compose" &&

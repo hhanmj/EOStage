@@ -116,7 +116,15 @@ export function InsarRunCompareView({
   ];
 
   const renderPreviewBox = (run: InsarProjectRunEntry, tag: string) => {
-    const canRender = isRenderablePreviewUrl(run.preview_png_path);
+    const dataUrl =
+      run.preview_png_data_url && isRenderablePreviewUrl(run.preview_png_data_url)
+        ? run.preview_png_data_url
+        : null;
+    const directUrl =
+      !dataUrl && isRenderablePreviewUrl(run.preview_png_path)
+        ? run.preview_png_path ?? null
+        : null;
+    const imgSrc = dataUrl ?? directUrl;
     return (
       <div className="min-w-0 space-y-1.5">
         <div className="flex items-center justify-between gap-2 text-xs">
@@ -125,9 +133,10 @@ export function InsarRunCompareView({
           </span>
           <span className="text-sp-text-muted shrink-0">{run.final_state}</span>
         </div>
-        {canRender ? (
+        {imgSrc ? (
           <img
-            src={run.preview_png_path ?? ""}
+            src={imgSrc}
+            data-testid={`insar-run-compare-img-${run.run_id}`}
             alt={run.run_id}
             className="w-full max-h-[260px] object-contain rounded-sp-sm border border-sp-line bg-sp-canvas"
           />

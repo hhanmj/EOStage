@@ -1185,7 +1185,7 @@ pub fn list_operators(app_data_dir: &Path) -> Vec<InsarOperatorDescriptor> {
     ]
 }
 
-fn locate_effective_input_root(input_dir: &Path, workspace_dir: &Path) -> PathBuf {
+pub(crate) fn locate_effective_input_root(input_dir: &Path, workspace_dir: &Path) -> PathBuf {
     let aligned = workspace_dir.join("aligned");
     if aligned.join("clip_manifest.json").is_file() {
         return aligned;
@@ -1225,7 +1225,7 @@ fn has_file_with_suffix(dir: &Path, suffixes: &[&str]) -> bool {
     false
 }
 
-fn collect_relative_pair_signature(input_root: &Path) -> Vec<String> {
+pub(crate) fn collect_relative_pair_signature(input_root: &Path) -> Vec<String> {
     let mut rows = Vec::new();
     let Ok(entries) = fs::read_dir(input_root) else {
         return rows;
@@ -1705,7 +1705,14 @@ pub fn compute_portable_stage_fingerprint(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| s.to_ascii_lowercase().replace('-', "_"))
+                .map(|s| {
+                    let lower = s.to_ascii_lowercase().replace('-', "_");
+                    if lower == "bridging_phase_closure" {
+                        "bridging+phase_closure".to_owned()
+                    } else {
+                        lower
+                    }
+                })
                 .unwrap_or_else(|| "no".to_owned());
             let min_area = params
                 .unwrap_conn_comp_min_area
@@ -1853,7 +1860,7 @@ fn invalidate_stage_and_downstream(mintpy_dir: &Path, from_index: usize) {
     }
 }
 
-fn stage_expected_outputs_exist(mintpy_dir: &Path, step: &str) -> bool {
+pub(crate) fn stage_expected_outputs_exist(mintpy_dir: &Path, step: &str) -> bool {
     match step {
         "load_data" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
         "modify_network" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
@@ -3410,6 +3417,28 @@ pub fn apply_corrections(
     Ok(report)
 }
 
+const MAX_PREVIEW_PNG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Safely base64-encodes a non-symlink local PNG file (<= 8 MiB) as a
+/// WebView-safe `data:image/png;base64,...` URL. When `allowed_root` is
+/// supplied, the canonical file path must stay strictly inside that directory.
+pub(crate) fn encode_safe_png_data_url(path: &Path, allowed_root: Option<&Path>) -> Option<String> {
+    if let Some(root) = allowed_root {
+        let canon_root = fs::canonicalize(root).ok()?;
+        let canon_file = fs::canonicalize(path).ok()?;
+        if !canon_file.starts_with(&canon_root) {
+            return None;
+        }
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PREVIEW_PNG_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(format!("data:image/png;base64,{b64}"))
+}
+
 pub fn query_result(
     runtime: &InsarMintpyRuntimeState,
     app_data_dir: &Path,
@@ -3446,25 +3475,15 @@ pub fn query_result(
     ] {
         if let Some(png_path_str) = val.get(path_key).and_then(|v| v.as_str()) {
             let png_path = Path::new(png_path_str);
-            let within_derived = derived_dir_canon
-                .as_ref()
-                .and_then(|root| fs::canonicalize(png_path).ok().map(|p| p.starts_with(root)))
-                .unwrap_or_else(|| path_key == "preview_png_path" && req.preview_path.is_some());
-            if within_derived {
-                if let Ok(meta) = fs::symlink_metadata(png_path) {
-                    if !meta.file_type().is_symlink()
-                        && meta.is_file()
-                        && meta.len() <= 8 * 1024 * 1024
-                    {
-                        if let Ok(bytes) = fs::read(png_path) {
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert(
-                                    url_key.to_owned(),
-                                    serde_json::json!(format!("data:image/png;base64,{b64}")),
-                                );
-                            }
-                        }
+            let allowed_root = if path_key == "preview_png_path" && req.preview_path.is_some() {
+                None
+            } else {
+                derived_dir_canon.as_deref()
+            };
+            if allowed_root.is_some() || req.preview_path.is_some() {
+                if let Some(data_url) = encode_safe_png_data_url(png_path, allowed_root) {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(url_key.to_owned(), serde_json::json!(data_url));
                     }
                 }
             }

@@ -93,6 +93,7 @@ export interface InsarProjectRunEntry {
   mode_quality_status?: string | null;
   mode_quality_verdict_id?: string | null;
   preview_png_path?: string | null;
+  preview_png_data_url?: string | null;
   map_overlay_png_path?: string | null;
   map_overlay_bounds_latlon?: [number, number, number, number] | null;
   timeseries_base_sha256?: string | null;
@@ -203,6 +204,15 @@ export interface InsarProjectRecordRunRequest {
   run: InsarProjectRunEntry;
 }
 
+export interface InsarProjectOpenDirRequest {
+  project_id: string;
+  target_path?: string | null;
+}
+
+export interface InsarProjectOpenDirResult {
+  opened_dir: string;
+}
+
 function valuesEquivalent(a: unknown, b: unknown): boolean {
   if (typeof a === "number" && typeof b === "number") {
     return Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b) < 1e-9 : Object.is(a, b);
@@ -268,6 +278,7 @@ export interface InsarProjectTestAdapter {
   inspectProject?: (request: InsarProjectInspectRequest) => Promise<InsarProjectInspection>;
   updateRecipe?: (request: InsarProjectUpdateRecipeRequest) => Promise<InsarProjectInspection>;
   recordRun?: (request: InsarProjectRecordRunRequest) => Promise<InsarProjectManifest>;
+  openDir?: (request: InsarProjectOpenDirRequest) => Promise<InsarProjectOpenDirResult>;
 }
 
 let projectTestAdapter: InsarProjectTestAdapter | null = null;
@@ -332,4 +343,13 @@ export async function recordInsarProjectRun(
     return projectTestAdapter.recordRun(request);
   }
   return invoke<InsarProjectManifest>("insar_project_record_run", { request });
+}
+
+export async function openInsarProjectDir(
+  request: InsarProjectOpenDirRequest,
+): Promise<InsarProjectOpenDirResult> {
+  if (projectTestAdapter?.openDir) {
+    return projectTestAdapter.openDir(request);
+  }
+  return invoke<InsarProjectOpenDirResult>("insar_project_open_dir", { request });
 }

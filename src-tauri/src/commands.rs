@@ -7778,6 +7778,26 @@ pub async fn insar_project_record_run(
 }
 
 #[tauri::command]
+pub async fn insar_project_open_dir(
+    window: tauri::WebviewWindow,
+    request: crate::insar_project::InsarProjectOpenDirRequest,
+) -> Result<crate::hyp3::Hyp3OpenDirResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        crate::insar_project::open_project_dir(
+            &app.state::<crate::insar_project::InsarProjectRuntimeState>(),
+            &data_dir,
+            &request,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_experiment_project_export(
     window: tauri::WebviewWindow,
     export_dir: Option<String>,
@@ -12792,6 +12812,18 @@ pub fn dispatch_macos_cdp_command(
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(insar_project_record_run(window.clone(), arg_req))
             {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_project_open_dir" => {
+            let arg_req: crate::insar_project::InsarProjectOpenDirRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(insar_project_open_dir(window.clone(), arg_req)) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

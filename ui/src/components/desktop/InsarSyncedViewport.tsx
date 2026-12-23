@@ -44,6 +44,7 @@ export interface InsarSyncedViewportProps {
   workspaceDir: string | null;
   onOpenClassicStep: (step: "01" | "02" | "03" | "04" | "05") => void;
   onInterpretResults?: () => void;
+  onPushToMap?: () => void;
   trackedJobs?: readonly Hyp3TrackedJob[];
 }
 
@@ -70,6 +71,7 @@ export function InsarSyncedViewport({
   workspaceDir,
   onOpenClassicStep,
   onInterpretResults,
+  onPushToMap,
 }: InsarSyncedViewportProps) {
   const { t } = useI18n();
   const [l1View, setL1View] = useState<"map" | "baseline">("map");
@@ -223,8 +225,11 @@ export function InsarSyncedViewport({
               )}
             </>
           ) : (
-            <p className="text-xs text-sp-text-muted">
-              {t("panels.insarProject.emptyNoIfgStacks")}
+            <p
+              data-testid="insar-viewport-unbound-stack-hint"
+              className="text-xs text-sp-text-muted"
+            >
+              {t("panels.insarWorkbench.unboundStackHint")}
             </p>
           )}
         </div>
@@ -248,19 +253,31 @@ export function InsarSyncedViewport({
               </p>
             )}
           </div>
-          <button
-            type="button"
-            data-testid="insar-viewport-open-analysis-btn"
-            onClick={() => onOpenClassicStep(hasResults ? "05" : "04")}
-            className="eo-settings-btn-primary h-7 px-3 text-xs whitespace-nowrap"
-          >
-            <span>
-              {hasResults
-                ? t("panels.insarWorkbench.openFullAnalysisBtn")
-                : t("panels.insarWorkbench.openDetailStepBtn")}
-            </span>
-            <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onPushToMap && hasResults && (
+              <button
+                type="button"
+                data-testid="insar-viewport-push-to-map-btn"
+                onClick={onPushToMap}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
+              >
+                {t("panels.hyp3.pushToMapBtn")}
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="insar-viewport-open-analysis-btn"
+              onClick={() => onOpenClassicStep(hasResults ? "05" : "04")}
+              className="eo-settings-btn-primary h-7 px-3 text-xs whitespace-nowrap"
+            >
+              <span>
+                {hasResults
+                  ? t("panels.insarWorkbench.openFullAnalysisBtn")
+                  : t("panels.insarWorkbench.openDetailStepBtn")}
+              </span>
+              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
         </div>
 
         {modeQuality && (
