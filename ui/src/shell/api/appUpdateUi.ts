@@ -157,6 +157,14 @@ export type AppUpdateProgressMessageKey =
   | "shell.appUpdate.phaseInstalling"
   | "shell.appUpdate.downloadingBtn"
   | "shell.appUpdate.pillLabel"
+  | "shell.appUpdate.pillAria"
+  | "shell.appUpdate.pillAriaConnecting"
+  | "shell.appUpdate.pillAriaDownloading"
+  | "shell.appUpdate.pillAriaDownloadingPct"
+  | "shell.appUpdate.pillAriaDownloadingSpeed"
+  | "shell.appUpdate.pillAriaDownloadingPctSpeed"
+  | "shell.appUpdate.pillAriaVerifying"
+  | "shell.appUpdate.pillAriaReady"
   | "shell.appUpdate.pillDownloadingPct"
   | "shell.appUpdate.pillVerifying"
   | "shell.appUpdate.pillConnecting"
@@ -300,6 +308,42 @@ export function formatUpdatePillLabel(
     return translateFn("shell.appUpdate.pillDownloadingPct", { percent: pct });
   }
   return translateFn("shell.appUpdate.pillLabel");
+}
+
+export function formatUpdatePillAriaLabel(
+  version: string,
+  busy: boolean,
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  if (!busy) {
+    return translateFn("shell.appUpdate.pillAria", { version });
+  }
+  if (!progress || progress.phase === "connecting") {
+    return translateFn("shell.appUpdate.pillAriaConnecting", { version });
+  }
+  if (progress.phase === "verifying") {
+    return translateFn("shell.appUpdate.pillAriaVerifying", { version });
+  }
+  if (progress.phase === "installing" || (progress.phase as string) === "ready") {
+    return translateFn("shell.appUpdate.pillAriaReady", { version });
+  }
+  const pct = computeUpdateDownloadPercent(progress);
+  const speed = formatUpdateProgressSpeed(progress);
+  if (pct !== null && speed) {
+    return translateFn("shell.appUpdate.pillAriaDownloadingPctSpeed", {
+      version,
+      percent: pct,
+      speed,
+    });
+  }
+  if (pct !== null) {
+    return translateFn("shell.appUpdate.pillAriaDownloadingPct", { version, percent: pct });
+  }
+  if (speed) {
+    return translateFn("shell.appUpdate.pillAriaDownloadingSpeed", { version, speed });
+  }
+  return translateFn("shell.appUpdate.pillAriaDownloading", { version });
 }
 
 function extractErrorText(err: unknown): string {

@@ -100,17 +100,26 @@ fn build_pending_external_metadata(
     metadata.insert("subset_datasets".to_owned(), json!(request.datasets));
     metadata.insert(
         "subset_execution_mode".to_owned(),
-        Value::String("http_range".to_owned()),
+        Value::String(
+            if clean_dataset == "nisar_hdf5_subset" {
+                "http_range"
+            } else {
+                "external_direct"
+            }
+            .to_owned(),
+        ),
     );
     metadata.insert("external_background_download".to_owned(), Value::Bool(true));
-    metadata.insert(
-        "nisar_subset_transfer_mode".to_owned(),
-        Value::String("remote_range".to_owned()),
-    );
-    metadata.insert(
-        "estimated_subset_bytes".to_owned(),
-        json!(request.estimated_bytes),
-    );
+    if clean_dataset == "nisar_hdf5_subset" {
+        metadata.insert(
+            "nisar_subset_transfer_mode".to_owned(),
+            Value::String("remote_range".to_owned()),
+        );
+        metadata.insert(
+            "estimated_subset_bytes".to_owned(),
+            json!(request.estimated_bytes),
+        );
+    }
     metadata.insert(
         "mosaic_adjacent_frames".to_owned(),
         Value::Bool(request.mosaic_adjacent_frames),
@@ -236,6 +245,37 @@ pub struct NisarRslcConcatTaskTarget {
 /// concat-enabled V2 L1 RSLC task (`nisar_rslc_concat_adjacent_frames = true`).
 pub type NisarRslcConcatRearmHook =
     std::sync::Arc<dyn Fn(&NisarRslcConcatTaskTarget) + Send + Sync>;
+
+/// Control state polled by background external direct-download workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalDownloadTaskControlState {
+    Active,
+    Paused,
+    Cancelled,
+}
+
+/// Host-installed callback invoked after a Resume or Retry command succeeds on
+/// an external background direct-download task (`external_background_download = true`).
+pub type ExternalDownloadRearmHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Frozen item payload restored from SQLite when resuming or retrying an
+/// external background direct-download task.
+#[derive(Clone, Debug)]
+pub struct ExternalBackgroundResumeItem {
+    pub item_id: String,
+    pub display_name: String,
+    pub estimated_bytes: u64,
+    pub payload: Map<String, Value>,
+}
+
+/// Persisted external background task state loaded for Resume/Retry re-arming.
+#[derive(Clone, Debug)]
+pub struct ExternalBackgroundResumePlan {
+    pub task_id: String,
+    pub dataset: String,
+    pub output_root: PathBuf,
+    pub items: Vec<ExternalBackgroundResumeItem>,
+}
 
 impl ApplicationService {
     pub fn record_external_download_task(
@@ -545,10 +585,29 @@ impl ApplicationService {
         &self,
         requests: &[PendingExternalDownloadTaskRequest],
     ) -> Result<RecordedExternalDownloadTask, ApplicationServiceError> {
+        self.record_pending_external_download_batch_with_payloads(requests, None)
+    }
+
+    /// Record one multi-item visible task for an external direct-download batch,
+    /// optionally persisting per-item frozen request payloads in SQLite so Pause/Resume
+    /// and Retry can replay remaining items without a second state machine.
+    pub fn record_pending_external_download_batch_with_payloads(
+        &self,
+        requests: &[PendingExternalDownloadTaskRequest],
+        payloads: Option<&[Map<String, Value>]>,
+    ) -> Result<RecordedExternalDownloadTask, ApplicationServiceError> {
         if requests.is_empty() || requests.len() > 250 {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason: "pending external batch must contain 1..=250 items".to_owned(),
             });
+        }
+        if let Some(p) = payloads {
+            if p.len() != requests.len() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "pending external batch payload count must match request count"
+                        .to_owned(),
+                });
+            }
         }
         let output_root = &requests[0].output_root;
         if !output_root.is_absolute()
@@ -576,7 +635,7 @@ impl ApplicationService {
         let mut candidates = Vec::with_capacity(requests.len());
         let mut item_ids = Vec::with_capacity(requests.len());
         let mut items = Vec::with_capacity(requests.len());
-        for request in requests {
+        for (idx, request) in requests.iter().enumerate() {
             if sanitize_scalar(&request.dataset, "open_geodata", 48) != clean_dataset {
                 return Err(ApplicationServiceError::InvalidRequest {
                     reason: "pending external batch datasets must match".to_owned(),
@@ -584,8 +643,23 @@ impl ApplicationService {
             }
             let item_id = canonical_external_item_id(&request.item_id, &clean_dataset);
             let polygon = build_bbox_polygon_geojson(request.bbox);
-            let metadata =
+            let mut metadata =
                 build_pending_external_metadata(&clean_dataset, &request.provider_label, request);
+            let payload = payloads
+                .and_then(|list| list.get(idx))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(mode) = payload
+                .get("delivery_mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                metadata.insert(
+                    "external_delivery_mode".to_owned(),
+                    Value::String(mode.to_owned()),
+                );
+            }
             candidates.push(SnapshotItem {
                 item_id: item_id.clone(),
                 provider_id: provider_id.clone(),
@@ -593,7 +667,7 @@ impl ApplicationService {
                 acquisition_datetime: request.acquisition_datetime.clone(),
                 footprint_geojson: Some(polygon.clone()),
                 metadata,
-                payload: Map::new(),
+                payload,
                 asset_access: None,
                 execution_policy: None,
             });
@@ -882,9 +956,15 @@ impl ApplicationService {
     /// user OR when the application is shutting down — background jobs check
     /// this before starting a transfer, during Bhoonidhi permit/cooldown waits,
     /// and before finalizing so cancel and shutdown are never bypassed.
-    pub fn pending_external_download_task_cancelled(&self, task_id: &str) -> bool {
+    /// Distinguish Active / Paused / Cancelled for background external download
+    /// workers so Paused preserves partial `.part` files for HTTP Range resume
+    /// while Cancelled removes them immediately.
+    pub fn pending_external_download_task_control_state(
+        &self,
+        task_id: &str,
+    ) -> ExternalDownloadTaskControlState {
         if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
-            return true;
+            return ExternalDownloadTaskControlState::Cancelled;
         }
         match self.with_business_runtime(|runtime| {
             let store = runtime
@@ -895,16 +975,137 @@ impl ApplicationService {
                 .load_task_record(task_id)
                 .ok()
                 .flatten()
-                .is_some_and(|task| {
-                    matches!(
-                        task.runtime.status,
-                        TaskLifecycleStatus::Cancelled | TaskLifecycleStatus::Paused
-                    )
-                }))
+                .map(|task| match task.runtime.status {
+                    TaskLifecycleStatus::Cancelled => ExternalDownloadTaskControlState::Cancelled,
+                    TaskLifecycleStatus::Paused => ExternalDownloadTaskControlState::Paused,
+                    _ => ExternalDownloadTaskControlState::Active,
+                })
+                .unwrap_or(ExternalDownloadTaskControlState::Active))
         }) {
-            Ok(stopped) => stopped,
-            Err(ApplicationServiceError::ShuttingDown) => true,
-            Err(_) => false,
+            Ok(state) => state,
+            Err(ApplicationServiceError::ShuttingDown) => {
+                ExternalDownloadTaskControlState::Cancelled
+            }
+            Err(_) => ExternalDownloadTaskControlState::Active,
+        }
+    }
+
+    pub fn pending_external_download_task_cancelled(&self, task_id: &str) -> bool {
+        !matches!(
+            self.pending_external_download_task_control_state(task_id),
+            ExternalDownloadTaskControlState::Active
+        )
+    }
+
+    /// Install (or replace) the host callback that re-arms an external background
+    /// direct-download task when the user clicks Resume or Retry in Download Center.
+    pub fn set_external_download_rearm_hook(&self, hook: ExternalDownloadRearmHook) {
+        if let Ok(mut guard) = self.external_download_rearm_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Load runnable (queued/active) items and frozen request payloads of a
+    /// persisted external background direct-download task for Resume/Retry.
+    pub fn load_external_background_resume_plan(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<ExternalBackgroundResumePlan>, ApplicationServiceError> {
+        self.startup()?;
+        self.with_business_runtime(|runtime| {
+            let store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let Some(task) = store.load_task_record(task_id)? else {
+                return Ok(None);
+            };
+            if task.snapshot.provider_id == "open_geodata.nisar_hdf5_subset" {
+                return Ok(None);
+            }
+            let is_external_bg = task.snapshot.candidates.iter().any(|candidate| {
+                candidate
+                    .metadata
+                    .get("external_background_download")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            });
+            if !is_external_bg {
+                return Ok(None);
+            }
+            if !matches!(
+                task.runtime.status,
+                TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+            ) {
+                return Ok(None);
+            }
+            let dataset = task
+                .snapshot
+                .provider_id
+                .strip_prefix("open_geodata.")
+                .unwrap_or("open_geodata")
+                .to_owned();
+            let mut items = Vec::new();
+            for item_id in &task.runtime.selected_item_ids {
+                let settled = task
+                    .runtime
+                    .completed_item_ids
+                    .iter()
+                    .any(|id| id == item_id)
+                    || task
+                        .runtime
+                        .cancelled_item_ids
+                        .iter()
+                        .any(|id| id == item_id)
+                    || task.runtime.skipped_item_ids.iter().any(|id| id == item_id)
+                    || task.runtime.paused_item_ids.iter().any(|id| id == item_id)
+                    || task.runtime.failed_item_ids.iter().any(|id| id == item_id);
+                if settled {
+                    continue;
+                }
+                if let Some(candidate) = task
+                    .snapshot
+                    .candidates
+                    .iter()
+                    .find(|c| &c.item_id == item_id)
+                {
+                    let estimated_bytes = candidate
+                        .metadata
+                        .get("size_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1);
+                    items.push(ExternalBackgroundResumeItem {
+                        item_id: candidate.item_id.clone(),
+                        display_name: candidate.display_name.clone(),
+                        estimated_bytes,
+                        payload: candidate.payload.clone(),
+                    });
+                }
+            }
+            if items.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(ExternalBackgroundResumePlan {
+                task_id: task.snapshot.task_id,
+                dataset,
+                output_root: task.snapshot.output_root,
+                items,
+            }))
+        })
+    }
+
+    pub(crate) fn maybe_rearm_external_download(&self, task_id: &str) {
+        let hook = self
+            .external_download_rearm_hook
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let Some(hook) = hook else {
+            return;
+        };
+        if let Ok(Some(_)) = self.load_external_background_resume_plan(task_id) {
+            hook(task_id);
         }
     }
 
@@ -1893,5 +2094,318 @@ mod tests {
             service.pending_external_download_task_cancelled("nonexistent-task"),
             "shutdown must immediately signal cancellation so Bhoonidhi cooldown waits exit"
         );
+    }
+
+    #[test]
+    fn external_direct_batch_payloads_pause_resume_rearm_and_cancel_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-ext-direct-batch-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("tasks.sqlite3");
+
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&db_path),
+        );
+
+        let reqs = vec![
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_OPEN_DATA".to_owned(),
+                item_id: "S1A_GRD_001".to_owned(),
+                display_name: "S1A_GRD_001.tiff".to_owned(),
+                acquisition_datetime: Some("2025-01-01T10:00:00Z".to_owned()),
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 746_271_539,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_OPEN_DATA".to_owned(),
+                item_id: "S1A_GRD_002".to_owned(),
+                display_name: "S1A_GRD_002.tiff".to_owned(),
+                acquisition_datetime: Some("2025-01-13T10:00:00Z".to_owned()),
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 680_000_000,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        ];
+        let payloads = vec![
+            serde_json::json!({
+                "dataset": "aws_sentinel1_grd",
+                "osm_tag": "S1A_GRD_001",
+                "delivery_mode": "download"
+            })
+            .as_object()
+            .cloned()
+            .expect("payload object"),
+            serde_json::json!({
+                "dataset": "aws_sentinel1_grd",
+                "osm_tag": "S1A_GRD_002",
+                "delivery_mode": "download"
+            })
+            .as_object()
+            .cloned()
+            .expect("payload object"),
+        ];
+
+        let recorded = service
+            .record_pending_external_download_batch_with_payloads(&reqs, Some(&payloads))
+            .expect("create multi-scene external direct task");
+        let task_id = recorded.task_id;
+        assert_eq!(
+            service.pending_external_download_task_control_state(&task_id),
+            ExternalDownloadTaskControlState::Active
+        );
+
+        // Live progress + speed update persists into SQLite without dropping active status.
+        service.report_pending_external_download_progress(
+            "aws_sentinel1_grd",
+            &task_id,
+            "S1A_GRD_001",
+            128 * 1024 * 1024,
+            Some(746_271_539),
+            (24 * 1024 * 1024) as f64,
+        );
+
+        let overview = service.task_overview().expect("task overview");
+        let active_row = overview
+            .queue
+            .iter()
+            .find(|t| t.task_id == task_id)
+            .expect("task visible in overview");
+        assert_eq!(active_row.status, TaskLifecycleStatus::Running);
+        assert_eq!(active_row.active_bytes, 128 * 1024 * 1024);
+        assert_eq!(active_row.bytes_per_second, (24 * 1024 * 1024) as f64);
+
+        let read_store = service.read_store_handle().expect("read store");
+        let rev_before_pause = {
+            let store = read_store.lock().expect("lock store");
+            let rec = store
+                .load_task_record(&task_id)
+                .expect("load")
+                .expect("exists");
+            assert_eq!(
+                rec.snapshot.candidates.len(),
+                2,
+                "multi-scene submission must create 1 task with 2 items"
+            );
+            assert_eq!(
+                rec.snapshot.candidates[0]
+                    .metadata
+                    .get("external_background_download")
+                    .and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                rec.snapshot.candidates[0]
+                    .metadata
+                    .get("subset_execution_mode")
+                    .and_then(Value::as_str),
+                Some("external_direct")
+            );
+            let dl = store
+                .load_download_snapshot(&task_id)
+                .expect("download snapshot");
+            let p0 = dl
+                .progress
+                .iter()
+                .find(|p| p.item_id == rec.snapshot.candidates[0].item_id)
+                .expect("item 0 progress row");
+            assert_eq!(p0.bytes_completed, 128 * 1024 * 1024);
+            assert_eq!(p0.bytes_per_second, (24 * 1024 * 1024) as f64);
+            rec.runtime.revision
+        };
+
+        // Pause transitions control state to Paused (distinct from Cancelled).
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev_before_pause,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::PauseTask,
+                    item_ids: vec![],
+                },
+                event_id: "evt-pause-ext-direct-1".to_owned(),
+                occurred_at: "2026-12-22T23:00:00Z".to_owned(),
+            })
+            .expect("pause task");
+        assert_eq!(
+            service.pending_external_download_task_control_state(&task_id),
+            ExternalDownloadTaskControlState::Paused
+        );
+
+        // Register rearm hook and Resume: hook must fire and resume plan must return frozen payloads.
+        let rearmed_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rearmed_capture = std::sync::Arc::clone(&rearmed_ids);
+        service.set_external_download_rearm_hook(std::sync::Arc::new(move |tid| {
+            rearmed_capture.lock().unwrap().push(tid.to_owned());
+        }));
+
+        let rev_before_resume = {
+            let store = read_store.lock().expect("lock store");
+            store
+                .load_task_record(&task_id)
+                .unwrap()
+                .unwrap()
+                .runtime
+                .revision
+        };
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev_before_resume,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::ResumeTask,
+                    item_ids: vec![],
+                },
+                event_id: "evt-resume-ext-direct-1".to_owned(),
+                occurred_at: "2026-12-22T23:01:00Z".to_owned(),
+            })
+            .expect("resume task");
+
+        assert_eq!(
+            service.pending_external_download_task_control_state(&task_id),
+            ExternalDownloadTaskControlState::Active
+        );
+        assert_eq!(
+            rearmed_ids.lock().unwrap().as_slice(),
+            std::slice::from_ref(&task_id),
+            "ResumeTask must invoke external_download_rearm_hook"
+        );
+
+        let plan = service
+            .load_external_background_resume_plan(&task_id)
+            .expect("load resume plan")
+            .expect("plan present");
+        assert_eq!(plan.dataset, "aws_sentinel1_grd");
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(
+            plan.items[0].payload.get("osm_tag").and_then(Value::as_str),
+            Some("S1A_GRD_001")
+        );
+        assert_eq!(
+            plan.items[1].payload.get("osm_tag").and_then(Value::as_str),
+            Some("S1A_GRD_002")
+        );
+
+        // Cancel transitions control state to Cancelled.
+        let rev_before_cancel = {
+            let store = read_store.lock().expect("lock store");
+            store
+                .load_task_record(&task_id)
+                .unwrap()
+                .unwrap()
+                .runtime
+                .revision
+        };
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev_before_cancel,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::CancelTask,
+                    item_ids: vec![],
+                },
+                event_id: "evt-cancel-ext-direct-1".to_owned(),
+                occurred_at: "2026-12-22T23:02:00Z".to_owned(),
+            })
+            .expect("cancel task");
+        assert_eq!(
+            service.pending_external_download_task_control_state(&task_id),
+            ExternalDownloadTaskControlState::Cancelled
+        );
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_stale_external_direct_tasks_marks_retryable() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-ext-direct-reconcile-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("tasks.sqlite3");
+
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&db_path),
+        );
+        let reqs = vec![PendingExternalDownloadTaskRequest {
+            dataset: "mpc_s1_rtc".to_owned(),
+            provider_label: "MPC_SCIENCE".to_owned(),
+            item_id: "S1A_RTC_001".to_owned(),
+            display_name: "S1A_RTC_001.tif".to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([120.0, 30.0, 121.0, 31.0]),
+            output_root: dir.clone(),
+            estimated_bytes: 250_000_000,
+            frequencies: Vec::new(),
+            datasets: Vec::new(),
+            band: None,
+            product_level: None,
+            cache_key: None,
+            mosaic_adjacent_frames: false,
+        }];
+        let payloads = vec![serde_json::json!({
+            "dataset": "mpc_s1_rtc",
+            "delivery_mode": "download"
+        })
+        .as_object()
+        .cloned()
+        .expect("payload object")];
+
+        let recorded = service
+            .record_pending_external_download_batch_with_payloads(&reqs, Some(&payloads))
+            .expect("record pending mpc rtc task");
+        let task_id = recorded.task_id;
+
+        // Simulate app restart reconciliation through the public service entrypoint.
+        let reconciled = service
+            .reconcile_stale_pending_external_download_tasks()
+            .expect("reconcile stale external download tasks");
+        assert_eq!(reconciled, 1);
+
+        let read_store = service.read_store_handle().expect("read store");
+        {
+            let store = read_store.lock().expect("lock store");
+            let rec = store.load_task_record(&task_id).unwrap().unwrap();
+            assert_eq!(rec.runtime.status, insar_core::TaskLifecycleStatus::Failed);
+            let dl = store
+                .load_download_snapshot(&task_id)
+                .expect("download snapshot");
+            let failed = dl
+                .results
+                .iter()
+                .find(|r| r.outcome == insar_core::DownloadOutcome::Failed)
+                .expect("failed download result recorded");
+            let err = failed.failure.as_ref().expect("task error recorded");
+            assert_eq!(err.code, "EXTERNAL_DOWNLOAD_BACKGROUND_INTERRUPTED");
+            assert!(
+                err.retryable,
+                "interrupted external direct download must be retryable"
+            );
+        }
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

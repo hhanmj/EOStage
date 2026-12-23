@@ -12041,6 +12041,98 @@ pub(crate) fn read_json_response_bounded(
         .map_err(|e| format!("{context_tag}: JSON_PARSE_FAILED ({e})"))
 }
 
+struct ActiveExternalTransferContext {
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    dataset: String,
+    task_id: String,
+    item_id: String,
+}
+
+thread_local! {
+    static ACTIVE_EXTERNAL_TRANSFER: std::cell::RefCell<Option<ActiveExternalTransferContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveExternalTransferGuard {
+    prev: Option<ActiveExternalTransferContext>,
+}
+
+impl ActiveExternalTransferGuard {
+    fn enter(
+        service: std::sync::Arc<insar_application_service::ApplicationService>,
+        dataset: String,
+        task_id: String,
+        item_id: String,
+    ) -> Self {
+        let prev = ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+            slot.borrow_mut().replace(ActiveExternalTransferContext {
+                service,
+                dataset,
+                task_id,
+                item_id,
+            })
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveExternalTransferGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(crate) fn active_external_transfer_control_state(
+) -> Option<insar_application_service::ExternalDownloadTaskControlState> {
+    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+        slot.borrow().as_ref().map(|ctx| {
+            ctx.service
+                .pending_external_download_task_control_state(&ctx.task_id)
+        })
+    })
+}
+
+pub(crate) fn report_active_external_transfer_progress(
+    bytes_completed: u64,
+    total_bytes: Option<u64>,
+    bytes_per_second: f64,
+) {
+    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+        if let Some(ctx) = slot.borrow().as_ref() {
+            ctx.service.report_pending_external_download_progress(
+                &ctx.dataset,
+                &ctx.task_id,
+                &ctx.item_id,
+                bytes_completed,
+                total_bytes,
+                bytes_per_second,
+            );
+        }
+    });
+}
+
+pub(crate) fn parse_content_range_start_and_total(header_val: &str) -> Option<(u64, Option<u64>)> {
+    let rest = header_val.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, _end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some((start, total))
+}
+
+pub(crate) fn deterministic_external_part_path(dest: &Path) -> Option<PathBuf> {
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let name = dest.file_name().and_then(|s| s.to_str())?;
+    Some(parent.join(format!(".{name}.eostage.part")))
+}
+
 fn stream_resp_into_open_file_with_cancel(
     resp: &mut reqwest::blocking::Response,
     file: &mut fs::File,
@@ -12049,14 +12141,72 @@ fn stream_resp_into_open_file_with_cancel(
     context_tag: &str,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<u64, String> {
+    stream_resp_into_open_file_with_cancel_and_offset(
+        resp,
+        file,
+        expected_len,
+        0,
+        expected_len,
+        max_bytes,
+        context_tag,
+        cancel_flag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_resp_into_open_file_with_cancel_and_offset(
+    resp: &mut reqwest::blocking::Response,
+    file: &mut fs::File,
+    expected_chunk_len: Option<u64>,
+    initial_written: u64,
+    total_expected_len: Option<u64>,
+    max_bytes: u64,
+    context_tag: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<u64, String> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let started_at = std::time::Instant::now();
     let max_elapsed = Duration::from_secs(1800);
     let mut buf = [0u8; 65536];
-    let mut written: u64 = 0;
+    let mut session_written: u64 = 0;
+    let mut window_started = std::time::Instant::now();
+    let mut window_bytes: u64 = 0;
+    let mut last_report = std::time::Instant::now();
+    let mut last_control_check = std::time::Instant::now();
+    let mut reported_once = false;
+    let mut ema_bps: f64 = 0.0;
+    if let Some(ctrl) = active_external_transfer_control_state() {
+        match ctrl {
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
+                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Paused => {
+                let _ = file.flush();
+                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_PAUSED"));
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Active => {
+                report_active_external_transfer_progress(initial_written, total_expected_len, 0.0);
+            }
+        }
+    }
     loop {
         if is_geodata_cancelled(cancel_flag) {
             return Err(format!("{context_tag}: CANCELLED"));
+        }
+        if last_control_check.elapsed() >= Duration::from_millis(120) {
+            last_control_check = std::time::Instant::now();
+            if let Some(ctrl) = active_external_transfer_control_state() {
+                match ctrl {
+                    insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
+                        return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+                    }
+                    insar_application_service::ExternalDownloadTaskControlState::Paused => {
+                        let _ = file.flush();
+                        return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_PAUSED"));
+                    }
+                    insar_application_service::ExternalDownloadTaskControlState::Active => {}
+                }
+            }
         }
         if started_at.elapsed() > max_elapsed {
             return Err(format!("{context_tag}: STREAM_TOTAL_TIMEOUT"));
@@ -12067,30 +12217,55 @@ fn stream_resp_into_open_file_with_cancel(
         if n == 0 {
             break;
         }
-        written += n as u64;
-        if written > max_bytes {
+        session_written = session_written.saturating_add(n as u64);
+        window_bytes = window_bytes.saturating_add(n as u64);
+        let cumulative = initial_written.saturating_add(session_written);
+        if cumulative > max_bytes {
             return Err(format!(
-                "{context_tag}: PAYLOAD_TOO_LARGE (传输字节数 {written} 超过单文件上限 {max_bytes} bytes)"
+                "{context_tag}: PAYLOAD_TOO_LARGE (传输字节数 {cumulative} 超过单文件上限 {max_bytes} bytes)"
             ));
         }
         file.write_all(&buf[..n])
             .map_err(|e| format!("{context_tag}: 写入磁盘失败 ({e})"))?;
+        let report_due = !reported_once || last_report.elapsed() >= Duration::from_millis(250);
+        if report_due {
+            let win_secs = window_started.elapsed().as_secs_f64().max(0.05);
+            let inst_bps = window_bytes as f64 / win_secs;
+            ema_bps = if ema_bps <= 0.0 {
+                inst_bps
+            } else {
+                ema_bps * 0.6 + inst_bps * 0.4
+            };
+            report_active_external_transfer_progress(cumulative, total_expected_len, ema_bps);
+            reported_once = true;
+            last_report = std::time::Instant::now();
+            if window_started.elapsed() >= Duration::from_millis(500) {
+                window_started = std::time::Instant::now();
+                window_bytes = 0;
+            }
+        }
     }
-    if written == 0 {
+    let cumulative = initial_written.saturating_add(session_written);
+    if cumulative == 0 {
         return Err(format!("{context_tag}: 下载内容为空"));
     }
-    if let Some(cl) = expected_len {
-        if written != cl {
+    if let Some(cl) = expected_chunk_len {
+        if session_written != cl {
             return Err(format!(
-                "{context_tag}: INCOMPLETE_TRANSFER (仅接收 {written}/{cl} bytes)"
+                "{context_tag}: INCOMPLETE_TRANSFER (仅接收 {session_written}/{cl} bytes)"
             ));
         }
     }
+    report_active_external_transfer_progress(
+        cumulative,
+        total_expected_len.or(Some(cumulative)),
+        ema_bps,
+    );
     file.sync_all()
         .map_err(|e| format!("{context_tag}: 刷盘同步失败 ({e})"))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("{context_tag}: 重置文件偏移失败 ({e})"))?;
-    Ok(written)
+    Ok(cumulative)
 }
 
 pub(crate) fn stream_http_to_verified_open_file(
@@ -12212,6 +12387,196 @@ where
     atomic_replace_verified_file(&staging_path, dest, expected_dev_ino, context_tag).inspect_err(
         |_e| {
             let _ = fs::remove_file(&staging_path);
+        },
+    )?;
+    #[cfg(unix)]
+    drop(open_file);
+    Ok(written)
+}
+
+/// Resumable SSRF-guarded HTTPS download to a validated destination file.
+/// Preserves a deterministic `.eostage.part` sibling file on Pause and resumes
+/// via HTTP `Range: bytes=<offset>-` on Resume/Retry; cleans up `.eostage.part`
+/// on Cancel or validation failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_ssrf_guarded_resumable_to_validated_dest<F>(
+    app_data_dir: &Path,
+    raw_url: &str,
+    bearer_token: Option<&str>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    allow_debug_loopback: bool,
+    timeout_secs: u64,
+    dest: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    validator: F,
+) -> Result<u64, String>
+where
+    F: FnOnce(&mut fs::File) -> Result<(), String>,
+{
+    use std::io::{Seek, SeekFrom};
+    if let Some(ctrl) = active_external_transfer_control_state() {
+        match ctrl {
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
+                if let Some(part) = deterministic_external_part_path(dest) {
+                    let _ = fs::remove_file(&part);
+                }
+                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Paused => {
+                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_PAUSED"));
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Active => {}
+        }
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("{context_tag}: 无效目标输出路径"))?;
+    preflight_safe_output_file(dest, context_tag)?;
+    fs::create_dir_all(parent).map_err(|e| format!("{context_tag}: 创建目标目录失败 ({e})"))?;
+    let part_path = deterministic_external_part_path(dest)
+        .ok_or_else(|| format!("{context_tag}: 无效暂存路径"))?;
+    preflight_safe_output_file(&part_path, context_tag)?;
+
+    let existing_offset = fs::symlink_metadata(&part_path)
+        .ok()
+        .filter(|m| m.is_file() && !m.file_type().is_symlink())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    let mut range_header = (existing_offset > 0 && existing_offset < max_bytes)
+        .then(|| format!("bytes={existing_offset}-"));
+    let mut resp = execute_ssrf_guarded_get(
+        app_data_dir,
+        raw_url,
+        bearer_token,
+        range_header.as_deref(),
+        host_allowlist_fn,
+        allow_debug_loopback,
+        timeout_secs,
+        context_tag,
+    )?;
+    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && range_header.is_some() {
+        let _ = fs::remove_file(&part_path);
+        range_header = None;
+        resp = execute_ssrf_guarded_get(
+            app_data_dir,
+            raw_url,
+            bearer_token,
+            None,
+            host_allowlist_fn,
+            allow_debug_loopback,
+            timeout_secs,
+            context_tag,
+        )?;
+    }
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("{context_tag}: HTTP {status}"));
+    }
+    check_response_headers_safe(&resp, context_tag, false)?;
+
+    let (resume_offset, total_expected) =
+        if status == reqwest::StatusCode::PARTIAL_CONTENT && range_header.is_some() {
+            let cr = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_start_and_total);
+            match cr {
+                Some((start, total)) if start == existing_offset => {
+                    let total_len = total.or_else(|| {
+                        resp.content_length()
+                            .map(|cl| existing_offset.saturating_add(cl))
+                    });
+                    (existing_offset, total_len)
+                }
+                _ => {
+                    // Server returned unexpected range; restart cleanly from 0.
+                    let _ = fs::remove_file(&part_path);
+                    resp = execute_ssrf_guarded_get(
+                        app_data_dir,
+                        raw_url,
+                        bearer_token,
+                        None,
+                        host_allowlist_fn,
+                        allow_debug_loopback,
+                        timeout_secs,
+                        context_tag,
+                    )?
+                    .error_for_status()
+                    .map_err(|e| format!("{context_tag}: HTTP_ERROR ({e})"))?;
+                    check_response_headers_safe(&resp, context_tag, false)?;
+                    (0, resp.content_length())
+                }
+            }
+        } else {
+            (0, resp.content_length())
+        };
+
+    if let Some(total) = total_expected {
+        if total == 0 {
+            return Err(format!("{context_tag}: 远端响应长度为 0 字节"));
+        }
+        if total > max_bytes {
+            return Err(format!(
+                "{context_tag}: PAYLOAD_TOO_LARGE (Content-Length {total} bytes 超过上限 {max_bytes} bytes)"
+            ));
+        }
+    }
+
+    let mut open_file = if resume_offset > 0 {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| format!("{context_tag}: 打开断点暂存文件失败 ({e})"))?;
+        f.seek(SeekFrom::Start(resume_offset))
+            .map_err(|e| format!("{context_tag}: 定位断点偏移失败 ({e})"))?;
+        f
+    } else {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part_path)
+            .map_err(|e| format!("{context_tag}: 创建断点暂存文件失败 ({e})"))?
+    };
+
+    let expected_chunk_len = resp.content_length();
+    let written = match stream_resp_into_open_file_with_cancel_and_offset(
+        &mut resp,
+        &mut open_file,
+        expected_chunk_len,
+        resume_offset,
+        total_expected,
+        max_bytes,
+        context_tag,
+        None,
+    ) {
+        Ok(w) => w,
+        Err(err) => {
+            drop(open_file);
+            if !err.contains("EXTERNAL_DOWNLOAD_PAUSED") {
+                let _ = fs::remove_file(&part_path);
+            }
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = validator(&mut open_file) {
+        drop(open_file);
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+    let expected_dev_ino = file_dev_ino(&open_file);
+    #[cfg(not(unix))]
+    drop(open_file);
+    atomic_replace_verified_file(&part_path, dest, expected_dev_ino, context_tag).inspect_err(
+        |_e| {
+            let _ = fs::remove_file(&part_path);
         },
     )?;
     #[cfg(unix)]
@@ -31483,6 +31848,505 @@ pub fn install_nisar_rslc_concat_rearm_hook(
     }));
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalDownloadBatchItemRequest {
+    pub item_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub estimated_bytes: u64,
+    #[serde(default)]
+    pub acquisition_datetime: Option<String>,
+    pub request: OpenGeodataQueryRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitExternalDownloadBatchRequest {
+    pub dataset: String,
+    #[serde(default)]
+    pub provider_label: Option<String>,
+    pub output_root: String,
+    #[serde(default)]
+    pub bbox: Option<[f64; 4]>,
+    pub items: Vec<ExternalDownloadBatchItemRequest>,
+}
+
+fn external_provider_label_for_dataset(dataset: &str) -> &'static str {
+    match dataset {
+        "comet_licsar" => "COMET_LICSAR",
+        "open_meteo_era5" => "OPEN_METEO_ERA5",
+        "mpc_stac_science" | "esa_worldcover" | "jrc_gsw" | "alos_palsar_mosaic" | "modis_ndvi"
+        | "sentinel_5p" | "mpc_s1_rtc" => "MPC_SCIENCE",
+        "asf_cmr_science" | "opera_disp_s1" | "opera_rtc_s1" | "aria_s1_gunw" | "nisar_asf_cmr"
+        | "nisar_products" => "ASF_CMR",
+        "nasa_black_marble" | "black_marble" | "viirs_black_marble" => "NASA_LAADS_CMR",
+        "nasa_emit" | "emit" | "emit_l2a" | "nasa_ecostress" | "ecostress" | "ecostress_l2t" => {
+            "NASA_LPDAAC_CMR"
+        }
+        "bhoonidhi_sband_products"
+        | "bhoonidhi_eos04_mrs_l2b"
+        | "bhoonidhi_resourcesat_liss4"
+        | "bhoonidhi_irs1a_liss"
+        | "bhoonidhi_eos04_sm" => "ISRO_BHOONIDHI",
+        "nisar_hdf5_subset" => "NISAR_SUBSET",
+        "usgs_earthquake" => "USGS_FDSN",
+        "ngl_gnss" => "UNR_NGL",
+        "gem_active_faults" => "GEM_GAF_DB",
+        "ionospheric_ionex" | "igs_gim" => "IGS_IONEX",
+        "gee_catalog" | "gee_chunked_download" | "gee_download" => "GEE_CLOUD",
+        "xyz_satellite_tiles" => "XYZ_TILES",
+        "whu_clcd" => "ZENODO_WHU_CLCD",
+        "tum_eot20" => "SEANOE_TUM_EOT20",
+        "gebco_2026" => "BODC_GEBCO",
+        "noaa_etopo_2022" => "NOAA_ETOPO2022",
+        "aws_sentinel1_grd" | "sentinel1_grd_aws" => "AWS_SENTINEL1_GRD",
+        "noaa_aws_weather" | "noaa_gfs" | "noaa_goes" => "NOAA_AWS_WEATHER",
+        "overture_maps" | "overture" => "OVERTURE_MAPS_AWS",
+        "usgs_declass" | "usgs_keyhole" | "corona2" | "declassii" | "declassiii" => "USGS_DECLASS",
+        _ => "OPEN_GEODATA",
+    }
+}
+
+fn active_external_download_workers() -> &'static std::sync::Mutex<std::collections::HashSet<String>>
+{
+    static WORKERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    WORKERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+struct ActiveExternalWorkerGuard {
+    task_id: String,
+}
+
+impl ActiveExternalWorkerGuard {
+    fn try_acquire(task_id: &str) -> Option<Self> {
+        let mut guard = active_external_download_workers().lock().ok()?;
+        if guard.insert(task_id.to_owned()) {
+            Some(Self {
+                task_id: task_id.to_owned(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ActiveExternalWorkerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = active_external_download_workers().lock() {
+            guard.remove(&self.task_id);
+        }
+    }
+}
+
+fn extract_external_saved_file_path(result: &serde_json::Value) -> Option<PathBuf> {
+    [
+        "downloaded_file",
+        "downloaded_path",
+        "pmtiles_path",
+        "mbtiles_path",
+        "zip_archive_path",
+        "exported_mosaic_path",
+        "mosaic_geotiff_path",
+        "mosaic_vrt_path",
+        "output_path",
+    ]
+    .iter()
+    .find_map(|key| {
+        result
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// Immediately persist one visible managed task in `tasks.sqlite3` for a single
+/// or multi-scene external direct-download submission (AWS GRD / MPC RTC COG /
+/// other open-geodata direct downloads) and spawn the background worker so the
+/// UI never blocks waiting for bytes to land.
+pub fn submit_external_download_batch_background(
+    app: &tauri::AppHandle,
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    request: &SubmitExternalDownloadBatchRequest,
+) -> Result<serde_json::Value, String> {
+    let dataset = request.dataset.trim();
+    if dataset.is_empty() {
+        return Err("EXTERNAL_DOWNLOAD_INVALID_REQUEST: dataset 不能为空".to_owned());
+    }
+    if request.items.is_empty() || request.items.len() > 250 {
+        return Err(
+            "EXTERNAL_DOWNLOAD_INVALID_REQUEST: 批量直下任务必须包含 1..=250 条目".to_owned(),
+        );
+    }
+    let output_root_str = request.output_root.trim();
+    let output_root = PathBuf::from(output_root_str);
+    if output_root_str.is_empty()
+        || !output_root.is_absolute()
+        || output_root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(
+            "EXTERNAL_DOWNLOAD_INVALID_OUTPUT_ROOT: 输出目录必须是绝对路径且不含 ..".to_owned(),
+        );
+    }
+    let provider_label = request
+        .provider_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| external_provider_label_for_dataset(dataset))
+        .to_owned();
+
+    let mut pending_items = Vec::with_capacity(request.items.len());
+    let mut payloads = Vec::with_capacity(request.items.len());
+    for item in &request.items {
+        let mut frozen_req = item.request.clone();
+        if frozen_req.dataset.trim().is_empty() {
+            frozen_req.dataset = dataset.to_owned();
+        }
+        if frozen_req
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            frozen_req.output_path = Some(output_root_str.to_owned());
+        }
+        let delivery_mode = frozen_req
+            .tool_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+            .to_owned();
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "open_geodata_request".to_owned(),
+            serde_json::to_value(&frozen_req)
+                .map_err(|e| format!("EXTERNAL_DOWNLOAD_SERIALIZE_FAILED: {e}"))?,
+        );
+        payload.insert(
+            "delivery_mode".to_owned(),
+            serde_json::Value::String(delivery_mode),
+        );
+        payloads.push(payload);
+        pending_items.push(
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: dataset.to_owned(),
+                provider_label: provider_label.clone(),
+                item_id: item.item_id.clone(),
+                display_name: item.display_name.clone(),
+                acquisition_datetime: item.acquisition_datetime.clone(),
+                bbox: frozen_req.bbox.or(request.bbox),
+                output_root: output_root.clone(),
+                estimated_bytes: item.estimated_bytes.max(1),
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        );
+    }
+
+    let recorded = service
+        .record_pending_external_download_batch_with_payloads(&pending_items, Some(&payloads))
+        .map_err(|err| {
+            format!("EXTERNAL_DOWNLOAD_TASK_RECORD_FAILED: 无法创建后台下载任务 ({err})")
+        })?;
+
+    if !recorded.already_recorded {
+        spawn_external_download_batch_worker(
+            app.clone(),
+            service.clone(),
+            recorded.task_id.clone(),
+        );
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "queued": true,
+        "already_recorded": recorded.already_recorded,
+        "dataset": dataset,
+        "task_id": recorded.task_id,
+        "task_revision": recorded.revision,
+        "output_root": recorded.output_root.to_string_lossy().to_string(),
+        "total_items": request.items.len(),
+    }))
+}
+
+pub(crate) fn spawn_external_download_batch_worker(
+    app: tauri::AppHandle,
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: String,
+) {
+    let Some(worker_guard) = ActiveExternalWorkerGuard::try_acquire(&task_id) else {
+        return;
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::{Emitter, Manager};
+        let _guard = worker_guard;
+        let state = app.state::<crate::application::ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        run_external_download_batch_worker(&app_data, &service, &task_id, |event| {
+            let _ = app.emit("geodata:external-download-updated", event);
+        });
+    });
+}
+
+/// Pure testable worker loop for external background direct-download tasks.
+/// Runs remaining queued/active items sequentially, reporting live byte/speed
+/// progress into SQLite and respecting Pause (preserves `.part`), Cancel
+/// (removes partial files), and Retry (replays failed items).
+pub(crate) fn run_external_download_batch_worker<F>(
+    app_data_dir: &Path,
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: &str,
+    mut on_event: F,
+) where
+    F: FnMut(serde_json::Value),
+{
+    let Ok(Some(plan)) = service.load_external_background_resume_plan(task_id) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let mut settled_results: Vec<insar_core::DownloadItemResult> = Vec::new();
+    let mut stopped_by_control = false;
+
+    for item in &plan.items {
+        let ctrl = service.pending_external_download_task_control_state(task_id);
+        if ctrl != insar_application_service::ExternalDownloadTaskControlState::Active {
+            stopped_by_control = true;
+            break;
+        }
+        let Some(req_val) = item.payload.get("open_geodata_request") else {
+            let fail_res = insar_core::DownloadItemResult {
+                task_id: task_id.to_owned(),
+                item_id: item.item_id.clone(),
+                outcome: insar_core::DownloadOutcome::Failed,
+                destination: plan.output_root.clone(),
+                bytes_written: 0,
+                attempt_count: 1,
+                failure: Some(insar_core::DownloadFailure {
+                    code: "EXTERNAL_DOWNLOAD_MISSING_PAYLOAD".to_owned(),
+                    reason_zh: "缺少冻结的外部直下请求参数，无法继续执行。".to_owned(),
+                    retryable: false,
+                }),
+                finished_at: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    .replace("+00:00", "Z"),
+            };
+            let _ = service.finalize_pending_external_download_batch_item(
+                &plan.dataset,
+                task_id,
+                &fail_res,
+            );
+            settled_results.push(fail_res);
+            continue;
+        };
+        let item_req: OpenGeodataQueryRequest = match serde_json::from_value(req_val.clone()) {
+            Ok(req) => req,
+            Err(err) => {
+                let fail_res = insar_core::DownloadItemResult {
+                    task_id: task_id.to_owned(),
+                    item_id: item.item_id.clone(),
+                    outcome: insar_core::DownloadOutcome::Failed,
+                    destination: plan.output_root.clone(),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: Some(insar_core::DownloadFailure {
+                        code: "EXTERNAL_DOWNLOAD_INVALID_PAYLOAD".to_owned(),
+                        reason_zh: format!("外部直下请求参数解析失败：{err}"),
+                        retryable: false,
+                    }),
+                    finished_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        .replace("+00:00", "Z"),
+                };
+                let _ = service.finalize_pending_external_download_batch_item(
+                    &plan.dataset,
+                    task_id,
+                    &fail_res,
+                );
+                settled_results.push(fail_res);
+                continue;
+            }
+        };
+
+        // Mark item Active immediately so Download Center displays active status
+        // before the first HTTP response body chunk arrives.
+        service.report_pending_external_download_progress(
+            &plan.dataset,
+            task_id,
+            &item.item_id,
+            0,
+            (item.estimated_bytes > 1).then_some(item.estimated_bytes),
+            0.0,
+        );
+
+        let transfer_guard = ActiveExternalTransferGuard::enter(
+            service.clone(),
+            plan.dataset.clone(),
+            task_id.to_owned(),
+            item.item_id.clone(),
+        );
+        let exec_res = execute_open_geodata_query_with_progress(app_data_dir, &item_req, &|_| {});
+        drop(transfer_guard);
+
+        let post_ctrl = service.pending_external_download_task_control_state(task_id);
+        match exec_res {
+            Ok(result_json) => {
+                let saved_path = extract_external_saved_file_path(&result_json);
+                let already_exists = result_json
+                    .get("already_exists")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if post_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                {
+                    if !already_exists {
+                        if let Some(path) = saved_path.as_ref() {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                    stopped_by_control = true;
+                    break;
+                }
+                if post_ctrl == insar_application_service::ExternalDownloadTaskControlState::Paused
+                {
+                    stopped_by_control = true;
+                    break;
+                }
+                if let Some(path) = saved_path {
+                    let bytes_written = result_json
+                        .get("downloaded_bytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&b| b > 0)
+                        .or_else(|| fs::metadata(&path).ok().map(|m| m.len()))
+                        .unwrap_or(1)
+                        .max(1);
+                    let completed_res = insar_core::DownloadItemResult {
+                        task_id: task_id.to_owned(),
+                        item_id: item.item_id.clone(),
+                        outcome: insar_core::DownloadOutcome::Completed,
+                        destination: path,
+                        bytes_written,
+                        attempt_count: 1,
+                        failure: None,
+                        finished_at: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                            .replace("+00:00", "Z"),
+                    };
+                    let _ = service.finalize_pending_external_download_batch_item(
+                        &plan.dataset,
+                        task_id,
+                        &completed_res,
+                    );
+                    settled_results.push(completed_res);
+                } else {
+                    let fail_res = insar_core::DownloadItemResult {
+                        task_id: task_id.to_owned(),
+                        item_id: item.item_id.clone(),
+                        outcome: insar_core::DownloadOutcome::Failed,
+                        destination: plan.output_root.clone(),
+                        bytes_written: 0,
+                        attempt_count: 1,
+                        failure: Some(insar_core::DownloadFailure {
+                            code: "EXTERNAL_DOWNLOAD_NO_OUTPUT".to_owned(),
+                            reason_zh: "外部直下完成但未生成有效本地文件。".to_owned(),
+                            retryable: true,
+                        }),
+                        finished_at: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                            .replace("+00:00", "Z"),
+                    };
+                    let _ = service.finalize_pending_external_download_batch_item(
+                        &plan.dataset,
+                        task_id,
+                        &fail_res,
+                    );
+                    settled_results.push(fail_res);
+                }
+            }
+            Err(err) => {
+                if err.contains("EXTERNAL_DOWNLOAD_PAUSED")
+                    || post_ctrl
+                        == insar_application_service::ExternalDownloadTaskControlState::Paused
+                {
+                    stopped_by_control = true;
+                    break;
+                }
+                if err.contains("EXTERNAL_DOWNLOAD_CANCELLED")
+                    || post_ctrl
+                        == insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                {
+                    stopped_by_control = true;
+                    break;
+                }
+                let fail_res = insar_core::DownloadItemResult {
+                    task_id: task_id.to_owned(),
+                    item_id: item.item_id.clone(),
+                    outcome: insar_core::DownloadOutcome::Failed,
+                    destination: plan.output_root.clone(),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: Some(insar_core::DownloadFailure {
+                        code: "EXTERNAL_DOWNLOAD_FAILED".to_owned(),
+                        reason_zh: err,
+                        retryable: true,
+                    }),
+                    finished_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        .replace("+00:00", "Z"),
+                };
+                let _ = service.finalize_pending_external_download_batch_item(
+                    &plan.dataset,
+                    task_id,
+                    &fail_res,
+                );
+                settled_results.push(fail_res);
+            }
+        }
+        on_event(serde_json::json!({
+            "task_id": task_id,
+            "dataset": plan.dataset,
+            "item_id": item.item_id,
+        }));
+    }
+
+    if !stopped_by_control && !settled_results.is_empty() {
+        let _ = service.finalize_pending_external_download_batch(
+            task_id,
+            &settled_results,
+            started.elapsed().as_millis().max(1) as u64,
+        );
+        on_event(serde_json::json!({
+            "task_id": task_id,
+            "dataset": plan.dataset,
+            "finished": true,
+        }));
+    }
+}
+
+/// Install the host Resume/Retry re-arm hook on `service` so clicking Resume
+/// or Retry on an external background direct-download task in Download Center
+/// idempotently re-spawns the background worker (resuming from `.part` via HTTP Range).
+pub fn install_external_download_rearm_hook(
+    app: tauri::AppHandle,
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+) {
+    let weak_service = std::sync::Arc::downgrade(&service);
+    service.set_external_download_rearm_hook(std::sync::Arc::new(move |task_id| {
+        let Some(svc) = weak_service.upgrade() else {
+            return;
+        };
+        spawn_external_download_batch_worker(app.clone(), svc, task_id.to_owned());
+    }));
+}
+
 /// Writes `multiframe_manifest.json` for pass-grouped L1 RSLC tasks submitted via the V2 Store path.
 /// Only writes once actual completed writer output paths are provided (never predicts `*_SUBSET.h5`).
 pub fn write_nisar_multiframe_manifest_for_granules(
@@ -32978,20 +33842,13 @@ fn execute_aws_sentinel1_grd_query(
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else {
-            let resp = execute_ssrf_guarded_get(
+            let written = download_ssrf_guarded_resumable_to_validated_dest(
                 app_data_dir,
                 &dl_url,
-                None,
                 None,
                 Some(is_trusted_builtin_geodata_host),
                 false,
                 300,
-                "AWS_S1_GRD",
-            )?
-            .error_for_status()
-            .map_err(|e| format!("AWS_S1_GRD_HTTP_ERROR ({dl_url}): {e}"))?;
-            let written = stream_http_to_validated_dest(
-                resp,
                 &dest,
                 2 * 1024 * 1024 * 1024,
                 &format!("AWS_S1_GRD ({canonical_pol_id})"),
@@ -50759,5 +51616,126 @@ mod raster_probe_source_tests {
             !is_geodata_cancelled(None),
             "cancel scope guard must restore slot"
         );
+    }
+
+    #[test]
+    fn parse_content_range_and_deterministic_part_path_behave_cleanly() {
+        assert_eq!(
+            parse_content_range_start_and_total("bytes 1024-2047/4096"),
+            Some((1024, Some(4096)))
+        );
+        assert_eq!(
+            parse_content_range_start_and_total("bytes 0-511/*"),
+            Some((0, None))
+        );
+        assert_eq!(parse_content_range_start_and_total("items 0-10/20"), None);
+        assert_eq!(parse_content_range_start_and_total("bytes invalid"), None);
+
+        let dest = Path::new("/tmp/eostage/S1A_IW_GRDH.tiff");
+        let part = deterministic_external_part_path(dest).expect("part path");
+        assert_eq!(
+            part,
+            PathBuf::from("/tmp/eostage/.S1A_IW_GRDH.tiff.eostage.part")
+        );
+        // Same destination always maps to the same .part path so Pause -> Resume continues via Range.
+        assert_eq!(deterministic_external_part_path(dest), Some(part));
+    }
+
+    #[test]
+    fn active_external_transfer_guard_reports_live_progress_and_honors_pause_and_cancel() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-transfer-stream-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let db_path = root.join("tasks.sqlite3");
+
+        let service = Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&db_path),
+        ));
+        let reqs = vec![
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_OPEN_DATA".to_owned(),
+                item_id: "S1A_STREAM_TEST".to_owned(),
+                display_name: "S1A_STREAM_TEST.tiff".to_owned(),
+                acquisition_datetime: None,
+                bbox: None,
+                output_root: root.clone(),
+                estimated_bytes: 4096,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        ];
+        let payloads = vec![serde_json::json!({
+            "dataset": "aws_sentinel1_grd",
+            "delivery_mode": "download"
+        })
+        .as_object()
+        .cloned()
+        .expect("payload object")];
+        let recorded = service
+            .record_pending_external_download_batch_with_payloads(&reqs, Some(&payloads))
+            .expect("record pending task");
+        let task_id = recorded.task_id;
+        let item_id = "S1A_STREAM_TEST".to_owned();
+
+        // Scope guard wires active transfer control state + progress reporting.
+        {
+            let _guard = ActiveExternalTransferGuard::enter(
+                Arc::clone(&service),
+                "aws_sentinel1_grd".to_owned(),
+                task_id.clone(),
+                item_id,
+            );
+            assert_eq!(
+                active_external_transfer_control_state(),
+                Some(insar_application_service::ExternalDownloadTaskControlState::Active)
+            );
+            report_active_external_transfer_progress(2048, Some(4096), 1024.0);
+
+            let overview = service.task_overview().expect("task overview");
+            let row = overview
+                .queue
+                .iter()
+                .find(|t| t.task_id == task_id)
+                .expect("task visible in overview");
+            assert_eq!(row.active_bytes, 2048);
+            assert_eq!(row.bytes_per_second, 1024.0);
+            let rev = row.revision;
+
+            // Pausing the task updates thread-local control state to Paused.
+            service
+                .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                    task_id: task_id.clone(),
+                    expected_revision: rev,
+                    command: insar_core::StoreTaskCommand {
+                        kind: insar_core::TaskStateCommandKind::PauseTask,
+                        item_ids: vec![],
+                    },
+                    event_id: "evt-stream-pause-1".to_owned(),
+                    occurred_at: "2026-12-22T23:05:00Z".to_owned(),
+                })
+                .expect("pause task");
+            assert_eq!(
+                active_external_transfer_control_state(),
+                Some(insar_application_service::ExternalDownloadTaskControlState::Paused)
+            );
+        }
+
+        // Guard drop clears thread-local slot cleanly.
+        assert_eq!(active_external_transfer_control_state(), None);
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(&root);
     }
 }

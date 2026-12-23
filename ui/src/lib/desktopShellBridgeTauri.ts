@@ -791,6 +791,7 @@ type ApplicationCommand =
   | "application_task_retry_fallback_eligibility"
   | "check_existing_downloaded_scenes"
   | "application_open_geodata_query"
+  | "application_open_geodata_submit_download_batch"
   | "application_nisar_subset_submit_background"
   | "application_nisar_subset_submit_background_batch"
   | "application_nisar_write_multiframe_manifest"
@@ -4543,6 +4544,9 @@ export function createTauriDesktopShellBridge(
       },
       openGeodataQuery: async (request: any): Promise<any> => {
         return tauriInvoke("application_open_geodata_query", { request });
+      },
+      openGeodataSubmitDownloadBatch: async (request: any): Promise<any> => {
+        return dependencies.invoke("application_open_geodata_submit_download_batch", { request });
       },
       nisarSubsetSubmitBackground: async (request: any): Promise<any> => {
         return dependencies.invoke("application_nisar_subset_submit_background", { request });

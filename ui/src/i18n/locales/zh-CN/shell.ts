@@ -897,6 +897,13 @@ export const shell = {
   appUpdate: {
     pillLabel: "更新",
     pillAria: "发现新版本 {version}，查看更新日志并更新",
+    pillAriaConnecting: "正在连接更新服务器，准备下载 {version}",
+    pillAriaDownloading: "正在下载更新 {version}",
+    pillAriaDownloadingPct: "正在下载更新 {version}，进度 {percent}%",
+    pillAriaDownloadingSpeed: "正在下载更新 {version}，速率 {speed}",
+    pillAriaDownloadingPctSpeed: "正在下载更新 {version}，进度 {percent}%，速率 {speed}",
+    pillAriaVerifying: "正在校验更新 {version} 安装包",
+    pillAriaReady: "更新 {version} 已就绪，正在启动安装程序",
     changelogTitle: "{version} 更新日志",
     defaultSectionTitle: "更新内容",
     defaultChangelogItem: "包含功能优化与稳定性修复，点击可查看新版本详情或下载安装包。",

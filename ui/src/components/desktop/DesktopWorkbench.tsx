@@ -53,6 +53,10 @@ import {
 } from "@/lib/searchFilterSchema";
 import { getDataSourceFilterSpec } from "@/lib/dataSourceFilterContract";
 import {
+  buildOpenGeodataDownloadBatchRequest,
+  canUseExternalDirectBatch,
+} from "@/lib/externalDirectDownload";
+import {
   bboxToGeoJsonPolygon,
   mapOpenGeodataResponseToScenes,
 } from "@/lib/openGeodataSceneMapper";
@@ -423,6 +427,7 @@ import {
   getRuntimeComponents,
   openApplicationTaskOutput,
   queryOpenGeodata,
+  submitOpenGeodataDownloadBatch,
   createApplicationAsfFullSceneTask,
   createNisarSubsetTaskFromScenesV2,
   submitNisarSubsetDownloadBatch,
@@ -15426,61 +15431,130 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setDownloadDrawerOpen(true);
                 setDownloadBusy(true);
                 try {
-                  const succeededIds: string[] = [];
-                  const failedIds: string[] = [];
-                  const failureReasons: string[] = [];
-                  for (const id of targetIds) {
-                    if (!frozenGeoSnapshot && batchSourceGen !== sourceSwitchGenerationRef.current) break;
-                    lastTriggerErrorRef.current = null;
-                    const itemOk = await handleTriggerSearch({
-                      forceDownload: true,
-                      targetItemId: id,
-                      overrideOutputDir: cleanOut,
-                      frozenGeodataSnapshot: frozenGeoSnapshot,
+                  const batchDataset = OPEN_GEODATA_RESOURCE_TO_DATASET[frozenResourceId];
+                  let handledByBackgroundBatch = false;
+                  if (
+                    batchDataset &&
+                    canUseExternalDirectBatch(frozenResourceId, OPEN_GEODATA_RESOURCE_TO_DATASET)
+                  ) {
+                    const resolvedAoi = frozenGeoSnapshot?.workingAoi ?? workingAoi ?? {
+                      west: -180,
+                      south: -90,
+                      east: 180,
+                      north: 90,
+                    };
+                    const batchReq = buildOpenGeodataDownloadBatchRequest({
+                      resourceId: frozenResourceId,
+                      dataset: batchDataset,
+                      targetIds,
+                      outputRoot: cleanOut,
+                      aoi: resolvedAoi,
+                      aoiGeometry: (frozenGeoSnapshot?.workingGeometry ?? workingGeometry ?? null) as Json | null,
+                      startDate: frozenGeoSnapshot?.startDate ?? startDate,
+                      endDate: frozenGeoSnapshot?.endDate ?? endDate,
+                      aoiLabel: frozenGeoSnapshot?.aoiLabel ?? aoiLabel,
+                      orbitDirection: frozenGeoSnapshot?.orbitDirection ?? orbitDirection,
+                      toolOptions: frozenGeoSnapshot?.toolOptions ?? getWorkbenchToolOptions(),
+                      datasetAliases: frozenGeoSnapshot?.datasetAliases,
+                      rawItemIds: frozenGeoSnapshot?.rawItemIds,
+                      sceneLookup: (id) =>
+                        scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
+                        checkedScenesRef.current.get(id),
                     });
-                    if (itemOk) {
-                      succeededIds.push(id);
-                    } else {
-                      failedIds.push(id);
-                      const concreteErr = (lastTriggerErrorRef.current as string | null)?.trim();
-                      if (concreteErr && !failureReasons.includes(concreteErr)) {
-                        failureReasons.push(concreteErr);
+                    const batchRes: any = await submitOpenGeodataDownloadBatch(batchReq);
+                    if (batchRes !== null) {
+                      handledByBackgroundBatch = true;
+                      if (batchRes.ok) {
+                        rememberLastDownloadDir(cleanOut);
+                        if (
+                          searchRunTokenRef.current === confirmSearchToken &&
+                          batchSourceGen === sourceSwitchGenerationRef.current &&
+                          confirmModeGen === modeSwitchGenerationRef.current
+                        ) {
+                          setCheckedSceneIds((prev) => {
+                            const next = new Set(prev);
+                            for (const id of targetIds) next.delete(id);
+                            return next;
+                          });
+                        }
+                        setPendingDownloadPreparations((prev) =>
+                          prev.filter((item) => item.id !== prepId),
+                        );
+                        void taskOverviewSource.refreshNow().catch(() => {});
+                      } else {
+                        const errMsg =
+                          typeof batchRes.error === "string" && batchRes.error.trim()
+                            ? batchRes.error.trim()
+                            : translate("mapWorkbench.desktop.actionFailed");
+                        const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
+                        prepSettledAsFailed = true;
+                        setPendingDownloadPreparations((prev) =>
+                          upsertFailedPendingPreparation(prev, geodataPreparation, {
+                            error: errMsg,
+                            actionAccountId: accountAction.actionAccountId,
+                            actionLabel: accountAction.actionLabel,
+                          }),
+                        );
                       }
                     }
                   }
-                  if (succeededIds.length > 0) {
-                    rememberLastDownloadDir(cleanOut);
+                  if (!handledByBackgroundBatch) {
+                    const succeededIds: string[] = [];
+                    const failedIds: string[] = [];
+                    const failureReasons: string[] = [];
+                    for (const id of targetIds) {
+                      if (!frozenGeoSnapshot && batchSourceGen !== sourceSwitchGenerationRef.current) break;
+                      lastTriggerErrorRef.current = null;
+                      const itemOk = await handleTriggerSearch({
+                        forceDownload: true,
+                        targetItemId: id,
+                        overrideOutputDir: cleanOut,
+                        frozenGeodataSnapshot: frozenGeoSnapshot,
+                      });
+                      if (itemOk) {
+                        succeededIds.push(id);
+                      } else {
+                        failedIds.push(id);
+                        const concreteErr = (lastTriggerErrorRef.current as string | null)?.trim();
+                        if (concreteErr && !failureReasons.includes(concreteErr)) {
+                          failureReasons.push(concreteErr);
+                        }
+                      }
+                    }
+                    if (succeededIds.length > 0) {
+                      rememberLastDownloadDir(cleanOut);
+                    }
+                    if (
+                      searchRunTokenRef.current === confirmSearchToken &&
+                      batchSourceGen === sourceSwitchGenerationRef.current &&
+                      confirmModeGen === modeSwitchGenerationRef.current &&
+                      succeededIds.length > 0
+                    ) {
+                      setCheckedSceneIds((prev) => {
+                        const next = new Set(prev);
+                        for (const id of succeededIds) next.delete(id);
+                        return next;
+                      });
+                    }
+                    if (failedIds.length > 0) {
+                      const errMsg =
+                        failureReasons.length > 0
+                          ? failureReasons.join("；")
+                          : translate("mapWorkbench.desktop.actionFailed");
+                      const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
+                      prepSettledAsFailed = true;
+                      setPendingDownloadPreparations((prev) =>
+                        upsertFailedPendingPreparation(prev, geodataPreparation, {
+                          error: errMsg,
+                          actionAccountId: accountAction.actionAccountId,
+                          actionLabel: accountAction.actionLabel,
+                        }),
+                      );
+                    } else {
+                      setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+                    }
+                    void taskOverviewSource.refreshNow().catch(() => {});
                   }
-                  if (
-                    searchRunTokenRef.current === confirmSearchToken &&
-                    batchSourceGen === sourceSwitchGenerationRef.current &&
-                    confirmModeGen === modeSwitchGenerationRef.current &&
-                    succeededIds.length > 0
-                  ) {
-                    setCheckedSceneIds((prev) => {
-                      const next = new Set(prev);
-                      for (const id of succeededIds) next.delete(id);
-                      return next;
-                    });
-                  }
-                  if (failedIds.length > 0) {
-                    const errMsg =
-                      failureReasons.length > 0
-                        ? failureReasons.join("；")
-                        : translate("mapWorkbench.desktop.actionFailed");
-                    const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
-                    prepSettledAsFailed = true;
-                    setPendingDownloadPreparations((prev) =>
-                      upsertFailedPendingPreparation(prev, geodataPreparation, {
-                        error: errMsg,
-                        actionAccountId: accountAction.actionAccountId,
-                        actionLabel: accountAction.actionLabel,
-                      }),
-                    );
-                  } else {
-                    setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
-                  }
-                  void taskOverviewSource.refreshNow().catch(() => {});
                 } catch (cause) {
                   const message = cause instanceof Error && cause.message.trim()
                     ? cause.message
