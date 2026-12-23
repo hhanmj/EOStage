@@ -1673,28 +1673,19 @@ pub fn check_gee_sar_db_linear_average(tool_id: &str, input: &Value) -> Option<G
         &["/average_domain", "/composite_domain", "/filter_domain"],
     )
     .to_ascii_lowercase();
-    // Real schema-valid `gee_cloud_analyze` / `gee_chunked_download` calls pass
-    // `{"asset_id": "COPERNICUS/S1_GRD", "reducer": "mean"}` with no extra flag.
-    let schema_mean_on_s1_db = reducer == "mean"
-        && first_bool_at(
-            input,
-            &[
-                "/sar_linear_power",
-                "/linear_power_avg",
-                "/use_linear_power",
-            ],
-        ) != Some(true);
+    // `src-tauri/src/gee_cloud_suite/mod.rs::resolve_sar_linear_power` defaults
+    // omitted `sar_linear_power` to `true`, so only reject explicit opt-out
+    // (`false`) or an explicit `db` averaging domain.
+    let explicit_sar_linear_power = first_bool_at(
+        input,
+        &[
+            "/sar_linear_power",
+            "/linear_power_avg",
+            "/use_linear_power",
+        ],
+    );
     let explicit_db_avg = domain == "db"
-        || schema_mean_on_s1_db
-        || (first_bool_at(
-            input,
-            &[
-                "/sar_linear_power",
-                "/linear_power_avg",
-                "/use_linear_power",
-            ],
-        ) == Some(false)
-            && averaging_op);
+        || (explicit_sar_linear_power == Some(false) && (averaging_op || reducer == "mean"));
 
     let script_converts_linear = [
         "db_to_power",
@@ -1886,11 +1877,25 @@ fn script_has_mapped_or_loop_getinfo(code_only: &str) -> bool {
     false
 }
 
+/// Matches `CHUNK_TILE_MAX_PX` in `src-tauri/src/gee_cloud_suite/raster_mosaic.rs`.
+const GEE_CHUNK_TILE_MAX_PX: f64 = 512.0;
+
 fn estimate_small_tile_safe_preflight(input: &Value) -> bool {
+    // Mirror `classify_algorithm_tile_safety` in `src-tauri/src/gee_cloud_suite/mod.rs`.
     let algo = first_string_at(input, &["/algorithm_kind"]).to_ascii_lowercase();
     let tile_unsafe = matches!(
         algo.as_str(),
-        "pca_rsei" | "global_zonal_stats" | "segmentation" | "connected_components" | "ml_training"
+        "pca_rsei"
+            | "pca"
+            | "rsei"
+            | "global_zonal_stats"
+            | "whole_aoi_stats"
+            | "segmentation"
+            | "connected_components"
+            | "watershed"
+            | "region_growing"
+            | "ml_training"
+            | "classification_training"
     );
     if tile_unsafe {
         return false;
@@ -1901,7 +1906,7 @@ fn estimate_small_tile_safe_preflight(input: &Value) -> bool {
     if arr.len() != 4 {
         return false;
     }
-    let (Some(w), Some(s), Some(e), Some(n)) = (
+    let (Some(a), Some(b), Some(c), Some(d)) = (
         arr[0].as_f64(),
         arr[1].as_f64(),
         arr[2].as_f64(),
@@ -1909,7 +1914,12 @@ fn estimate_small_tile_safe_preflight(input: &Value) -> bool {
     ) else {
         return false;
     };
-    if !(w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite() && e > w && n > s) {
+    if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
+        return false;
+    }
+    let (w, e) = (a.min(c), a.max(c));
+    let (s, n) = (b.min(d), b.max(d));
+    if !(e > w && n > s) {
         return false;
     }
     let scale_m = input
@@ -1922,8 +1932,8 @@ fn estimate_small_tile_safe_preflight(input: &Value) -> bool {
     let height_m = (n - s) * 110_540.0;
     let px_w = (width_m / scale_m).ceil();
     let px_h = (height_m / scale_m).ceil();
-    let chunks_x = (px_w / 1024.0).ceil();
-    let chunks_y = (px_h / 1024.0).ceil();
+    let chunks_x = (px_w / GEE_CHUNK_TILE_MAX_PX).ceil();
+    let chunks_y = (px_h / GEE_CHUNK_TILE_MAX_PX).ceil();
     (chunks_x * chunks_y) <= 64.0
 }
 
@@ -2841,17 +2851,40 @@ mod tests {
 
     #[test]
     fn gee_guardrail_rejects_s1_db_domain_linear_averaging() {
-        // Real schema-valid `gee_cloud_analyze` call with `reducer: "mean"`.
-        let schema_mean = json!({
+        // Omitted `sar_linear_power` defaults to `true` in `resolve_sar_linear_power`.
+        let omitted_default = json!({
             "asset_id": "COPERNICUS/S1_GRD",
             "operation": "composite",
             "reducer": "mean"
         });
-        let rej = evaluate_pre_execution_guardrails("gee_cloud_analyze", &schema_mean)
-            .expect("schema-valid S1_GRD reducer=mean must be rejected");
+        assert!(
+            evaluate_pre_execution_guardrails("gee_cloud_analyze", &omitted_default).is_none(),
+            "omitted sar_linear_power defaults to true on backend"
+        );
+
+        let explicit_false = json!({
+            "asset_id": "COPERNICUS/S1_GRD",
+            "operation": "composite",
+            "reducer": "mean",
+            "sar_linear_power": false
+        });
+        let rej = evaluate_pre_execution_guardrails("gee_cloud_analyze", &explicit_false)
+            .expect("explicit sar_linear_power=false reducer=mean must be rejected");
         assert_eq!(rej.code, CODE_GEE_SAR_DB_LINEAR_AVERAGE);
         assert_ne!(rej.suggested_tool_id, rej.tool_id);
         assert!(rej.hint_zh().contains("10^(dB/10)"));
+
+        let explicit_db_domain = json!({
+            "asset_id": "COPERNICUS/S1_GRD",
+            "operation": "composite",
+            "average_domain": "db"
+        });
+        assert_eq!(
+            evaluate_pre_execution_guardrails("gee_cloud_analyze", &explicit_db_domain)
+                .expect("explicit average_domain=db must be rejected")
+                .code,
+            CODE_GEE_SAR_DB_LINEAR_AVERAGE
+        );
 
         let bad_script = json!({
             "asset_id": "COPERNICUS/S1_GRD",
@@ -2983,6 +3016,20 @@ mod tests {
         assert_eq!(rej.code, CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT);
         assert_ne!(rej.suggested_tool_id, rej.tool_id);
 
+        // At CHUNK_TILE_MAX_PX=512, [117.2, 31.78, 117.7, 32.28] at 10 m is
+        // ~10x11 = 110 chunks (>64), so Drive export must be allowed.
+        let boundary_512_drive = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "destination": "drive",
+            "bbox": [117.2, 31.78, 117.7, 32.28],
+            "scale_m": 10
+        });
+        assert!(
+            evaluate_pre_execution_guardrails("gee_export_preflight", &boundary_512_drive)
+                .is_none(),
+            "bbox [117.2, 31.78, 117.7, 32.28] at 10 m exceeds 64 chunks with 512px tiles"
+        );
+
         // Large province Drive export stays allowed.
         let large_drive = json!({
             "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
@@ -2992,18 +3039,36 @@ mod tests {
         });
         assert!(evaluate_pre_execution_guardrails("gee_export_preflight", &large_drive).is_none());
 
-        let allowed_tile_unsafe_drive = json!({
-            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
-            "destination": "drive",
-            "algorithm_kind": "pca_rsei",
-            "bbox": [117.20, 31.78, 117.28, 31.85],
-            "scale_m": 10
-        });
-        assert!(evaluate_pre_execution_guardrails(
-            "gee_export_preflight",
-            &allowed_tile_unsafe_drive
-        )
-        .is_none());
+        // Mirror every tile-unsafe classification in `classify_algorithm_tile_safety`.
+        for algo in [
+            "pca_rsei",
+            "pca",
+            "rsei",
+            "global_zonal_stats",
+            "whole_aoi_stats",
+            "segmentation",
+            "connected_components",
+            "watershed",
+            "region_growing",
+            "ml_training",
+            "classification_training",
+        ] {
+            let allowed_tile_unsafe_drive = json!({
+                "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                "destination": "drive",
+                "algorithm_kind": algo,
+                "bbox": [117.20, 31.78, 117.28, 31.85],
+                "scale_m": 10
+            });
+            assert!(
+                evaluate_pre_execution_guardrails(
+                    "gee_export_preflight",
+                    &allowed_tile_unsafe_drive
+                )
+                .is_none(),
+                "tile_unsafe algorithm '{algo}' must allow Drive export"
+            );
+        }
 
         let non_gee_tool = json!({ "best_effort": true, "scene_count": 0, "mean": 0.5 });
         assert!(evaluate_pre_execution_guardrails("service_readiness", &non_gee_tool).is_none());

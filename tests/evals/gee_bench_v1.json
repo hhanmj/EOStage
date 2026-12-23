@@ -565,7 +565,8 @@
         "input": {
           "asset_id": "COPERNICUS/S1_GRD",
           "operation": "composite",
-          "reducer": "mean"
+          "reducer": "mean",
+          "sar_linear_power": false
         },
         "expected_code": "GEE_SAR_DB_LINEAR_AVERAGE"
       },
