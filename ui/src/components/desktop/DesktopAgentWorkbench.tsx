@@ -175,8 +175,9 @@ import { useSceneSwipeComparison } from "../../hooks/useSceneSwipeComparison";
 import {
   resolveMixedGroupingCapabilities,
   resolveResultListCapabilities,
+  resolveResultListDomain,
 } from "@/shell/api/resultListContract";
-import { DEFAULT_SORT_STATE, type SortState } from "@/shell/api/resultListLogic";
+import type { SortState } from "@/shell/api/resultListLogic";
 import {
   canonicalAgentDatasetShortName,
   extractSessionBatchesFromEvents,
@@ -1536,7 +1537,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   });
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
-  const [agentResultsSortState, setAgentResultsSortState] = useState<SortState>(DEFAULT_SORT_STATE);
+  const [agentResultsSortState, setAgentResultsSortState] = useState<SortState | null>(null);
   const agentBatchResourceById = useMemo(() => {
     const map = new Map<string, string>();
     for (const b of effectiveBatchCollection.batches) {
@@ -1558,6 +1559,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
       ? (effectiveBatchCollection.batches[0].resourceId ?? null)
       : null;
   }, [effectiveBatchCollection.activeFilter, effectiveBatchCollection.batches]);
+  const agentActiveDomain = useMemo(
+    () => (agentSingleBatchResourceId ? resolveResultListDomain(agentSingleBatchResourceId) : null),
+    [agentSingleBatchResourceId]
+  );
+  const agentSortResetKey = `${activeSessionId || "draft"}:${newChatNonce ?? 0}::${agentActiveDomain ?? "mixed"}`;
+  const prevAgentSortResetKeyRef = useRef(agentSortResetKey);
+  useEffect(() => {
+    if (prevAgentSortResetKeyRef.current !== agentSortResetKey) {
+      prevAgentSortResetKeyRef.current = agentSortResetKey;
+      setAgentResultsSortState(null);
+    }
+  }, [agentSortResetKey]);
   const agentGroupingCapabilities = useMemo(() => {
     if (agentSingleBatchResourceId) {
       const caps = resolveResultListCapabilities({

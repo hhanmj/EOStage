@@ -193,9 +193,9 @@ export interface AgentUnifiedResultsDeckProps {
   onCollapseSplit?: () => void;
   /** Optional controlled SSOT grouping state owned by `DesktopAgentWorkbench` so map Eye/Solo stays live. */
   grouping?: SceneResultGroupingState;
-  /** Optional controlled sort state so sort order survives split-dock collapse/tab switches. */
-  sortState?: SortState;
-  onSortStateChange?: (next: SortState) => void;
+  /** Optional controlled sort state (`null` means use the active domain default) so sort order survives split-dock collapse/tab switches. */
+  sortState?: SortState | null;
+  onSortStateChange?: (next: SortState | null) => void;
   className?: string;
 }
 
@@ -254,15 +254,22 @@ export function AgentUnifiedResultsDeck({
     [activeDomain]
   );
   const [internalSortState, setInternalSortState] = useState<SortState>(() => domainDefaultSort);
-  const sortState = controlledSortState ?? internalSortState;
+  const isControlledSort = onSortStateChange !== undefined;
+  const sortState = isControlledSort
+    ? (controlledSortState ?? domainDefaultSort)
+    : internalSortState;
   const setSortState = onSortStateChange ?? setInternalSortState;
   const prevActiveDomainRef = useRef(activeDomain);
   useEffect(() => {
     if (prevActiveDomainRef.current !== activeDomain) {
       prevActiveDomainRef.current = activeDomain;
-      setSortState(domainDefaultSort);
+      if (isControlledSort) {
+        onSortStateChange(null);
+      } else {
+        setInternalSortState(domainDefaultSort);
+      }
     }
-  }, [activeDomain, domainDefaultSort, setSortState]);
+  }, [activeDomain, domainDefaultSort, isControlledSort, onSortStateChange]);
   const [expandedFailureIds, setExpandedFailureIds] = useState<Set<string>>(new Set());
   const [highlightedLocateId, setHighlightedLocateId] = useState<string | null>(null);
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);

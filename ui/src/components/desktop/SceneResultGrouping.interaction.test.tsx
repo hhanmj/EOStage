@@ -101,6 +101,7 @@ function LocaleSwitcher() {
 }
 
 import type { ApplicationTask, RowTaskState } from "@/shell/api/types";
+import type { SortState } from "@/shell/api/resultListLogic";
 
 test.afterEach(() => {
   cleanup();
@@ -156,6 +157,10 @@ test("SSOT structural anti-drift: Map Workbench and Agent Result List share grou
   assert.ok(
     agentWbSrc.includes("activeSessionId || \"draft\""),
     "DesktopAgentWorkbench visibilityResetKey must bind to activeSessionId, not stale openSessionId"
+  );
+  assert.ok(
+    agentWbSrc.includes("useState<SortState | null>(null)"),
+    "DesktopAgentWorkbench must keep lifted sortState nullable so domain defaults apply on mount"
   );
   assert.ok(
     agentWbSrc.includes("agentGrouping.mapVisibleScenes.length > 0"),
@@ -670,5 +675,135 @@ test("visibilityResetKey resets active Solo and Collapse, and orphaned soloGroup
   fireEvent.click(view.getByTestId("btn-swap-scenes-same-key"));
   assert.equal(view.getByTestId("probe-map-visible-count").textContent, "1");
   assert.equal(view.queryByTestId("map-hidden-groups-banner"), null);
+  cleanup();
+});
+
+test("Controlled lifted sortState opens Keyhole archive with date ascending default and preserves user sort override across remounts", () => {
+  const khOld: SceneRow = {
+    scene_id: "DZB1211-500060L003001",
+    file_name: "DZB1211-500060L003001",
+    platform: "KH-9",
+    product_type: "Digitized Film",
+    beam_mode: "",
+    polarization: "",
+    orbit_direction: "",
+    relative_orbit: null,
+    path: null,
+    frame: null,
+    acquisition_datetime: "1972-06-15T00:00:00Z",
+    absolute_orbit: null,
+    has_url: true,
+    file_size_remote: null,
+  };
+  const khNew: SceneRow = {
+    ...khOld,
+    scene_id: "DZB1211-500060L003002",
+    file_name: "DZB1211-500060L003002",
+    acquisition_datetime: "1978-11-20T00:00:00Z",
+  };
+  const khScenes = [khNew, khOld];
+  const khBatches: AgentSessionBatchEntry[] = [
+    {
+      batchId: "b-kh",
+      resourceId: "science.usgs.declass.v1",
+      revision: 1,
+      totalCount: 2,
+      scenes: khScenes,
+      rowStates: new Map(),
+      updatedAtMs: 1,
+    },
+  ];
+  const sarBatches: AgentSessionBatchEntry[] = [
+    {
+      batchId: "b-s1",
+      resourceId: "sar.sentinel1.slc.v1",
+      revision: 1,
+      totalCount: SAR_SCENES.length,
+      scenes: SAR_SCENES,
+      rowStates: new Map(),
+      updatedAtMs: 2,
+    },
+  ];
+
+  function LiftedSortHarness() {
+    const [sortState, setSortState] = useState<SortState | null>(null);
+    const [dockOpen, setDockOpen] = useState(true);
+    const [sessionId, setSessionId] = useState("sess-kh");
+    const [domainMode, setDomainMode] = useState<"keyhole" | "sar">("keyhole");
+
+    const activeBatches = domainMode === "keyhole" ? khBatches : sarBatches;
+    const activeScenes = domainMode === "keyhole" ? khScenes : SAR_SCENES;
+    const activeFilter = domainMode === "keyhole" ? "b-kh" : "b-s1";
+
+    // Mirror DesktopAgentWorkbench reset key behavior
+    const resetKey = `${sessionId}::${domainMode}`;
+    const prevResetRef = React.useRef(resetKey);
+    React.useEffect(() => {
+      if (prevResetRef.current !== resetKey) {
+        prevResetRef.current = resetKey;
+        setSortState(null);
+      }
+    }, [resetKey]);
+
+    return (
+      <>
+        <button type="button" data-testid="btn-toggle-dock" onClick={() => setDockOpen((v) => !v)}>
+          toggle
+        </button>
+        <button type="button" data-testid="btn-switch-domain-sar" onClick={() => setDomainMode("sar")}>
+          sar
+        </button>
+        <button type="button" data-testid="btn-switch-session-kh2" onClick={() => setSessionId("sess-kh-2")}>
+          sess2
+        </button>
+        {dockOpen && (
+          <AgentUnifiedResultsDeck
+            scenes={activeScenes}
+            totalCount={activeScenes.length}
+            batches={activeBatches}
+            activeFilter={activeFilter}
+            combinedCount={activeScenes.length}
+            onSelectFilter={() => {}}
+            checkedSceneIds={new Set()}
+            creatingItemIds={new Set()}
+            sortState={sortState}
+            onSortStateChange={setSortState}
+          />
+        )}
+      </>
+    );
+  }
+
+  const rowOrder = (container: HTMLElement) =>
+    Array.from(container.querySelectorAll("[data-scene-id]")).map((el) => el.getAttribute("data-scene-id"));
+
+  const view = render(
+    <I18nProvider>
+      <LiftedSortHarness />
+    </I18nProvider>
+  );
+
+  // 1. Keyhole archive MUST open with date ascending (1972 before 1978)
+  assert.deepEqual(rowOrder(view.container), ["DZB1211-500060L003001", "DZB1211-500060L003002"]);
+
+  // 2. User flips date to descending (1978 before 1972)
+  fireEvent.click(view.getByRole("button", { name: /日期/ }));
+  assert.deepEqual(rowOrder(view.container), ["DZB1211-500060L003002", "DZB1211-500060L003001"]);
+
+  // 3. Collapse (unmount) & re-expand (remount): user override MUST survive
+  fireEvent.click(view.getByTestId("btn-toggle-dock"));
+  assert.equal(view.queryByTestId("agent-unified-results-deck"), null);
+  fireEvent.click(view.getByTestId("btn-toggle-dock"));
+  assert.deepEqual(rowOrder(view.container), ["DZB1211-500060L003002", "DZB1211-500060L003001"]);
+
+  // 4. Switching session resets lifted sortState back to Keyhole ascending default
+  fireEvent.click(view.getByTestId("btn-switch-session-kh2"));
+  assert.deepEqual(rowOrder(view.container), ["DZB1211-500060L003001", "DZB1211-500060L003002"]);
+
+  // 5. Override Keyhole again, then switch domain to SAR: resets to SAR default (date descending)
+  fireEvent.click(view.getByRole("button", { name: /日期/ }));
+  assert.deepEqual(rowOrder(view.container), ["DZB1211-500060L003002", "DZB1211-500060L003001"]);
+  fireEvent.click(view.getByTestId("btn-switch-domain-sar"));
+  assert.equal(rowOrder(view.container)[0], "s1-t113-f20");
   cleanup();
 });
