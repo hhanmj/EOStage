@@ -12970,7 +12970,7 @@ fn execute_gem15_public_gcs_query(
     };
     let raw_tiles = resolved["tiles"].as_array().cloned().unwrap_or_default();
     let probe_client =
-        build_http_client_for_channel(app_data_dir, insar_core::NetworkSourceChannel::Dem, 30)?;
+        build_http_client_for_channel(app_data_dir, insar_core::NetworkSourceChannel::Gee, 30)?;
     let items = filter_gem15_live_tiles_for_aoi_with_probe(
         &raw_tiles,
         band_label,

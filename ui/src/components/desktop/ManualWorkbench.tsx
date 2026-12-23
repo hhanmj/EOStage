@@ -22,6 +22,7 @@ import {
   Scissors,
   Layers,
   Clock,
+  Globe,
   RefreshCw,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -29,6 +30,7 @@ import {
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { countHiddenContinentalPassSwotFootprints } from "@/lib/asfFullSceneTask";
+import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StableButtonLabel } from "@/components/ui/button";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
@@ -187,6 +189,10 @@ export function formatSourceSearchFailureReason(
   fallbackSearchError: string | null | undefined,
 ): string | null {
   if (lastError) {
+    if (lastError.code?.startsWith("ASF")) {
+      const reason = formatBridgeErrorValue({ code: lastError.code, context: lastError.message_zh });
+      return reason.includes(lastError.code) ? reason : `[${lastError.code}] ${reason}`;
+    }
     if (lastError.code && explainErrorCode(lastError.code)) {
       return preferCodeExplanation(lastError.message_zh, lastError.code);
     }
@@ -582,6 +588,43 @@ export function ManualWorkbench({
     activeSourceView?.last_error,
     searchError,
   );
+  const combinedSearchFailureMessage = useMemo(
+    () =>
+      [
+        localizedSourceFailureReason,
+        searchError,
+        activeSourceView?.last_error?.message_zh ?? null,
+        inlineToolResult && !inlineToolResult.ok ? inlineToolResult.message : null,
+      ]
+        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+        .join(" "),
+    [localizedSourceFailureReason, searchError, activeSourceView?.last_error, inlineToolResult],
+  );
+  const searchFailureCodes = useMemo(
+    () => (activeSourceView?.last_error?.code ? [activeSourceView.last_error.code] : null),
+    [activeSourceView?.last_error],
+  );
+  const {
+    canSwitchToSystemProxyAndRetry,
+    switchingProxy: switchingSearchProxy,
+    switchToSystemProxyAndRetry,
+  } = useNetworkProxyRetry({
+    enabled:
+      !isSearching &&
+      !searching &&
+      Boolean(
+        searchError ||
+          activeSourceView?.last_error ||
+          (inlineToolResult && !inlineToolResult.ok),
+      ),
+    context: {
+      resourceId: activeSourceView?.resource_id || activeResourceId,
+      demSource: demSource ?? null,
+      errorText: combinedSearchFailureMessage,
+    },
+    codes: searchFailureCodes,
+    message: combinedSearchFailureMessage,
+  });
   const totalCount = resultTotalCount ?? scenes.length;
   const counts = deliveryCounts(batchDelivery, totalCount);
   const hasMoreResults = scenes.length < totalCount;
@@ -1702,6 +1745,12 @@ export function ManualWorkbench({
         searching={searching}
         searchError={searchError}
         onTriggerSearch={handleWrappedTriggerSearch}
+        onSwitchChannelToSystemProxyAndRetry={
+          canSwitchToSystemProxyAndRetry
+            ? () => void switchToSystemProxyAndRetry(handleWrappedTriggerSearch)
+            : undefined
+        }
+        switchingChannelProxy={switchingSearchProxy}
         onCancelSearch={onCancelSearch}
         cancellingSearch={cancellingSearch}
         activeSourceView={activeSourceView}
@@ -2569,6 +2618,18 @@ export function ManualWorkbench({
               <span className="whitespace-nowrap font-mono text-xs text-sp-warning-text/80">
                 {t("mapWorkbench.results.continueBrowsing")}
               </span>
+              {canSwitchToSystemProxyAndRetry && onTriggerSearch && (
+                <button
+                  type="button"
+                  data-testid="retained-search-switch-proxy-retry-btn"
+                  disabled={isSearching || switchingSearchProxy}
+                  onClick={() => void switchToSystemProxyAndRetry(onTriggerSearch)}
+                  className="h-6 shrink-0 whitespace-nowrap px-2 inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Globe className="h-3 w-3 shrink-0" />
+                  <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
+                </button>
+              )}
               {onTriggerSearch && (
                 <button
                   type="button"
@@ -2685,6 +2746,17 @@ export function ManualWorkbench({
                 onClick: onTriggerSearch,
                 loading: isSearching,
               }}
+              secondaryAction={
+                canSwitchToSystemProxyAndRetry
+                  ? {
+                      label: t("settings.network.switchChannelToSystemProxyAndRetry"),
+                      icon: <Globe aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />,
+                      onClick: () => void switchToSystemProxyAndRetry(onTriggerSearch),
+                      disabled: isSearching || switchingSearchProxy,
+                      testId: "search-switch-proxy-retry-btn",
+                    }
+                  : undefined
+              }
             />
           </div>
         ) : counts.headline === 0 && !isSearching ? (
@@ -3078,13 +3150,13 @@ export function ManualWorkbench({
                   )}
                 </div>
               )}
-              {(loadMoreError || (arrival === "ready" && !deliveryLoading && (hasMoreResults || loadingMore))) && (
+              {(loadMoreError || (arrival === "ready" && (hasMoreResults || loadingMore))) && (
                 <div className="flex min-h-11 flex-wrap items-center justify-center gap-2 px-4 py-2 text-xs text-sp-text-secondary">
                   <button
                     type="button"
                     onClick={onLoadMore}
-                    aria-busy={loadingMore}
-                    disabled={loadingMore || !onLoadMore}
+                    aria-busy={loadingMore || deliveryLoading}
+                    disabled={loadingMore || deliveryLoading || !onLoadMore}
                     className="inline-flex min-w-[104px] justify-center items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 font-medium text-sp-text hover:bg-sp-hover disabled:cursor-wait disabled:opacity-60 cursor-pointer transition-colors"
                   >
                     {showLoadMoreSpinner && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />}
@@ -3095,11 +3167,11 @@ export function ManualWorkbench({
                       type="button"
                       data-testid="btn-load-all-results"
                       onClick={onLoadAll}
-                      aria-busy={loadingMore}
-                      disabled={loadingMore || !onLoadAll}
+                      aria-busy={loadingMore || deliveryLoading}
+                      disabled={loadingMore || deliveryLoading || !onLoadAll}
                       className="inline-flex min-w-[96px] justify-center items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover disabled:cursor-wait disabled:opacity-60 cursor-pointer transition-colors"
                     >
-                      <span>{loadingMore ? t("mapWorkbench.results.loadingAll") : t("mapWorkbench.results.loadAll")}</span>
+                      <span>{loadingMore || deliveryLoading ? t("mapWorkbench.results.loadingAll") : t("mapWorkbench.results.loadAll")}</span>
                     </button>
                   )}
                   {loadMoreError && (

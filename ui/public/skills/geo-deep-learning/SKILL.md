@@ -144,3 +144,8 @@ ships.
 - **Failure modes:** invalidate results for leaked chips, label misalignment, train/inference normalization drift, tile seams, or metrics computed at the wrong product unit.
 - **Deliverables:** model and configuration, split manifest, preprocessing contract, metrics with uncertainty, georeferenced predictions, error maps, and model card limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before selecting framework APIs, datasets, or weights and record the checked date.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required for local training and inference; downloading pretrained weights needs the credentials of the model hub that serves them.
+- **Out of scope**: Do not use for non-neural remote sensing workflows, for change detection on alignable differences only, or for hyperparameter tuning without spatial validation.

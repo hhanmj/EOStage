@@ -1180,7 +1180,9 @@ export type ItemActionEligibilityKind = "pause" | "resume" | "retry" | "cancel";
 export function eligibleMemberIdsForAction(
   item: Pick<TaskSceneItem, "item_id" | "status" | "member_item_ids" | "member_statuses">,
   action: ItemActionEligibilityKind,
+  options?: { parentPaused?: boolean },
 ): string[] {
+  const parentPaused = options?.parentPaused === true;
   const memberIds =
     item.member_item_ids && item.member_item_ids.length > 0
       ? item.member_item_ids
@@ -1188,16 +1190,23 @@ export function eligibleMemberIdsForAction(
         ? [item.item_id]
         : [];
   if (memberIds.length === 0) return [];
+  // A paused parent task holds every non-terminal member paused, so the member
+  // is only resumable (never pausable) until the parent resumes.
+  const effectiveStatus = (status: TaskLifecycleStatus): TaskLifecycleStatus =>
+    parentPaused && (status === "queued" || status === "running" || status === "paused")
+      ? "paused"
+      : status;
   const isEligible = (status: TaskLifecycleStatus): boolean => {
+    const resolved = effectiveStatus(status);
     switch (action) {
       case "pause":
-        return status === "queued" || status === "running";
+        return !parentPaused && (resolved === "queued" || resolved === "running");
       case "resume":
-        return status === "paused";
+        return resolved === "paused";
       case "retry":
-        return status === "failed" || status === "cancelled" || status === "interrupted";
+        return resolved === "failed" || resolved === "cancelled" || resolved === "interrupted";
       case "cancel":
-        return status === "queued" || status === "running" || status === "paused";
+        return resolved === "queued" || resolved === "running" || resolved === "paused";
     }
   };
   return memberIds.filter((id) => {

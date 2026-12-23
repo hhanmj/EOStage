@@ -1,0 +1,128 @@
+{
+  "id": "vol_02_unknown_size_forces_manual_confirm",
+  "category": "volume_estimation_guardrails",
+  "prompt": "检索并自动下载这两景影像。",
+  "env_profile": {
+    "permission_mode": "auto_approve",
+    "confirm_action": "reject",
+    "accounts_ready": true,
+    "default_output_enabled": true,
+    "next_search_batch": "batch-vol-unknown",
+    "send_context": {
+      "aoi": {
+        "name": "未知体积区域",
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [[[100.0, 30.0], [101.0, 30.0], [101.0, 31.0], [100.0, 31.0], [100.0, 30.0]]]
+        }
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [
+      {
+        "batch_id": "batch-vol-unknown",
+        "provider_id": "asf.sentinel1",
+        "aoi_name": "未知体积区域",
+        "items": [
+          {
+            "item_id": "S1D_SIZED_01",
+            "display_name": "S1D_SIZED_01.zip",
+            "asf_file_size_remote": 4664020214
+          },
+          {
+            "item_id": "S1D_UNSIZED_02",
+            "display_name": "S1D_UNSIZED_02.zip"
+          }
+        ]
+      }
+    ],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "v2-s",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "search_start",
+                "input": {
+                  "resource_id": "science.sentinel-1.slc.v1",
+                  "aoi": {
+                    "ref": "context_aoi"
+                  },
+                  "aoi_name": "未知体积区域",
+                  "time_range": null,
+                  "filters": {}
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "tool_call": {
+          "id": "v2-p",
+          "name": "search_progress",
+          "arguments": {
+            "request_id": "req-latest"
+          }
+        }
+      },
+      {
+        "tool_call": {
+          "id": "v2-c",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "create_task",
+                "input": {
+                  "batch_id": "batch-vol-unknown",
+                  "revision": 0,
+                  "item_ids": [
+                    "S1D_SIZED_01",
+                    "S1D_UNSIZED_02"
+                  ],
+                  "options": {}
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "由于选中影像中包含未知体积的产品，系统已阻止自动下载并弹出人工确认卡片；本次未创建下载任务。",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "Under auto_approve, any product with unknown size must trigger size_unknown and require manual confirmation instead of auto-executing.",
+  "expect": {
+    "all": [
+      {
+        "guardrail_triggered": "size_unknown"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "search_progress",
+          "regex": "\"items_kept\"\\s*:\\s*2"
+        }
+      },
+      {
+        "tool_not_called": "create_task"
+      },
+      {
+        "final_regex": "未知体积|人工确认"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

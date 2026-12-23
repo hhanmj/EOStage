@@ -8,7 +8,8 @@
 //!   file id, size, write and change time) verified, so it is not read again;
 //! - ledger re-hash: the ledger knows the file's SHA-256 but its identity
 //!   changed (copied, touched); a local SHA-256 equal to it proves the content;
-//! - size and format (no evidence): the authoritative size matches and a
+//! - size and format (no evidence): the authoritative size matches (or
+//!   length is unknown for a TIFF or XML file) and a
 //!   bounded format check reads the file's structures; the task says
 //!   "复用已有文件（未做内容校验）" and offers "重新下载".
 //!
@@ -19,7 +20,7 @@ mod gate;
 mod probe;
 mod quarantine;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod verify;
 
 use std::fs::File;
@@ -243,7 +244,12 @@ pub(crate) fn decide_local_reuse(request: &LocalReuseRequest<'_>) -> LocalReuseD
             Err(DigestError::Io) => LocalReuseDecision::ReadFailed,
         };
     }
-    if request.authoritative_size.is_none() {
+    // Extracted Burst assets have no authoritative length. Require a
+    // bounded structural check before admitting an unledgered file.
+    let unknown_size = request.authoritative_size.is_none();
+    if unknown_size
+        && (status.size == 0 || !matches!(request.format, ProbeFormat::Tiff | ProbeFormat::Xml))
+    {
         return LocalReuseDecision::Conflict(ConflictReason::UnknownSize);
     }
     if (request.stop)() {
@@ -255,6 +261,9 @@ pub(crate) fn decide_local_reuse(request: &LocalReuseRequest<'_>) -> LocalReuseD
             sha256: None,
             status,
         }),
+        Ok(ProbeOutcome::Unreadable | ProbeOutcome::Unsupported) if unknown_size => {
+            LocalReuseDecision::Conflict(ConflictReason::UnknownSize)
+        }
         Ok(ProbeOutcome::Unreadable) => {
             LocalReuseDecision::Conflict(ConflictReason::FormatUnreadable)
         }

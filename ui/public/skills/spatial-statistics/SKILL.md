@@ -117,3 +117,8 @@ GWR is exploratory — resist causal language on local coefficients.
 - **Failure modes:** withhold inferential claims for arbitrary weights, islands ignored, unstable MAUP results, uncorrected multiple tests, residual autocorrelation, or unsupported causal language.
 - **Deliverables:** analysis-ready variables, weights specification, global and local results, corrected significance, diagnostic maps, model and residual checks, sensitivity analysis, and caveats.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before applying version-sensitive statistical APIs or defaults.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; the statistics run on attributes or vector layers the user already has.
+- **Out of scope**: Do not use for continuous-surface interpolation from samples, for causal interpretation of hot spots, or for raster classification.

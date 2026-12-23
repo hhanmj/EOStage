@@ -6,6 +6,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
     modes: {
       search: string;
       demConvert: string;
+      burstSafe: string;
       gee: string;
     };
     sourceDelivery: {
@@ -560,6 +561,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
     modes: {
       search: "数据检索",
       demConvert: "DEM 转换",
+      burstSafe: "Burst 重构 .SAFE",
       gee: "GEE 云端计算与制图",
     },
     sourceDelivery: {
@@ -1113,6 +1115,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
     modes: {
       search: "Data Search",
       demConvert: "DEM Convert",
+      burstSafe: "Burst to .SAFE",
       gee: "GEE Cloud Studio",
     },
     sourceDelivery: {
@@ -1666,6 +1669,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
     modes: {
       search: "データ検索",
       demConvert: "DEM 変換",
+      burstSafe: "Burst → .SAFE 再構築",
       gee: "GEE クラウド作図",
     },
     sourceDelivery: {

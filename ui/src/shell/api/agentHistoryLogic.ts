@@ -7,6 +7,7 @@
 
 import type { AgentSessionSummary } from "../../lib/generated/v3-contracts.ts";
 import { t } from "../../i18n/index.ts";
+import { stripSkillPromptBlocks } from "../../lib/skillPromptBlocks.ts";
 
 export type HistoryGroupKey = "today" | "yesterday" | "earlier";
 export type HistoryGroupLabel = string;
@@ -121,8 +122,9 @@ export function historyTitle(title: string | null | undefined): string {
 
 /**
  * 从首条用户需求生成会话标题：
+ * - 先剔除内嵌的技能提示词块（SKILL.md frontmatter 块与 `[工作流/技能: …]` 前缀）
  * - 去除首尾空白，将所有连续空白（包括换行与制表符）折叠为一个空格
- * - 若结果为空返回 null
+ * - 若结果为空返回 null（调用方回退到默认标题，如「新会话」）
  * - 若字数大于 40（使用 Array.from 计数，使 CJK 和单个 emoji 均计为 1 字符），截取前 40 字符并追加 "…"
  * - 否则原样返回
  */
@@ -130,7 +132,7 @@ export function sessionTitleFromRequest(text: string): string | null {
   if (typeof text !== "string") {
     return null;
   }
-  const collapsed = text.trim().replace(/\s+/g, " ");
+  const collapsed = stripSkillPromptBlocks(text).trim().replace(/\s+/g, " ");
   if (collapsed.length === 0) {
     return null;
   }

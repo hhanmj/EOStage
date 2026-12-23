@@ -172,6 +172,14 @@ export function restoreConditionsFromBatchQuery(
     filters?.selected_polarizations;
   const polarizations = normalizeStringList(rawPolarizations);
 
+  const burstObj =
+    (query.burst && typeof query.burst === "object"
+      ? (query.burst as Record<string, unknown>)
+      : null) ??
+    (filters?.burst && typeof filters.burst === "object"
+      ? (filters.burst as Record<string, unknown>)
+      : null);
+
   const rawBeamModes =
     query.beam_modes ??
     query.beamModes ??
@@ -181,7 +189,12 @@ export function restoreConditionsFromBatchQuery(
     filters?.beamModes ??
     filters?.beam_mode ??
     filters?.beamMode;
-  const beamModes = normalizeStringList(rawBeamModes);
+  // SLC Burst carries its swath under `burst.subswath` instead of `beam_modes`.
+  const restoredBeamModes = normalizeStringList(rawBeamModes);
+  const beamModes =
+    restoredBeamModes.length > 0
+      ? restoredBeamModes
+      : normalizeStringList(burstObj?.subswath ?? burstObj?.subSwath ?? burstObj?.swath);
 
   const rawLookDirection =
     query.look_direction ??
@@ -193,13 +206,6 @@ export function restoreConditionsFromBatchQuery(
       ? rawLookDirection.trim().toUpperCase()
       : null;
 
-  const burstObj =
-    (query.burst && typeof query.burst === "object"
-      ? (query.burst as Record<string, unknown>)
-      : null) ??
-    (filters?.burst && typeof filters.burst === "object"
-      ? (filters.burst as Record<string, unknown>)
-      : null);
   const rawBurstStrategy =
     query.burst_asset_policy ??
     query.burstAssetPolicy ??

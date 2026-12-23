@@ -132,3 +132,8 @@ change map is a biased area estimate — always say the adjusted number.
 - **Failure modes:** reject causal change claims when season, sensor, clouds, registration, or independent map errors can explain the signal.
 - **Deliverables:** change map, transition or trend table, parameter record, validation sample and metrics, adjusted-area estimate, and limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before using version-sensitive products or APIs and record the checked date.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; the methods operate on comparable multi-date imagery that is already available locally or through the current search batch.
+- **Out of scope**: Do not use for mixed sensors, processing levels or baselines without harmonizing them first, for vertical datum registration of point clouds, or for neural segmentation.

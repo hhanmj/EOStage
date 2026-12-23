@@ -615,6 +615,35 @@ fn cleanup_native_dem_window_staging(staging_root: &Path, inputs: &[PathBuf]) ->
     })
 }
 
+fn resolve_dem_channel_from_payload(
+    payload: &serde_json::Value,
+) -> insar_core::NetworkSourceChannel {
+    let provider = payload
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let dataset = payload
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if provider == "GEM15_PUBLIC" || provider == "GEE" || dataset.starts_with("GEM15") {
+        insar_core::NetworkSourceChannel::Gee
+    } else if provider == "FABDEM_PUBLIC" || dataset.starts_with("FABDEM") {
+        insar_core::NetworkSourceChannel::PublicData
+    } else if matches!(
+        provider.as_str(),
+        "EARTHDATA" | "LPDAAC" | "ASF" | "NISAR_DEM_ASF"
+    ) {
+        insar_core::NetworkSourceChannel::Earthdata
+    } else {
+        insar_core::NetworkSourceChannel::Dem
+    }
+}
+
 fn current_dem_proxy_policy(
     store_path: Option<&Path>,
     payload: &serde_json::Value,
@@ -626,12 +655,9 @@ fn current_dem_proxy_policy(
     {
         return None;
     }
+    let channel = resolve_dem_channel_from_payload(payload);
     store_path.map(|path| {
-        insar_application_service::read_channel_proxy_policy_for_store_path(
-            path,
-            insar_core::NetworkSourceChannel::Dem,
-        )
-        .route()
+        insar_application_service::read_channel_proxy_policy_for_store_path(path, channel).route()
     })
 }
 
@@ -6651,6 +6677,13 @@ where
             merge_runtime_component_reports(&mut report, &sec_report);
         }
     }
+    // Inspection may start at a development/CWD or portable read-only anchor.
+    // New component installs always target the canonical writable user root.
+    // Do not label the scan anchor as the installation destination.
+    report.install_root = inputs
+        .writable_user_root()
+        .map(|root| root.to_string_lossy().into_owned())
+        .unwrap_or_default();
     Ok(report)
 }
 
@@ -12122,13 +12155,14 @@ pub fn load_custom_skills_at(app_data_dir: &std::path::Path) -> Vec<CustomSkillR
         }
         if let Ok(md) = std::fs::read_to_string(&md_path) {
             let id = entry.file_name().to_string_lossy().to_string();
+            let (fm_name, fm_desc, fm_author, fm_license) = parse_skill_frontmatter_fields(&md);
             list.push(CustomSkillRecord {
                 id: id.clone(),
-                name: id.clone(),
-                description: "本地持久化自定义技能包".to_string(),
+                name: fm_name.unwrap_or_else(|| id.clone()),
+                description: fm_desc.unwrap_or_else(|| "本地持久化自定义技能包".to_string()),
                 prompt: md,
-                author: "EOStage".to_string(),
-                license: "MIT".to_string(),
+                author: fm_author.unwrap_or_else(|| "EOStage".to_string()),
+                license: fm_license.unwrap_or_else(|| "MIT".to_string()),
                 version: "1.0.0".to_string(),
                 slash_command: format!("/{id}"),
                 updated_at: now_iso_timestamp(),
@@ -12172,6 +12206,86 @@ pub fn delete_custom_skill_at(
     Ok(())
 }
 
+fn is_yaml_block_scalar_indicator(raw: &str) -> Option<(char, char)> {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let style = chars.next()?;
+    if style != '|' && style != '>' {
+        return None;
+    }
+    let mut chomp = ' ';
+    for ch in chars {
+        match ch {
+            '-' | '+' => {
+                if chomp != ' ' {
+                    return None;
+                }
+                chomp = ch;
+            }
+            '1'..='9' => {}
+            _ => return None,
+        }
+    }
+    Some((style, chomp))
+}
+
+fn parse_yaml_block_scalar(
+    lines: &[&str],
+    idx: &mut usize,
+    style: char,
+    chomp: char,
+) -> Option<String> {
+    let mut block_lines: Vec<String> = Vec::new();
+    let mut base_indent: Option<usize> = None;
+    while *idx < lines.len() {
+        let line = lines[*idx];
+        if line.trim().is_empty() {
+            block_lines.push(String::new());
+            *idx += 1;
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if indent == 0 {
+            break;
+        }
+        let cut = *base_indent.get_or_insert(indent);
+        let strip_len = indent.min(cut);
+        block_lines.push(line[strip_len..].to_owned());
+        *idx += 1;
+    }
+    if chomp == '-' {
+        while block_lines.last().is_some_and(|l| l.is_empty()) {
+            block_lines.pop();
+        }
+    }
+    let rendered = if style == '>' {
+        let mut paragraphs: Vec<String> = Vec::new();
+        let mut current: Vec<&str> = Vec::new();
+        for bl in &block_lines {
+            if bl.trim().is_empty() {
+                if !current.is_empty() {
+                    paragraphs.push(current.join(" "));
+                    current.clear();
+                }
+                paragraphs.push(String::new());
+            } else {
+                current.push(bl.trim());
+            }
+        }
+        if !current.is_empty() {
+            paragraphs.push(current.join(" "));
+        }
+        paragraphs.join("\n").trim().to_owned()
+    } else {
+        block_lines.join("\n").trim().to_owned()
+    };
+    if rendered.is_empty() {
+        None
+    } else {
+        Some(rendered)
+    }
+}
+
 fn parse_skill_frontmatter_fields(
     markdown: &str,
 ) -> (
@@ -12189,22 +12303,68 @@ fn parse_skill_frontmatter_fields(
         .strip_prefix("---\n")
         .or_else(|| trimmed.strip_prefix("---\r\n"))
     {
-        if let Some(end) = rest.find("\n---") {
-            let block = &rest[..end];
-            for line in block.lines() {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-                    if val.is_empty() {
+        let fm_lines: Vec<&str> = rest
+            .lines()
+            .take_while(|line| line.trim() != "---")
+            .collect();
+        let mut idx = 0usize;
+        while idx < fm_lines.len() {
+            let line = fm_lines[idx];
+            idx += 1;
+            let trimmed_line = line.trim();
+            if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with(' ') || line.starts_with('\t') {
+                continue;
+            }
+            let Some((k, raw_v)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let raw_val = raw_v.trim();
+            if key == "metadata" && raw_val.is_empty() {
+                while idx < fm_lines.len() {
+                    let nested = fm_lines[idx];
+                    if nested.trim().is_empty() || nested.trim().starts_with('#') {
+                        idx += 1;
                         continue;
                     }
-                    match key.as_str() {
-                        "name" => name = Some(val.to_owned()),
-                        "description" => description = Some(val.to_owned()),
-                        "author" => author = Some(val.to_owned()),
-                        "license" => license = Some(val.to_owned()),
-                        _ => {}
+                    if !nested.starts_with(' ') && !nested.starts_with('\t') {
+                        break;
                     }
+                    idx += 1;
+                    if let Some((nk, nv)) = nested.trim().split_once(':') {
+                        let nkey = nk.trim().to_ascii_lowercase();
+                        let nval = nv.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !nval.is_empty() {
+                            match nkey.as_str() {
+                                "author" if author.is_none() => author = Some(nval.to_owned()),
+                                "license" if license.is_none() => license = Some(nval.to_owned()),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let resolved = if let Some((style, chomp)) = is_yaml_block_scalar_indicator(raw_val) {
+                parse_yaml_block_scalar(&fm_lines, &mut idx, style, chomp)
+            } else {
+                let val = raw_val.trim_matches('"').trim_matches('\'').trim();
+                if val.is_empty() {
+                    None
+                } else {
+                    Some(val.to_owned())
+                }
+            };
+            if let Some(val) = resolved {
+                match key.as_str() {
+                    "name" => name = Some(val),
+                    "description" => description = Some(val),
+                    "author" => author = Some(val),
+                    "license" => license = Some(val),
+                    _ => {}
                 }
             }
         }
@@ -12347,7 +12507,29 @@ fn copy_bounded_skill_subdir(
                 .unwrap_or_default();
             if matches!(
                 ext.as_str(),
-                "md" | "txt" | "py" | "json" | "yaml" | "yml" | "toml" | "sh"
+                "md" | "txt"
+                    | "py"
+                    | "json"
+                    | "yaml"
+                    | "yml"
+                    | "toml"
+                    | "sh"
+                    | "csv"
+                    | "svg"
+                    | "xml"
+                    | "sql"
+                    | "geojson"
+                    | "qml"
+                    | "sld"
+                    | "html"
+                    | "css"
+                    | "js"
+                    | "ts"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "pdf"
             ) {
                 let dst = dst_root.join(rel);
                 if let Some(parent) = dst.parent() {
@@ -12405,7 +12587,7 @@ pub fn import_custom_skill_folder_at(
     };
     save_custom_skill_at(app_data_dir, &record)?;
     let dst_dir = app_data_dir.join("skills_custom").join(&safe_id);
-    for sub in ["references", "scripts", "examples"] {
+    for sub in ["references", "scripts", "assets", "examples"] {
         let sub_src = src_dir.join(sub);
         if sub_src.is_dir() {
             let mut count = 0usize;
@@ -16781,6 +16963,66 @@ mod extension_hub_and_component_install_tests {
     }
 
     #[test]
+    fn parse_skill_frontmatter_supports_multiline_yaml_scalars_and_nested_metadata() {
+        let folded_md = "---\nname: open-skill-folded\ndescription: >-\n  First folded line\n  second folded line\nlicense: Apache-2.0\nmetadata:\n  author: Open Geo Lab\n---\n\n# Body\n";
+        let (name, desc, author, license) = parse_skill_frontmatter_fields(folded_md);
+        assert_eq!(name.as_deref(), Some("open-skill-folded"));
+        assert_eq!(
+            desc.as_deref(),
+            Some("First folded line second folded line")
+        );
+        assert_eq!(author.as_deref(), Some("Open Geo Lab"));
+        assert_eq!(license.as_deref(), Some("Apache-2.0"));
+
+        let literal_md = "---\nname: open-skill-literal\ndescription: |\n  Line one\n  Line two\n---\n\n# Body\n";
+        let (lit_name, lit_desc, _, _) = parse_skill_frontmatter_fields(literal_md);
+        assert_eq!(lit_name.as_deref(), Some("open-skill-literal"));
+        assert_eq!(lit_desc.as_deref(), Some("Line one\nLine two"));
+    }
+
+    #[test]
+    fn import_custom_skill_folder_supports_multiline_yaml_and_assets_dir() {
+        let root = temp_test_root("import-open-skill-assets");
+        let src_skill = root.join("src_skill");
+        std::fs::create_dir_all(src_skill.join("assets")).unwrap();
+        std::fs::create_dir_all(src_skill.join("references")).unwrap();
+        std::fs::write(
+            src_skill.join("SKILL.md"),
+            "---\nname: open-assets-skill\ndescription: >-\n  Multi-line open skill\n  with assets directory.\nlicense: MIT\nmetadata:\n  author: Open Geo Lab\n---\n\n# Open Assets Skill\n",
+        )
+        .unwrap();
+        std::fs::write(src_skill.join("assets/palette.json"), "{\"stops\": [0, 1]}").unwrap();
+        std::fs::write(
+            src_skill.join("assets/legend.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .unwrap();
+        std::fs::write(src_skill.join("references/guide.md"), "# Guide\n").unwrap();
+
+        let app_data = root.join("app_data");
+        let imported = import_custom_skill_folder_at(&app_data, src_skill.to_str().unwrap())
+            .expect("import open skill folder succeeds");
+        assert_eq!(imported.id, "open-assets-skill");
+        assert_eq!(
+            imported.description,
+            "Multi-line open skill with assets directory."
+        );
+        assert_eq!(imported.author, "Open Geo Lab");
+        assert_eq!(imported.license, "MIT");
+        assert!(app_data
+            .join("skills_custom/open-assets-skill/assets/palette.json")
+            .is_file());
+        assert!(app_data
+            .join("skills_custom/open-assets-skill/assets/legend.svg")
+            .is_file());
+        assert!(app_data
+            .join("skills_custom/open-assets-skill/references/guide.md")
+            .is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn runtime_gee_plugin_installs_cleanly_and_fake_tauri_mcp_connectors_are_rejected() {
         let app_data = temp_test_root("gee-install-and-no-tauri-mcp");
         let rt_plugins = discover_runtime_plugins_dir().expect("runtime plugins dir");
@@ -17973,6 +18215,32 @@ mod extension_hub_and_component_install_tests {
     }
 
     #[test]
+    fn runtime_install_path_reports_install_destination_instead_of_cwd_scan_anchor() {
+        let base = temp_test_root("runtime-install-path");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(cwd.join("packaging")).unwrap();
+        std::fs::write(cwd.join("packaging/component_manifest.v3.json"), "{}").unwrap();
+        let inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("EOStage.app/Contents/MacOS/EOStage")),
+            current_dir: Some(cwd.clone()),
+            user_root: base.join("appdata/EOStage"),
+            legacy_roots: vec![],
+        };
+        let report = inspect_runtime_components_with_probe(&inputs, |_, _| Ok(())).unwrap();
+        assert_eq!(
+            report.install_root,
+            inputs.writable_user_root().unwrap().to_string_lossy()
+        );
+        assert_ne!(report.install_root, cwd.to_string_lossy());
+        assert!(
+            !inputs.user_root.exists(),
+            "inspection must not install anything"
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn legacy_readonly_fallback_aligns_inspect_engine_and_geodata_tools() {
         let base = temp_test_root("legacy-inspect-engine-align");
         let user_root = base.join("appdata/EOStage");
@@ -18911,5 +19179,37 @@ mod extension_hub_and_component_install_tests {
             )
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dem_payload_channel_routes_gem15_to_gee_and_fabdem_to_public_data() {
+        assert_eq!(
+            super::resolve_dem_channel_from_payload(&serde_json::json!({
+                "provider": "GEM15_PUBLIC",
+                "dataset": "GEM15_DTM"
+            })),
+            insar_core::NetworkSourceChannel::Gee
+        );
+        assert_eq!(
+            super::resolve_dem_channel_from_payload(&serde_json::json!({
+                "provider": "FABDEM_PUBLIC",
+                "dataset": "FABDEM"
+            })),
+            insar_core::NetworkSourceChannel::PublicData
+        );
+        assert_eq!(
+            super::resolve_dem_channel_from_payload(&serde_json::json!({
+                "provider": "OPENTOPOGRAPHY",
+                "dataset": "COP30"
+            })),
+            insar_core::NetworkSourceChannel::Dem
+        );
+        assert_eq!(
+            super::resolve_dem_channel_from_payload(&serde_json::json!({
+                "provider": "EARTHDATA",
+                "dataset": "NASADEM"
+            })),
+            insar_core::NetworkSourceChannel::Earthdata
+        );
     }
 }

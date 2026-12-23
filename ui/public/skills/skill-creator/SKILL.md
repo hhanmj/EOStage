@@ -488,3 +488,8 @@ Repeating one more time the core loop here for emphasis:
 Please add steps to your TodoList, if you have such a thing, to make sure you don't forget. If you're in Cowork, please specifically put "Create evals JSON and run `eval-viewer/generate_review.py` so human can review test cases" in your TodoList to make sure it happens.
 
 Good luck!
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; it edits skill files on this machine and runs the local evaluation scripts.
+- **Out of scope**: Do not use for installing untrusted packages, for editing EOStage runtime source code, or for publishing skills to external registries.

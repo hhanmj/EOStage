@@ -3,16 +3,59 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use insar_application_service::ApplicationService;
 use insar_application_service::ApplicationServiceConfig;
 use insar_core::{
-    DownloadLayout, FrozenSearchBatch, SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest,
-    StoreSearchBatchRequest, StoreTaskCommand, StoreUpdateTaskRequest, TaskStateCommandKind,
+    AsfRemoteSearchRequest, AsfRemoteSearchResponse, DownloadItemProgress, DownloadItemResult,
+    DownloadLayout, DownloadOutcome, FrozenSearchBatch, ProviderResult, SearchWorkbenchState,
+    SnapshotItem, StoreCreateTaskRequest, StoreSearchBatchRequest, StoreTaskCommand,
+    StoreUpdateTaskRequest, TaskStateCommandKind,
 };
+use insar_download::{DownloadWork, DownloadWorker, WorkerControl};
+use insar_service::LiveAsfSearch;
 use insar_store::TaskStore;
 use serde_json::{json, Map, Value};
+
+struct NoSearch;
+impl LiveAsfSearch for NoSearch {
+    fn search(
+        &self,
+        _: &AsfRemoteSearchRequest,
+        _: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<AsfRemoteSearchResponse> {
+        unreachable!("cleanup fixtures never search")
+    }
+}
+
+// A production worker rejects the deliberately URL-free fixture immediately,
+// racing the two active-task rejection assertions. Keep it active until the
+// service shuts down so this test controls the state it claims to exercise.
+struct HoldingWorker;
+impl DownloadWorker for HoldingWorker {
+    fn execute(
+        &self,
+        work: DownloadWork,
+        control: WorkerControl,
+        _: &mut dyn FnMut(DownloadItemProgress),
+    ) -> DownloadItemResult {
+        while !control.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        DownloadItemResult {
+            task_id: work.task.task_id,
+            item_id: work.item.item_id,
+            outcome: DownloadOutcome::Cancelled,
+            destination: work.task.output_root,
+            bytes_written: 0,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-22T00:00:00Z".to_owned(),
+        }
+    }
+}
 
 struct TempRoot(PathBuf);
 
@@ -112,7 +155,11 @@ fn seed_service(label: &str) -> (ApplicationService, TempRoot) {
         })
         .unwrap();
     drop(store);
-    let service = ApplicationService::new(ApplicationServiceConfig::business_store(&store_path));
+    let service = ApplicationService::with_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&store_path),
+        Arc::new(NoSearch),
+        Arc::new(HoldingWorker),
+    );
     (service, root)
 }
 
@@ -251,6 +298,7 @@ fn an_active_task_refuses_cleanup_until_it_pauses_or_finishes() {
         .delete_task_conflict_files("b15-queued", &[])
         .unwrap_err();
     assert!(format!("{error:?}").contains("task is active"), "{error:?}");
+    service.shutdown().unwrap();
 }
 
 #[test]

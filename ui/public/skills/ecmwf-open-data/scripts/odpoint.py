@@ -487,7 +487,7 @@ def main(argv=None) -> int:
     else:
         gp = res["gridpoint"]
         print(
-            f"ECMWF {a.model.upper()} run {res['run']} — gridpoint {gp['lat']}, {gp['lon']} "
+            f"ECMWF {a.model.upper()} run {res['run']} - gridpoint {gp['lat']}, {gp['lon']} "
             f"({gp['distance_km']} km from requested point)"
         )
         cols = list(res["units"])

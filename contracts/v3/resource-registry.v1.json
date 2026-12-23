@@ -1129,12 +1129,22 @@
           ],
           "supports_flight_direction": true,
           "supports_look_direction": false,
-          "supports_relative_orbit": false,
+          "supports_relative_orbit": true,
           "supports_frame": false,
           "supports_path": false,
           "supports_burst": true,
           "frame_filter": null,
-          "track_filter": null,
+          "track_filter": {
+            "supported": true,
+            "parameter": "relativeOrbit",
+            "label": "Relative Orbit",
+            "value_type": "integer",
+            "pattern": "^[0-9]+$",
+            "minimum": 1,
+            "maximum": 175,
+            "exact_width": null,
+            "platform_limits": []
+          },
           "supported_actions": [
             {
               "action": "download",

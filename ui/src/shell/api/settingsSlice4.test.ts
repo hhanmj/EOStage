@@ -23,19 +23,24 @@ const INPLACE_LOGIN_SUCCESS_CONTINUE = translate("zh-CN", INPLACE_LOGIN_SUCCESS_
 import type { AccountId } from "./types.ts";
 
 describe("工作台调试 核心业务行为契约与自检", () => {
-  it("网络默认模式必须为直连，且仅 GEE 与 ISRO Bhoonidhi 默认例外走系统代理", () => {
+  it("网络默认模式必须为智能分流（全局直连，GEE / GEM-15、ISRO Bhoonidhi 与公开科研数据仓默认走系统代理）", () => {
     assert.equal(DEFAULT_GLOBAL_PROXY_MODE, "direct", "全局网络默认必须为直连 direct");
     const defaults = getDefaultNetworkProxySettings();
     assert.equal(defaults.global_mode, "direct");
     assert.equal(
       defaults.source_overrides["gee"],
       "system",
-      "Google Earth Engine (GEE) 默认必须为系统代理例外"
+      "Google 服务 (GEE / Google GEM-15) 默认必须为系统代理例外"
     );
     assert.equal(
       defaults.source_overrides["bhoonidhi"],
       "system",
       "ISRO Bhoonidhi 默认必须为系统代理例外"
+    );
+    assert.equal(
+      defaults.source_overrides["public_data"],
+      "system",
+      "公开科研数据仓 (GitHub / HuggingFace) 默认必须为系统代理例外"
     );
     for (const directChannel of [
       "earthdata",

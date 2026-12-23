@@ -51,7 +51,11 @@ fn read_capability(relative_path: &str) -> Capability {
 }
 
 fn development_runtime_authority() -> RuntimeAuthority {
-    let capability = read_capability("capabilities/development.json");
+    runtime_authority("capabilities/development.json", Target::Windows)
+}
+
+fn runtime_authority(path: &str, target: Target) -> RuntimeAuthority {
+    let capability = read_capability(path);
     let manifests: BTreeMap<String, Manifest> = serde_json::from_str(include_str!(concat!(
         env!("OUT_DIR"),
         "/acl-manifests.json"
@@ -60,10 +64,48 @@ fn development_runtime_authority() -> RuntimeAuthority {
     let resolved = Resolved::resolve(
         &manifests,
         BTreeMap::from([(capability.identifier.clone(), capability)]),
-        Target::Windows,
+        target,
     )
     .expect("development capability must resolve against the locked Tauri manifests");
     RuntimeAuthority::new(manifests, resolved)
+}
+
+#[test]
+fn native_progress_subscriptions_are_allowed_only_for_the_local_main_window() {
+    for path in [
+        "capabilities/production.json",
+        "capabilities/development.json",
+    ] {
+        for target in [Target::Windows, Target::MacOS] {
+            let authority = runtime_authority(path, target);
+            for command in ["plugin:event|listen", "plugin:event|unlisten"] {
+                assert!(
+                    authority
+                        .resolve_access(command, "main", "main", &Origin::Local)
+                        .is_some(),
+                    "{path}: {command}"
+                );
+                assert!(authority
+                    .resolve_access(command, "other", "other", &Origin::Local)
+                    .is_none());
+                assert!(authority
+                    .resolve_access(
+                        command,
+                        "main",
+                        "main",
+                        &Origin::Remote {
+                            url: "https://untrusted.invalid".parse().unwrap()
+                        }
+                    )
+                    .is_none());
+            }
+            for command in ["plugin:event|emit", "plugin:event|emit_to"] {
+                assert!(authority
+                    .resolve_access(command, "main", "main", &Origin::Local)
+                    .is_none());
+            }
+        }
+    }
 }
 
 fn strings(value: &Value) -> BTreeSet<String> {
@@ -375,6 +417,8 @@ fn ordinary_development_and_capability_boundaries_remain_closed() {
     let production_capability = read_json("capabilities/production.json");
     let development_capability = read_json("capabilities/development.json");
     let expected_permissions = expected_strings(&[
+        "core:event:allow-listen",
+        "core:event:allow-unlisten",
         "core:window:allow-close",
         "core:window:allow-inner-size",
         "core:window:allow-internal-toggle-maximize",
@@ -420,7 +464,12 @@ fn development_acl_allows_local_dev_page_commands_and_rejects_remote_origins() {
     // Tauri 2.11 classifies the configured devUrl and URLs relative to it as
     // Origin::Local before resolving IPC access. The development capability
     // must therefore authorize the local context, not grant the HTTP origin.
-    for command in ["plugin:window|close", "plugin:dialog|open"] {
+    for command in [
+        "plugin:window|close",
+        "plugin:dialog|open",
+        "plugin:event|listen",
+        "plugin:event|unlisten",
+    ] {
         assert!(
             authority
                 .resolve_access(command, "main", "main", &Origin::Local)

@@ -69,6 +69,11 @@ pub fn recovery(class: ErrorClass) -> Recovery {
 pub enum ExecutionError {
     #[error("tool missing from catalog or cannot be dispatched")]
     ToolDenied,
+    /// A declared negative capability boundary rejected the call before any
+    /// approval or execution; the structured rejection travels to the model and
+    /// the run record.
+    #[error("capability boundary rejected the call: {0:?}")]
+    Guardrail(crate::guardrails::GuardrailRejection),
     /// The service refused a call that passed the catalog and input checks;
     /// the class says why (the host tells the model, L4 r7).
     #[error("the service refused the call: {0:?}")]
@@ -479,6 +484,9 @@ pub fn authorize_extension_step(
     if !crate::permission::is_plannable_extension_side_effect_tool(tool_id) {
         return Err(ExecutionError::ToolDenied);
     }
+    if let Some(rejection) = crate::guardrails::evaluate_pre_execution_guardrails(tool_id, input) {
+        return Err(ExecutionError::Guardrail(rejection));
+    }
     let approved = plan::require_approved(store, plan_id, current_revision, now)?;
     let intent: Value =
         serde_json::from_str(&approved.plan_json).map_err(|_| ExecutionError::ToolDenied)?;
@@ -592,6 +600,11 @@ pub fn authorize_step(
         .and_then(Value::as_array)
         .ok_or(ExecutionError::ToolDenied)?;
     let tool = catalog::resolve(tool_id).map_err(|_| ExecutionError::ToolDenied)?;
+    // The declared boundary is enforced again here, immediately before a step
+    // that an approval or permission mode already accepted can execute.
+    if let Some(rejection) = crate::guardrails::evaluate_pre_execution_guardrails(tool_id, input) {
+        return Err(ExecutionError::Guardrail(rejection));
+    }
     let needs_event = tool.confirmation == "plan_confirm";
     if !steps.iter().any(|step| {
         step.get("tool_id").and_then(Value::as_str) == Some(tool_id)

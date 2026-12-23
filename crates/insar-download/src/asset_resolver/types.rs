@@ -127,6 +127,47 @@ fn bhoonidhi_download_url(url: &Url) -> bool {
         && pairs[1].1 == "NISAR_SSAR_RSLC"
 }
 
+fn scene_bucket(url: &Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some(
+            "asf-ngap2w-p-s1-slc-7b420b89.s3.us-west-2.amazonaws.com"
+                | "asf-ngap2w-p-s1-slc.s3.us-west-2.amazonaws.com"
+        )
+    )
+}
+
+pub(crate) fn scene_signature_fresh(url: &Url, now: i64) -> bool {
+    !scene_bucket(url) || scene_expiry(url).is_some_and(|expires| expires > now.saturating_add(60))
+}
+
+fn scene_expiry(url: &Url) -> Option<i64> {
+    let mut algorithm = false;
+    let mut date = None;
+    let mut expires = None;
+    let mut signature = false;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "X-Amz-Algorithm" if !algorithm && value == "AWS4-HMAC-SHA256" => algorithm = true,
+            "X-Amz-Date" if date.is_none() => date = Some(value),
+            "X-Amz-Expires" if expires.is_none() => expires = Some(value),
+            "X-Amz-Signature"
+                if !signature
+                    && value.len() == 64
+                    && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                signature = true
+            }
+            "X-Amz-Date" | "X-Amz-Expires" | "X-Amz-Signature" | "X-Amz-Algorithm" => return None,
+            _ => (),
+        }
+    }
+    let start = chrono::NaiveDateTime::parse_from_str(&date?, "%Y%m%dT%H%M%SZ").ok()?;
+    let ttl = expires?.parse::<i64>().ok()?;
+    (algorithm && signature && (1..=604800).contains(&ttl))
+        .then(|| start.and_utc().timestamp() + ttl)
+}
+
 impl ResolvedHostPolicy {
     pub(crate) fn allows_response_url(self, url: &Url) -> bool {
         #[cfg(test)]
@@ -165,6 +206,7 @@ impl ResolvedHostPolicy {
                 .iter()
                 .any(|allowed| dns_name_matches(host, allowed))
                     || asf_extractor_signed_object_url(url)
+                    || (scene_bucket(url) && url.path().starts_with("/S1") && url.path().contains("_SLC_") && url.path().ends_with(".zip") && url.fragment().is_none() && scene_expiry(url).is_some())
             }
             Self::CdseDownloadV1 => host == "download.dataspace.copernicus.eu",
             Self::UsgsLandsatDownloadV1 => {
@@ -224,6 +266,13 @@ impl ResolvedHostPolicy {
                 && _initial.host_str() == candidate.host_str()
                 && _initial.port_or_known_default() == candidate.port_or_known_default();
             return same_loopback_origin || loopback_s3_presigned_fixture_url(candidate);
+        }
+        if scene_bucket(candidate)
+            && (_initial.host_str() != Some("datapool.asf.alaska.edu")
+                || !_initial.path().starts_with("/SLC/")
+                || _initial.path().rsplit('/').next() != candidate.path().strip_prefix('/'))
+        {
+            return false;
         }
         self.allows_response_url(candidate)
     }

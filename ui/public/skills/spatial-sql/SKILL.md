@@ -43,3 +43,8 @@ Return corrected SQL, consequential assumptions and a short explanation of
 correctness and performance. Do not create a full GIS project for a bounded
 query review. Preserve source data; an optimization must not silently change
 the metric, feature population or authoritative geometry.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required for local DuckDB Spatial; PostGIS work uses the database connection credentials the user configures.
+- **Out of scope**: Do not use as a general non-spatial SQL guide for data files, for raster file processing, or for writing results to unverified output paths.

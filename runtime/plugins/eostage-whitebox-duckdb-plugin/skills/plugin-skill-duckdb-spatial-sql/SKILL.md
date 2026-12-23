@@ -20,3 +20,7 @@ license: GPL-3.0-or-later
     ON ST_Intersects(b.geom, z.geom)
   GROUP BY b.class;
   ```
+## Boundaries
+
+- **Auth prerequisites**: No authentication required for local files or public GeoParquet URLs; requires the bundled local DuckDB CLI and Spatial extension (`runtime/duckdb-cli`).
+- **Out of scope**: Do not use for mutating external production databases, heavy multi-band raster pixel algebra, or executing arbitrary OS commands outside SQL queries.

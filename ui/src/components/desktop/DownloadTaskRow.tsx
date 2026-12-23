@@ -31,6 +31,7 @@ import type {
 } from "../../shell/api/types.ts";
 import { formatBytes } from "../../shell/api/rowProjection.ts";
 import { useDelayedFlag, useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
+import { useNetworkProxyRetry } from "../../hooks/useNetworkProxyRetry.ts";
 import { isFixtureBackend } from "../../shell/api/fixture.ts";
 import { openOutputDirectory } from "../../shell/api/index.ts";
 import {
@@ -468,6 +469,55 @@ export function DownloadTaskRow({
   } | null>(null);
   const [scenePageRetryVersion, setScenePageRetryVersion] = useState(0);
   const [expandRevalidateSeq, setExpandRevalidateSeq] = useState(0);
+
+  const failedTaskProxyContext = useMemo(() => {
+    if (task.status !== "failed") {
+      return { visibleError: "", rawErrorText: "", codes: [] as string[] };
+    }
+    const directError = task.error
+      ? typeof task.error === "string"
+        ? task.error.trim()
+        : task.error.message_zh?.trim() || ""
+      : "";
+    const firstFailureCode = task.failure?.codes?.[0] ?? null;
+    const summaryError =
+      task.failure?.message_zh?.trim() ||
+      (firstFailureCode ? explainErrorCode(firstFailureCode) || firstFailureCode : "") ||
+      (typeof task.failed_items_count === "number" && task.failed_items_count > 0
+        ? t("downloads.row.failedItemsSummary", { count: task.failed_items_count })
+        : "");
+    const rawCombined = directError || summaryError;
+    const visibleError =
+      stripInternalDiagnosticSuffix(rawCombined) || rawCombined;
+    const codes: string[] = [];
+    if (typeof task.error === "object" && task.error?.code) {
+      codes.push(task.error.code);
+    }
+    if (Array.isArray(task.failure?.codes)) {
+      for (const c of task.failure.codes) {
+        if (c && !codes.includes(c)) codes.push(c);
+      }
+    }
+    return { visibleError, rawErrorText: rawCombined, codes };
+  }, [task.status, task.error, task.failure, task.failed_items_count, t]);
+
+  const {
+    canSwitchToSystemProxyAndRetry,
+    switchingProxy: switchingTaskProxy,
+    switchToSystemProxyAndRetry,
+  } = useNetworkProxyRetry({
+    enabled:
+      task.status === "failed" &&
+      Boolean(onRetry) &&
+      Boolean(failedTaskProxyContext.visibleError || failedTaskProxyContext.codes.length > 0),
+    context: {
+      providerId: task.source_provider_id || task.provider || null,
+      datasetId: task.dataset || task.name || null,
+      errorText: failedTaskProxyContext.rawErrorText || failedTaskProxyContext.visibleError,
+    },
+    codes: failedTaskProxyContext.codes,
+    message: failedTaskProxyContext.rawErrorText || failedTaskProxyContext.visibleError,
+  });
   const handledExpandRevalidateSeqRef = useRef(0);
   const [settledExpandedPageKey, setSettledExpandedPageKey] = useState<string | null>(() => {
     const cached = getCachedTaskScenePage(task.task_id);
@@ -1090,14 +1140,16 @@ export function DownloadTaskRow({
   const runSceneItemAction = async (
     item: TaskSceneItem,
     action: UnifiedTaskItemAction,
+    options?: { parentPaused?: boolean },
   ) => {
-    const memberIds = eligibleMemberIdsForAction(item, action);
+    const memberIds = eligibleMemberIdsForAction(item, action, options);
     if (!onItemAction || memberIds.length === 0 || itemBusyKey) return;
     const key = `${memberIds[0]}:${action}`;
     setItemBusyKey(key);
     setActionError(null);
     try {
       for (const memberId of memberIds) {
+        const memberStatus = item.member_statuses?.[memberId] ?? item.status;
         await onItemAction(
           task,
           memberId === item.item_id
@@ -1105,7 +1157,11 @@ export function DownloadTaskRow({
             : {
                 ...item,
                 item_id: memberId,
-                status: item.member_statuses?.[memberId] ?? item.status,
+                status:
+                  options?.parentPaused &&
+                  (memberStatus === "queued" || memberStatus === "running" || memberStatus === "paused")
+                    ? "paused"
+                    : memberStatus,
               },
           action,
         );
@@ -2017,6 +2073,20 @@ export function DownloadTaskRow({
                 <span className="min-w-0 truncate" title={visibleError}>
                   {visibleError}
                 </span>
+                {canSwitchToSystemProxyAndRetry && onRetry && (
+                  <button
+                    type="button"
+                    data-testid="task-switch-proxy-retry-btn"
+                    disabled={switchingTaskProxy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void switchToSystemProxyAndRetry(() => runAction(onRetry));
+                    }}
+                    className="shrink-0 font-semibold text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                  >
+                    {t("settings.network.switchChannelToSystemProxyAndRetry")}
+                  </button>
+                )}
                 {missingRuntimeComponents.length > 0 && onInstallRuntimeComponents && (
                   <button
                     type="button"
@@ -2222,7 +2292,10 @@ export function DownloadTaskRow({
             </div>
           ) : sceneItems && sceneItems.length > 0 ? (
             <>
-              {sceneItems.map((item) => {
+              {sceneItems.map((sourceItem) => {
+                const parentPausedTask = task.status === "paused";
+                const parentPaused = parentPausedTask && ["queued", "running", "paused"].includes(sourceItem.status);
+                const item = parentPaused ? { ...sourceItem, status: "paused" as const } : sourceItem;
                 const rawItemTotal =
                   typeof item.total_bytes === "number" && item.total_bytes > 0
                     ? item.total_bytes
@@ -2386,8 +2459,19 @@ export function DownloadTaskRow({
                           !independentOrbit &&
                           Boolean(item.item_id) &&
                           Boolean(onItemAction) && (() => {
-                            const canPauseItem = eligibleMemberIdsForAction(item, "pause").length > 0;
-                            const canResumeItem = eligibleMemberIdsForAction(item, "resume").length > 0;
+                            // Member eligibility decides which control shows: a queued/running
+                            // member keeps [pause], otherwise paused members keep [resume], so
+                            // [pause] and [resume] never appear together. A paused parent task
+                            // never offers [pause] and its non-terminal members resume through
+                            // the selective per-item resume path.
+                            const pauseIds = eligibleMemberIdsForAction(sourceItem, "pause", {
+                              parentPaused: parentPausedTask,
+                            });
+                            const resumeIds = eligibleMemberIdsForAction(sourceItem, "resume", {
+                              parentPaused: parentPausedTask,
+                            });
+                            const canPauseItem = task.status !== "paused" && pauseIds.length > 0;
+                            const canResumeItem = resumeIds.length > 0 && pauseIds.length === 0;
                             const canRetryItem = eligibleMemberIdsForAction(item, "retry").length > 0;
                             const canCancelItem = eligibleMemberIdsForAction(item, "cancel").length > 0;
                             if (!canPauseItem && !canResumeItem && !canRetryItem && !canCancelItem) {
@@ -2399,7 +2483,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "pause")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "pause", { parentPaused: parentPausedTask })}
                                     aria-label={t("downloads.row.pauseSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.pauseSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-surface hover:text-sp-text disabled:opacity-50 cursor-pointer"
@@ -2411,7 +2495,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "resume")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "resume", { parentPaused: parentPausedTask })}
                                     aria-label={t("downloads.row.resumeSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.resumeSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
@@ -2435,7 +2519,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "cancel")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "cancel")}
                                     aria-label={t("downloads.row.cancelSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.cancelSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50 cursor-pointer"
