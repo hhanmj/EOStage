@@ -73,8 +73,8 @@ pub use shadow_types::{
     ShadowAccessIntent, ShadowAuthKind, ShadowCredentialShapeProvider, ShadowHostClass,
     ShadowNetworkAccess, ShadowPathClass, ShadowResolveContext,
 };
-pub(crate) use types::ResolvedHostPolicy;
 pub(crate) use types::{asf_extractor_signed_object_diagnostic, ResolvedAuthKind};
+pub(crate) use types::{scene_signature_fresh, ResolvedHostPolicy};
 pub use types::{RemoteValidator, ResolvedAsset, ResolvedChecksum, ResolvedMethod};
 pub use usgs_m2m::LandsatM2mAssetResolver;
 
