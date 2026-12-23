@@ -20,6 +20,7 @@ mod hyp3_agent;
 mod ifg_manifest;
 mod insar_burst_safe;
 mod insar_mintpy;
+mod insar_project;
 mod local_file_actions;
 mod local_gis_drop;
 pub mod log_dehydrator;
@@ -2130,6 +2131,7 @@ fn run_desktop_with_application_service(
     let hyp3_state = hyp3::Hyp3RuntimeState::new_with_manifest(ifg_manifest_state.clone());
     let agent_state = agent::AgentHostState::new(state.agent_application(), hyp3_state.clone());
     let insar_mintpy_runtime = insar_mintpy::InsarMintpyRuntimeState::new();
+    let insar_project_state = insar_project::InsarProjectRuntimeState::new();
     let insar_burst_safe_runtime = insar_burst_safe::InsarBurstSafeRuntimeState::new();
     let mut builder = tauri::Builder::default()
         .manage(state)
@@ -2137,6 +2139,7 @@ fn run_desktop_with_application_service(
         .manage(hyp3_state)
         .manage(ifg_manifest_state)
         .manage(insar_mintpy_runtime)
+        .manage(insar_project_state)
         .manage(insar_burst_safe_runtime)
         .manage(commands::SavedWindowBounds::default());
     if let Some(compat_worker) = compat_worker {
@@ -2827,6 +2830,12 @@ fn run_desktop_with_application_service(
             commands::ifg_manifest_remove_stack,
             commands::ifg_manifest_prepare_workspace,
             commands::ifg_manifest_open_dir,
+            commands::insar_project_list,
+            commands::insar_project_create,
+            commands::insar_project_open,
+            commands::insar_project_inspect,
+            commands::insar_project_update_recipe,
+            commands::insar_project_record_run,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
             commands::desktop_last_download_dir_get,

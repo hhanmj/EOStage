@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, Check, ChevronRight, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, Info, X } from "lucide-react";
 import { translate, useI18n, type Locale } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type { InsarModeQualityReason, InsarModeQualityVerdict, InsarModeQualityStatus } from "@/shell/api/insarMintpy";
@@ -105,13 +105,19 @@ function formatPercent(value: number | null | undefined): string {
   return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "—";
 }
 
+export interface InsarModeQualityCardProps {
+  verdict: InsarModeQualityVerdict | null;
+  onInterpretResults?: () => void;
+  variant?: "card" | "flat";
+  spatialRms?: { before: number; after: number } | null;
+}
+
 export function InsarModeQualityCard({
   verdict,
   onInterpretResults,
-}: {
-  verdict: InsarModeQualityVerdict | null;
-  onInterpretResults?: () => void;
-}) {
+  variant = "card",
+  spatialRms = null,
+}: InsarModeQualityCardProps) {
   const { t } = useI18n();
   const [showReasons, setShowReasons] = useState(false);
   if (!verdict) return null;
@@ -121,6 +127,138 @@ export function InsarModeQualityCard({
   const valid = verdict.metrics.valid_pixels;
   const signal = verdict.metrics.high_signal_retention;
   const StatusIcon = verdict.status === "PASS" ? Check : verdict.status === "FAIL" ? X : AlertTriangle;
+
+  if (variant === "flat") {
+    return (
+      <section
+        data-testid="insar-mode-quality-card"
+        data-status={verdict.status}
+        aria-label={t("panels.hyp3.inversionModeQualityTitle")}
+        className="space-y-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              role="status"
+              data-testid="insar-mode-quality-badge"
+              className={cn(
+                "inline-flex items-center gap-1 rounded-sp-sm border px-2 py-0.5 text-xs font-semibold tabular-nums whitespace-nowrap",
+                qualityTone(verdict.status),
+              )}
+            >
+              <StatusIcon className="h-3.5 w-3.5" strokeWidth={2} />
+              {t("panels.hyp3.inversionModeQualityLabel")} {verdict.status}
+            </span>
+            <span
+              className="inline-flex shrink-0 text-sp-text-muted"
+              title={t("panels.hyp3.inversionModeQualitySuccessNotice")}
+              aria-label={t("panels.hyp3.inversionModeQualitySuccessNotice")}
+            >
+              <Info className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </span>
+            <span className="truncate font-mono text-xs text-sp-text-muted" title={verdict.mode}>
+              {verdict.base_mode} → {verdict.corrected_mode}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {onInterpretResults && (
+              <InsarAssistantTrigger
+                scenario="interpret_result"
+                onTrigger={onInterpretResults}
+              />
+            )}
+            {verdict.reasons.length > 0 && (
+              <button
+                type="button"
+                data-testid="insar-mode-quality-reasons-toggle"
+                aria-expanded={showReasons}
+                onClick={() => setShowReasons((prev) => !prev)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-sp-text-secondary hover:text-sp-text cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {t("panels.hyp3.inversionModeQualityReasons", { count: String(verdict.reasons.length) })}
+                <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", showReasons && "rotate-90")} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <dl className="divide-y divide-sp-divider/60 text-xs tabular-nums">
+          {spatialRms && (
+            <div
+              data-testid="insar-step04-spatial-rms"
+              className="flex items-baseline justify-between gap-3 py-1.5"
+            >
+              <dt className="text-sp-text-muted shrink-0">
+                {t("panels.hyp3.pipelineInspectorRmsDeltaLabel")}
+              </dt>
+              <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
+                {spatialRms.before.toFixed(2)} → {spatialRms.after.toFixed(2)} mm
+              </dd>
+            </div>
+          )}
+          <div
+            data-testid="insar-step04-stable-rms"
+            className="flex items-baseline justify-between gap-3 py-1.5"
+          >
+            <dt className="text-sp-text-muted shrink-0">
+              {t("panels.hyp3.inversionModeQualityStableRms")}
+            </dt>
+            <dd
+              className="whitespace-nowrap font-mono text-xs text-sp-text text-right"
+              title={`P95 ${formatNumber(stable?.no_p95_mm)} → ${formatNumber(stable?.corrected_p95_mm)} mm`}
+            >
+              {formatNumber(stable?.no_median_mm)} → {formatNumber(stable?.corrected_median_mm)} mm
+            </dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-3 py-1.5">
+            <dt className="text-sp-text-muted shrink-0">
+              {t("panels.hyp3.inversionModeQualityDem")}
+            </dt>
+            <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
+              {formatNumber(dem?.no, 3)} → {formatNumber(dem?.corrected, 3)}
+            </dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-3 py-1.5">
+            <dt className="text-sp-text-muted shrink-0">
+              {t("panels.hyp3.inversionModeQualitySignal")}
+            </dt>
+            <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
+              {signal?.verification_status !== "VERIFIED"
+                ? t("panels.hyp3.inversionModeQualitySignalUnverified")
+                : formatPercent(signal?.retention_ratio)}
+            </dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-3 py-1.5">
+            <dt className="text-sp-text-muted shrink-0">
+              {t("panels.hyp3.inversionModeQualityValid")}
+            </dt>
+            <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
+              {valid?.no ?? "—"} → {valid?.corrected ?? "—"} ({formatPercent(valid?.retention_ratio)})
+            </dd>
+          </div>
+        </dl>
+
+        {showReasons && verdict.reasons.length > 0 && (
+          <div
+            data-testid="insar-mode-quality-reasons"
+            className="space-y-1.5 border-t border-sp-divider pt-2 text-xs text-sp-text-secondary"
+          >
+            <p className="text-xs text-sp-text-muted leading-relaxed">
+              {t("panels.hyp3.inversionModeQualitySuccessNotice")}
+            </p>
+            <ul className="space-y-1">
+              {verdict.reasons.map((reason, index) => (
+                <li key={`${reason.code}-${index}`} className="flex gap-1.5">
+                  <span className="shrink-0 font-mono font-semibold text-sp-text-muted">{reason.severity}</span>
+                  <span>{localizeReason(reason, t)}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section
@@ -172,22 +310,22 @@ export function InsarModeQualityCard({
         {t("panels.hyp3.inversionModeQualitySuccessNotice")}
       </p>
 
-      <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs tabular-nums lg:grid-cols-4">
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs tabular-nums xl:grid-cols-4">
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualityStableRms")}</dt>
-          <dd className="truncate font-mono text-sp-text" title={`P95 ${formatNumber(stable?.no_p95_mm)} → ${formatNumber(stable?.corrected_p95_mm)} mm`}>
+          <dd className="whitespace-nowrap font-mono text-sp-text" title={`P95 ${formatNumber(stable?.no_p95_mm)} → ${formatNumber(stable?.corrected_p95_mm)} mm`}>
             {formatNumber(stable?.no_median_mm)} → {formatNumber(stable?.corrected_median_mm)} mm
           </dd>
         </div>
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualityDem")}</dt>
-          <dd className="truncate font-mono text-sp-text">
+          <dd className="whitespace-nowrap font-mono text-sp-text">
             {formatNumber(dem?.no, 3)} → {formatNumber(dem?.corrected, 3)}
           </dd>
         </div>
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualitySignal")}</dt>
-          <dd className="truncate font-mono text-sp-text">
+          <dd className="whitespace-nowrap font-mono text-sp-text">
             {signal?.verification_status !== "VERIFIED"
               ? t("panels.hyp3.inversionModeQualitySignalUnverified")
               : formatPercent(signal?.retention_ratio)}
@@ -195,7 +333,7 @@ export function InsarModeQualityCard({
         </div>
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualityValid")}</dt>
-          <dd className="truncate font-mono text-sp-text">
+          <dd className="whitespace-nowrap font-mono text-sp-text">
             {valid?.no ?? "—"} → {valid?.corrected ?? "—"} ({formatPercent(valid?.retention_ratio)})
           </dd>
         </div>

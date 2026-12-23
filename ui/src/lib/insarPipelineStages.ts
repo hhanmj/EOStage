@@ -1,27 +1,82 @@
 import type { MessageKey } from "@/i18n/types";
 
 /**
- * Honest display order of the local MintPy SBAS run performed by the InSAR
- * workbench. The Rust backend persists five canonical MintPy stages
- * (`load_data` → `invert_network`); the workbench additionally prepares the
- * workspace before the run and applies the selected troposphere / phase
- * correction after it, so the UI shows seven truthful stages.
+ * Honest 8-stage display order of the local MintPy SBAS pipeline performed by
+ * the InSAR workbench. The Rust backend persists six canonical MintPy stages
+ * (`load_data` -> `correct_troposphere`); the workbench additionally prepares
+ * the workspace (`probe` + `clip_align`) before the run and applies reversible
+ * post-processing + quality gates (`apply_corrections` + `query_result`) after it.
  */
 export const INSAR_PIPELINE_DISPLAY_STAGES = [
-  { key: "workspace_prepare", labelKey: "panels.hyp3.pipelineStepWorkspacePrepare" },
-  { key: "load_data", labelKey: "panels.hyp3.pipelineStepLoadData" },
-  { key: "modify_network", labelKey: "panels.hyp3.pipelineStepModifyNetwork" },
-  { key: "reference_point", labelKey: "panels.hyp3.pipelineStepReferencePoint" },
-  { key: "correct_unwrap_error", labelKey: "panels.hyp3.pipelineStepUnwrapError" },
-  { key: "invert_network", labelKey: "panels.hyp3.pipelineStepInvertNetwork" },
-  { key: "troposphere_corrections", labelKey: "panels.hyp3.pipelineStepTroposphere" },
-] as const satisfies ReadonlyArray<{ key: string; labelKey: MessageKey }>;
+  {
+    key: "workspace_prepare",
+    labelKey: "panels.hyp3.pipelineStepWorkspacePrepare",
+    shortLabelKey: "panels.hyp3.pipelineShortWorkspacePrepare",
+    roleKey: "panels.hyp3.pipelineRoleWorkspacePrepare",
+    paramBadge: null,
+  },
+  {
+    key: "load_data",
+    labelKey: "panels.hyp3.pipelineStepLoadData",
+    shortLabelKey: "panels.hyp3.pipelineShortLoadData",
+    roleKey: "panels.hyp3.pipelineRoleLoadData",
+    paramBadge: null,
+  },
+  {
+    key: "modify_network",
+    labelKey: "panels.hyp3.pipelineStepModifyNetwork",
+    shortLabelKey: "panels.hyp3.pipelineShortModifyNetwork",
+    roleKey: "panels.hyp3.pipelineRoleModifyNetwork",
+    paramBadge: "03",
+  },
+  {
+    key: "reference_point",
+    labelKey: "panels.hyp3.pipelineStepReferencePoint",
+    shortLabelKey: "panels.hyp3.pipelineShortReferencePoint",
+    roleKey: "panels.hyp3.pipelineRoleReferencePoint",
+    paramBadge: "04",
+  },
+  {
+    key: "correct_unwrap_error",
+    labelKey: "panels.hyp3.pipelineStepUnwrapError",
+    shortLabelKey: "panels.hyp3.pipelineShortUnwrapError",
+    roleKey: "panels.hyp3.pipelineRoleUnwrapError",
+    paramBadge: "05",
+  },
+  {
+    key: "invert_network",
+    labelKey: "panels.hyp3.pipelineStepInvertNetwork",
+    shortLabelKey: "panels.hyp3.pipelineShortInvertNetwork",
+    roleKey: "panels.hyp3.pipelineRoleInvertNetwork",
+    paramBadge: null,
+  },
+  {
+    key: "correct_troposphere",
+    labelKey: "panels.hyp3.pipelineStepCorrectTroposphere",
+    shortLabelKey: "panels.hyp3.pipelineShortCorrectTroposphere",
+    roleKey: "panels.hyp3.pipelineRoleCorrectTroposphere",
+    paramBadge: "07",
+  },
+  {
+    key: "post_process",
+    labelKey: "panels.hyp3.pipelineStepPostProcess",
+    shortLabelKey: "panels.hyp3.pipelineShortPostProcess",
+    roleKey: "panels.hyp3.pipelineRolePostProcess",
+    paramBadge: null,
+  },
+] as const satisfies ReadonlyArray<{
+  key: string;
+  labelKey: MessageKey;
+  shortLabelKey: MessageKey;
+  roleKey: MessageKey;
+  paramBadge: string | null;
+}>;
 
 export const INSAR_PIPELINE_DISPLAY_STAGE_COUNT = INSAR_PIPELINE_DISPLAY_STAGES.length;
 
 export type InsarPipelineDisplayStageKey = (typeof INSAR_PIPELINE_DISPLAY_STAGES)[number]["key"];
 
-export type InsarRunStageFailureStage = "workspace_prepare" | "troposphere_corrections";
+export type InsarRunStageFailureStage = "workspace_prepare" | "post_process";
 
 export interface InsarRunStageFailure {
   stage: InsarRunStageFailureStage;
@@ -34,7 +89,7 @@ export type InsarEffectiveRunState = "idle" | "running" | "completed" | "failed"
  * Single source of truth for the Step 04 run outcome. Local post-processing
  * failures (`runStageFailure`) and user cancellation (`runCancelled`) always
  * win over a stale on-disk `pipelineStatus.state === "completed"`, so the
- * header badge, timeline and workflow rail can never show a fake green 7/7.
+ * header badge, subway strip and workflow rail can never show a fake green 8/8.
  */
 export function resolveInsarEffectiveRunState(input: {
   runningPipeline: boolean;

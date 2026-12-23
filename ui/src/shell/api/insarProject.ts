@@ -1,0 +1,296 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export const INSAR_PROJECT_SCHEMA_VERSION = 1 as const;
+
+export type InsarSopRecipeId =
+  | "sop_01_local_dinsar"
+  | "sop_02_local_ipgs"
+  | "sop_03_hyp3_mintpy_sbas"
+  | "sop_04_external_timeseries";
+
+export type InsarL2EngineKind = "rust_local" | "hyp3_cloud" | "external_ingest";
+
+export type InsarEngineSupportState = "executable" | "planned_l2";
+
+export type InsarSopLayer = "L1" | "L2" | "L3";
+
+export type StageQcStatus =
+  | "pass"
+  | "warn"
+  | "block"
+  | "cached"
+  | "skipped"
+  | "running"
+  | "pending"
+  | "planned";
+
+export interface InsarSopEngineOption {
+  engine: InsarL2EngineKind;
+  support_state: InsarEngineSupportState;
+  label_key: string;
+}
+
+export interface InsarSopNode {
+  node_id: string;
+  layer: InsarSopLayer;
+  order: number;
+  label_key: string;
+  locked_params: string[];
+  default_params: Record<string, unknown>;
+  upstream_node_ids: string[];
+  affected_param_keys: string[];
+}
+
+export interface InsarSopRecipe {
+  recipe_id: InsarSopRecipeId;
+  label_key: string;
+  description_key: string;
+  default_l2_engine: InsarL2EngineKind;
+  engine_support_state: InsarEngineSupportState;
+  allowed_l2_engines: InsarSopEngineOption[];
+  nodes: InsarSopNode[];
+}
+
+export interface InsarProjectIndexEntry {
+  project_id: string;
+  name: string;
+  root_dir: string;
+  updated_at: string;
+  exists_on_disk: boolean;
+}
+
+export interface InsarProjectAoiSummary {
+  label?: string | null;
+  bbox_wgs84?: [number, number, number, number] | null;
+  crs_epsg?: number | null;
+  orbit_direction?: string | null;
+  relative_orbit?: number | null;
+}
+
+export interface InsarRunMetricsSnapshot {
+  pair_count?: number | null;
+  epoch_count?: number | null;
+  min_mm_yr?: number | null;
+  max_mm_yr?: number | null;
+  mean_mm_yr?: number | null;
+  p98_abs_mm_yr?: number | null;
+  valid_sampled_pixels?: number | null;
+  duration_ms_total?: number | null;
+}
+
+export interface InsarProjectRunEntry {
+  run_id: string;
+  recipe_id: InsarSopRecipeId;
+  l2_engine: InsarL2EngineKind;
+  created_at: string;
+  finished_at?: string | null;
+  final_state: string;
+  workspace_dir?: string | null;
+  mintpy_dir?: string | null;
+  snapshot_dir?: string | null;
+  param_overrides_snapshot: Record<string, unknown>;
+  metrics: InsarRunMetricsSnapshot;
+  mode_quality_status?: string | null;
+  mode_quality_verdict_id?: string | null;
+  preview_png_path?: string | null;
+  map_overlay_png_path?: string | null;
+  map_overlay_bounds_latlon?: [number, number, number, number] | null;
+  timeseries_base_sha256?: string | null;
+}
+
+export interface InsarProjectManifest {
+  schema_version: number;
+  project_id: string;
+  name: string;
+  root_dir: string;
+  created_at: string;
+  updated_at: string;
+  active_recipe_id: InsarSopRecipeId;
+  active_l2_engine: InsarL2EngineKind;
+  linked_manifest_id?: string | null;
+  linked_mintpy_workspace_dir?: string | null;
+  aoi_summary?: InsarProjectAoiSummary | null;
+  param_overrides: Record<string, unknown>;
+  runs: InsarProjectRunEntry[];
+}
+
+export interface InsarAssetNode {
+  asset_id: string;
+  bucket: string;
+  label: string;
+  abs_path: string;
+  size_bytes?: number | null;
+  exists_on_disk: boolean;
+  producer_node_id?: string | null;
+  run_id?: string | null;
+  metadata_hint?: string | null;
+}
+
+export interface InsarAssetBucket {
+  bucket_key: string;
+  dir_name: string;
+  dir_path: string;
+  exists_on_disk: boolean;
+  items: InsarAssetNode[];
+  empty_reason?: string | null;
+  truncated: boolean;
+}
+
+export interface ProjectAssetTreeSnapshot {
+  project_root: string;
+  scanned_at: string;
+  buckets: InsarAssetBucket[];
+  total_entries_scanned: number;
+  truncated: boolean;
+}
+
+export interface StageQcReport {
+  node_id: string;
+  layer: InsarSopLayer;
+  status: StageQcStatus;
+  stale_due_to_override: boolean;
+  metrics: Record<string, unknown>;
+  warnings: string[];
+  blocking_error?: string | null;
+  evidence_paths: string[];
+  duration_ms?: number | null;
+  fingerprint?: string | null;
+}
+
+export interface InsarProjectInspection {
+  manifest: InsarProjectManifest;
+  recipe: InsarSopRecipe;
+  available_recipes: InsarSopRecipe[];
+  assets: ProjectAssetTreeSnapshot;
+  qc_reports: StageQcReport[];
+  effective_params: Record<string, unknown>;
+}
+
+export interface InsarProjectCreateRequest {
+  name: string;
+  root_dir: string;
+  active_recipe_id?: InsarSopRecipeId;
+  active_l2_engine?: InsarL2EngineKind;
+  linked_manifest_id?: string | null;
+  linked_mintpy_workspace_dir?: string | null;
+  aoi_summary?: InsarProjectAoiSummary | null;
+}
+
+export interface InsarProjectOpenRequest {
+  project_id?: string | null;
+  root_dir?: string | null;
+}
+
+export interface InsarProjectInspectRequest {
+  project_id?: string | null;
+  root_dir?: string | null;
+}
+
+export interface InsarProjectUpdateRecipeRequest {
+  project_id?: string | null;
+  root_dir?: string | null;
+  active_recipe_id?: InsarSopRecipeId;
+  active_l2_engine?: InsarL2EngineKind;
+  param_overrides?: Record<string, unknown>;
+  linked_manifest_id?: string | null;
+  linked_mintpy_workspace_dir?: string | null;
+  aoi_summary?: InsarProjectAoiSummary | null;
+}
+
+export interface InsarProjectRecordRunRequest {
+  project_id?: string | null;
+  root_dir?: string | null;
+  run: InsarProjectRunEntry;
+}
+
+function valuesEquivalent(a: unknown, b: unknown): boolean {
+  if (typeof a === "number" && typeof b === "number") {
+    return Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b) < 1e-9 : Object.is(a, b);
+  }
+  if (typeof a === "string" && typeof b === "string") {
+    return a.trim() === b.trim();
+  }
+  return Object.is(a, b);
+}
+
+/**
+ * Pure helper computing which recipe node IDs are currently stale due to
+ * parameter overrides or backend QC staleness, propagating transitively
+ * along `upstream_node_ids`.
+ */
+export function computePipelineNodeStaleSet(
+  recipe: InsarSopRecipe,
+  overrides: Record<string, unknown>,
+  qcReport?: ReadonlyArray<StageQcReport> | null,
+): Set<string> {
+  const stale = new Set<string>();
+
+  if (qcReport) {
+    for (const report of qcReport) {
+      if (report.stale_due_to_override) {
+        stale.add(report.node_id);
+      }
+    }
+  }
+
+  for (const node of recipe.nodes) {
+    for (const key of node.affected_param_keys) {
+      if (!Object.prototype.hasOwnProperty.call(overrides, key)) continue;
+      const overrideVal = overrides[key];
+      const defaultVal = node.default_params[key];
+      if (!valuesEquivalent(overrideVal, defaultVal)) {
+        stale.add(node.node_id);
+        break;
+      }
+    }
+  }
+
+  // Propagate downstream across recipe DAG edges until fixed point.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const node of recipe.nodes) {
+      if (stale.has(node.node_id)) continue;
+      if (node.upstream_node_ids.some((upstreamId) => stale.has(upstreamId))) {
+        stale.add(node.node_id);
+        changed = true;
+      }
+    }
+  }
+
+  return stale;
+}
+
+export async function listInsarProjects(): Promise<InsarProjectIndexEntry[]> {
+  return invoke<InsarProjectIndexEntry[]>("insar_project_list");
+}
+
+export async function createInsarProject(
+  request: InsarProjectCreateRequest,
+): Promise<InsarProjectManifest> {
+  return invoke<InsarProjectManifest>("insar_project_create", { request });
+}
+
+export async function openInsarProject(
+  request: InsarProjectOpenRequest,
+): Promise<InsarProjectManifest> {
+  return invoke<InsarProjectManifest>("insar_project_open", { request });
+}
+
+export async function inspectInsarProject(
+  request: InsarProjectInspectRequest,
+): Promise<InsarProjectInspection> {
+  return invoke<InsarProjectInspection>("insar_project_inspect", { request });
+}
+
+export async function updateInsarProjectRecipe(
+  request: InsarProjectUpdateRecipeRequest,
+): Promise<InsarProjectInspection> {
+  return invoke<InsarProjectInspection>("insar_project_update_recipe", { request });
+}
+
+export async function recordInsarProjectRun(
+  request: InsarProjectRecordRunRequest,
+): Promise<InsarProjectManifest> {
+  return invoke<InsarProjectManifest>("insar_project_record_run", { request });
+}

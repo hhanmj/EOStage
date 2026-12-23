@@ -225,3 +225,59 @@ test("applyInsarPipelineEvent updates lifecycle, caps logs at 200, and isolates 
   assert.equal(st?.state, "failed");
   assert.equal(st?.error?.code, "INSAR_DISCONNECTED_NETWORK");
 });
+
+test("applyInsarPipelineEvent attributes logs_by_step cleanly across substages", () => {
+  const ws = "/data/ws/mexico";
+  let st = applyInsarPipelineEvent(
+    null,
+    {
+      type: "run_started",
+      run_id: "run-2",
+      workspace_dir: ws,
+      total_steps: 6,
+      timestamp: "2026-12-22T01:00:00Z",
+    },
+    ws,
+  );
+  st = applyInsarPipelineEvent(
+    st,
+    {
+      type: "activity_delta",
+      run_id: "run-2",
+      workspace_dir: ws,
+      step: "probe",
+      log_lines: ["probing stack"],
+      timestamp: "2026-12-22T01:00:01Z",
+    },
+    ws,
+  );
+  st = applyInsarPipelineEvent(
+    st,
+    {
+      type: "activity_delta",
+      run_id: "run-2",
+      workspace_dir: ws,
+      step: "clip_align",
+      log_lines: ["clipping raster"],
+      timestamp: "2026-12-22T01:00:02Z",
+    },
+    ws,
+  );
+  st = applyInsarPipelineEvent(
+    st,
+    {
+      type: "activity_delta",
+      run_id: "run-2",
+      workspace_dir: ws,
+      step: "apply_corrections",
+      log_lines: ["deramping velocity"],
+      timestamp: "2026-12-22T01:00:03Z",
+    },
+    ws,
+  );
+  assert.deepEqual(st?.logs_by_step, [
+    { step: "workspace_prepare", line: "probing stack" },
+    { step: "workspace_prepare", line: "clipping raster" },
+    { step: "post_process", line: "deramping velocity" },
+  ]);
+});

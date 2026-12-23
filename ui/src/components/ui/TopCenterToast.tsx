@@ -114,7 +114,7 @@ export function TopCenterToastHost() {
       data-testid="top-center-toast-host"
       aria-live="polite"
       aria-atomic="false"
-      className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[2600] flex flex-col items-center gap-1.5 pointer-events-none"
+      className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[2600] flex flex-col items-center gap-1.5 pointer-events-none"
     >
       {toasts.map((toast) => (
         <div

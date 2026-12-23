@@ -1,0 +1,2513 @@
+//! Standardized InSAR project manifest (`project.eostage.json` v1), declarative
+//! 4-SOP recipe registry, non-destructive disk scanner, and truthful per-stage
+//! QC report aggregator.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::ShellError;
+use crate::hyp3::{now_rfc3339, shell_err, validate_output_dir, write_atomic_json};
+use crate::ifg_manifest::{IfgManifestRuntimeState, IfgStackSummary};
+use crate::insar_mintpy::{
+    collect_gacos_signatures, compute_stage_fingerprint_with_context, InsarModeQualityVerdict,
+    InsarPipelineConfigParams, InsarPipelineRunStatus,
+};
+
+pub const INSAR_PROJECT_SCHEMA_VERSION: u32 = 1;
+pub const INSAR_PROJECTS_INDEX_FILENAME: &str = "insar_projects_index.v1.json";
+pub const INSAR_PROJECT_MANIFEST_FILENAME: &str = "project.eostage.json";
+
+const EOSTAGE_META_DIR: &str = ".eostage";
+const STAGES_SUBDIR: &str = "stages";
+const RUN_STATUS_FILENAME: &str = "run_status.json";
+const MODE_QUALITY_FILENAME: &str = "mode_quality.json";
+const CORRECTIONS_REPORT_FILENAME: &str = "corrections_report.json";
+const STAGE_MARKER_SCHEMA_VERSION: u32 = 2;
+
+const MAX_SCAN_DEPTH: usize = 3;
+const MAX_SCAN_ENTRIES: usize = 4_000;
+const MAX_INDEX_ENTRIES: usize = 256;
+
+const BUCKET_SPECS: &[(&str, &str, &str)] = &[
+    ("01_inputs", "01_Inputs", "no_inputs"),
+    ("02_rslc_pool", "02_RSLC_Pool", "no_local_rslc"),
+    ("03_ifg_stacks", "03_Ifg_Stacks", "no_ifg_stacks"),
+    (
+        "04_inversion_runs",
+        "04_Inversion_Runs",
+        "no_inversion_runs",
+    ),
+];
+
+const MINTPY_STAGE_ORDER: &[&str] = &[
+    "load_data",
+    "modify_network",
+    "reference_point",
+    "correct_unwrap_error",
+    "invert_network",
+    "correct_troposphere",
+];
+
+#[derive(Clone, Default)]
+pub struct InsarProjectRuntimeState {
+    io_lock: Arc<Mutex<()>>,
+}
+
+impl InsarProjectRuntimeState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsarSopRecipeId {
+    Sop01LocalDinsar,
+    Sop02LocalIpgs,
+    Sop03Hyp3MintpySbas,
+    Sop04ExternalTimeseries,
+}
+
+impl InsarSopRecipeId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sop01LocalDinsar => "sop_01_local_dinsar",
+            Self::Sop02LocalIpgs => "sop_02_local_ipgs",
+            Self::Sop03Hyp3MintpySbas => "sop_03_hyp3_mintpy_sbas",
+            Self::Sop04ExternalTimeseries => "sop_04_external_timeseries",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsarL2EngineKind {
+    RustLocal,
+    Hyp3Cloud,
+    ExternalIngest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsarEngineSupportState {
+    Executable,
+    PlannedL2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InsarSopLayer {
+    #[serde(rename = "L1")]
+    L1,
+    #[serde(rename = "L2")]
+    L2,
+    #[serde(rename = "L3")]
+    L3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageQcStatus {
+    Pass,
+    Warn,
+    Block,
+    Cached,
+    Skipped,
+    Running,
+    Pending,
+    Planned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsarSopEngineOption {
+    pub engine: InsarL2EngineKind,
+    pub support_state: InsarEngineSupportState,
+    pub label_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsarSopNode {
+    pub node_id: String,
+    pub layer: InsarSopLayer,
+    pub order: u32,
+    pub label_key: String,
+    #[serde(default)]
+    pub locked_params: Vec<String>,
+    #[serde(default)]
+    pub default_params: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub upstream_node_ids: Vec<String>,
+    #[serde(default)]
+    pub affected_param_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsarSopRecipe {
+    pub recipe_id: InsarSopRecipeId,
+    pub label_key: String,
+    pub description_key: String,
+    pub default_l2_engine: InsarL2EngineKind,
+    pub engine_support_state: InsarEngineSupportState,
+    pub allowed_l2_engines: Vec<InsarSopEngineOption>,
+    pub nodes: Vec<InsarSopNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsarProjectIndexEntry {
+    pub project_id: String,
+    pub name: String,
+    pub root_dir: String,
+    pub updated_at: String,
+    pub exists_on_disk: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InsarProjectAoiSummary {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub bbox_wgs84: Option<[f64; 4]>,
+    #[serde(default)]
+    pub crs_epsg: Option<i64>,
+    #[serde(default)]
+    pub orbit_direction: Option<String>,
+    #[serde(default)]
+    pub relative_orbit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InsarRunMetricsSnapshot {
+    #[serde(default)]
+    pub pair_count: Option<usize>,
+    #[serde(default)]
+    pub epoch_count: Option<usize>,
+    #[serde(default)]
+    pub min_mm_yr: Option<f64>,
+    #[serde(default)]
+    pub max_mm_yr: Option<f64>,
+    #[serde(default)]
+    pub mean_mm_yr: Option<f64>,
+    #[serde(default)]
+    pub p98_abs_mm_yr: Option<f64>,
+    #[serde(default)]
+    pub valid_sampled_pixels: Option<u64>,
+    #[serde(default)]
+    pub duration_ms_total: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsarProjectRunEntry {
+    pub run_id: String,
+    pub recipe_id: InsarSopRecipeId,
+    pub l2_engine: InsarL2EngineKind,
+    pub created_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    pub final_state: String,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+    #[serde(default)]
+    pub mintpy_dir: Option<String>,
+    #[serde(default)]
+    pub snapshot_dir: Option<String>,
+    #[serde(default)]
+    pub param_overrides_snapshot: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub metrics: InsarRunMetricsSnapshot,
+    #[serde(default)]
+    pub mode_quality_status: Option<String>,
+    #[serde(default)]
+    pub mode_quality_verdict_id: Option<String>,
+    #[serde(default)]
+    pub preview_png_path: Option<String>,
+    #[serde(default)]
+    pub map_overlay_png_path: Option<String>,
+    #[serde(default)]
+    pub map_overlay_bounds_latlon: Option<[f64; 4]>,
+    #[serde(default)]
+    pub timeseries_base_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsarProjectManifest {
+    pub schema_version: u32,
+    pub project_id: String,
+    pub name: String,
+    pub root_dir: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub active_recipe_id: InsarSopRecipeId,
+    pub active_l2_engine: InsarL2EngineKind,
+    #[serde(default)]
+    pub linked_manifest_id: Option<String>,
+    #[serde(default)]
+    pub linked_mintpy_workspace_dir: Option<String>,
+    #[serde(default)]
+    pub aoi_summary: Option<InsarProjectAoiSummary>,
+    #[serde(default)]
+    pub param_overrides: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub runs: Vec<InsarProjectRunEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsarAssetNode {
+    pub asset_id: String,
+    pub bucket: String,
+    pub label: String,
+    pub abs_path: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    pub exists_on_disk: bool,
+    #[serde(default)]
+    pub producer_node_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub metadata_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsarAssetBucket {
+    pub bucket_key: String,
+    pub dir_name: String,
+    pub dir_path: String,
+    pub exists_on_disk: bool,
+    pub items: Vec<InsarAssetNode>,
+    #[serde(default)]
+    pub empty_reason: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAssetTreeSnapshot {
+    pub project_root: String,
+    pub scanned_at: String,
+    pub buckets: Vec<InsarAssetBucket>,
+    pub total_entries_scanned: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageQcReport {
+    pub node_id: String,
+    pub layer: InsarSopLayer,
+    pub status: StageQcStatus,
+    pub stale_due_to_override: bool,
+    #[serde(default)]
+    pub metrics: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub blocking_error: Option<String>,
+    #[serde(default)]
+    pub evidence_paths: Vec<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsarProjectInspection {
+    pub manifest: InsarProjectManifest,
+    pub recipe: InsarSopRecipe,
+    pub available_recipes: Vec<InsarSopRecipe>,
+    pub assets: ProjectAssetTreeSnapshot,
+    pub qc_reports: Vec<StageQcReport>,
+    pub effective_params: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsarProjectCreateRequest {
+    pub name: String,
+    pub root_dir: String,
+    #[serde(default)]
+    pub active_recipe_id: Option<InsarSopRecipeId>,
+    #[serde(default)]
+    pub active_l2_engine: Option<InsarL2EngineKind>,
+    #[serde(default)]
+    pub linked_manifest_id: Option<String>,
+    #[serde(default)]
+    pub linked_mintpy_workspace_dir: Option<String>,
+    #[serde(default)]
+    pub aoi_summary: Option<InsarProjectAoiSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsarProjectOpenRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsarProjectInspectRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InsarProjectUpdateRecipeRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    #[serde(default)]
+    pub active_recipe_id: Option<InsarSopRecipeId>,
+    #[serde(default)]
+    pub active_l2_engine: Option<InsarL2EngineKind>,
+    #[serde(default)]
+    pub param_overrides: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub linked_manifest_id: Option<Option<String>>,
+    #[serde(default)]
+    pub linked_mintpy_workspace_dir: Option<Option<String>>,
+    #[serde(default)]
+    pub aoi_summary: Option<Option<InsarProjectAoiSummary>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsarProjectRecordRunRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    pub run: InsarProjectRunEntry,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedProjectIndex {
+    schema_version: u32,
+    #[serde(default)]
+    entries: Vec<PersistedIndexEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedIndexEntry {
+    project_id: String,
+    name: String,
+    root_dir: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StageDoneMarkerLite {
+    schema_version: u32,
+    #[serde(default)]
+    fingerprint: String,
+    #[serde(default)]
+    duration_ms: u64,
+}
+
+fn s(v: &str) -> String {
+    v.to_owned()
+}
+
+fn json_bool(v: bool) -> serde_json::Value {
+    serde_json::Value::Bool(v)
+}
+
+fn json_str(v: &str) -> serde_json::Value {
+    serde_json::Value::String(v.to_owned())
+}
+
+fn json_f64(v: f64) -> serde_json::Value {
+    serde_json::json!(v)
+}
+
+fn mintpy_l3_nodes(upstream_of_load_data: &str) -> Vec<InsarSopNode> {
+    vec![
+        InsarSopNode {
+            node_id: s("load_data"),
+            layer: InsarSopLayer::L3,
+            order: 40,
+            label_key: s("panels.hyp3.pipelineStepLoadData"),
+            locked_params: vec![s("input_format")],
+            default_params: BTreeMap::from([(s("input_format"), json_str("hyp3_geotiff"))]),
+            upstream_node_ids: vec![s(upstream_of_load_data)],
+            affected_param_keys: vec![],
+        },
+        InsarSopNode {
+            node_id: s("modify_network"),
+            layer: InsarSopLayer::L3,
+            order: 50,
+            label_key: s("panels.hyp3.pipelineStepModifyNetwork"),
+            locked_params: vec![],
+            default_params: BTreeMap::from([
+                (s("network_coherence_based"), json_bool(true)),
+                (s("network_min_coherence"), json_f64(0.45)),
+                (s("network_keep_min_span_tree"), json_bool(true)),
+            ]),
+            upstream_node_ids: vec![s("load_data")],
+            affected_param_keys: vec![
+                s("network_coherence_based"),
+                s("network_min_coherence"),
+                s("network_keep_min_span_tree"),
+            ],
+        },
+        InsarSopNode {
+            node_id: s("reference_point"),
+            layer: InsarSopLayer::L3,
+            order: 60,
+            label_key: s("panels.hyp3.pipelineStepReferencePoint"),
+            locked_params: vec![],
+            default_params: BTreeMap::from([(s("reference_lalo"), json_str(""))]),
+            upstream_node_ids: vec![s("modify_network")],
+            affected_param_keys: vec![s("reference_lalo")],
+        },
+        InsarSopNode {
+            node_id: s("correct_unwrap_error"),
+            layer: InsarSopLayer::L3,
+            order: 70,
+            label_key: s("panels.hyp3.pipelineStepUnwrapError"),
+            locked_params: vec![],
+            default_params: BTreeMap::from([(s("unwrap_error_method"), json_str("no"))]),
+            upstream_node_ids: vec![s("reference_point")],
+            affected_param_keys: vec![s("unwrap_error_method")],
+        },
+        InsarSopNode {
+            node_id: s("invert_network"),
+            layer: InsarSopLayer::L3,
+            order: 80,
+            label_key: s("panels.hyp3.pipelineStepInvertNetwork"),
+            locked_params: vec![],
+            default_params: BTreeMap::from([(s("inversion_weight_func"), json_str("var"))]),
+            upstream_node_ids: vec![s("correct_unwrap_error")],
+            affected_param_keys: vec![s("inversion_weight_func")],
+        },
+        InsarSopNode {
+            node_id: s("correct_troposphere"),
+            layer: InsarSopLayer::L3,
+            order: 90,
+            label_key: s("panels.hyp3.pipelineStepCorrectTroposphere"),
+            locked_params: vec![],
+            default_params: BTreeMap::from([(s("tropo_method"), json_str("no"))]),
+            upstream_node_ids: vec![s("invert_network")],
+            affected_param_keys: vec![s("tropo_method")],
+        },
+        InsarSopNode {
+            node_id: s("post_process"),
+            layer: InsarSopLayer::L3,
+            order: 100,
+            label_key: s("panels.hyp3.pipelineStepPostProcess"),
+            locked_params: vec![s("mode_quality_contract_version")],
+            default_params: BTreeMap::from([(
+                s("mode_quality_contract_version"),
+                serde_json::json!(2),
+            )]),
+            upstream_node_ids: vec![s("correct_troposphere")],
+            affected_param_keys: vec![],
+        },
+    ]
+}
+
+/// Declarative single source of truth for the 4 standard InSAR SOP recipes.
+pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
+    let mut sop3_nodes = vec![
+        InsarSopNode {
+            node_id: s("l1_scene_pairing"),
+            layer: InsarSopLayer::L1,
+            order: 10,
+            label_key: s("panels.insarPipeline.nodeScenePairing"),
+            locked_params: vec![],
+            default_params: BTreeMap::new(),
+            upstream_node_ids: vec![],
+            affected_param_keys: vec![],
+        },
+        InsarSopNode {
+            node_id: s("l2_hyp3_cloud_jobs"),
+            layer: InsarSopLayer::L2,
+            order: 20,
+            label_key: s("panels.insarPipeline.nodeHyp3CloudJobs"),
+            locked_params: vec![s("l2_engine")],
+            default_params: BTreeMap::from([(s("l2_engine"), json_str("hyp3_cloud"))]),
+            upstream_node_ids: vec![s("l1_scene_pairing")],
+            affected_param_keys: vec![],
+        },
+        InsarSopNode {
+            node_id: s("l2_stack_prepare"),
+            layer: InsarSopLayer::L2,
+            order: 30,
+            label_key: s("panels.hyp3.pipelineStepWorkspacePrepare"),
+            locked_params: vec![],
+            default_params: BTreeMap::new(),
+            upstream_node_ids: vec![s("l2_hyp3_cloud_jobs")],
+            affected_param_keys: vec![],
+        },
+    ];
+    sop3_nodes.extend(mintpy_l3_nodes("l2_stack_prepare"));
+
+    let mut sop4_nodes = vec![
+        InsarSopNode {
+            node_id: s("l1_external_import"),
+            layer: InsarSopLayer::L1,
+            order: 10,
+            label_key: s("panels.insarPipeline.nodeExternalImport"),
+            locked_params: vec![],
+            default_params: BTreeMap::new(),
+            upstream_node_ids: vec![],
+            affected_param_keys: vec![],
+        },
+        InsarSopNode {
+            node_id: s("l2_stack_prepare"),
+            layer: InsarSopLayer::L2,
+            order: 20,
+            label_key: s("panels.hyp3.pipelineStepWorkspacePrepare"),
+            locked_params: vec![],
+            default_params: BTreeMap::new(),
+            upstream_node_ids: vec![s("l1_external_import")],
+            affected_param_keys: vec![],
+        },
+    ];
+    sop4_nodes.extend(mintpy_l3_nodes("l2_stack_prepare"));
+
+    vec![
+        InsarSopRecipe {
+            recipe_id: InsarSopRecipeId::Sop01LocalDinsar,
+            label_key: s("panels.insarSop.sop01Label"),
+            description_key: s("panels.insarSop.sop01Desc"),
+            default_l2_engine: InsarL2EngineKind::RustLocal,
+            engine_support_state: InsarEngineSupportState::PlannedL2,
+            allowed_l2_engines: vec![InsarSopEngineOption {
+                engine: InsarL2EngineKind::RustLocal,
+                support_state: InsarEngineSupportState::PlannedL2,
+                label_key: s("panels.insarSop.engineRustLocal"),
+            }],
+            nodes: vec![
+                InsarSopNode {
+                    node_id: s("l1_rslc_select"),
+                    layer: InsarSopLayer::L1,
+                    order: 10,
+                    label_key: s("panels.insarPipeline.nodeRslcSelect"),
+                    locked_params: vec![],
+                    default_params: BTreeMap::new(),
+                    upstream_node_ids: vec![],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l1_dem_orbit"),
+                    layer: InsarSopLayer::L1,
+                    order: 20,
+                    label_key: s("panels.insarPipeline.nodeDemOrbit"),
+                    locked_params: vec![],
+                    default_params: BTreeMap::new(),
+                    upstream_node_ids: vec![s("l1_rslc_select")],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l2_local_coreg_ifg"),
+                    layer: InsarSopLayer::L2,
+                    order: 30,
+                    label_key: s("panels.insarPipeline.nodeLocalCoregIfg"),
+                    locked_params: vec![s("engine_support_state")],
+                    default_params: BTreeMap::from([(
+                        s("engine_support_state"),
+                        json_str("planned_l2"),
+                    )]),
+                    upstream_node_ids: vec![s("l1_dem_orbit")],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l2_local_unwrap"),
+                    layer: InsarSopLayer::L2,
+                    order: 40,
+                    label_key: s("panels.insarPipeline.nodeLocalUnwrap"),
+                    locked_params: vec![s("engine_support_state")],
+                    default_params: BTreeMap::from([(
+                        s("engine_support_state"),
+                        json_str("planned_l2"),
+                    )]),
+                    upstream_node_ids: vec![s("l2_local_coreg_ifg")],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l3_dinsar_geocode_qc"),
+                    layer: InsarSopLayer::L3,
+                    order: 50,
+                    label_key: s("panels.insarPipeline.nodeDinsarGeocodeQc"),
+                    locked_params: vec![],
+                    default_params: BTreeMap::new(),
+                    upstream_node_ids: vec![s("l2_local_unwrap")],
+                    affected_param_keys: vec![],
+                },
+            ],
+        },
+        InsarSopRecipe {
+            recipe_id: InsarSopRecipeId::Sop02LocalIpgs,
+            label_key: s("panels.insarSop.sop02Label"),
+            description_key: s("panels.insarSop.sop02Desc"),
+            default_l2_engine: InsarL2EngineKind::RustLocal,
+            engine_support_state: InsarEngineSupportState::PlannedL2,
+            allowed_l2_engines: vec![InsarSopEngineOption {
+                engine: InsarL2EngineKind::RustLocal,
+                support_state: InsarEngineSupportState::PlannedL2,
+                label_key: s("panels.insarSop.engineRustLocal"),
+            }],
+            nodes: vec![
+                InsarSopNode {
+                    node_id: s("l1_rslc_pool"),
+                    layer: InsarSopLayer::L1,
+                    order: 10,
+                    label_key: s("panels.insarPipeline.nodeRslcPool"),
+                    locked_params: vec![],
+                    default_params: BTreeMap::new(),
+                    upstream_node_ids: vec![],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l1_baseline_plan"),
+                    layer: InsarSopLayer::L1,
+                    order: 20,
+                    label_key: s("panels.insarPipeline.nodeBaselinePlan"),
+                    locked_params: vec![],
+                    default_params: BTreeMap::new(),
+                    upstream_node_ids: vec![s("l1_rslc_pool")],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l2_local_stack_coreg"),
+                    layer: InsarSopLayer::L2,
+                    order: 30,
+                    label_key: s("panels.insarPipeline.nodeLocalStackCoreg"),
+                    locked_params: vec![s("engine_support_state")],
+                    default_params: BTreeMap::from([(
+                        s("engine_support_state"),
+                        json_str("planned_l2"),
+                    )]),
+                    upstream_node_ids: vec![s("l1_baseline_plan")],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l2_local_ifg_stack"),
+                    layer: InsarSopLayer::L2,
+                    order: 40,
+                    label_key: s("panels.insarPipeline.nodeLocalIfgStack"),
+                    locked_params: vec![s("engine_support_state")],
+                    default_params: BTreeMap::from([(
+                        s("engine_support_state"),
+                        json_str("planned_l2"),
+                    )]),
+                    upstream_node_ids: vec![s("l2_local_stack_coreg")],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l3_ipgs_gradient_stack"),
+                    layer: InsarSopLayer::L3,
+                    order: 50,
+                    label_key: s("panels.insarPipeline.nodeIpgsGradientStack"),
+                    locked_params: vec![],
+                    default_params: BTreeMap::new(),
+                    upstream_node_ids: vec![s("l2_local_ifg_stack")],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l3_post_qc"),
+                    layer: InsarSopLayer::L3,
+                    order: 60,
+                    label_key: s("panels.insarPipeline.nodePostQc"),
+                    locked_params: vec![],
+                    default_params: BTreeMap::new(),
+                    upstream_node_ids: vec![s("l3_ipgs_gradient_stack")],
+                    affected_param_keys: vec![],
+                },
+            ],
+        },
+        InsarSopRecipe {
+            recipe_id: InsarSopRecipeId::Sop03Hyp3MintpySbas,
+            label_key: s("panels.insarSop.sop03Label"),
+            description_key: s("panels.insarSop.sop03Desc"),
+            default_l2_engine: InsarL2EngineKind::Hyp3Cloud,
+            engine_support_state: InsarEngineSupportState::Executable,
+            allowed_l2_engines: vec![
+                InsarSopEngineOption {
+                    engine: InsarL2EngineKind::Hyp3Cloud,
+                    support_state: InsarEngineSupportState::Executable,
+                    label_key: s("panels.insarSop.engineHyp3Cloud"),
+                },
+                InsarSopEngineOption {
+                    engine: InsarL2EngineKind::ExternalIngest,
+                    support_state: InsarEngineSupportState::Executable,
+                    label_key: s("panels.insarSop.engineExternalIngest"),
+                },
+                InsarSopEngineOption {
+                    engine: InsarL2EngineKind::RustLocal,
+                    support_state: InsarEngineSupportState::PlannedL2,
+                    label_key: s("panels.insarSop.engineRustLocal"),
+                },
+            ],
+            nodes: sop3_nodes,
+        },
+        InsarSopRecipe {
+            recipe_id: InsarSopRecipeId::Sop04ExternalTimeseries,
+            label_key: s("panels.insarSop.sop04Label"),
+            description_key: s("panels.insarSop.sop04Desc"),
+            default_l2_engine: InsarL2EngineKind::ExternalIngest,
+            engine_support_state: InsarEngineSupportState::Executable,
+            allowed_l2_engines: vec![InsarSopEngineOption {
+                engine: InsarL2EngineKind::ExternalIngest,
+                support_state: InsarEngineSupportState::Executable,
+                label_key: s("panels.insarSop.engineExternalIngest"),
+            }],
+            nodes: sop4_nodes,
+        },
+    ]
+}
+
+fn find_recipe(recipe_id: InsarSopRecipeId) -> InsarSopRecipe {
+    builtin_sop_recipes()
+        .into_iter()
+        .find(|r| r.recipe_id == recipe_id)
+        .expect("all InsarSopRecipeId variants exist in builtin_sop_recipes")
+}
+
+fn recipe_default_params(recipe: &InsarSopRecipe) -> BTreeMap<String, serde_json::Value> {
+    let mut defaults = BTreeMap::new();
+    for node in &recipe.nodes {
+        for (k, v) in &node.default_params {
+            defaults.insert(k.clone(), v.clone());
+        }
+    }
+    defaults
+}
+
+fn recipe_locked_params(recipe: &InsarSopRecipe) -> BTreeSet<String> {
+    let mut locked = BTreeSet::new();
+    for node in &recipe.nodes {
+        for k in &node.locked_params {
+            locked.insert(k.clone());
+        }
+    }
+    locked
+}
+
+fn json_values_equivalent(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a, b) {
+        (serde_json::Value::Number(na), serde_json::Value::Number(nb)) => {
+            match (na.as_f64(), nb.as_f64()) {
+                (Some(fa), Some(fb)) if fa.is_finite() && fb.is_finite() => (fa - fb).abs() < 1e-9,
+                _ => na == nb,
+            }
+        }
+        (serde_json::Value::String(sa), serde_json::Value::String(sb)) => sa.trim() == sb.trim(),
+        _ => a == b,
+    }
+}
+
+/// Validates that no locked param is overridden and strips entries that equal
+/// the recipe's own defaults so `param_overrides` holds strictly true diffs.
+fn normalize_param_overrides(
+    recipe: &InsarSopRecipe,
+    incoming: &BTreeMap<String, serde_json::Value>,
+) -> Result<BTreeMap<String, serde_json::Value>, ShellError> {
+    let locked = recipe_locked_params(recipe);
+    let defaults = recipe_default_params(recipe);
+    let mut normalized = BTreeMap::new();
+    for (key, value) in incoming {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() || trimmed_key.chars().any(char::is_control) {
+            return Err(shell_err(
+                "INSAR_PROJECT_INVALID_PARAM",
+                "Parameter override key must be a non-empty identifier without control characters.",
+            ));
+        }
+        if locked.contains(trimmed_key) {
+            return Err(shell_err(
+                "INSAR_PROJECT_LOCKED_PARAM",
+                &format!(
+                    "Parameter `{trimmed_key}` is locked by recipe `{}` and cannot be overridden.",
+                    recipe.recipe_id.as_str()
+                ),
+            ));
+        }
+        if let Some(default_val) = defaults.get(trimmed_key) {
+            if json_values_equivalent(value, default_val) {
+                continue;
+            }
+        }
+        normalized.insert(trimmed_key.to_owned(), value.clone());
+    }
+    Ok(normalized)
+}
+
+fn validate_engine_allowed(
+    recipe: &InsarSopRecipe,
+    engine: InsarL2EngineKind,
+) -> Result<(), ShellError> {
+    if recipe
+        .allowed_l2_engines
+        .iter()
+        .any(|opt| opt.engine == engine)
+    {
+        Ok(())
+    } else {
+        Err(shell_err(
+            "INSAR_PROJECT_ENGINE_NOT_ALLOWED",
+            &format!(
+                "Selected L2 engine `{engine:?}` is not allowed for recipe `{}`.",
+                recipe.recipe_id.as_str()
+            ),
+        ))
+    }
+}
+
+fn make_project_id(root_str: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"eostage-insar-project-v1:");
+    hasher.update(root_str.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("proj_{hex}")
+}
+
+fn make_asset_id(bucket: &str, abs_path: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"eostage-asset-v1:");
+    hasher.update(bucket.as_bytes());
+    hasher.update(b":");
+    hasher.update(abs_path.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("ast_{hex}")
+}
+
+fn index_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(INSAR_PROJECTS_INDEX_FILENAME)
+}
+
+fn load_index_unlocked(data_dir: &Path) -> Result<PersistedProjectIndex, ShellError> {
+    let path = index_path(data_dir);
+    if !path.is_file() {
+        return Ok(PersistedProjectIndex {
+            schema_version: INSAR_PROJECT_SCHEMA_VERSION,
+            entries: Vec::new(),
+        });
+    }
+    let meta = fs::symlink_metadata(&path).map_err(|e| {
+        shell_err(
+            "INSAR_PROJECT_INDEX_IO",
+            &format!("Failed to inspect project index: {e}"),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(shell_err(
+            "INSAR_PROJECT_UNSAFE_PATH",
+            "Refusing to read symlinked project index.",
+        ));
+    }
+    let text = fs::read_to_string(&path).map_err(|e| {
+        shell_err(
+            "INSAR_PROJECT_INDEX_IO",
+            &format!("Failed to read project index: {e}"),
+        )
+    })?;
+    let parsed: PersistedProjectIndex = serde_json::from_str(&text).map_err(|e| {
+        shell_err(
+            "INSAR_PROJECT_INDEX_CORRUPT",
+            &format!("Invalid project index JSON: {e}"),
+        )
+    })?;
+    Ok(parsed)
+}
+
+fn save_index_unlocked(data_dir: &Path, index: &PersistedProjectIndex) -> Result<(), ShellError> {
+    fs::create_dir_all(data_dir).map_err(|e| {
+        shell_err(
+            "INSAR_PROJECT_INDEX_IO",
+            &format!("Failed to create app data dir: {e}"),
+        )
+    })?;
+    write_atomic_json(&index_path(data_dir), index)
+}
+
+fn upsert_index_entry(index: &mut PersistedProjectIndex, manifest: &InsarProjectManifest) {
+    index
+        .entries
+        .retain(|e| e.project_id != manifest.project_id && e.root_dir != manifest.root_dir);
+    index.entries.insert(
+        0,
+        PersistedIndexEntry {
+            project_id: manifest.project_id.clone(),
+            name: manifest.name.clone(),
+            root_dir: manifest.root_dir.clone(),
+            updated_at: manifest.updated_at.clone(),
+        },
+    );
+    if index.entries.len() > MAX_INDEX_ENTRIES {
+        index.entries.truncate(MAX_INDEX_ENTRIES);
+    }
+}
+
+fn validate_non_symlink_manifest_path(root: &Path) -> Result<PathBuf, ShellError> {
+    let root_meta = fs::symlink_metadata(root).map_err(|_| {
+        shell_err(
+            "INSAR_PROJECT_NOT_FOUND",
+            "Project root directory does not exist.",
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(shell_err(
+            "INSAR_PROJECT_UNSAFE_PATH",
+            "Refusing to access symlinked or non-directory project root.",
+        ));
+    }
+    let manifest_path = root.join(INSAR_PROJECT_MANIFEST_FILENAME);
+    let m_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
+        shell_err(
+            "INSAR_PROJECT_NOT_FOUND",
+            "project.eostage.json was not found in project root.",
+        )
+    })?;
+    if m_meta.file_type().is_symlink() || !m_meta.is_file() {
+        return Err(shell_err(
+            "INSAR_PROJECT_UNSAFE_PATH",
+            "Refusing to read symlinked project.eostage.json.",
+        ));
+    }
+    Ok(manifest_path)
+}
+
+fn load_manifest_from_root(root: &Path) -> Result<InsarProjectManifest, ShellError> {
+    let manifest_path = validate_non_symlink_manifest_path(root)?;
+    let text = fs::read_to_string(&manifest_path).map_err(|e| {
+        shell_err(
+            "INSAR_PROJECT_READ_FAILED",
+            &format!("Failed to read project manifest: {e}"),
+        )
+    })?;
+    let manifest: InsarProjectManifest = serde_json::from_str(&text).map_err(|e| {
+        shell_err(
+            "INSAR_PROJECT_CORRUPT",
+            &format!("Invalid project.eostage.json: {e}"),
+        )
+    })?;
+    if manifest.schema_version != INSAR_PROJECT_SCHEMA_VERSION {
+        return Err(shell_err(
+            "INSAR_PROJECT_SCHEMA_UNSUPPORTED",
+            &format!(
+                "Unsupported project schema_version: {}",
+                manifest.schema_version
+            ),
+        ));
+    }
+    Ok(manifest)
+}
+
+fn save_manifest_to_root(root: &Path, manifest: &InsarProjectManifest) -> Result<(), ShellError> {
+    let root_meta = fs::symlink_metadata(root).map_err(|_| {
+        shell_err(
+            "INSAR_PROJECT_NOT_FOUND",
+            "Project root directory does not exist.",
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(shell_err(
+            "INSAR_PROJECT_UNSAFE_PATH",
+            "Refusing to write into symlinked or non-directory project root.",
+        ));
+    }
+    let manifest_path = root.join(INSAR_PROJECT_MANIFEST_FILENAME);
+    if let Ok(existing) = fs::symlink_metadata(&manifest_path) {
+        if existing.file_type().is_symlink() {
+            return Err(shell_err(
+                "INSAR_PROJECT_UNSAFE_PATH",
+                "Refusing to overwrite symlinked project.eostage.json.",
+            ));
+        }
+    }
+    write_atomic_json(&manifest_path, manifest)
+}
+
+fn resolve_target_root_unlocked(
+    data_dir: &Path,
+    project_id: Option<&str>,
+    root_dir: Option<&str>,
+) -> Result<PathBuf, ShellError> {
+    if let Some(raw_root) = root_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_root.chars().any(char::is_control) {
+            return Err(shell_err(
+                "INSAR_PROJECT_INVALID_INPUT",
+                "Project root_dir contains control characters.",
+            ));
+        }
+        return Ok(PathBuf::from(raw_root));
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let index = load_index_unlocked(data_dir)?;
+        let entry = index
+            .entries
+            .into_iter()
+            .find(|e| e.project_id == pid)
+            .ok_or_else(|| {
+                shell_err(
+                    "INSAR_PROJECT_NOT_FOUND",
+                    "Project ID was not found in index.",
+                )
+            })?;
+        return Ok(PathBuf::from(entry.root_dir));
+    }
+    Err(shell_err(
+        "INSAR_PROJECT_INVALID_INPUT",
+        "Either project_id or root_dir must be provided.",
+    ))
+}
+
+fn opt_trimmed(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn validate_optional_path_str(
+    label: &str,
+    raw: Option<&str>,
+) -> Result<Option<String>, ShellError> {
+    let Some(val) = opt_trimmed(raw) else {
+        return Ok(None);
+    };
+    if val.chars().any(char::is_control) {
+        return Err(shell_err(
+            "INSAR_PROJECT_INVALID_INPUT",
+            &format!("{label} contains invalid control characters."),
+        ));
+    }
+    Ok(Some(val))
+}
+
+fn scan_bucket_dir(
+    bucket_key: &str,
+    dir_name: &str,
+    bucket_dir: &Path,
+    empty_reason_default: &str,
+    remaining_budget: &mut usize,
+) -> InsarAssetBucket {
+    let dir_path_str = bucket_dir.to_string_lossy().into_owned();
+    let dir_meta = fs::symlink_metadata(bucket_dir);
+    let exists_on_disk = match dir_meta {
+        Ok(ref m) => !m.file_type().is_symlink() && m.is_dir(),
+        Err(_) => false,
+    };
+    if !exists_on_disk {
+        return InsarAssetBucket {
+            bucket_key: bucket_key.to_owned(),
+            dir_name: dir_name.to_owned(),
+            dir_path: dir_path_str,
+            exists_on_disk: false,
+            items: Vec::new(),
+            empty_reason: Some("bucket_dir_missing".to_owned()),
+            truncated: false,
+        };
+    }
+
+    let mut items = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(bucket_dir.to_path_buf(), 0)];
+
+    while let Some((current, depth)) = stack.pop() {
+        if *remaining_budget == 0 {
+            truncated = true;
+            break;
+        }
+        let Ok(read_dir) = fs::read_dir(&current) else {
+            continue;
+        };
+        let mut entries: Vec<_> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if *remaining_budget == 0 {
+                truncated = true;
+                break;
+            }
+            let fname_os = entry.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            // Skip macOS AppleDouble sidecars and hidden metadata dirs like .eostage
+            if fname.starts_with("._") || fname == ".DS_Store" {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            *remaining_budget = remaining_budget.saturating_sub(1);
+
+            let rel = path
+                .strip_prefix(bucket_dir)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| fname.to_owned());
+            let abs_str = path.to_string_lossy().into_owned();
+            if meta.is_file() {
+                items.push(InsarAssetNode {
+                    asset_id: make_asset_id(bucket_key, &abs_str),
+                    bucket: bucket_key.to_owned(),
+                    label: rel,
+                    abs_path: abs_str,
+                    size_bytes: Some(meta.len()),
+                    exists_on_disk: true,
+                    producer_node_id: None,
+                    run_id: None,
+                    metadata_hint: None,
+                });
+            } else if meta.is_dir() && depth + 1 < MAX_SCAN_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+
+    items.sort_by(|a, b| a.label.cmp(&b.label));
+    let empty_reason = if items.is_empty() {
+        Some(empty_reason_default.to_owned())
+    } else {
+        None
+    };
+
+    InsarAssetBucket {
+        bucket_key: bucket_key.to_owned(),
+        dir_name: dir_name.to_owned(),
+        dir_path: dir_path_str,
+        exists_on_disk: true,
+        items,
+        empty_reason,
+        truncated,
+    }
+}
+
+fn scan_project_assets(
+    manifest: &InsarProjectManifest,
+    linked_stack: Option<&IfgStackSummary>,
+) -> ProjectAssetTreeSnapshot {
+    let root = Path::new(&manifest.root_dir);
+    let mut remaining = MAX_SCAN_ENTRIES;
+    let mut buckets = Vec::with_capacity(BUCKET_SPECS.len());
+    let mut global_truncated = false;
+
+    for &(bucket_key, dir_name, empty_reason_default) in BUCKET_SPECS {
+        let mut bucket = scan_bucket_dir(
+            bucket_key,
+            dir_name,
+            &root.join(dir_name),
+            empty_reason_default,
+            &mut remaining,
+        );
+        if bucket.truncated {
+            global_truncated = true;
+        }
+
+        // Non-destructive adopted references in 03_ifg_stacks and 04_inversion_runs.
+        if bucket_key == "03_ifg_stacks" {
+            if let Some(stack) = linked_stack {
+                let ref_path = stack
+                    .workspace_dir
+                    .as_deref()
+                    .or(stack.root_dir.as_deref())
+                    .unwrap_or("")
+                    .to_owned();
+                let exists = !ref_path.is_empty()
+                    && fs::symlink_metadata(&ref_path)
+                        .map(|m| !m.file_type().is_symlink() && (m.is_dir() || m.is_file()))
+                        .unwrap_or(false);
+                bucket.items.push(InsarAssetNode {
+                    asset_id: format!("linked_stack:{}", stack.stack_id),
+                    bucket: bucket_key.to_owned(),
+                    label: format!("{} ({} pairs)", stack.name, stack.ready_product_count),
+                    abs_path: ref_path,
+                    size_bytes: Some(stack.total_bytes),
+                    exists_on_disk: exists,
+                    producer_node_id: Some("l2_stack_prepare".to_owned()),
+                    run_id: None,
+                    metadata_hint: Some(format!("manifest:{}", stack.stack_id)),
+                });
+            }
+        } else if bucket_key == "04_inversion_runs" {
+            for run in &manifest.runs {
+                let ref_path = run
+                    .mintpy_dir
+                    .as_deref()
+                    .or(run.workspace_dir.as_deref())
+                    .unwrap_or("")
+                    .to_owned();
+                let exists = !ref_path.is_empty()
+                    && fs::symlink_metadata(&ref_path)
+                        .map(|m| !m.file_type().is_symlink() && (m.is_dir() || m.is_file()))
+                        .unwrap_or(false);
+                bucket.items.push(InsarAssetNode {
+                    asset_id: format!("run:{}", run.run_id),
+                    bucket: bucket_key.to_owned(),
+                    label: format!("{} [{}]", run.run_id, run.final_state),
+                    abs_path: ref_path,
+                    size_bytes: None,
+                    exists_on_disk: exists,
+                    producer_node_id: Some("post_process".to_owned()),
+                    run_id: Some(run.run_id.clone()),
+                    metadata_hint: run.mode_quality_status.clone(),
+                });
+            }
+            if let Some(ws) = manifest.linked_mintpy_workspace_dir.as_deref() {
+                if !bucket.items.iter().any(|it| it.abs_path == ws) {
+                    let exists = fs::symlink_metadata(ws)
+                        .map(|m| !m.file_type().is_symlink() && (m.is_dir() || m.is_file()))
+                        .unwrap_or(false);
+                    bucket.items.push(InsarAssetNode {
+                        asset_id: make_asset_id("linked_mintpy_ws", ws),
+                        bucket: bucket_key.to_owned(),
+                        label: "linked_mintpy_workspace".to_owned(),
+                        abs_path: ws.to_owned(),
+                        size_bytes: None,
+                        exists_on_disk: exists,
+                        producer_node_id: Some("invert_network".to_owned()),
+                        run_id: None,
+                        metadata_hint: Some("linked_reference".to_owned()),
+                    });
+                }
+            }
+        }
+
+        if !bucket.items.is_empty() {
+            bucket.empty_reason = None;
+        }
+        buckets.push(bucket);
+    }
+
+    ProjectAssetTreeSnapshot {
+        project_root: manifest.root_dir.clone(),
+        scanned_at: now_rfc3339(),
+        buckets,
+        total_entries_scanned: MAX_SCAN_ENTRIES.saturating_sub(remaining),
+        truncated: global_truncated,
+    }
+}
+
+fn resolve_mintpy_and_workspace_dirs(raw_path: &str) -> (PathBuf, PathBuf) {
+    let p = PathBuf::from(raw_path);
+    if p.join(EOSTAGE_META_DIR).is_dir() {
+        let ws = if p.file_name().and_then(|s| s.to_str()) == Some("mintpy") {
+            p.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| p.clone())
+        } else {
+            p.clone()
+        };
+        return (ws, p);
+    }
+    let nested = p.join("mintpy");
+    if nested.join(EOSTAGE_META_DIR).is_dir() {
+        return (p, nested);
+    }
+    (p.clone(), nested)
+}
+
+fn read_stage_marker_lite(mintpy_dir: &Path, step: &str) -> Option<(StageDoneMarkerLite, PathBuf)> {
+    let path = mintpy_dir
+        .join(EOSTAGE_META_DIR)
+        .join(STAGES_SUBDIR)
+        .join(format!("{step}.done.json"));
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let marker: StageDoneMarkerLite = serde_json::from_str(&text).ok()?;
+    if marker.schema_version != STAGE_MARKER_SCHEMA_VERSION {
+        return None;
+    }
+    Some((marker, path))
+}
+
+fn read_run_status_lite(mintpy_dir: &Path) -> Option<(InsarPipelineRunStatus, PathBuf)> {
+    let path = mintpy_dir.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let status: InsarPipelineRunStatus = serde_json::from_str(&text).ok()?;
+    Some((status, path))
+}
+
+fn read_mode_quality_lite(mintpy_dir: &Path) -> Option<(InsarModeQualityVerdict, PathBuf)> {
+    let path = mintpy_dir
+        .join(EOSTAGE_META_DIR)
+        .join(MODE_QUALITY_FILENAME);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let verdict: InsarModeQualityVerdict = serde_json::from_str(&text).ok()?;
+    Some((verdict, path))
+}
+
+fn params_from_effective_map(
+    eff: &BTreeMap<String, serde_json::Value>,
+) -> InsarPipelineConfigParams {
+    let get_str = |k: &str| {
+        eff.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let get_bool = |k: &str| eff.get(k).and_then(|v| v.as_bool());
+    let get_f64 = |k: &str| {
+        eff.get(k)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+    };
+    InsarPipelineConfigParams {
+        network_coherence_based: get_bool("network_coherence_based"),
+        network_min_coherence: get_f64("network_min_coherence"),
+        network_keep_min_span_tree: get_bool("network_keep_min_span_tree"),
+        reference_lalo: get_str("reference_lalo"),
+        unwrap_error_method: get_str("unwrap_error_method"),
+        tropo_method: get_str("tropo_method"),
+        inversion_weight_func: get_str("inversion_weight_func"),
+        ..Default::default()
+    }
+}
+
+fn aggregate_stage_qc_reports(
+    manifest: &InsarProjectManifest,
+    recipe: &InsarSopRecipe,
+    effective_params: &BTreeMap<String, serde_json::Value>,
+    linked_stack: Option<&IfgStackSummary>,
+) -> Vec<StageQcReport> {
+    let is_planned_engine = manifest.active_l2_engine == InsarL2EngineKind::RustLocal
+        || recipe.engine_support_state == InsarEngineSupportState::PlannedL2;
+
+    let ws_pair = manifest
+        .linked_mintpy_workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(resolve_mintpy_and_workspace_dirs);
+
+    let run_status_pair = ws_pair
+        .as_ref()
+        .and_then(|(_, md)| read_run_status_lite(md));
+    let mode_quality_pair = ws_pair
+        .as_ref()
+        .and_then(|(_, md)| read_mode_quality_lite(md));
+    let cfg_params = params_from_effective_map(effective_params);
+    let effective_tropo = cfg_params
+        .tropo_method
+        .as_deref()
+        .unwrap_or("no")
+        .trim()
+        .to_ascii_lowercase();
+    let effective_unwrap = cfg_params
+        .unwrap_error_method
+        .as_deref()
+        .unwrap_or("no")
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut reports = Vec::with_capacity(recipe.nodes.len());
+    let mut prev_fp = "root".to_owned();
+    let mut any_upstream_stale = false;
+    let mut gacos_sigs: Option<Vec<String>> = None;
+
+    for node in &recipe.nodes {
+        let mut metrics = BTreeMap::new();
+        let mut warnings = Vec::new();
+        let mut evidence_paths = Vec::new();
+        let mut blocking_error = None;
+        let mut stale_due_to_override = false;
+        let mut duration_ms = None;
+        let mut fingerprint = None;
+
+        if is_planned_engine
+            && (node.node_id.starts_with("l2_local_")
+                || node.node_id.starts_with("l3_dinsar_")
+                || node.node_id.starts_with("l3_ipgs_")
+                || node.node_id == "l3_post_qc"
+                || manifest.active_l2_engine == InsarL2EngineKind::RustLocal)
+        {
+            reports.push(StageQcReport {
+                node_id: node.node_id.clone(),
+                layer: node.layer,
+                status: StageQcStatus::Planned,
+                stale_due_to_override: false,
+                metrics,
+                warnings,
+                blocking_error,
+                evidence_paths,
+                duration_ms,
+                fingerprint,
+            });
+            continue;
+        }
+
+        let status = match node.node_id.as_str() {
+            "l1_scene_pairing" | "l1_external_import" => {
+                if let Some(stack) = linked_stack {
+                    metrics.insert(s("product_count"), serde_json::json!(stack.product_count));
+                    metrics.insert(s("epoch_count"), serde_json::json!(stack.epoch_dates.len()));
+                    if let Some(root) = stack.root_dir.as_deref() {
+                        evidence_paths.push(root.to_owned());
+                    }
+                    if stack.product_count > 0 {
+                        StageQcStatus::Pass
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                } else {
+                    StageQcStatus::Pending
+                }
+            }
+            "l2_hyp3_cloud_jobs" => {
+                if let Some(stack) = linked_stack {
+                    metrics.insert(
+                        s("ready_product_count"),
+                        serde_json::json!(stack.ready_product_count),
+                    );
+                    if stack.ready_product_count > 0 {
+                        StageQcStatus::Pass
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                } else {
+                    StageQcStatus::Pending
+                }
+            }
+            "l2_stack_prepare" => {
+                if manifest.linked_manifest_id.is_none() {
+                    StageQcStatus::Pending
+                } else if let Some(stack) = linked_stack {
+                    metrics.insert(s("product_count"), serde_json::json!(stack.product_count));
+                    metrics.insert(
+                        s("ready_product_count"),
+                        serde_json::json!(stack.ready_product_count),
+                    );
+                    metrics.insert(s("epoch_count"), serde_json::json!(stack.epoch_dates.len()));
+                    metrics.insert(
+                        s("has_conncomp_all"),
+                        serde_json::json!(stack.has_conncomp_all),
+                    );
+                    metrics.insert(s("total_bytes"), serde_json::json!(stack.total_bytes));
+                    if let Some(epsg) = stack.crs_epsg {
+                        metrics.insert(s("crs_epsg"), serde_json::json!(epsg));
+                    }
+                    if let Some(clip) = stack.needs_clip_align {
+                        metrics.insert(s("needs_clip_align"), serde_json::json!(clip));
+                    }
+                    if let Some(ws) = stack.workspace_dir.as_deref().or(stack.root_dir.as_deref()) {
+                        evidence_paths.push(ws.to_owned());
+                    }
+                    if stack.corrupt_count > 0
+                        || stack.missing_path_count > 0
+                        || !stack.mintpy_ready
+                    {
+                        blocking_error = Some(if stack.corrupt_count > 0 {
+                            format!("{} corrupt product(s) in linked stack", stack.corrupt_count)
+                        } else if stack.missing_path_count > 0 {
+                            format!(
+                                "{} missing file(s) in linked stack",
+                                stack.missing_path_count
+                            )
+                        } else {
+                            "Linked interferogram stack is not MintPy-ready".to_owned()
+                        });
+                        StageQcStatus::Block
+                    } else {
+                        if !stack.duplicate_pair_warnings.is_empty() {
+                            warnings.extend(stack.duplicate_pair_warnings.clone());
+                        }
+                        if stack.needs_clip_align == Some(true) {
+                            warnings.push(
+                                "Stack requires spatial clip/align before inversion".to_owned(),
+                            );
+                        }
+                        if !stack.has_conncomp_all {
+                            warnings.push("One or more pairs lack conncomp layers; keep unwrap_error_method=no".to_owned());
+                        }
+                        if warnings.is_empty() {
+                            StageQcStatus::Pass
+                        } else {
+                            StageQcStatus::Warn
+                        }
+                    }
+                } else {
+                    blocking_error =
+                        Some("Linked manifest ID was not found in IFG manifest store".to_owned());
+                    StageQcStatus::Block
+                }
+            }
+            step if MINTPY_STAGE_ORDER.contains(&step) => {
+                let marker_pair = ws_pair
+                    .as_ref()
+                    .and_then(|(_, md)| read_stage_marker_lite(md, step));
+                let run_stage_rec = run_status_pair
+                    .as_ref()
+                    .and_then(|(rs, _)| rs.stages.iter().find(|st| st.step == step));
+                let is_running_here = run_status_pair.as_ref().is_some_and(|(rs, _)| {
+                    rs.state == "running" && rs.current_step.as_deref() == Some(step)
+                });
+
+                let expected_fp = if step == "load_data" {
+                    marker_pair
+                        .as_ref()
+                        .map(|(m, _)| m.fingerprint.clone())
+                        .unwrap_or_else(|| "root".to_owned())
+                } else {
+                    let gs: &[String] =
+                        if step == "correct_troposphere" && effective_tropo == "gacos" {
+                            if gacos_sigs.is_none() {
+                                gacos_sigs =
+                                    ws_pair.as_ref().map(|(ws, _)| collect_gacos_signatures(ws));
+                            }
+                            gacos_sigs.as_deref().unwrap_or(&[])
+                        } else {
+                            &[]
+                        };
+                    compute_stage_fingerprint_with_context(
+                        step,
+                        &prev_fp,
+                        &[],
+                        gs,
+                        &cfg_params,
+                        None,
+                        None,
+                    )
+                };
+
+                fingerprint = Some(expected_fp.clone());
+                prev_fp = expected_fp.clone();
+
+                if let Some((marker, marker_path)) = marker_pair {
+                    evidence_paths.push(marker_path.to_string_lossy().into_owned());
+                    duration_ms = Some(marker.duration_ms);
+                    let marker_matches = step == "load_data" || marker.fingerprint == expected_fp;
+                    if !marker_matches || any_upstream_stale {
+                        stale_due_to_override = true;
+                        any_upstream_stale = true;
+                        warnings.push(
+                            "Stage cache invalidated by current recipe parameter overrides"
+                                .to_owned(),
+                        );
+                        StageQcStatus::Pending
+                    } else if (step == "correct_troposphere" && effective_tropo == "no")
+                        || (step == "correct_unwrap_error"
+                            && effective_unwrap == "no"
+                            && run_stage_rec.is_some_and(|r| r.status == "skipped_disabled"))
+                    {
+                        StageQcStatus::Skipped
+                    } else if is_running_here {
+                        StageQcStatus::Running
+                    } else if run_stage_rec
+                        .is_some_and(|r| !r.skipped_cached && r.status == "completed")
+                    {
+                        StageQcStatus::Pass
+                    } else {
+                        StageQcStatus::Cached
+                    }
+                } else if is_running_here {
+                    StageQcStatus::Running
+                } else if any_upstream_stale {
+                    stale_due_to_override = true;
+                    StageQcStatus::Pending
+                } else if step == "correct_troposphere" && effective_tropo == "no" {
+                    StageQcStatus::Skipped
+                } else {
+                    StageQcStatus::Pending
+                }
+            }
+            "post_process" => {
+                if any_upstream_stale {
+                    stale_due_to_override = true;
+                    warnings.push(
+                        "Post-processing QC verdict is stale due to upstream parameter override"
+                            .to_owned(),
+                    );
+                    StageQcStatus::Pending
+                } else if let Some((verdict, verdict_path)) = mode_quality_pair.as_ref() {
+                    evidence_paths.push(verdict_path.to_string_lossy().into_owned());
+                    if let Some((_, md)) = ws_pair.as_ref() {
+                        let corr_path = md.join(EOSTAGE_META_DIR).join(CORRECTIONS_REPORT_FILENAME);
+                        if corr_path.is_file() {
+                            evidence_paths.push(corr_path.to_string_lossy().into_owned());
+                        }
+                    }
+                    if !verdict.verdict_id.is_empty() {
+                        metrics.insert(s("verdict_id"), json_str(&verdict.verdict_id));
+                    }
+                    metrics.insert(s("mode_quality_status"), json_str(&verdict.status));
+                    if !verdict.base_mode.is_empty() {
+                        metrics.insert(s("base_mode"), json_str(&verdict.base_mode));
+                    }
+                    if !verdict.corrected_mode.is_empty() {
+                        metrics.insert(s("corrected_mode"), json_str(&verdict.corrected_mode));
+                    }
+                    if let Some(stable) = verdict.metrics.get("stable_rms") {
+                        if let Some(v) = stable
+                            .get("no_median_mm")
+                            .and_then(|x| x.as_f64())
+                            .filter(|x| x.is_finite())
+                        {
+                            metrics.insert(s("stable_rms_no_median_mm"), json_f64(v));
+                        }
+                        if let Some(v) = stable
+                            .get("corrected_median_mm")
+                            .and_then(|x| x.as_f64())
+                            .filter(|x| x.is_finite())
+                        {
+                            metrics.insert(s("stable_rms_corrected_median_mm"), json_f64(v));
+                        }
+                    }
+                    if let Some(dem) = verdict.metrics.get("dem_correlation") {
+                        if let Some(v) = dem
+                            .get("no")
+                            .and_then(|x| x.as_f64())
+                            .filter(|x| x.is_finite())
+                        {
+                            metrics.insert(s("dem_corr_no"), json_f64(v));
+                        }
+                        if let Some(v) = dem
+                            .get("corrected")
+                            .and_then(|x| x.as_f64())
+                            .filter(|x| x.is_finite())
+                        {
+                            metrics.insert(s("dem_corr_corrected"), json_f64(v));
+                        }
+                    }
+                    if let Some(valid) = verdict.metrics.get("valid_pixels") {
+                        if let Some(v) = valid
+                            .get("retention_ratio")
+                            .and_then(|x| x.as_f64())
+                            .filter(|x| x.is_finite())
+                        {
+                            metrics.insert(s("valid_retention_ratio"), json_f64(v));
+                        }
+                    }
+
+                    let status_upper = verdict.status.trim().to_ascii_uppercase();
+                    for reason in &verdict.reasons {
+                        if !reason.message.trim().is_empty() {
+                            warnings.push(format!("[{}] {}", reason.code, reason.message));
+                        }
+                    }
+                    match status_upper.as_str() {
+                        "PASS" => StageQcStatus::Pass,
+                        "WARN" | "INCONCLUSIVE" => StageQcStatus::Warn,
+                        "RISK" | "FAIL" => {
+                            blocking_error = warnings.first().cloned().or_else(|| {
+                                Some(format!("Quality gate returned status {status_upper}"))
+                            });
+                            StageQcStatus::Block
+                        }
+                        _ => StageQcStatus::Warn,
+                    }
+                } else {
+                    StageQcStatus::Pending
+                }
+            }
+            _ => StageQcStatus::Pending,
+        };
+
+        reports.push(StageQcReport {
+            node_id: node.node_id.clone(),
+            layer: node.layer,
+            status,
+            stale_due_to_override,
+            metrics,
+            warnings,
+            blocking_error,
+            evidence_paths,
+            duration_ms,
+            fingerprint,
+        });
+    }
+
+    reports
+}
+
+fn find_linked_stack(
+    data_dir: &Path,
+    ifg_state: &IfgManifestRuntimeState,
+    linked_manifest_id: Option<&str>,
+) -> Option<IfgStackSummary> {
+    let target_id = opt_trimmed(linked_manifest_id)?;
+    let list = ifg_state.list_manifests(data_dir).ok()?;
+    list.stacks.into_iter().find(|s| s.stack_id == target_id)
+}
+
+fn build_inspection(
+    data_dir: &Path,
+    ifg_state: &IfgManifestRuntimeState,
+    manifest: InsarProjectManifest,
+) -> InsarProjectInspection {
+    let available_recipes = builtin_sop_recipes();
+    let recipe = available_recipes
+        .iter()
+        .find(|r| r.recipe_id == manifest.active_recipe_id)
+        .cloned()
+        .unwrap_or_else(|| find_recipe(manifest.active_recipe_id));
+    let mut effective_params = recipe_default_params(&recipe);
+    for (k, v) in &manifest.param_overrides {
+        effective_params.insert(k.clone(), v.clone());
+    }
+    let linked_stack =
+        find_linked_stack(data_dir, ifg_state, manifest.linked_manifest_id.as_deref());
+    let assets = scan_project_assets(&manifest, linked_stack.as_ref());
+    let qc_reports =
+        aggregate_stage_qc_reports(&manifest, &recipe, &effective_params, linked_stack.as_ref());
+
+    InsarProjectInspection {
+        manifest,
+        recipe,
+        available_recipes,
+        assets,
+        qc_reports,
+        effective_params,
+    }
+}
+
+pub fn list_projects(
+    state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+) -> Result<Vec<InsarProjectIndexEntry>, ShellError> {
+    let index = {
+        let _guard = state
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        load_index_unlocked(data_dir)?
+    };
+    let mut entries: Vec<InsarProjectIndexEntry> = index
+        .entries
+        .into_iter()
+        .map(|e| {
+            let exists_on_disk = fs::symlink_metadata(&e.root_dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+                && fs::symlink_metadata(
+                    Path::new(&e.root_dir).join(INSAR_PROJECT_MANIFEST_FILENAME),
+                )
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false);
+            InsarProjectIndexEntry {
+                project_id: e.project_id,
+                name: e.name,
+                root_dir: e.root_dir,
+                updated_at: e.updated_at,
+                exists_on_disk,
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(entries)
+}
+
+pub fn create_project(
+    state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    req: &InsarProjectCreateRequest,
+) -> Result<InsarProjectManifest, ShellError> {
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(shell_err(
+            "INSAR_PROJECT_INVALID_INPUT",
+            "Project name must be non-empty and free of control characters.",
+        ));
+    }
+    let raw_root = req.root_dir.trim();
+    if raw_root.is_empty() || raw_root.chars().any(char::is_control) {
+        return Err(shell_err(
+            "INSAR_PROJECT_INVALID_INPUT",
+            "Project root_dir must be non-empty and free of control characters.",
+        ));
+    }
+    let linked_manifest_id =
+        validate_optional_path_str("linked_manifest_id", req.linked_manifest_id.as_deref())?;
+    let linked_mintpy_workspace_dir = validate_optional_path_str(
+        "linked_mintpy_workspace_dir",
+        req.linked_mintpy_workspace_dir.as_deref(),
+    )?;
+
+    let recipe_id = req
+        .active_recipe_id
+        .unwrap_or(InsarSopRecipeId::Sop03Hyp3MintpySbas);
+    let recipe = find_recipe(recipe_id);
+    let active_l2_engine = req.active_l2_engine.unwrap_or(recipe.default_l2_engine);
+    validate_engine_allowed(&recipe, active_l2_engine)?;
+
+    let validated_root = validate_output_dir(raw_root, cfg!(test))?;
+    if let Ok(meta) = fs::symlink_metadata(&validated_root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(shell_err(
+                "INSAR_PROJECT_UNSAFE_PATH",
+                "Refusing to create project inside a symlink or non-directory path.",
+            ));
+        }
+    }
+    fs::create_dir_all(&validated_root).map_err(|e| {
+        shell_err(
+            "INSAR_PROJECT_CREATE_FAILED",
+            &format!("Failed to create project root directory: {e}"),
+        )
+    })?;
+    let canon_root = fs::canonicalize(&validated_root).map_err(|e| {
+        shell_err(
+            "INSAR_PROJECT_CREATE_FAILED",
+            &format!("Failed to canonicalize project root directory: {e}"),
+        )
+    })?;
+    // Non-destructively ensure the 4 canonical bucket directories exist.
+    for &(_, dir_name, _) in BUCKET_SPECS {
+        let bucket = canon_root.join(dir_name);
+        if let Ok(meta) = fs::symlink_metadata(&bucket) {
+            if meta.file_type().is_symlink() {
+                return Err(shell_err(
+                    "INSAR_PROJECT_UNSAFE_PATH",
+                    &format!("Refusing to use symlinked bucket directory `{dir_name}`."),
+                ));
+            }
+        }
+        fs::create_dir_all(&bucket).map_err(|e| {
+            shell_err(
+                "INSAR_PROJECT_CREATE_FAILED",
+                &format!("Failed to create bucket directory `{dir_name}`: {e}"),
+            )
+        })?;
+    }
+
+    let root_str = canon_root.to_string_lossy().into_owned();
+    let now = now_rfc3339();
+    let manifest = InsarProjectManifest {
+        schema_version: INSAR_PROJECT_SCHEMA_VERSION,
+        project_id: make_project_id(&root_str),
+        name: name.to_owned(),
+        root_dir: root_str,
+        created_at: now.clone(),
+        updated_at: now,
+        active_recipe_id: recipe_id,
+        active_l2_engine,
+        linked_manifest_id,
+        linked_mintpy_workspace_dir,
+        aoi_summary: req.aoi_summary.clone(),
+        param_overrides: BTreeMap::new(),
+        runs: Vec::new(),
+    };
+
+    let _guard = state
+        .io_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    save_manifest_to_root(&canon_root, &manifest)?;
+    let mut index = load_index_unlocked(data_dir)?;
+    upsert_index_entry(&mut index, &manifest);
+    save_index_unlocked(data_dir, &index)?;
+    Ok(manifest)
+}
+
+pub fn open_project(
+    state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    req: &InsarProjectOpenRequest,
+) -> Result<InsarProjectManifest, ShellError> {
+    let _guard = state
+        .io_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root =
+        resolve_target_root_unlocked(data_dir, req.project_id.as_deref(), req.root_dir.as_deref())?;
+    let manifest = load_manifest_from_root(&root)?;
+    let mut index = load_index_unlocked(data_dir)?;
+    upsert_index_entry(&mut index, &manifest);
+    save_index_unlocked(data_dir, &index)?;
+    Ok(manifest)
+}
+
+pub fn inspect_project(
+    state: &InsarProjectRuntimeState,
+    ifg_state: &IfgManifestRuntimeState,
+    data_dir: &Path,
+    req: &InsarProjectInspectRequest,
+) -> Result<InsarProjectInspection, ShellError> {
+    let manifest = {
+        let _guard = state
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = resolve_target_root_unlocked(
+            data_dir,
+            req.project_id.as_deref(),
+            req.root_dir.as_deref(),
+        )?;
+        load_manifest_from_root(&root)?
+    };
+    Ok(build_inspection(data_dir, ifg_state, manifest))
+}
+
+pub fn update_project_recipe(
+    state: &InsarProjectRuntimeState,
+    ifg_state: &IfgManifestRuntimeState,
+    data_dir: &Path,
+    req: &InsarProjectUpdateRecipeRequest,
+) -> Result<InsarProjectInspection, ShellError> {
+    let manifest = {
+        let _guard = state
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = resolve_target_root_unlocked(
+            data_dir,
+            req.project_id.as_deref(),
+            req.root_dir.as_deref(),
+        )?;
+        let mut manifest = load_manifest_from_root(&root)?;
+
+        let next_recipe_id = req.active_recipe_id.unwrap_or(manifest.active_recipe_id);
+        let recipe = find_recipe(next_recipe_id);
+
+        let next_engine = if let Some(explicit_engine) = req.active_l2_engine {
+            validate_engine_allowed(&recipe, explicit_engine)?;
+            explicit_engine
+        } else if recipe
+            .allowed_l2_engines
+            .iter()
+            .any(|o| o.engine == manifest.active_l2_engine)
+        {
+            manifest.active_l2_engine
+        } else {
+            recipe.default_l2_engine
+        };
+
+        let raw_overrides = req
+            .param_overrides
+            .as_ref()
+            .unwrap_or(&manifest.param_overrides);
+        let normalized_overrides = normalize_param_overrides(&recipe, raw_overrides)?;
+
+        if let Some(ref maybe_mid) = req.linked_manifest_id {
+            manifest.linked_manifest_id =
+                validate_optional_path_str("linked_manifest_id", maybe_mid.as_deref())?;
+        }
+        if let Some(ref maybe_ws) = req.linked_mintpy_workspace_dir {
+            manifest.linked_mintpy_workspace_dir =
+                validate_optional_path_str("linked_mintpy_workspace_dir", maybe_ws.as_deref())?;
+        }
+        if let Some(ref maybe_aoi) = req.aoi_summary {
+            manifest.aoi_summary = maybe_aoi.clone();
+        }
+
+        manifest.active_recipe_id = next_recipe_id;
+        manifest.active_l2_engine = next_engine;
+        manifest.param_overrides = normalized_overrides;
+        manifest.updated_at = now_rfc3339();
+
+        save_manifest_to_root(&root, &manifest)?;
+        let mut index = load_index_unlocked(data_dir)?;
+        upsert_index_entry(&mut index, &manifest);
+        save_index_unlocked(data_dir, &index)?;
+        manifest
+    };
+    Ok(build_inspection(data_dir, ifg_state, manifest))
+}
+
+pub fn record_project_run(
+    state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    req: &InsarProjectRecordRunRequest,
+) -> Result<InsarProjectManifest, ShellError> {
+    if req.run.run_id.trim().is_empty() || req.run.run_id.chars().any(char::is_control) {
+        return Err(shell_err(
+            "INSAR_PROJECT_INVALID_INPUT",
+            "Run entry run_id must be non-empty and free of control characters.",
+        ));
+    }
+    let _guard = state
+        .io_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root =
+        resolve_target_root_unlocked(data_dir, req.project_id.as_deref(), req.root_dir.as_deref())?;
+    let mut manifest = load_manifest_from_root(&root)?;
+    manifest.runs.retain(|r| r.run_id != req.run.run_id);
+    manifest.runs.push(req.run.clone());
+    manifest.updated_at = now_rfc3339();
+    save_manifest_to_root(&root, &manifest)?;
+    let mut index = load_index_unlocked(data_dir)?;
+    upsert_index_entry(&mut index, &manifest);
+    save_index_unlocked(data_dir, &index)?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ifg_manifest::IfgManifestListResponse;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "eostage_insar_project_test_{}_{}_{}",
+                std::process::id(),
+                nanos,
+                seq
+            ));
+            fs::create_dir_all(&dir).expect("create test tempdir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_temp_pair() -> (TestTempDir, PathBuf, PathBuf) {
+        let tmp = TestTempDir::new();
+        let app_data = tmp.path().join("app_data");
+        let proj_root = tmp.path().join("my_project");
+        fs::create_dir_all(&app_data).expect("create app_data");
+        (tmp, app_data, proj_root)
+    }
+
+    #[test]
+    fn builtin_recipes_expose_four_sops_with_honest_l2_support_and_mintpy_defaults() {
+        let recipes = builtin_sop_recipes();
+        assert_eq!(recipes.len(), 4);
+
+        let sop1 = recipes
+            .iter()
+            .find(|r| r.recipe_id == InsarSopRecipeId::Sop01LocalDinsar)
+            .unwrap();
+        assert_eq!(sop1.default_l2_engine, InsarL2EngineKind::RustLocal);
+        assert_eq!(
+            sop1.engine_support_state,
+            InsarEngineSupportState::PlannedL2
+        );
+        assert_eq!(sop1.nodes.len(), 5);
+
+        let sop2 = recipes
+            .iter()
+            .find(|r| r.recipe_id == InsarSopRecipeId::Sop02LocalIpgs)
+            .unwrap();
+        assert_eq!(sop2.default_l2_engine, InsarL2EngineKind::RustLocal);
+        assert_eq!(
+            sop2.engine_support_state,
+            InsarEngineSupportState::PlannedL2
+        );
+        assert_eq!(sop2.nodes.len(), 6);
+
+        let sop3 = recipes
+            .iter()
+            .find(|r| r.recipe_id == InsarSopRecipeId::Sop03Hyp3MintpySbas)
+            .unwrap();
+        assert_eq!(sop3.default_l2_engine, InsarL2EngineKind::Hyp3Cloud);
+        assert_eq!(
+            sop3.engine_support_state,
+            InsarEngineSupportState::Executable
+        );
+        assert_eq!(sop3.nodes.len(), 10);
+        let defs = recipe_default_params(sop3);
+        assert_eq!(defs.get("network_coherence_based"), Some(&json_bool(true)));
+        assert_eq!(defs.get("network_min_coherence"), Some(&json_f64(0.45)));
+        assert_eq!(
+            defs.get("network_keep_min_span_tree"),
+            Some(&json_bool(true))
+        );
+        assert_eq!(defs.get("unwrap_error_method"), Some(&json_str("no")));
+        assert_eq!(defs.get("tropo_method"), Some(&json_str("no")));
+        assert_eq!(defs.get("inversion_weight_func"), Some(&json_str("var")));
+        assert_eq!(defs.get("reference_lalo"), Some(&json_str("")));
+
+        let sop4 = recipes
+            .iter()
+            .find(|r| r.recipe_id == InsarSopRecipeId::Sop04ExternalTimeseries)
+            .unwrap();
+        assert_eq!(sop4.default_l2_engine, InsarL2EngineKind::ExternalIngest);
+        assert_eq!(
+            sop4.engine_support_state,
+            InsarEngineSupportState::Executable
+        );
+        assert_eq!(sop4.nodes.len(), 9);
+    }
+
+    #[test]
+    fn create_list_open_project_scaffolds_buckets_and_preserves_existing_user_files() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+
+        let existing_input = proj_root.join("01_Inputs").join("user_scene.txt");
+        fs::create_dir_all(existing_input.parent().unwrap()).unwrap();
+        fs::write(&existing_input, b"keep-me").unwrap();
+
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Test Fault".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop03Hyp3MintpySbas),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .expect("create project");
+
+        assert_eq!(created.schema_version, 1);
+        assert_eq!(fs::read(&existing_input).unwrap(), b"keep-me");
+        for &(_, dir_name, _) in BUCKET_SPECS {
+            assert!(proj_root.join(dir_name).is_dir());
+        }
+        assert!(proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME).is_file());
+
+        let listed = list_projects(&state, &app_data).expect("list projects");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].exists_on_disk);
+        assert_eq!(listed[0].project_id, created.project_id);
+
+        let reopened = open_project(
+            &state,
+            &app_data,
+            &InsarProjectOpenRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .expect("reopen by id");
+        assert_eq!(reopened, created);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_and_inspect_reject_symlinks_and_skip_appledouble_sidecars() {
+        use std::os::unix::fs::symlink;
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let outside = _tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.tif"), b"x").unwrap();
+
+        let link_root = _tmp.path().join("link_proj");
+        symlink(&outside, &link_root).unwrap();
+
+        let state = InsarProjectRuntimeState::new();
+        let err = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Symlink".to_owned(),
+                root_dir: link_root.to_string_lossy().into_owned(),
+                active_recipe_id: None,
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        );
+        assert!(err.is_err());
+        assert!(!outside.join(INSAR_PROJECT_MANIFEST_FILENAME).exists());
+
+        // Real project skips AppleDouble sidecars and nested symlinks.
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Clean".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: None,
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        fs::write(proj_root.join("01_Inputs").join("._sidecar.tif"), b"junk").unwrap();
+        symlink(&outside, proj_root.join("01_Inputs").join("linked_dir")).unwrap();
+        fs::write(proj_root.join("01_Inputs").join("real_input.txt"), b"ok").unwrap();
+
+        let ifg = IfgManifestRuntimeState::new();
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let b0 = insp
+            .assets
+            .buckets
+            .iter()
+            .find(|b| b.bucket_key == "01_inputs")
+            .unwrap();
+        assert_eq!(b0.items.len(), 1);
+        assert_eq!(b0.items[0].label, "real_input.txt");
+
+        let b1 = insp
+            .assets
+            .buckets
+            .iter()
+            .find(|b| b.bucket_key == "02_rslc_pool")
+            .unwrap();
+        assert!(b1.items.is_empty());
+        assert_eq!(b1.empty_reason.as_deref(), Some("no_local_rslc"));
+    }
+
+    #[test]
+    fn update_recipe_strips_defaults_rejects_locked_params_and_propagates_stale_qc() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let ws = _tmp.path().join("ws");
+        let mintpy_dir = ws.join("mintpy");
+        let stages_dir = mintpy_dir.join(EOSTAGE_META_DIR).join(STAGES_SUBDIR);
+        fs::create_dir_all(&stages_dir).unwrap();
+
+        // Seed real v2 stage markers using default parameters.
+        let defaults_cfg = InsarPipelineConfigParams::default();
+        let load_fp = "aaaa1111bbbb2222".to_owned();
+        let mut prev_fp = load_fp.clone();
+        fs::write(
+            stages_dir.join("load_data.done.json"),
+            serde_json::json!({
+                "schema_version": 2,
+                "step": "load_data",
+                "fingerprint": load_fp,
+                "prev_fingerprint": "root",
+                "duration_ms": 100,
+                "completed_at": "2026-12-23T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for step in &MINTPY_STAGE_ORDER[1..] {
+            let fp = compute_stage_fingerprint_with_context(
+                step,
+                &prev_fp,
+                &[],
+                &[],
+                &defaults_cfg,
+                None,
+                None,
+            );
+            fs::write(
+                stages_dir.join(format!("{step}.done.json")),
+                serde_json::json!({
+                    "schema_version": 2,
+                    "step": step,
+                    "fingerprint": fp,
+                    "prev_fingerprint": prev_fp,
+                    "duration_ms": 50,
+                    "completed_at": "2026-12-23T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            prev_fp = fp;
+        }
+        fs::write(
+            mintpy_dir.join(EOSTAGE_META_DIR).join(MODE_QUALITY_FILENAME),
+            serde_json::json!({
+                "contract_version": 2,
+                "status": "RISK",
+                "verdict_id": "vq_123",
+                "base_mode": "no",
+                "corrected_mode": "deramp",
+                "reasons": [{"code": "STABLE_RMS_MEDIAN_WORSE", "severity": "RISK", "message": "Residual rose"}],
+                "metrics": {"stable_rms": {"no_median_mm": 2.0, "corrected_median_mm": 3.5}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "QC Test".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop03Hyp3MintpySbas),
+                active_l2_engine: Some(InsarL2EngineKind::Hyp3Cloud),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(ws.to_string_lossy().into_owned()),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        // Locked param must be rejected cleanly.
+        let locked_err = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                param_overrides: Some(BTreeMap::from([(s("input_format"), json_str("isce"))])),
+                ..Default::default()
+            },
+        );
+        assert!(locked_err.is_err());
+
+        // Setting values equal to defaults stores zero overrides, and QC matches!
+        let baseline = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                param_overrides: Some(BTreeMap::from([
+                    (s("network_min_coherence"), json_f64(0.45)),
+                    (s("tropo_method"), json_str("no")),
+                ])),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(baseline.manifest.param_overrides.is_empty());
+        let qc_map: BTreeMap<_, _> = baseline
+            .qc_reports
+            .iter()
+            .map(|r| (r.node_id.as_str(), r))
+            .collect();
+        assert_eq!(qc_map["load_data"].status, StageQcStatus::Cached);
+        assert_eq!(qc_map["modify_network"].status, StageQcStatus::Cached);
+        assert!(!qc_map["modify_network"].stale_due_to_override);
+        assert_eq!(qc_map["correct_troposphere"].status, StageQcStatus::Skipped);
+        assert_eq!(qc_map["post_process"].status, StageQcStatus::Block);
+
+        // Overriding network_min_coherence invalidates modify_network and downstream, NOT load_data.
+        let overridden = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id),
+                param_overrides: Some(BTreeMap::from([(
+                    s("network_min_coherence"),
+                    json_f64(0.6),
+                )])),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(overridden.manifest.param_overrides.len(), 1);
+        let qc2: BTreeMap<_, _> = overridden
+            .qc_reports
+            .iter()
+            .map(|r| (r.node_id.as_str(), r))
+            .collect();
+        assert_eq!(qc2["load_data"].status, StageQcStatus::Cached);
+        assert!(!qc2["load_data"].stale_due_to_override);
+        for step in [
+            "modify_network",
+            "reference_point",
+            "correct_unwrap_error",
+            "invert_network",
+            "correct_troposphere",
+            "post_process",
+        ] {
+            assert!(qc2[step].stale_due_to_override, "{step} should be stale");
+            assert_eq!(
+                qc2[step].status,
+                StageQcStatus::Pending,
+                "{step} should be pending"
+            );
+        }
+    }
+
+    #[test]
+    fn record_run_preserves_none_metrics_and_planned_engine_reports_planned_qc() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Local Planned".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        assert!(insp
+            .qc_reports
+            .iter()
+            .all(|r| r.status == StageQcStatus::Planned));
+
+        let updated = record_project_run(
+            &state,
+            &app_data,
+            &InsarProjectRecordRunRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                run: InsarProjectRunEntry {
+                    run_id: "run_001".to_owned(),
+                    recipe_id: InsarSopRecipeId::Sop03Hyp3MintpySbas,
+                    l2_engine: InsarL2EngineKind::Hyp3Cloud,
+                    created_at: "2026-12-23T01:00:00Z".to_owned(),
+                    finished_at: None,
+                    final_state: "completed".to_owned(),
+                    workspace_dir: None,
+                    mintpy_dir: None,
+                    snapshot_dir: None,
+                    param_overrides_snapshot: BTreeMap::new(),
+                    metrics: InsarRunMetricsSnapshot::default(),
+                    mode_quality_status: None,
+                    mode_quality_verdict_id: None,
+                    preview_png_path: None,
+                    map_overlay_png_path: None,
+                    map_overlay_bounds_latlon: None,
+                    timeseries_base_sha256: None,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.runs.len(), 1);
+        assert_eq!(updated.runs[0].metrics.min_mm_yr, None);
+        assert_eq!(updated.runs[0].metrics.pair_count, None);
+
+        // Sanity: list_manifests returns empty when no manifest file exists.
+        let manifests: IfgManifestListResponse = ifg.list_manifests(&app_data).unwrap();
+        assert!(manifests.stacks.is_empty());
+    }
+}

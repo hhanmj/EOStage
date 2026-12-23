@@ -161,3 +161,25 @@ test("quality card preserves PASS and FAIL semantics and hides when not evaluate
     empty.unmount();
   }
 });
+
+test("flat quality card renders single-row spatial and stable RMS without border box and folds notice into reasons", () => {
+  const view = render(
+    React.createElement(InsarModeQualityCard, {
+      verdict: RISK_VERDICT,
+      variant: "flat",
+      spatialRms: { before: 41.16, after: 30.93 },
+    }),
+  );
+  try {
+    const card = view.getByTestId("insar-mode-quality-card");
+    assert.equal(card.className.includes("border-sp-line"), false);
+    assert.ok(view.getByTestId("insar-step04-spatial-rms").textContent?.includes("41.16 → 30.93 mm"));
+    assert.ok(view.getByTestId("insar-step04-stable-rms").textContent?.includes("2.80 → 3.29 mm"));
+    // Notice is folded into the expanded reasons panel when collapsed.
+    assert.equal(card.textContent?.includes("处理成功不代表改正质量更优"), false);
+    fireEvent.click(view.getByTestId("insar-mode-quality-reasons-toggle"));
+    assert.ok(view.getByTestId("insar-mode-quality-reasons").textContent?.includes("处理成功不代表改正质量更优"));
+  } finally {
+    view.unmount();
+  }
+});

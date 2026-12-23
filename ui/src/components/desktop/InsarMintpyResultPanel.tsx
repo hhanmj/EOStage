@@ -5,16 +5,19 @@ import {
   Check,
   CloudRain,
   Copy,
-  Crosshair,
   Download,
-  MapPin,
+  Loader2,
   Pin,
-  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Table2,
   X,
 } from "lucide-react";
+import {
+  MapOverlayPushIcon,
+  PhaseCorrectIcon,
+  VelocitySeriesIcon,
+} from "@/components/icons/InsarIcons";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { formatBytes } from "@/shell/api/rowProjection";
@@ -527,7 +530,7 @@ export function InsarMintpyResultPanel({
       {/* Header Bar with CRS / Grid / Epochs Telemetry */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-line pb-2">
         <div className="flex items-center gap-2 min-w-0">
-          <Crosshair className="h-4 w-4 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+          <VelocitySeriesIcon className="h-4 w-4 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
           <h3 className="text-[14px] font-bold text-sp-text truncate">
             {t("panels.hyp3.inversionResultTitle")}
           </h3>
@@ -560,7 +563,7 @@ export function InsarMintpyResultPanel({
               onClick={onPushToMap}
               className="eo-settings-btn-primary h-7 px-3 whitespace-nowrap"
             >
-              <MapPin className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <MapOverlayPushIcon className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{t("panels.hyp3.pushToMapBtn")}</span>
             </button>
           )}
@@ -947,7 +950,7 @@ export function InsarMintpyResultPanel({
 
           {queryingPixel && (
             <div className="flex items-center gap-2 text-xs text-sp-text-secondary">
-              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
               <span>{t("panels.hyp3.inversionQueryingPixel")}</span>
             </div>
           )}
@@ -1486,10 +1489,11 @@ export function InsarMintpyResultPanel({
               onClick={onApplyCorrections}
               className="eo-settings-btn-primary text-[13px] disabled:opacity-45"
             >
-              <RefreshCw
-                className={cn("h-4 w-4", applyingCorrections && "animate-spin")}
-                strokeWidth={1.75}
-              />
+              {applyingCorrections ? (
+                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.75} />
+              ) : (
+                <PhaseCorrectIcon className="h-4 w-4" strokeWidth={1.75} />
+              )}
               <span>
                 {applyingCorrections
                   ? t("panels.hyp3.inversionApplyingCorrectionsBtn")
@@ -1584,7 +1588,7 @@ export function InsarMintpyResultPanel({
                     title={t("panels.hyp3.inversionPreviewExportOnMapBtn")}
                     className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap"
                   >
-                    <MapPin className="h-3 w-3 text-sp-accent" strokeWidth={1.75} />
+                    <MapOverlayPushIcon className="h-3 w-3 text-sp-accent" strokeWidth={1.75} />
                     <span>{t("panels.hyp3.inversionPreviewExportOnMapBtn")}</span>
                   </button>
                 )}

@@ -10,7 +10,6 @@ import {
   Search,
   Terminal,
   Map as MapIcon,
-  Radar,
   Compass,
   SlidersHorizontal,
   Download,
@@ -25,6 +24,7 @@ import {
   X,
   Plus,
 } from "lucide-react";
+import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -142,7 +142,7 @@ function renderCommandIcon(kind: PaletteCommandItem["icon"]) {
     case "workbench":
       return <MapIcon className={cls} strokeWidth={1.75} />;
     case "insar":
-      return <Radar className={cls} strokeWidth={1.75} />;
+      return <InsarFringesIcon className={cls} strokeWidth={1.75} />;
     case "dem":
       return <Compass className={cls} strokeWidth={1.75} />;
     case "gee":

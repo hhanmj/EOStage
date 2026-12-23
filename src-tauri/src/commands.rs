@@ -7658,6 +7658,126 @@ pub async fn ifg_manifest_open_dir(
 }
 
 #[tauri::command]
+pub async fn insar_project_list(
+    window: tauri::WebviewWindow,
+) -> Result<Vec<crate::insar_project::InsarProjectIndexEntry>, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        crate::insar_project::list_projects(
+            &app.state::<crate::insar_project::InsarProjectRuntimeState>(),
+            &data_dir,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn insar_project_create(
+    window: tauri::WebviewWindow,
+    request: crate::insar_project::InsarProjectCreateRequest,
+) -> Result<crate::insar_project::InsarProjectManifest, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        crate::insar_project::create_project(
+            &app.state::<crate::insar_project::InsarProjectRuntimeState>(),
+            &data_dir,
+            &request,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn insar_project_open(
+    window: tauri::WebviewWindow,
+    request: crate::insar_project::InsarProjectOpenRequest,
+) -> Result<crate::insar_project::InsarProjectManifest, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        crate::insar_project::open_project(
+            &app.state::<crate::insar_project::InsarProjectRuntimeState>(),
+            &data_dir,
+            &request,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn insar_project_inspect(
+    window: tauri::WebviewWindow,
+    request: crate::insar_project::InsarProjectInspectRequest,
+) -> Result<crate::insar_project::InsarProjectInspection, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        crate::insar_project::inspect_project(
+            &app.state::<crate::insar_project::InsarProjectRuntimeState>(),
+            &app.state::<crate::ifg_manifest::IfgManifestRuntimeState>(),
+            &data_dir,
+            &request,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn insar_project_update_recipe(
+    window: tauri::WebviewWindow,
+    request: crate::insar_project::InsarProjectUpdateRecipeRequest,
+) -> Result<crate::insar_project::InsarProjectInspection, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        crate::insar_project::update_project_recipe(
+            &app.state::<crate::insar_project::InsarProjectRuntimeState>(),
+            &app.state::<crate::ifg_manifest::IfgManifestRuntimeState>(),
+            &data_dir,
+            &request,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn insar_project_record_run(
+    window: tauri::WebviewWindow,
+    request: crate::insar_project::InsarProjectRecordRunRequest,
+) -> Result<crate::insar_project::InsarProjectManifest, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        crate::insar_project::record_project_run(
+            &app.state::<crate::insar_project::InsarProjectRuntimeState>(),
+            &data_dir,
+            &request,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_experiment_project_export(
     window: tauri::WebviewWindow,
     export_dir: Option<String>,
@@ -12598,6 +12718,80 @@ pub fn dispatch_macos_cdp_command(
             let arg_req: crate::ifg_manifest::IfgOpenDirRequest =
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(ifg_manifest_open_dir(window.clone(), arg_req)) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_project_list" => {
+            match tauri::async_runtime::block_on(insar_project_list(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_project_create" => {
+            let arg_req: crate::insar_project::InsarProjectCreateRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(insar_project_create(window.clone(), arg_req)) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_project_open" => {
+            let arg_req: crate::insar_project::InsarProjectOpenRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(insar_project_open(window.clone(), arg_req)) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_project_inspect" => {
+            let arg_req: crate::insar_project::InsarProjectInspectRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(insar_project_inspect(window.clone(), arg_req)) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_project_update_recipe" => {
+            let arg_req: crate::insar_project::InsarProjectUpdateRecipeRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(insar_project_update_recipe(
+                window.clone(),
+                arg_req,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_project_record_run" => {
+            let arg_req: crate::insar_project::InsarProjectRecordRunRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(insar_project_record_run(window.clone(), arg_req))
+            {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

@@ -491,19 +491,148 @@ def read_unwrap_method_from_cfg(cfg_path: Path) -> str | None:
 
 
 def read_tropo_method_from_cfg(cfg_path: Path) -> str:
+    return (read_cfg_option(cfg_path, "mintpy.troposphericDelay.method") or "no").lower()
+
+
+def read_cfg_option(cfg_path: Path, option_key: str) -> str | None:
     if not cfg_path.is_file():
-        return "no"
+        return None
     try:
         for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw_line.split("#", 1)[0].strip()
             if not line or "=" not in line:
                 continue
             key, val = line.split("=", 1)
-            if key.strip() == "mintpy.troposphericDelay.method":
-                return val.strip().lower()
+            if key.strip() == option_key:
+                cleaned = val.strip()
+                return cleaned if cleaned and cleaned.lower() != "auto" else None
     except Exception:
-        return "no"
-    return "no"
+        return None
+    return None
+
+
+_PYAPS_PLACEHOLDER_VALUES = {
+    "your-personal-access-token",
+    "your-uid:your-api-key",
+    "the-email-address-used-as-login@ecmwf-website.org",
+    "the-user-name-used-as-login@earthdata.nasa.gov",
+    "the-password-used-as-login@earthdata.nasa.gov",
+    "the-email-adress-used-as-login@ucar-website.org",
+}
+
+
+def _find_existing_grib_files(mintpy_dir: Path, cfg_path: Path, weather_model: str) -> list[Path]:
+    candidates: list[Path] = []
+    cfg_dir = read_cfg_option(cfg_path, "mintpy.troposphericDelay.weatherDir")
+    if cfg_dir:
+        candidates.append(Path(os.path.expanduser(cfg_dir)))
+    env_dir = os.environ.get("WEATHER_DIR")
+    if env_dir:
+        candidates.append(Path(os.path.expanduser(env_dir)))
+    candidates.append(mintpy_dir / "weather")
+    candidates.append(mintpy_dir / "WEATHER")
+    candidates.append(mintpy_dir.parent / "weather")
+    candidates.append(mintpy_dir.parent / "WEATHER")
+    candidates.append(mintpy_dir / "inputs")
+    model_upper = weather_model.upper()
+    found: list[Path] = []
+    for base in candidates:
+        if not base.is_dir():
+            continue
+        for sub in (base, base / model_upper):
+            if not sub.is_dir():
+                continue
+            for entry in sub.iterdir():
+                if not entry.is_file() or entry.name.startswith("._"):
+                    continue
+                lower = entry.name.lower()
+                if lower.endswith((".grb", ".grib", ".grib2", ".nc")) and entry.stat().st_size > 0:
+                    found.append(entry)
+    return found
+
+
+def _has_valid_cds_rc(rc_path: Path) -> bool:
+    if not rc_path.is_file():
+        return False
+    try:
+        content = rc_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    key_val = ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        k, v = stripped.split(":", 1)
+        if k.strip().lower() == "key":
+            # Strip inline comments and surrounding quotes so placeholder keys
+            # (`"your-personal-access-token"`, `key: token # TODO`, `""`) are
+            # rejected while real UUID / uid:uuid keys pass.
+            key_val = v.split("#", 1)[0].strip().strip("\"'").strip()
+            break
+    return bool(key_val) and key_val.lower() not in _PYAPS_PLACEHOLDER_VALUES
+
+
+def _check_pyaps_prerequisites(
+    mintpy_dir: Path,
+    cfg_path: Path,
+    *,
+    home_dir: Path | None = None,
+    model_cfg_path: Path | None = None,
+) -> None:
+    """Guard against upstream MintPy/PyAPS3 silent credential miss & ZeroDivisionError.
+
+    MintPy's tropo_pyaps3 only checks the legacy CDS v1 placeholder
+    (`your-uid:your-api-key`), missing pyaps3's v2 placeholder
+    (`your-personal-access-token`). When downloads fail 3 times, MintPy swallows
+    the error and calls `ptime.progressBar(maxValue=0)`, which divides by
+    `float(self.span)` before checking `self.span == 0`.
+    """
+    weather_model = (read_cfg_option(cfg_path, "mintpy.troposphericDelay.weatherModel") or "ERA5").upper()
+    if weather_model == "NARR":
+        return
+    if _find_existing_grib_files(mintpy_dir, cfg_path, weather_model):
+        return
+
+    resolved_home = home_dir if home_dir is not None else Path(os.path.expanduser("~"))
+    if weather_model == "ERA5":
+        # Non-placeholder credentials supplied via environment variables.
+        for env_key in ("CDSAPI_KEY", "ECMWF_DATASTORES_KEY"):
+            env_val = os.environ.get(env_key, "").strip()
+            if env_val and env_val.lower() not in _PYAPS_PLACEHOLDER_VALUES:
+                return
+        # Valid rc files pointed to by CDSAPI_RC / ECMWF_DATASTORES_RC_FILE.
+        for rc_env in ("CDSAPI_RC", "ECMWF_DATASTORES_RC_FILE"):
+            rc_val = os.environ.get(rc_env, "").strip()
+            if rc_val and _has_valid_cds_rc(Path(os.path.expanduser(rc_val))):
+                return
+        if _has_valid_cds_rc(resolved_home / ".cdsapirc"):
+            return
+        cfg_file = model_cfg_path
+        if cfg_file is None:
+            try:
+                import pyaps3
+
+                cfg_file = Path(pyaps3.__file__).resolve().parent / "model.cfg"
+            except Exception:
+                cfg_file = None
+        if cfg_file is not None and cfg_file.is_file():
+            import configparser
+
+            parser = configparser.ConfigParser()
+            parser.read(cfg_file, encoding="utf-8")
+            key_val = parser.get("CDS", "key", fallback="").strip()
+            if key_val and key_val.lower() not in _PYAPS_PLACEHOLDER_VALUES:
+                return
+        raise WorkerError(
+            "MINTPY_TROPO_STAGE_FAILED",
+            "ERA5 (pyaps) 对流层改正需要有效的 CDS API 凭据（~/.cdsapirc 或 pyaps3 model.cfg）；当前未检测到可用凭据，请先配置凭据或改用 height_correlation / no。",
+            {
+                "troposphere": "pyaps",
+                "weather_model": weather_model,
+                "reason": "cds_credentials_missing",
+            },
+        )
 
 
 def verify_unwrap_correction_output(ifgram_stack_path: Path, method: str | None) -> str | None:
@@ -526,7 +655,173 @@ def verify_unwrap_correction_output(ifgram_stack_path: Path, method: str | None)
     return expected_ds
 
 
+def read_cfg_value(cfg_path: Path, target_key: str) -> str | None:
+    if not cfg_path.is_file():
+        return None
+    try:
+        for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip() == target_key:
+                return val.strip()
+    except Exception:
+        return None
+    return None
+
+
+def parse_reference_lalo(raw: str | None) -> tuple[float, float] | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.lower() in ("auto", "no", "none"):
+        return None
+    parts = [p for p in re.split(r"[\s,]+", text) if p]
+    if len(parts) != 2:
+        raise WorkerError(
+            "INVALID_REF_LALO",
+            f"手动参考点格式无效 `{text}`，请使用 `lat,lon`（例如 `19.43,-99.13`）或填写 `auto`。",
+        )
+    try:
+        lat = float(parts[0])
+        lon = float(parts[1])
+    except ValueError as exc:
+        raise WorkerError(
+            "INVALID_REF_LALO",
+            f"手动参考点坐标不是有效数字 `{text}`，请使用 `lat,lon` 或 `auto`。",
+        ) from exc
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        raise WorkerError(
+            "INVALID_REF_LALO",
+            f"手动参考点坐标必须是有限数值 `{text}`。",
+        )
+    if abs(lat) > 90.0 or abs(lon) > 180.0:
+        raise WorkerError(
+            "INVALID_REF_LALO",
+            f"手动参考点 WGS84 经纬度越界 `{text}`（纬度需在 [-90, 90]，经度需在 [-180, 180]）。",
+        )
+    return lat, lon
+
+
+def is_projected_crs_attrs(attrs: dict[str, Any]) -> bool:
+    epsg = attrs.get("EPSG")
+    if epsg is not None:
+        try:
+            code = int(str(epsg).strip())
+            return code != 4326
+        except (TypeError, ValueError):
+            pass
+    utm_zone = attrs.get("UTM_ZONE")
+    if utm_zone is not None and str(utm_zone).strip():
+        return True
+    return False
+
+
+def read_stack_grid_attrs(mintpy_dir: Path) -> tuple[dict[str, Any], int | None, int | None] | None:
+    import h5py
+
+    candidates = [
+        mintpy_dir / "inputs" / "ifgramStack.h5",
+        locate_geometry_file(mintpy_dir),
+    ]
+    for path in candidates:
+        if path is None or not path.is_file():
+            continue
+        with h5py.File(path, "r") as f_h5:
+            attrs = read_h5_attrs(f_h5)
+            if not all(k in attrs for k in ("X_FIRST", "Y_FIRST", "X_STEP", "Y_STEP")):
+                continue
+            length: int | None = None
+            width: int | None = None
+            try:
+                if "LENGTH" in attrs and "WIDTH" in attrs:
+                    length = int(float(attrs["LENGTH"]))
+                    width = int(float(attrs["WIDTH"]))
+                elif "unwrapPhase" in f_h5 and len(f_h5["unwrapPhase"].shape) == 3:
+                    _, length, width = (int(v) for v in f_h5["unwrapPhase"].shape)
+            except (TypeError, ValueError):
+                length = None
+                width = None
+            return attrs, length, width
+    return None
+
+
+def maybe_prepare_reference_point_cfg(mintpy_dir: Path, cfg_path: Path) -> tuple[Path, Path | None]:
+    """Convert manual WGS84 reference_lalo into projected pixel yx before MintPy reference_point.
+
+    Keeps the user's original smallbaselineApp.cfg intact (with WGS84 reference_lalo for
+    portability and cache fingerprinting) while feeding an ephemeral runtime config with
+    `mintpy.reference.yx` when the stack uses a projected CRS such as UTM.
+    """
+    raw_yx = read_cfg_value(cfg_path, "mintpy.reference.yx")
+    if raw_yx and raw_yx.strip().lower() not in ("auto", "no", "none"):
+        return cfg_path, None
+
+    raw_lalo = read_cfg_value(cfg_path, "mintpy.reference.lalo")
+    parsed = parse_reference_lalo(raw_lalo)
+    if parsed is None:
+        return cfg_path, None
+    lat, lon = parsed
+
+    grid_info = read_stack_grid_attrs(mintpy_dir)
+    if grid_info is None:
+        return cfg_path, None
+    attrs, length, width = grid_info
+    if not is_projected_crs_attrs(attrs):
+        return cfg_path, None
+
+    row, col, x_map, y_map = lalo_to_row_col(lat, lon, attrs)
+    if length is not None and width is not None:
+        if row < 0 or row >= length or col < 0 or col >= width:
+            raise WorkerError(
+                "REF_POINT_OUT_OF_BOUNDS",
+                (
+                    f"手动参考点 ({lat:.4f}, {lon:.4f}) 换算为投影像元 "
+                    f"(row={row}, col={col}) 超出干涉栈范围 ({length}x{width})。"
+                ),
+                {"lat": lat, "lon": lon, "row": row, "col": col, "length": length, "width": width},
+            )
+
+    epsg_label = str(attrs.get("EPSG") or attrs.get("UTM_ZONE") or "projected")
+    raw_lines = cfg_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    out_lines: list[str] = []
+    replaced_lalo = False
+    replaced_yx = False
+    for line in raw_lines:
+        stripped = line.split("#", 1)[0].strip()
+        if "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key == "mintpy.reference.lalo":
+                out_lines.append("mintpy.reference.lalo         = no")
+                replaced_lalo = True
+                continue
+            if key == "mintpy.reference.yx":
+                out_lines.append(f"mintpy.reference.yx           = {row},{col}")
+                replaced_yx = True
+                continue
+        out_lines.append(line)
+    if not replaced_lalo:
+        out_lines.append("mintpy.reference.lalo         = no")
+    if not replaced_yx:
+        out_lines.append(f"mintpy.reference.yx           = {row},{col}")
+
+    tmp_cfg = mintpy_dir / ".eostage" / f"reference_point_resolved.{os.getpid()}.cfg"
+    tmp_cfg.parent.mkdir(parents=True, exist_ok=True)
+    tmp_cfg.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    print(
+        (
+            f"[EOStage] Converted WGS84 reference_lalo ({lat:.4f}, {lon:.4f}) "
+            f"-> CRS {epsg_label} ({x_map:.1f}m, {y_map:.1f}m) -> pixel yx ({row}, {col})"
+        ),
+        flush=True,
+    )
+    return tmp_cfg, tmp_cfg
+
+
 def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
+    import shutil
+
     mintpy_dir = Path(cfg["mintpy_dir"])
     cfg_path = Path(cfg["cfg_path"])
     step = str(cfg["step"])
@@ -547,41 +842,55 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
 
     from mintpy.cli import smallbaselineApp
 
-    # Run requested MintPy step inside host-managed directory
-    smallbaselineApp.main([str(cfg_path), "--dostep", step])
-
-    if step == "correct_unwrap_error":
-        effective_method = cfg.get("unwrap_error_method") or read_unwrap_method_from_cfg(cfg_path)
-        verify_unwrap_correction_output(mintpy_dir / "inputs" / "ifgramStack.h5", effective_method)
-
     base_sha256: str | None = None
-    if step == "invert_network":
+    if step == "correct_troposphere":
+        tropo_method = str(
+            cfg.get("tropo_method") or read_tropo_method_from_cfg(cfg_path)
+        ).strip().lower() or "no"
+        no_source = mintpy_dir / NO_BASELINE_SOURCE
         ts_path = mintpy_dir / "timeseries.h5"
-        if not ts_path.is_file():
+        if not no_source.is_file() and not ts_path.is_file():
             raise WorkerError(
                 "MINTPY_OUTPUT_MISSING",
-                "invert_network 执行完毕但未生成 timeseries.h5",
+                "correct_troposphere 执行前缺少未改正基底 timeseries.h5 / no_timeseries_source.h5",
             )
-        tropo_method = read_tropo_method_from_cfg(cfg_path)
-        # Preserve the immutable pre-troposphere stack before MintPy creates
-        # its corrected products.  Both the public raw stack and the private
-        # source copy carry explicit provenance so they can never be confused
-        # with timeseries_base.h5 when that file contains a correction.
-        import shutil
+        if not ts_path.is_file() and no_source.is_file():
+            tmp_ts = mintpy_dir / f".timeseries.h5.{os.getpid()}.tmp"
+            shutil.copy2(no_source, tmp_ts)
+            os.replace(tmp_ts, ts_path)
+            _stamp_h5_tropo(ts_path, "no")
 
-        _stamp_h5_tropo(ts_path, "no")
-        no_source = mintpy_dir / NO_BASELINE_SOURCE
-        no_source.parent.mkdir(parents=True, exist_ok=True)
-        tmp_no_source = no_source.with_name(f".{no_source.name}.{os.getpid()}.tmp")
-        shutil.copy2(ts_path, tmp_no_source)
-        os.replace(tmp_no_source, no_source)
-        _stamp_h5_tropo(no_source, "no")
-
-        corrected_path = None
+        source_for_base = no_source if no_source.is_file() else ts_path
+        corrected_path: Path | None = None
         if tropo_method != "no":
+            if tropo_method == "pyaps":
+                _check_pyaps_prerequisites(mintpy_dir, cfg_path)
             try:
                 smallbaselineApp.main([str(cfg_path), "--dostep", "correct_troposphere"])
             except Exception as exc:
+                if tropo_method == "pyaps" and (
+                    isinstance(exc, ZeroDivisionError)
+                    or "division by zero" in str(exc).lower()
+                ):
+                    weather_model = (
+                        read_cfg_option(cfg_path, "mintpy.troposphericDelay.weatherModel") or "ERA5"
+                    ).upper()
+                    # Only translate the known MintPy progressBar crash that
+                    # happens when zero GRIB files were downloaded; genuine
+                    # numerical ZeroDivisionError bugs with valid GRIBs must
+                    # keep their original message.
+                    if (
+                        "progressbar" in traceback.format_exc().lower()
+                        or not _find_existing_grib_files(mintpy_dir, cfg_path, weather_model)
+                    ):
+                        raise WorkerError(
+                            "MINTPY_TROPO_STAGE_FAILED",
+                            "pyaps (ERA5) 未获取到任何可用的气象 GRIB 文件（可能由于 CDS API 凭据无效、网络受限或请求失败），请检查 ~/.cdsapirc 与网络后重试，或改用 height_correlation / no。",
+                            {
+                                "troposphere": tropo_method,
+                                "reason": "empty_grib_files",
+                            },
+                        ) from exc
                 raise WorkerError(
                     "MINTPY_TROPO_STAGE_FAILED",
                     f"MintPy correct_troposphere ({tropo_method}) 执行失败: {exc}",
@@ -595,19 +904,63 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
                     f"MintPy correct_troposphere ({tropo_method}) 执行完毕但未生成预期的改正时间序列文件。",
                     {"troposphere": tropo_method, "expected_file": corrected_name},
                 )
-        if corrected_path is not None:
             _stamp_h5_tropo(corrected_path, tropo_method)
+
         base_path = mintpy_dir / "timeseries_base.h5"
-        tmp_base = mintpy_dir / ".timeseries_base.h5.tmp"
-        shutil.copy2(corrected_path or ts_path, tmp_base)
+        tmp_base = mintpy_dir / f".timeseries_base.h5.{os.getpid()}.tmp"
+        shutil.copy2(corrected_path or source_for_base, tmp_base)
         os.replace(tmp_base, base_path)
         _stamp_h5_tropo(base_path, tropo_method)
         (mintpy_dir / PIPELINE_TROPO_MARKER).write_text(tropo_method, encoding="utf-8")
         base_sha256 = sha256_file(base_path)
+        return {
+            "ok": True,
+            "step": step,
+            "status": "skipped_disabled" if tropo_method == "no" else "completed",
+            "tropo_method": tropo_method,
+            "timeseries_base_sha256": base_sha256,
+        }
+
+    effective_cfg = cfg_path
+    temp_cfg: Path | None = None
+    if step == "reference_point":
+        effective_cfg, temp_cfg = maybe_prepare_reference_point_cfg(mintpy_dir, cfg_path)
+    try:
+        # Run requested MintPy step inside host-managed directory
+        smallbaselineApp.main([str(effective_cfg), "--dostep", step])
+    finally:
+        if temp_cfg is not None and temp_cfg.is_file():
+            try:
+                temp_cfg.unlink()
+            except OSError:
+                pass
+
+    if step == "correct_unwrap_error":
+        effective_method = cfg.get("unwrap_error_method") or read_unwrap_method_from_cfg(cfg_path)
+        verify_unwrap_correction_output(mintpy_dir / "inputs" / "ifgramStack.h5", effective_method)
+
+    if step == "invert_network":
+        ts_path = mintpy_dir / "timeseries.h5"
+        if not ts_path.is_file():
+            raise WorkerError(
+                "MINTPY_OUTPUT_MISSING",
+                "invert_network 执行完毕但未生成 timeseries.h5",
+            )
+        # Preserve the immutable pre-troposphere stack so the decoupled
+        # correct_troposphere stage can re-run or revert to `no` without
+        # re-executing SBAS inversion.
+        _stamp_h5_tropo(ts_path, "no")
+        no_source = mintpy_dir / NO_BASELINE_SOURCE
+        no_source.parent.mkdir(parents=True, exist_ok=True)
+        tmp_no_source = no_source.with_name(f".{no_source.name}.{os.getpid()}.tmp")
+        shutil.copy2(ts_path, tmp_no_source)
+        os.replace(tmp_no_source, no_source)
+        _stamp_h5_tropo(no_source, "no")
 
     return {
         "ok": True,
         "step": step,
+        "status": "completed",
         "timeseries_base_sha256": base_sha256,
     }
 
@@ -2207,21 +2560,67 @@ def _mode_apply_corrections_core(cfg: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
+def _read_derived_tropo_attr(path: Path) -> str:
+    try:
+        attrs = _read_quality_mode_attrs(path)
+        return str(attrs.get("timeseries") or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _derived_tropo_matches_pipeline(pipeline_tropo: str, derived_mode: str) -> bool:
+    if not pipeline_tropo or not derived_mode:
+        return True
+    if derived_mode == pipeline_tropo:
+        return True
+    # Post-processing allows empirical height_correlation on top of a `no` pipeline base.
+    if pipeline_tropo == "no" and derived_mode == "height_correlation":
+        return True
+    return False
+
+
 def resolve_active_result_files(mintpy_dir: Path) -> tuple[Path, Path, Path | None]:
+    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+    pipeline_tropo = (
+        marker_path.read_text(encoding="utf-8", errors="replace").strip().lower()
+        if marker_path.is_file()
+        else ""
+    )
+
     vel_derived = mintpy_dir / "derived" / "velocity_corrected.h5"
+    ts_derived = mintpy_dir / "derived" / "timeseries_corrected.h5"
+    msk_derived = mintpy_dir / "derived" / "mask_temp_coh.h5"
+
+    if pipeline_tropo:
+        for candidate in (ts_derived, vel_derived):
+            if candidate.is_file():
+                derived_mode = _read_derived_tropo_attr(candidate)
+                if derived_mode and not _derived_tropo_matches_pipeline(pipeline_tropo, derived_mode):
+                    raise WorkerError(
+                        "INSAR_DERIVED_TROPO_MISMATCH",
+                        (
+                            f"派生结果 `{candidate.name}` 的对流层模式为 `{derived_mode}`，"
+                            f"与当前流水线基底标记 `{pipeline_tropo}` 不一致；"
+                            "请重新执行后处理改正以刷新派生结果。"
+                        ),
+                        {
+                            "file": candidate.name,
+                            "derived_troposphere": derived_mode,
+                            "pipeline_troposphere": pipeline_tropo,
+                        },
+                    )
+
     vel_std = mintpy_dir / "velocity.h5"
     vel_path = vel_derived if vel_derived.is_file() else vel_std
     if not vel_path.is_file():
         raise WorkerError("RESULT_NOT_READY", "尚未生成速度场产物，请先运行 MintPy 时序反演。")
 
-    ts_derived = mintpy_dir / "derived" / "timeseries_corrected.h5"
     ts_base = mintpy_dir / "timeseries_base.h5"
     ts_std = mintpy_dir / "timeseries.h5"
     ts_path = ts_derived if ts_derived.is_file() else (ts_base if ts_base.is_file() else ts_std)
     if not ts_path.is_file():
         raise WorkerError("RESULT_NOT_READY", "尚未生成形变时间序列 HDF5，请先运行 MintPy 时序反演。")
 
-    msk_derived = mintpy_dir / "derived" / "mask_temp_coh.h5"
     msk_std = mintpy_dir / "maskTempCoh.h5"
     msk_path = msk_derived if msk_derived.is_file() else (msk_std if msk_std.is_file() else None)
     return vel_path, ts_path, msk_path

@@ -649,12 +649,12 @@ import { Loader2, KeyRound,
   MessageSquare,
   History,
   Map as MapIcon,
-  Radar,
   Download as DownloadIcon,
   Settings as SettingsIcon,
   Blocks,
   Layers,
 } from "lucide-react";
+import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import {
   buildUnifiedSearchRequest,
   buildStorageSavePayload,
@@ -14365,7 +14365,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       case "workbench":
         return <MapIcon className="h-4 w-4 text-sp-text-secondary" />;
       case "insar":
-        return <Radar className="h-4 w-4 text-sp-text-secondary" />;
+        return <InsarFringesIcon className="h-4 w-4 text-sp-text-secondary" />;
       case "downloads":
         return <DownloadIcon className="h-4 w-4 text-sp-text-secondary" />;
       case "plugins":

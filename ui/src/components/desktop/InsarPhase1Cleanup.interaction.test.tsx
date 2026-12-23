@@ -163,6 +163,20 @@ function installInsarAdapters(
         { step: "reference_point", status: "completed", fingerprint: "f3", duration_ms: 30, skipped_cached: false, finished_at: "2026-12-23T00:00:03Z" },
         { step: "correct_unwrap_error", status: "skipped_disabled", fingerprint: "f4", duration_ms: 0, skipped_cached: false, finished_at: "2026-12-23T00:00:04Z" },
         { step: "invert_network", status: "completed", fingerprint: "f5", duration_ms: 210, skipped_cached: false, finished_at: "2026-12-23T00:00:05Z" },
+        {
+          step: "correct_troposphere",
+          status:
+            (request.params?.tropo_method ?? request.params?.troposphere ?? "no") === "no"
+              ? "skipped_disabled"
+              : "completed",
+          fingerprint: "f6",
+          duration_ms:
+            (request.params?.tropo_method ?? request.params?.troposphere ?? "no") === "no"
+              ? 0
+              : 140,
+          skipped_cached: false,
+          finished_at: "2026-12-23T00:00:06Z",
+        },
       ],
       cfg_path: `${request.workspace_dir}/mintpy/smallbaselineApp.cfg`,
       updated_at: "2026-12-23T00:00:05Z",
@@ -402,7 +416,7 @@ test("Phase 1 (b): Step 04 shows the honest 7-stage timeline with troposphere mo
     const steps = Array.from(
       view.getByTestId("insar-pipeline-vertical-steps").querySelectorAll("li"),
     );
-    assert.equal(steps.length, 7, "Step 04 timeline must expose the real 7 stages");
+    assert.equal(steps.length, 8, "Step 04 timeline must expose the real 8 stages");
 
     for (const key of [
       "workspace_prepare",
@@ -411,13 +425,14 @@ test("Phase 1 (b): Step 04 shows the honest 7-stage timeline with troposphere mo
       "reference_point",
       "correct_unwrap_error",
       "invert_network",
-      "troposphere_corrections",
+      "correct_troposphere",
+      "post_process",
     ]) {
       assert.ok(view.getByTestId(`insar-pipeline-step-${key}`) !== null, `missing stage ${key}`);
     }
     // Default mode is PyAPS/ERA5 and the troposphere stage label shows it dynamically.
     assert.ok(
-      view.getByTestId("insar-pipeline-step-troposphere_corrections").textContent?.includes("PyAPS · ERA5"),
+      view.getByTestId("insar-pipeline-step-correct_troposphere").textContent?.includes("PyAPS · ERA5"),
     );
 
     // Switching mode updates the troposphere stage label.
@@ -425,7 +440,7 @@ test("Phase 1 (b): Step 04 shows the honest 7-stage timeline with troposphere mo
     fireEvent.click(view.getByRole("option", { name: "GACOS" }));
     await waitFor(() => {
       assert.ok(
-        view.getByTestId("insar-pipeline-step-troposphere_corrections").textContent?.includes("GACOS"),
+        view.getByTestId("insar-pipeline-step-correct_troposphere").textContent?.includes("GACOS"),
       );
     });
 
@@ -436,11 +451,11 @@ test("Phase 1 (b): Step 04 shows the honest 7-stage timeline with troposphere mo
         "completed",
       );
       assert.equal(
-        view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"),
+        view.getByTestId("insar-pipeline-step-correct_troposphere").getAttribute("data-step-state"),
         "completed",
       );
       assert.ok(
-        view.getByTestId("insar-pipeline-step-troposphere_corrections").textContent?.includes("GACOS"),
+        view.getByTestId("insar-pipeline-step-correct_troposphere").textContent?.includes("GACOS"),
       );
       // Stay on Step 04: no forced auto-jump; concise quality summary + elapsed + primary CTA.
       assert.ok(view.getByTestId("insar-module-04-view") !== null);
@@ -634,7 +649,8 @@ const STAGE_KEYS = [
   "reference_point",
   "correct_unwrap_error",
   "invert_network",
-  "troposphere_corrections",
+  "correct_troposphere",
+  "post_process",
 ] as const;
 
 const MINTBY_ENV_REPORT: ExternalGisInspectReport = {
@@ -733,7 +749,7 @@ test("Phase 1 (e): InsarProcessingPage keeps InsarInversionTab mounted across 04
         );
       }
       assert.ok(
-        view.getByTestId("insar-pipeline-step-troposphere_corrections").textContent?.includes("高程相关经验法"),
+        view.getByTestId("insar-pipeline-step-correct_troposphere").textContent?.includes("高程相关经验法"),
       );
       assert.ok(view.getByTestId("insar-tropo-method-select").textContent?.includes("高程相关经验法"));
     });
@@ -761,7 +777,7 @@ test("Phase 1 (f1): tropoMethod=no renders the troposphere stage as 已跳过", 
     fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
-      const troposphere = view.getByTestId("insar-pipeline-step-troposphere_corrections");
+      const troposphere = view.getByTestId("insar-pipeline-step-correct_troposphere");
       assert.equal(troposphere.getAttribute("data-step-state"), "skipped");
       assert.ok(troposphere.textContent?.includes("已跳过"));
     });
@@ -807,9 +823,9 @@ test("Phase 1 (f2): mid-stage MintPy failure marks the failed stage failed but k
         view.getByTestId("insar-pipeline-step-load_data").getAttribute("data-step-state"),
         "failed",
       );
-      // Stage 7 must stay pending: the run never reached post-MintPy corrections.
+      // Stage 8 must stay pending: the run never reached post-processing.
       assert.equal(
-        view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"),
+        view.getByTestId("insar-pipeline-step-post_process").getAttribute("data-step-state"),
         "pending",
       );
       assert.ok(view.getByTestId("insar-pipeline-state-badge").textContent?.includes("失败"));
@@ -840,7 +856,7 @@ test("Phase 1 (f3): post-MintPy queryResult failure shows failed, never a fake g
       assert.ok(badge.textContent?.includes("失败"));
       assert.equal(badge.textContent?.includes("已完成"), false);
       assert.equal(
-        view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"),
+        view.getByTestId("insar-pipeline-step-post_process").getAttribute("data-step-state"),
         "failed",
       );
       assert.equal(
@@ -908,7 +924,7 @@ test("Phase 1 (f4): cancelling a run shows 已取消 on the interrupted stage an
         "cancelled",
       );
       assert.equal(
-        view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"),
+        view.getByTestId("insar-pipeline-step-post_process").getAttribute("data-step-state"),
         "pending",
       );
       assert.equal(view.queryByTestId("insar-step04-completion-summary"), null);
@@ -1240,7 +1256,7 @@ test("Phase 1 (f6): correct_troposphere failure attributes failed to Stage 7 whi
         workspace_dir: workspaceDir,
         mintpy_dir: `${workspaceDir}/mintpy`,
         state: "failed",
-        current_step: "troposphere_corrections",
+        current_step: "correct_troposphere",
         stages: failStages,
         cfg_path: `${workspaceDir}/mintpy/smallbaselineApp.cfg`,
         updated_at: "2026-12-23T00:00:06Z",
@@ -1263,7 +1279,7 @@ test("Phase 1 (f6): correct_troposphere failure attributes failed to Stage 7 whi
         "completed",
       );
       assert.equal(
-        view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"),
+        view.getByTestId("insar-pipeline-step-correct_troposphere").getAttribute("data-step-state"),
         "failed",
       );
       assert.ok(view.getByTestId("insar-pipeline-step-correct_unwrap_error").textContent?.includes("已跳过"));

@@ -6,13 +6,16 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  Loader2,
   LocateFixed,
-  RefreshCw,
   RotateCcw,
-  Star,
   Trash2,
   X,
 } from "lucide-react";
+import {
+  GeodeticRefLockIcon,
+  GeodeticRefTempIcon,
+} from "@/components/icons/InsarIcons";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type { MapProviderCrs } from "@/lib/mapProviderGeometry";
@@ -541,7 +544,7 @@ export function InsarMapHudAndInspector({
               data-testid="insar-map-query-loading"
               className="flex items-center gap-2 py-2 text-sp-text-secondary"
             >
-              <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
               <span>{t("panels.hyp3.inversionQueryingPixel")}</span>
             </div>
           )}
@@ -721,7 +724,7 @@ export function InsarMapHudAndInspector({
                       onClick={() => onSetCompareReference(pixelData.lat!, pixelData.lon!)}
                       className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap"
                     >
-                      <Star className="h-3 w-3" />
+                      <GeodeticRefTempIcon className="h-3 w-3" />
                       <span>{t("panels.hyp3.mapSetCompareRefBtn")}</span>
                     </button>
                   )}
@@ -734,9 +737,9 @@ export function InsarMapHudAndInspector({
                       className="eo-settings-btn-primary h-7 px-2.5 text-xs whitespace-nowrap disabled:opacity-45"
                     >
                       {applyingFullRef ? (
-                        <RefreshCw className="h-3 w-3 animate-spin" />
+                        <Loader2 className="h-3 w-3 animate-spin" />
                       ) : (
-                        <Star className="h-3 w-3" />
+                        <GeodeticRefLockIcon className="h-3 w-3" />
                       )}
                       <span>
                         {applyingFullRef

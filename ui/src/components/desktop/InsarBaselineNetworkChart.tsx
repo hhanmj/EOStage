@@ -44,6 +44,8 @@ export interface InsarBaselineNetworkChartProps {
   maxTemporalDays?: number | null;
   maxPerpBaselineM?: number | null;
   canToggleEdges?: boolean;
+  /** When false, renders directly on the parent surface without an outer card border/radius. */
+  framed?: boolean;
   onTogglePairExclude?: (pairId: string, currentlyExcluded: boolean) => void;
   onTogglePairIds?: (pairIds: string[], currentlyExcluded: boolean) => void;
   onExportSvg?: (svgContent: string) => void;
@@ -80,6 +82,7 @@ export function InsarBaselineNetworkChart({
   maxTemporalDays,
   maxPerpBaselineM,
   canToggleEdges = true,
+  framed = true,
   onTogglePairExclude,
   onTogglePairIds,
   onExportSvg,
@@ -738,7 +741,14 @@ export function InsarBaselineNetworkChart({
       </div>
 
       {/* Publication Open-Spine Chart Canvas */}
-      <div className="relative rounded-sp-card border border-sp-line bg-sp-surface p-3">
+      <div
+        className={cn(
+          "relative",
+          framed
+            ? "bg-sp-surface rounded-sp-card border border-sp-line p-3"
+            : "bg-transparent",
+        )}
+      >
         {isDualActive && secondaryNetwork ? (
           <svg
             data-testid="insar-baseline-network-svg"

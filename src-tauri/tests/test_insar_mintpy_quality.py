@@ -422,14 +422,83 @@ class ModeQualityHdf5Tests(unittest.TestCase):
             fake_mintpy = types.ModuleType("mintpy")
             fake_mintpy.cli = fake_cli
             try:
-                with mock.patch.dict(sys.modules, {"mintpy": fake_mintpy, "mintpy.cli": fake_cli}):
+                with mock.patch.dict(sys.modules, {"mintpy": fake_mintpy, "mintpy.cli": fake_cli}), mock.patch.object(
+                    WORKER, "_check_pyaps_prerequisites"
+                ):
                     WORKER.mode_run_stage({"mintpy_dir": str(root), "cfg_path": str(cfg_path), "step": "invert_network"})
+                    self.assertFalse((root / "timeseries_base.h5").exists())
+                    self.assertEqual(WORKER._read_quality_mode_attrs(root / "timeseries.h5")["timeseries"], "no")
+                    self.assertEqual(WORKER._read_quality_mode_attrs(root / WORKER.NO_BASELINE_SOURCE)["timeseries"], "no")
+                    WORKER.mode_run_stage({
+                        "mintpy_dir": str(root),
+                        "cfg_path": str(cfg_path),
+                        "step": "correct_troposphere",
+                        "tropo_method": "pyaps",
+                    })
             finally:
                 os.chdir(previous_cwd)
             self.assertEqual(WORKER._read_quality_mode_attrs(root / "timeseries.h5")["timeseries"], "no")
             self.assertEqual(WORKER._read_quality_mode_attrs(root / WORKER.NO_BASELINE_SOURCE)["timeseries"], "no")
             self.assertEqual(WORKER._read_quality_mode_attrs(root / "timeseries_base.h5")["timeseries"], "pyaps")
             self.assertEqual(WORKER._read_quality_mode_attrs(root / "timeseries_ERA5.h5")["timeseries"], "pyaps")
+
+    def test_correct_troposphere_revert_to_no_and_reject_stale_derived_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "derived").mkdir()
+            cfg_path = root / "smallbaselineApp.cfg"
+            cfg_path.write_text("mintpy.troposphericDelay.method = pyaps\n", encoding="utf-8")
+            previous_cwd = Path.cwd()
+
+            def fake_main(args: list[str]) -> None:
+                step = args[args.index("--dostep") + 1]
+                if step == "invert_network":
+                    self._write_h5(root / "timeseries.h5", "timeseries", self.no_ts, dates=True)
+                elif step == "correct_troposphere":
+                    self._write_h5(root / "timeseries_ERA5.h5", "timeseries", self.corrected_ts, dates=True)
+
+            fake_cli = types.ModuleType("mintpy.cli")
+            fake_cli.smallbaselineApp = types.SimpleNamespace(main=fake_main)
+            fake_mintpy = types.ModuleType("mintpy")
+            fake_mintpy.cli = fake_cli
+            try:
+                with mock.patch.dict(sys.modules, {"mintpy": fake_mintpy, "mintpy.cli": fake_cli}), mock.patch.object(
+                    WORKER, "_check_pyaps_prerequisites"
+                ):
+                    WORKER.mode_run_stage({"mintpy_dir": str(root), "cfg_path": str(cfg_path), "step": "invert_network"})
+                    WORKER.mode_run_stage({
+                        "mintpy_dir": str(root),
+                        "cfg_path": str(cfg_path),
+                        "step": "correct_troposphere",
+                        "tropo_method": "pyaps",
+                    })
+                    self.assertEqual(WORKER._read_quality_mode_attrs(root / "timeseries_base.h5")["timeseries"], "pyaps")
+                    # Revert to `no` without re-running invert_network
+                    reverted = WORKER.mode_run_stage({
+                        "mintpy_dir": str(root),
+                        "cfg_path": str(cfg_path),
+                        "step": "correct_troposphere",
+                        "tropo_method": "no",
+                    })
+                    self.assertEqual(reverted["status"], "skipped_disabled")
+                    self.assertEqual(WORKER._read_quality_mode_attrs(root / "timeseries_base.h5")["timeseries"], "no")
+                    self.assertEqual((root / WORKER.PIPELINE_TROPO_MARKER).read_text(encoding="utf-8"), "no")
+            finally:
+                os.chdir(previous_cwd)
+
+            # Stale pyaps derived files must be rejected when marker is `no`.
+            self._write_h5(root / "derived" / "timeseries_corrected.h5", "timeseries", self.corrected_ts, dates=True, mode="pyaps")
+            self._write_h5(root / "derived" / "velocity_corrected.h5", "velocity", self.corrected_velocity / 1000.0, mode="pyaps")
+            with self.assertRaises(WORKER.WorkerError) as ctx:
+                WORKER.resolve_active_result_files(root)
+            self.assertEqual(ctx.exception.code, "INSAR_DERIVED_TROPO_MISMATCH")
+
+            # Empirical height_correlation derived on top of `no` pipeline base remains allowed.
+            WORKER._stamp_h5_tropo(root / "derived" / "timeseries_corrected.h5", "height_correlation")
+            WORKER._stamp_h5_tropo(root / "derived" / "velocity_corrected.h5", "height_correlation")
+            vel_p, ts_p, _ = WORKER.resolve_active_result_files(root)
+            self.assertEqual(vel_p, root / "derived" / "velocity_corrected.h5")
+            self.assertEqual(ts_p, root / "derived" / "timeseries_corrected.h5")
 
     def test_apply_pyaps_materializes_matching_no_velocity_and_reuses_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -567,6 +636,223 @@ class ModeQualityHdf5Tests(unittest.TestCase):
         verdict = WORKER.mode_quality(self._cfg())
         self.assertEqual(verdict["status"], "FAIL")
         self.assertIn("VALID_PIXEL_SIGNAL_SEVERE_CHANGE", {r["code"] for r in verdict["reasons"]})
+
+
+class PyapsPreflightTests(unittest.TestCase):
+    """Pure-Python pyaps preflight coverage that must run under bare system Python."""
+
+    def _write_cfg(self, mintpy_dir: Path, weather_model: str = "ERA5") -> Path:
+        cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+        cfg_path.write_text(
+            "mintpy.troposphericDelay.method = pyaps\n"
+            f"mintpy.troposphericDelay.weatherModel = {weather_model}\n",
+            encoding="utf-8",
+        )
+        return cfg_path
+
+    def _make_home(self, root: Path) -> Path:
+        home_dir = root / "empty_home"
+        home_dir.mkdir()
+        return home_dir
+
+    def test_pyaps_preflight_blocks_missing_cds_credentials_and_placeholder_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            mintpy_dir = root / "mintpy"
+            mintpy_dir.mkdir()
+            home_dir = self._make_home(root)
+            model_cfg = root / "model.cfg"
+            model_cfg.write_text("[CDS]\nkey = your-personal-access-token\n", encoding="utf-8")
+            cfg_path = self._write_cfg(mintpy_dir)
+            with self.assertRaises(WORKER.WorkerError) as raised:
+                WORKER._check_pyaps_prerequisites(
+                    mintpy_dir,
+                    cfg_path,
+                    home_dir=home_dir,
+                    model_cfg_path=model_cfg,
+                )
+            self.assertEqual(raised.exception.code, "MINTPY_TROPO_STAGE_FAILED")
+            self.assertEqual(raised.exception.detail.get("reason"), "cds_credentials_missing")
+
+            # Valid cached GRIB file bypasses credential requirement.
+            weather_dir = mintpy_dir / "weather" / "ERA5"
+            weather_dir.mkdir(parents=True)
+            (weather_dir / "ERA5_20250101_00.grb").write_bytes(b"grib")
+            WORKER._check_pyaps_prerequisites(
+                mintpy_dir,
+                cfg_path,
+                home_dir=home_dir,
+                model_cfg_path=model_cfg,
+            )
+
+    def test_pyaps_preflight_accepts_uppercase_weather_dirs(self) -> None:
+        """Case-sensitive Linux/APFS volumes may hold offline GRIBs in WEATHER/."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            mintpy_dir = root / "mintpy"
+            mintpy_dir.mkdir()
+            home_dir = self._make_home(root)
+            model_cfg = root / "model.cfg"
+            model_cfg.write_text("[CDS]\nkey = your-personal-access-token\n", encoding="utf-8")
+            cfg_path = self._write_cfg(mintpy_dir)
+
+            for base_name in ("WEATHER", "inputs"):
+                weather_dir = mintpy_dir / base_name / "ERA5"
+                weather_dir.mkdir(parents=True)
+                (weather_dir / "ERA5_20250101_00.grb").write_bytes(b"grib")
+                WORKER._check_pyaps_prerequisites(
+                    mintpy_dir,
+                    cfg_path,
+                    home_dir=home_dir,
+                    model_cfg_path=model_cfg,
+                )
+                (weather_dir / "ERA5_20250101_00.grb").unlink()
+
+            # Parent-directory uppercase WEATHER also counts.
+            parent_weather = mintpy_dir.parent / "WEATHER" / "ERA5"
+            parent_weather.mkdir(parents=True)
+            (parent_weather / "ERA5_20250101_00.grb").write_bytes(b"grib")
+            WORKER._check_pyaps_prerequisites(
+                mintpy_dir,
+                cfg_path,
+                home_dir=home_dir,
+                model_cfg_path=model_cfg,
+            )
+
+            # Removing every candidate must re-block credentials.
+            (parent_weather / "ERA5_20250101_00.grb").unlink()
+            with self.assertRaises(WORKER.WorkerError) as raised:
+                WORKER._check_pyaps_prerequisites(
+                    mintpy_dir,
+                    cfg_path,
+                    home_dir=home_dir,
+                    model_cfg_path=model_cfg,
+                )
+            self.assertEqual(raised.exception.detail.get("reason"), "cds_credentials_missing")
+
+    def test_pyaps_preflight_rejects_quoted_commented_and_empty_placeholder_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            mintpy_dir = root / "mintpy"
+            mintpy_dir.mkdir()
+            home_dir = self._make_home(root)
+            cfg_path = self._write_cfg(mintpy_dir)
+            for key_line in (
+                'key: "your-personal-access-token"',
+                "key: your-personal-access-token # TODO",
+                'key: ""',
+                "key: ''",
+                "key: your-uid:your-api-key",
+            ):
+                rc_path = home_dir / ".cdsapirc"
+                rc_path.write_text(key_line + "\n", encoding="utf-8")
+                with self.assertRaises(WORKER.WorkerError) as raised:
+                    WORKER._check_pyaps_prerequisites(
+                        mintpy_dir, cfg_path, home_dir=home_dir
+                    )
+                self.assertEqual(raised.exception.detail.get("reason"), "cds_credentials_missing")
+
+            # Real UUID / uid:uuid keys pass.
+            for valid_key in (
+                "12345678-1234-1234-1234-123456789012",
+                "uid:12345678-1234-1234-1234-123456789012",
+            ):
+                rc_path = home_dir / ".cdsapirc"
+                rc_path.write_text(f"key: {valid_key}\nurl: https://cds.climate.copernicus.eu/api\n", encoding="utf-8")
+                WORKER._check_pyaps_prerequisites(mintpy_dir, cfg_path, home_dir=home_dir)
+
+    def test_pyaps_preflight_accepts_env_var_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            mintpy_dir = root / "mintpy"
+            mintpy_dir.mkdir()
+            home_dir = self._make_home(root)
+            cfg_path = self._write_cfg(mintpy_dir)
+            for env_key, env_val in (
+                ("CDSAPI_KEY", "12345678-1234-1234-1234-123456789012"),
+                ("ECMWF_DATASTORES_KEY", "12345678-1234-1234-1234-123456789012"),
+            ):
+                with mock.patch.dict(os.environ, {env_key: env_val}, clear=False):
+                    WORKER._check_pyaps_prerequisites(mintpy_dir, cfg_path, home_dir=home_dir)
+
+            # Env-var placeholders are rejected.
+            with mock.patch.dict(os.environ, {"CDSAPI_KEY": "your-personal-access-token"}):
+                with self.assertRaises(WORKER.WorkerError) as raised:
+                    WORKER._check_pyaps_prerequisites(mintpy_dir, cfg_path, home_dir=home_dir)
+            self.assertEqual(raised.exception.detail.get("reason"), "cds_credentials_missing")
+
+            # Valid rc files pointed to by CDSAPI_RC / ECMWF_DATASTORES_RC_FILE.
+            for rc_env in ("CDSAPI_RC", "ECMWF_DATASTORES_RC_FILE"):
+                rc_path = root / f"cds_{rc_env.lower()}.rc"
+                rc_path.write_text(
+                    "key: 12345678-1234-1234-1234-123456789012\n"
+                    "url: https://cds.climate.copernicus.eu/api\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {rc_env: str(rc_path)}):
+                    WORKER._check_pyaps_prerequisites(mintpy_dir, cfg_path, home_dir=home_dir)
+
+    def test_pyaps_zero_division_from_empty_grib_translates_to_actionable_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / ".eostage").mkdir()
+            (root / "timeseries.h5").write_bytes(b"placeholder")
+            shutil.copy2(root / "timeseries.h5", root / WORKER.NO_BASELINE_SOURCE)
+            cfg_path = root / "smallbaselineApp.cfg"
+            cfg_path.write_text(
+                "mintpy.troposphericDelay.method = pyaps\nmintpy.troposphericDelay.weatherModel = ERA5\n",
+                encoding="utf-8",
+            )
+            fake_app = types.SimpleNamespace(
+                main=mock.Mock(side_effect=ZeroDivisionError("float division by zero"))
+            )
+            fake_cli = types.SimpleNamespace(smallbaselineApp=fake_app)
+            with mock.patch.dict(sys.modules, {"mintpy.cli": fake_cli}), mock.patch.object(
+                WORKER, "_check_pyaps_prerequisites"
+            ):
+                with self.assertRaises(WORKER.WorkerError) as raised:
+                    WORKER.mode_run_stage({
+                        "mintpy_dir": str(root),
+                        "cfg_path": str(cfg_path),
+                        "step": "correct_troposphere",
+                        "tropo_method": "pyaps",
+                    })
+            self.assertEqual(raised.exception.code, "MINTPY_TROPO_STAGE_FAILED")
+            self.assertEqual(raised.exception.detail.get("reason"), "empty_grib_files")
+            self.assertNotIn("float division by zero", str(raised.exception))
+
+    def test_pyaps_zero_division_with_existing_gribs_preserves_original_error(self) -> None:
+        """A genuine numerical ZeroDivisionError with valid GRIBs must not be masked."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            mintpy_dir = root / "mintpy"
+            mintpy_dir.mkdir()
+            (mintpy_dir / ".eostage").mkdir()
+            (mintpy_dir / "timeseries.h5").write_bytes(b"placeholder")
+            shutil.copy2(mintpy_dir / "timeseries.h5", mintpy_dir / WORKER.NO_BASELINE_SOURCE)
+            weather_dir = mintpy_dir / "weather" / "ERA5"
+            weather_dir.mkdir(parents=True)
+            (weather_dir / "ERA5_20250101_00.grb").write_bytes(b"grib")
+            cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+            cfg_path.write_text(
+                "mintpy.troposphericDelay.method = pyaps\nmintpy.troposphericDelay.weatherModel = ERA5\n",
+                encoding="utf-8",
+            )
+            fake_app = types.SimpleNamespace(
+                main=mock.Mock(side_effect=ZeroDivisionError("numerical divide failed"))
+            )
+            fake_cli = types.SimpleNamespace(smallbaselineApp=fake_app)
+            with mock.patch.dict(sys.modules, {"mintpy.cli": fake_cli}):
+                with self.assertRaises(WORKER.WorkerError) as raised:
+                    WORKER.mode_run_stage({
+                        "mintpy_dir": str(mintpy_dir),
+                        "cfg_path": str(cfg_path),
+                        "step": "correct_troposphere",
+                        "tropo_method": "pyaps",
+                    })
+            self.assertEqual(raised.exception.code, "MINTPY_TROPO_STAGE_FAILED")
+            self.assertNotEqual(raised.exception.detail.get("reason"), "empty_grib_files")
+            self.assertIn("numerical divide failed", str(raised.exception))
 
 
 @unittest.skipUnless(

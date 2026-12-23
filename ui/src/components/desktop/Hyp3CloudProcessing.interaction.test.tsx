@@ -1235,6 +1235,7 @@ test("InsarInversionTab orchestrates full MintPy pipeline, renders pixel time-se
         stages: [
           { step: "load_data", status: "completed", fingerprint: "a1", duration_ms: 1200, skipped_cached: false, finished_at: "2026-11-23T08:01:00Z" },
           { step: "invert_network", status: "completed", fingerprint: "a2", duration_ms: 2400, skipped_cached: false, finished_at: "2026-11-23T08:01:03Z" },
+          { step: "correct_troposphere", status: "completed", fingerprint: "a3", duration_ms: 500, skipped_cached: false, finished_at: "2026-11-23T08:01:04Z" },
         ],
         cfg_path: `${req.workspace_dir}/mintpy/smallbaselineApp.cfg`,
         updated_at: "2026-11-23T08:01:03Z",
@@ -1354,8 +1355,8 @@ test("InsarInversionTab orchestrates full MintPy pipeline, renders pixel time-se
       assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
       assert.ok(view.getByTestId("insar-step04-elapsed") !== null);
       assert.ok(view.getByTestId("insar-step04-next-btn") !== null);
-      assert.equal(view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"), "completed");
-      assert.ok(view.getByTestId("insar-pipeline-step-troposphere_corrections").textContent?.includes("高程相关经验法"));
+      assert.equal(view.getByTestId("insar-pipeline-step-correct_troposphere").getAttribute("data-step-state"), "completed");
+      assert.ok(view.getByTestId("insar-pipeline-step-correct_troposphere").textContent?.includes("高程相关经验法"));
     });
 
     fireEvent.click(view.getByTestId("insar-step04-next-btn"));

@@ -4,12 +4,10 @@ import {
   Plus,
   Search,
   Inbox,
-  Layers,
+  Database,
   Map,
-  Map as MapIcon,
-  Radar,
   Download,
-  BookOpen,
+  History,
   HelpCircle,
   Settings,
   ArrowLeft,
@@ -18,6 +16,7 @@ import {
   User,
   RefreshCw,
 } from "lucide-react";
+import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import { type EOStageAccountStatus } from "@/shell/api/eostageAccount";
 import { cn } from "@/lib/utils";
 import { notifyMapResizeSettled, notifyMapResizeSettledNextFrame } from "@/lib/deferredMapResize";
@@ -135,7 +134,7 @@ export {
 export const NAV_ITEMS = [
   { route: "workbench", labelKey: "shell.nav.mapWorkbench", icon: Map },
   { route: "downloads", labelKey: "shell.nav.downloads", icon: Download },
-  { route: "insar", labelKey: "shell.nav.insar", icon: Radar },
+  { route: "insar", labelKey: "shell.nav.insar", icon: InsarFringesIcon },
   { route: "plugins", labelKey: "shell.nav.plugins", icon: Blocks },
 ] as const;
 
@@ -1731,7 +1730,7 @@ export function DesktopActivityRail({
                           )}
                         >
                           <span className="flex shrink-0 items-center gap-2.5">
-                            <Layers className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
+                            <Database className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
                             {isExpandedView && (
                               <span data-rail-fade="" className="shrink-0 whitespace-nowrap">
                                 {t("shell.titlebar.dataCatalog")}
@@ -1785,7 +1784,7 @@ export function DesktopActivityRail({
                                 )
                           )}
                         >
-                          <BookOpen className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
+                          <History className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
                           {isExpandedView && (
                             <span data-rail-fade="" className="truncate">
                               {t("shell.nav.allChats")}

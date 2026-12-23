@@ -163,7 +163,15 @@ const PIPELINE_STAGE_STEPS = new Set([
   "reference_point",
   "correct_unwrap_error",
   "invert_network",
+  "correct_troposphere",
 ]);
+
+export function normalizePipelineLogStage(step: string | null | undefined): string {
+  if (!step) return "workspace_prepare";
+  if (step === "probe" || step === "clip_align") return "workspace_prepare";
+  if (step === "apply_corrections" || step === "query_result") return "post_process";
+  return step;
+}
 
 /**
  * Pure reducer applying structured `insar:pipeline-event` updates onto
@@ -202,15 +210,22 @@ export function applyInsarPipelineEvent(
       updated_at: evt.timestamp,
       error: null,
       logs_tail: [],
+      logs_by_step: [],
     };
   }
 
   if (evt.type === "state_snapshot") {
-    return evt.status;
+    return {
+      ...evt.status,
+      logs_by_step: prev?.run_id === evt.status.run_id ? prev.logs_by_step : evt.status.logs_by_step,
+    };
   }
 
   if (evt.type === "run_finished") {
-    return evt.status;
+    return {
+      ...evt.status,
+      logs_by_step: prev?.run_id === evt.status.run_id ? prev.logs_by_step : evt.status.logs_by_step,
+    };
   }
 
   if (prev && prev.run_id && prev.run_id !== evt.run_id) {
@@ -249,9 +264,18 @@ export function applyInsarPipelineEvent(
       merged.length > MAX_PIPELINE_LOGS_TAIL
         ? merged.slice(merged.length - MAX_PIPELINE_LOGS_TAIL)
         : merged;
+    const normalizedStep = normalizePipelineLogStage(evt.step);
+    const prevTagged = base.logs_by_step ?? [];
+    const addedTagged = evt.log_lines.map((line) => ({ step: normalizedStep, line }));
+    const mergedTagged = [...prevTagged, ...addedTagged];
+    const boundedTagged =
+      mergedTagged.length > MAX_PIPELINE_LOGS_TAIL
+        ? mergedTagged.slice(mergedTagged.length - MAX_PIPELINE_LOGS_TAIL)
+        : mergedTagged;
     return {
       ...base,
       logs_tail: bounded,
+      logs_by_step: boundedTagged,
       updated_at: evt.timestamp,
     };
   }
@@ -337,6 +361,8 @@ export interface InsarPipelineRunStatus {
   updated_at: string;
   error?: InsarErrorPrescription | null;
   logs_tail: string[];
+  /** Client-side stage attribution for `activity_delta` log lines (never required on wire). */
+  logs_by_step?: Array<{ step: string; line: string }>;
 }
 
 export type InsarModeQualityStatus = "PASS" | "RISK" | "FAIL" | string;

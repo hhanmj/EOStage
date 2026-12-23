@@ -41,12 +41,15 @@ const DEFAULT_RUN_TIMEOUT_SECS: u64 = 3600;
 const PROBE_TIMEOUT_SECS: u64 = 120;
 type DailyWeatherValues = (Option<f64>, Option<f64>, Option<f64>);
 
+const STAGE_MARKER_SCHEMA_VERSION: u32 = 2;
+
 const STAGE_ORDER: &[&str] = &[
     "load_data",
     "modify_network",
     "reference_point",
     "correct_unwrap_error",
     "invert_network",
+    "correct_troposphere",
 ];
 
 /// Thread-safe registry of active MintPy subprocess trees so UI cancel and
@@ -696,6 +699,22 @@ fn configure_isolated_conda_command(cmd: &mut Command, env_prefix: &Path, python
     cmd.env("MPLBACKEND", "Agg");
     cmd.env("HDF5_USE_FILE_LOCKING", "FALSE");
 
+    // Pass through host CDS/ECMWF credentials and weather cache location when
+    // present so pyaps can download or reuse GRIB files without prompting.
+    for var in [
+        "WEATHER_DIR",
+        "CDSAPI_URL",
+        "CDSAPI_KEY",
+        "CDSAPI_RC",
+        "ECMWF_DATASTORES_URL",
+        "ECMWF_DATASTORES_KEY",
+        "ECMWF_DATASTORES_RC_FILE",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+
     let proj_candidates = [
         env_prefix.join("share").join("proj"),
         env_prefix.join("Library").join("share").join("proj"),
@@ -864,6 +883,7 @@ fn run_worker_sync_with_logs(
             "INSAR_UNWRAP_NO_COMMON_REGION" => "INSAR_UNWRAP_NO_COMMON_REGION",
             "INSAR_UNWRAP_CONNCOMP_MISSING" => "INSAR_UNWRAP_CONNCOMP_MISSING",
             "INSAR_INVALID_UNWRAP_METHOD" => "INSAR_INVALID_UNWRAP_METHOD",
+            "INSAR_DERIVED_TROPO_MISMATCH" => "INSAR_DERIVED_TROPO_MISMATCH",
             "SHP_DBF_255_COLUMN_LIMIT" => "SHP_DBF_255_COLUMN_LIMIT",
             "REF_POINT_NODATA" => "REF_POINT_NODATA",
             "REF_POINT_OUT_OF_BOUNDS" => "REF_POINT_OUT_OF_BOUNDS",
@@ -1275,6 +1295,43 @@ fn resolve_tropo_method(params: &InsarPipelineConfigParams) -> String {
         .to_ascii_lowercase()
 }
 
+fn parse_cfg_key_value(cfg_text: &str, target_key: &str) -> Option<String> {
+    for raw_line in cfg_text.lines() {
+        let active = raw_line.split('#').next().unwrap_or("").trim();
+        if active.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = active.split_once('=') else {
+            continue;
+        };
+        if key.trim() == target_key {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_cfg_tropo_method(cfg_text: &str) -> Option<String> {
+    parse_cfg_key_value(cfg_text, "mintpy.troposphericDelay.method").map(|s| s.to_ascii_lowercase())
+}
+
+fn normalize_custom_cfg_hash(cfg_text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"eostage-custom-cfg-v1:");
+    for raw_line in cfg_text.lines() {
+        let active = raw_line.split('#').next().unwrap_or("").trim();
+        if active.is_empty() {
+            continue;
+        }
+        hasher.update(active.as_bytes());
+        hasher.update(b"\n");
+    }
+    bytes_to_hex(&hasher.finalize())[..16].to_owned()
+}
+
 pub fn resolve_unwrap_error_method(
     raw: Option<&str>,
     has_conncomp_all: bool,
@@ -1616,7 +1673,7 @@ pub fn compute_portable_stage_fingerprint(
     params: &InsarPipelineConfigParams,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"eostage-stage-v2:");
+    hasher.update(b"eostage-stage-v3:");
     hasher.update(step.as_bytes());
     hasher.update(b"|prev:");
     hasher.update(prev_fingerprint.as_bytes());
@@ -1666,18 +1723,104 @@ pub fn compute_portable_stage_fingerprint(
             let mask_ds =
                 resolve_inversion_mask_dataset(params.inversion_mask_dataset.as_deref(), w);
             let mt = params.inversion_mask_threshold.unwrap_or(0.4);
+            hasher.update(format!("|w={w}|mask={mask_ds}|mt={mt:.4}").as_bytes());
+        }
+        "correct_troposphere" => {
             let tropo_method = resolve_tropo_method(params);
-            hasher.update(
-                format!("|w={w}|mask={mask_ds}|mt={mt:.4}|tropo={tropo_method}").as_bytes(),
-            );
+            hasher.update(format!("|tropo={tropo_method}").as_bytes());
         }
         _ => {}
     }
     bytes_to_hex(&hasher.finalize())[..16].to_owned()
 }
 
+pub(crate) fn collect_gacos_signatures(workspace_dir: &Path) -> Vec<String> {
+    let gacos_dir = workspace_dir.join("GACOS");
+    let Ok(entries) = fs::read_dir(gacos_dir) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        rows.push(format!("{name}:{size}"));
+    }
+    rows.sort();
+    rows
+}
+
+#[cfg(test)]
+fn compute_stage_fingerprint_with_tropo_inputs(
+    step: &str,
+    prev_fingerprint: &str,
+    pair_signatures: &[String],
+    gacos_signatures: &[String],
+    params: &InsarPipelineConfigParams,
+) -> String {
+    compute_stage_fingerprint_with_context(
+        step,
+        prev_fingerprint,
+        pair_signatures,
+        gacos_signatures,
+        params,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_stage_fingerprint_with_context(
+    step: &str,
+    prev_fingerprint: &str,
+    pair_signatures: &[String],
+    gacos_signatures: &[String],
+    params: &InsarPipelineConfigParams,
+    effective_tropo_override: Option<&str>,
+    custom_cfg_hash: Option<&str>,
+) -> String {
+    let base_fp =
+        compute_portable_stage_fingerprint(step, prev_fingerprint, pair_signatures, params);
+    let effective_tropo = effective_tropo_override
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| resolve_tropo_method(params));
+    let include_gacos = step == "correct_troposphere" && effective_tropo == "gacos";
+    if !include_gacos && custom_cfg_hash.is_none() && effective_tropo_override.is_none() {
+        return base_fp;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"eostage-stage-ctx-v1:");
+    hasher.update(base_fp.as_bytes());
+    if let Some(cfg_hash) = custom_cfg_hash {
+        hasher.update(b"|custom_cfg:");
+        hasher.update(cfg_hash.as_bytes());
+    }
+    if step == "correct_troposphere" {
+        if let Some(tropo) = effective_tropo_override {
+            hasher.update(b"|effective_tropo:");
+            hasher.update(tropo.trim().to_ascii_lowercase().as_bytes());
+        }
+    }
+    if include_gacos {
+        for sig in gacos_signatures {
+            hasher.update(b"|g:");
+            hasher.update(sig.as_bytes());
+        }
+    }
+    bytes_to_hex(&hasher.finalize())[..16].to_owned()
+}
+
+#[cfg(test)]
 pub(crate) fn is_troposphere_stage_failure(step: &str, error_code: &str) -> bool {
-    step == "invert_network"
+    step == "correct_troposphere"
         && matches!(
             error_code,
             "MINTPY_TROPO_STAGE_FAILED" | "MINTPY_TROPO_OUTPUT_MISSING"
@@ -1694,7 +1837,11 @@ fn stage_marker_path(mintpy_dir: &Path, step: &str) -> PathBuf {
 fn read_stage_marker(mintpy_dir: &Path, step: &str) -> Option<StageDoneMarker> {
     let path = stage_marker_path(mintpy_dir, step);
     let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    let marker: StageDoneMarker = serde_json::from_str(&text).ok()?;
+    if marker.schema_version != STAGE_MARKER_SCHEMA_VERSION {
+        return None;
+    }
+    Some(marker)
 }
 
 fn invalidate_stage_and_downstream(mintpy_dir: &Path, from_index: usize) {
@@ -1712,7 +1859,17 @@ fn stage_expected_outputs_exist(mintpy_dir: &Path, step: &str) -> bool {
         "modify_network" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
         "reference_point" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
         "correct_unwrap_error" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
-        "invert_network" => mintpy_dir.join("timeseries_base.h5").is_file(),
+        "invert_network" => {
+            mintpy_dir.join("timeseries.h5").is_file()
+                && mintpy_dir
+                    .join(EOSTAGE_META_DIR)
+                    .join("no_timeseries_source.h5")
+                    .is_file()
+        }
+        "correct_troposphere" => {
+            mintpy_dir.join("timeseries_base.h5").is_file()
+                && mintpy_dir.join(".eostage_pipeline_tropo").is_file()
+        }
         _ => true,
     }
 }
@@ -2232,6 +2389,20 @@ fn clear_canonical_mode_quality(mintpy_dir: &Path) -> Result<(), ShellError> {
                 .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("清理旧质量基线失败: {e}")))?;
         }
     }
+    for stale_derived in [
+        "timeseries_corrected.h5",
+        "velocity_corrected.h5",
+        "mask_temp_coh.h5",
+        "velocity_preview.png",
+        "velocity_web_mercator.png",
+        "velocity_map_3857.png",
+    ] {
+        let path = mintpy_dir.join("derived").join(stale_derived);
+        if path.is_file() {
+            fs::remove_file(&path)
+                .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("清理旧派生结果失败: {e}")))?;
+        }
+    }
     let report_path = mintpy_dir
         .join(EOSTAGE_META_DIR)
         .join(CORRECTIONS_REPORT_FILENAME);
@@ -2450,6 +2621,43 @@ pub fn clip_align_workspace(
     })
 }
 
+const MAX_PIPELINE_LOGS_TAIL: usize = 200;
+
+fn append_pipeline_lifecycle_log(
+    logs_tail: &mut Vec<String>,
+    event_sink: Option<&InsarPipelineEventSink>,
+    run_id: &str,
+    workspace_dir: &str,
+    step: &str,
+    line: String,
+) {
+    logs_tail.push(line.clone());
+    if logs_tail.len() > MAX_PIPELINE_LOGS_TAIL {
+        let drop_n = logs_tail.len() - MAX_PIPELINE_LOGS_TAIL;
+        logs_tail.drain(..drop_n);
+    }
+    emit_pipeline_event(
+        event_sink,
+        InsarPipelineEvent::ActivityDelta {
+            run_id: run_id.to_owned(),
+            workspace_dir: workspace_dir.to_owned(),
+            step: step.to_owned(),
+            log_lines: vec![line],
+            timestamp: Utc::now().to_rfc3339(),
+        },
+    );
+}
+
+fn format_lifecycle_duration_ms(ms: u64) -> String {
+    let secs = (ms as f64) / 1000.0;
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        let whole = ms / 1000;
+        format!("{}m {}s", whole / 60, whole % 60)
+    }
+}
+
 fn emit_pipeline_event(sink: Option<&InsarPipelineEventSink>, evt: InsarPipelineEvent) {
     if let Some(cb) = sink {
         cb(evt);
@@ -2581,6 +2789,23 @@ pub fn run_pipeline_with_events(
             Some(&mut logs_tail),
             make_log_cb("probe"),
         )?;
+        let probe_elapsed_ms = probe_t0.elapsed().as_millis() as u64;
+        let needs_clip = probe_val
+            .get("probe")
+            .and_then(|p| p.get("needs_clip_align"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        append_pipeline_lifecycle_log(
+            &mut logs_tail,
+            event_sink.as_ref(),
+            &run_id,
+            &ws_str,
+            "probe",
+            format!(
+                "[probe] completed in {} (needs_clip_align={needs_clip})",
+                format_lifecycle_duration_ms(probe_elapsed_ms)
+            ),
+        );
         emit_pipeline_event(
             event_sink.as_ref(),
             InsarPipelineEvent::StepFinished {
@@ -2588,18 +2813,13 @@ pub fn run_pipeline_with_events(
                 workspace_dir: ws_str.clone(),
                 step: "probe".to_owned(),
                 status: "completed".to_owned(),
-                duration_ms: probe_t0.elapsed().as_millis() as u64,
+                duration_ms: probe_elapsed_ms,
                 fingerprint: None,
                 skipped_cached: false,
                 message: None,
                 timestamp: Utc::now().to_rfc3339(),
             },
         );
-        let needs_clip = probe_val
-            .get("probe")
-            .and_then(|p| p.get("needs_clip_align"))
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
         let aligned_dir = workspace_dir.join("aligned");
         if (req.params.auto_clip_align || needs_clip)
             && !aligned_dir.join("clip_manifest.json").is_file()
@@ -2644,6 +2864,18 @@ pub fn run_pipeline_with_events(
                 Some(&mut logs_tail),
                 make_log_cb("clip_align"),
             )?;
+            let clip_elapsed_ms = clip_t0.elapsed().as_millis() as u64;
+            append_pipeline_lifecycle_log(
+                &mut logs_tail,
+                event_sink.as_ref(),
+                &run_id,
+                &ws_str,
+                "clip_align",
+                format!(
+                    "[clip_align] completed in {}",
+                    format_lifecycle_duration_ms(clip_elapsed_ms)
+                ),
+            );
             emit_pipeline_event(
                 event_sink.as_ref(),
                 InsarPipelineEvent::StepFinished {
@@ -2651,7 +2883,7 @@ pub fn run_pipeline_with_events(
                     workspace_dir: ws_str.clone(),
                     step: "clip_align".to_owned(),
                     status: "completed".to_owned(),
-                    duration_ms: clip_t0.elapsed().as_millis() as u64,
+                    duration_ms: clip_elapsed_ms,
                     fingerprint: None,
                     skipped_cached: false,
                     message: None,
@@ -2687,10 +2919,16 @@ pub fn run_pipeline_with_events(
         };
 
         let coh_table = workspace_dir.join("coherenceSpatialAvg.txt");
-        if let Some(custom_cfg) = req.params.custom_cfg_path.as_deref() {
+        let (custom_cfg_hash, custom_cfg_tropo) = if let Some(custom_cfg) =
+            req.params.custom_cfg_path.as_deref()
+        {
             let text = fs::read_to_string(custom_cfg)
                 .map_err(|e| insar_err("INSAR_CFG_READ", &format!("读取自定义模板失败: {e}")))?;
             write_atomic_bytes(&cfg_path, text.as_bytes())?;
+            (
+                Some(normalize_custom_cfg_hash(&text)),
+                Some(parse_cfg_tropo_method(&text).unwrap_or_else(|| "no".to_owned())),
+            )
         } else {
             let cfg_text = generate_hyp3_mintpy_cfg(
                 &mintpy_dir,
@@ -2699,13 +2937,23 @@ pub fn run_pipeline_with_events(
                 &req.params,
             );
             write_atomic_bytes(&cfg_path, cfg_text.as_bytes())?;
-        }
+            (None, None)
+        };
 
         if req.params.force_restart {
             invalidate_stage_and_downstream(&mintpy_dir, 0);
         }
 
         let effective_unwrap_is_no = resolved_unwrap_method == "no";
+        let resolved_tropo_method = custom_cfg_tropo
+            .clone()
+            .unwrap_or_else(|| resolve_tropo_method(&req.params));
+        let effective_tropo_is_no = resolved_tropo_method == "no";
+        let gacos_signatures = if resolved_tropo_method == "gacos" {
+            collect_gacos_signatures(&workspace_dir)
+        } else {
+            Vec::new()
+        };
 
         let mut prev_fp = "root".to_owned();
         let mut invalidated_downstream = false;
@@ -2713,8 +2961,15 @@ pub fn run_pipeline_with_events(
         let mut base_sha: Option<String> = None;
 
         for (idx, step) in STAGE_ORDER.iter().enumerate() {
-            let fp =
-                compute_portable_stage_fingerprint(step, &prev_fp, &pair_signatures, &req.params);
+            let fp = compute_stage_fingerprint_with_context(
+                step,
+                &prev_fp,
+                &pair_signatures,
+                &gacos_signatures,
+                &req.params,
+                custom_cfg_tropo.as_deref(),
+                custom_cfg_hash.as_deref(),
+            );
 
             if !invalidated_downstream {
                 if let Some(marker) = read_stage_marker(&mintpy_dir, step) {
@@ -2723,16 +2978,54 @@ pub fn run_pipeline_with_events(
                         if marker.timeseries_base_sha256.is_some() {
                             base_sha = marker.timeseries_base_sha256.clone();
                         }
+                        let is_disabled_step = (*step == "correct_unwrap_error"
+                            && effective_unwrap_is_no)
+                            || (*step == "correct_troposphere" && effective_tropo_is_no);
+                        let (rec_status, rec_skipped_cached, rec_message) =
+                            if *step == "correct_unwrap_error" && effective_unwrap_is_no {
+                                (
+                                    "skipped_disabled".to_owned(),
+                                    false,
+                                    Some("unwrap_error_method=no，跳过解缠误差改正".to_owned()),
+                                )
+                            } else if *step == "correct_troposphere" && effective_tropo_is_no {
+                                (
+                                    "skipped_disabled".to_owned(),
+                                    false,
+                                    Some(
+                                        "tropo_method=no，跳过对流层延迟改正（基底保持未改正）"
+                                            .to_owned(),
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "skipped_cached".to_owned(),
+                                    true,
+                                    Some("命中阶段签名缓存，跳过重复计算".to_owned()),
+                                )
+                            };
                         let rec = InsarStageRecord {
                             step: (*step).to_owned(),
-                            status: "skipped_cached".to_owned(),
+                            status: rec_status,
                             fingerprint: fp.clone(),
                             duration_ms: 0,
-                            skipped_cached: true,
+                            skipped_cached: rec_skipped_cached && !is_disabled_step,
                             finished_at: marker.completed_at.clone(),
-                            message: Some("命中阶段签名缓存，跳过重复计算".to_owned()),
+                            message: rec_message,
                         };
                         stages_out.push(rec.clone());
+                        append_pipeline_lifecycle_log(
+                            &mut logs_tail,
+                            event_sink.as_ref(),
+                            &run_id,
+                            &ws_str,
+                            step,
+                            format!(
+                                "[{step}] {} — {}",
+                                rec.status,
+                                rec.message.as_deref().unwrap_or("reused")
+                            ),
+                        );
                         emit_pipeline_event(
                             event_sink.as_ref(),
                             InsarPipelineEvent::StepFinished {
@@ -2742,7 +3035,7 @@ pub fn run_pipeline_with_events(
                                 status: rec.status,
                                 duration_ms: 0,
                                 fingerprint: Some(fp),
-                                skipped_cached: true,
+                                skipped_cached: rec.skipped_cached,
                                 message: rec.message,
                                 timestamp: Utc::now().to_rfc3339(),
                             },
@@ -2756,7 +3049,7 @@ pub fn run_pipeline_with_events(
 
             if *step == "correct_unwrap_error" && effective_unwrap_is_no {
                 let marker = StageDoneMarker {
-                    schema_version: 1,
+                    schema_version: STAGE_MARKER_SCHEMA_VERSION,
                     step: (*step).to_owned(),
                     fingerprint: fp.clone(),
                     prev_fingerprint: prev_fp.clone(),
@@ -2775,6 +3068,14 @@ pub fn run_pipeline_with_events(
                     message: Some("unwrap_error_method=no，跳过解缠误差改正".to_owned()),
                 };
                 stages_out.push(rec.clone());
+                append_pipeline_lifecycle_log(
+                    &mut logs_tail,
+                    event_sink.as_ref(),
+                    &run_id,
+                    &ws_str,
+                    step,
+                    format!("[{step}] skipped_disabled — unwrap_error_method=no"),
+                );
                 emit_pipeline_event(
                     event_sink.as_ref(),
                     InsarPipelineEvent::StepFinished {
@@ -2833,7 +3134,15 @@ pub fn run_pipeline_with_events(
                     );
                 }
             }
-            let stage_result = run_worker_sync_with_logs(
+            if *step == "correct_troposphere" && req.params.custom_cfg_path.is_none() {
+                if let Some(obj) = stage_cfg.as_object_mut() {
+                    obj.insert(
+                        "tropo_method".to_owned(),
+                        serde_json::json!(resolved_tropo_method),
+                    );
+                }
+            }
+            let (stage_res, peak_mem) = run_worker_sync_with_logs(
                 app_data_dir,
                 req.params.conda_env_path.as_deref(),
                 "run_stage",
@@ -2842,62 +3151,7 @@ pub fn run_pipeline_with_events(
                 &controller,
                 Some(&mut logs_tail),
                 make_log_cb(step),
-            );
-            let (stage_res, peak_mem) = match stage_result {
-                Ok(value) => value,
-                Err(err) if is_troposphere_stage_failure(step, &err.code) => {
-                    // MintPy invert_network itself completed; the failure happened in
-                    // the post-MintPy correct_troposphere sub-step. Keep Stage 6
-                    // completed and attribute the failure to Stage 7 in the UI.
-                    let elapsed_ms = t0.elapsed().as_millis() as u64;
-                    let rec = InsarStageRecord {
-                        step: (*step).to_owned(),
-                        status: "completed".to_owned(),
-                        fingerprint: fp.clone(),
-                        duration_ms: elapsed_ms,
-                        skipped_cached: false,
-                        finished_at: Utc::now().to_rfc3339(),
-                        message: Some(
-                            "MintPy invert_network completed; correct_troposphere failed"
-                                .to_owned(),
-                        ),
-                    };
-                    stages_out.push(rec.clone());
-                    emit_pipeline_event(
-                        event_sink.as_ref(),
-                        InsarPipelineEvent::StepFinished {
-                            run_id: run_id.clone(),
-                            workspace_dir: ws_str.clone(),
-                            step: rec.step,
-                            status: rec.status,
-                            duration_ms: elapsed_ms,
-                            fingerprint: Some(fp.clone()),
-                            skipped_cached: false,
-                            message: rec.message,
-                            timestamp: Utc::now().to_rfc3339(),
-                        },
-                    );
-                    let failed_step = "troposphere_corrections".to_owned();
-                    status.current_step = Some(failed_step.clone());
-                    status.stages = stages_out.clone();
-                    status.logs_tail = logs_tail.clone();
-                    status.updated_at = Utc::now().to_rfc3339();
-                    persist_run_status(&mintpy_dir, &status);
-                    runtime.record_status(&run_key, &status);
-                    emit_pipeline_event(
-                        event_sink.as_ref(),
-                        InsarPipelineEvent::StepStarted {
-                            run_id: run_id.clone(),
-                            workspace_dir: ws_str.clone(),
-                            step: failed_step,
-                            step_index: STAGE_ORDER.len() + 2,
-                            timestamp: status.updated_at.clone(),
-                        },
-                    );
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
-            };
+            )?;
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             if let Some(mem) = peak_mem {
                 max_peak_mem = Some(max_peak_mem.map_or(mem, |cur| cur.max(mem)));
@@ -2910,8 +3164,29 @@ pub fn run_pipeline_with_events(
                 base_sha = step_sha.clone();
             }
 
+            let worker_status = stage_res
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("completed");
+            let is_tropo_disabled = *step == "correct_troposphere"
+                && if req.params.custom_cfg_path.is_some() {
+                    worker_status == "skipped_disabled"
+                } else {
+                    effective_tropo_is_no || worker_status == "skipped_disabled"
+                };
+            let rec_status = if is_tropo_disabled {
+                "skipped_disabled".to_owned()
+            } else {
+                "completed".to_owned()
+            };
+            let rec_message = if is_tropo_disabled {
+                Some("tropo_method=no，跳过对流层延迟改正（基底保持未改正）".to_owned())
+            } else {
+                None
+            };
+
             let marker = StageDoneMarker {
-                schema_version: 1,
+                schema_version: STAGE_MARKER_SCHEMA_VERSION,
                 step: (*step).to_owned(),
                 fingerprint: fp.clone(),
                 prev_fingerprint: prev_fp.clone(),
@@ -2922,14 +3197,26 @@ pub fn run_pipeline_with_events(
             write_atomic_json(&stage_marker_path(&mintpy_dir, step), &marker)?;
             let rec = InsarStageRecord {
                 step: (*step).to_owned(),
-                status: "completed".to_owned(),
+                status: rec_status,
                 fingerprint: fp.clone(),
                 duration_ms: elapsed_ms,
                 skipped_cached: false,
                 finished_at: marker.completed_at.clone(),
-                message: None,
+                message: rec_message,
             };
             stages_out.push(rec.clone());
+            append_pipeline_lifecycle_log(
+                &mut logs_tail,
+                event_sink.as_ref(),
+                &run_id,
+                &ws_str,
+                step,
+                format!(
+                    "[{step}] {} in {}",
+                    rec.status,
+                    format_lifecycle_duration_ms(elapsed_ms)
+                ),
+            );
             emit_pipeline_event(
                 event_sink.as_ref(),
                 InsarPipelineEvent::StepFinished {
@@ -2940,7 +3227,7 @@ pub fn run_pipeline_with_events(
                     duration_ms: elapsed_ms,
                     fingerprint: Some(fp.clone()),
                     skipped_cached: false,
-                    message: None,
+                    message: rec.message,
                     timestamp: marker.completed_at,
                 },
             );
@@ -2989,6 +3276,20 @@ pub fn run_pipeline_with_events(
                 "failed".to_owned()
             };
             status.stages = stages_out;
+            append_pipeline_lifecycle_log(
+                &mut logs_tail,
+                event_sink.as_ref(),
+                &run_id,
+                &ws_str,
+                failed_step.as_deref().unwrap_or("pipeline"),
+                format!(
+                    "[{}] {} ({}): {}",
+                    failed_step.as_deref().unwrap_or("pipeline"),
+                    status.state,
+                    err.code,
+                    msg
+                ),
+            );
             status.logs_tail = logs_tail;
             status.error = Some(rx.clone());
             status.updated_at = Utc::now().to_rfc3339();
@@ -3640,20 +3941,29 @@ mod tests {
     }
 
     #[test]
-    fn tropo_method_change_invalidates_invert_stage_cache() {
+    fn tropo_method_change_preserves_invert_and_invalidates_only_correct_troposphere_cache() {
         let ws = temp_test_dir("tropo_cache");
         let stages_dir = ws.join(EOSTAGE_META_DIR).join(STAGES_SUBDIR);
         fs::create_dir_all(&stages_dir).unwrap();
+        fs::write(ws.join("timeseries.h5"), b"raw").unwrap();
+        fs::write(
+            ws.join(EOSTAGE_META_DIR).join("no_timeseries_source.h5"),
+            b"raw",
+        )
+        .unwrap();
         fs::write(ws.join("timeseries_base.h5"), b"base").unwrap();
+        fs::write(ws.join(".eostage_pipeline_tropo"), b"no").unwrap();
+
         let params = InsarPipelineConfigParams::default();
-        let no_tropo_fp =
-            compute_portable_stage_fingerprint("invert_network", "root", &[], &params);
+        let invert_fp = compute_portable_stage_fingerprint("invert_network", "root", &[], &params);
+        let tropo_no_fp =
+            compute_portable_stage_fingerprint("correct_troposphere", &invert_fp, &[], &params);
         write_atomic_json(
             &stage_marker_path(&ws, "invert_network"),
             &StageDoneMarker {
-                schema_version: 1,
+                schema_version: STAGE_MARKER_SCHEMA_VERSION,
                 step: "invert_network".to_owned(),
-                fingerprint: no_tropo_fp.clone(),
+                fingerprint: invert_fp.clone(),
                 prev_fingerprint: "root".to_owned(),
                 duration_ms: 1,
                 completed_at: "2024-01-01T00:00:00Z".to_owned(),
@@ -3661,16 +3971,73 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(stage_cache_is_valid(&ws, "invert_network", &no_tropo_fp));
+        write_atomic_json(
+            &stage_marker_path(&ws, "correct_troposphere"),
+            &StageDoneMarker {
+                schema_version: STAGE_MARKER_SCHEMA_VERSION,
+                step: "correct_troposphere".to_owned(),
+                fingerprint: tropo_no_fp.clone(),
+                prev_fingerprint: invert_fp.clone(),
+                duration_ms: 1,
+                completed_at: "2024-01-01T00:00:00Z".to_owned(),
+                timeseries_base_sha256: Some("abc".to_owned()),
+            },
+        )
+        .unwrap();
+        assert!(stage_cache_is_valid(&ws, "invert_network", &invert_fp));
+        assert!(stage_cache_is_valid(
+            &ws,
+            "correct_troposphere",
+            &tropo_no_fp
+        ));
 
-        for method in ["pyaps", "gacos"] {
+        for method in ["pyaps", "height_correlation", "gacos"] {
             let mut changed = params.clone();
             changed.tropo_method = Some(method.to_owned());
-            let changed_fp =
+            let changed_invert_fp =
                 compute_portable_stage_fingerprint("invert_network", "root", &[], &changed);
-            assert_ne!(changed_fp, no_tropo_fp);
-            assert!(!stage_cache_is_valid(&ws, "invert_network", &changed_fp));
+            let changed_tropo_fp = compute_portable_stage_fingerprint(
+                "correct_troposphere",
+                &changed_invert_fp,
+                &[],
+                &changed,
+            );
+            assert_eq!(
+                changed_invert_fp, invert_fp,
+                "changing tropo_method to {method} must preserve invert_network cache"
+            );
+            assert!(stage_cache_is_valid(
+                &ws,
+                "invert_network",
+                &changed_invert_fp
+            ));
+            assert_ne!(changed_tropo_fp, tropo_no_fp);
+            assert!(!stage_cache_is_valid(
+                &ws,
+                "correct_troposphere",
+                &changed_tropo_fp
+            ));
         }
+
+        // Changing GACOS files must invalidate correct_troposphere (gacos) without touching invert_network
+        let mut gacos_params = params.clone();
+        gacos_params.tropo_method = Some("gacos".to_owned());
+        let g1 = compute_stage_fingerprint_with_tropo_inputs(
+            "correct_troposphere",
+            &invert_fp,
+            &[],
+            &["20240101.ztd:100".to_owned()],
+            &gacos_params,
+        );
+        let g2 = compute_stage_fingerprint_with_tropo_inputs(
+            "correct_troposphere",
+            &invert_fp,
+            &[],
+            &["20240101.ztd:200".to_owned()],
+            &gacos_params,
+        );
+        assert_ne!(g1, g2);
+
         let _ = fs::remove_dir_all(&ws);
     }
 
@@ -3679,6 +4046,12 @@ mod tests {
         let ws = temp_test_dir("legacy_stage_cache");
         let stages_dir = ws.join(EOSTAGE_META_DIR).join(STAGES_SUBDIR);
         fs::create_dir_all(&stages_dir).unwrap();
+        fs::write(ws.join("timeseries.h5"), b"legacy-raw").unwrap();
+        fs::write(
+            ws.join(EOSTAGE_META_DIR).join("no_timeseries_source.h5"),
+            b"legacy-raw",
+        )
+        .unwrap();
         fs::write(ws.join("timeseries_base.h5"), b"legacy-base").unwrap();
         let params = InsarPipelineConfigParams::default();
         let current_fp = compute_portable_stage_fingerprint("invert_network", "root", &[], &params);
@@ -3694,7 +4067,7 @@ mod tests {
             &StageDoneMarker {
                 schema_version: 1,
                 step: "invert_network".to_owned(),
-                fingerprint: legacy_fp,
+                fingerprint: current_fp.clone(),
                 prev_fingerprint: "root".to_owned(),
                 duration_ms: 1,
                 completed_at: "2024-01-01T00:00:00Z".to_owned(),
@@ -4077,8 +4450,28 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
         )
         .unwrap();
 
+        let derived_dir = mintpy_dir.join("derived");
+        fs::create_dir_all(&derived_dir).unwrap();
+        let stale_derived_names = [
+            "timeseries_corrected.h5",
+            "velocity_corrected.h5",
+            "mask_temp_coh.h5",
+            "velocity_preview.png",
+            "velocity_web_mercator.png",
+            "velocity_map_3857.png",
+        ];
+        for name in stale_derived_names {
+            fs::write(derived_dir.join(name), b"stale").unwrap();
+        }
+
         clear_canonical_mode_quality(&mintpy_dir).unwrap();
         assert!(!mode_quality_path(&mintpy_dir).exists());
+        for name in stale_derived_names {
+            assert!(
+                !derived_dir.join(name).exists(),
+                "clear_canonical_mode_quality must remove stale derived/{name}"
+            );
+        }
         let cleared_report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
         assert!(cleared_report.get("mode_quality").is_none());
@@ -4092,6 +4485,68 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
         assert!(!brief.contains("改正质量门禁"));
         assert!(!mode_quality_path(&mintpy_dir).exists());
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn custom_cfg_tropo_method_and_content_hash_drive_stage_fingerprint() {
+        let cfg_pyaps = "\n# comment line\nmintpy.troposphericDelay.method = pyaps\n";
+        let cfg_pyaps_reformatted = "mintpy.troposphericDelay.method = pyaps\n";
+        let cfg_no = "mintpy.troposphericDelay.method = no\n";
+        let cfg_gacos = "mintpy.troposphericDelay.method = gacos\n";
+
+        assert_eq!(parse_cfg_tropo_method(cfg_pyaps).as_deref(), Some("pyaps"));
+        assert_eq!(parse_cfg_tropo_method(cfg_no).as_deref(), Some("no"));
+        assert_eq!(parse_cfg_tropo_method("mintpy.deramp = linear\n"), None);
+
+        let h_pyaps = normalize_custom_cfg_hash(cfg_pyaps);
+        let h_pyaps_reformatted = normalize_custom_cfg_hash(cfg_pyaps_reformatted);
+        let h_no = normalize_custom_cfg_hash(cfg_no);
+        assert_eq!(h_pyaps, h_pyaps_reformatted);
+        assert_ne!(h_pyaps, h_no);
+
+        // Even with params.tropo_method == None, changing custom cfg content or tropo method must invalidate cache.
+        let params = InsarPipelineConfigParams::default();
+        let fp_pyaps = compute_stage_fingerprint_with_context(
+            "correct_troposphere",
+            "inv1",
+            &[],
+            &[],
+            &params,
+            Some("pyaps"),
+            Some(&h_pyaps),
+        );
+        let fp_no = compute_stage_fingerprint_with_context(
+            "correct_troposphere",
+            "inv1",
+            &[],
+            &[],
+            &params,
+            Some("no"),
+            Some(&h_no),
+        );
+        assert_ne!(fp_pyaps, fp_no);
+
+        // GACOS file changes must invalidate custom-cfg gacos correct_troposphere stage.
+        let h_gacos = normalize_custom_cfg_hash(cfg_gacos);
+        let fp_g1 = compute_stage_fingerprint_with_context(
+            "correct_troposphere",
+            "inv1",
+            &[],
+            &["20240101.ztd:100".to_owned()],
+            &params,
+            Some("gacos"),
+            Some(&h_gacos),
+        );
+        let fp_g2 = compute_stage_fingerprint_with_context(
+            "correct_troposphere",
+            "inv1",
+            &[],
+            &["20240101.ztd:250".to_owned()],
+            &params,
+            Some("gacos"),
+            Some(&h_gacos),
+        );
+        assert_ne!(fp_g1, fp_g2);
     }
 
     #[test]
@@ -4342,6 +4797,7 @@ sys.modules["mintpy.cli"] = cli
 spec = importlib.util.spec_from_file_location("insar_worker", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+module._check_pyaps_prerequisites = lambda *_a, **_kw: None
 
 original_cwd = os.getcwd()
 for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
@@ -4359,15 +4815,44 @@ for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
             (mintpy_dir / "interferograms" / "pairA" / "._S1A_unw_phase.tif").write_text("appledouble", encoding="utf-8")
             (mintpy_dir / "aligned" / "pairA" / "._S1A_unw_phase_clip.tif").write_text("appledouble", encoding="utf-8")
             calls.clear()
-            module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
+            inv_res = module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
             assert not [p for p in mintpy_dir.rglob("*") if p.name.startswith("._")], method
-            expected_calls = ["invert_network"] if method == "no" else ["invert_network", "correct_troposphere"]
+            assert calls == ["invert_network"], (method, calls)
+            assert inv_res["timeseries_base_sha256"] is None
+            assert (mintpy_dir / ".eostage" / "no_timeseries_source.h5").is_file()
+
+            calls.clear()
+            tropo_res = module.mode_run_stage({
+                "mintpy_dir": str(mintpy_dir),
+                "cfg_path": str(cfg_path),
+                "step": "correct_troposphere",
+                "tropo_method": method,
+            })
+            expected_calls = [] if method == "no" else ["correct_troposphere"]
             assert calls == expected_calls, (method, calls)
+            expected_status = "skipped_disabled" if method == "no" else "completed"
+            assert tropo_res["status"] == expected_status, (method, tropo_res)
             expected = "raw" if method == "no" else "corrected:" + method
             with h5py.File(mintpy_dir / "timeseries_base.h5", "r") as f:
                 assert f["value"][()].decode() == expected
                 assert f.attrs["EOSTAGE_TROPO"] == method
             assert (mintpy_dir / ".eostage_pipeline_tropo").read_text() == method
+
+            # Switching back to no must restore uncorrected no_timeseries_source.h5 without re-running invert_network.
+            if method != "no":
+                calls.clear()
+                revert_res = module.mode_run_stage({
+                    "mintpy_dir": str(mintpy_dir),
+                    "cfg_path": str(cfg_path),
+                    "step": "correct_troposphere",
+                    "tropo_method": "no",
+                })
+                assert calls == [], calls
+                assert revert_res["status"] == "skipped_disabled"
+                with h5py.File(mintpy_dir / "timeseries_base.h5", "r") as f:
+                    assert f["value"][()].decode() == "raw"
+                    assert f.attrs["EOSTAGE_TROPO"] == "no"
+                assert (mintpy_dir / ".eostage_pipeline_tropo").read_text() == "no"
         finally:
             os.chdir(original_cwd)
 
@@ -4400,15 +4885,21 @@ with tempfile.TemporaryDirectory() as temp_dir:
             "mintpy.solidEarthTides = no\nmintpy.troposphericDelay.method = height_correlation\n",
             encoding="utf-8",
         )
+        module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
         cfg_flags["fail_tropo"] = True
         calls.clear()
         try:
-            module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
+            module.mode_run_stage({
+                "mintpy_dir": str(mintpy_dir),
+                "cfg_path": str(cfg_path),
+                "step": "correct_troposphere",
+                "tropo_method": "height_correlation",
+            })
             raise AssertionError("expected MINTPY_TROPO_STAGE_FAILED")
         except module.WorkerError as we:
             assert we.code == "MINTPY_TROPO_STAGE_FAILED", we.code
         cfg_flags["fail_tropo"] = False
-        assert calls == ["invert_network", "correct_troposphere"]
+        assert calls == ["correct_troposphere"]
     finally:
         os.chdir(original_cwd)
 "#,
@@ -4428,21 +4919,265 @@ with tempfile.TemporaryDirectory() as temp_dir:
     }
 
     #[test]
-    fn troposphere_stage_failure_attribution_helper_only_matches_invert_network_tropo_errors() {
+    fn worker_converts_manual_wgs84_reference_lalo_to_projected_yx_and_validates_bounds() {
+        let ws = temp_test_dir("worker_ref_utm");
+        let worker_path = ws.join("insar_mintpy_worker.py");
+        let runner_path = ws.join("worker_ref_utm_test.py");
+        fs::write(&worker_path, WORKER_PY).unwrap();
+        fs::write(
+            &runner_path,
+            r#"import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+try:
+    import h5py
+except ImportError:
+    class _StubDataset:
+        def __init__(self, value, shape=()):
+            self.value = value
+            self.shape = shape
+
+        def __getitem__(self, key):
+            return self.value
+
+    class _StubFile:
+        def __init__(self, path, mode):
+            self.path = Path(path)
+            self.mode = mode
+            self.data = None
+
+        def __enter__(self):
+            if self.mode == "w":
+                self.data = {"datasets": {}, "attrs": {}}
+            elif self.mode in ("r", "r+"):
+                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            else:
+                raise ValueError(f"unsupported stub h5py mode: {self.mode}")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if exc_type is None and self.mode in ("w", "r+"):
+                self.path.write_text(json.dumps(self.data), encoding="utf-8")
+
+        @property
+        def attrs(self):
+            return self.data["attrs"]
+
+        def create_dataset(self, name, data):
+            self.data["datasets"][name] = data.decode() if isinstance(data, bytes) else data
+
+        def __contains__(self, name):
+            return name in self.data["datasets"]
+
+        def __getitem__(self, name):
+            return _StubDataset(self.data["datasets"][name])
+
+    h5py = types.ModuleType("h5py")
+    h5py.File = _StubFile
+    sys.modules["h5py"] = h5py
+
+# Inject deterministic linear-offset pyproj stub if real pyproj is absent.
+try:
+    import pyproj  # noqa: F401
+except ImportError:
+    class _FakeCRS:
+        def __init__(self, code):
+            self.code = code
+        @classmethod
+        def from_epsg(cls, code):
+            return cls(int(code))
+
+    class _FakeTransformer:
+        def __init__(self, src, dst, always_xy=True):
+            self.src = src.code
+            self.dst = dst.code
+        def transform(self, x, y):
+            if self.src == 4326 and self.dst == 32614:
+                # Deterministic mock around Mexico City (19.43, -99.13) -> (486350, 2148450)
+                return (486350.0 + (x + 99.13) * 100000.0, 2148450.0 + (y - 19.43) * 111000.0)
+            return (x, y)
+
+    pyproj = types.ModuleType("pyproj")
+    pyproj.CRS = _FakeCRS
+    pyproj.Transformer = types.SimpleNamespace(
+        from_crs=lambda src, dst, always_xy=True: _FakeTransformer(src, dst, always_xy=always_xy)
+    )
+    sys.modules["pyproj"] = pyproj
+
+recorded_cfgs = []
+def fake_main(args):
+    recorded_cfgs.append(Path(args[0]).read_text(encoding="utf-8"))
+
+mintpy = types.ModuleType("mintpy")
+cli = types.ModuleType("mintpy.cli")
+cli.smallbaselineApp = types.SimpleNamespace(main=fake_main)
+mintpy.cli = cli
+sys.modules["mintpy"] = mintpy
+sys.modules["mintpy.cli"] = cli
+
+spec = importlib.util.spec_from_file_location("insar_worker", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module._check_pyaps_prerequisites = lambda *_a, **_kw: None
+
+original_cwd = os.getcwd()
+# 1. Projected UTM stack converts manual WGS84 lat,lon -> mintpy.reference.yx
+with tempfile.TemporaryDirectory() as temp_dir:
+    try:
+        mintpy_dir = Path(temp_dir)
+        (mintpy_dir / "inputs").mkdir(parents=True, exist_ok=True)
+        with h5py.File(mintpy_dir / "inputs" / "ifgramStack.h5", "w") as f:
+            f.attrs["EPSG"] = "32614"
+            f.attrs["X_FIRST"] = "480000.0"
+            f.attrs["Y_FIRST"] = "2160000.0"
+            f.attrs["X_STEP"] = "40.0"
+            f.attrs["Y_STEP"] = "-40.0"
+            f.attrs["LENGTH"] = "1000"
+            f.attrs["WIDTH"] = "1000"
+        cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+        cfg_path.write_text("mintpy.reference.lalo = 19.43,-99.13\n", encoding="utf-8")
+        recorded_cfgs.clear()
+        module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "reference_point"})
+        assert len(recorded_cfgs) == 1
+        assert "mintpy.reference.lalo         = no" in recorded_cfgs[0], recorded_cfgs[0]
+        assert "mintpy.reference.yx           =" in recorded_cfgs[0], recorded_cfgs[0]
+        # Original cfg preserves user WGS84 reference_lalo
+        assert "19.43,-99.13" in cfg_path.read_text(encoding="utf-8")
+        # Ephemeral resolved cfg must be removed after run
+        assert not list((mintpy_dir / ".eostage").glob("reference_point_resolved.*.cfg"))
+    finally:
+        os.chdir(original_cwd)
+
+# 2. WGS84 stack leaves mintpy.reference.lalo untouched
+with tempfile.TemporaryDirectory() as temp_dir:
+    try:
+        mintpy_dir = Path(temp_dir)
+        (mintpy_dir / "inputs").mkdir(parents=True, exist_ok=True)
+        with h5py.File(mintpy_dir / "inputs" / "ifgramStack.h5", "w") as f:
+            f.attrs["EPSG"] = "4326"
+            f.attrs["X_FIRST"] = "-100.0"
+            f.attrs["Y_FIRST"] = "20.0"
+            f.attrs["X_STEP"] = "0.001"
+            f.attrs["Y_STEP"] = "-0.001"
+            f.attrs["LENGTH"] = "1000"
+            f.attrs["WIDTH"] = "1000"
+        cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+        cfg_path.write_text("mintpy.reference.lalo = 19.43,-99.13\n", encoding="utf-8")
+        recorded_cfgs.clear()
+        module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "reference_point"})
+        assert len(recorded_cfgs) == 1
+        assert "mintpy.reference.lalo = 19.43,-99.13" in recorded_cfgs[0]
+        assert "mintpy.reference.yx" not in recorded_cfgs[0]
+    finally:
+        os.chdir(original_cwd)
+
+# 3. Out-of-bounds manual WGS84 point raises REF_POINT_OUT_OF_BOUNDS
+with tempfile.TemporaryDirectory() as temp_dir:
+    try:
+        mintpy_dir = Path(temp_dir)
+        (mintpy_dir / "inputs").mkdir(parents=True, exist_ok=True)
+        with h5py.File(mintpy_dir / "inputs" / "ifgramStack.h5", "w") as f:
+            f.attrs["EPSG"] = "32614"
+            f.attrs["X_FIRST"] = "480000.0"
+            f.attrs["Y_FIRST"] = "2160000.0"
+            f.attrs["X_STEP"] = "40.0"
+            f.attrs["Y_STEP"] = "-40.0"
+            f.attrs["LENGTH"] = "50"
+            f.attrs["WIDTH"] = "50"
+        cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+        cfg_path.write_text("mintpy.reference.lalo = 19.43,-99.13\n", encoding="utf-8")
+        try:
+            module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "reference_point"})
+            raise AssertionError("expected REF_POINT_OUT_OF_BOUNDS")
+        except module.WorkerError as we:
+            assert we.code == "REF_POINT_OUT_OF_BOUNDS", we.code
+    finally:
+        os.chdir(original_cwd)
+
+# 4. Malformed reference_lalo raises INVALID_REF_LALO
+try:
+    module.parse_reference_lalo("not-a-coord")
+    raise AssertionError("expected INVALID_REF_LALO")
+except module.WorkerError as we:
+    assert we.code == "INVALID_REF_LALO", we.code
+try:
+    module.parse_reference_lalo("95.0,-99.13")
+    raise AssertionError("expected INVALID_REF_LALO for latitude > 90")
+except module.WorkerError as we:
+    assert we.code == "INVALID_REF_LALO", we.code
+"#,
+        )
+        .unwrap();
+        let output = Command::new(insar_test_python())
+            .arg(&runner_path)
+            .arg(&worker_path)
+            .output()
+            .expect("Python must be available to validate the MintPy worker");
+        assert!(
+            output.status.success(),
+            "MintPy worker UTM reference test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn append_pipeline_lifecycle_log_caps_buffer_and_emits_activity_delta() {
+        let captured = Arc::new(Mutex::new(Vec::<InsarPipelineEvent>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let sink: InsarPipelineEventSink = Arc::new(move |evt| {
+            if let Ok(mut guard) = captured_clone.lock() {
+                guard.push(evt);
+            }
+        });
+        let mut logs_tail = Vec::new();
+        for i in 0..205 {
+            append_pipeline_lifecycle_log(
+                &mut logs_tail,
+                Some(&sink),
+                "run-log-test",
+                "/ws",
+                "modify_network",
+                format!("[modify_network] line {i}"),
+            );
+        }
+        assert_eq!(logs_tail.len(), MAX_PIPELINE_LOGS_TAIL);
+        assert_eq!(
+            logs_tail.first().map(String::as_str),
+            Some("[modify_network] line 5")
+        );
+        assert_eq!(
+            logs_tail.last().map(String::as_str),
+            Some("[modify_network] line 204")
+        );
+        assert_eq!(captured.lock().unwrap().len(), 205);
+    }
+
+    #[test]
+    fn troposphere_stage_failure_attribution_helper_only_matches_correct_troposphere_errors() {
         assert!(is_troposphere_stage_failure(
-            "invert_network",
+            "correct_troposphere",
             "MINTPY_TROPO_STAGE_FAILED"
         ));
         assert!(is_troposphere_stage_failure(
-            "invert_network",
+            "correct_troposphere",
             "MINTPY_TROPO_OUTPUT_MISSING"
+        ));
+        assert!(!is_troposphere_stage_failure(
+            "invert_network",
+            "MINTPY_TROPO_STAGE_FAILED"
         ));
         assert!(!is_troposphere_stage_failure(
             "load_data",
             "MINTPY_TROPO_STAGE_FAILED"
         ));
         assert!(!is_troposphere_stage_failure(
-            "invert_network",
+            "correct_troposphere",
             "INSAR_WORKER_ERROR"
         ));
         assert!(!is_troposphere_stage_failure(

@@ -106,6 +106,8 @@ import {
   sanitizeInsarLiveContextText,
   type InsarRecentErrorInput,
 } from "@/lib/insarLiveContext";
+import { countCompletedInsarSteps } from "@/lib/insarPipelineFormatting";
+import { INSAR_PIPELINE_DISPLAY_STAGE_COUNT } from "@/lib/insarPipelineStages";
 
 export type InsarTabKey = "compose" | "inversion";
 
@@ -1692,9 +1694,7 @@ export function InsarProcessingPage({
     }));
 
     const stageRecords = inversionRuntime?.stageRecords ?? [];
-    const completedSteps = stageRecords
-      .filter((record) => record.status === "completed" || record.status === "cached")
-      .map((record) => record.step);
+    const completedSteps = countCompletedInsarSteps(stageRecords);
     const stageFailed = stageRecords.filter((record) => record.status === "failed").length;
 
     const resultMetrics = inversionRuntime
@@ -1702,7 +1702,7 @@ export function InsarProcessingPage({
           epochs: inversionRuntime.epochCount,
           pairs: inversionRuntime.pairCount,
           steps_completed: completedSteps.length,
-          steps_total: stageRecords.length,
+          steps_total: INSAR_PIPELINE_DISPLAY_STAGE_COUNT,
           steps_failed: stageFailed,
           ...(inversionRuntime.resultMeta ? { summary: inversionRuntime.resultMeta } : {}),
         }
@@ -1897,7 +1897,7 @@ export function InsarProcessingPage({
                   onClick={() => setActiveModule("02")}
                   className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap shrink-0"
                 >
-                  <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <Cloud className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>{t("panels.hyp3.inversionManageJobsBtn")}</span>
                 </button>
               </>
