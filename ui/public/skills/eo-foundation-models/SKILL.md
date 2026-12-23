@@ -14,3 +14,8 @@ description: "Earth observation foundation models & geospatial deep learning wit
 3. **统一传感器辐射定标与通道顺序**：迁移微调 Prithvi、DOFA、SatMAE 或 TorchGeo 预训练权重时，严格核对预训练时使用的 Sentinel-2 L2A / HLS 波长顺序与均值方差归一化系数。
 
 可运行 `TorchGeo` `IntersectionDataset` + `GridGeoSampler` 推理与微调代码见 [references/torchgeo-foundation-inference.md](references/torchgeo-foundation-inference.md)。
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required for local TorchGeo training and inference; downloading pretrained backbone weights needs the token or credentials of the model hub.
+- **Out of scope**: Do not use for classical non-neural classification, for georeferencing raw imagery, or for evaluating models without spatially independent validation.

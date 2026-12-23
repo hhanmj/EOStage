@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Unit tests for the built-in skill boundary gate in sync_builtin_skills_catalog.py."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sync_builtin_skills_catalog as sync  # noqa: E402
+
+VALID_BOUNDARIES = (
+    "# Title\n\nBody.\n\n## Boundaries\n\n"
+    "- **Auth prerequisites**: No credentials are required.\n"
+    "- **Out of scope**: Do not use for unrelated work.\n"
+)
+
+SKILL_WITH_FENCED_FAKE = (
+    "# Title\n\n```markdown\n## Boundaries\n\n- **Auth prerequisites**: fake\n"
+    "- **Out of scope**: not supported\n```\n\n"
+    "## Boundaries\n\n"
+    "- **Auth prerequisites**: No credentials are required.\n"
+    "- **Out of scope**: Do not use for unrelated work.\n\n"
+    "## Appendix\n\n"
+    "```markdown\n## Not a heading inside a fence\n```\n"
+)
+
+
+class ExtractBoundariesSectionTests(unittest.TestCase):
+    def test_returns_declared_section(self) -> None:
+        section = sync.extract_boundaries_section(VALID_BOUNDARIES)
+        self.assertIsNotNone(section)
+        self.assertIn("No credentials are required.", section)
+
+    def test_ignores_heading_inside_a_fenced_code_block(self) -> None:
+        self.assertIsNone(
+            sync.extract_boundaries_section(
+                "# Title\n\n```markdown\n## Boundaries\n\n"
+                "- **Auth prerequisites**: fake\n- **Out of scope**: fake\n```\n"
+            )
+        )
+
+    def test_prefers_the_real_section_over_a_fenced_example(self) -> None:
+        section = sync.extract_boundaries_section(SKILL_WITH_FENCED_FAKE)
+        self.assertIsNotNone(section)
+        self.assertNotIn("fake", section)
+        self.assertIn("No credentials are required.", section)
+
+    def test_fenced_heading_does_not_truncate_the_section(self) -> None:
+        section = sync.extract_boundaries_section(SKILL_WITH_FENCED_FAKE)
+        self.assertIsNotNone(section)
+        self.assertNotIn("Not a heading inside a fence", section)
+
+    def test_missing_section_returns_none(self) -> None:
+        self.assertIsNone(sync.extract_boundaries_section("# Title\n\nBody.\n"))
+
+
+class ValidateBoundariesFileTests(unittest.TestCase):
+    def _validate(self, text: str, name: str = "demo") -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill_dir = root / "ui" / "public" / "skills" / name
+            skill_dir.mkdir(parents=True)
+            path = skill_dir / "SKILL.md"
+            path.write_text(text, encoding="utf-8")
+            return sync.validate_boundaries_file(path, root)
+
+    def test_accepts_a_complete_section(self) -> None:
+        self.assertEqual(self._validate(VALID_BOUNDARIES), [])
+
+    def test_rejects_a_fenced_only_declaration(self) -> None:
+        errors = self._validate(
+            "# Title\n\n```markdown\n## Boundaries\n\n"
+            "- **Auth prerequisites**: none\n- **Out of scope**: not supported\n```\n"
+        )
+        self.assertTrue(any("missing non-empty '## Boundaries'" in e for e in errors), errors)
+
+    def test_rejects_cjk_text_in_the_section(self) -> None:
+        errors = self._validate(
+            "## Boundaries\n\n- **Auth prerequisites**: 无需凭据\n- **Out of scope**: Do not use.\n"
+        )
+        self.assertTrue(any("CJK" in e for e in errors), errors)
+
+    def test_rejects_missing_auth_prerequisite_and_out_of_scope(self) -> None:
+        errors = self._validate("## Boundaries\n\n- Nothing to declare here.\n")
+        self.assertTrue(any("auth prerequisites" in e for e in errors), errors)
+        self.assertTrue(any("out-of-scope" in e for e in errors), errors)
+
+    def test_rejects_oversized_skills(self) -> None:
+        errors = self._validate(VALID_BOUNDARIES + "line\n" * sync.MAX_SKILL_LINES)
+        self.assertTrue(any("exceeds" in e for e in errors), errors)
+
+
+class PluginManifestPathTests(unittest.TestCase):
+    def _fixture(self, root: Path, declared: list[str], on_disk: list[str]) -> None:
+        plugin = root / "runtime" / "plugins" / "eostage-demo-plugin"
+        (plugin / "skills").mkdir(parents=True)
+        (plugin / "plugin.json").write_text(
+            json.dumps(
+                {
+                    "id": "eostage-demo-plugin",
+                    "bundledSkills": [
+                        {"id": f"skill-{index}", "path": path}
+                        for index, path in enumerate(declared)
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        for relative in on_disk:
+            target = plugin / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(VALID_BOUNDARIES, encoding="utf-8")
+
+    def test_exact_declared_paths_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fixture(
+                root,
+                ["skills/skill-0/SKILL.md"],
+                ["skills/skill-0/SKILL.md"],
+            )
+            self.assertEqual(sync.check_plugin_manifest_skill_paths(root), [])
+
+    def test_missing_declared_file_fails_even_with_other_skills_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fixture(
+                root,
+                ["skills/skill-0/SKILL.md", "skills/skill-1/SKILL.md"],
+                ["skills/skill-0/SKILL.md"],
+            )
+            errors = sync.check_plugin_manifest_skill_paths(root)
+            self.assertTrue(
+                any("does not exist: skills/skill-1/SKILL.md" in e for e in errors), errors
+            )
+
+    def test_undeclared_skill_on_disk_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fixture(
+                root,
+                ["skills/skill-0/SKILL.md"],
+                ["skills/skill-0/SKILL.md", "skills/skill-extra/SKILL.md"],
+            )
+            errors = sync.check_plugin_manifest_skill_paths(root)
+            self.assertTrue(any("not declared" in e for e in errors), errors)
+
+    def test_nested_undeclared_path_is_not_forgiven(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fixture(
+                root,
+                ["skills/skill-0/SKILL.md"],
+                ["skills/skill-0/SKILL.md", "skills/nested/skill-0/SKILL.md"],
+            )
+            errors = sync.check_plugin_manifest_skill_paths(root)
+            self.assertTrue(any("skills/nested/skill-0/SKILL.md" in e for e in errors), errors)
+
+    def test_escaping_declared_path_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fixture(root, ["../outside/SKILL.md"], [])
+            errors = sync.check_plugin_manifest_skill_paths(root)
+            self.assertTrue(any("escapes the plugin directory" in e for e in errors), errors)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -431,6 +431,7 @@ impl RunWriter {
                 | "plan"
                 | "plan_refused"
                 | "tool_denied"
+                | "guardrail_rejection"
                 | "conclusion_unparsed"
                 | "outbound_blocked"
                 | "permission"

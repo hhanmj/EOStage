@@ -20,3 +20,7 @@ description: 原生探测与转换 MapGIS 6.x 点 (.wt)、线 (.wl)、区 (.wp) 
 2. **执行转换（`application_mapgis_convert`）**：
    - 输入：`{ "input_path": "D:/geodata/faults.wl", "output_path": "D:/geodata/faults.shp", "scale": 1.0 }`
    - 输出：根据输出后缀生成完整 Shapefile 四件套或 GeoJSON 文件。
+## Boundaries
+
+- **Auth prerequisites**: No authentication required; operates strictly on local filesystem vector files.
+- **Out of scope**: Do not use for remote HTTP/HTTPS URLs, raster imagery conversion, MapGIS 10.x proprietary database geodatabases, or in-place editing of source `.wt`/`.wl`/`.wp` files.

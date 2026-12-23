@@ -159,3 +159,8 @@ reports an outage or maintenance, or that the problem is likely local (network, 
 IFS Cycle 50r1 (12 May 2026) changed the streams. Archived files from before that date (e.g. on
 the AWS mirror) use `scda`/`scwv` for 06/18z IFS runs, which then reached only 90 h, and IFS ENS
 had a control member `cf`. The scripts map stream names automatically from the run date.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; ECMWF Open Data is public under CC BY 4.0 and the helper scripts only need network access to data.ecmwf.int or its mirrors.
+- **Out of scope**: Do not use for operational weather warnings, for archive reanalysis downloads that require a Copernicus CDS API key, or for tropospheric delay correction of InSAR scenes.

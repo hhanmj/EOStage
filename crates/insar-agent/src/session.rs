@@ -1819,7 +1819,12 @@ pub fn model_tools() -> Vec<ToolDescription> {
             // offered, with an open input as before.
             let input =
                 host::plan_input_schema(&tool.tool_id).unwrap_or_else(|| json!({"type": "object"}));
+            // Each step variant carries the tool's own description with its
+            // DO NOT USE FOR negative boundary clauses: a confirmation-level
+            // tool is never directly offered, so this is where the model sees
+            // its boundaries.
             json!({
+                "description": tool.llm_description(),
                 "type": "object", "required": ["tool_id", "input"], "additionalProperties": false,
                 "properties": {
                     "tool_id": {"type": "string", "enum": [tool.tool_id]},
@@ -1834,15 +1839,17 @@ pub fn model_tools() -> Vec<ToolDescription> {
         .filter(|tool| tool.effect == "read" && tool.confirmation == "none")
         .map(|tool| ToolDescription {
             name: tool.tool_id.clone(),
-            description: tool.description.clone(),
+            description: tool.llm_description(),
             parameters: input_schema(&tool.tool_id),
         })
         .collect();
     described.push(ToolDescription {
         name: "propose_plan".into(),
-        description: "Propose workspace AOI updates, search, task creation or task control steps for desktop approval. \
-            request_id, event_id and occurred_at are filled by the host; do not fill them."
-            .into(),
+        description: catalog::runtime_llm_description(
+            "propose_plan",
+            "Propose workspace AOI updates, search, task creation or task control steps for desktop approval. \
+            request_id, event_id and occurred_at are filled by the host; do not fill them.",
+        ),
         parameters: json!({
             "type":"object","required":["steps"],
             "properties":{"steps":{"type":"array","minItems":1,"maxItems":MAX_PLAN_STEPS,"items":{"anyOf": steps}}}
@@ -1850,20 +1857,26 @@ pub fn model_tools() -> Vec<ToolDescription> {
     });
     described.push(ToolDescription {
         name: "ask_user_question".into(),
-        description: "Present a unified structured interactive prompt card (single question or 1 to 4 parallel dimensions with single/multi-select options and custom input) to clarify user preferences before searching or downloading. Pauses the turn until the user submits their answer."
-            .into(),
+        description: catalog::runtime_llm_description(
+            "ask_user_question",
+            "Present a unified structured interactive prompt card (single question or 1 to 4 parallel dimensions with single/multi-select options and custom input) to clarify user preferences before searching or downloading. Pauses the turn until the user submits their answer.",
+        ),
         parameters: input_schema("ask_user_question"),
     });
     described.push(ToolDescription {
         name: "map_workspace_action".into(),
-        description: "Synchronize the map and workbench UI view state: select a scene, toggle preview, switch basemap, fit bounds or open a panel."
-            .into(),
+        description: catalog::runtime_llm_description(
+            "map_workspace_action",
+            "Synchronize the map and workbench UI view state: select a scene, toggle preview, switch basemap, fit bounds or open a panel.",
+        ),
         parameters: input_schema("map_workspace_action"),
     });
     described.push(ToolDescription {
         name: "goal_manifest".into(),
-        description: "Define, bind store-backed batch/task evidence, and check completion status for multi-item scientific data preparation checklists."
-            .into(),
+        description: catalog::runtime_llm_description(
+            "goal_manifest",
+            "Define, bind store-backed batch/task evidence, and check completion status for multi-item scientific data preparation checklists.",
+        ),
         parameters: input_schema("goal_manifest"),
     });
     described
@@ -2215,12 +2228,15 @@ struct PlanRefusal {
     code: &'static str,
     /// One of `steps_invalid`, `tool_forbidden`, `tool_not_plannable`,
     /// `input_invalid`, `aoi_unavailable`, `output_dir_invalid`,
-    /// `selection_invalid`, `task_not_found`, `session_gone`,
-    /// `store_unavailable`, `record_failed`, `plan_invalid`.
+    /// `selection_invalid`, `task_not_found`, `guardrail_rejected`,
+    /// `session_gone`, `store_unavailable`, `record_failed`, `plan_invalid`.
     reason: &'static str,
     step: Option<usize>,
     tool_id: Option<String>,
     detail: Option<String>,
+    /// Set when a declared negative capability boundary refused the step.
+    /// Boxed so the refusal stays a small `Err` value.
+    guardrail: Option<Box<guardrails::GuardrailRejection>>,
 }
 impl PlanRefusal {
     fn new(error: HostError, reason: &'static str) -> Self {
@@ -2230,6 +2246,7 @@ impl PlanRefusal {
             step: None,
             tool_id: None,
             detail: None,
+            guardrail: None,
         }
     }
     fn at(mut self, step: usize, tool_id: &str) -> Self {
@@ -2239,6 +2256,10 @@ impl PlanRefusal {
     }
     fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+    fn guardrail(mut self, rejection: guardrails::GuardrailRejection) -> Self {
+        self.guardrail = Some(Box::new(rejection));
         self
     }
     /// One plain sentence for the user (no implementation terms).
@@ -2260,6 +2281,7 @@ impl PlanRefusal {
             "circuit_breaker_tripped" => {
                 "该区域与数据源的同类检索已触发零结果熔断，不能继续重复检索。"
             }
+            "guardrail_rejected" => "计划里的这一步超出了该工具声明的能力边界，已拒绝执行。",
             "output_dir_invalid" => "计划里的下载目录不是有效的本机文件夹。",
             "selection_invalid" => "所选产品不属于这次检索结果，或有重复。",
             "task_not_found" => "计划要操作的任务不存在。",
@@ -2297,6 +2319,10 @@ impl PlanRefusal {
                 "请停止修改时间范围重复检索；请直接向用户说明零结果原因，或调用 ask_user_question 提供改搜极化、换数据源或调整区域等选项。"
                     .into()
             }
+            "guardrail_rejected" => match &self.guardrail {
+                Some(rejection) => rejection.hint_zh(),
+                None => "按 detail 改用能完成该操作的工具，不要重复提交同一个步骤。".into(),
+            },
             // Plain text: a quoted JSON fragment here would be escaped in
             // the nested result and make it unsendable (see `nested_safe`).
             "output_dir_invalid" => {
@@ -2326,7 +2352,7 @@ impl PlanRefusal {
             .map(|detail| detail.chars().take(MAX_DETAIL_CHARS).collect::<String>());
         // The detail may quote model input; a value that is not trace-safe
         // would make the next request body unsendable, so it is replaced.
-        nested_safe(host::sanitize(&json!({
+        let mut payload = json!({
             "error": "plan_refused",
             "code": self.code,
             "reason": self.reason,
@@ -2338,7 +2364,17 @@ impl PlanRefusal {
             "missing_fields": missing,
             "detail": detail,
             "expected_input": expected,
-        })))
+        });
+        if let Some(rejection) = &self.guardrail {
+            payload["guardrail"] = json!({
+                "code": rejection.code,
+                "tool_id": rejection.tool_id,
+                "violated_scenario": rejection.violated_scenario,
+                "suggested_tool_id": rejection.suggested_tool_id,
+                "user_message": rejection.user_message,
+            });
+        }
+        nested_safe(host::sanitize(&payload))
     }
 }
 const MAX_DETAIL_CHARS: usize = 300;
@@ -2471,6 +2507,12 @@ impl ToolDenial {
     }
     fn of_execution(error: &ExecutionError, tool_id: &str, input: &Value) -> Self {
         match error {
+            ExecutionError::Guardrail(rejection) => {
+                let mut denial =
+                    Self::new(HostError::Invalid.code(), "guardrail_rejected", tool_id);
+                denial.detail = Some(rejection.user_message.clone());
+                denial
+            }
             ExecutionError::Service(class) => Self::of_service(*class, tool_id),
             ExecutionError::ResultUnknown => {
                 Self::new(HostError::Invalid.code(), "result_unknown", tool_id)
@@ -2509,6 +2551,7 @@ impl ToolDenial {
             "repeated_result" => "同一个操作连续返回了相同的结果。",
             "record_failed" => "运行记录写入失败。",
             "not_authorized" => "这一步与批准的计划不一致，或已无法按批准的内容执行。",
+            "guardrail_rejected" => "这个操作超出了工具声明的能力边界，已拒绝执行。",
             "store_unavailable" => "本机数据库暂时不可用。",
             _ => "服务拒绝了这个请求。",
         }
@@ -2553,6 +2596,9 @@ impl ToolDenial {
             }
             ("repeated_result", _) => "不要再重复同一个操作；把卡住的原因告诉用户。".into(),
             ("not_authorized", _) => "重新读取当前状态后提交新的计划。".into(),
+            ("guardrail_rejected", _) => {
+                "按 detail 里的边界说明改用能完成该操作的工具，不要重复同一个调用。".into()
+            }
             _ => "不要立即重复同一个调用；把原因告诉用户。".into(),
         }
     }
@@ -7457,6 +7503,32 @@ where
             );
         };
         round("running", false, None);
+        // Declared negative capability boundaries are enforced before anything
+        // else on every direct tool call: the host-extracted message channel and
+        // the raw arguments both reach this check, and a rejection never touches
+        // the service, the Store or the file system.
+        {
+            let guard_ctx = guardrails::GuardrailContext {
+                message_file: self.local.message_file.as_deref(),
+                message_dir: self.local.message_dir.as_deref(),
+                user_text: &self.local.user_text,
+            };
+            if let Some(rejection) = guardrails::evaluate_pre_execution_guardrails_with_context(
+                &call.name,
+                &call.arguments,
+                &guard_ctx,
+            ) {
+                self.note_failure();
+                let result = host::sanitize(&rejection.result());
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_guardrail_rejection(writer, &rejection.event(), None);
+                    self.host.record_denial(writer, &rejection.event());
+                });
+                round("failed", true, Some(&result));
+                return Ok(result);
+            }
+        }
         let mut local_file_args = call.arguments.clone();
         resolve_local_file_message_dir(
             &call.name,
@@ -9283,6 +9355,36 @@ where
                 writer,
                 "tool_denied",
                 &json!({"reason": event["reason"], "code": event["code"]}),
+            );
+        }
+    }
+
+    /// A `guardrail_rejection` run event: a declared negative capability
+    /// boundary refused a direct call or a plan step. A payload the run record
+    /// refuses still leaves the code and the redirect target.
+    fn record_guardrail_rejection(
+        &self,
+        writer: &mut RunWriter,
+        event: &Value,
+        step: Option<(&str, usize)>,
+    ) {
+        let mut payload = event.clone();
+        if let Some((plan_id, index)) = step {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("plan_id".into(), json!(plan_id));
+                obj.insert("step".into(), json!(index));
+            }
+        }
+        if self.trace(writer, "guardrail_rejection", &payload).is_err() {
+            let _ = self.trace(
+                writer,
+                "guardrail_rejection",
+                &json!({
+                    "reason": event["reason"],
+                    "code": event["code"],
+                    "tool_id": event["tool_id"],
+                    "suggested_tool_id": event["suggested_tool_id"],
+                }),
             );
         }
     }
@@ -13732,6 +13834,37 @@ where
                 obj.remove("_eostage_approval_plan_id");
                 obj.remove("_resolved_host_input_path");
             }
+            // A proposed step is checked against the tool's declared negative
+            // capability boundaries before it can be frozen, auto-approved or
+            // shown on the approval card.
+            {
+                let guard_ctx = guardrails::GuardrailContext {
+                    message_file: local.message_file.as_deref(),
+                    message_dir: local.message_dir.as_deref(),
+                    user_text: &local.user_text,
+                };
+                if let Some(rejection) = guardrails::evaluate_pre_execution_guardrails_with_context(
+                    tool_id, &input, &guard_ctx,
+                ) {
+                    let _ = self.trace(
+                        writer,
+                        "guardrail_rejection",
+                        &json!({
+                            "reason": "guardrail_rejected",
+                            "plan_id": plan_id,
+                            "step": index,
+                            "tool_id": tool_id,
+                            "code": rejection.code,
+                            "violated_scenario": rejection.violated_scenario,
+                            "suggested_tool_id": rejection.suggested_tool_id,
+                            "user_message": rejection.user_message,
+                        }),
+                    );
+                    return Err(refuse("guardrail_rejected")
+                        .detail(rejection.user_message.clone())
+                        .guardrail(rejection));
+                }
+            }
             if is_ext_gis {
                 let encoded_len = serde_json::to_vec(&input)
                     .map(|bytes| bytes.len())
@@ -15684,6 +15817,27 @@ where
                         done["output_dir_note_zh"] = json!(output_dir_note_zh(source));
                     }
                     results.push(done);
+                }
+                Err(ExecutionError::Guardrail(rejection)) => {
+                    progress(index, tool_id, "failed", vec![]);
+                    let mut result = host::sanitize(&rejection.result());
+                    let _ = Self::with_shared_writer(
+                        &parked.state.writer,
+                        &parked.state.force_sealed,
+                        |writer| {
+                            self.record_guardrail_rejection(
+                                writer,
+                                &rejection.event(),
+                                Some((&plan_id, index)),
+                            );
+                            self.record_denial(writer, &rejection.event());
+                        },
+                    );
+                    result["tool_id"] = json!(tool_id);
+                    result["status"] = json!("failed");
+                    results.push(result);
+                    status = "failed";
+                    break;
                 }
                 Err(ExecutionError::Plan(PlanError::Expired)) => {
                     progress(index, tool_id, "expired", vec![]);

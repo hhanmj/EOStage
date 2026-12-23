@@ -71,3 +71,8 @@ Deliver structured GEE outputs containing:
 1. Selected collection(s), cloud/QA mask rule, radiometric scaling formula, and temporal compositing method.
 2. Client/server safety checks (`maxPixels`, `tileScale`, chunking/export route, EECU guardrail notes).
 3. Data-layer provenance ledger and verification result (preflight sample stats, accuracy/Olofsson CI if classifying, or verified output file/task status).
+
+## Boundaries
+
+- **Auth prerequisites**: Any Earth Engine computation needs Earth Engine OAuth credentials and a Cloud project; the methodology guidance alone needs no credentials.
+- **Out of scope**: Do not use for running local GDAL commands, for bypassing Earth Engine compute quotas, or for claiming cloud exports that were never executed.

@@ -114,6 +114,12 @@ jobs:
       - name: Check bundled skills catalog sync (disk <-> manifest <-> generated TS)
         run: python3 scripts/sync_builtin_skills_catalog.py --check
 
+      - name: Check built-in and plugin skill boundaries
+        run: python3 scripts/sync_builtin_skills_catalog.py --check-boundaries
+
+      - name: Run built-in skill boundary gate unit tests
+        run: python3 -m unittest scripts/test_sync_builtin_skills_catalog.py
+
       - name: Test bundled skill Python scripts
         run: |
           set -euo pipefail
@@ -141,6 +147,10 @@ jobs:
           node-version: "24.14.1"
           cache: npm
           cache-dependency-path: ui/package-lock.json
+
+      - name: Check generated v3 contract bindings are in sync
+        if: needs.changes.outputs.docs_only != 'true'
+        run: node scripts/generate_v3_contracts.mjs --check
 
       - name: Install frontend dependencies
         if: needs.changes.outputs.docs_only != 'true'

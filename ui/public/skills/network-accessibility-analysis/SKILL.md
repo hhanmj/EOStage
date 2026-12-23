@@ -154,3 +154,8 @@ does not model transit. GTFS feeds must come from the user.
 - **Failure modes:** withhold access claims for disconnected graphs, wrong mode or turn rules, expired GTFS service, excessive snapping, Euclidean substitution, or unstable departure-time results.
 - **Deliverables:** network provenance, assumptions and cost function, routes or OD matrix, isochrones or access metrics, unreachable-case report, validation evidence, and equity caveats.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before using network, GTFS, or routing APIs and archive source dates.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required: OSM road networks are fetched from public OSM and Overpass services through OSMnx without an access token; local graph analysis needs none.
+- **Out of scope**: Do not use for Euclidean buffer proxies of accessibility, for satellite image analysis, or for multi-criteria suitability scoring.
