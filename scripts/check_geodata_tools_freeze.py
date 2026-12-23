@@ -340,6 +340,44 @@ def _extract_strings_from_pattern(pattern_text: str, *, context: str) -> set[str
     return keys
 
 
+def _skip_trivia(text: str, pos: int) -> int:
+    """Skip ASCII whitespace, line comments, and nested block comments."""
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        nxt = text[pos + 1] if pos + 1 < n else ""
+        if ch.isspace():
+            pos += 1
+            continue
+        if ch == "/" and nxt == "/":
+            nl = text.find("\n", pos + 2)
+            pos = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and nxt == "*":
+            pos = _skip_block_comment(text, pos)
+            continue
+        break
+    return pos
+
+
+def _arm_continues_after_block(text: str, pos_after_brace: int) -> bool:
+    """Return True if a depth-0 match-arm block closing `}` does not end the arm."""
+    cursor = _skip_trivia(text, pos_after_brace)
+    n = len(text)
+    if cursor >= n:
+        return True
+    ch = text[cursor]
+    if ch in ",.;?+-*/%^&<>":
+        return True
+    if text.startswith(("==", "!=", "<=", ">=", "&&", "||"), cursor):
+        return True
+    for kw in ("else", "as"):
+        kw_end = cursor + len(kw)
+        if text.startswith(kw, cursor) and (kw_end >= n or not _is_ident_char(text[kw_end])):
+            return True
+    return False
+
+
 def extract_top_level_match_arm_keys(match_block: str, *, context: str = "match dataset") -> set[str]:
     """Extract validated string keys only from top-level arm patterns (LHS of `=>`)."""
     inner = match_block[1:-1]
@@ -377,7 +415,12 @@ def extract_top_level_match_arm_keys(match_block: str, *, context: str = "match 
         elif ch in "})]":
             if depth > 0:
                 depth -= 1
-                if depth == 0 and not in_pattern and ch == "}":
+                if (
+                    depth == 0
+                    and not in_pattern
+                    and ch == "}"
+                    and not _arm_continues_after_block(inner, pos + 1)
+                ):
                     in_pattern = True
                     pat_start = pos + 1
         elif depth == 0 and in_pattern and ch == "=" and nxt == ">":

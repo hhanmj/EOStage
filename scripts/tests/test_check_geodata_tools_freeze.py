@@ -329,6 +329,83 @@ pub fn first_fn(dataset: String) -> Result<(), String> {
         keys = freeze_mod.extract_geodata_dispatch_keys(SYNTHETIC_GEODATA_RS)
         self.assertEqual(keys, {"alpha_ds", "beta_ds"})
 
+    def test_conditional_and_chained_arm_bodies_do_not_leak_into_patterns(self) -> None:
+        cases = [
+            (
+                "if_else_with_comma",
+                """\
+pub fn dispatch(dataset: String, flag: bool) -> Result<(), String> {
+    match dataset.as_str() {
+        "alpha_ds" => if flag { Ok(()) } else { Err("network request failed".into()) },
+        "beta_ds" => Ok(()),
+        _ => Err("unsupported".into()),
+    }
+}
+""",
+            ),
+            (
+                "if_else_without_comma",
+                """\
+pub fn dispatch(dataset: String, flag: bool) -> Result<(), String> {
+    match dataset.as_str() {
+        "alpha_ds" => if flag { Ok(()) } else { Err("network request failed".into()) }
+        "beta_ds" => Ok(()),
+        _ => Err("unsupported".into()),
+    }
+}
+""",
+            ),
+            (
+                "if_else_if_else_with_comment",
+                """\
+pub fn dispatch(dataset: String, a: bool, b: bool) -> Result<(), String> {
+    match dataset.as_str() {
+        "alpha_ds" => if a { Ok(()) } /* branch */ else if b { Ok(()) } else { return Err("foo/bar".into()); }
+        "beta_ds" => Ok(()),
+        _ => Err("unsupported".into()),
+    }
+}
+""",
+            ),
+            (
+                "block_chained_method_and_try",
+                """\
+pub fn dispatch(dataset: String, mode: u8) -> Result<(), String> {
+    match dataset.as_str() {
+        "alpha_ds" => match mode {
+            1 => Ok("first"),
+            _ => Err("network/failure"),
+        }.map_err(str::to_owned)?,
+        "beta_ds" => {
+            Ok("second")
+        }.map_err(|_| "bad error string".to_owned()),
+        _ => Err("unsupported".into()),
+    }
+}
+""",
+            ),
+        ]
+        for label, src in cases:
+            with self.subTest(label=label):
+                self.assertEqual(freeze_mod.extract_geodata_dispatch_keys(src), {"alpha_ds", "beta_ds"})
+
+                # A genuinely new dataset arm AFTER such an arm must still fail closed.
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    mutated = src.replace(
+                        '_ => Err("unsupported".into()),',
+                        '"brand_new_ds" => Ok(()),\n        _ => Err("unsupported".into()),',
+                    )
+                    write_fixture(
+                        root,
+                        geodata_text=mutated,
+                        max_lines=len(mutated.splitlines()),
+                        max_pub_fns=2,
+                    )
+                    proc = run_cli("--root", str(root))
+                    self.assertEqual(proc.returncode, 1, msg=f"{label}: {proc.stderr}")
+                    self.assertIn("brand_new_ds", proc.stderr, msg=label)
+
 
 class ErrorPrescriptionsContractTests(unittest.TestCase):
     def test_error_prescriptions_registry_schema_and_hygiene(self) -> None:
