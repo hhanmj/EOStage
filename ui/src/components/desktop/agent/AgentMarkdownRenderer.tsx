@@ -6,7 +6,7 @@
  * Raw `<think>` / `<thinking>` blocks are defensively quarantined and never rendered in prose.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Download, Maximize2, WrapText, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -1874,15 +1874,224 @@ function MarkdownTableView({
   );
 }
 
-export function AgentMarkdownRenderer({
+/**
+ * Splits streaming Markdown into an immutable `stablePrefix` (completed blocks
+ * separated by a top-level blank line outside any open fenced code block,
+ * display math block, or `<think>` tag) and a trailing `activeTail` that is
+ * still receiving tokens. Guarantees O(T) incremental block parsing during
+ * streaming instead of O(T^2) full-document re-parsing on every chunk.
+ */
+export function splitStreamingMarkdownPrefix(markdown: string): {
+  stablePrefix: string;
+  activeTail: string;
+} {
+  if (!markdown) {
+    return { stablePrefix: "", activeTail: "" };
+  }
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  let offset = 0;
+  let lastSafeSplit = 0;
+  let openFenceChar: "`" | "~" | null = null;
+  let openFenceLen = 0;
+  let inDollarMath = false;
+  let inBracketMath = false;
+  let inThinkTag = false;
+
+  while (offset < normalized.length) {
+    const nlIdx = normalized.indexOf("\n", offset);
+    const lineEnd = nlIdx === -1 ? normalized.length : nlIdx;
+    const line = normalized.slice(offset, lineEnd);
+    const trimmed = line.trim();
+    const nextOffset = nlIdx === -1 ? normalized.length : nlIdx + 1;
+
+    // Track inline <think>/<thinking> boundaries defensively
+    if (!openFenceChar) {
+      const lower = trimmed.toLowerCase();
+      if (lower.includes("<think>") || lower.includes("<thinking>")) {
+        inThinkTag = true;
+      }
+      if (lower.includes("</think>") || lower.includes("</thinking>")) {
+        inThinkTag = false;
+      }
+    }
+
+    // Track fenced code blocks (``` or ~~~)
+    if (openFenceChar) {
+      const closeRe =
+        openFenceChar === "`"
+          ? new RegExp(`^\`{${openFenceLen},}\\s*$`)
+          : new RegExp(`^~{${openFenceLen},}\\s*$`);
+      if (closeRe.test(trimmed)) {
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+    } else {
+      const openMatch = trimmed.match(/^(`{3,}|~{3,})/);
+      if (openMatch) {
+        openFenceChar = openMatch[1][0] as "`" | "~";
+        openFenceLen = openMatch[1].length;
+      } else {
+        // Track display math blocks ($$...$$ and \[...\])
+        if (trimmed === "$$") {
+          inDollarMath = !inDollarMath;
+        } else if (
+          trimmed.startsWith("$$") &&
+          (!trimmed.endsWith("$$") || trimmed.length === 2)
+        ) {
+          inDollarMath = !inDollarMath;
+        } else if (trimmed.endsWith("$$") && inDollarMath) {
+          inDollarMath = false;
+        }
+
+        if (trimmed.startsWith("\\[") && !trimmed.includes("\\]")) {
+          inBracketMath = true;
+        } else if (inBracketMath && trimmed.includes("\\]")) {
+          inBracketMath = false;
+        }
+      }
+    }
+
+    // A blank line outside all open multi-line structures safely terminates
+    // all preceding blocks (paragraphs, lists, tables, blockquotes, fences).
+    if (
+      nlIdx !== -1 &&
+      trimmed.length === 0 &&
+      !openFenceChar &&
+      !inDollarMath &&
+      !inBracketMath &&
+      !inThinkTag
+    ) {
+      lastSafeSplit = nextOffset;
+    }
+
+    offset = nextOffset;
+  }
+
+  if (lastSafeSplit <= 0) {
+    return { stablePrefix: "", activeTail: normalized };
+  }
+  return {
+    stablePrefix: normalized.slice(0, lastSafeSplit),
+    activeTail: normalized.slice(lastSafeSplit),
+  };
+}
+
+interface AgentMarkdownBlockItemProps {
+  block: BlockNode;
+  blockKey: string;
+  sourceMap?: ReadonlyMap<string, AgentVerifiedWebSource>;
+  showTrailingCaret: boolean;
+}
+
+const AgentMarkdownBlockItem = React.memo(function AgentMarkdownBlockItem({
+  block,
+  blockKey,
+  sourceMap,
+  showTrailingCaret,
+}: AgentMarkdownBlockItemProps) {
+  switch (block.type) {
+    case "heading": {
+      const children = renderInlineNodes(parseInlineNodes(block.text), blockKey, sourceMap);
+      if (block.level === 1) {
+        return (
+          <h2 className="text-base font-semibold text-sp-text tracking-tight pt-1">
+            {children}
+          </h2>
+        );
+      }
+      if (block.level === 2) {
+        return (
+          <h3 className="text-sm font-semibold text-sp-text tracking-tight pt-1">
+            {children}
+          </h3>
+        );
+      }
+      return (
+        <h4 className="text-xs font-semibold text-sp-text tracking-tight pt-0.5">
+          {children}
+        </h4>
+      );
+    }
+
+    case "code_block":
+      return <FencedCodeBlockView language={block.language} code={block.code} />;
+
+    case "math_block":
+      return renderLatexFormula(block.latex, true, blockKey);
+
+    case "blockquote":
+      return (
+        <blockquote className="border-l-2 border-sp-accent pl-3 py-0.5 text-sp-text-secondary space-y-1 m-0">
+          {block.lines.map((ln, lIdx) => (
+            <div key={`${blockKey}-q-${lIdx}`}>
+              {renderInlineNodes(parseInlineNodes(ln), `${blockKey}-q-${lIdx}`, sourceMap)}
+            </div>
+          ))}
+        </blockquote>
+      );
+
+    case "ul":
+      return (
+        <ul className="list-disc pl-5 space-y-1 m-0">
+          {block.items.map((item, iIdx) => (
+            <li key={`${blockKey}-li-${iIdx}`} className="text-sp-text">
+              {renderInlineNodes(parseInlineNodes(item), `${blockKey}-li-${iIdx}`, sourceMap)}
+            </li>
+          ))}
+        </ul>
+      );
+
+    case "ol":
+      return (
+        <ol start={block.start} className="list-decimal pl-5 space-y-1 m-0">
+          {block.items.map((item, iIdx) => (
+            <li key={`${blockKey}-oli-${iIdx}`} className="text-sp-text">
+              {renderInlineNodes(parseInlineNodes(item), `${blockKey}-oli-${iIdx}`, sourceMap)}
+            </li>
+          ))}
+        </ol>
+      );
+
+    case "table":
+      return (
+        <MarkdownTableView
+          headers={block.headers}
+          alignments={block.alignments}
+          rows={block.rows}
+          keyPrefix={blockKey}
+          sourceMap={sourceMap}
+        />
+      );
+
+    case "hr":
+      return <hr className="border-0 border-t border-sp-line my-2" />;
+
+    case "paragraph":
+      return (
+        <p className="m-0 whitespace-pre-wrap">
+          {block.lines.map((ln, lIdx) => (
+            <React.Fragment key={`${blockKey}-p-${lIdx}`}>
+              {lIdx > 0 && "\n"}
+              {renderInlineNodes(parseInlineNodes(ln), `${blockKey}-p-${lIdx}`, sourceMap)}
+            </React.Fragment>
+          ))}
+          {showTrailingCaret && (
+            <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
+          )}
+        </p>
+      );
+  }
+});
+
+export const AgentMarkdownRenderer = React.memo(function AgentMarkdownRenderer({
   content,
   className,
   compact = false,
   streaming = false,
   webSources,
 }: AgentMarkdownRendererProps) {
-  const { answerMarkdown } = splitInlineThink(content);
-  const sourceMap = React.useMemo(() => {
+  const { answerMarkdown } = useMemo(() => splitInlineThink(content), [content]);
+  const sourceMap = useMemo(() => {
     if (!webSources || webSources.length === 0) return undefined;
     const map = new Map<string, AgentVerifiedWebSource>();
     for (const src of webSources) {
@@ -1893,11 +2102,41 @@ export function AgentMarkdownRenderer({
     return map;
   }, [webSources]);
 
-  if (!answerMarkdown || answerMarkdown.trim().length === 0) {
+  const incrementalCacheRef = useRef<{
+    prefix: string;
+    blocks: BlockNode[];
+  }>({ prefix: "", blocks: [] });
+
+  const blocks = useMemo(() => {
+    if (!answerMarkdown || answerMarkdown.trim().length === 0) {
+      incrementalCacheRef.current = { prefix: "", blocks: [] };
+      return [] as BlockNode[];
+    }
+    if (!streaming) {
+      incrementalCacheRef.current = { prefix: "", blocks: [] };
+      return parseMarkdownBlocks(answerMarkdown);
+    }
+    const { stablePrefix, activeTail } = splitStreamingMarkdownPrefix(answerMarkdown);
+    const cache = incrementalCacheRef.current;
+    let stableBlocks = cache.blocks;
+    if (stablePrefix !== cache.prefix) {
+      if (stablePrefix.length > cache.prefix.length && stablePrefix.startsWith(cache.prefix)) {
+        const newlyCompleted = stablePrefix.slice(cache.prefix.length);
+        const addedBlocks = parseMarkdownBlocks(newlyCompleted);
+        stableBlocks = addedBlocks.length > 0 ? [...cache.blocks, ...addedBlocks] : cache.blocks;
+      } else {
+        stableBlocks = stablePrefix ? parseMarkdownBlocks(stablePrefix) : [];
+      }
+      incrementalCacheRef.current = { prefix: stablePrefix, blocks: stableBlocks };
+    }
+    const tailBlocks = activeTail.trim().length > 0 ? parseMarkdownBlocks(activeTail) : [];
+    return tailBlocks.length > 0 ? [...stableBlocks, ...tailBlocks] : stableBlocks;
+  }, [answerMarkdown, streaming]);
+
+  if (blocks.length === 0) {
     return null;
   }
 
-  const blocks = parseMarkdownBlocks(answerMarkdown);
   const lastBlock = blocks[blocks.length - 1];
   const trailingCaretInParagraph = streaming && lastBlock?.type === "paragraph";
 
@@ -1912,106 +2151,19 @@ export function AgentMarkdownRenderer({
     >
       {blocks.map((block, bIdx) => {
         const key = `md-b-${bIdx}`;
-        switch (block.type) {
-          case "heading": {
-            const children = renderInlineNodes(parseInlineNodes(block.text), key, sourceMap);
-            if (block.level === 1) {
-              return (
-                <h2 key={key} className="text-base font-semibold text-sp-text tracking-tight pt-1">
-                  {children}
-                </h2>
-              );
-            }
-            if (block.level === 2) {
-              return (
-                <h3 key={key} className="text-sm font-semibold text-sp-text tracking-tight pt-1">
-                  {children}
-                </h3>
-              );
-            }
-            return (
-              <h4 key={key} className="text-xs font-semibold text-sp-text tracking-tight pt-0.5">
-                {children}
-              </h4>
-            );
-          }
-
-          case "code_block":
-            return <FencedCodeBlockView key={key} language={block.language} code={block.code} />;
-
-          case "math_block":
-            return renderLatexFormula(block.latex, true, key);
-
-          case "blockquote":
-            return (
-              <blockquote
-                key={key}
-                className="border-l-2 border-sp-accent pl-3 py-0.5 text-sp-text-secondary space-y-1 m-0"
-              >
-                {block.lines.map((ln, lIdx) => (
-                  <div key={`${key}-q-${lIdx}`}>
-                    {renderInlineNodes(parseInlineNodes(ln), `${key}-q-${lIdx}`, sourceMap)}
-                  </div>
-                ))}
-              </blockquote>
-            );
-
-          case "ul":
-            return (
-              <ul key={key} className="list-disc pl-5 space-y-1 m-0">
-                {block.items.map((item, iIdx) => (
-                  <li key={`${key}-li-${iIdx}`} className="text-sp-text">
-                    {renderInlineNodes(parseInlineNodes(item), `${key}-li-${iIdx}`, sourceMap)}
-                  </li>
-                ))}
-              </ul>
-            );
-
-          case "ol":
-            return (
-              <ol key={key} start={block.start} className="list-decimal pl-5 space-y-1 m-0">
-                {block.items.map((item, iIdx) => (
-                  <li key={`${key}-oli-${iIdx}`} className="text-sp-text">
-                    {renderInlineNodes(parseInlineNodes(item), `${key}-oli-${iIdx}`, sourceMap)}
-                  </li>
-                ))}
-              </ol>
-            );
-
-          case "table":
-            return (
-              <MarkdownTableView
-                key={key}
-                headers={block.headers}
-                alignments={block.alignments}
-                rows={block.rows}
-                keyPrefix={key}
-                sourceMap={sourceMap}
-              />
-            );
-
-          case "hr":
-            return <hr key={key} className="border-0 border-t border-sp-line my-2" />;
-
-          case "paragraph":
-            return (
-              <p key={key} className="m-0 whitespace-pre-wrap">
-                {block.lines.map((ln, lIdx) => (
-                  <React.Fragment key={`${key}-p-${lIdx}`}>
-                    {lIdx > 0 && "\n"}
-                    {renderInlineNodes(parseInlineNodes(ln), `${key}-p-${lIdx}`, sourceMap)}
-                  </React.Fragment>
-                ))}
-                {trailingCaretInParagraph && bIdx === blocks.length - 1 && (
-                  <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
-                )}
-              </p>
-            );
-        }
+        return (
+          <AgentMarkdownBlockItem
+            key={key}
+            block={block}
+            blockKey={key}
+            sourceMap={sourceMap}
+            showTrailingCaret={trailingCaretInParagraph && bIdx === blocks.length - 1}
+          />
+        );
       })}
       {streaming && !trailingCaretInParagraph && (
         <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
       )}
     </div>
   );
-}
+});

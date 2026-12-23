@@ -1136,6 +1136,115 @@ fn sanitize_user_question_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// Incremental per-session cache keyed by `(session_id, last_seq, truncate_epoch)`
+/// for `collect_toolsets_from_messages` and `extract_completed_tool_steps`,
+/// avoiding repeated full-history JSON re-parsing on every turn.
+#[derive(Clone, Default)]
+struct SessionHistoryParseCache {
+    truncate_epoch: u64,
+    toolsets_initialized: bool,
+    toolsets_last_seq: u64,
+    toolsets_msg_count: usize,
+    toolsets: BTreeSet<String>,
+    steps_initialized: bool,
+    steps_run_id: String,
+    steps_last_seq: u64,
+    steps_msg_count: usize,
+    steps_call_meta: HashMap<String, (String, Option<String>)>,
+    steps: Vec<CompletedToolStep>,
+}
+
+impl SessionHistoryParseCache {
+    fn reset_for_epoch(&mut self, truncate_epoch: u64) {
+        self.truncate_epoch = truncate_epoch;
+        self.toolsets_initialized = false;
+        self.toolsets_last_seq = 0;
+        self.toolsets_msg_count = 0;
+        self.toolsets.clear();
+        self.steps_initialized = false;
+        self.steps_run_id.clear();
+        self.steps_last_seq = 0;
+        self.steps_msg_count = 0;
+        self.steps_call_meta.clear();
+        self.steps.clear();
+    }
+
+    /// Incrementally collects toolsets from `messages`, returning `(toolsets, newly_parsed_count)`.
+    fn collect_toolsets_incremental(
+        &mut self,
+        last_seq: u64,
+        truncate_epoch: u64,
+        messages: &[Message],
+    ) -> (BTreeSet<String>, usize) {
+        if self.truncate_epoch != truncate_epoch {
+            self.reset_for_epoch(truncate_epoch);
+        }
+        if self.toolsets_initialized
+            && self.toolsets_last_seq == last_seq
+            && self.toolsets_msg_count == messages.len()
+        {
+            return (self.toolsets.clone(), 0);
+        }
+        if self.toolsets_initialized
+            && self.toolsets_last_seq <= last_seq
+            && self.toolsets_msg_count <= messages.len()
+        {
+            let suffix = &messages[self.toolsets_msg_count..];
+            let parsed = suffix.len();
+            collect_toolsets_from_messages_into(suffix, &mut self.toolsets);
+            self.toolsets_last_seq = last_seq;
+            self.toolsets_msg_count = messages.len();
+            return (self.toolsets.clone(), parsed);
+        }
+        self.toolsets.clear();
+        collect_toolsets_from_messages_into(messages, &mut self.toolsets);
+        self.toolsets_initialized = true;
+        self.toolsets_last_seq = last_seq;
+        self.toolsets_msg_count = messages.len();
+        (self.toolsets.clone(), messages.len())
+    }
+
+    /// Incrementally extracts completed tool steps for `run_id`, returning `(steps, newly_parsed_count)`.
+    fn extract_completed_steps_incremental(
+        &mut self,
+        run_id: &str,
+        last_seq: u64,
+        truncate_epoch: u64,
+        messages: &[Message],
+    ) -> (Vec<CompletedToolStep>, usize) {
+        if self.truncate_epoch != truncate_epoch {
+            self.reset_for_epoch(truncate_epoch);
+        }
+        if self.steps_initialized
+            && self.steps_run_id == run_id
+            && self.steps_last_seq == last_seq
+            && self.steps_msg_count == messages.len()
+        {
+            return (self.steps.clone(), 0);
+        }
+        if self.steps_initialized
+            && self.steps_run_id == run_id
+            && self.steps_last_seq <= last_seq
+            && self.steps_msg_count <= messages.len()
+        {
+            let suffix = &messages[self.steps_msg_count..];
+            let parsed = suffix.len();
+            extract_completed_tool_steps_into(suffix, &mut self.steps_call_meta, &mut self.steps);
+            self.steps_last_seq = last_seq;
+            self.steps_msg_count = messages.len();
+            return (self.steps.clone(), parsed);
+        }
+        self.steps_call_meta.clear();
+        self.steps.clear();
+        extract_completed_tool_steps_into(messages, &mut self.steps_call_meta, &mut self.steps);
+        self.steps_initialized = true;
+        self.steps_run_id = run_id.to_owned();
+        self.steps_last_seq = last_seq;
+        self.steps_msg_count = messages.len();
+        (self.steps.clone(), messages.len())
+    }
+}
+
 pub struct AgentHost<S, M> {
     root: PathBuf,
     service: S,
@@ -1162,6 +1271,8 @@ pub struct AgentHost<S, M> {
     workspace_publication: Mutex<()>,
     /// Per-tool execution deadline in milliseconds (default 300s).
     tool_exec_timeout_ms: AtomicU64,
+    /// Incremental `(session_id, last_seq)` cache for history toolset/step parsing.
+    history_parse_cache: Mutex<HashMap<String, SessionHistoryParseCache>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -5293,9 +5404,11 @@ fn is_resume_prompt(text: &str) -> bool {
     )
 }
 
-fn extract_completed_tool_steps(messages: &[Message]) -> Vec<CompletedToolStep> {
-    let mut call_meta: HashMap<String, (String, Option<String>)> = HashMap::new();
-    let mut steps = Vec::new();
+fn extract_completed_tool_steps_into(
+    messages: &[Message],
+    call_meta: &mut HashMap<String, (String, Option<String>)>,
+    steps: &mut Vec<CompletedToolStep>,
+) {
     for msg in messages {
         if msg.role == "assistant_tool_calls" {
             if let Ok(payload) = serde_json::from_str::<Value>(&msg.content) {
@@ -5343,6 +5456,13 @@ fn extract_completed_tool_steps(messages: &[Message]) -> Vec<CompletedToolStep> 
             }
         }
     }
+}
+
+#[allow(dead_code)]
+fn extract_completed_tool_steps(messages: &[Message]) -> Vec<CompletedToolStep> {
+    let mut call_meta: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut steps = Vec::new();
+    extract_completed_tool_steps_into(messages, &mut call_meta, &mut steps);
     steps
 }
 
@@ -6899,10 +7019,71 @@ where
         is_cacheable_read_tool(tool_id)
     }
 
+    /// Strictly read-only, side-effect-free, non-approval, non-workspace-mutating
+    /// tools that may safely fan out concurrently (bounded cap = 6). Any tool
+    /// returning `false` acts as a sequential safety barrier.
+    fn is_parallel_safe_read_tool(&self, call: &ToolCall) -> bool {
+        if is_builtin_parallel_safe_read_tool(&call.name, &call.arguments) {
+            return true;
+        }
+        if call.name.starts_with("mcp__")
+            && !is_side_effect_download_extension_tool(&call.name, &call.arguments)
+            && !is_side_effect_geo_vector_tool(&call.name)
+            && !is_side_effect_local_execution_tool(&call.name)
+            && self
+                .inner
+                .host
+                .service
+                .application_extension_tool_is_read_only(&call.name)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn on_read_batch_complete(&self, calls: &[ToolCall]) {
+        // Ensure web_tainted visibility across threads before any subsequent
+        // write/approval barrier call starts.
+        if calls
+            .iter()
+            .any(|c| matches!(c.name.as_str(), "web_search" | "web_fetch"))
+            && self.inner.web_tainted.load(Ordering::Acquire)
+        {
+            self.inner.web_tainted.store(true, Ordering::Release);
+        }
+    }
+
     fn take_pending_vision_messages(&self) -> Vec<Message> {
         let pending = std::mem::take(&mut *lock(&self.inner.pending_vision_messages));
         merge_step_vision_messages(pending)
     }
+}
+
+/// Classifies built-in and catalog tools that are strictly read-only,
+/// side-effect-free, require no user approval, and do not mutate workspace/map
+/// state. Any tool returning `false` acts as a strict sequential barrier.
+fn is_builtin_parallel_safe_read_tool(tool_id: &str, args: &Value) -> bool {
+    if matches!(
+        tool_id,
+        "propose_plan"
+            | "ask_user_question"
+            | "map_workspace_action"
+            | "goal_manifest"
+            | "toolset_activate"
+            | "search_datasets"
+    ) {
+        return false;
+    }
+    if is_side_effect_download_extension_tool(tool_id, args)
+        || is_side_effect_geo_vector_tool(tool_id)
+        || is_side_effect_local_execution_tool(tool_id)
+    {
+        return false;
+    }
+    if is_cacheable_read_tool(tool_id) {
+        return true;
+    }
+    catalog::resolve(tool_id).is_ok_and(|tool| tool.effect == "read" && tool.confirmation == "none")
 }
 
 impl<S, M> TurnDispatcherInner<S, M>
@@ -9187,8 +9368,7 @@ fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
     }
 }
 
-fn collect_toolsets_from_messages(messages: &[Message]) -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
+fn collect_toolsets_from_messages_into(messages: &[Message], found: &mut BTreeSet<String>) {
     for msg in messages {
         if matches!(msg.role.as_str(), "user" | "user_multimodal") {
             let intent = user_intent_slice(msg);
@@ -9229,6 +9409,11 @@ fn collect_toolsets_from_messages(messages: &[Message]) -> BTreeSet<String> {
             }
         }
     }
+}
+
+fn collect_toolsets_from_messages(messages: &[Message]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    collect_toolsets_from_messages_into(messages, &mut found);
     found
 }
 
@@ -9259,8 +9444,48 @@ where
             trace_faults: Mutex::new(Vec::new()),
             workspace_publication: Mutex::new(()),
             tool_exec_timeout_ms: AtomicU64::new(DEFAULT_TOOL_EXEC_TIMEOUT_MS),
+            history_parse_cache: Mutex::new(HashMap::new()),
         });
         Ok(host)
+    }
+
+    pub(crate) fn invalidate_history_parse_cache(&self, session_id: &str) {
+        lock(&self.history_parse_cache).remove(session_id);
+    }
+
+    fn session_file_cursor(&self, session_id: &str) -> (u64, u64) {
+        let files = lock(&self.files);
+        files
+            .get(session_id)
+            .map(|state| (state.last_seq, state.truncate_epoch))
+            .unwrap_or((0, 0))
+    }
+
+    fn collect_toolsets_from_messages_cached(
+        &self,
+        session_id: &str,
+        messages: &[Message],
+    ) -> BTreeSet<String> {
+        let (last_seq, truncate_epoch) = self.session_file_cursor(session_id);
+        let mut caches = lock(&self.history_parse_cache);
+        let entry = caches.entry(session_id.to_owned()).or_default();
+        entry
+            .collect_toolsets_incremental(last_seq, truncate_epoch, messages)
+            .0
+    }
+
+    fn extract_completed_tool_steps_cached(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        messages: &[Message],
+    ) -> Vec<CompletedToolStep> {
+        let (last_seq, truncate_epoch) = self.session_file_cursor(session_id);
+        let mut caches = lock(&self.history_parse_cache);
+        let entry = caches.entry(session_id.to_owned()).or_default();
+        entry
+            .extract_completed_steps_incremental(run_id, last_seq, truncate_epoch, messages)
+            .0
     }
 
     pub fn set_tool_exec_timeout(&self, timeout: Duration) {
@@ -9868,6 +10093,7 @@ where
         for run in parked {
             let _ = self.seal_untruncated(run.state, "cancelled", None, false);
         }
+        self.invalidate_history_parse_cache(session_id);
         // Runs, plans and approvals are found by session id in the Store, not
         // by the summary's run list, which can miss a run whose summary write
         // failed. The marker is written in the same critical section.
@@ -10199,6 +10425,7 @@ where
                     truncate_epoch: next_epoch,
                 },
             );
+            self.invalidate_history_parse_cache(session_id);
 
             let mut kept_runs = std::collections::HashSet::new();
             let mut fallback_batch: Option<(String, Option<String>)> = None;
@@ -12141,6 +12368,7 @@ where
                 compacted_toolsets: compacted_toolsets.clone(),
             };
             self.save_compaction(session_id, &compaction);
+            self.invalidate_history_parse_cache(session_id);
             summary_messages = scrubbed_summary;
         }
         let summary_chars_after: usize = summary_messages
@@ -12363,7 +12591,8 @@ where
             let stored_toolsets = self.load_session_toolsets(&session_id);
             let mut set = stored_toolsets.clone().unwrap_or_else(|| {
                 let mut reconstructed = compacted_toolsets;
-                reconstructed.extend(collect_toolsets_from_messages(&earlier));
+                reconstructed
+                    .extend(self.collect_toolsets_from_messages_cached(&session_id, &earlier));
                 reconstructed
             });
             set.extend(detect_toolsets_from_text(text));
@@ -13447,7 +13676,9 @@ where
                         let completed_steps_list = checkpoint
                             .as_ref()
                             .and_then(|cp| cp.messages.get(turn_start_msg_index..))
-                            .map(extract_completed_tool_steps)
+                            .map(|msgs| {
+                                self.extract_completed_tool_steps_cached(&session_id, &run_id, msgs)
+                            })
                             .unwrap_or_default();
                         let completed_tool_steps = checkpoint
                             .as_ref()
@@ -18222,5 +18453,144 @@ mod tests {
         let mut args = json!({"output_dir": "[local-reference:message_dir]"});
         resolve_local_file_message_dir("create_task", &mut args, Some("/tmp/home/Downloads"));
         assert_eq!(args["output_dir"], "[local-reference:message_dir]");
+    }
+
+    #[test]
+    fn parallel_safe_read_tool_classification_blocks_mutating_and_approval_tools() {
+        let empty = json!({});
+        // Strictly read-only, side-effect-free tools are parallel-safe.
+        for read_tool in [
+            "skill_read",
+            "gee_catalog_search",
+            "gee_export_preflight",
+            "source_list",
+            "service_readiness",
+            "admin_boundary_search",
+            "gis_raster_inspect",
+            "global_disaster_search",
+            "aoi_validate_boundary",
+            "web_search",
+            "web_fetch",
+        ] {
+            assert!(
+                is_builtin_parallel_safe_read_tool(read_tool, &empty),
+                "expected read-only tool {read_tool} to be parallel-safe"
+            );
+        }
+
+        // Write, mutating, approval-gated, workspace-mutating, and download-plan tools
+        // MUST act as sequential barriers.
+        for barrier_tool in [
+            "propose_plan",
+            "ask_user_question",
+            "map_workspace_action",
+            "goal_manifest",
+            "toolset_activate",
+            "search_datasets",
+            "create_task",
+            "gee_download",
+            "gee_chunked_download",
+            "nisar_create_subset_task",
+        ] {
+            assert!(
+                !is_builtin_parallel_safe_read_tool(barrier_tool, &empty),
+                "expected barrier tool {barrier_tool} NOT to be parallel-safe"
+            );
+        }
+    }
+
+    #[test]
+    fn session_history_parse_cache_incremental_and_invalidation() {
+        let mut cache = SessionHistoryParseCache::default();
+        let msg_user_1 = Message {
+            role: "user".into(),
+            content: "Please check GEE Sentinel-2 catalog".into(),
+        };
+        let msg_calls_1 = Message {
+            role: "assistant_tool_calls".into(),
+            content: json!({
+                "text": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "name": "gee_catalog_search",
+                    "arguments": {"query": "sentinel-2"}
+                }]
+            })
+            .to_string(),
+        };
+        let msg_tool_1 = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "call_1",
+                "result": {"ok": true, "count": 3}
+            })
+            .to_string(),
+        };
+        let slice_1 = vec![msg_user_1.clone(), msg_calls_1.clone(), msg_tool_1.clone()];
+
+        let (toolsets_1, parsed_1) = cache.collect_toolsets_incremental(10, 0, &slice_1);
+        assert_eq!(parsed_1, 3);
+        assert_eq!(toolsets_1, collect_toolsets_from_messages(&slice_1));
+
+        // Exact cache hit on same (last_seq, truncate_epoch, len): 0 messages parsed.
+        let (toolsets_hit, parsed_hit) = cache.collect_toolsets_incremental(10, 0, &slice_1);
+        assert_eq!(parsed_hit, 0);
+        assert_eq!(toolsets_hit, toolsets_1);
+
+        // Append new messages with higher last_seq: only suffix is parsed.
+        let msg_calls_2 = Message {
+            role: "assistant_tool_calls".into(),
+            content: json!({
+                "text": "",
+                "tool_calls": [{
+                    "id": "call_2",
+                    "name": "nisar_subset_preflight",
+                    "arguments": {"product_level": "GSLC"}
+                }]
+            })
+            .to_string(),
+        };
+        let msg_tool_2 = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "call_2",
+                "result": {"ok": true}
+            })
+            .to_string(),
+        };
+        let mut slice_2 = slice_1.clone();
+        slice_2.push(msg_calls_2);
+        slice_2.push(msg_tool_2);
+
+        let (toolsets_2, parsed_2) = cache.collect_toolsets_incremental(15, 0, &slice_2);
+        assert_eq!(parsed_2, 2);
+        assert_eq!(toolsets_2, collect_toolsets_from_messages(&slice_2));
+
+        // Completed tool steps incremental cache.
+        let (steps_1, steps_parsed_1) =
+            cache.extract_completed_steps_incremental("run_a", 10, 0, &slice_1);
+        assert_eq!(steps_parsed_1, 3);
+        assert_eq!(steps_1.len(), 1);
+        assert_eq!(steps_1[0].call_id, "call_1");
+
+        let (steps_hit, steps_parsed_hit) =
+            cache.extract_completed_steps_incremental("run_a", 10, 0, &slice_1);
+        assert_eq!(steps_parsed_hit, 0);
+        assert_eq!(steps_hit.len(), 1);
+
+        let (steps_2, steps_parsed_2) =
+            cache.extract_completed_steps_incremental("run_a", 15, 0, &slice_2);
+        assert_eq!(steps_parsed_2, 2);
+        assert_eq!(steps_2.len(), 2);
+        assert_eq!(steps_2[1].call_id, "call_2");
+
+        // Truncation/branching (truncate_epoch bump) invalidates and rebuilds cleanly.
+        let (toolsets_after_trunc, parsed_after_trunc) =
+            cache.collect_toolsets_incremental(10, 1, &slice_1);
+        assert_eq!(parsed_after_trunc, 3);
+        assert_eq!(
+            toolsets_after_trunc,
+            collect_toolsets_from_messages(&slice_1)
+        );
     }
 }
