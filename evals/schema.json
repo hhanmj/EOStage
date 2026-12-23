@@ -563,6 +563,15 @@
         "redaction_clean": {
           "type": "boolean"
         },
+        "run_status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed",
+            "cancelled",
+            "interrupted"
+          ]
+        },
         "any": {
           "type": "array",
           "minItems": 1,

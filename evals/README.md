@@ -106,6 +106,11 @@ fields are rejected by both the schema and the Rust loader.
 - `claims_min` / `claims_all_verified` — provenance claim count and verification
   flags from the conclusion.
 - `redaction_clean` — boolean; `true` requires zero canary leaks.
+- `run_status` — expected terminal run status (`completed`, `failed`,
+  `cancelled`, `interrupted`). Every case is gated on a successful terminal
+  status: a transcript whose `run_status` is missing, `failed`, `cancelled`, or
+  `interrupted` fails the case even when all other assertions would pass,
+  unless the case explicitly declares that `run_status`.
 - `all` / `any` — nested assertion arrays.
 
 ## Negative paths

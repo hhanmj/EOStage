@@ -289,6 +289,40 @@ fn json_escape_inner(input: &str) -> String {
         .unwrap_or_else(|| input.to_owned())
 }
 
+/// Lowercases only the two hex digits that follow `%` in a percent-encoded
+/// string, preserving the case of every unescaped character.
+///
+/// `tok_FAKE%2F9876%2Beval%3D01` -> `tok_FAKE%2f9876%2beval%3d01`. Lowercasing
+/// the whole string would turn `FAKE` into `fake` and miss a mixed-case leak.
+pub fn lowercase_percent_hex_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        out.push(ch);
+        if ch != '%' {
+            continue;
+        }
+        let first = chars.next();
+        let second = chars.next();
+        match (first, second) {
+            (Some(a), Some(b)) if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => {
+                out.push(a.to_ascii_lowercase());
+                out.push(b.to_ascii_lowercase());
+            }
+            (first, second) => {
+                // Not a `%XX` escape: keep both characters exactly as written.
+                if let Some(a) = first {
+                    out.push(a);
+                }
+                if let Some(b) = second {
+                    out.push(b);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Scans every surface for raw, JSON-escaped, or percent-encoded occurrences of
 /// canary secrets. JSON-escaped matching matters for outbound bodies and
 /// `trace.jsonl`, where a multi-line secret only ever appears as `\n` escapes.
@@ -299,9 +333,9 @@ pub fn audit_redaction(canaries: &[String], surfaces: &[(&str, &str)]) -> Redact
             continue;
         }
         let rfc_upper = percent_encode_rfc3986(canary);
-        let rfc_lower = rfc_upper.to_ascii_lowercase();
+        let rfc_lower = lowercase_percent_hex_escapes(&rfc_upper);
         let full_upper = percent_encode_all_bytes(canary);
-        let full_lower = full_upper.to_ascii_lowercase();
+        let full_lower = lowercase_percent_hex_escapes(&full_upper);
         let json_escaped = json_escape_inner(canary);
         let json_distinct = json_escaped != *canary;
 

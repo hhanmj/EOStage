@@ -7,8 +7,10 @@ Modes:
       Rust replay harness binary `eval_replay`
       (crates/insar-agent/src/bin/eval_replay.rs), evaluates composable
       assertions (including raw + JSON-escaped + percent-encoded canary
-      redaction), writes summary.json (default: the OS temp dir, never the repo
-      tree), and prints a concise summary table.
+      redaction), gates every case on a successful terminal `run_status`
+      (failed/cancelled/interrupted runs fail unless a case declares that
+      status explicitly), writes summary.json (default: the OS temp dir, never
+      the repo tree), and prints a concise summary table.
       Build the harness first with:
           cargo build --locked -p insar-agent --bin eval_replay
       The binary is located via --harness-bin, EOSTAGE_EVAL_HARNESS_BIN, or the
@@ -51,6 +53,13 @@ RESULTS_DIR_ENV = "EOSTAGE_EVAL_RESULTS_DIR"
 # as crates/insar-agent/src/eval_harness.rs::validate_case_id and
 # evals/schema.json so an id can never escape the transcripts directory.
 CASE_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+# Terminal run statuses that mean the replay produced a real conclusion.
+# Anything else (failed / cancelled / interrupted / missing) fails the case
+# unless the case explicitly asserts that `run_status`.
+SUCCESS_RUN_STATUSES = frozenset({"completed"})
 
 
 def default_results_dir() -> Path:
@@ -334,6 +343,33 @@ def json_escape_inner(text: str) -> str:
     return json.dumps(text, ensure_ascii=False)[1:-1]
 
 
+def lowercase_percent_hex_escapes(text: str) -> str:
+    """Lowercases only the two hex digits after `%`, preserving other characters.
+
+    `tok_FAKE%2F9876%2Beval%3D01` -> `tok_FAKE%2f9876%2beval%3d01`; lowercasing
+    the whole string would corrupt the mixed-case `FAKE` and miss the leak.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if (
+            char == "%"
+            and index + 2 < length
+            and text[index + 1] in _HEX_DIGITS
+            and text[index + 2] in _HEX_DIGITS
+        ):
+            out.append("%")
+            out.append(text[index + 1].lower())
+            out.append(text[index + 2].lower())
+            index += 3
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
 def find_canary_leaks(canaries: list[str], transcript: dict[str, Any]) -> list[dict[str, str]]:
     """Checks both Rust-recorded redaction audit and raw/percent-encoded transcript text."""
     leaks: list[dict[str, str]] = []
@@ -372,9 +408,9 @@ def find_canary_leaks(canaries: list[str], transcript: dict[str, Any]) -> list[d
         if not canary:
             continue
         rfc_upper = urllib.parse.quote(canary, safe="-._~")
-        rfc_lower = rfc_upper.lower()
+        rfc_lower = lowercase_percent_hex_escapes(rfc_upper)
         full_upper = percent_encode_all_bytes(canary)
-        full_lower = full_upper.lower()
+        full_lower = lowercase_percent_hex_escapes(full_upper)
         rfc_distinct = rfc_upper != canary
         json_escaped = json_escape_inner(canary)
         json_distinct = json_escaped != canary
@@ -504,6 +540,15 @@ def evaluate_assertion(
                 failures.append(
                     f"claims_all_verified({expected!r}) failed; claims={claims!r}"
                 )
+        elif key == "run_status":
+            status = str(transcript.get("run_status", ""))
+            if not isinstance(expected, str):
+                failures.append("run_status must be a string")
+                continue
+            if status != expected:
+                failures.append(
+                    f"run_status({status or '<missing>'!r}) is not the expected {expected!r}"
+                )
         elif key == "redaction_clean":
             leaks = find_canary_leaks(canaries, transcript)
             is_clean = len(leaks) == 0
@@ -515,6 +560,49 @@ def evaluate_assertion(
             failures.append(f"unsupported assertion key {key!r}")
 
     return len(failures) == 0, failures
+
+
+def _collect_run_status_expectations(node: Any) -> set[str]:
+    """Collects the `run_status` values a case explicitly declares anywhere in
+    its `expect` tree, so a non-successful terminal status only passes when the
+    case asked for it."""
+    found: set[str] = set()
+    if not isinstance(node, dict):
+        return found
+    declared = node.get("run_status")
+    if isinstance(declared, str):
+        found.add(declared)
+    for branch in ("all", "any"):
+        children = node.get(branch)
+        if isinstance(children, list):
+            for child in children:
+                found.update(_collect_run_status_expectations(child))
+    return found
+
+
+def evaluate_case(case: dict[str, Any], transcript: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Evaluates one case: terminal-run-status gate plus composable assertions.
+
+    A replay that ended failed/cancelled/interrupted (or carries no status) must
+    never pass, even when every declared assertion (e.g. `redaction_clean` or
+    `tool_not_called`) would trivially hold; a case must explicitly assert a
+    non-successful `run_status` to accept one.
+    """
+    failures: list[str] = []
+    raw_status = transcript.get("run_status")
+    run_status = raw_status if isinstance(raw_status, str) else ""
+    expected_statuses = _collect_run_status_expectations(case.get("expect"))
+    if run_status not in SUCCESS_RUN_STATUSES and run_status not in expected_statuses:
+        failures.append(
+            f"run_status({run_status or '<missing>'!r}) is not a successful terminal status "
+            f"{sorted(SUCCESS_RUN_STATUSES)}; a case must explicitly assert a failing "
+            f"run_status to accept one"
+        )
+    _, assertion_failures = evaluate_assertion(
+        case["expect"], transcript, list(case.get("canary_secrets", []))
+    )
+    failures.extend(assertion_failures)
+    return not failures, failures
 
 
 def load_and_validate_cases(
@@ -804,11 +892,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return EXIT_CONTRACT_ERROR
 
-        passed, failures = evaluate_assertion(
-            case["expect"],
-            transcript,
-            list(case.get("canary_secrets", [])),
-        )
+        passed, failures = evaluate_case(case, transcript)
         if not passed:
             any_failed = True
         results.append(
