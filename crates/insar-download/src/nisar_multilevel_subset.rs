@@ -759,6 +759,11 @@ struct HttpRangeSession {
     requests_count: AtomicU64,
     bytes_fetched: AtomicU64,
     live_progress: LiveProgressTracker,
+    /// Serializes HTTP 200 full-body fallback reads so concurrent callers never
+    /// buffer multiple full-file responses at once (including a synchronous VFD
+    /// fallback overlapping `BackgroundDatasetPrefetch`). Lock order is strictly
+    /// `ByteBudgetSemaphore` -> `http_200_flight` -> `cache`.
+    http_200_flight: Mutex<()>,
     last_error: Mutex<Option<String>>,
     saw_cancel: AtomicBool,
     cancel: Option<CancelCheck>,
@@ -1948,6 +1953,7 @@ impl HttpRangeSession {
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             live_progress: LiveProgressTracker::new(),
+            http_200_flight: Mutex::new(()),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel,
@@ -2411,6 +2417,23 @@ impl HttpRangeSession {
         Ok(())
     }
 
+    fn read_cached_range_if_present(&self, start: u64, end_inclusive: u64) -> Option<Vec<u8>> {
+        if self.total_size == 0 || end_inclusive < start {
+            return None;
+        }
+        let end_excl = end_inclusive.saturating_add(1).min(self.total_size);
+        if end_excl <= start {
+            return None;
+        }
+        if self.first_missing_subrange(start, end_excl).is_some() {
+            return None;
+        }
+        let len = usize::try_from(end_excl - start).ok()?;
+        let mut out = vec![0u8; len];
+        self.read_cached_slice(start, &mut out).ok()?;
+        Some(out)
+    }
+
     fn collect_missing_subranges(&self, spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
         if self.total_size == 0 || spans.is_empty() {
             return Vec::new();
@@ -2500,38 +2523,51 @@ impl HttpRangeSession {
 
     #[cfg(test)]
     fn prefetch_spans_bounded(self: &Arc<Self>, spans: &[(u64, u64)]) -> Result<(), String> {
+        let _ =
+            self.prefetch_spans_bounded_with_ceiling(spans, RANGE_PREFETCH_MEMORY_CEILING_BYTES)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn prefetch_spans_bounded_with_ceiling(
+        self: &Arc<Self>,
+        spans: &[(u64, u64)],
+        memory_ceiling: usize,
+    ) -> Result<usize, String> {
         let missing = self.collect_missing_subranges(spans);
         if missing.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         if missing.len() == 1 || self.prefetch_worker_limit() <= 1 {
             for (span_s, span_e) in missing {
                 self.prefetch_range(span_s, span_e)?;
             }
-            return Ok(());
+            return Ok(0);
         }
         let abort = Arc::new(AtomicBool::new(false));
         let session_cancel = Arc::clone(self);
         let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || session_cancel.is_cancelled());
         let session_fetch = Arc::clone(self);
-        let fetch_fn = Arc::new(move |start: u64, end_incl: u64| {
-            let resp = session_fetch.fetch_range_raw(start, end_incl)?;
-            if resp.bytes.is_empty() {
-                return Err("VFD_EMPTY_RANGE_RESPONSE".to_owned());
-            }
-            Ok(resp.bytes)
-        });
-        let _ = run_bounded_range_prefetch(
+        let fetch_fn = Arc::new(
+            move |start: u64, end_incl: u64, permit: &mut PermitGuard<'_>| {
+                let resp =
+                    session_fetch.fetch_range_raw_with_budget(start, end_incl, Some(permit))?;
+                if resp.bytes.is_empty() {
+                    return Err("VFD_EMPTY_RANGE_RESPONSE".to_owned());
+                }
+                Ok(resp.bytes)
+            },
+        );
+        run_bounded_range_prefetch_with_budget(
             missing,
             self.prefetch_worker_limit(),
-            RANGE_PREFETCH_MEMORY_CEILING_BYTES,
+            memory_ceiling,
             abort,
             is_cancelled,
             fetch_fn,
             |offset, bytes| self.insert_cached_bytes(offset, bytes),
-        )?;
-        Ok(())
+        )
     }
 
     fn read_exact_at(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
@@ -2648,6 +2684,15 @@ impl HttpRangeSession {
         &self,
         start: u64,
         end_inclusive: u64,
+    ) -> Result<RemoteRangeResponse, String> {
+        self.fetch_range_raw_with_budget(start, end_inclusive, None)
+    }
+
+    fn fetch_range_raw_with_budget(
+        &self,
+        start: u64,
+        end_inclusive: u64,
+        mut permit: Option<&mut PermitGuard<'_>>,
     ) -> Result<RemoteRangeResponse, String> {
         if self.cancel.as_ref().is_some_and(|check| check()) {
             self.saw_cancel.store(true, Ordering::Relaxed);
@@ -2985,19 +3030,81 @@ impl HttpRangeSession {
                     ));
                 }
                 let ceiling = RANGE_PREFETCH_MEMORY_CEILING_BYTES as u64;
-                if self.total_size > ceiling {
+                let effective_ceiling = permit
+                    .as_deref()
+                    .map(|pg| ceiling.min(pg.budget_limit() as u64))
+                    .unwrap_or(ceiling);
+                if self.total_size > effective_ceiling {
                     return Err(format!(
-                        "REMOTE_HDF5_RANGE_IGNORED_TOO_LARGE: HTTP 200 OK for {}-byte file exceeds memory ceiling {ceiling}",
+                        "REMOTE_HDF5_RANGE_IGNORED_TOO_LARGE: HTTP 200 OK for {}-byte file exceeds memory ceiling {effective_ceiling}",
                         self.total_size
                     ));
                 }
                 if let Some(cl) = resp.content_length() {
-                    if cl > ceiling {
+                    if cl > effective_ceiling {
                         return Err(format!(
-                            "REMOTE_HDF5_HTTP_200_TOO_LARGE: content_length={cl} exceeds memory ceiling {ceiling}"
+                            "REMOTE_HDF5_HTTP_200_TOO_LARGE: content_length={cl} exceeds memory ceiling {effective_ceiling}"
                         ));
                     }
                 }
+                let reserve_bytes = resp
+                    .content_length()
+                    .filter(|&cl| cl > 0)
+                    .or((self.total_size > 0).then_some(self.total_size))
+                    .unwrap_or(effective_ceiling)
+                    .clamp(1, effective_ceiling);
+                let orig_permit = permit.as_deref().map(PermitGuard::remaining);
+
+                // Fast path: another concurrent HTTP 200 fallback may already have
+                // populated the cache before we wait for a full-response budget permit.
+                if let Some(cached) = self.read_cached_range_if_present(start, end_inclusive) {
+                    if let (Some(pg), Some(orig)) = (permit.as_deref_mut(), orig_permit) {
+                        pg.shrink_to(cached.len().max(1).min(orig));
+                    }
+                    return Ok(RemoteRangeResponse {
+                        total_size: self.total_size,
+                        etag: self.etag.clone(),
+                        last_modified: self.last_modified.clone(),
+                        bytes: cached,
+                    });
+                }
+
+                // Deadlock-free permit upgrade: release the small span permit BEFORE
+                // acquiring the full-response reservation so multiple workers receiving
+                // HTTP 200 simultaneously can never deadlock waiting on each other.
+                if let Some(pg) = permit.as_deref_mut() {
+                    pg.release_all();
+                    if let Err(err) = pg.acquire_exact(reserve_bytes as usize) {
+                        return Err(match err {
+                            BudgetAcquireError::Aborted => "VFD_BUDGET_ABORTED".to_owned(),
+                            BudgetAcquireError::ExceedsLimit => format!(
+                                "REMOTE_HDF5_HTTP_200_TOO_LARGE: reserve={reserve_bytes} exceeds memory ceiling {effective_ceiling}"
+                            ),
+                        });
+                    }
+                }
+
+                // Lock order: ByteBudgetSemaphore -> http_200_flight -> cache.
+                let http_200_guard = self
+                    .http_200_flight
+                    .lock()
+                    .map_err(|_| "VFD_HTTP_200_LOCK_POISONED".to_owned())?;
+
+                // Re-check cache after acquiring full-body slot in case the previous
+                // HTTP 200 fallback populated the whole file while we waited.
+                if let Some(cached) = self.read_cached_range_if_present(start, end_inclusive) {
+                    drop(http_200_guard);
+                    if let (Some(pg), Some(orig)) = (permit.as_deref_mut(), orig_permit) {
+                        pg.shrink_to(cached.len().max(1).min(orig));
+                    }
+                    return Ok(RemoteRangeResponse {
+                        total_size: self.total_size,
+                        etag: self.etag.clone(),
+                        last_modified: self.last_modified.clone(),
+                        bytes: cached,
+                    });
+                }
+
                 let etag = resp
                     .headers()
                     .get(ETAG)
@@ -3017,7 +3124,7 @@ impl HttpRangeSession {
                     &self.saw_cancel,
                     self.on_progress.as_ref(),
                     &self.live_progress,
-                    ceiling,
+                    reserve_bytes,
                 ) {
                     Ok(b) => b,
                     Err(err)
@@ -3027,8 +3134,17 @@ impl HttpRangeSession {
                         return Err(err);
                     }
                     Err(err) => {
+                        drop(http_200_guard);
                         if attempt < 4 {
+                            if let Some(pg) = permit.as_deref_mut() {
+                                pg.release_all();
+                            }
                             thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+                            if let (Some(pg), Some(orig)) = (permit.as_deref_mut(), orig_permit) {
+                                if pg.acquire_exact(orig).is_err() {
+                                    return Err("VFD_BUDGET_ABORTED".to_owned());
+                                }
+                            }
                             continue;
                         }
                         return Err(format!("RANGE_200_BODY_READ_FAILED: {err}"));
@@ -3036,6 +3152,12 @@ impl HttpRangeSession {
                 };
                 let total = bytes.len() as u64;
                 self.check_mid_transfer_identity(total, &etag, &last_modified)?;
+                // Populate the full cached object so waiting workers reuse it instead
+                // of re-downloading the full file over HTTP 200.
+                if total > 0 && self.total_size == total {
+                    let _ = self.insert_cached_bytes(0, &bytes);
+                }
+                drop(http_200_guard);
                 self.requests_count.fetch_add(1, Ordering::Relaxed);
                 self.bytes_fetched
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -3046,11 +3168,16 @@ impl HttpRangeSession {
                 }
                 let s = start as usize;
                 let e = (end_inclusive.saturating_add(1)).min(total) as usize;
+                let sliced = bytes[s..e].to_vec();
+                drop(bytes);
+                if let (Some(pg), Some(orig)) = (permit.as_deref_mut(), orig_permit) {
+                    pg.shrink_to(sliced.len().max(1).min(orig));
+                }
                 return Ok(RemoteRangeResponse {
                     total_size: total,
                     etag,
                     last_modified,
-                    bytes: bytes[s..e].to_vec(),
+                    bytes: sliced,
                 });
             }
 
@@ -4132,6 +4259,12 @@ struct ByteBudgetSemaphore {
     condvar: Condvar,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BudgetAcquireError {
+    Aborted,
+    ExceedsLimit,
+}
+
 impl ByteBudgetSemaphore {
     fn new(limit: usize) -> Self {
         Self {
@@ -4145,23 +4278,34 @@ impl ByteBudgetSemaphore {
         }
     }
 
-    fn acquire(&self, bytes: usize) -> Option<usize> {
+    fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn acquire_checked(&self, bytes: usize) -> Result<usize, BudgetAcquireError> {
         let requested = bytes.max(1);
         if requested > self.limit {
-            return None;
+            return Err(BudgetAcquireError::ExceedsLimit);
         }
-        let mut guard = self.state.lock().ok()?;
+        let mut guard = self.state.lock().map_err(|_| BudgetAcquireError::Aborted)?;
         while !guard.aborted && guard.in_flight.saturating_add(requested) > self.limit {
-            guard = self.condvar.wait(guard).ok()?;
+            guard = self
+                .condvar
+                .wait(guard)
+                .map_err(|_| BudgetAcquireError::Aborted)?;
         }
         if guard.aborted {
-            return None;
+            return Err(BudgetAcquireError::Aborted);
         }
         guard.in_flight = guard.in_flight.saturating_add(requested);
         if guard.in_flight > guard.peak_in_flight {
             guard.peak_in_flight = guard.in_flight;
         }
-        Some(requested)
+        Ok(requested)
+    }
+
+    fn acquire(&self, bytes: usize) -> Option<usize> {
+        self.acquire_checked(bytes).ok()
     }
 
     fn release(&self, bytes: usize) {
@@ -4197,6 +4341,36 @@ impl<'a> PermitGuard<'a> {
         }
     }
 
+    fn budget_limit(&self) -> usize {
+        self.budget.limit()
+    }
+
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn release_all(&mut self) {
+        if self.remaining > 0 {
+            self.budget.release(self.remaining);
+            self.remaining = 0;
+        }
+    }
+
+    fn acquire_exact(&mut self, bytes: usize) -> Result<(), BudgetAcquireError> {
+        debug_assert_eq!(self.remaining, 0);
+        let acquired = self.budget.acquire_checked(bytes)?;
+        self.remaining = acquired;
+        Ok(())
+    }
+
+    fn shrink_to(&mut self, target: usize) {
+        if self.remaining > target {
+            let excess = self.remaining - target;
+            self.remaining = target;
+            self.budget.release(excess);
+        }
+    }
+
     fn take(&mut self, amount: usize) -> usize {
         let taken = amount.min(self.remaining);
         self.remaining -= taken;
@@ -4228,7 +4402,35 @@ impl Drop for PermitGuard<'_> {
 /// legitimately clamps a `206 Partial Content` response below the requested end.
 ///
 /// Returns the peak in-flight byte count observed by the budget semaphore.
+#[cfg(test)]
 fn run_bounded_range_prefetch<F, W>(
+    spans: Vec<(u64, u64)>,
+    max_workers: usize,
+    memory_ceiling: usize,
+    external_abort: Arc<AtomicBool>,
+    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    fetch_fn: Arc<F>,
+    write_fn: W,
+) -> Result<usize, String>
+where
+    F: Fn(u64, u64) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    W: FnMut(u64, &[u8]) -> Result<(), String>,
+{
+    let wrapped = Arc::new(
+        move |start: u64, end_incl: u64, _permit: &mut PermitGuard<'_>| fetch_fn(start, end_incl),
+    );
+    run_bounded_range_prefetch_with_budget(
+        spans,
+        max_workers,
+        memory_ceiling,
+        external_abort,
+        is_cancelled,
+        wrapped,
+        write_fn,
+    )
+}
+
+fn run_bounded_range_prefetch_with_budget<F, W>(
     spans: Vec<(u64, u64)>,
     max_workers: usize,
     memory_ceiling: usize,
@@ -4238,7 +4440,7 @@ fn run_bounded_range_prefetch<F, W>(
     mut write_fn: W,
 ) -> Result<usize, String>
 where
-    F: Fn(u64, u64) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    F: Fn(u64, u64, &mut PermitGuard<'_>) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     W: FnMut(u64, &[u8]) -> Result<(), String>,
 {
     let effective_ceiling = memory_ceiling.max(1);
@@ -4305,7 +4507,7 @@ where
                     return;
                 }
                 let fetch_end_incl = span_end.saturating_sub(1);
-                match fetch_fn(cur, fetch_end_incl) {
+                match fetch_fn(cur, fetch_end_incl, &mut permit) {
                     Ok(bytes) => {
                         let expected_max = span_end - cur;
                         if bytes.is_empty() {
@@ -4335,6 +4537,11 @@ where
                             return;
                         }
                         cur = next_cur;
+                    }
+                    Err(err) if err == "VFD_BUDGET_ABORTED" => {
+                        // Budget aborted due to another worker's error or external cancel;
+                        // return without masking the winning failure in `first_err`.
+                        return;
                     }
                     Err(err) => {
                         stop_workers.store(true, Ordering::Release);
@@ -4423,14 +4630,17 @@ impl BackgroundDatasetPrefetch {
             let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> =
                 Arc::new(move || session_cancel.is_cancelled());
             let session_fetch = Arc::clone(&session);
-            let fetch_fn = Arc::new(move |start: u64, end_incl: u64| {
-                let resp = session_fetch.fetch_range_raw(start, end_incl)?;
-                if resp.bytes.is_empty() {
-                    return Err("VFD_EMPTY_RANGE_RESPONSE".to_owned());
-                }
-                Ok(resp.bytes)
-            });
-            let _ = run_bounded_range_prefetch(
+            let fetch_fn = Arc::new(
+                move |start: u64, end_incl: u64, permit: &mut PermitGuard<'_>| {
+                    let resp =
+                        session_fetch.fetch_range_raw_with_budget(start, end_incl, Some(permit))?;
+                    if resp.bytes.is_empty() {
+                        return Err("VFD_EMPTY_RANGE_RESPONSE".to_owned());
+                    }
+                    Ok(resp.bytes)
+                },
+            );
+            let _ = run_bounded_range_prefetch_with_budget(
                 missing,
                 max_workers,
                 RANGE_PREFETCH_MEMORY_CEILING_BYTES,
@@ -8302,6 +8512,7 @@ mod tests {
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             live_progress: LiveProgressTracker::new(),
+            http_200_flight: Mutex::new(()),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -15335,6 +15546,7 @@ mod tests {
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             live_progress: LiveProgressTracker::new(),
+            http_200_flight: Mutex::new(()),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -15401,6 +15613,7 @@ mod tests {
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             live_progress: LiveProgressTracker::new(),
+            http_200_flight: Mutex::new(()),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -15485,6 +15698,7 @@ mod tests {
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             live_progress: LiveProgressTracker::new(),
+            http_200_flight: Mutex::new(()),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -15808,6 +16022,7 @@ mod tests {
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             live_progress: LiveProgressTracker::new(),
+            http_200_flight: Mutex::new(()),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -15932,6 +16147,7 @@ mod tests {
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             live_progress: LiveProgressTracker::new(),
+            http_200_flight: Mutex::new(()),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -16158,6 +16374,134 @@ mod tests {
         assert!(
             err.contains("HTTP 503") && err != "NISAR_SUBSET_CANCELLED",
             "expected HTTP 503 error, got: {err}"
+        );
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn loopback_http_200_fallback_stays_within_shared_byte_budget_without_deadlock() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let total_size = 16 * 1024usize;
+        let memory_ceiling = total_size;
+        let backing: Arc<Vec<u8>> = Arc::new((0..total_size).map(|i| (i % 251) as u8).collect());
+        let active_200_bodies = Arc::new(AtomicUsize::new(0));
+        let peak_200_bodies = Arc::new(AtomicUsize::new(0));
+        let total_200_requests = Arc::new(AtomicUsize::new(0));
+        let stop_srv = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let backing_srv = Arc::clone(&backing);
+        let active_srv = Arc::clone(&active_200_bodies);
+        let peak_srv = Arc::clone(&peak_200_bodies);
+        let count_srv = Arc::clone(&total_200_requests);
+        let stop_flag = Arc::clone(&stop_srv);
+        let srv = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let backing_c = Arc::clone(&backing_srv);
+                        let active_c = Arc::clone(&active_srv);
+                        let peak_c = Arc::clone(&peak_srv);
+                        let count_c = Arc::clone(&count_srv);
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut req_bytes = Vec::with_capacity(512);
+                            let mut tmp = [0u8; 1024];
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        req_bytes.extend_from_slice(&tmp[..n]);
+                                        if req_bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                                            || req_bytes.len() >= 8192
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
+                            count_c.fetch_add(1, Ordering::SeqCst);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                backing_c.len()
+                            );
+                            if stream.write_all(hdr.as_bytes()).is_err() {
+                                return;
+                            }
+                            let _ = stream.flush();
+                            let in_flight = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_c.fetch_max(in_flight, Ordering::SeqCst);
+                            // Stream in two chunks with a brief pause so any concurrent
+                            // HTTP 200 body buffering would overlap visibly.
+                            let mid = backing_c.len() / 2;
+                            let _ = stream.write_all(&backing_c[..mid]);
+                            let _ = stream.flush();
+                            thread::sleep(Duration::from_millis(25));
+                            let _ = stream.write_all(&backing_c[mid..]);
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                            active_c.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let session = make_loopback_test_session(
+            format!("http://{addr}/no-range.h5"),
+            total_size as u64,
+            None,
+        );
+        // Four small, disjoint spans (1 KiB each) launched across 4 workers against a
+        // server that ignores Range and returns the full 16 KiB body via HTTP 200.
+        let spans = vec![(0, 1024), (4096, 5120), (8192, 9216), (12288, 13312)];
+        let peak_bytes = session
+            .prefetch_spans_bounded_with_ceiling(&spans, memory_ceiling)
+            .expect("HTTP 200 fallback across 4 concurrent workers must not deadlock");
+        assert!(
+            peak_bytes <= memory_ceiling,
+            "peak in-flight bytes {peak_bytes} exceeded shared ceiling {memory_ceiling}"
+        );
+        assert_eq!(
+            peak_bytes, memory_ceiling,
+            "HTTP 200 fallback must reserve the full response size in the shared budget"
+        );
+        for (start, end) in &spans {
+            let mut got = vec![0u8; (*end - *start) as usize];
+            session.read_cached_slice(*start, &mut got).unwrap();
+            assert_eq!(&got, &backing[*start as usize..*end as usize]);
+        }
+        // Wait briefly for any already-rejected peer responses to finish closing.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while active_200_bodies.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Because the winning worker cached the full 200 body, verify requests_count
+        // reflects only a single decoded full-body fallback instead of 4x full downloads.
+        assert_eq!(
+            session.requests_count.load(Ordering::Relaxed),
+            1,
+            "expected waiting workers to reuse the cached HTTP 200 full body"
+        );
+        assert!(
+            total_200_requests.load(Ordering::SeqCst) <= 4,
+            "unexpected retry storm against HTTP 200 server"
         );
 
         stop_srv.store(true, Ordering::Relaxed);
