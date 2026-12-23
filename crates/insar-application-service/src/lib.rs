@@ -259,9 +259,12 @@ use insar_provider::catalog::{
     NISAR_BAND, NISAR_COLLECTION_SHORT_NAME, NISAR_COLLECTION_VERSION, NISAR_FILENAME_RULE_ID,
     NISAR_FLIGHT_DIRECTIONS, NISAR_FRAME_COVERAGES, NISAR_FREQUENCY_A_POLARIZATIONS,
     NISAR_FREQUENCY_B_POLARIZATIONS, NISAR_IDENTITY_RULE_ID, NISAR_LOGICAL_DATASET,
-    NISAR_LOOK_DIRECTIONS, NISAR_NATIVE_COLLECTION_ID, NISAR_PRODUCTION_CONFIGURATION,
-    NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_RANGE_BANDWIDTHS,
-    NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID, NISAR_SCIENCE_LEVEL,
+    NISAR_LOOK_DIRECTIONS, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05036_CRID,
+    NISAR_PRODUCTION_CONFIGURATION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS,
+    NISAR_RANGE_BANDWIDTHS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
+    NISAR_SCIENCE_LEVEL, NISAR_VALIDATED_COLLECTION_SHORT_NAME, NISAR_VALIDATED_COLLECTION_VERSION,
+    NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
     USGS_LANDSAT_C2_L2_LEGACY_SCENE_FILENAME_RULE_ID,
 };
 use insar_provider::cdse::archive_filename::archive_filename_from_odata_name_for_rule;
@@ -17525,9 +17528,11 @@ fn frozen_preview_plan(item: &SnapshotItem) -> Result<FrozenPreviewPlan, Applica
         ));
     }
     let logical_dataset = item.metadata.get("logical_dataset").and_then(Value::as_str);
-    if logical_dataset == Some(NISAR_LOGICAL_DATASET)
-        || logical_dataset
-            .is_some_and(insar_provider::asf::nisar_catalog::is_active_nisar_rslc_logical_dataset)
+    if matches!(
+        logical_dataset,
+        Some(NISAR_LOGICAL_DATASET) | Some(NISAR_VALIDATED_LOGICAL_DATASET)
+    ) || logical_dataset
+        .is_some_and(insar_provider::asf::nisar_catalog::is_active_nisar_rslc_logical_dataset)
     {
         if item.provider_id != NISAR_PROVIDER_ID
             || item
@@ -18418,7 +18423,9 @@ fn map_catalogue_product(
             map_reviewed_mpc_catalogue_product(product, query)
         }
         ALOS2_LOGICAL_DATASET => map_alos2_catalogue_product(product, query),
-        NISAR_LOGICAL_DATASET => map_nisar_rslc_catalogue_product(product, query),
+        NISAR_LOGICAL_DATASET | NISAR_VALIDATED_LOGICAL_DATASET => {
+            map_nisar_rslc_catalogue_product(product, query)
+        }
         _ if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
             &query.logical_dataset,
             &query.provider_id,
@@ -19915,13 +19922,68 @@ fn map_nisar_rslc_catalogue_product(
             "properties",
         ));
     }
-    if properties.get("quality_status").and_then(Value::as_str) != Some(expected_quality_status) {
-        return Err(catalogue_provider_error(
-            "NISAR_QUALITY_STATUS_MISMATCH",
-            "NISAR 产品质量状态与目录集合不匹配",
-            "quality_status",
-        ));
-    }
+    let (
+        expected_logical_dataset,
+        expected_native_collection_id,
+        expected_short_name,
+        expected_collection_version,
+        expected_profile_id,
+        expected_quality_status,
+        disallowed_crid,
+    ) = if active_spec.is_some() {
+        if properties.get("quality_status").and_then(Value::as_str) != Some(expected_quality_status)
+        {
+            return Err(catalogue_provider_error(
+                "NISAR_QUALITY_STATUS_MISMATCH",
+                "NISAR 产品质量状态与目录集合不匹配",
+                "quality_status",
+            ));
+        }
+        let disallowed_crid = if expected_native_collection_id == NISAR_NATIVE_COLLECTION_ID {
+            Some(NISAR_P05036_CRID)
+        } else if expected_native_collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID {
+            Some(NISAR_P05023_CRID)
+        } else {
+            None
+        };
+        (
+            expected_logical_dataset,
+            expected_native_collection_id,
+            expected_short_name,
+            expected_collection_version,
+            expected_profile_id,
+            expected_quality_status,
+            disallowed_crid,
+        )
+    } else {
+        match properties.get("quality_status").and_then(Value::as_str) {
+            Some(NISAR_QUALITY_STATUS) => (
+                NISAR_LOGICAL_DATASET,
+                NISAR_NATIVE_COLLECTION_ID,
+                NISAR_COLLECTION_SHORT_NAME,
+                NISAR_COLLECTION_VERSION,
+                NISAR_PROFILE_ID,
+                NISAR_QUALITY_STATUS,
+                Some(NISAR_P05036_CRID),
+            ),
+            Some(NISAR_VALIDATED_QUALITY_STATUS) => (
+                NISAR_VALIDATED_LOGICAL_DATASET,
+                NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+                NISAR_VALIDATED_COLLECTION_SHORT_NAME,
+                NISAR_VALIDATED_COLLECTION_VERSION,
+                NISAR_VALIDATED_PROFILE_ID,
+                NISAR_VALIDATED_QUALITY_STATUS,
+                Some(NISAR_P05023_CRID),
+            ),
+            _ => {
+                return Err(catalogue_provider_error(
+                    "NISAR_QUALITY_STATUS_MISMATCH",
+                    "NISAR 产品不是 Provisional 或 Validated 质量状态",
+                    "quality_status",
+                ));
+            }
+        }
+    };
     let crid = nisar_property_text(properties, "crid")?;
     let product_specification_version =
         nisar_property_text(properties, "product_specification_version")?;
@@ -19942,7 +20004,10 @@ fn map_nisar_rslc_catalogue_product(
             Some(product_specification_version),
             product_specification_profile_registry_version,
         )
-        .filter(|profile| profile.resolver_policy_id == NISAR_RESOLVER_POLICY_ID)
+        .filter(|profile| {
+            disallowed_crid != Some(profile.crid.as_str())
+                && profile.resolver_policy_id == expected_resolver_policy_id
+        })
         .ok_or_else(|| {
             catalogue_provider_error(
                 "ASF_PRODUCT_SCOPE_MISMATCH",
@@ -19994,7 +20059,7 @@ fn map_nisar_rslc_catalogue_product(
     if !scope_matches {
         return Err(catalogue_provider_error(
             "ASF_PRODUCT_SCOPE_MISMATCH",
-            "NISAR 产品超出 Provisional L-band RSLC 范围",
+            "NISAR 产品超出受支持的 L-band RSLC 范围（Validated / Provisional）",
             "nisar_scope",
         ));
     }

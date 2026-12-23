@@ -15,6 +15,7 @@ const MAX_RELATED_URL_BYTES: usize = 4_096;
 const MAX_NISAR_RAW_RESOURCES: usize = 128;
 const MAX_POLYGONS: usize = 64;
 const MAX_POINTS_PER_POLYGON: usize = 4_096;
+const NISAR_VALIDATED_SHORT_NAME: &str = "NISAR_L1_RSLC_V1";
 const NISAR_PROVISIONAL_SHORT_NAME: &str = "NISAR_L1_RSLC_PROVISIONAL_V1";
 const NISAR_BETA_SHORT_NAME: &str = "NISAR_L1_RSLC_BETA_V1";
 
@@ -73,7 +74,7 @@ fn normalize_raw_cmr_umm(root: &Map<String, Value>) -> ProviderResult<CmrGranule
 
     if matches!(
         short_name.as_str(),
-        NISAR_PROVISIONAL_SHORT_NAME | NISAR_BETA_SHORT_NAME
+        NISAR_VALIDATED_SHORT_NAME | NISAR_PROVISIONAL_SHORT_NAME | NISAR_BETA_SHORT_NAME
     ) || crate::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_short_name(
         &collection_concept_id,
         &short_name,
@@ -243,7 +244,9 @@ fn normalize_raw_nisar_cmr_umm(
     let pge_version = optional_pge_version(umm)?;
     let footprint = footprint(umm)?;
     let assets = nisar_archive_assets(umm, &producer_granule_id)?;
-    let quality_status = if short_name == NISAR_BETA_SHORT_NAME {
+    let quality_status = if short_name == NISAR_VALIDATED_SHORT_NAME {
+        "Validated".to_owned()
+    } else if short_name == NISAR_BETA_SHORT_NAME {
         "Beta".to_owned()
     } else if let Some(spec) =
         crate::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_short_name(

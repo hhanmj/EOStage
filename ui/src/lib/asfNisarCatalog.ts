@@ -6,19 +6,68 @@ import type {
 } from "./generated/v3-contracts.ts";
 
 export const NISAR_LOGICAL_DATASET = "sar.nisar.l.rslc.provisional.v1";
+export const NISAR_VALIDATED_LOGICAL_DATASET = "sar.nisar.l.rslc.validated.v1";
 export const NISAR_DATASET_LABEL = "NISAR L-band RSLC (Provisional)";
+export const NISAR_VALIDATED_DATASET_LABEL = "NISAR L-band RSLC (Validated)";
 export const NISAR_PUBLIC_PREVIEW_HOST = "nisar.asf.earthdatacloud.nasa.gov";
 
 const NISAR_PROVIDER_ID = "asf.nasa.earthdata";
-const NISAR_COLLECTION_ID = "C2853145197-ASF";
-const NISAR_COLLECTION_SHORT_NAME = "NISAR_L1_RSLC_PROVISIONAL_V1";
-const NISAR_PROFILE_ID = "asf.nisar.l.rslc.provisional.v1";
 const NISAR_IDENTITY_RULE_ID = "asf.nisar.cmr-granule.v1";
 const NISAR_FILENAME_RULE_ID = "asf.nisar.rslc-hdf5.v1";
 const NISAR_RESOLVER_POLICY_ID = "asf.nisar.earthdata-complete-hdf5.v2";
-const NISAR_CRID = "P05023";
-const NISAR_PRODUCT_SPECIFICATION_VERSION = "1.5.0";
 const NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION = 1;
+
+type NisarTierSpec = {
+  logicalDataset: string;
+  collectionId: string;
+  collectionShortName: string;
+  profileId: string;
+  qualityStatus: "Provisional" | "Validated";
+  disallowedCrid: string;
+  defaultCrid: string;
+  defaultSpecVersion: string;
+  label: string;
+};
+
+const NISAR_PROVISIONAL_SPEC: NisarTierSpec = {
+  logicalDataset: NISAR_LOGICAL_DATASET,
+  collectionId: "C2853145197-ASF",
+  collectionShortName: "NISAR_L1_RSLC_PROVISIONAL_V1",
+  profileId: "asf.nisar.l.rslc.provisional.v1",
+  qualityStatus: "Provisional",
+  disallowedCrid: "P05036",
+  defaultCrid: "P05023",
+  defaultSpecVersion: "1.5.0",
+  label: NISAR_DATASET_LABEL,
+};
+
+const NISAR_VALIDATED_SPEC: NisarTierSpec = {
+  logicalDataset: NISAR_VALIDATED_LOGICAL_DATASET,
+  collectionId: "C3622236985-ASF",
+  collectionShortName: "NISAR_L1_RSLC_V1",
+  profileId: "asf.nisar.l.rslc.validated.v1",
+  qualityStatus: "Validated",
+  disallowedCrid: "P05023",
+  defaultCrid: "P05036",
+  defaultSpecVersion: "1.6.0",
+  label: NISAR_VALIDATED_DATASET_LABEL,
+};
+
+function resolveNisarTierSpec(logicalDataset: unknown): NisarTierSpec | null {
+  if (logicalDataset === NISAR_LOGICAL_DATASET) return NISAR_PROVISIONAL_SPEC;
+  if (logicalDataset === NISAR_VALIDATED_LOGICAL_DATASET) return NISAR_VALIDATED_SPEC;
+  return null;
+}
+
+function nisarCridMatchesTier(
+  crid: unknown,
+  specVersion: unknown,
+  tier: NisarTierSpec,
+): boolean {
+  return crid === tier.defaultCrid
+    && crid !== tier.disallowedCrid
+    && specVersion === tier.defaultSpecVersion;
+}
 const MAX_ASSETS = 32;
 const MAX_NATIVE_ROLES = 8;
 const MAX_RAW_RESOURCES = 128;
@@ -497,27 +546,30 @@ function graphOrderIsCanonical(assets: readonly ParsedGraphAsset[]): boolean {
 
 export function nisarProperties(product: SarProduct): JsonObject | null {
   const properties = record(product.native_metadata.properties);
-  return properties?.logical_dataset === NISAR_LOGICAL_DATASET ? properties : null;
+  return resolveNisarTierSpec(properties?.logical_dataset) ? properties : null;
 }
 
 export function isNisarCatalogProduct(product: SarProduct): boolean {
   const properties = nisarProperties(product);
-  return product.provider === NISAR_PROVIDER_ID
-    && product.dataset === NISAR_LOGICAL_DATASET
-    && product.platform === "NISAR"
-    && product.instrument === "L-SAR"
-    && product.processing_level === "RSLC"
-    && product.product_family === NISAR_COLLECTION_SHORT_NAME
-    && properties?.collection_concept_id === NISAR_COLLECTION_ID
-    && properties.collection_profile_id === NISAR_PROFILE_ID
-    && properties.identity_rule_id === NISAR_IDENTITY_RULE_ID
-    && properties.filename_rule_id === NISAR_FILENAME_RULE_ID
-    && properties.resolver_policy_id === NISAR_RESOLVER_POLICY_ID
-    && properties.crid === NISAR_CRID
-    && properties.product_specification_version === NISAR_PRODUCT_SPECIFICATION_VERSION
-    && properties.product_specification_profile_registry_version === NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION
-    && properties.quality_status === "Provisional"
-    && properties.band === "L";
+  const tier = resolveNisarTierSpec(properties?.logical_dataset);
+  return Boolean(
+    tier
+      && product.provider === NISAR_PROVIDER_ID
+      && product.dataset === tier.logicalDataset
+      && product.platform === "NISAR"
+      && product.instrument === "L-SAR"
+      && product.processing_level === "RSLC"
+      && product.product_family === tier.collectionShortName
+      && properties?.collection_concept_id === tier.collectionId
+      && properties.collection_profile_id === tier.profileId
+      && properties.identity_rule_id === NISAR_IDENTITY_RULE_ID
+      && properties.filename_rule_id === NISAR_FILENAME_RULE_ID
+      && properties.resolver_policy_id === NISAR_RESOLVER_POLICY_ID
+      && nisarCridMatchesTier(properties.crid, properties.product_specification_version, tier)
+      && properties.product_specification_profile_registry_version === NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION
+      && properties.quality_status === tier.qualityStatus
+      && properties.band === "L",
+  );
 }
 
 export function isReviewedNisarPublicBrowseUrl(value: string | null | undefined): boolean {
@@ -571,8 +623,10 @@ export function nisarProductFromFrozenItem(value: unknown): SarProduct | null {
   const productId = metadata && text(metadata.provider_product_id);
   const productKey = metadata && text(metadata.provider_product_key, 2048);
   const displayName = text(item.display_name);
+  const tier = metadata ? resolveNisarTierSpec(metadata.logical_dataset) : null;
   if (
-    !metadata
+    !tier
+    || !metadata
     || !closedKeys(metadata, REQUIRED_METADATA_KEYS, METADATA_PROPERTY_MIRROR_KEYS)
     || !payload
     || Object.keys(payload).length !== 0
@@ -589,18 +643,18 @@ export function nisarProductFromFrozenItem(value: unknown): SarProduct | null {
     || !/^G[0-9]+-ASF$/.test(productId)
     || productKey !== itemId
     || !displayName
-    || itemId !== `PROVIDER::${NISAR_PROVIDER_ID}::COLLECTION::${NISAR_COLLECTION_ID}::ITEM::${productId}`
-    || metadata.dataset !== NISAR_LOGICAL_DATASET
-    || metadata.logical_dataset !== NISAR_LOGICAL_DATASET
-    || metadata.native_collection_id !== NISAR_COLLECTION_ID
-    || metadata.collection_profile_id !== NISAR_PROFILE_ID
+    || itemId !== `PROVIDER::${NISAR_PROVIDER_ID}::COLLECTION::${tier.collectionId}::ITEM::${productId}`
+    || metadata.dataset !== tier.logicalDataset
+    || metadata.logical_dataset !== tier.logicalDataset
+    || metadata.native_collection_id !== tier.collectionId
+    || metadata.collection_profile_id !== tier.profileId
     || metadata.identity_rule_id !== NISAR_IDENTITY_RULE_ID
     || metadata.filename_rule_id !== NISAR_FILENAME_RULE_ID
     || metadata.delivery_model !== "archive_first"
     || metadata.resolver_policy_id !== NISAR_RESOLVER_POLICY_ID
-    || metadata.product_family !== NISAR_COLLECTION_SHORT_NAME
+    || metadata.product_family !== tier.collectionShortName
     || metadata.processing_level !== "RSLC"
-    || metadata.quality_status !== "Provisional"
+    || metadata.quality_status !== tier.qualityStatus
     || metadata.source_kind !== "sar"
     || metadata.product_kind !== "sar_product"
     || METADATA_PROPERTY_MIRROR_KEYS.some((key) => (
@@ -629,20 +683,19 @@ export function nisarProductFromFrozenItem(value: unknown): SarProduct | null {
     || properties.provider_product_id !== productId
     || properties.cmr_granule_concept_id !== productId
     || properties.producer_granule_id !== displayName
-    || properties.logical_dataset !== NISAR_LOGICAL_DATASET
-    || properties.collection_concept_id !== NISAR_COLLECTION_ID
-    || properties.collection_short_name !== NISAR_COLLECTION_SHORT_NAME
+    || properties.logical_dataset !== tier.logicalDataset
+    || properties.collection_concept_id !== tier.collectionId
+    || properties.collection_short_name !== tier.collectionShortName
     || properties.collection_version !== "1"
-    || properties.collection_profile_id !== NISAR_PROFILE_ID
+    || properties.collection_profile_id !== tier.profileId
     || properties.identity_rule_id !== NISAR_IDENTITY_RULE_ID
     || properties.filename_rule_id !== NISAR_FILENAME_RULE_ID
     || properties.resolver_policy_id !== NISAR_RESOLVER_POLICY_ID
-    || properties.crid !== NISAR_CRID
-    || properties.product_specification_version !== NISAR_PRODUCT_SPECIFICATION_VERSION
+    || !nisarCridMatchesTier(properties.crid, properties.product_specification_version, tier)
     || properties.product_specification_profile_registry_version !== NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION
     || properties.processing_level !== "RSLC"
     || properties.science_level !== "L1"
-    || properties.quality_status !== "Provisional"
+    || properties.quality_status !== tier.qualityStatus
     || properties.production_configuration !== "PR"
     || properties.band !== "L"
     || !["FULL", "PARTIAL"].includes(String(properties.frame_coverage))
@@ -729,7 +782,7 @@ export function nisarProductFromFrozenItem(value: unknown): SarProduct | null {
     ])
     || !frozenDescriptor
     || reference.provider_id !== NISAR_PROVIDER_ID
-    || reference.collection_id !== NISAR_COLLECTION_ID
+    || reference.collection_id !== tier.collectionId
     || reference.provider_product_id !== productId
     || reference.provider_product_key !== itemId
     || reference.canonical_product_key !== null
@@ -746,7 +799,7 @@ export function nisarProductFromFrozenItem(value: unknown): SarProduct | null {
     || !exactKeys(execution, ["authority", "policy_id", "collection_profile_id"])
     || execution.authority !== "resolver_authoritative"
     || execution.policy_id !== NISAR_RESOLVER_POLICY_ID
-    || execution.collection_profile_id !== NISAR_PROFILE_ID
+    || execution.collection_profile_id !== tier.profileId
   ) return null;
 
   const footprint = record(item.footprint_geojson);
@@ -769,11 +822,11 @@ export function nisarProductFromFrozenItem(value: unknown): SarProduct | null {
     product_id: productId,
     scene_id: displayName,
     provider: NISAR_PROVIDER_ID,
-    dataset: NISAR_LOGICAL_DATASET,
+    dataset: tier.logicalDataset,
     platform: "NISAR",
     instrument: "L-SAR",
     processing_level: "RSLC",
-    product_family: NISAR_COLLECTION_SHORT_NAME,
+    product_family: tier.collectionShortName,
     beam_mode: null,
     beam_swath: null,
     polarization: frequencySummary,

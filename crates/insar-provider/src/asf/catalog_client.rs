@@ -25,7 +25,8 @@ use crate::catalog::{
 use super::alos2::map_alos2_umm_granule;
 use super::client::AsfHttpClient;
 use super::nisar::{
-    build_nisar_rslc_query, build_nisar_rslc_query_for_active, map_nisar_rslc_umm_granule,
+    build_nisar_rslc_query, build_nisar_rslc_query_for_active, build_nisar_rslc_validated_query,
+    map_nisar_rslc_umm_granule, map_nisar_rslc_umm_granule_any_tier,
     map_nisar_rslc_umm_granule_for_active,
 };
 use super::nisar_catalog::ActiveNisarOverlayRouteSpec;
@@ -368,6 +369,12 @@ impl AsfCatalogClient {
         cancelled: &(dyn Fn() -> bool + Sync),
         progress: &dyn Fn(CatalogSearchProviderProgress),
     ) -> ProviderResult<CatalogSearchResponse> {
+        if matches!(
+            self.admission,
+            CatalogRouteAdmission::Standard(RouteUse::Production)
+        ) {
+            return self.search_nisar_combined_with_progress(query, profile, cancelled, progress);
+        }
         let query = &insar_core::clamp_catalogue_search_query(query);
         self.resolve_route(query).map_err(route_policy_error)?;
         let plan = build_nisar_rslc_query(query, profile)?;
@@ -449,6 +456,87 @@ impl AsfCatalogClient {
             cancelled,
             progress,
         )
+    }
+
+    #[doc(hidden)]
+    pub fn search_nisar_combined_for_tests(
+        &self,
+        query: &CatalogSearchQuery,
+        profile: &CollectionProfile,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<CatalogSearchResponse> {
+        self.search_nisar_combined_with_progress(query, profile, cancelled, &|_| {})
+    }
+
+    fn search_nisar_combined_with_progress(
+        &self,
+        query: &CatalogSearchQuery,
+        profile: &CollectionProfile,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        progress: &dyn Fn(CatalogSearchProviderProgress),
+    ) -> ProviderResult<CatalogSearchResponse> {
+        let query = &insar_core::clamp_catalogue_search_query(query);
+        self.resolve_route(query).map_err(route_policy_error)?;
+        let validated_plan = build_nisar_rslc_validated_query(query, profile)?;
+        let provisional_plan = build_nisar_rslc_query(query, profile)?;
+        let mapper = |item: &Value| {
+            let envelope = CmrGranuleEnvelope::try_from(item)?;
+            match map_nisar_rslc_umm_granule_any_tier(&envelope, profile) {
+                Ok(product) => Ok(CatalogMapperOutcome::Product(product)),
+                Err(error) if error.code == "ASF_PRODUCT_SCOPE_MISMATCH" => {
+                    Ok(CatalogMapperOutcome::ItemError(error))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let validated_resp = self.search_complete(
+            collection_descriptor(profile),
+            &validated_plan,
+            mapper,
+            |product| {
+                nisar_product_matches_complete_batch_filters(
+                    product,
+                    &validated_plan.complete_batch_local_filters,
+                ) && (!validated_plan.requires_exact_spatial_post_filter
+                    || validated_plan
+                        .canonical_geometry
+                        .as_ref()
+                        .is_some_and(|aoi| {
+                            product.footprint_geojson.as_ref().is_some_and(|footprint| {
+                                footprint_intersects_exact_catalogue_aoi(footprint, aoi)
+                            })
+                        }))
+            },
+            IntraPartDuplicatePolicy::Reject,
+            cancelled,
+            progress,
+        )?;
+        // Always query Provisional as well because CMR sorts ascending by start_date:
+        // Validated reaching result_limit can omit older Provisional-only acquisitions
+        // and would otherwise freeze a Validated-only response into sar_cache.
+        let provisional_resp = self.search_complete(
+            collection_descriptor(profile),
+            &provisional_plan,
+            mapper,
+            |product| {
+                nisar_product_matches_complete_batch_filters(
+                    product,
+                    &provisional_plan.complete_batch_local_filters,
+                ) && (!provisional_plan.requires_exact_spatial_post_filter
+                    || provisional_plan
+                        .canonical_geometry
+                        .as_ref()
+                        .is_some_and(|aoi| {
+                            product.footprint_geojson.as_ref().is_some_and(|footprint| {
+                                footprint_intersects_exact_catalogue_aoi(footprint, aoi)
+                            })
+                        }))
+            },
+            IntraPartDuplicatePolicy::Reject,
+            cancelled,
+            progress,
+        )?;
+        merge_nisar_validated_and_provisional_responses(query, validated_resp, provisional_resp)
     }
 
     #[cfg(feature = "nisar-subset-live-acceptance")]
@@ -878,6 +966,147 @@ fn catalogue_search_complete_diagnostic(
             "elapsed_ms": stats.elapsed_ms,
         })
     );
+}
+
+fn merge_nisar_validated_and_provisional_responses(
+    query: &CatalogSearchQuery,
+    validated: CatalogSearchResponse,
+    provisional: CatalogSearchResponse,
+) -> ProviderResult<CatalogSearchResponse> {
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_acq: HashSet<String> = HashSet::new();
+    let mut merged: Vec<ProviderProduct> =
+        Vec::with_capacity(validated.products.len() + provisional.products.len());
+    let mut cross_tier_dups: u64 = 0;
+
+    let val_len = validated.products.len() as u64;
+    let prov_len = provisional.products.len() as u64;
+
+    // Insert Validated products first so overlapping Provisional acquisitions always
+    // lose to the authoritative Validated version.
+    for product in validated.products.into_iter().chain(provisional.products) {
+        let acq_key = super::nisar_catalog::canonical_nisar_acquisition_key(&product.display_name);
+        let dup_id = seen_ids.contains(&product.product_id);
+        let dup_acq = acq_key.as_deref().is_some_and(|k| seen_acq.contains(k));
+        if dup_id || dup_acq {
+            cross_tier_dups = cross_tier_dups
+                .checked_add(1)
+                .ok_or_else(result_limit_error)?;
+            continue;
+        }
+        seen_ids.insert(product.product_id.clone());
+        if let Some(k) = acq_key {
+            seen_acq.insert(k);
+        }
+        merged.push(product);
+    }
+
+    merged.sort_by(|a, b| {
+        a.acquisition_datetime
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.acquisition_datetime.as_deref().unwrap_or(""))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.product_id.cmp(&b.product_id))
+    });
+
+    let val_filtered = validated
+        .stats
+        .unique_provider_product_count
+        .saturating_sub(validated.stats.exact_matched_count);
+    let prov_filtered = provisional
+        .stats
+        .unique_provider_product_count
+        .saturating_sub(provisional.stats.exact_matched_count);
+    let val_extra_matched = validated.stats.exact_matched_count.saturating_sub(val_len);
+    let prov_extra_matched = provisional
+        .stats
+        .exact_matched_count
+        .saturating_sub(prov_len);
+    let exact_matched_count = (merged.len() as u64)
+        .checked_add(val_extra_matched)
+        .and_then(|v| v.checked_add(prov_extra_matched))
+        .ok_or_else(result_limit_error)?;
+    let unique_provider_product_count = exact_matched_count
+        .checked_add(val_filtered)
+        .and_then(|v| v.checked_add(prov_filtered))
+        .ok_or_else(result_limit_error)?;
+    let exact_duplicate_record_count = validated
+        .stats
+        .exact_duplicate_record_count
+        .checked_add(provisional.stats.exact_duplicate_record_count)
+        .and_then(|v| v.checked_add(cross_tier_dups))
+        .ok_or_else(result_limit_error)?;
+    let fetched_record_count = validated
+        .stats
+        .fetched_record_count
+        .checked_add(provisional.stats.fetched_record_count)
+        .ok_or_else(result_limit_error)?;
+    let mapped_record_count = validated
+        .stats
+        .mapped_record_count
+        .checked_add(provisional.stats.mapped_record_count)
+        .ok_or_else(result_limit_error)?;
+    let profile_filtered_record_count = validated
+        .stats
+        .profile_filtered_record_count
+        .checked_add(provisional.stats.profile_filtered_record_count)
+        .ok_or_else(result_limit_error)?;
+    let request_count = validated
+        .stats
+        .request_count
+        .checked_add(provisional.stats.request_count)
+        .ok_or_else(result_limit_error)?;
+    let matched_count = match (
+        validated.stats.matched_count,
+        provisional.stats.matched_count,
+    ) {
+        (Some(a), Some(b)) => a
+            .checked_add(b)
+            .map(|sum| sum.saturating_sub(cross_tier_dups)),
+        _ => None,
+    };
+
+    let mut trimmed = false;
+    if let Some(limit) = query.result_limit {
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+        if merged.len() > limit_usize {
+            merged.truncate(limit_usize);
+            trimmed = true;
+        }
+    }
+    let returned_count = merged.len() as u64;
+    let remote_exhausted =
+        validated.stats.remote_exhausted && provisional.stats.remote_exhausted && !trimmed;
+    let mut item_errors = validated.item_errors;
+    item_errors.extend(provisional.item_errors);
+
+    let mut stats = validated.stats;
+    stats.matched_count = matched_count;
+    stats.requested_limit = query.result_limit;
+    stats.request_count = request_count;
+    stats.transport_part_count = stats
+        .transport_part_count
+        .max(provisional.stats.transport_part_count);
+    stats.fetched_record_count = fetched_record_count;
+    stats.mapped_record_count = mapped_record_count;
+    stats.profile_filtered_record_count = profile_filtered_record_count;
+    stats.exact_duplicate_record_count = exact_duplicate_record_count;
+    stats.unique_provider_product_count = unique_provider_product_count;
+    stats.exact_matched_count = exact_matched_count;
+    stats.returned_count = returned_count;
+    stats.working_set_satisfied = true;
+    stats.remote_exhausted = remote_exhausted;
+    stats.truncated = false;
+    stats.validate().map_err(|_| pagination_error("stats"))?;
+
+    Ok(CatalogSearchResponse {
+        collection: validated.collection,
+        products: merged,
+        next_cursor: None,
+        stats,
+        item_errors,
+    })
 }
 
 fn nisar_product_matches_complete_batch_filters(
