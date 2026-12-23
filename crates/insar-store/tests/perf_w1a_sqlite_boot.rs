@@ -511,4 +511,161 @@ fn perf_w1a_pragmas_and_summary_invalidation_triggers() {
         250_000,
         "telemetry_summary_json must invalidate and recompute after progress write"
     );
+
+    // P2-2: core_restore inside BEGIN DEFERRED read transaction must never fail with SQLITE_BUSY_SNAPSHOT.
+    let in_read_tx = store
+        .with_read_transaction(|s| s.core_restore(false))
+        .expect("core_restore inside with_read_transaction");
+    assert_eq!(in_read_tx.tasks.len(), 1);
+    assert_eq!(
+        in_read_tx.tasks[0].other_bytes + in_read_tx.tasks[0].active_bytes,
+        250_000
+    );
+
+    // P2-1: task_snapshots_invalidate_telemetry trigger exists and fires on snapshot_json updates.
+    drop(store);
+    let conn = Connection::open(database.path()).expect("raw conn");
+    let trigger_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='task_snapshots_invalidate_telemetry')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("check trigger");
+    assert!(
+        trigger_exists,
+        "task_snapshots_invalidate_telemetry trigger must exist in schema v46"
+    );
+    drop(conn);
+}
+
+#[test]
+fn perf_w1a_p1_1_tampered_large_nisar_anchor_rejected_and_cas_populates_cache() {
+    let database = TempDatabase::new("nisar-p1-1");
+    let mut store = TaskStore::open(database.path()).expect("open");
+    let output_root = database.path().parent().expect("parent").join("p1-1-out");
+
+    let item = SnapshotItem {
+        item_id: "ITEM-NISAR-0".to_owned(),
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        display_name: "nisar-scene.h5".to_owned(),
+        acquisition_datetime: Some("2026-08-19T00:00:00Z".to_owned()),
+        footprint_geojson: None,
+        metadata: Map::from_iter([
+            (
+                "dataset".to_owned(),
+                json!("sar.nisar.l.rslc.provisional.v1"),
+            ),
+            (
+                "delivery_kind".to_owned(),
+                json!("remote_derived_subset_v2"),
+            ),
+        ]),
+        payload: Map::from_iter([("file_size_remote".to_owned(), json!(10_000_000_u64))]),
+        asset_access: None,
+        execution_policy: None,
+    };
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            activate_workbench: true,
+            batch: FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: "p1-1-batch".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                created_at: "2026-08-19T00:00:00Z".to_owned(),
+                aoi_name: "NISAR AOI".to_owned(),
+                aoi_geojson: Some(
+                    json!({
+                        "type": "Polygon",
+                        "coordinates": [[[100, 30], [101, 30], [101, 31], [100, 31], [100, 30]]]
+                    })
+                    .as_object()
+                    .expect("polygon")
+                    .clone(),
+                ),
+                query: Map::new(),
+                search_stats: None,
+                candidates: vec![item],
+            },
+            workbench: SearchWorkbenchState {
+                batch_id: "p1-1-batch".to_owned(),
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 100,
+                revision: 0,
+            },
+        })
+        .expect("save batch");
+    store
+        .create_task(&StoreCreateTaskRequest {
+            task_id: "nisar-p1-1-task".to_owned(),
+            batch_id: "p1-1-batch".to_owned(),
+            selected_item_ids: vec!["ITEM-NISAR-0".to_owned()],
+            checked_item_ids: vec![],
+            page_index: 0,
+            page_size: 100,
+            output_root,
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: "2026-08-19T00:00:00Z".to_owned(),
+        })
+        .expect("create task");
+
+    // 1. Valid >256 KiB anchor inserted directly with NULL cache columns:
+    //    core_restore defers it, then load_task_page verifies & materializes it.
+    let (lineage, record_sha256, canonical) = build_large_nisar_anchor(300 * 1024);
+    drop(store);
+    let conn = Connection::open(database.path()).expect("raw insert");
+    conn.execute(
+        "INSERT INTO nisar_subset_execution_anchors_v2(
+            task_id, item_id, anchor_kind, lineage_key_sha256, record_sha256, canonical_json
+         ) VALUES ('nisar-p1-1-task', 'ITEM-NISAR-0', ?1, ?2, ?3, ?4)",
+        params![
+            insar_store::NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND,
+            lineage,
+            record_sha256,
+            canonical,
+        ],
+    )
+    .expect("insert large anchor");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen");
+    let page = store
+        .load_task_page(&insar_core::StoreTaskPageRequest {
+            task_id: "nisar-p1-1-task".to_owned(),
+            expected_revision: 0,
+            page_index: 0,
+            page_size: 10,
+        })
+        .expect("load_task_page must verify & cache >256 KiB anchor");
+    assert_eq!(page.task_id, "nisar-p1-1-task");
+    let after_page = store.core_restore(false).expect("core_restore after page");
+    assert_eq!(after_page.tasks[0].reusable_verified_bytes, Some(4_096));
+    assert_eq!(after_page.tasks[0].reused_verified_bytes, Some(1_024));
+
+    // 2. Tamper >256 KiB anchor directly in SQL: trigger clears cache AND
+    //    load_nisar_subset_execution_anchor_v2 fails closed cryptographically!
+    let tampered = canonical.replacen("xxxx", "yyyy", 1);
+    drop(store);
+    let conn = Connection::open(database.path()).expect("raw tamper");
+    conn.execute(
+        "UPDATE nisar_subset_execution_anchors_v2 SET canonical_json = ?1 WHERE task_id = 'nisar-p1-1-task'",
+        [&tampered],
+    )
+    .expect("tamper large anchor");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen tampered");
+    assert!(
+        matches!(
+            store.load_nisar_subset_execution_anchor_v2(
+                "nisar-p1-1-task",
+                "ITEM-NISAR-0",
+                insar_store::NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND,
+            ),
+            Err(insar_store::StoreError::NisarSubsetExecutionAnchorInvalid)
+        ),
+        "tampered >256 KiB anchor must fail closed on load_nisar_subset_execution_anchor_v2"
+    );
 }

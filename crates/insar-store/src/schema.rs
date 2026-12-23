@@ -755,14 +755,24 @@ const SCHEMA_V46_MATERIALIZED_SUMMARY_TRIGGERS: &str = r#"
 CREATE INDEX IF NOT EXISTS task_events_task_type_item_seq_idx
     ON task_events(task_id, event_type, item_id, sequence);
 
+CREATE TRIGGER IF NOT EXISTS task_snapshots_invalidate_telemetry
+AFTER UPDATE OF snapshot_json ON task_snapshots
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
 CREATE TRIGGER IF NOT EXISTS task_runtime_invalidate_summaries
 AFTER UPDATE OF status, revision, state_json ON task_runtime
 WHEN NEW.telemetry_summary_json IS NOT NULL OR NEW.failure_codes_summary_json IS NOT NULL
+  OR OLD.telemetry_summary_json IS NOT NULL OR OLD.failure_codes_summary_json IS NOT NULL
 BEGIN
     UPDATE task_runtime
     SET telemetry_summary_json = NULL,
         failure_codes_summary_json = NULL
-    WHERE task_id = NEW.task_id
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
       AND (telemetry_summary_json IS NOT NULL OR failure_codes_summary_json IS NOT NULL);
 END;
 
@@ -780,7 +790,7 @@ AFTER UPDATE ON download_progress
 BEGIN
     UPDATE task_runtime
     SET telemetry_summary_json = NULL
-    WHERE task_id = NEW.task_id
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
       AND telemetry_summary_json IS NOT NULL;
 END;
 
@@ -809,7 +819,7 @@ BEGIN
     UPDATE task_runtime
     SET telemetry_summary_json = NULL,
         failure_codes_summary_json = NULL
-    WHERE task_id = NEW.task_id
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
       AND (telemetry_summary_json IS NOT NULL OR failure_codes_summary_json IS NOT NULL);
 END;
 
@@ -837,7 +847,7 @@ AFTER UPDATE ON task_transfer_telemetry
 BEGIN
     UPDATE task_runtime
     SET telemetry_summary_json = NULL
-    WHERE task_id = NEW.task_id
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
       AND telemetry_summary_json IS NOT NULL;
 END;
 
@@ -884,7 +894,7 @@ WHEN OLD.event_type = 'mark_failed' OR NEW.event_type = 'mark_failed'
 BEGIN
     UPDATE task_runtime
     SET failure_codes_summary_json = NULL
-    WHERE task_id = NEW.task_id
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
       AND failure_codes_summary_json IS NOT NULL;
 END;
 
@@ -901,14 +911,22 @@ END;
 CREATE TRIGGER IF NOT EXISTS nisar_anchor_invalidate_recovery_summary
 AFTER UPDATE OF lineage_key_sha256, record_sha256, canonical_json
 ON nisar_subset_execution_anchors_v2
-WHEN NEW.verified_record_sha256 IS NOT NULL OR NEW.recovery_telemetry_json IS NOT NULL
+WHEN (
+    NEW.verified_record_sha256 IS OLD.verified_record_sha256
+    AND NEW.recovery_telemetry_json IS OLD.recovery_telemetry_json
+)
+  AND (
+    NEW.verified_record_sha256 IS NOT NULL OR NEW.recovery_telemetry_json IS NOT NULL
+    OR OLD.verified_record_sha256 IS NOT NULL OR OLD.recovery_telemetry_json IS NOT NULL
+  )
 BEGIN
     UPDATE nisar_subset_execution_anchors_v2
     SET verified_record_sha256 = NULL,
         recovery_telemetry_json = NULL
-    WHERE task_id = NEW.task_id
-      AND item_id = NEW.item_id
-      AND anchor_kind = NEW.anchor_kind
+    WHERE (
+        (task_id = NEW.task_id AND item_id = NEW.item_id AND anchor_kind = NEW.anchor_kind)
+        OR (task_id = OLD.task_id AND item_id = OLD.item_id AND anchor_kind = OLD.anchor_kind)
+    )
       AND (verified_record_sha256 IS NOT NULL OR recovery_telemetry_json IS NOT NULL);
 END;
 "#;
@@ -1779,6 +1797,7 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
             }
         }
         if table_exists(&transaction, "task_runtime")?
+            && table_exists(&transaction, "task_snapshots")?
             && table_exists(&transaction, "download_progress")?
             && table_exists(&transaction, "download_results")?
             && table_exists(&transaction, "task_transfer_telemetry")?

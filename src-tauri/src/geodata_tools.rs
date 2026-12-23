@@ -224,33 +224,36 @@ fn discover_native_gis_engine_inner<F>(
 where
     F: FnMut(&Path, &insar_gis::NativeGisRuntimeIdentity) -> Result<(), String>,
 {
-    let discovered = LazyNativeGisEngine::discover_product_with_probe(inputs, &mut load_probe);
-    if discovered.is_discovered() {
-        return discovered;
-    }
-    let user_grids: Vec<PathBuf> = (!inputs.user_root_aliases_legacy())
-        .then(|| inputs.user_root.join("runtime/vertical-grids"))
-        .into_iter()
-        .collect();
-    for cand in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
-        if !cand.join("manifest.json").is_file() {
-            continue;
+    crate::application::wait_active_startup_warmup();
+    crate::application::with_runtime_component_install_lock(|| {
+        let discovered = LazyNativeGisEngine::discover_product_with_probe(inputs, &mut load_probe);
+        if discovered.is_discovered() {
+            return discovered;
         }
-        let Ok(identity) = insar_gis::validate_gis_runtime_dir(&cand) else {
-            continue;
-        };
-        if load_probe(&cand, &identity).is_err() {
-            continue;
+        let user_grids: Vec<PathBuf> = (!inputs.user_root_aliases_legacy())
+            .then(|| inputs.user_root.join("runtime/vertical-grids"))
+            .into_iter()
+            .collect();
+        for cand in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
+            if !cand.join("manifest.json").is_file() {
+                continue;
+            }
+            let Ok(identity) = insar_gis::validate_gis_runtime_dir(&cand) else {
+                continue;
+            };
+            if load_probe(&cand, &identity).is_err() {
+                continue;
+            }
+            let Ok(selected_grids) = insar_gis::validate_and_select_grid_root(&cand, &user_grids)
+            else {
+                continue;
+            };
+            if let Ok(engine) = LazyNativeGisEngine::from_product_roots(&cand, selected_grids) {
+                return engine;
+            }
         }
-        let Ok(selected_grids) = insar_gis::validate_and_select_grid_root(&cand, &user_grids)
-        else {
-            continue;
-        };
-        if let Ok(engine) = LazyNativeGisEngine::from_product_roots(&cand, selected_grids) {
-            return engine;
-        }
-    }
-    LazyNativeGisEngine::unavailable()
+        LazyNativeGisEngine::unavailable()
+    })
 }
 
 pub fn discover_native_gis_engine_for_coordinate() -> LazyNativeGisEngine {
@@ -291,26 +294,31 @@ fn discover_native_gis_engine_for_coordinate_inner<F>(
 where
     F: FnMut(&Path, &insar_gis::NativeGisRuntimeIdentity) -> Result<(), String>,
 {
-    let discovered =
-        LazyNativeGisEngine::discover_product_for_coordinate_with_probe(inputs, &mut load_probe);
-    if discovered.is_discovered() {
-        return discovered;
-    }
-    for candidate in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
-        if !candidate.join("manifest.json").is_file() {
-            continue;
+    crate::application::wait_active_startup_warmup();
+    crate::application::with_runtime_component_install_lock(|| {
+        let discovered = LazyNativeGisEngine::discover_product_for_coordinate_with_probe(
+            inputs,
+            &mut load_probe,
+        );
+        if discovered.is_discovered() {
+            return discovered;
         }
-        let Ok(identity) = insar_gis::validate_gis_runtime_dir(&candidate) else {
-            continue;
-        };
-        if load_probe(&candidate, &identity).is_err() {
-            continue;
+        for candidate in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
+            if !candidate.join("manifest.json").is_file() {
+                continue;
+            }
+            let Ok(identity) = insar_gis::validate_gis_runtime_dir(&candidate) else {
+                continue;
+            };
+            if load_probe(&candidate, &identity).is_err() {
+                continue;
+            }
+            if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
+                return engine;
+            }
         }
-        if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
-            return engine;
-        }
-    }
-    LazyNativeGisEngine::unavailable()
+        LazyNativeGisEngine::unavailable()
+    })
 }
 
 pub fn execute_gis_raster_inspect(

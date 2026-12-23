@@ -815,6 +815,7 @@ impl TaskStore {
             None => (None, Vec::new()),
         };
 
+        let persist_cache = !self.read_only && self.connection.is_autocommit();
         let mut tasks = Vec::new();
         let mut legacy_task_warnings = Vec::new();
         let mut pending_backfills = Vec::new();
@@ -824,7 +825,7 @@ impl TaskStore {
                 TaskProjection::Degraded(warning) => legacy_task_warnings.push(warning),
             }
         }
-        if !self.read_only && !pending_backfills.is_empty() {
+        if persist_cache && !pending_backfills.is_empty() {
             self.persist_cold_card_summary_backfills(&pending_backfills)?;
         }
         let task_ids = tasks
@@ -832,7 +833,7 @@ impl TaskStore {
             .map(|task| task.task_id.clone())
             .collect::<Vec<_>>();
         let telemetry_by_task =
-            load_task_telemetries_cached(&self.connection, &task_ids, !self.read_only)?;
+            load_task_telemetries_cached(&self.connection, &task_ids, persist_cache)?;
         let nisar_subset_task_ids = tasks
             .iter()
             .filter(|task| task.task_type.as_deref() == Some("nisar_subset"))
@@ -842,13 +843,13 @@ impl TaskStore {
             &self.connection,
             &task_ids,
             &nisar_subset_task_ids,
-            !self.read_only,
+            persist_cache,
         )?;
         let recovery_by_task = load_nisar_subset_recovery_telemetries_with_mode(
             &self.connection,
             &nisar_subset_task_ids,
             true,
-            !self.read_only,
+            persist_cache,
         )?;
         let mut local_scan_by_task =
             crate::local_reuse::load_task_local_scan_summaries(&self.connection, &task_ids)?;
@@ -894,11 +895,12 @@ impl TaskStore {
         &self,
         task_id: &str,
     ) -> Result<Option<(u64, u64)>, StoreError> {
+        let persist_cache = !self.read_only && self.connection.is_autocommit();
         let mut map = load_nisar_subset_recovery_telemetries_with_mode(
             &self.connection,
             &[task_id.to_owned()],
             false,
-            !self.read_only,
+            persist_cache,
         )?;
         Ok(map.remove(task_id).map(|summary| {
             (
@@ -1299,9 +1301,10 @@ impl TaskStore {
                 self.backfill_history_card_summary_row(&mut item.task)?;
             }
         }
+        let persist_cache = !self.read_only && self.connection.is_autocommit();
         let task_ids: Vec<String> = items.iter().map(|item| item.task.task_id.clone()).collect();
         let telemetry_by_task =
-            load_task_telemetries_cached(&self.connection, &task_ids, !self.read_only)?;
+            load_task_telemetries_cached(&self.connection, &task_ids, persist_cache)?;
         for item in &mut items {
             if let Some(telemetry) = telemetry_by_task.get(&item.task.task_id) {
                 item.task.terminal_bytes = telemetry.terminal_bytes;
@@ -1501,6 +1504,15 @@ impl TaskStore {
         request.validate().map_err(StoreError::invalid)?;
         let task = load_compact_task_connection(&self.connection, &request.task_id)?
             .ok_or(StoreError::NotFound)?;
+        if !self.read_only
+            && self.connection.is_autocommit()
+            && task.snapshot.candidates.iter().any(is_nisar_subset_v2_item)
+        {
+            // Verify and materialize any cold-migrated >256 KiB NISAR anchors when
+            // expanding the task detail page so future core_restore calls project
+            // verified reusable_verified_bytes without re-hashing on startup.
+            let _ = self.verify_nisar_subset_recovery_telemetry(&request.task_id)?;
+        }
         let source_total_bytes = frozen_selected_source_total_bytes(
             &task.snapshot.candidates,
             &task.runtime.selected_item_ids,
@@ -3427,6 +3439,7 @@ impl TaskStore {
                     == row.card_summary_json
                 {
                     if !self.read_only
+                        && self.connection.is_autocommit()
                         && row.card_summary_json.is_none()
                         && pending_backfills.len() < MAX_COLD_BACKFILL_PERSIST_BATCH
                     {
@@ -6072,7 +6085,7 @@ const NISAR_SUBSET_RECOVERY_TELEMETRY_META_SQL: &str = r#"
              WHEN a.canonical_json IS NULL THEN NULL
              WHEN a.verified_record_sha256 = a.record_sha256
                   AND a.recovery_telemetry_json IS NOT NULL THEN 0
-             WHEN length(substr(a.canonical_json, 262145, 1)) > 0 THEN 262145
+             WHEN octet_length(a.canonical_json) > 262144 THEN 262145
              ELSE 0
            END
     FROM selected s
@@ -6305,6 +6318,34 @@ pub(crate) fn validate_nisar_science_anchor_canonical_v2(
 ) -> Result<(), StoreError> {
     parse_nisar_subset_recovery_telemetry(lineage_key_sha256, record_sha256, canonical_json)
         .map(|_| ())
+}
+
+/// Attempt full cryptographic validation of a NISAR science checkpoint anchor
+/// at CAS write time so valid production anchors (including >256 KiB anchors)
+/// immediately populate `(verified_record_sha256, recovery_telemetry_json)`.
+/// Returns `None` for non-science anchor kinds or synthetically unhashed test
+/// payloads, leaving the cache columns `NULL` so readers still fail closed.
+pub(crate) fn try_verified_nisar_recovery_telemetry_cache(
+    anchor_kind: &str,
+    lineage_key_sha256: &str,
+    record_sha256: &str,
+    canonical_json: &str,
+) -> Option<(String, String)> {
+    if anchor_kind != crate::repository::NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND {
+        return None;
+    }
+    let parsed =
+        parse_nisar_subset_recovery_telemetry(lineage_key_sha256, record_sha256, canonical_json)
+            .ok()?;
+    let cached_value = match parsed {
+        Some(t) => CachedNisarRecoveryTelemetry::Known {
+            reusable_verified_bytes: t.reusable_verified_bytes,
+            reused_verified_bytes: t.reused_verified_bytes,
+        },
+        None => CachedNisarRecoveryTelemetry::Unknown,
+    };
+    let json = serde_json::to_string(&cached_value).ok()?;
+    Some((record_sha256.to_owned(), json))
 }
 
 fn parse_nisar_subset_recovery_telemetry(

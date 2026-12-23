@@ -81,13 +81,173 @@ impl insar_application_service::DemOperationPort for CompatWorkerOperationPort {
     }
 }
 
+#[derive(Clone)]
+pub struct StartupRuntimeWarmup {
+    inner: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl StartupRuntimeWarmup {
+    pub fn pending() -> Self {
+        Self {
+            inner: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        }
+    }
+
+    pub fn ready() -> Self {
+        Self {
+            inner: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn mark_ready(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut ready = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *ready = true;
+        cvar.notify_all();
+    }
+
+    /// Block cleanly until startup runtime recovery and Native GIS discovery finish.
+    /// The producer uses a drop guard so even an unexpected unwind signals readiness
+    /// and waiters can never observe a half-initialized `Unavailable` engine.
+    pub fn wait_ready(&self) {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard {
+            return;
+        }
+        let guard = cvar
+            .wait_while(guard, |ready| !*ready)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(guard);
+    }
+
+    #[cfg(test)]
+    pub fn wait_ready_timeout(&self, timeout: std::time::Duration) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard {
+            return true;
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |ready| !*ready)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard
+    }
+}
+
+static ACTIVE_STARTUP_WARMUP: std::sync::OnceLock<StartupRuntimeWarmup> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn register_active_startup_warmup(warmup: &StartupRuntimeWarmup) {
+    let _ = ACTIVE_STARTUP_WARMUP.set(warmup.clone());
+}
+
+pub(crate) fn wait_active_startup_warmup() {
+    if let Some(warmup) = ACTIVE_STARTUP_WARMUP.get() {
+        warmup.wait_ready();
+    }
+}
+
+/// Serialize direct runtime-directory probes against `recover_interrupted_runtime_swaps`
+/// and in-place component installs. Callers MUST wait on `wait_active_startup_warmup()`
+/// before acquiring this lock to preserve strict lock ordering.
+pub(crate) fn with_runtime_component_install_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = RUNTIME_COMPONENT_INSTALL_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f()
+}
+
+pub(crate) type NetrcFingerprintEntry = (String, Option<(u64, i64, u32)>);
+
+pub(crate) fn netrc_metadata_fingerprint_from_env(
+    netrc: Option<&str>,
+    home: Option<&str>,
+    userprofile: Option<&str>,
+    is_windows: bool,
+) -> Vec<NetrcFingerprintEntry> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if let Some(explicit) = netrc.filter(|v| !v.trim().is_empty()) {
+        push_unique(PathBuf::from(explicit));
+    }
+    if let Some(home_dir) = home.filter(|v| !v.trim().is_empty()) {
+        let base = std::path::Path::new(home_dir);
+        push_unique(base.join(".netrc"));
+        if is_windows {
+            push_unique(base.join("_netrc"));
+        }
+    }
+    if is_windows {
+        if let Some(profile_dir) = userprofile.filter(|v| !v.trim().is_empty()) {
+            let base = std::path::Path::new(profile_dir);
+            push_unique(base.join(".netrc"));
+            push_unique(base.join("_netrc"));
+        }
+    }
+    candidates
+        .into_iter()
+        .map(|path| {
+            let meta = std::fs::metadata(&path).ok().and_then(|m| {
+                if !m.is_file() {
+                    return None;
+                }
+                let modified = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                    .unwrap_or((0, 0));
+                Some((m.len(), modified.0, modified.1))
+            });
+            (path.to_string_lossy().into_owned(), meta)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn create_temp_netrc_test_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+pub(crate) fn write_temp_netrc_test_file(path: &std::path::Path, content: &str) {
+    std::fs::write(path, content).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn remove_temp_netrc_test_dir(dir: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 struct NativeGisOperationPort {
     engine: Arc<std::sync::RwLock<LazyNativeGisEngine>>,
     store_path: Option<PathBuf>,
+    startup_warmup: StartupRuntimeWarmup,
 }
 
 impl NativeGisOperationPort {
     fn snapshot_engine(&self) -> LazyNativeGisEngine {
+        self.startup_warmup.wait_ready();
         self.engine
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3439,6 +3599,7 @@ pub fn native_gis_capability_observations(
 pub struct ApplicationServiceState {
     service: Arc<ApplicationService>,
     native_gis_runtime: Option<Arc<std::sync::RwLock<LazyNativeGisEngine>>>,
+    startup_warmup: StartupRuntimeWarmup,
     /// Shared handle to the smoke-only loopback catalogue so the host can
     /// expose the exact search query the provider received. None outside the
     /// packaged UI-smoke mode.
@@ -3486,6 +3647,7 @@ impl ApplicationServiceState {
                 ApplicationServiceConfig::business_store(path),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -3496,6 +3658,20 @@ impl ApplicationServiceState {
         path: PathBuf,
         observations: insar_application_service::CapabilityRuntimeObservations,
         engine: LazyNativeGisEngine,
+    ) -> Self {
+        Self::with_store_path_and_runtime_observations_and_lazy_native_gis_and_warmup(
+            path,
+            observations,
+            engine,
+            StartupRuntimeWarmup::ready(),
+        )
+    }
+
+    pub fn with_store_path_and_runtime_observations_and_lazy_native_gis_and_warmup(
+        path: PathBuf,
+        observations: insar_application_service::CapabilityRuntimeObservations,
+        engine: LazyNativeGisEngine,
+        startup_warmup: StartupRuntimeWarmup,
     ) -> Self {
         let store_path_for_port = path.clone();
         let config = ApplicationServiceConfig::business_store(path)
@@ -3514,13 +3690,19 @@ impl ApplicationServiceState {
                 Arc::new(NativeGisOperationPort {
                     engine: Arc::clone(&shared_engine),
                     store_path: Some(store_path_for_port),
+                    startup_warmup: startup_warmup.clone(),
                 }),
             )),
             native_gis_runtime: Some(shared_engine),
+            startup_warmup,
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn wait_startup_warmup(&self) {
+        self.startup_warmup.wait_ready();
     }
 
     /// Hot-refresh the product-owned Native GIS runtime and capability
@@ -3567,6 +3749,7 @@ impl ApplicationServiceState {
                 .attach_dem_operation_port(Arc::new(CompatWorkerOperationPort { worker })),
             ),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -3599,6 +3782,7 @@ impl ApplicationServiceState {
                 .attach_dem_operation_port(Arc::new(CompatWorkerOperationPort { worker })),
             ),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: Some(catalog),
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -3803,6 +3987,7 @@ impl ApplicationServiceState {
         &self,
         request: &DemTaskPlanRequest,
     ) -> Result<DemTaskPlan, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.plan_dem_task(request)
     }
 
@@ -3810,6 +3995,7 @@ impl ApplicationServiceState {
         &self,
         request: &DemTaskRequest,
     ) -> Result<CoreServiceSnapshot, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.create_dem_task(request)
     }
 
@@ -3817,6 +4003,7 @@ impl ApplicationServiceState {
         &self,
         request: &DemConversionRequest,
     ) -> Result<CoreServiceSnapshot, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.handoff_dem_conversion(request)
     }
 
@@ -3903,6 +4090,7 @@ impl ApplicationServiceState {
         &self,
         request: &StandaloneDemRequest,
     ) -> Result<serde_json::Value, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.standalone_dem(request)
     }
 
@@ -3910,6 +4098,7 @@ impl ApplicationServiceState {
         &self,
         request: &StandaloneDemAoiTaskRequest,
     ) -> Result<CoreServiceSnapshot, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.create_standalone_dem_aoi_task(request)
     }
 
@@ -4062,6 +4251,7 @@ impl ApplicationServiceState {
         &self,
     ) -> Result<ProviderCapabilitiesResponse, insar_application_service::ApplicationServiceError>
     {
+        self.startup_warmup.wait_ready();
         self.service.provider_capabilities()
     }
 
@@ -4070,6 +4260,7 @@ impl ApplicationServiceState {
         capability_id: &str,
     ) -> Result<Option<EffectiveCapabilityStatus>, insar_application_service::ApplicationServiceError>
     {
+        self.startup_warmup.wait_ready();
         self.service.effective_capability(capability_id)
     }
 
@@ -4122,6 +4313,7 @@ impl ApplicationServiceState {
     }
 
     pub fn native_gis_engine(&self) -> Option<insar_gis::LazyNativeGisEngine> {
+        self.startup_warmup.wait_ready();
         self.native_gis_runtime
             .as_ref()
             .and_then(|lock| lock.read().ok().map(|guard| guard.clone()))
@@ -4567,6 +4759,7 @@ impl ApplicationServiceState {
         request: insar_application_service::OpticalDerivedPrecheckBatchRequest,
     ) -> Result<insar_gis::OpticalPrecheckReport, insar_application_service::ApplicationServiceError>
     {
+        self.startup_warmup.wait_ready();
         self.service.precheck_optical_aoi_coverage(request)
     }
 
@@ -4577,6 +4770,7 @@ impl ApplicationServiceState {
         insar_application_service::OpticalDerivedTaskCreatedResult,
         insar_application_service::ApplicationServiceError,
     > {
+        self.startup_warmup.wait_ready();
         self.service.create_optical_derived_task(request)
     }
 
@@ -5042,7 +5236,7 @@ mod tests {
         cleanup_native_dem_window_staging, native_dem_download, native_dem_download_sources,
         native_dem_source_vertical_datum, native_dem_window_staging_root,
         native_gis_capability_observations, prepare_native_task_output_path, store_search_progress,
-        ApplicationServiceState, CompatWorkerState,
+        ApplicationServiceState, CompatWorkerState, StartupRuntimeWarmup,
     };
     use insar_application_service::{
         AdminBoundarySearchRequest, ApplicationCatalogSearchAndFreezeRequest,
@@ -5670,6 +5864,7 @@ mod tests {
                 ApplicationServiceConfig::store(path.clone()),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5733,6 +5928,7 @@ mod tests {
                 ApplicationServiceConfig::business_store(path.clone()),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5755,6 +5951,7 @@ mod tests {
                 ApplicationServiceConfig::business_store(path.clone()),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5839,6 +6036,7 @@ mod tests {
                 ApplicationServiceConfig::business_store(path.clone()),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -18075,6 +18273,7 @@ mod extension_hub_and_component_install_tests {
         let port = NativeGisOperationPort {
             engine: Arc::new(std::sync::RwLock::new(LazyNativeGisEngine::unavailable())),
             store_path: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
         };
         let err = insar_application_service::DemOperationPort::call(
             &port,
