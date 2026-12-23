@@ -609,27 +609,29 @@ export function InsarMintpyResultPanel({
                   </button>
                 </div>
               )}
-              <div
-                role="tablist"
-                aria-label={t("panels.hyp3.inversionZoomLabel")}
-                className={cn("eo-segmented-track", velocityViewMode === "map" && hasOverlay && "hidden")}
-              >
-                {([1, 2, 4] as const).map((z) => (
-                  <button
-                    key={z}
-                    type="button"
-                    role="tab"
-                    aria-selected={zoom === z}
-                    data-active={zoom === z}
-                    data-testid={`insar-velocity-zoom-${z}x`}
-                    onClick={() => handleZoomChange(z)}
-                    className="eo-segmented-pill whitespace-nowrap tabular-nums"
-                  >
-                    {z}×
-                  </button>
-                ))}
-              </div>
-              {zoom > 1 && (
+              {(velocityViewMode === "static" || !hasOverlay) && (
+                <div
+                  role="tablist"
+                  aria-label={t("panels.hyp3.inversionZoomLabel")}
+                  className="eo-segmented-track"
+                >
+                  {([1, 2, 4] as const).map((z) => (
+                    <button
+                      key={z}
+                      type="button"
+                      role="tab"
+                      aria-selected={zoom === z}
+                      data-active={zoom === z}
+                      data-testid={`insar-velocity-zoom-${z}x`}
+                      onClick={() => handleZoomChange(z)}
+                      className="eo-segmented-pill whitespace-nowrap tabular-nums"
+                    >
+                      {z}×
+                    </button>
+                  ))}
+                </div>
+              )}
+              {(velocityViewMode === "static" || !hasOverlay) && zoom > 1 && (
                 <button
                   type="button"
                   data-testid="insar-velocity-zoom-reset-btn"

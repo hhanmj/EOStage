@@ -10,6 +10,10 @@ import { projectSarProductToScene, type SarProduct } from "@/lib/sarProduct";
 import { InsarProcessingPage } from "./InsarProcessingPage";
 import { InsarMintpyResultPanel } from "./InsarMintpyResultPanel";
 import {
+  DARK_BASEMAP_TILE,
+  DARK_REFERENCE_TILE,
+  LIGHT_BASEMAP_TILE,
+  LIGHT_REFERENCE_TILE,
   extractSceneFootprintFeatures,
   syncInsarPreviewMap,
   toMapLibreImageCoordinates,
@@ -174,9 +178,22 @@ test("Phase 3 (P0-1 & P1-1 & P2-3 & P2-4): ImageSource uses strict 2D 4-corner t
   const layers: Array<{ id: string; beforeId?: string; paint?: Record<string, unknown> }> = [];
   const fitCalls: unknown[] = [];
   const setTilesCalls: string[][] = [];
+  const labelSetTilesCalls: string[][] = [];
+  let updateImageCalls = 0;
+  let repaintCalls = 0;
+
+  assert.ok(LIGHT_BASEMAP_TILE.includes("server.arcgisonline.com"));
+  assert.ok(DARK_BASEMAP_TILE.includes("server.arcgisonline.com"));
+  assert.ok(!LIGHT_BASEMAP_TILE.includes("cartocdn.com"));
+  assert.ok(!DARK_BASEMAP_TILE.includes("cartocdn.com"));
+  assert.ok(LIGHT_REFERENCE_TILE.includes("World_Light_Gray_Reference"));
+  assert.ok(DARK_REFERENCE_TILE.includes("World_Dark_Gray_Reference"));
 
   sources.set("basemap", {
     setTiles: (tiles: string[]) => setTilesCalls.push(tiles),
+  });
+  sources.set("basemap-labels", {
+    setTiles: (tiles: string[]) => labelSetTilesCalls.push(tiles),
   });
 
   const mockMap = {
@@ -188,6 +205,7 @@ test("Phase 3 (P0-1 & P1-1 & P2-3 & P2-4): ImageSource uses strict 2D 4-corner t
           src.data = d;
         },
         updateImage: (u: Record<string, unknown>) => {
+          updateImageCalls += 1;
           src.lastUpdate = u;
         },
       };
@@ -217,9 +235,20 @@ test("Phase 3 (P0-1 & P1-1 & P2-3 & P2-4): ImageSource uses strict 2D 4-corner t
       fitCalls.push(bounds);
       return mockMap;
     },
+    triggerRepaint: () => {
+      repaintCalls += 1;
+    },
   };
 
-  const state: InsarPreviewSyncState = { lastFittedBoundsKey: null, lastBasemapDark: null };
+  const state: InsarPreviewSyncState = {
+    lastFittedBoundsKey: null,
+    lastBasemapDark: null,
+    lastOverlayImage: null,
+    lastOverlayCoordsKey: null,
+  };
+
+  const imgA = { tag: "imgA" } as unknown as HTMLImageElement;
+  const imgB = { tag: "imgB" } as unknown as HTMLImageElement;
 
   // 1. Initial sync without overlay (simulates map loading before overlay arrives)
   syncInsarPreviewMap(
@@ -227,6 +256,7 @@ test("Phase 3 (P0-1 & P1-1 & P2-3 & P2-4): ImageSource uses strict 2D 4-corner t
     {
       footprintFeatures: [],
       overlayDataUrl: null,
+      overlayImage: null,
       validOverlayBbox: null,
       overlayOpacity: 0.85,
       referenceLat: 19.4,
@@ -246,12 +276,38 @@ test("Phase 3 (P0-1 & P1-1 & P2-3 & P2-4): ImageSource uses strict 2D 4-corner t
   };
   assert.ok(markerData.features.some((f) => f.properties.kind === "insar_pinned" && f.properties.color === "#e11d48"));
 
-  // 2. Dynamic overlay arrival + theme switch to dark -> added BELOW marker layer with exact 4-corner tuple
+  // 1b. Raw overlayDataUrl before HTMLImageElement finishes decoding must NOT mount raw data URL source
   syncInsarPreviewMap(
     mockMap as never,
     {
       footprintFeatures: [],
       overlayDataUrl: "data:image/png;base64,AAAA",
+      overlayImage: null,
+      validOverlayBbox: { west: -99.3, south: 19.2, east: -98.9, north: 19.6 },
+      overlayOpacity: 0.6,
+      referenceLat: 19.4,
+      referenceLon: -99.1,
+      activePixelLat: 19.38,
+      activePixelLon: -99.09,
+      pinnedPoints: [],
+      targetBounds: [-99.3, 19.2, -98.9, 19.6],
+      isDark: true,
+    },
+    state,
+  );
+  assert.equal(sources.has("insar-preview-overlay"), false);
+  assert.equal(setTilesCalls.length, 1);
+  assert.equal(setTilesCalls[0][0], DARK_BASEMAP_TILE);
+  assert.equal(labelSetTilesCalls.length, 1);
+  assert.equal(labelSetTilesCalls[0][0], DARK_REFERENCE_TILE);
+
+  // 2. Decoded overlay image arrives -> added BELOW marker layer with exact 4-corner tuple & NO raw url
+  syncInsarPreviewMap(
+    mockMap as never,
+    {
+      footprintFeatures: [],
+      overlayDataUrl: "data:image/png;base64,AAAA",
+      overlayImage: imgA,
       validOverlayBbox: { west: -99.3, south: 19.2, east: -98.9, north: 19.6 },
       overlayOpacity: 0.6,
       referenceLat: 19.4,
@@ -266,20 +322,46 @@ test("Phase 3 (P0-1 & P1-1 & P2-3 & P2-4): ImageSource uses strict 2D 4-corner t
   );
   const overlaySrc = sources.get("insar-preview-overlay");
   assert.ok(overlaySrc);
+  assert.equal(overlaySrc.url, undefined);
   assert.deepEqual(overlaySrc.coordinates, corners);
+  assert.equal((overlaySrc.lastUpdate as Record<string, unknown>).image, imgA);
+  assert.equal(updateImageCalls, 1);
+  assert.equal(repaintCalls, 1);
   const overlayLayer = layers.find((l) => l.id === "insar-preview-overlay-layer");
   assert.equal(overlayLayer?.beforeId, "insar-preview-markers-ref");
   assert.equal(overlayLayer?.paint?.["raster-opacity"], 0.6);
+  assert.equal(overlayLayer?.paint?.["raster-fade-duration"], 0);
   assert.equal(fitCalls.length, 1);
-  assert.equal(setTilesCalls.length, 1);
-  assert.ok(setTilesCalls[0][0].includes("dark_all"));
 
-  // 3. Opacity update & updateImage uses exact 4-corner tuple
+  // 2b. Unrelated marker/opacity sync with identical (image, coords) MUST NOT re-call updateImage
+  syncInsarPreviewMap(
+    mockMap as never,
+    {
+      footprintFeatures: [],
+      overlayDataUrl: "data:image/png;base64,AAAA",
+      overlayImage: imgA,
+      validOverlayBbox: { west: -99.3, south: 19.2, east: -98.9, north: 19.6 },
+      overlayOpacity: 0.5,
+      referenceLat: 19.4,
+      referenceLon: -99.1,
+      activePixelLat: 19.36,
+      activePixelLon: -99.05,
+      pinnedPoints: [{ id: "p1", label: "P1", color: "#2563eb", lat: 19.35, lon: -99.12 }],
+      targetBounds: [-99.3, 19.2, -98.9, 19.6],
+      isDark: true,
+    },
+    state,
+  );
+  assert.equal(updateImageCalls, 1);
+  assert.equal(overlayLayer?.paint?.["raster-opacity"], 0.5);
+
+  // 3. New decoded image triggers updateImage with exact 4-corner tuple
   syncInsarPreviewMap(
     mockMap as never,
     {
       footprintFeatures: [],
       overlayDataUrl: "data:image/png;base64,BBBB",
+      overlayImage: imgB,
       validOverlayBbox: { west: -99.3, south: 19.2, east: -98.9, north: 19.6 },
       overlayOpacity: 0.35,
       referenceLat: 19.4,
@@ -292,6 +374,8 @@ test("Phase 3 (P0-1 & P1-1 & P2-3 & P2-4): ImageSource uses strict 2D 4-corner t
     },
     state,
   );
+  assert.equal(updateImageCalls, 2);
+  assert.equal((overlaySrc.lastUpdate as Record<string, unknown>).image, imgB);
   assert.deepEqual((overlaySrc.lastUpdate as Record<string, unknown>).coordinates, corners);
   assert.equal(overlayLayer?.paint?.["raster-opacity"], 0.35);
 
@@ -301,6 +385,7 @@ test("Phase 3 (P0-1 & P1-1 & P2-3 & P2-4): ImageSource uses strict 2D 4-corner t
     {
       footprintFeatures: [],
       overlayDataUrl: null,
+      overlayImage: null,
       validOverlayBbox: null,
       overlayOpacity: 0.35,
       referenceLat: null,
@@ -414,11 +499,15 @@ test("Phase 3 (P1-3): Step 05 rejects degenerate overlay bounds and keeps push-t
   );
 
   await waitFor(() => assert.ok(view.queryByTestId("insar-step05-view-map-btn")));
+  // Static mode keeps 1x/2x/4x zoom segmented control
+  assert.ok(view.queryByTestId("insar-velocity-zoom-1x"));
   fireEvent.click(view.getByTestId("insar-step05-view-map-btn"));
   await waitFor(() => {
     const preview = view.getByTestId("insar-step05-map-preview");
     assert.ok(preview);
     assert.ok(preview.textContent?.includes("19.4000"));
+    // MapLibre mode hides static 1x/2x/4x zoom control completely from the DOM
+    assert.equal(view.queryByTestId("insar-velocity-zoom-1x"), null);
   });
 });
 

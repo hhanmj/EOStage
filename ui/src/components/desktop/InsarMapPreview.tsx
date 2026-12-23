@@ -46,8 +46,28 @@ export type MapLibreImageCornerTuple = [
 
 type BoundsTuple = [number, number, number, number]; // [west, south, east, north]
 
-const LIGHT_BASEMAP_TILE = "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png";
-const DARK_BASEMAP_TILE = "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png";
+export const LIGHT_BASEMAP_TILE =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}";
+export const LIGHT_REFERENCE_TILE =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}";
+export const DARK_BASEMAP_TILE =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}";
+export const DARK_REFERENCE_TILE =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}";
+
+function loadOverlayImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    if (typeof Image === "undefined") {
+      reject(new Error("Image constructor unavailable"));
+      return;
+    }
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Failed to decode overlay image"));
+    img.src = url;
+  });
+}
 
 function readIsDarkTheme(): boolean {
   if (typeof document === "undefined") return false;
@@ -209,6 +229,7 @@ function buildMarkerCollection(
 export interface InsarPreviewSyncData {
   footprintFeatures: readonly Record<string, unknown>[];
   overlayDataUrl: string | null;
+  overlayImage?: HTMLImageElement | null;
   validOverlayBbox: Bbox | null;
   overlayOpacity: number;
   referenceLat: number | null | undefined;
@@ -223,12 +244,15 @@ export interface InsarPreviewSyncData {
 export interface InsarPreviewSyncState {
   lastFittedBoundsKey: string | null;
   lastBasemapDark: boolean | null;
+  lastOverlayImage?: HTMLImageElement | null;
+  lastOverlayCoordsKey?: string | null;
 }
 
 /**
  * Pure idempotent synchronizer for the embedded MapLibre preview instance.
  * Exported for unit testing exact `ImageSource` 4-corner coordinates, dynamic
- * layer creation/removal, opacity updates, marker ordering, and `fitBounds`.
+ * layer creation/removal, pre-decoded `HTMLImageElement` dedup, opacity updates,
+ * marker ordering, and `fitBounds`.
  */
 export function syncInsarPreviewMap(
   map: Pick<
@@ -241,16 +265,21 @@ export function syncInsarPreviewMap(
     | "removeLayer"
     | "setPaintProperty"
     | "fitBounds"
-  >,
+  > & { triggerRepaint?: () => void },
   data: InsarPreviewSyncData,
   state: InsarPreviewSyncState,
 ): void {
-  // 0. Sync light/dark basemap tile URL when theme toggles
+  // 0. Sync keyless Esri light/dark basemap & reference label tiles when theme toggles
   if (state.lastBasemapDark !== null && state.lastBasemapDark !== data.isDark) {
     const basemapSource = map.getSource("basemap") as RasterTileSource | undefined;
     const tileUrl = data.isDark ? DARK_BASEMAP_TILE : LIGHT_BASEMAP_TILE;
     if (basemapSource && typeof basemapSource.setTiles === "function") {
       basemapSource.setTiles([tileUrl]);
+    }
+    const labelSource = map.getSource("basemap-labels") as RasterTileSource | undefined;
+    const labelUrl = data.isDark ? DARK_REFERENCE_TILE : LIGHT_REFERENCE_TILE;
+    if (labelSource && typeof labelSource.setTiles === "function") {
+      labelSource.setTiles([labelUrl]);
     }
   }
   state.lastBasemapDark = data.isDark;
@@ -356,36 +385,55 @@ export function syncInsarPreviewMap(
     });
   }
 
-  // 3. Dynamically add / update / remove raster overlay BELOW marker layers
+  // 3. Dynamically add / update / remove raster overlay BELOW marker layers.
+  // Always upload a pre-decoded HTMLImageElement (never a raw `data:` URL) so
+  // WKWebView CSP `connect-src` cannot block MapLibre's internal image fetch.
   const existingOverlay = map.getSource("insar-preview-overlay") as ImageSource | undefined;
   if (data.overlayDataUrl && data.validOverlayBbox) {
-    const coords = toMapLibreImageCoordinates(data.validOverlayBbox);
-    if (existingOverlay) {
-      existingOverlay.updateImage({
-        url: data.overlayDataUrl,
-        coordinates: coords,
-      });
-      if (map.getLayer("insar-preview-overlay-layer")) {
-        map.setPaintProperty("insar-preview-overlay-layer", "raster-opacity", data.overlayOpacity);
+    if (data.overlayImage) {
+      const coords = toMapLibreImageCoordinates(data.validOverlayBbox);
+      const coordsKey = coords.map((pt) => `${pt[0].toFixed(6)},${pt[1].toFixed(6)}`).join(";");
+      const overlayChanged =
+        state.lastOverlayImage !== data.overlayImage || state.lastOverlayCoordsKey !== coordsKey;
+      if (existingOverlay) {
+        if (overlayChanged) {
+          existingOverlay.updateImage({
+            image: data.overlayImage,
+            coordinates: coords,
+          } as never);
+          state.lastOverlayImage = data.overlayImage;
+          state.lastOverlayCoordsKey = coordsKey;
+          map.triggerRepaint?.();
+        }
+        if (map.getLayer("insar-preview-overlay-layer")) {
+          map.setPaintProperty("insar-preview-overlay-layer", "raster-opacity", data.overlayOpacity);
+        }
+      } else {
+        map.addSource("insar-preview-overlay", {
+          type: "image",
+          coordinates: coords,
+        } as never);
+        const created = map.getSource("insar-preview-overlay") as ImageSource | undefined;
+        created?.updateImage({
+          image: data.overlayImage,
+          coordinates: coords,
+        } as never);
+        const beforeId = map.getLayer("insar-preview-markers-ref")
+          ? "insar-preview-markers-ref"
+          : undefined;
+        map.addLayer(
+          {
+            id: "insar-preview-overlay-layer",
+            type: "raster",
+            source: "insar-preview-overlay",
+            paint: { "raster-opacity": data.overlayOpacity, "raster-fade-duration": 0 },
+          },
+          beforeId,
+        );
+        state.lastOverlayImage = data.overlayImage;
+        state.lastOverlayCoordsKey = coordsKey;
+        map.triggerRepaint?.();
       }
-    } else {
-      map.addSource("insar-preview-overlay", {
-        type: "image",
-        url: data.overlayDataUrl,
-        coordinates: coords,
-      });
-      const beforeId = map.getLayer("insar-preview-markers-ref")
-        ? "insar-preview-markers-ref"
-        : undefined;
-      map.addLayer(
-        {
-          id: "insar-preview-overlay-layer",
-          type: "raster",
-          source: "insar-preview-overlay",
-          paint: { "raster-opacity": data.overlayOpacity },
-        },
-        beforeId,
-      );
     }
   } else {
     if (map.getLayer("insar-preview-overlay-layer")) {
@@ -394,6 +442,8 @@ export function syncInsarPreviewMap(
     if (existingOverlay) {
       map.removeSource("insar-preview-overlay");
     }
+    state.lastOverlayImage = null;
+    state.lastOverlayCoordsKey = null;
   }
 
   // 4. Re-fit camera whenever target bounds change
@@ -450,6 +500,40 @@ export function InsarMapPreview({
   clickCbRef.current = onClickLatLon;
   const [mapError, setMapError] = useState(false);
   const [isDark, setIsDark] = useState<boolean>(() => readIsDarkTheme());
+  const webglAvailable = useMemo(() => detectWebGLSupport(), []);
+  const overlayLoadTokenRef = useRef(0);
+  const [decodedOverlay, setDecodedOverlay] = useState<{
+    url: string;
+    image: HTMLImageElement;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!active || !webglAvailable || !overlayDataUrl) {
+      overlayLoadTokenRef.current += 1;
+      setDecodedOverlay(null);
+      return;
+    }
+    const token = (overlayLoadTokenRef.current += 1);
+    void loadOverlayImage(overlayDataUrl)
+      .then((image) => {
+        if (overlayLoadTokenRef.current !== token) return;
+        setDecodedOverlay({ url: overlayDataUrl, image });
+      })
+      .catch(() => {
+        if (overlayLoadTokenRef.current !== token) return;
+        setDecodedOverlay(null);
+      });
+    return () => {
+      if (overlayLoadTokenRef.current === token) {
+        overlayLoadTokenRef.current += 1;
+      }
+    };
+  }, [active, webglAvailable, overlayDataUrl]);
+
+  const activeOverlayImage =
+    overlayDataUrl && decodedOverlay && decodedOverlay.url === overlayDataUrl
+      ? decodedOverlay.image
+      : null;
 
   useEffect(() => {
     if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
@@ -460,8 +544,6 @@ export function InsarMapPreview({
     observer.observe(root, { attributes: true, attributeFilter: ["class", "data-theme"] });
     return () => observer.disconnect();
   }, []);
-
-  const webglAvailable = useMemo(() => detectWebGLSupport(), []);
 
   const footprintFeatures = useMemo(() => extractSceneFootprintFeatures(scenes), [scenes]);
 
@@ -487,6 +569,7 @@ export function InsarMapPreview({
   const latestDataRef = useRef<InsarPreviewSyncData>({
     footprintFeatures,
     overlayDataUrl,
+    overlayImage: activeOverlayImage,
     validOverlayBbox,
     overlayOpacity,
     referenceLat,
@@ -500,6 +583,7 @@ export function InsarMapPreview({
   latestDataRef.current = {
     footprintFeatures,
     overlayDataUrl,
+    overlayImage: activeOverlayImage,
     validOverlayBbox,
     overlayOpacity,
     referenceLat,
@@ -528,7 +612,12 @@ export function InsarMapPreview({
     let cancelled = false;
     let instance: MapLibreMap | null = null;
     styleLoadedRef.current = false;
-    syncStateRef.current = { lastFittedBoundsKey: null, lastBasemapDark: null };
+    syncStateRef.current = {
+      lastFittedBoundsKey: null,
+      lastBasemapDark: null,
+      lastOverlayImage: null,
+      lastOverlayCoordsKey: null,
+    };
 
     const init = async () => {
       try {
@@ -545,6 +634,13 @@ export function InsarMapPreview({
                 type: "raster",
                 tiles: [initData.isDark ? DARK_BASEMAP_TILE : LIGHT_BASEMAP_TILE],
                 tileSize: 256,
+                maxzoom: 16,
+              },
+              "basemap-labels": {
+                type: "raster",
+                tiles: [initData.isDark ? DARK_REFERENCE_TILE : LIGHT_REFERENCE_TILE],
+                tileSize: 256,
+                maxzoom: 16,
               },
             },
             layers: [
@@ -552,6 +648,13 @@ export function InsarMapPreview({
                 id: "basemap",
                 type: "raster",
                 source: "basemap",
+                minzoom: 0,
+                maxzoom: 19,
+              },
+              {
+                id: "basemap-labels",
+                type: "raster",
+                source: "basemap-labels",
                 minzoom: 0,
                 maxzoom: 19,
               },
@@ -591,7 +694,12 @@ export function InsarMapPreview({
     return () => {
       cancelled = true;
       styleLoadedRef.current = false;
-      syncStateRef.current = { lastFittedBoundsKey: null, lastBasemapDark: null };
+      syncStateRef.current = {
+        lastFittedBoundsKey: null,
+        lastBasemapDark: null,
+        lastOverlayImage: null,
+        lastOverlayCoordsKey: null,
+      };
       if (instance) {
         try {
           instance.remove();
@@ -612,6 +720,7 @@ export function InsarMapPreview({
   }, [
     footprintFeatures,
     overlayDataUrl,
+    activeOverlayImage,
     validOverlayBbox,
     overlayOpacity,
     referenceLat,
