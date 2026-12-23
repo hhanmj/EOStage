@@ -396,8 +396,8 @@ export const agent: Messages["agent"] = {
   multiBatch: {
     allDatasets: "All ({count})",
     datasetCount: "{name} ({count})",
-    dockSummaryMulti: "{datasets} datasets · {count} scenes",
-    dockSummarySingle: "Retrieved · {count} scenes",
+    dockSummaryMulti: "Current chat · {datasets} datasets · {count} scenes",
+    dockSummarySingle: "Current chat · {count} scenes",
     expandSplitList: "Split list",
     collapseSplitList: "Hide list",
     openInMapWorkbench: "Open in Map Workbench",

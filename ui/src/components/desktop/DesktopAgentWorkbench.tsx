@@ -6178,18 +6178,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onClearSwipe={clearSwipe}
                   topControls={
                     <>
-                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                      {effectiveScenes.length === 0 && (Boolean(workbenchAoi) || hasAgentGeeLayers) && (
                         <span
                           data-testid="agent-map-provenance-badge"
                           className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text inline-flex items-center gap-1.5 shadow-overlay select-none"
                         >
                           <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" aria-hidden="true" />
                           <span>
-                            {effectiveScenes.length > 0
-                              ? `来自当前对话 · ${effectiveBatchTotalCount ?? effectiveScenes.length} 景`
-                              : hasAgentGeeLayers
-                                ? `来自当前对话 · ${agentGeeLayerSnap.layers.length} 个云端/矢量图层`
-                                : "当前对话研究区"}
+                            {hasAgentGeeLayers
+                              ? `来自当前对话 · ${agentGeeLayerSnap.layers.length} 个云端/矢量图层`
+                              : "当前对话研究区"}
                           </span>
                         </span>
                       )}

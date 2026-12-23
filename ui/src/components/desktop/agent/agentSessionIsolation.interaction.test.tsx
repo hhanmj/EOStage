@@ -480,7 +480,7 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
       const snap = peekAgentSessionWorkspaceState("sess-1");
       assert.equal(snap?.scenes?.length ?? 0, 0);
 
-      // 3. 给 Session 1 绑定检索结果 -> 地图角标展示来自当前对话 -> 点击单向同步到地图工作台
+      // 3. 给 Session 1 绑定检索结果 -> 地图底中胶囊统一展示「当前对话 · 1 景」（左下不再重复渲染 provenance 角标） -> 点击单向同步到地图工作台
       fireEvent.click(view.getByTestId("harness-seed-sess-1-hefei"));
       await waitFor(() => {
         const bar = view.getByTestId("agent-live-context-bar");
@@ -488,14 +488,23 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
         assert.ok(view.getByTestId("agent-context-batch-pill").textContent?.includes("1 景"));
       });
       fireEvent.click(view.getByTestId("agent-context-batch-pill"));
-      await waitFor(() => assert.ok(view.getByTestId("agent-map-provenance-badge")));
-      const provenanceBadge = view.getByTestId("agent-map-provenance-badge");
-      assert.ok(provenanceBadge.textContent?.includes("来自当前对话"));
+      await waitFor(() => assert.ok(view.getByTestId("btn-sync-agent-to-workbench")));
       assert.ok(
-        !/bg-\[#8b5cf6\]|bg-violet-|bg-purple-|#7c3aed|#a78bfa/i.test(provenanceBadge.innerHTML),
-        "Agent 地图来源胶囊不应包含无解释的紫色圆点"
+        view.queryByTestId("agent-map-provenance-badge") === null,
+        "当前对话已有检索景数时左下角不应再重复渲染「来自当前对话 · N 景」胶囊"
       );
-      assert.ok(provenanceBadge.querySelector("svg") !== null, "Agent 地图来源胶囊应显示语义一致的中性图标");
+      const bottomDock = view.queryByTestId("agent-map-bottom-dock");
+      if (bottomDock !== null) {
+        assert.ok(bottomDock.textContent?.includes("当前对话 · 1 景"));
+        assert.ok(
+          !/bg-\[#8b5cf6\]|bg-violet-|bg-purple-|#7c3aed|#a78bfa/i.test(bottomDock.innerHTML),
+          "Agent 地图底中胶囊不应包含无解释的紫色圆点"
+        );
+        assert.ok(bottomDock.querySelector("svg") !== null, "Agent 地图底中胶囊应显示中性图标");
+      } else {
+        // 若点击结果胶囊直接展开了同屏清单，则结果清单页签承载数量，同样不得出现重复胶囊
+        assert.ok(view.getByRole("tab", { name: /结果清单\s*1/ }));
+      }
       fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
       await waitFor(() => {
         assert.ok(view.getByTestId("harness-synced-layers").textContent?.includes("sess-1::batch-hefei-agent"));

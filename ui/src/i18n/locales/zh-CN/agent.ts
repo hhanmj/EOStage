@@ -393,8 +393,8 @@ export const agent = {
   multiBatch: {
     allDatasets: "全部 ({count})",
     datasetCount: "{name} ({count})",
-    dockSummaryMulti: "{datasets} 类数据 · 共 {count} 景",
-    dockSummarySingle: "当前检索 · {count} 景",
+    dockSummaryMulti: "当前对话 · {datasets} 类数据 · 共 {count} 景",
+    dockSummarySingle: "当前对话 · {count} 景",
     expandSplitList: "同屏展开清单",
     collapseSplitList: "收起清单",
     openInMapWorkbench: "在地图工作台打开",
