@@ -4107,7 +4107,10 @@ fn check_latest_release_via_github_web(
                 install_strategy: default_install_strategy(),
                 checked_at: checked_at.to_owned(),
                 status: "up_to_date".to_owned(),
-                message_zh: format!("当前已是最新版本（{}）。", current_version),
+                message_zh: format!(
+                    "当前已是最新版本 v{}",
+                    current_version.trim_start_matches(['v', 'V'])
+                ),
             },
             None,
         ));
@@ -4947,7 +4950,10 @@ fn check_latest_release_json_endpoint_inner(
                 latest_tag, current_version
             )
         } else {
-            format!("当前已是最新版本（{}）。", current_version)
+            format!(
+                "当前已是最新版本 v{}",
+                current_version.trim_start_matches(['v', 'V'])
+            )
         },
     };
     (result, verified_record)

@@ -811,7 +811,7 @@ export const shell: Messages["shell"] = {
   about: {
     updateUnsupported: "現在の実行環境ではオンライン更新チェックに対応していません。",
     updateCheckFailed: "更新の確認に失敗しました。ネットワーク接続を確認して再試行してください。",
-    updateUpToDate: "最新バージョンをご利用中です。",
+    updateUpToDate: "最新バージョンをご利用中です",
     updateAvailable: "新しいバージョン {version} が見つかりました",
     updateAvailableGeneric: "新しいバージョンが利用可能です。",
     updateNoRelease: "ダウンロード可能なリリースが見つかりません。リリースページをご確認ください。",
@@ -850,7 +850,7 @@ export const shell: Messages["shell"] = {
     contactSubtitle: "WeChat で連絡",
     guidedTourLabel: "機能ガイド",
     welcomePageBtn: "ウェルカム画面",
-    openBtn: "開く",
+    openBtn: "操作ガイド",
     shortcutsTitle: "ショートカット一覧",
     shortcutNewChat: "新しい検索チャット",
     shortcutSwitchSession: "前後のチャットへ切替",

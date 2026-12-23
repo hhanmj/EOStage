@@ -811,7 +811,7 @@ export const shell: Messages["shell"] = {
   about: {
     updateUnsupported: "Online update checks are not supported in the current environment.",
     updateCheckFailed: "Update check failed. Check your network connection and try again.",
-    updateUpToDate: "You are on the latest version.",
+    updateUpToDate: "You are on the latest version",
     updateAvailable: "New version available: {version}",
     updateAvailableGeneric: "A new version is available.",
     updateNoRelease: "No downloadable release package was found yet; visit the releases page.",
@@ -850,7 +850,7 @@ export const shell: Messages["shell"] = {
     contactSubtitle: "Connect via WeChat",
     guidedTourLabel: "Guided Tour",
     welcomePageBtn: "Welcome",
-    openBtn: "Open",
+    openBtn: "Guided tour",
     shortcutsTitle: "Keyboard Shortcuts",
     shortcutNewChat: "New AI search chat",
     shortcutSwitchSession: "Switch adjacent chat",

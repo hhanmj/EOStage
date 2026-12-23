@@ -809,7 +809,7 @@ export const shell = {
   about: {
     updateUnsupported: "当前运行环境暂不支持在线检查更新。",
     updateCheckFailed: "检查更新失败，请检查网络连接后重试。",
-    updateUpToDate: "当前已是最新版本。",
+    updateUpToDate: "当前已是最新版本",
     updateAvailable: "发现新版本 {version}",
     updateAvailableGeneric: "发现新版本可用。",
     updateNoRelease: "暂未找到可下载的发行版，请前往发布页查看。",
@@ -848,7 +848,7 @@ export const shell = {
     contactSubtitle: "微信扫码交流",
     guidedTourLabel: "新手引导",
     welcomePageBtn: "欢迎页",
-    openBtn: "打开",
+    openBtn: "操作引导",
     shortcutsTitle: "快捷键参考",
     shortcutNewChat: "新建智能检索会话",
     shortcutSwitchSession: "切换相邻会话",
