@@ -1711,21 +1711,45 @@ function MarkdownTableContent({
   );
 }
 
+function containsDisplayMathDelimiter(raw: string): boolean {
+  return raw.includes("$$") || raw.includes("\\[");
+}
+
+function hasDisallowedTitlePunctuation(raw: string): boolean {
+  if (/[。！？!?]/.test(raw)) return true;
+  // Ignore a single leading numeric section marker (e.g. "2. " or "**2. ")
+  // so titles like "**2. 平台数据源检索能力**" or "**1. Sentinel-1A v2.0 参数**" stay valid.
+  const withoutLeadingNumber = raw.replace(/^(?:\*\*)?\d+\.\s+/, "");
+  if (/[.!?]\s+/.test(withoutLeadingNumber)) return true;
+  if (/\.(?:[\u201d"']?\*\*[：:]?|[\u201d"'])?$/.test(raw)) return true;
+  return false;
+}
+
+const CHINESE_SECTION_HEADING_RE = /^[一二三四五六七八九十百]+[、．.]\s*[^：:\n]+$/;
+
 function isTableTitleBlock(block: BlockNode): boolean {
   if (block.type === "heading") {
-    return true;
+    return !containsDisplayMathDelimiter(block.text);
   }
   if (block.type === "paragraph" && block.lines.length === 1) {
     const raw = block.lines[0].trim();
-    if (raw.length === 0) return false;
+    if (raw.length === 0 || containsDisplayMathDelimiter(raw)) return false;
     if (/^\*\*[^*\n]+\*\*[：:]?$/.test(raw)) {
-      return raw.length <= 80 && !/[。！？!?]\*\*[：:]?$/.test(raw);
+      return raw.length <= 80 && !hasDisallowedTitlePunctuation(raw);
     }
-    return raw.length <= 60 && !raw.includes("。") && !/[！？!?]$/.test(raw);
+    if (CHINESE_SECTION_HEADING_RE.test(raw)) {
+      return raw.length <= 60 && !hasDisallowedTitlePunctuation(raw);
+    }
+    return false;
   }
   if (block.type === "ol" && block.items.length === 1) {
     const raw = block.items[0].trim();
-    return raw.length > 0 && raw.length <= 60 && !raw.includes("。") && !/[！？!?]$/.test(raw);
+    return (
+      raw.length > 0 &&
+      raw.length <= 60 &&
+      !containsDisplayMathDelimiter(raw) &&
+      !hasDisallowedTitlePunctuation(raw)
+    );
   }
   return false;
 }

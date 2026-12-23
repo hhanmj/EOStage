@@ -819,4 +819,125 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       assert.ok(tables[4].querySelector('[data-testid="md-table-scroll-box"]')!.className.includes("overflow-x-auto"));
     }
   );
+
+  await suite.test(
+    "11. AgentMarkdownRenderer 回归：过滤中文引导冒号句、英文句点句、行内块级公式与多句粗体说明，同时保留版本号标题和中文序号小标题",
+    async () => {
+      const md = [
+        "以下是为您筛选出的合肥市升轨影像如下：",
+        "",
+        "| A | B |",
+        "| --- | --- |",
+        "| 1 | 2 |",
+        "",
+        "Here are the 14 scenes.",
+        "",
+        "| Scene | Track |",
+        "| --- | --- |",
+        "| S1A | 142 |",
+        "",
+        "一、公式说明 $$\\Delta \\phi = 0$$",
+        "",
+        "| 变量 | 含义 |",
+        "| --- | --- |",
+        "| d | 形变量 |",
+        "",
+        "二、括号公式 \\[x = 1\\]",
+        "",
+        "| X | Y |",
+        "| --- | --- |",
+        "| 1 | 2 |",
+        "",
+        "**第一句。第二句**",
+        "",
+        "| K | V |",
+        "| --- | --- |",
+        "| k | v |",
+        "",
+        "**Summary. More details**",
+        "",
+        "| M | N |",
+        "| --- | --- |",
+        "| m | n |",
+        "",
+        "**Important note.**",
+        "",
+        "| P | Q |",
+        "| --- | --- |",
+        "| p | q |",
+        "",
+        "1. First sentence. Second sentence",
+        "",
+        "| R | S |",
+        "| --- | --- |",
+        "| r | s |",
+        "",
+        "1. Sentinel-1A v2.0 参数",
+        "",
+        "| 参数 | 取值 |",
+        "| --- | --- |",
+        "| 波段 | C |",
+        "",
+        "一、行政区边界",
+        "",
+        "| 字段 | 值 |",
+        "| --- | --- |",
+        "| 城市 | 合肥市 |",
+        "",
+        "**2. Sentinel-1A v2.0 参数**",
+        "",
+        "| 轨道 | 方向 |",
+        "| --- | --- |",
+        "| 142 | 升轨 |",
+        "",
+        "### 含公式标题 $$a + b = c$$",
+        "",
+        "| 项 | 值 |",
+        "| --- | --- |",
+        "| a | 1 |",
+      ].join("\n");
+
+      const view = render(<AgentMarkdownRenderer content={md} />);
+      const tables = view.getAllByTestId("agent-markdown-table");
+      assert.strictEqual(tables.length, 12);
+
+      // 0..7 and 11 must NOT swallow preceding prose / formula / multi-sentence bold / trailing period
+      const standaloneIndexes = [0, 1, 2, 3, 4, 5, 6, 7, 11];
+      for (const idx of standaloneIndexes) {
+        assert.ok(
+          tables[idx].querySelector('[data-testid="md-table-header-row"]') === null,
+          `table[${idx}] should not pair preceding non-title block`
+        );
+        assert.ok(
+          tables[idx].querySelector('[data-testid="md-table-standalone-bar"]') !== null,
+          `table[${idx}] should render compact standalone bar`
+        );
+      }
+
+      // Confirm prose sentences stay <p> elements
+      assert.ok(view.getByText("以下是为您筛选出的合肥市升轨影像如下：").tagName === "P");
+      assert.ok(view.getByText("Here are the 14 scenes.").tagName === "P");
+      assert.ok(view.getByText("第一句。第二句").tagName === "STRONG");
+      assert.ok(view.getByText("Summary. More details").tagName === "STRONG");
+      assert.ok(view.getByText("Important note.").tagName === "STRONG");
+
+      // 8: valid version-token single-item ol title ("1. Sentinel-1A v2.0 参数")
+      const t8Header = tables[8].querySelector('[data-testid="md-table-header-row"]');
+      assert.ok(t8Header !== null);
+      assert.ok((t8Header!.querySelector("ol li")?.textContent || "").includes("Sentinel-1A v2.0 参数"));
+      assert.ok(tables[8].querySelector('[data-testid="md-table-standalone-bar"]') === null);
+
+      // 9: valid concise Chinese section heading ("一、行政区边界")
+      const t9Header = tables[9].querySelector('[data-testid="md-table-header-row"]');
+      assert.ok(t9Header !== null);
+      assert.ok((t9Header!.textContent || "").includes("一、行政区边界"));
+      assert.ok(tables[9].querySelector('[data-testid="md-table-standalone-bar"]') === null);
+
+      // 10: valid bold version-token title ("**2. Sentinel-1A v2.0 参数**")
+      const t10Header = tables[10].querySelector('[data-testid="md-table-header-row"]');
+      assert.ok(t10Header !== null);
+      assert.ok((t10Header!.querySelector("strong")?.textContent || "").includes("2. Sentinel-1A v2.0 参数"));
+      assert.ok(tables[10].querySelector('[data-testid="md-table-standalone-bar"]') === null);
+    }
+  );
 });
