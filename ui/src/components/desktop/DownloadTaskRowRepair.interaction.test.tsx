@@ -180,6 +180,107 @@ test("DownloadTaskRow shows '估算中…' when bytes_per_second drops to 0 afte
   assert.equal(view.queryByText(/分剩余/), null);
 });
 
+function burstPairTask(
+  parent: "paused" | "running",
+  tiffStatus: ApplicationTask["status"],
+  xmlStatus: ApplicationTask["status"],
+): ApplicationTask {
+  return {
+    task_id: `pair-${parent}-${tiffStatus}-${xmlStatus}`,
+    revision: 1,
+    category: "scene_download",
+    name: "Burst",
+    provider: "ASF",
+    dataset: "SLC-BURST",
+    status: parent,
+    done_bytes: 0,
+    total_bytes: 100,
+    items_count: 2,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+    scene_items: [
+      {
+        item_id: "7.tiff",
+        scene_id: "S1_TEST-BURST",
+        status: tiffStatus,
+        asset_basenames: ["7.tiff"],
+        done_bytes: 0,
+        total_bytes: 90,
+      },
+      {
+        item_id: "7.xml",
+        scene_id: "S1_TEST-BURST",
+        status: xmlStatus,
+        asset_basenames: ["7.xml"],
+        done_bytes: 0,
+        total_bytes: 10,
+      },
+    ],
+  };
+}
+
+function renderBurstPair(
+  task: ApplicationTask,
+  calls: string[],
+) {
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={task}
+        onResume={async () => {
+          calls.push("task");
+        }}
+        onItemAction={async (_, item, action) => {
+          calls.push(`${item.item_id}:${action}`);
+        }}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByRole("button", { name: /展开/ }));
+  return view.getByRole("listitem");
+}
+
+test("a paused parent shows its Burst child as paused and resumes only its own members", async () => {
+  const calls: string[] = [];
+  const row = renderBurstPair(burstPairTask("paused", "queued", "queued"), calls);
+  assert.match(row.textContent ?? "", /已暂停/);
+  assert.equal(row.querySelectorAll('[aria-label^="暂停 "]').length, 0);
+  const resume = row.querySelectorAll('[aria-label^="继续 "]');
+  assert.equal(resume.length, 1);
+  fireEvent.click(resume[0]!);
+  await waitFor(() => assert.deepEqual(calls, ["7.tiff:resume", "7.xml:resume"]));
+});
+
+test("a paused parent keeps a failed plus queued Burst pair resumable and never pausable", async () => {
+  const calls: string[] = [];
+  const row = renderBurstPair(burstPairTask("paused", "failed", "queued"), calls);
+  assert.equal(row.querySelectorAll('[aria-label^="暂停 "]').length, 0);
+  const resume = row.querySelectorAll('[aria-label^="继续 "]');
+  assert.equal(resume.length, 1);
+  assert.equal(row.querySelectorAll('[aria-label^="重试 "]').length, 1);
+  fireEvent.click(resume[0]!);
+  await waitFor(() => assert.deepEqual(calls, ["7.xml:resume"]));
+});
+
+test("a running parent keeps resume and retry for a failed plus paused Burst pair", async () => {
+  const calls: string[] = [];
+  const row = renderBurstPair(burstPairTask("running", "failed", "paused"), calls);
+  assert.equal(row.querySelectorAll('[aria-label^="暂停 "]').length, 0);
+  const resume = row.querySelectorAll('[aria-label^="继续 "]');
+  assert.equal(resume.length, 1);
+  assert.equal(row.querySelectorAll('[aria-label^="重试 "]').length, 1);
+  fireEvent.click(resume[0]!);
+  await waitFor(() => assert.deepEqual(calls, ["7.xml:resume"]));
+});
+
+test("a running parent with a queued member offers pause and hides resume", async () => {
+  const calls: string[] = [];
+  const row = renderBurstPair(burstPairTask("running", "queued", "paused"), calls);
+  assert.equal(row.querySelectorAll('[aria-label^="暂停 "]').length, 1);
+  assert.equal(row.querySelectorAll('[aria-label^="继续 "]').length, 0);
+});
+
 test("100%-transferred running item and task show verifying state instead of stuck downloading", async () => {
   const finalizingTask: ApplicationTask = {
     task_id: "nisar-finalizing-task",

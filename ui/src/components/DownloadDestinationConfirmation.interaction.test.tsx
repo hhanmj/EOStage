@@ -810,7 +810,7 @@ test("XYZ Tianditu submission failure keeps modal open, displays error, and offe
 test("precheck UI separates complete_existing (skippable) from corrupted_or_incomplete (re-download) with localized reasons", () => {
   const completeExisting = Array.from({ length: 116 }, (_, idx) => ({
     scene_id: `S1A_IW_SLC__1SDV_${String(idx + 1).padStart(3, "0")}`,
-    file_name: `S1A_IW_SLC__1SDV_20260101T000000_${String(idx + 1).padStart(3, "0")}.zip`,
+    file_name: idx === 0 ? "7.tiff" : `S1A_IW_SLC__1SDV_20260101T000000_${String(idx + 1).padStart(3, "0")}.zip`,
     path: `F:/downloads/default/S1A_IW_SLC__1SDV_20260101T000000_${String(idx + 1).padStart(3, "0")}.zip`,
     actual_bytes: 4_200_000_000,
     expected_bytes: 4_200_000_000,
@@ -842,7 +842,7 @@ test("precheck UI separates complete_existing (skippable) from corrupted_or_inco
           },
           {
             scene_id: "S1A_PART_FILE",
-            file_name: "S1A_IW_SLC__1SDV_20260103T000000_PARTIAL.zip",
+            file_name: "7.xml",
             path: "F:/downloads/default/S1A_IW_SLC__1SDV_20260103T000000_PARTIAL.zip",
             actual_bytes: 1024,
             expected_bytes: 4_200_000_000,
@@ -854,11 +854,13 @@ test("precheck UI separates complete_existing (skippable) from corrupted_or_inco
   );
 
   const completePanel = screen.getByTestId("download-duplicate-policy");
+  assert.ok(completePanel.textContent?.includes("S1A_IW_SLC__1SDV_001/7.tiff"));
   assert.match(completePanel.textContent ?? "", /完整已存在：116 景（默认跳过）/);
   assert.match(completePanel.textContent ?? "", /跳过完整文件仅下载其余/);
   assert.match(completePanel.textContent ?? "", /全部重新下载/);
 
   const corruptedPanel = screen.getByTestId("download-corrupted-precheck");
+  assert.ok(corruptedPanel.textContent?.includes("S1A_PART_FILE/7.xml"));
   assert.match(corruptedPanel.textContent ?? "", /损坏或不完整：2 景（将自动重新下载）/);
   assert.match(corruptedPanel.textContent ?? "", /压缩包截断\/损坏/);
   assert.match(corruptedPanel.textContent ?? "", /断点下载未完成 \(\.part\)/);

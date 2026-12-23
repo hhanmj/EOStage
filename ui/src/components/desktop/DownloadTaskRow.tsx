@@ -1135,14 +1135,16 @@ export function DownloadTaskRow({
   const runSceneItemAction = async (
     item: TaskSceneItem,
     action: UnifiedTaskItemAction,
+    options?: { parentPaused?: boolean },
   ) => {
-    const memberIds = eligibleMemberIdsForAction(item, action);
+    const memberIds = eligibleMemberIdsForAction(item, action, options);
     if (!onItemAction || memberIds.length === 0 || itemBusyKey) return;
     const key = `${memberIds[0]}:${action}`;
     setItemBusyKey(key);
     setActionError(null);
     try {
       for (const memberId of memberIds) {
+        const memberStatus = item.member_statuses?.[memberId] ?? item.status;
         await onItemAction(
           task,
           memberId === item.item_id
@@ -1150,7 +1152,11 @@ export function DownloadTaskRow({
             : {
                 ...item,
                 item_id: memberId,
-                status: item.member_statuses?.[memberId] ?? item.status,
+                status:
+                  options?.parentPaused &&
+                  (memberStatus === "queued" || memberStatus === "running" || memberStatus === "paused")
+                    ? "paused"
+                    : memberStatus,
               },
           action,
         );
@@ -2281,7 +2287,10 @@ export function DownloadTaskRow({
             </div>
           ) : sceneItems && sceneItems.length > 0 ? (
             <>
-              {sceneItems.map((item) => {
+              {sceneItems.map((sourceItem) => {
+                const parentPausedTask = task.status === "paused";
+                const parentPaused = parentPausedTask && ["queued", "running", "paused"].includes(sourceItem.status);
+                const item = parentPaused ? { ...sourceItem, status: "paused" as const } : sourceItem;
                 const rawItemTotal =
                   typeof item.total_bytes === "number" && item.total_bytes > 0
                     ? item.total_bytes
@@ -2392,8 +2401,19 @@ export function DownloadTaskRow({
                           !independentOrbit &&
                           Boolean(item.item_id) &&
                           Boolean(onItemAction) && (() => {
-                            const canPauseItem = eligibleMemberIdsForAction(item, "pause").length > 0;
-                            const canResumeItem = eligibleMemberIdsForAction(item, "resume").length > 0;
+                            // Member eligibility decides which control shows: a queued/running
+                            // member keeps [pause], otherwise paused members keep [resume], so
+                            // [pause] and [resume] never appear together. A paused parent task
+                            // never offers [pause] and its non-terminal members resume through
+                            // the selective per-item resume path.
+                            const pauseIds = eligibleMemberIdsForAction(sourceItem, "pause", {
+                              parentPaused: parentPausedTask,
+                            });
+                            const resumeIds = eligibleMemberIdsForAction(sourceItem, "resume", {
+                              parentPaused: parentPausedTask,
+                            });
+                            const canPauseItem = task.status !== "paused" && pauseIds.length > 0;
+                            const canResumeItem = resumeIds.length > 0 && pauseIds.length === 0;
                             const canRetryItem = eligibleMemberIdsForAction(item, "retry").length > 0;
                             const canCancelItem = eligibleMemberIdsForAction(item, "cancel").length > 0;
                             if (!canPauseItem && !canResumeItem && !canRetryItem && !canCancelItem) {
@@ -2405,7 +2425,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "pause")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "pause", { parentPaused: parentPausedTask })}
                                     aria-label={t("downloads.row.pauseSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.pauseSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-surface hover:text-sp-text disabled:opacity-50 cursor-pointer"
@@ -2417,7 +2437,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "resume")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "resume", { parentPaused: parentPausedTask })}
                                     aria-label={t("downloads.row.resumeSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.resumeSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
@@ -2441,7 +2461,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "cancel")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "cancel")}
                                     aria-label={t("downloads.row.cancelSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.cancelSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50 cursor-pointer"

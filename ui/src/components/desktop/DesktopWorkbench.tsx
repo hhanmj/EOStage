@@ -3701,11 +3701,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   if (isOpticalFailover && trySilentOpticalFallback(p.resource_id)) {
                     // 静默切换备用光学源重试中，暂不暴露失败横幅
                   } else {
-                    setSearchError(
-                      byCode && byCode !== "[object Object]"
-                        ? byCode
-                        : p.error?.message_zh || p.message_zh || translate("mapWorkbench.desktop.searchUnsuccessful"),
-                    );
+                    const reason = byCode && byCode !== "[object Object]"
+                      ? byCode
+                      : p.error?.message_zh || p.message_zh || translate("mapWorkbench.desktop.searchUnsuccessful");
+                    const code = p.error?.code;
+                    setSearchError(code?.startsWith("ASF") && !reason.includes(code) ? `[${code}] ${reason}` : reason);
                     preserveTerminalFailureMessage = true;
                     if (!p.batch_id) {
                       resetStaleBatchForResource(p.resource_id);
@@ -12311,7 +12311,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       activeResourceIdRef.current !== resourceId ||
       loadMoreInFlightRef.current ||
       (!deliveryLoading && expectedLength >= effectiveBatchTotalCount) ||
-      (!deliveryLoading && expectedLength % RESULT_PAGE_SIZE !== 0) ||
       (deliveryLoading && pageWaitingAtRef.current !== null)
     ) return;
 
@@ -12334,6 +12333,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const latestView = batchFor(resourceId);
       if (!latestView || latestView.batch_id !== batchId || latestView.revision !== revision) return;
 
+      if (!refreshed && pageStart + page.scenes.length <= expectedLength && page.total_count > expectedLength) {
+        setLoadMoreError(translate("mapWorkbench.desktop.loadMoreFailed"));
+        return;
+      }
       const rowGeneration = ++rowRefreshGenerationRef.current;
       setScenes((previous) => {
         if (!isCurrentRequest() || previous.length !== expectedLength) return previous;
@@ -12432,10 +12435,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setBatchTotalCount(page.total_count);
         setBatchDelivery(deliveryFromPage(page));
 
-        if (page.scenes.length === 0) break;
         const pageEnd = pageIndex * RESULT_PAGE_SIZE + page.scenes.length;
         const cap = Math.min(page.total_count, SEARCH_RESULT_CEILING);
-        if (pageEnd >= cap || page.scenes.length < RESULT_PAGE_SIZE) break;
+        if (pageEnd >= cap) break;
+        if (pageEnd <= nextOffset) {
+          setLoadMoreError(translate("mapWorkbench.desktop.loadMoreFailed"));
+          break;
+        }
         nextOffset = pageEnd;
       }
     } catch {
