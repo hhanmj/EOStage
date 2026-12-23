@@ -246,6 +246,8 @@ pub struct ActiveNisarOverlayRouteSpec {
     pub collection_version: String,
     pub resolver_policy_id: String,
     pub supports_client_subset_v2: bool,
+    pub crid: Option<String>,
+    pub product_specification_version: Option<String>,
 }
 
 fn build_active_nisar_rslc_spec(
@@ -288,6 +290,18 @@ fn build_active_nisar_rslc_spec(
         collection_version: collection_version.to_owned(),
         resolver_policy_id: NISAR_RESOLVER_POLICY_ID.to_owned(),
         supports_client_subset_v2: record.supports_client_subset_v2,
+        crid: record.crid.clone(),
+        product_specification_version: record.product_specification_version.clone(),
+    })
+}
+
+/// Return `true` when any active (compiled or overlay-registered) NISAR L-band
+/// RSLC catalog record resolves to `profile_id` after applying the same tier
+/// defaulting rules as [`build_active_nisar_rslc_spec`].
+pub fn has_active_nisar_rslc_profile(profile_id: &str) -> bool {
+    let active = nisar_product_catalog_active();
+    active.iter().any(|entry| {
+        build_active_nisar_rslc_spec(entry).is_some_and(|spec| spec.profile_id == profile_id)
     })
 }
 

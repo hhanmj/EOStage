@@ -19937,12 +19937,12 @@ fn map_nisar_rslc_catalogue_product(
             )
         })?;
     let product_specification_profile = NisarRslcProductSpecificationProfileRegistry
-        .for_crid(crid)
-        .filter(|profile| {
-            profile.product_specification_version == product_specification_version
-                && profile.registry_version == product_specification_profile_registry_version
-                && profile.resolver_policy_id == NISAR_RESOLVER_POLICY_ID
-        })
+        .resolve_v2_release(
+            crid,
+            Some(product_specification_version),
+            product_specification_profile_registry_version,
+        )
+        .filter(|profile| profile.resolver_policy_id == NISAR_RESOLVER_POLICY_ID)
         .ok_or_else(|| {
             catalogue_provider_error(
                 "ASF_PRODUCT_SCOPE_MISMATCH",

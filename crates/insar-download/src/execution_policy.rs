@@ -546,13 +546,10 @@ pub fn validate_execution_policy(
                     .collection_profile_id
                     .as_deref()
                     .is_some_and(nisar::has_active_nisar_overlay_profile),
-                ExecutionDeliveryModel::NisarArchiveFirst => {
-                    policy.collection_profile_id.as_deref().is_some_and(|pid| {
-                        insar_provider::asf::nisar_catalog::nisar_product_catalog_active()
-                            .iter()
-                            .any(|r| r.profile_id.as_deref() == Some(pid))
-                    })
-                }
+                ExecutionDeliveryModel::NisarArchiveFirst => policy
+                    .collection_profile_id
+                    .as_deref()
+                    .is_some_and(insar_provider::asf::nisar_catalog::has_active_nisar_rslc_profile),
                 _ => false,
             };
             if !overlay_profile_matches
@@ -2078,5 +2075,60 @@ mod tests {
             evaluate_resolver_cutover_eligibility(&mismatch, &profiles, &policies),
             ResolverCutoverEligibility::Invalid(ExecutionPolicyError::ResolverProfileMismatch)
         ));
+    }
+
+    #[test]
+    fn validate_execution_policy_accepts_defaulted_nisar_archive_first_profiles() {
+        use insar_core::control_plane_overlay::{
+            AllowlistedProviderEndpointId, NisarOverlayAvailability, NisarOverlayBand,
+            NisarOverlayProductType, NisarOverlayTier, NisarProductOverlayEntry, OverlayOperation,
+        };
+        use insar_provider::asf::nisar_catalog::{
+            apply_nisar_catalog_overlay, reset_nisar_catalog_to_embedded,
+        };
+        use insar_provider::catalog::NISAR_VALIDATED_PROFILE_ID;
+
+        let profiles = AsfCollectionProfileRegistry;
+        let policies = AssetExecutionPolicyRegistry;
+
+        // Compiled Validated baseline (C3622236985-ASF) has profile_id: None
+        // and defaults to asf.nisar.l.rslc.validated.v1.
+        reset_nisar_catalog_to_embedded();
+        let validated_policy = AssetExecutionPolicy {
+            authority: AssetExecutionAuthority::ResolverAuthoritative,
+            policy_id: NISAR_RESOLVER_POLICY_ID_V2.to_owned(),
+            collection_profile_id: Some(NISAR_VALIDATED_PROFILE_ID.to_owned()),
+        };
+        assert!(
+            validate_execution_policy(Some(&validated_policy), &profiles, &policies).is_ok(),
+            "NisarArchiveFirst must accept compiled Validated baseline with defaulted profile_id"
+        );
+
+        // Overlay entry with profile_id: None must also resolve via tier default.
+        let overlay = NisarProductOverlayEntry {
+            operation: OverlayOperation::Upsert,
+            band: NisarOverlayBand::L,
+            product_type: NisarOverlayProductType::Rslc,
+            science_level: "L1".to_owned(),
+            tier: NisarOverlayTier::Validated,
+            short_name: "NISAR_L1_RSLC_FUTURE_V1".to_owned(),
+            collection_concept_id: Some("C3999999999-ASF".to_owned()),
+            availability: NisarOverlayAvailability::Available,
+            provider_endpoint_id: AllowlistedProviderEndpointId::AsfCmrUmm,
+            supports_client_subset_v2: false,
+            crid: Some("P05099".to_owned()),
+            product_specification_version: Some("1.7.0".to_owned()),
+            profile_id: None,
+            temporal_start: Some("2027-01-01T00:00:00Z".to_owned()),
+            temporal_end: None,
+            deprecation_notice: None,
+            notes: None,
+        };
+        apply_nisar_catalog_overlay(std::slice::from_ref(&overlay)).unwrap();
+        assert!(
+            validate_execution_policy(Some(&validated_policy), &profiles, &policies).is_ok(),
+            "NisarArchiveFirst must accept overlay entry with profile_id: None"
+        );
+        reset_nisar_catalog_to_embedded();
     }
 }

@@ -238,6 +238,8 @@ fn normalize_raw_nisar_cmr_umm(
         return Err(envelope_error("native_producer_identity"));
     }
     let crid = optional_granule_identifier(umm, "CRID")?;
+    let product_specification_version =
+        attribute_optional_one(&attributes, "PRODUCT_SPECIFICATION_VERSION")?;
     let pge_version = optional_pge_version(umm)?;
     let footprint = footprint(umm)?;
     let assets = nisar_archive_assets(umm, &producer_granule_id)?;
@@ -322,6 +324,12 @@ fn normalize_raw_nisar_cmr_umm(
     }
     if let Some(value) = crid {
         granule.insert("crid".to_owned(), Value::String(value));
+    }
+    if let Some(value) = product_specification_version {
+        granule.insert(
+            "product_specification_version".to_owned(),
+            Value::String(value),
+        );
     }
     if let Some(value) = pge_version {
         granule.insert("pge_version".to_owned(), Value::String(value));

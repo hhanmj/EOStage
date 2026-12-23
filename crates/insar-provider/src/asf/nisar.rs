@@ -11,8 +11,9 @@ use crate::catalog::{
     NISAR_FLIGHT_DIRECTIONS, NISAR_FRAME_COVERAGES, NISAR_FREQUENCY_A_POLARIZATIONS,
     NISAR_FREQUENCY_B_POLARIZATIONS, NISAR_IDENTITY_RULE_ID, NISAR_LOGICAL_DATASET,
     NISAR_LOOK_DIRECTIONS, NISAR_NATIVE_COLLECTION_ID, NISAR_PRODUCTION_CONFIGURATION,
-    NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_RANGE_BANDWIDTHS,
-    NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID, NISAR_SCIENCE_LEVEL,
+    NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
+    NISAR_QUALITY_STATUS, NISAR_RANGE_BANDWIDTHS, NISAR_REQUIRED_PRODUCT_TYPE,
+    NISAR_RESOLVER_POLICY_ID, NISAR_SCIENCE_LEVEL,
 };
 
 use super::query::{
@@ -50,6 +51,8 @@ pub fn map_nisar_rslc_umm_granule(
         collection_version: NISAR_COLLECTION_VERSION.to_owned(),
         resolver_policy_id: NISAR_RESOLVER_POLICY_ID.to_owned(),
         supports_client_subset_v2: true,
+        crid: None,
+        product_specification_version: None,
     };
     map_nisar_rslc_umm_granule_for_active(envelope, &spec)
 }
@@ -103,8 +106,14 @@ pub fn map_nisar_rslc_umm_granule_for_active(
         return Err(scope_error("product_scope"));
     }
     let crid = required_scope_text(&envelope.granule, "crid")?;
+    let spec_version = optional_scope_text(&envelope.granule, "product_specification_version")?
+        .or_else(|| spec.product_specification_version.clone());
     let product_specification_profile = NisarRslcProductSpecificationProfileRegistry
-        .for_crid(&crid)
+        .resolve_v2_release(
+            &crid,
+            spec_version.as_deref(),
+            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        )
         .ok_or_else(|| scope_error("crid"))?;
 
     let frame_coverage = required_scope_text(&envelope.granule, "frame_coverage")?;
@@ -277,11 +286,7 @@ pub fn map_nisar_rslc_umm_granule_for_active(
         ("crid".to_owned(), Value::String(crid)),
         (
             "product_specification_version".to_owned(),
-            Value::String(
-                product_specification_profile
-                    .product_specification_version
-                    .to_owned(),
-            ),
+            Value::String(product_specification_profile.product_specification_version),
         ),
         (
             "product_specification_profile_registry_version".to_owned(),
@@ -352,6 +357,8 @@ pub fn build_nisar_rslc_query(
         collection_version: NISAR_COLLECTION_VERSION.to_owned(),
         resolver_policy_id: NISAR_RESOLVER_POLICY_ID.to_owned(),
         supports_client_subset_v2: true,
+        crid: None,
+        product_specification_version: None,
     };
     build_nisar_rslc_query_for_active(query, &spec)
 }

@@ -180,10 +180,18 @@ fn captured_validated_future_cmr_body() -> Vec<u8> {
     let patched_text = raw_text
         .replace("C2853145197-ASF", CUSTOM_COLLECTION_ID)
         .replace("NISAR_L1_RSLC_PROVISIONAL_V1", CUSTOM_SHORT_NAME)
-        .replace("P05023", "P05036")
-        .replace("R05.02.3", "R05.03.6")
-        .replace("\"1.0.11\"", "\"1.6.0\"");
-    let value: Value = serde_json::from_str(&patched_text).expect("valid patched fixture");
+        .replace("P05023", "P05099")
+        .replace("R05.02.3", "R05.09.9")
+        .replace("\"1.0.11\"", "\"1.7.0\"");
+    let mut value: Value = serde_json::from_str(&patched_text).expect("valid patched fixture");
+    if let Some(attrs) =
+        value["cmr_response"]["items"][0]["umm"]["AdditionalAttributes"].as_array_mut()
+    {
+        attrs.push(json!({
+            "Name": "PRODUCT_SPECIFICATION_VERSION",
+            "Values": ["1.7.0"]
+        }));
+    }
     serde_json::to_vec(&value["cmr_response"]).expect("serialize cmr_response")
 }
 
@@ -207,8 +215,8 @@ fn install_custom_overlay() {
         native_collection_id: CUSTOM_COLLECTION_ID.to_owned(),
         collection_short_name: CUSTOM_SHORT_NAME.to_owned(),
         quality_status: Some("Validated".to_owned()),
-        crid: Some("P05036".to_owned()),
-        product_specification_version: Some("1.6.0".to_owned()),
+        crid: Some("P05099".to_owned()),
+        product_specification_version: Some("1.7.0".to_owned()),
         temporal_start: Some("2026-07-01T00:00:00Z".to_owned()),
         temporal_end: None,
         deprecation_notice: None,
@@ -224,8 +232,8 @@ fn install_custom_overlay() {
         availability: NisarOverlayAvailability::Available,
         provider_endpoint_id: AllowlistedProviderEndpointId::AsfCmrUmm,
         supports_client_subset_v2: true,
-        crid: Some("P05036".to_owned()),
-        product_specification_version: Some("1.6.0".to_owned()),
+        crid: Some("P05099".to_owned()),
+        product_specification_version: Some("1.7.0".to_owned()),
         profile_id: Some(CUSTOM_PROFILE_ID.to_owned()),
         temporal_start: Some("2026-07-01T00:00:00Z".to_owned()),
         temporal_end: None,
@@ -348,6 +356,8 @@ fn loopback_application_service_search_freeze_and_subset_v2_on_custom_overlay() 
     assert_eq!(frozen.metadata["collection_profile_id"], CUSTOM_PROFILE_ID);
     assert_eq!(frozen.metadata["product_family"], CUSTOM_SHORT_NAME);
     assert_eq!(frozen.metadata["quality_status"], "Validated");
+    assert_eq!(frozen.metadata["crid"], "P05099");
+    assert_eq!(frozen.metadata["product_specification_version"], "1.7.0");
 
     // [R2-P0-2] Real archive eligibility passes on frozen overlay SnapshotItem.
     let profiles = AsfCollectionProfileRegistry;
