@@ -8,6 +8,7 @@ import {
 } from "../../lib/sessionArtifactHydration";
 import {
   getGeeLayerStoreSnapshot,
+  pushGeeArtifactToMap,
   resetGeeLayerStoreForTest,
   type GeeArtifactRecord,
 } from "../../lib/geeCloudSuiteClient";
@@ -130,6 +131,59 @@ test("card-driven artifact registrations use created_at_event_seq for dedupe, ro
   assert.equal(cloudSwipe.enabled, true);
   assert.equal(cloudSwipe.leftLayerId, "gee-art-change-1-before");
   assert.equal(cloudSwipe.rightLayerId, "gee-art-change-1-after");
+  assert.equal(
+    getGeeLayerStoreSnapshot("agent:sess-card").zoomTarget,
+    null,
+    "silent history hydration of a swipe artifact must not create a zoom target",
+  );
+});
+
+test("silent swipe history hydration preserves the existing zoom target when autoZoom is false", async () => {
+  const anchor = artifactRecord("gee-art-anchor-1", {
+    bbox: [110, 30, 111, 31],
+    tile_url_template: "/tiles/anchor/{z}/{x}/{y}.png",
+  });
+  pushGeeArtifactToMap(anchor, "single", "agent:sess-swipe-zoom", {
+    createdAtEventSeq: 1,
+    autoZoom: true,
+  });
+  const beforeZoom = getGeeLayerStoreSnapshot("agent:sess-swipe-zoom").zoomTarget;
+  assert.ok(beforeZoom, "anchor layer should set an initial zoom target");
+
+  const changeRecord = artifactRecord("gee-art-change-zoom", {
+    bbox: [120, 30, 121, 31],
+    operation: "change_detect",
+    before_tile_url_template: "/tiles/before/{z}/{x}/{y}.png",
+    after_tile_url_template: "/tiles/after/{z}/{x}/{y}.png",
+  });
+  const hydrated = await hydrateSessionArtifactsOnLoad({
+    sessionId: "sess-swipe-zoom",
+    events: [
+      {
+        seq: 12,
+        kind: "workspace_sync",
+        payload: {
+          run_id: "run-z",
+          session_id: "sess-swipe-zoom",
+          action: "artifact_registered",
+          artifact_id: "gee-art-change-zoom",
+          artifact_kind: "change_detect",
+          auto_focus: false,
+          default_panel_tab: "map",
+        },
+      },
+    ],
+    readArtifact: async () => changeRecord,
+    autoZoom: false,
+  });
+  assert.equal(hydrated, 1);
+  const snapshot = getGeeLayerStoreSnapshot("agent:sess-swipe-zoom");
+  assert.equal(snapshot.swipe.enabled, true);
+  assert.deepEqual(
+    snapshot.zoomTarget,
+    beforeZoom,
+    "autoZoom:false swipe restoration must preserve the existing viewport target",
+  );
 });
 
 test("history replay falls back to legacy gee_artifact events and skips artifacts missing on disk", async () => {

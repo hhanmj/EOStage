@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
 import { act, waitFor } from "@testing-library/react";
-import { cleanup, render } from "../../test-utils/render-harness";
+import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { I18nProvider } from "../../i18n";
 import {
   clearTestDesktopShellBridge,
@@ -109,7 +109,20 @@ interface SessionScript {
   running?: boolean;
 }
 
-function createRunningSessionBridge(scripts: Record<string, SessionScript>) {
+function createRunningSessionBridge(
+  scripts: Record<string, SessionScript>,
+  options: {
+    readSessionArtifact?: (
+      sessionId: string,
+      artifactId: string,
+    ) => Promise<Record<string, unknown>>;
+    sessionTruncate?: (
+      sessionId: string,
+      beforeSeq: number,
+      restoreWorkspace?: boolean,
+    ) => Promise<Record<string, unknown>>;
+  } = {},
+) {
   const artifacts = new Map<string, GeeArtifactRecord>();
   for (const script of Object.values(scripts)) {
     for (const ev of [...script.events, ...(script.live ?? [])]) {
@@ -188,11 +201,28 @@ function createRunningSessionBridge(scripts: Record<string, SessionScript>) {
       session_override: null,
       global_default: "confirm_changes",
     }),
-    readSessionArtifact: async (_sessionId: string, artifactId: string) => {
-      const record = artifacts.get(artifactId);
-      if (!record) throw new Error("GEE_ARTIFACT_NOT_FOUND");
-      return record as unknown as Record<string, unknown>;
-    },
+    sessionTruncate:
+      options.sessionTruncate ??
+      (async (sessionId: string, _beforeSeq: number, restoreWorkspace?: boolean) => ({
+        session: {
+          session_id: sessionId,
+          title: sessionId,
+          created_at: "2026-11-19T00:00:00Z",
+          updated_at: "2026-11-19T00:00:00Z",
+          run_ids: [],
+        },
+        cursor: 0,
+        aoi_restored: restoreWorkspace ?? true,
+        workspace_restored: restoreWorkspace ?? true,
+        cancelled_task_ids: [],
+      })),
+    readSessionArtifact:
+      options.readSessionArtifact ??
+      (async (_sessionId: string, artifactId: string) => {
+        const record = artifacts.get(artifactId);
+        if (!record) throw new Error("GEE_ARTIFACT_NOT_FOUND");
+        return record as unknown as Record<string, unknown>;
+      }),
   } as unknown as DesktopAgentBridge;
   registerTestDesktopShellBridge({ ...base, agent });
   return { pollCalls };
@@ -409,4 +439,79 @@ test("running current-turn plan/aoi events still auto-expand the split map and s
   await waitFor(() => assert.ok(view.getByTestId("agent-split-panel-header")));
   await waitFor(() => assert.ok(aoiSyncedCount >= 1, "working_aoi_set completion must sync AOI"));
   assert.ok(view.getByTestId("eo-plan-card"));
+});
+
+test("pending artifact hydration dropped when its turn is reverted before the read resolves", async () => {
+  resetGeeLayerStoreForTest();
+  const { DesktopAgentWorkbench } = await loadDesktopAgentWorkbench();
+  let resolveArtifactRead: ((record: Record<string, unknown>) => void) | null = null;
+  let readStartedResolve: (() => void) | null = null;
+  const readStarted = new Promise<void>((resolve) => {
+    readStartedResolve = resolve;
+  });
+  const truncateCalls: Array<{ sessionId: string; beforeSeq: number }> = [];
+
+  createRunningSessionBridge(
+    {
+      "sess-late-revert": {
+        events: [
+          { seq: 1, kind: "message", payload: { role: "user", run_id: "run-turn1", text: "待回退消息" } },
+          {
+            seq: 2,
+            kind: "conclusion",
+            payload: { run_id: "run-turn1", text: "第一轮完成", claims: [] },
+          },
+          artifactRegisteredEvent(3, "sess-late-revert", "run-turn1", "gee-art-late-3"),
+        ],
+      },
+    },
+    {
+      readSessionArtifact: async (_sid, artifactId) => {
+        readStartedResolve?.();
+        return await new Promise<Record<string, unknown>>((resolve) => {
+          resolveArtifactRead = (record) => resolve(record ?? (artifact(artifactId) as unknown as Record<string, unknown>));
+        });
+      },
+      sessionTruncate: async (sessionId, beforeSeq, restoreWorkspace) => {
+        truncateCalls.push({ sessionId, beforeSeq });
+        return {
+          session: {
+            session_id: sessionId,
+            title: sessionId,
+            created_at: "2026-11-19T00:00:00Z",
+            updated_at: "2026-11-19T00:00:00Z",
+            run_ids: [],
+          },
+          cursor: 0,
+          aoi_restored: restoreWorkspace ?? true,
+          workspace_restored: restoreWorkspace ?? true,
+          cancelled_task_ids: [],
+        };
+      },
+    },
+  );
+
+  const view = render(
+    <I18nProvider>
+      <DesktopAgentWorkbench openSessionId="sess-late-revert" />
+    </I18nProvider>,
+  );
+
+  await readStarted;
+  const revertBtn = await waitFor(() => view.getByTestId("btn-revert-turn"));
+  fireEvent.click(revertBtn);
+  const confirmBtn = await waitFor(() => view.getByTestId("btn-confirm-revert-action"));
+  fireEvent.click(confirmBtn);
+  await waitFor(() => assert.equal(truncateCalls.length, 1));
+
+  // The artifact read finishes after the turn was already reverted: it must be dropped.
+  await act(async () => {
+    resolveArtifactRead?.(artifact("gee-art-late-3") as unknown as Record<string, unknown>);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  });
+  assert.equal(
+    getGeeLayerStoreSnapshot("agent:sess-late-revert").layers.length,
+    0,
+    "late artifact hydration for a reverted turn must not reinsert its layer",
+  );
 });

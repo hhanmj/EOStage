@@ -1743,6 +1743,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               continue;
             }
             const hydrateToken = sessionGuard.capture();
+            const hydrateStreamEpoch = streamEpochRef.current;
             const reader = bridge?.agent?.readSessionArtifact;
             const fetchPromise: Promise<GeeArtifactRecord | null> =
               typeof reader === "function" && targetSid
@@ -1751,6 +1752,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             void fetchPromise
               .then((artifact) => {
                 if (!artifact || !artifact.artifact_id) return;
+                if (streamEpochRef.current !== hydrateStreamEpoch) return;
                 if (!sessionGuard.stillCurrent(hydrateToken)) return;
                 if (hasHydratedSessionArtifact(targetWsId, artId, eventSeq)) return;
                 const hasSwipePair = Boolean(
@@ -3428,6 +3430,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         ? page.events.filter((event) => eventRunId(event) !== runningRunId)
         : page.events;
       const readSessionArtifact = bridge?.agent?.readSessionArtifact;
+      const historyStreamEpoch = streamEpochRef.current;
       if (typeof readSessionArtifact === "function") {
         void hydrateSessionArtifactsOnLoad({
           sessionId,
@@ -3435,7 +3438,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
           readArtifact: (sid, artifactId) => readSessionArtifact(sid, artifactId),
           autoZoom: false,
           isStillCurrent: () =>
-            token.sessionId === sessionId && sessionGuard.stillCurrent(token),
+            streamEpochRef.current === historyStreamEpoch &&
+            token.sessionId === sessionId &&
+            sessionGuard.stillCurrent(token),
         });
       }
 

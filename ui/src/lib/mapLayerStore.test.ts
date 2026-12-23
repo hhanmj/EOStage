@@ -631,3 +631,61 @@ test("bidirectional swipe sync mirrors cloud auto-hydration into workspace.swipe
   assert.equal(cloudSwipe.leftLayerId, null);
   assert.equal(cloudSwipe.rightLayerId, null);
 });
+
+
+test("setWorkspaceCloudSwipePair honors autoZoom false by preserving the existing zoom target", () => {
+  pushWorkspaceCloudLayer(
+    {
+      id: "anchor-layer",
+      title: "Anchor",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "index",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/tiles/anchor/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#000000", "#ffffff"],
+      unit: "",
+    },
+    true,
+    "manual",
+  );
+  const beforeZoom = getWorkspaceCloudSnapshot("manual").zoomTarget;
+  assert.ok(beforeZoom);
+
+  const makeLayer = (id: string, operation: string) => ({
+    id,
+    title: id,
+    datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+    operation,
+    bbox: [120, 30, 121, 31] as [number, number, number, number],
+    visible: true,
+    opacity: 0.9,
+    pinned: true,
+    tileUrlTemplate: `/tiles/${id}/{z}/{x}/{y}.png`,
+    visMin: -1,
+    visMax: 1,
+    palette: ["#d73027", "#1a9850"],
+    unit: "NDVI",
+  });
+  setWorkspaceCloudSwipePair(
+    makeLayer("swipe-before", "before"),
+    makeLayer("swipe-after", "after"),
+    [120, 30, 121, 31],
+    "manual",
+    false,
+  );
+  let snapshot = getWorkspaceCloudSnapshot("manual");
+  assert.equal(snapshot.swipe.enabled, true);
+  assert.deepEqual(snapshot.zoomTarget, beforeZoom);
+
+  setWorkspaceCloudSwipePair(
+    makeLayer("swipe-before-2", "before"),
+    makeLayer("swipe-after-2", "after"),
+    [130, 30, 131, 31],
+    "manual",
+    true,
+  );
+  snapshot = getWorkspaceCloudSnapshot("manual");
+  assert.equal(snapshot.zoomTarget?.bbox[0], 130);
+});

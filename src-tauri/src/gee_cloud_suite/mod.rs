@@ -1880,6 +1880,31 @@ pub fn clear_session_artifact_cache(session_id: &str) {
     }
 }
 
+/// Removes one session-scoped artifact file and its cache entry, used when a
+/// late card execution completes for a turn that was reverted while in flight.
+pub fn remove_session_gee_artifact(
+    app_data_dir: &Path,
+    session_id: &str,
+    artifact_id: &str,
+) -> bool {
+    if !is_safe_artifact_segment(session_id) || !is_safe_artifact_segment(artifact_id) {
+        return false;
+    }
+    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
+        guard.remove(&format!("{session_id}::{artifact_id}"));
+    }
+    let Ok(artifacts_dir) = session_artifacts_dir(app_data_dir, session_id) else {
+        return false;
+    };
+    let path = artifacts_dir.join(format!("{artifact_id}.json"));
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
+            fs::remove_file(&path).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// Stores an artifact under the active agent session directory when `session_id`
 /// is set, otherwise in the legacy global `gee_artifacts/` store (manual flows).
 ///
@@ -6414,6 +6439,19 @@ mod tests {
         assert!(
             load_session_gee_artifact(&tmp, "sess-alpha", "gee-art-sess-a-001").is_err(),
             "deleted/truncated session artifact must not resolve from disk or cache"
+        );
+
+        // Late card completion cleanup removes the already-written session artifact too.
+        let removed_id = store_session_gee_artifact(
+            &tmp,
+            "sess-late",
+            sample_artifact("gee-art-late-001", "Late Reverted Turn"),
+        )
+        .expect("store late artifact");
+        assert!(remove_session_gee_artifact(&tmp, "sess-late", &removed_id));
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-late", "gee-art-late-001").is_err(),
+            "removed stale-turn artifact must not resolve from disk or cache"
         );
         let cache_empty = ARTIFACT_CACHE
             .lock()

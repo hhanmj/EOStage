@@ -11261,6 +11261,93 @@ where
         files.get(session_id).map_or(0, |st| st.truncate_epoch)
     }
 
+    /// Current monotonic truncation generation for a live session. Card-driven
+    /// executions capture this before running and reject late completions when
+    /// the session was truncated (reverted) while the request was in flight.
+    pub fn session_truncate_epoch(&self, session_id: &str) -> Result<u64, HostError> {
+        self.session_dir(session_id)?;
+        Ok(self.current_session_epoch(session_id))
+    }
+
+    /// Appends a `workspace_sync(artifact_registered)` event only when its
+    /// originating event/run is still present in the kept session stream.
+    /// Holding `self.files` across the origin check and append keeps this
+    /// atomic with `session_truncate`.
+    fn append_artifact_registration_event(
+        &self,
+        session_id: &str,
+        payload: Value,
+        origin_event_seq: Option<u64>,
+        origin_run_id: Option<&str>,
+    ) -> Result<u64, HostError> {
+        let dir = self.session_dir(session_id)?;
+        let path = dir.join("events.jsonl");
+        let expected_run = origin_run_id.map(str::trim).filter(|run| !run.is_empty());
+        let event = {
+            let mut files = lock(&self.files);
+            let existing: Vec<StreamEvent> = BufReader::new(fs::File::open(&path)?)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| serde_json::from_str::<StreamEvent>(&line).ok())
+                .collect();
+            let origin_matches = |candidate: &StreamEvent| -> bool {
+                match expected_run {
+                    Some(run) => {
+                        candidate.payload.get("run_id").and_then(Value::as_str) == Some(run)
+                    }
+                    None => true,
+                }
+            };
+            let origin_current = match origin_event_seq {
+                Some(seq) => existing
+                    .iter()
+                    .any(|candidate| candidate.seq == seq && origin_matches(candidate)),
+                None => match expected_run {
+                    Some(_) => existing.iter().any(origin_matches),
+                    None => true,
+                },
+            };
+            if !origin_current {
+                return Err(HostError::Expired);
+            }
+            let prev = files.get(session_id).copied();
+            let (seq, epoch) = match prev {
+                Some(state) => (state.last_seq + 1, state.truncate_epoch),
+                None => (
+                    existing
+                        .iter()
+                        .map(|candidate| candidate.seq)
+                        .max()
+                        .unwrap_or(0)
+                        + 1,
+                    0,
+                ),
+            };
+            let event = StreamEvent {
+                seq,
+                kind: "workspace_sync".to_owned(),
+                payload,
+            };
+            let mut file = OpenOptions::new().append(true).open(&path)?;
+            serde_json::to_writer(&mut file, &event)?;
+            file.write_all(b"\n")?;
+            files.insert(
+                session_id.to_owned(),
+                SessionFileState {
+                    last_seq: seq,
+                    truncate_epoch: epoch,
+                },
+            );
+            event
+        };
+        let seq = event.seq;
+        self.notify(AgentHostNotification::StreamEvent {
+            session_id: session_id.to_owned(),
+            event,
+        });
+        Ok(seq)
+    }
+
     fn is_run_stale(&self, session_id: &str, run_epoch: u64, truncated: &AtomicBool) -> bool {
         if truncated.load(Ordering::Acquire) {
             return true;
@@ -11475,7 +11562,12 @@ where
                 obj.insert("created_at_event_seq".to_owned(), json!(seq));
             }
         }
-        self.append_event(session_id, "workspace_sync", payload)
+        self.append_artifact_registration_event(
+            session_id,
+            payload,
+            origin_event_seq,
+            origin_run_id,
+        )
     }
 
     /// Events with `seq > cursor`, oldest first, at most one page.

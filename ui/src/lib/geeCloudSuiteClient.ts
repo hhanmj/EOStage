@@ -765,7 +765,13 @@ export function pushGeeArtifactToMap(
       createdAtEventSeq,
       artifactId: record.artifact_id,
     };
-    setWorkspaceCloudSwipePair(beforeLayer, afterLayer, record.bbox, workspaceId);
+    setWorkspaceCloudSwipePair(
+      beforeLayer,
+      afterLayer,
+      record.bbox,
+      workspaceId,
+      options?.autoZoom ?? true
+    );
     return;
   }
 

@@ -316,7 +316,7 @@ fn agent_cloud_audit_session_scope_cleanup_and_script_gate_boundary() {
     assert!(geodata.contains("pub session_id: Option<String>"));
     assert!(geodata.contains("pub origin_event_seq: Option<u64>"));
     assert!(geodata.contains("dispatch_gee_geodata_query_scoped("));
-    assert!(commands.contains("host.register_session_artifact_event("));
+    assert!(commands.contains(".register_session_artifact_event("));
     assert!(commands.contains("origin_event_seq"));
     assert!(session.contains("pub fn register_session_artifact_event("));
     assert!(session.contains("\"action\": \"artifact_registered\""));
@@ -359,4 +359,12 @@ fn agent_cloud_audit_session_scope_cleanup_and_script_gate_boundary() {
     let executor = include_str!("../../crates/insar-agent/src/executor.rs");
     assert!(executor.contains("obj.remove(\"_eostage_session_id\");"));
     assert!(executor.contains("obj.remove(\"_eostage_run_id\");"));
+
+    // Round-3 P2: card artifact registration rejects truncated origins and cleans up.
+    assert!(session.contains("pub fn session_truncate_epoch("));
+    assert!(session.contains("append_artifact_registration_event("));
+    assert!(session.contains("return Err(HostError::Expired);"));
+    assert!(commands.contains("host.session_truncate_epoch(host_sid)"));
+    assert!(commands.contains("crate::gee_cloud_suite::remove_session_gee_artifact("));
+    assert!(gee_mod.contains("pub fn remove_session_gee_artifact("));
 }

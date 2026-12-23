@@ -6897,6 +6897,14 @@ pub async fn application_open_geodata_query(
             .map(str::to_owned);
         let origin_event_seq = request.origin_event_seq;
         let origin_run_id = request.origin_run_id.clone();
+        let card_host = session_scope.as_deref().and_then(|sid| {
+            app.try_state::<AgentHostState>()
+                .and_then(|state| state.host().ok())
+                .map(|host| (host, sid.to_owned()))
+        });
+        let origin_truncate_epoch = card_host
+            .as_ref()
+            .and_then(|(host, sid)| host.session_truncate_epoch(sid).ok());
         let mut result = crate::geodata_tools::execute_open_geodata_query_with_progress(
             &app_data,
             &request,
@@ -6926,16 +6934,32 @@ pub async fn application_open_geodata_query(
                     .map(str::trim)
                     .filter(|k| !k.is_empty())
                     .unwrap_or(request.dataset.as_str());
-                if let Some(host_state) = app.try_state::<AgentHostState>() {
-                    if let Ok(host) = host_state.host() {
-                        let _ = host.register_session_artifact_event(
-                            sid,
-                            art_id,
-                            artifact_kind,
-                            origin_event_seq,
-                            origin_run_id.as_deref(),
-                        );
+                let mut registered = false;
+                if let Some((host, host_sid)) = card_host.as_ref() {
+                    let epoch_current =
+                        match (origin_truncate_epoch, host.session_truncate_epoch(host_sid)) {
+                            (Some(before), Ok(after)) => before == after,
+                            _ => false,
+                        };
+                    if epoch_current
+                        && host
+                            .register_session_artifact_event(
+                                host_sid,
+                                art_id,
+                                artifact_kind,
+                                origin_event_seq,
+                                origin_run_id.as_deref(),
+                            )
+                            .is_ok()
+                    {
+                        registered = true;
                     }
+                }
+                if !registered {
+                    // The originating turn was reverted/deleted while the card
+                    // execution ran: never emit workspace_sync for it and remove
+                    // the artifact already written under sessions/{sid}/artifacts.
+                    crate::gee_cloud_suite::remove_session_gee_artifact(&app_data, sid, art_id);
                 }
             }
         }

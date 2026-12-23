@@ -1081,6 +1081,7 @@ export function setWorkspaceCloudSwipePair(
   afterLayer: CloudMapLayerItem,
   bbox: [number, number, number, number],
   workspaceId: MapWorkspaceId = "manual",
+  autoZoom = true,
 ): void {
   const clonedBefore = deepCloneCloudLayer(beforeLayer);
   const clonedAfter = deepCloneCloudLayer(afterLayer);
@@ -1098,10 +1099,12 @@ export function setWorkspaceCloudSwipePair(
           leftLayerId: clonedBefore.id,
           rightLayerId: clonedAfter.id,
         },
-        zoomTarget: {
-          bbox: [...bbox] as [number, number, number, number],
-          nonce: nextFocusSequence(),
-        },
+        zoomTarget: autoZoom
+          ? {
+              bbox: [...bbox] as [number, number, number, number],
+              nonce: nextFocusSequence(),
+            }
+          : current.cloud.zoomTarget,
       },
     };
   });
