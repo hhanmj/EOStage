@@ -87,19 +87,32 @@ pub struct AppUpdateStructuredError {
     pub proxy_mode: Option<String>,
 }
 
-fn redact_url_credentials(input: &str) -> String {
+fn redact_url_credentials_and_queries(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(scheme_pos) = rest.find("://") {
         let after_scheme = scheme_pos + 3;
         out.push_str(&rest[..after_scheme]);
         rest = &rest[after_scheme..];
-        let auth_end = rest
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '/' | '?' | '#' | ')' | ']' | '"' | '\'' | ',' | ';')
-            })
-            .unwrap_or(rest.len());
+        let mut auth_end = rest.len();
+        let mut in_brackets = false;
+        for (idx, ch) in rest.char_indices() {
+            if ch == '[' && !in_brackets {
+                in_brackets = true;
+                continue;
+            }
+            if ch == ']' && in_brackets {
+                in_brackets = false;
+                continue;
+            }
+            if ch.is_whitespace()
+                || (!in_brackets
+                    && matches!(ch, '/' | '?' | '#' | ')' | ']' | '"' | '\'' | ',' | ';'))
+            {
+                auth_end = idx;
+                break;
+            }
+        }
         let authority = &rest[..auth_end];
         if let Some(at_pos) = authority.rfind('@') {
             out.push_str("<redacted>@");
@@ -108,9 +121,473 @@ fn redact_url_credentials(input: &str) -> String {
             out.push_str(authority);
         }
         rest = &rest[auth_end..];
+
+        let mut url_tail_end = rest.len();
+        let mut query_pos: Option<usize> = None;
+        for (idx, ch) in rest.char_indices() {
+            if ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '}' | ',' | ';') {
+                url_tail_end = idx;
+                break;
+            }
+            if ch == '?' && query_pos.is_none() {
+                query_pos = Some(idx);
+            }
+        }
+        if let Some(q) = query_pos {
+            out.push_str(&rest[..=q]);
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(&rest[..url_tail_end]);
+        }
+        rest = &rest[url_tail_end..];
     }
     out.push_str(rest);
     out
+}
+
+fn redact_schemeless_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        let is_delim = |b: u8| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'/' | b'\\'
+                        | b'?'
+                        | b'#'
+                        | b'('
+                        | b')'
+                        | b'{'
+                        | b'}'
+                        | b'"'
+                        | b'\''
+                        | b','
+                        | b';'
+                        | b'='
+                        | b'<'
+                        | b'>'
+                )
+        };
+        if is_delim(bytes[i]) {
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        let tok_start = i;
+        while i < bytes.len() && !is_delim(bytes[i]) {
+            i += 1;
+        }
+        let tok = &input[tok_start..i];
+        if let Some(at_pos) = tok.rfind('@') {
+            let user_pass = &tok[..at_pos];
+            let host_port = &tok[at_pos + 1..];
+            let has_user_pass = user_pass
+                .split_once(':')
+                .is_some_and(|(u, p)| !u.is_empty() && !p.is_empty());
+            let has_host = host_port
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'[');
+            if has_user_pass && has_host {
+                out.push_str("<redacted>@");
+                out.push_str(host_port);
+                continue;
+            }
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+fn is_sensitive_param_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "token"
+            | "access_token"
+            | "id_token"
+            | "refresh_token"
+            | "auth_token"
+            | "auth_key"
+            | "jwt"
+            | "sig"
+            | "signature"
+            | "key"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "policy"
+            | "key-pair-id"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-amz-algorithm"
+            | "x-goog-signature"
+            | "x-goog-credential"
+    )
+}
+
+fn redact_sensitive_kv_params(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_key_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+        if is_key_char(bytes[i]) && (i == 0 || !is_key_char(bytes[i - 1])) {
+            let key_start = i;
+            let mut key_end = i;
+            while key_end < bytes.len() && is_key_char(bytes[key_end]) {
+                key_end += 1;
+            }
+            if key_end < bytes.len() && bytes[key_end] == b'=' {
+                let key = &input[key_start..key_end];
+                if is_sensitive_param_key(key) {
+                    out.push_str(key);
+                    out.push('=');
+                    let mut val_end = key_end + 1;
+                    while val_end < bytes.len()
+                        && !bytes[val_end].is_ascii_whitespace()
+                        && !matches!(
+                            bytes[val_end],
+                            b'&' | b'#' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';'
+                        )
+                    {
+                        val_end += 1;
+                    }
+                    if val_end > key_end + 1 {
+                        out.push_str("<redacted>");
+                    }
+                    i = val_end;
+                    continue;
+                }
+            }
+            out.push_str(&input[key_start..key_end]);
+            i = key_end;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_auth_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    const PAT_PREFIXES: &[&str] = &[
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "glpat-",
+    ];
+    let is_token_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let is_auth_val_stop = |b: u8| {
+        b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';')
+    };
+    while i < bytes.len() {
+        let prev_boundary = i == 0 || !is_token_char(bytes[i - 1]);
+        if prev_boundary {
+            let tail = &input[i..];
+            // Prefixed personal access tokens (GitHub / GitLab).
+            if let Some(prefix) = PAT_PREFIXES.iter().find(|p| tail.starts_with(*p)) {
+                let mut end = i + prefix.len();
+                while end < bytes.len() && is_token_char(bytes[end]) {
+                    end += 1;
+                }
+                if end > i + prefix.len() {
+                    out.push_str("<redacted>");
+                    i = end;
+                    continue;
+                }
+            }
+            // HTTP Authorization schemes: Bearer <token> and Basic <credentials>.
+            let tail_bytes = &bytes[i..];
+            let mut matched_scheme: Option<(&str, bool)> = None;
+            if tail_bytes.len() > 6
+                && tail_bytes[..6].eq_ignore_ascii_case(b"bearer")
+                && matches!(tail_bytes[6], b' ' | b'\t')
+            {
+                matched_scheme = Some((&tail[..6], false));
+            } else if tail_bytes.len() > 5
+                && tail_bytes[..5].eq_ignore_ascii_case(b"basic")
+                && matches!(tail_bytes[5], b' ' | b'\t')
+            {
+                matched_scheme = Some((&tail[..5], true));
+            }
+            if let Some((scheme_kw, is_basic)) = matched_scheme {
+                let mut ws_end = i + scheme_kw.len();
+                while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+                    ws_end += 1;
+                }
+                let mut val_end = ws_end;
+                while val_end < bytes.len() && !is_auth_val_stop(bytes[val_end]) {
+                    val_end += 1;
+                }
+                if val_end > ws_end {
+                    let val = &input[ws_end..val_end];
+                    let prev_header_is_auth = input[..i]
+                        .trim_end()
+                        .to_ascii_lowercase()
+                        .ends_with("authorization:");
+                    let looks_like_basic_cred = !is_basic
+                        || prev_header_is_auth
+                        || scheme_kw.starts_with('B')
+                        || val.bytes().any(|b| {
+                            b.is_ascii_uppercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'=' | b'+' | b'/' | b'_' | b'-')
+                        });
+                    if looks_like_basic_cred {
+                        out.push_str(scheme_kw);
+                        out.push(' ');
+                        out.push_str("<redacted>");
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_path_stop_delim(b: u8, next: Option<u8>) -> bool {
+    match b {
+        b'"' | b'\'' | b']' | b'}' | b',' | b';' => true,
+        b')' => !matches!(next, Some(b'\\') | Some(b'/')),
+        _ => false,
+    }
+}
+
+fn is_new_path_or_url_start(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    if let Some(pos) = tail.find("://") {
+        if pos > 0
+            && pos <= 16
+            && bytes[..pos]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return true;
+        }
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    if bytes.starts_with(b"\\\\") {
+        return true;
+    }
+    if bytes.starts_with(b"/") {
+        const UNIX_PREFIXES: &[&str] = &[
+            "/Users/",
+            "/home/",
+            "/private/",
+            "/var/",
+            "/tmp/",
+            "/opt/",
+            "/Applications/",
+            "/Library/",
+            "/Volumes/",
+            "/root/",
+            "/run/",
+            "/mnt/",
+            "/media/",
+            "/srv/",
+            "/etc/",
+            "/usr/",
+        ];
+        if UNIX_PREFIXES.iter().any(|p| tail.starts_with(p)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_prose_connector(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "for"
+            | "and"
+            | "or"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "by"
+            | "of"
+            | "with"
+            | "from"
+            | "while"
+            | "when"
+            | "during"
+            | "because"
+            | "into"
+            | "onto"
+            | "after"
+            | "before"
+            | "via"
+            | "failed"
+            | "error"
+            | "not"
+            | "is"
+            | "was"
+            | "are"
+            | "were"
+            | "has"
+            | "have"
+            | "cannot"
+            | "could"
+            | "would"
+            | "should"
+            | "access"
+            | "permission"
+            | "denied"
+            | "missing"
+            | "found"
+            | "exists"
+            | "timeout"
+            | "timed"
+            | "retry"
+            | "retrying"
+            | "returned"
+    )
+}
+
+fn has_known_file_extension(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    [
+        ".exe",
+        ".dmg",
+        ".msi",
+        ".pkg",
+        ".appimage",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".part",
+        ".tmp",
+        ".lock",
+        ".json",
+        ".txt",
+        ".log",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".pem",
+        ".crt",
+        ".key",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn consume_unquoted_path(input: &str, start: usize, is_windows_style: bool) -> usize {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let sep_matches = |b: u8| {
+        if is_windows_style {
+            b == b'\\' || b == b'/'
+        } else {
+            b == b'/'
+        }
+    };
+
+    while i < bytes.len()
+        && !bytes[i].is_ascii_whitespace()
+        && !is_path_stop_delim(bytes[i], bytes.get(i + 1).copied())
+    {
+        i += 1;
+    }
+
+    loop {
+        if i >= bytes.len() || bytes[i] != b' ' {
+            break;
+        }
+        let mut probe = i;
+        let mut matched_end: Option<usize> = None;
+        let mut words_seen = 0usize;
+        while probe < bytes.len() && bytes[probe] == b' ' && words_seen < 2 {
+            while probe < bytes.len() && bytes[probe] == b' ' {
+                probe += 1;
+            }
+            if probe >= bytes.len() {
+                break;
+            }
+            let word_start = probe;
+            if is_new_path_or_url_start(&input[word_start..]) {
+                break;
+            }
+            let mut word_end = word_start;
+            let mut has_sep = false;
+            while word_end < bytes.len()
+                && !bytes[word_end].is_ascii_whitespace()
+                && !is_path_stop_delim(bytes[word_end], bytes.get(word_end + 1).copied())
+            {
+                if sep_matches(bytes[word_end]) {
+                    has_sep = true;
+                }
+                word_end += 1;
+            }
+            if word_end == word_start {
+                break;
+            }
+            let word = &input[word_start..word_end];
+            let ends_with_colon = word.ends_with(':');
+            let trimmed_end = if ends_with_colon {
+                word_end - 1
+            } else {
+                word_end
+            };
+            let clean_word = &input[word_start..trimmed_end];
+            if is_prose_connector(clean_word) {
+                break;
+            }
+            if has_sep {
+                matched_end = Some(trimmed_end);
+                break;
+            }
+            if has_known_file_extension(clean_word) && !ends_with_colon {
+                matched_end = Some(word_end);
+                break;
+            }
+            if ends_with_colon {
+                break;
+            }
+            words_seen += 1;
+            probe = word_end;
+        }
+        if let Some(next_end) = matched_end {
+            i = next_end;
+        } else {
+            break;
+        }
+    }
+    i
 }
 
 fn redact_local_paths(input: &str) -> String {
@@ -126,13 +603,14 @@ fn redact_local_paths(input: &str) -> String {
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
         {
             out.push_str("<local-path>");
-            i += 3;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';')
-            {
-                i += 1;
+            if i > 0 && matches!(bytes[i - 1], b'"' | b'\'') {
+                let quote = bytes[i - 1];
+                if let Some(rel_end) = input[i..].find(quote as char) {
+                    i += rel_end;
+                    continue;
+                }
             }
+            i = consume_unquoted_path(input, i + 3, true);
             continue;
         }
         // Windows UNC path (\\server\share\...)
@@ -141,16 +619,17 @@ fn redact_local_paths(input: &str) -> String {
             && bytes[i + 1] == b'\\'
             && (i == 0
                 || bytes[i - 1].is_ascii_whitespace()
-                || matches!(bytes[i - 1], b'(' | b'[' | b'"' | b'\'' | b':'))
+                || matches!(bytes[i - 1], b'(' | b'[' | b'"' | b'\'' | b':' | b'='))
         {
             out.push_str("<local-path>");
-            i += 2;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';')
-            {
-                i += 1;
+            if i > 0 && matches!(bytes[i - 1], b'"' | b'\'') {
+                let quote = bytes[i - 1];
+                if let Some(rel_end) = input[i..].find(quote as char) {
+                    i += rel_end;
+                    continue;
+                }
             }
+            i = consume_unquoted_path(input, i + 2, true);
             continue;
         }
         // Unix local absolute path (avoid matching URL paths preceded by '://')
@@ -170,16 +649,24 @@ fn redact_local_paths(input: &str) -> String {
                     "/Applications/",
                     "/Library/",
                     "/Volumes/",
+                    "/root/",
+                    "/run/",
+                    "/mnt/",
+                    "/media/",
+                    "/srv/",
+                    "/etc/",
+                    "/usr/",
                 ];
                 if UNIX_PREFIXES.iter().any(|p| tail.starts_with(p)) {
                     out.push_str("<local-path>");
-                    i += 1;
-                    while i < bytes.len()
-                        && !bytes[i].is_ascii_whitespace()
-                        && !matches!(bytes[i], b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';')
-                    {
-                        i += 1;
+                    if i > 0 && matches!(bytes[i - 1], b'"' | b'\'') {
+                        let quote = bytes[i - 1];
+                        if let Some(rel_end) = input[i..].find(quote as char) {
+                            i += rel_end;
+                            continue;
+                        }
                     }
+                    i = consume_unquoted_path(input, i + 1, false);
                     continue;
                 }
             }
@@ -195,9 +682,12 @@ fn redact_local_paths(input: &str) -> String {
 }
 
 pub fn sanitize_update_technical_detail(raw: &str) -> String {
-    let no_creds = redact_url_credentials(raw);
-    let no_paths = redact_local_paths(&no_creds);
-    let collapsed: String = no_paths.split_whitespace().collect::<Vec<_>>().join(" ");
+    let no_url_secrets = redact_url_credentials_and_queries(raw);
+    let no_paths = redact_local_paths(&no_url_secrets);
+    let no_schemeless = redact_schemeless_credentials(&no_paths);
+    let no_kv = redact_sensitive_kv_params(&no_schemeless);
+    let no_tokens = redact_auth_tokens(&no_kv);
+    let collapsed: String = no_tokens.split_whitespace().collect::<Vec<_>>().join(" ");
     const MAX_LEN: usize = 480;
     if collapsed.chars().count() <= MAX_LEN {
         collapsed
@@ -243,39 +733,19 @@ pub fn classify_update_error_to_structured(
             "connect",
             "检测到当前网络 DNS 解析异常，建议检查系统代理/VPN 设置，或前往 GitCode / GitHub 手动下载。",
         )
-    } else if raw_msg.contains(UPDATE_PROXY_INVALID_CODE)
-        || raw_msg.contains("代理地址无效")
-        || raw_msg.contains("代理地址为空")
-        || raw_msg.contains("不支持的代理协议")
-        || raw_msg.contains("代理地址缺少")
-    {
+    } else if raw_msg.contains(UPDATE_PROXY_INVALID_CODE) {
         (
             UPDATE_PROXY_INVALID_CODE,
             "connect",
             "代理地址配置无效，请在设置中检查网络代理格式（支持 HTTP / HTTPS / SOCKS5）。",
         )
-    } else if raw_msg.contains(UPDATE_PROXY_UNREACHABLE_CODE)
-        || lower.contains("proxy connect")
-        || lower.contains("proxy authentication")
-        || lower.contains("http 407")
-        || lower.contains("socks")
-            && (lower.contains("connect")
-                || lower.contains("refused")
-                || lower.contains("unreachable"))
-    {
+    } else if raw_msg.contains(UPDATE_PROXY_UNREACHABLE_CODE) {
         (
             UPDATE_PROXY_UNREACHABLE_CODE,
             "connect",
             "无法连接到当前网络代理，请确认代理客户端正在运行或切换为直连模式。",
         )
-    } else if raw_msg.contains(UPDATE_TLS_HANDSHAKE_FAILED_CODE)
-        || lower.contains("tls")
-        || lower.contains("ssl")
-        || lower.contains("certificate")
-        || lower.contains("handshake")
-        || lower.contains("rustls")
-        || lower.contains("webpki")
-    {
+    } else if raw_msg.contains(UPDATE_TLS_HANDSHAKE_FAILED_CODE) {
         (
             UPDATE_TLS_HANDSHAKE_FAILED_CODE,
             "connect",
@@ -295,13 +765,7 @@ pub fn classify_update_error_to_structured(
             "install",
             "安装程序被系统安全软件暂时占用，请稍候片刻后重试，或手动运行安装包。",
         )
-    } else if raw_msg.contains(UPDATE_DISK_SPACE_INSUFFICIENT_CODE)
-        || lower.contains("no space left")
-        || lower.contains("not enough space")
-        || lower.contains("os error 28")
-        || lower.contains("os error 112")
-        || raw_msg.contains("磁盘空间")
-    {
+    } else if raw_msg.contains(UPDATE_DISK_SPACE_INSUFFICIENT_CODE) {
         (
             UPDATE_DISK_SPACE_INSUFFICIENT_CODE,
             "download",
@@ -326,6 +790,52 @@ pub fn classify_update_error_to_structured(
             "SSRF_FORBIDDEN_RESOLVED_IP",
             "connect",
             "安全策略阻止了异常内网地址连接，请检查本地 hosts 或代理配置。",
+        )
+    } else if raw_msg.contains("代理地址无效")
+        || raw_msg.contains("代理地址为空")
+        || raw_msg.contains("不支持的代理协议")
+        || raw_msg.contains("代理地址缺少")
+    {
+        (
+            UPDATE_PROXY_INVALID_CODE,
+            "connect",
+            "代理地址配置无效，请在设置中检查网络代理格式（支持 HTTP / HTTPS / SOCKS5）。",
+        )
+    } else if lower.contains("proxy connect")
+        || lower.contains("proxy authentication")
+        || lower.contains("http 407")
+        || lower.contains("socks")
+            && (lower.contains("connect")
+                || lower.contains("refused")
+                || lower.contains("unreachable"))
+    {
+        (
+            UPDATE_PROXY_UNREACHABLE_CODE,
+            "connect",
+            "无法连接到当前网络代理，请确认代理客户端正在运行或切换为直连模式。",
+        )
+    } else if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+        || lower.contains("rustls")
+        || lower.contains("webpki")
+    {
+        (
+            UPDATE_TLS_HANDSHAKE_FAILED_CODE,
+            "connect",
+            "安全连接（TLS）握手失败，请检查系统时间、代理证书或稍后重试。",
+        )
+    } else if lower.contains("no space left")
+        || lower.contains("not enough space")
+        || lower.contains("os error 28")
+        || lower.contains("os error 112")
+        || raw_msg.contains("磁盘空间")
+    {
+        (
+            UPDATE_DISK_SPACE_INSUFFICIENT_CODE,
+            "download",
+            "本地磁盘可用空间不足，请清理空间后重新下载更新。",
         )
     } else {
         let inferred_stage = if raw_msg.contains("安装程序") || lower.contains("msiexec") {
@@ -1585,6 +2095,41 @@ fn validate_proxy_url_scheme_and_host(raw: &str) -> Result<String, String> {
 }
 
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn format_and_validate_scutil_proxy_url(
+    scheme: &str,
+    raw_host: &str,
+    raw_port: &str,
+) -> Option<String> {
+    let host = raw_host.trim();
+    let port_str = raw_port.trim();
+    if host.is_empty() || port_str.is_empty() {
+        return None;
+    }
+    if host.bytes().any(|b| {
+        b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'@' | b'/' | b'?' | b'#')
+    }) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let formatted_host =
+        if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let addr: std::net::Ipv6Addr = inner.parse().ok()?;
+            format!("[{addr}]")
+        } else if let Ok(addr) = host.parse::<std::net::Ipv6Addr>() {
+            format!("[{addr}]")
+        } else if host.contains(':') || host.contains('[') || host.contains(']') {
+            return None;
+        } else {
+            host.to_owned()
+        };
+    let candidate = format!("{scheme}://{formatted_host}:{port}");
+    validate_proxy_url_scheme_and_host(&candidate).ok()
+}
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 fn parse_macos_scutil_proxy_output(
     raw: &str,
     scheme: &str,
@@ -1646,22 +2191,30 @@ fn parse_macos_scutil_proxy_output(
     }
 
     let socks_fallback = || {
-        if socks_enable && !socks_host.is_empty() && !socks_port.is_empty() {
-            Some(format!("socks5h://{socks_host}:{socks_port}"))
+        if socks_enable {
+            format_and_validate_scutil_proxy_url("socks5h", &socks_host, &socks_port)
         } else {
             None
         }
     };
 
     if scheme.eq_ignore_ascii_case("https") {
-        if https_enable && !https_host.is_empty() && !https_port.is_empty() {
-            return Some(format!("http://{https_host}:{https_port}"));
+        if https_enable {
+            if let Some(valid) =
+                format_and_validate_scutil_proxy_url("http", &https_host, &https_port)
+            {
+                return Some(valid);
+            }
         }
         return socks_fallback();
     }
     if scheme.eq_ignore_ascii_case("http") {
-        if http_enable && !http_host.is_empty() && !http_port.is_empty() {
-            return Some(format!("http://{http_host}:{http_port}"));
+        if http_enable {
+            if let Some(valid) =
+                format_and_validate_scutil_proxy_url("http", &http_host, &http_port)
+            {
+                return Some(valid);
+            }
         }
         return socks_fallback();
     }
@@ -1786,11 +2339,18 @@ fn parse_windows_registry_proxy_output(
         return None;
     }
 
+    let normalize_windows_proxy_candidate = |addr: &str, default_scheme: &str| {
+        let trimmed = addr.trim();
+        let candidate = if trimmed.contains("://") {
+            trimmed.to_owned()
+        } else {
+            format!("{default_scheme}://{trimmed}")
+        };
+        validate_proxy_url_scheme_and_host(&candidate).ok()
+    };
+
     if !server.contains('=') {
-        if server.contains("://") {
-            return validate_proxy_url_scheme_and_host(&server).ok();
-        }
-        return Some(format!("http://{server}"));
+        return normalize_windows_proxy_candidate(&server, "http");
     }
 
     let mut scheme_map: std::collections::HashMap<String, String> =
@@ -1812,23 +2372,16 @@ fn parse_windows_registry_proxy_output(
         return None;
     };
     if let Some(addr) = scheme_map.get(want_key) {
-        return Some(if addr.contains("://") {
-            validate_proxy_url_scheme_and_host(addr).unwrap_or_else(|_| addr.clone())
-        } else {
-            format!("http://{addr}")
-        });
+        if let Some(valid) = normalize_windows_proxy_candidate(addr, "http") {
+            return Some(valid);
+        }
     }
-    if let Some(socks_addr) = scheme_map
-        .get("socks")
-        .or_else(|| scheme_map.get("socks5h"))
-        .or_else(|| scheme_map.get("socks5"))
-    {
-        let formatted = if socks_addr.contains("://") {
-            validate_proxy_url_scheme_and_host(socks_addr).ok()?
-        } else {
-            format!("socks5h://{socks_addr}")
-        };
-        return Some(formatted);
+    for socks_key in ["socks", "socks5h", "socks5"] {
+        if let Some(socks_addr) = scheme_map.get(socks_key) {
+            if let Some(valid) = normalize_windows_proxy_candidate(socks_addr, "socks5h") {
+                return Some(valid);
+            }
+        }
     }
     None
 }
@@ -1927,11 +2480,12 @@ where
                     "DNS 解析返回空地址 ({lookup_host})"
                 )));
             }
+            let allow_official_fake_ip = is_official_update_allowlist_host(lookup_host);
             for addr in &addrs {
-                if is_forbidden_ip(addr.ip()) && !is_tun_fake_ip(addr.ip()) {
-                    if is_official_update_allowlist_host(lookup_host)
-                        && is_dns_poisoned_or_loopback_ip(addr.ip())
-                    {
+                if is_forbidden_ip(addr.ip())
+                    && !(allow_official_fake_ip && is_tun_fake_ip(addr.ip()))
+                {
+                    if allow_official_fake_ip && is_dns_poisoned_or_loopback_ip(addr.ip()) {
                         return Err(DirectFetchError::RetryableTransport(format!(
                             "{UPDATE_DNS_POISONED_OR_LOOPBACK_CODE}: 官方域名 {lookup_host} 解析到回环或无效地址 ({})",
                             addr.ip()
@@ -5649,11 +6203,48 @@ impl Drop for WindowsReadonlyRestoreGuard {
     }
 }
 
+#[cfg(windows)]
+fn windows_file_identity(file: &File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok != 0
+        && (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0
+    {
+        let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Some((info.dwVolumeSerialNumber as u64, file_index))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_identity_at_path(path: &Path) -> Result<(u64, u64), String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| format!("启动后打开安装包复核属性失败: {e}"))?;
+    windows_file_identity(&file).ok_or_else(|| {
+        "UPDATE_POST_PUBLISH_MISMATCH: 无法读取安装包 NTFS 文件标识或目标为重解析点".to_owned()
+    })
+}
+
 fn verify_published_file_identity(
     final_path: &Path,
     expected_len: u64,
     expected_sha256: &str,
     #[cfg(unix)] expected_dev_ino: (u64, u64),
+    #[cfg(windows)] expected_win_file_id: (u64, u64),
 ) -> Result<File, String> {
     #[cfg(unix)]
     {
@@ -5707,8 +6298,13 @@ fn verify_published_file_identity(
     open_opts.read(true);
     #[cfg(windows)]
     {
-        // Share read/delete access so AV scanners and installer handoff do not hit ERROR_SHARING_VIOLATION while writes remain blocked.
-        open_opts.share_mode(1 | 4); // FILE_SHARE_READ | FILE_SHARE_DELETE
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        // Share read-only access during SHA-256 verification so other processes cannot
+        // write, rename, or delete the file while it is being hashed.
+        open_opts.share_mode(FILE_SHARE_READ);
+        open_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut verified_file = open_opts
         .open(final_path)
@@ -5723,6 +6319,13 @@ fn verify_published_file_identity(
     if (opened_meta.dev(), opened_meta.ino()) != expected_dev_ino {
         return Err(
             "UPDATE_POST_PUBLISH_MISMATCH: 打开的安装包 inode 与重命名目标不一致".to_owned(),
+        );
+    }
+    #[cfg(windows)]
+    if windows_file_identity(&verified_file) != Some(expected_win_file_id) {
+        return Err(
+            "UPDATE_POST_PUBLISH_MISMATCH: 打开的安装包 NTFS 文件标识与重命名目标不一致或为重解析点"
+                .to_owned(),
         );
     }
 
@@ -6205,6 +6808,8 @@ fn download_and_apply_app_update_with_source_and_controls(
         _lifecycle_guard: TempFileLifecycleGuard,
         #[cfg(unix)]
         pre_dev_ino: (u64, u64),
+        #[cfg(windows)]
+        pre_win_file_id: (u64, u64),
         written: u64,
         actual_sha256: String,
     }
@@ -6673,6 +7278,13 @@ fn download_and_apply_app_update_with_source_and_controls(
                         })?;
                         #[cfg(unix)]
                         let pre_dev_ino = (pre_meta.dev(), pre_meta.ino());
+                        #[cfg(windows)]
+                        let pre_win_file_id = windows_file_identity(&temp_file).ok_or_else(|| {
+                            DirectFetchError::Terminal(
+                                "UPDATE_POST_PUBLISH_MISMATCH: 无法读取临时安装包 NTFS 文件标识或目标为重解析点"
+                                    .to_owned(),
+                            )
+                        })?;
                         #[cfg(not(unix))]
                         {
                             let mut perms = pre_meta.permissions();
@@ -6700,6 +7312,8 @@ fn download_and_apply_app_update_with_source_and_controls(
                             _lifecycle_guard: lifecycle_guard,
                             #[cfg(unix)]
                             pre_dev_ino,
+                            #[cfg(windows)]
+                            pre_win_file_id,
                             written,
                             actual_sha256,
                         })
@@ -6843,6 +7457,8 @@ fn download_and_apply_app_update_with_source_and_controls(
         &expected_sha256,
         #[cfg(unix)]
         staged.pre_dev_ino,
+        #[cfg(windows)]
+        staged.pre_win_file_id,
     ) {
         Ok(handle) => {
             #[cfg(unix)]
@@ -6907,6 +7523,18 @@ fn download_and_apply_app_update_with_source_and_controls(
                 || (post_stage_path_meta.dev(), post_stage_path_meta.ino()) != stage_dev_ino
                 || (post_meta.dev(), post_meta.ino()) != staged.pre_dev_ino
             {
+                return Err("UPDATE_POST_PUBLISH_MISMATCH: 启动期间安装包路径发生替换".to_owned());
+            }
+        }
+        #[cfg(windows)]
+        if res.is_ok() {
+            let post_meta = fs::symlink_metadata(&final_path)
+                .map_err(|e| format!("启动后复核安装包属性失败: {e}"))?;
+            if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+                return Err("UPDATE_SYMLINK_REJECTED: 启动期间安装包路径变为非普通文件".to_owned());
+            }
+            let post_win_id = windows_file_identity_at_path(&final_path)?;
+            if post_win_id != staged.pre_win_file_id {
                 return Err("UPDATE_POST_PUBLISH_MISMATCH: 启动期间安装包路径发生替换".to_owned());
             }
         }
@@ -8102,12 +8730,16 @@ mod tests {
             let m = fs::symlink_metadata(&pub_file).unwrap();
             (m.dev(), m.ino())
         };
+        #[cfg(windows)]
+        let win_file_id = windows_file_identity(&File::open(&pub_file).unwrap()).unwrap();
         assert!(verify_published_file_identity(
             &pub_file,
             valid_dmg.len() as u64,
             &valid_sha,
             #[cfg(unix)]
             dev_ino,
+            #[cfg(windows)]
+            win_file_id,
         )
         .unwrap_err()
         .contains("UPDATE_POST_PUBLISH_MISMATCH"));
@@ -8130,6 +8762,8 @@ mod tests {
             &"f".repeat(64),
             #[cfg(unix)]
             dev_ino,
+            #[cfg(windows)]
+            win_file_id,
         )
         .unwrap_err()
         .contains("UPDATE_POST_PUBLISH_MISMATCH"));
@@ -8139,6 +8773,8 @@ mod tests {
             &valid_sha,
             #[cfg(unix)]
             dev_ino,
+            #[cfg(windows)]
+            win_file_id,
         )
         .expect("read-only verified published file passes");
         #[cfg(unix)]
@@ -11848,8 +12484,19 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             false,
             |_, p| Ok(vec![SocketAddr::new("fc00::1234".parse().unwrap(), p)]),
         )
-        .expect("IPv6 ULA Fake-IP should be permitted");
+        .expect("official host IPv6 ULA Fake-IP should be permitted");
         assert_eq!(ula_addrs.unwrap().len(), 1);
+
+        let fake_ipv4_addrs = resolve_host_with_deadline_using(
+            "api.github.com",
+            443,
+            deadline,
+            "UPDATE_CHECK_TIMEOUT",
+            false,
+            |_, p| Ok(vec![SocketAddr::new("198.18.0.1".parse().unwrap(), p)]),
+        )
+        .expect("official host 198.18.0.0/15 Fake-IP should be permitted");
+        assert_eq!(fake_ipv4_addrs.unwrap().len(), 1);
 
         for private_ip in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254"] {
             let ip: IpAddr = private_ip.parse().unwrap();
@@ -11867,17 +12514,32 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             assert_eq!(classify_mirror_switch_reason(&err), None);
         }
 
-        let err = resolve_host_with_deadline_using(
-            "untrusted.example.com",
-            443,
-            deadline,
-            "UPDATE_CHECK_TIMEOUT",
-            false,
-            |_, p| Ok(vec![SocketAddr::new("127.0.0.1".parse().unwrap(), p)]),
-        )
-        .unwrap_err();
-        assert!(!err.is_retryable());
-        assert!(err.message().contains("SSRF_FORBIDDEN_RESOLVED_IP"));
+        for non_allowlist_ip in [
+            "127.0.0.1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "198.18.0.1",
+            "::ffff:198.18.0.42",
+        ] {
+            let ip: IpAddr = non_allowlist_ip.parse().unwrap();
+            let err = resolve_host_with_deadline_using(
+                "untrusted.example.com",
+                443,
+                deadline,
+                "UPDATE_CHECK_TIMEOUT",
+                false,
+                move |_, p| Ok(vec![SocketAddr::new(ip, p)]),
+            )
+            .unwrap_err();
+            assert!(
+                !err.is_retryable(),
+                "untrusted host -> {non_allowlist_ip} must stay Terminal"
+            );
+            assert!(
+                err.message().contains("SSRF_FORBIDDEN_RESOLVED_IP"),
+                "untrusted host -> {non_allowlist_ip} got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -11905,12 +12567,75 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 .as_deref(),
             Some("socks5h://127.0.0.1:1080")
         );
+        // Invalid https= entries must fall through to valid socks= instead of returning garbage.
+        let win_invalid_scheme_fallback = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ https=ftp://127.0.0.1:21;socks=127.0.0.1:1080\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(
+                win_invalid_scheme_fallback,
+                "https",
+                "github.com",
+                443
+            )
+            .as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        let win_invalid_space_fallback = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ https=http://bad host;socks=127.0.0.1:1080\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(
+                win_invalid_space_fallback,
+                "https",
+                "github.com",
+                443
+            )
+            .as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        let win_invalid_single = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ bad host\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_invalid_single, "https", "github.com", 443),
+            None
+        );
+        let win_invalid_socks_only = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ https=127.0.0.1:0;socks=127.0.0.1\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_invalid_socks_only, "https", "github.com", 443),
+            None
+        );
 
         let mac_both = "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7890\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 1080\n}";
         assert_eq!(
             parse_macos_scutil_proxy_output(mac_both, "https", "github.com", 443).as_deref(),
             Some("http://127.0.0.1:7890")
         );
+        let mac_ipv6_socks =
+            "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : ::1\n  SOCKSPort : 1080\n}";
+        assert_eq!(
+            parse_macos_scutil_proxy_output(mac_ipv6_socks, "https", "github.com", 443).as_deref(),
+            Some("socks5h://[::1]:1080")
+        );
+        let mac_ipv6_https =
+            "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 2001:db8::1\n  HTTPSPort : 7890\n}";
+        assert_eq!(
+            parse_macos_scutil_proxy_output(mac_ipv6_https, "https", "github.com", 443).as_deref(),
+            Some("http://[2001:db8::1]:7890")
+        );
+        // Malformed scutil host strings must be rejected and fall back cleanly.
+        for bad_host in [
+            "user:pass@127.0.0.1",
+            "127.0.0.1/evil",
+            "127.0.0.1?q=1",
+            "127.0.0.1#frag",
+            "bad host",
+            "127.0.0.1\x07",
+        ] {
+            let mac_bad = format!(
+                "<dictionary> {{\n  HTTPSEnable : 1\n  HTTPSProxy : {bad_host}\n  HTTPSPort : 7890\n  SOCKSEnable : 1\n  SOCKSProxy : ::1\n  SOCKSPort : 1080\n}}"
+            );
+            assert_eq!(
+                parse_macos_scutil_proxy_output(&mac_bad, "https", "github.com", 443).as_deref(),
+                Some("socks5h://[::1]:1080"),
+                "bad host {bad_host:?} should be rejected and fall back to socks"
+            );
+        }
 
         let tmp = TestTempDir::new("upd-proxy-skip-dns");
         let app = test_application(tmp.path());
@@ -12038,11 +12763,128 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 UPDATE_DISK_SPACE_INSUFFICIENT_CODE,
                 "download",
             ),
+            // Explicit UPDATE_* / SSRF_* codes must take precedence over fuzzy tls/ssl substrings.
+            (
+                "UPDATE_SHA256_MISMATCH: checksum mismatch on https://example.com/ssl-bundle.exe",
+                UPDATE_SHA256_MISMATCH_CODE,
+                "verify",
+            ),
+            (
+                "UPDATE_DOWNLOAD_HTTP_ERROR: HTTP 502 from tls-gateway",
+                "UPDATE_DOWNLOAD_HTTP_ERROR",
+                "download",
+            ),
+            (
+                "UPDATE_DOWNLOAD_TIMEOUT: ssl mirror stalled",
+                "UPDATE_DOWNLOAD_TIMEOUT",
+                "download",
+            ),
+            (
+                "UPDATE_INSTALLER_LOCKED_BY_AV: C:\\ssl\\setup.exe locked (os_error=Some(32))",
+                UPDATE_INSTALLER_LOCKED_BY_AV_CODE,
+                "install",
+            ),
+            (
+                "UPDATE_DISK_SPACE_INSUFFICIENT: failed writing certificate store",
+                UPDATE_DISK_SPACE_INSUFFICIENT_CODE,
+                "download",
+            ),
+            (
+                "SSRF_FORBIDDEN_RESOLVED_IP: blocked internal tls host 10.0.0.1",
+                "SSRF_FORBIDDEN_RESOLVED_IP",
+                "connect",
+            ),
         ];
         for (msg, expected_code, expected_stage) in cases {
             let s = classify_update_error_to_structured(msg, Some("auto"));
             assert_eq!(s.code, expected_code, "for {msg}");
             assert_eq!(s.stage, expected_stage, "for {msg}");
         }
+
+        // Paths with spaces (macOS Application Support, Windows multi-word user, Program Files (x86), quoted, UNC, extra Unix roots)
+        let path_raw = concat!(
+            "open /Users/alice/Library/Application Support/org.eostage.desktop/updates/EOStage.dmg ",
+            "and C:\\Users\\alice Example\\AppData\\Local\\EOStage\\updates\\EOStage Setup.exe ",
+            "and C:\\Program Files (x86)\\EOStage\\setup.exe ",
+            "and \"C:\\Program Files (x86)\\EOStage\\quoted.exe\" ",
+            "and file=\\\\fileserver\\Team Share\\EOStage\\setup.exe ",
+            "and /root/.cache/eostage/a.dmg /etc/ssl/certs/ca.pem /usr/local/bin/eostage ",
+            "for github.com"
+        );
+        let path_san = sanitize_update_technical_detail(path_raw);
+        for leaked in [
+            "alice",
+            "Application Support",
+            "alice Example",
+            "Example",
+            "Program Files",
+            "x86",
+            "Team Share",
+            "fileserver",
+            "/root/",
+            "/etc/",
+            "/usr/",
+            "EOStage.dmg",
+            "Setup.exe",
+            "quoted.exe",
+        ] {
+            assert!(
+                !path_san.contains(leaked),
+                "path sanitizer leaked {leaked:?} in: {path_san}"
+            );
+        }
+        assert!(path_san.contains("for github.com"), "got: {path_san}");
+
+        // Schemeless proxy credentials (including IPv6), presigned CDN URL query params, bare sensitive kv, and auth tokens
+        let secret_raw = concat!(
+            "proxy=bob:s3cr3tP@ss@127.0.0.1:1080 ipv6=carol:pw@[::1]:1080 ",
+            "url (https://objects.githubusercontent.com/dl/EOStage.exe?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIASECRET&X-Amz-Security-Token=st0k&token=t123&sig=s456&signature=sig789) ",
+            "bare token=baretok123&access_token=acctok&jwt=eyJ.abc.def&key=mykey123 ",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload ",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz ",
+            "ghp_1234567890abcdef glpat-secretTokenValue basic authentication failed"
+        );
+        let secret_san = sanitize_update_technical_detail(secret_raw);
+        for leaked in [
+            "bob:s3cr3tP@ss",
+            "s3cr3tP@ss",
+            "carol:pw",
+            "deadbeef",
+            "AKIASECRET",
+            "st0k",
+            "t123",
+            "s456",
+            "sig789",
+            "baretok123",
+            "acctok",
+            "eyJ.abc.def",
+            "mykey123",
+            "eyJhbGciOiJIUzI1NiJ9.payload",
+            "dXNlcjpwYXNz",
+            "ghp_1234567890abcdef",
+            "glpat-secretTokenValue",
+        ] {
+            assert!(
+                !secret_san.contains(leaked),
+                "secret sanitizer leaked {leaked:?} in: {secret_san}"
+            );
+        }
+        assert!(
+            secret_san.contains("<redacted>@127.0.0.1:1080"),
+            "got: {secret_san}"
+        );
+        assert!(
+            secret_san.contains("<redacted>@[::1]:1080"),
+            "got: {secret_san}"
+        );
+        assert!(
+            secret_san.contains("Bearer <redacted>"),
+            "got: {secret_san}"
+        );
+        assert!(secret_san.contains("Basic <redacted>"), "got: {secret_san}");
+        assert!(
+            secret_san.contains("basic authentication failed"),
+            "prose should not be over-redacted: {secret_san}"
+        );
     }
 }
