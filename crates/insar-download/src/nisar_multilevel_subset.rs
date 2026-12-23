@@ -13,10 +13,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2295,6 +2295,67 @@ impl HttpRangeSession {
         Ok(())
     }
 
+    fn collect_missing_subranges(&self, spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        if self.total_size == 0 || spans.is_empty() {
+            return Vec::new();
+        }
+        let mut normalized: Vec<(u64, u64)> = spans
+            .iter()
+            .filter_map(|&(s, e)| {
+                let clamped_e = e.min(self.total_size);
+                (s < clamped_e).then_some((s, clamped_e))
+            })
+            .collect();
+        if normalized.is_empty() {
+            return Vec::new();
+        }
+        normalized.sort_by_key(|&(s, _)| s);
+        let mut merged_inputs: Vec<(u64, u64)> = Vec::with_capacity(normalized.len());
+        for (s, e) in normalized {
+            if let Some((_, prev_e)) = merged_inputs.last_mut() {
+                if s <= *prev_e {
+                    *prev_e = (*prev_e).max(e);
+                    continue;
+                }
+            }
+            merged_inputs.push((s, e));
+        }
+        let Ok(guard) = self.cache.lock() else {
+            return merged_inputs;
+        };
+        let mut missing = Vec::new();
+        for (start, end) in merged_inputs {
+            let mut cursor = start;
+            for seg in &guard.segments {
+                if seg.remote_end <= cursor {
+                    continue;
+                }
+                if seg.remote_start >= end {
+                    break;
+                }
+                if seg.remote_start > cursor {
+                    missing.push((cursor, seg.remote_start.min(end)));
+                }
+                cursor = seg.remote_end.min(end);
+                if cursor >= end {
+                    break;
+                }
+            }
+            if cursor < end {
+                missing.push((cursor, end));
+            }
+        }
+        missing
+    }
+
+    fn prefetch_worker_limit(&self) -> usize {
+        if self.is_bhoonidhi {
+            1
+        } else {
+            RANGE_PREFETCH_MAX_WORKERS
+        }
+    }
+
     fn prefetch_range(&self, start: u64, end_exclusive: u64) -> Result<(), String> {
         if self.total_size == 0 || start >= end_exclusive || start >= self.total_size {
             return Ok(());
@@ -2313,6 +2374,41 @@ impl HttpRangeSession {
             }
             self.insert_cached_bytes(miss_start, &resp.bytes)?;
         }
+        Ok(())
+    }
+
+    fn prefetch_spans_bounded(self: &Arc<Self>, spans: &[(u64, u64)]) -> Result<(), String> {
+        let missing = self.collect_missing_subranges(spans);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if missing.len() == 1 || self.prefetch_worker_limit() <= 1 {
+            for (span_s, span_e) in missing {
+                self.prefetch_range(span_s, span_e)?;
+            }
+            return Ok(());
+        }
+        let abort = Arc::new(AtomicBool::new(false));
+        let session_cancel = Arc::clone(self);
+        let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || session_cancel.is_cancelled());
+        let session_fetch = Arc::clone(self);
+        let fetch_fn = Arc::new(move |start: u64, end_incl: u64| {
+            let resp = session_fetch.fetch_range_raw(start, end_incl)?;
+            if resp.bytes.is_empty() {
+                return Err("VFD_EMPTY_RANGE_RESPONSE".to_owned());
+            }
+            Ok(resp.bytes)
+        });
+        let _ = run_bounded_range_prefetch(
+            missing,
+            self.prefetch_worker_limit(),
+            RANGE_PREFETCH_MEMORY_CEILING_BYTES,
+            abort,
+            is_cancelled,
+            fetch_fn,
+            |offset, bytes| self.insert_cached_bytes(offset, bytes),
+        )?;
         Ok(())
     }
 
@@ -3809,16 +3905,280 @@ fn copy_dataset_hyperslab_with_budget(
     Ok(())
 }
 
-/// Coalesce stored chunks intersecting `[row_start..row_end, col_start..col_end]` and
-/// prefetch contiguous HTTP Range spans up to `MAX_COALESCE_SPAN_BYTES`.
-fn coalesce_and_prefetch_2d_chunks(
-    session: &HttpRangeSession,
+const RANGE_PREFETCH_MAX_WORKERS: usize = 4;
+const RANGE_PREFETCH_MEMORY_CEILING_BYTES: usize = 64 * 1024 * 1024;
+const RANGE_PREFETCH_CHANNEL_CAPACITY: usize = 8;
+
+#[derive(Debug)]
+struct ByteBudgetState {
+    in_flight: usize,
+    peak_in_flight: usize,
+    aborted: bool,
+}
+
+/// Bounded byte-budget semaphore enforcing a strict memory ceiling across
+/// concurrent HTTP Range prefetch workers and queued channel buffers.
+struct ByteBudgetSemaphore {
+    limit: usize,
+    state: Mutex<ByteBudgetState>,
+    condvar: Condvar,
+}
+
+impl ByteBudgetSemaphore {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            state: Mutex::new(ByteBudgetState {
+                in_flight: 0,
+                peak_in_flight: 0,
+                aborted: false,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, bytes: usize) -> Option<usize> {
+        let requested = bytes.max(1);
+        let mut guard = self.state.lock().ok()?;
+        while !guard.aborted
+            && guard.in_flight > 0
+            && guard.in_flight.saturating_add(requested) > self.limit
+        {
+            guard = self.condvar.wait(guard).ok()?;
+        }
+        if guard.aborted {
+            return None;
+        }
+        guard.in_flight = guard.in_flight.saturating_add(requested);
+        if guard.in_flight > guard.peak_in_flight {
+            guard.peak_in_flight = guard.in_flight;
+        }
+        Some(requested)
+    }
+
+    fn release(&self, bytes: usize) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.in_flight = guard.in_flight.saturating_sub(bytes);
+            self.condvar.notify_all();
+        }
+    }
+
+    fn abort(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.aborted = true;
+            self.condvar.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn peak_in_flight(&self) -> usize {
+        self.state.lock().map(|g| g.peak_in_flight).unwrap_or(0)
+    }
+}
+
+/// Execute bounded concurrent HTTP Range fetches decoupled from sequential cache
+/// writes via a bounded `sync_channel` and `ByteBudgetSemaphore`.
+///
+/// Returns the peak in-flight byte count observed by the budget semaphore.
+fn run_bounded_range_prefetch<F, W>(
+    spans: Vec<(u64, u64)>,
+    max_workers: usize,
+    memory_ceiling: usize,
+    abort: Arc<AtomicBool>,
+    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    fetch_fn: Arc<F>,
+    mut write_fn: W,
+) -> Result<usize, String>
+where
+    F: Fn(u64, u64) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    W: FnMut(u64, &[u8]) -> Result<(), String>,
+{
+    if spans.is_empty() {
+        return Ok(0);
+    }
+    let worker_count = max_workers.max(1).min(spans.len());
+    let budget = Arc::new(ByteBudgetSemaphore::new(memory_ceiling));
+    let next_index = Arc::new(AtomicUsize::new(0));
+    let spans_arc = Arc::new(spans);
+    let (tx, rx) = mpsc::sync_channel::<Result<(u64, Vec<u8>, usize), String>>(
+        RANGE_PREFETCH_CHANNEL_CAPACITY,
+    );
+
+    let mut workers = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let tx = tx.clone();
+        let spans = Arc::clone(&spans_arc);
+        let next_index = Arc::clone(&next_index);
+        let budget = Arc::clone(&budget);
+        let abort = Arc::clone(&abort);
+        let is_cancelled = Arc::clone(&is_cancelled);
+        let fetch_fn = Arc::clone(&fetch_fn);
+        workers.push(thread::spawn(move || loop {
+            if abort.load(Ordering::Acquire) || is_cancelled() {
+                abort.store(true, Ordering::Release);
+                budget.abort();
+                break;
+            }
+            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+            let Some(&(span_start, span_end)) = spans.get(idx) else {
+                break;
+            };
+            if span_start >= span_end {
+                continue;
+            }
+            let span_len = usize::try_from(span_end - span_start).unwrap_or(usize::MAX);
+            let Some(permit) = budget.acquire(span_len) else {
+                break;
+            };
+            if abort.load(Ordering::Acquire) || is_cancelled() {
+                budget.release(permit);
+                abort.store(true, Ordering::Release);
+                budget.abort();
+                break;
+            }
+            let fetch_end_incl = span_end.saturating_sub(1);
+            match fetch_fn(span_start, fetch_end_incl) {
+                Ok(bytes) => {
+                    if tx.send(Ok((span_start, bytes, permit))).is_err() {
+                        budget.release(permit);
+                        break;
+                    }
+                }
+                Err(err) => {
+                    budget.release(permit);
+                    abort.store(true, Ordering::Release);
+                    budget.abort();
+                    let _ = tx.send(Err(err));
+                    break;
+                }
+            }
+        }));
+    }
+    drop(tx);
+
+    let mut first_err: Option<String> = None;
+    for item in rx {
+        match item {
+            Ok((offset, bytes, permit)) => {
+                if first_err.is_none() {
+                    if abort.load(Ordering::Acquire) || is_cancelled() {
+                        first_err = Some("NISAR_SUBSET_CANCELLED".to_owned());
+                        abort.store(true, Ordering::Release);
+                        budget.abort();
+                    } else if let Err(err) = write_fn(offset, &bytes) {
+                        first_err = Some(err);
+                        abort.store(true, Ordering::Release);
+                        budget.abort();
+                    }
+                }
+                drop(bytes);
+                budget.release(permit);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                abort.store(true, Ordering::Release);
+                budget.abort();
+            }
+        }
+    }
+
+    for worker in workers {
+        let _ = worker.join();
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if abort.load(Ordering::Acquire) || is_cancelled() {
+        return Err("NISAR_SUBSET_CANCELLED".to_owned());
+    }
+    #[cfg(test)]
+    let peak = budget.peak_in_flight();
+    #[cfg(not(test))]
+    let peak = 0usize;
+    Ok(peak)
+}
+
+/// Background HTTP Range prefetch handle that overlaps network I/O for the next
+/// dataset with single-threaded libhdf5 decompression and writes for the current
+/// dataset. Zero libhdf5 calls occur on background threads.
+struct BackgroundDatasetPrefetch {
+    abort: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<Result<(), String>>>,
+}
+
+impl BackgroundDatasetPrefetch {
+    fn spawn(session: Arc<HttpRangeSession>, spans: Vec<(u64, u64)>) -> Self {
+        let abort = Arc::new(AtomicBool::new(false));
+        let missing = session.collect_missing_subranges(&spans);
+        if missing.is_empty() {
+            return Self {
+                abort,
+                handle: None,
+            };
+        }
+        let abort_bg = Arc::clone(&abort);
+        let handle = thread::spawn(move || {
+            let max_workers = session.prefetch_worker_limit();
+            let session_cancel = Arc::clone(&session);
+            let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> =
+                Arc::new(move || session_cancel.is_cancelled());
+            let session_fetch = Arc::clone(&session);
+            let fetch_fn = Arc::new(move |start: u64, end_incl: u64| {
+                let resp = session_fetch.fetch_range_raw(start, end_incl)?;
+                if resp.bytes.is_empty() {
+                    return Err("VFD_EMPTY_RANGE_RESPONSE".to_owned());
+                }
+                Ok(resp.bytes)
+            });
+            let _ = run_bounded_range_prefetch(
+                missing,
+                max_workers,
+                RANGE_PREFETCH_MEMORY_CEILING_BYTES,
+                abort_bg,
+                is_cancelled,
+                fetch_fn,
+                |offset, bytes| session.insert_cached_bytes(offset, bytes),
+            )?;
+            Ok(())
+        });
+        Self {
+            abort,
+            handle: Some(handle),
+        }
+    }
+
+    fn join(mut self) -> Result<(), String> {
+        if let Some(handle) = self.handle.take() {
+            handle
+                .join()
+                .map_err(|_| "NISAR_PREFETCH_THREAD_PANICKED".to_owned())?
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for BackgroundDatasetPrefetch {
+    fn drop(&mut self) {
+        self.abort.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Pure HDF5 metadata scan (must run on the single HDF5 thread) that collects and
+/// coalesces stored chunk byte spans intersecting `[row_start..row_end, col_start..col_end]`.
+fn collect_coalesced_2d_chunk_spans(
     ds: &hdf5::Dataset,
     row_start: usize,
     row_end: usize,
     col_start: usize,
     col_end: usize,
-) -> Result<(), String> {
+) -> Vec<(u64, u64)> {
     let chunk_dims = match ds.chunk() {
         Some(c) if c.len() == 2 => [c[0].max(1), c[1].max(1)],
         None => {
@@ -3836,14 +4196,14 @@ fn coalesce_and_prefetch_2d_chunks(
                         if span_e > span_s
                             && span_e.saturating_sub(span_s) <= MAX_COALESCE_SPAN_BYTES
                         {
-                            session.prefetch_range(span_s, span_e)?;
+                            return vec![(span_s, span_e)];
                         }
                     }
                 }
             }
-            return Ok(());
+            return Vec::new();
         }
-        _ => return Ok(()),
+        _ => return Vec::new(),
     };
     let mut raw_spans: Vec<(u64, u64)> = Vec::new();
     let _ = visit_stored_chunks(ds, |chunk| {
@@ -3860,7 +4220,7 @@ fn coalesce_and_prefetch_2d_chunks(
         Ok::<(), ()>(())
     });
     if raw_spans.is_empty() {
-        return Ok(());
+        return Vec::new();
     }
     raw_spans.sort_by_key(|(s, _)| *s);
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw_spans.len());
@@ -3875,10 +4235,22 @@ fn coalesce_and_prefetch_2d_chunks(
         }
         merged.push((s, e));
     }
-    for (span_s, span_e) in merged {
-        session.prefetch_range(span_s, span_e)?;
-    }
-    Ok(())
+    merged
+}
+
+/// Coalesce stored chunks intersecting `[row_start..row_end, col_start..col_end]` and
+/// prefetch contiguous HTTP Range spans up to `MAX_COALESCE_SPAN_BYTES`.
+#[allow(dead_code)]
+fn coalesce_and_prefetch_2d_chunks(
+    session: &Arc<HttpRangeSession>,
+    ds: &hdf5::Dataset,
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
+) -> Result<(), String> {
+    let merged = collect_coalesced_2d_chunk_spans(ds, row_start, row_end, col_start, col_end);
+    session.prefetch_spans_bounded(&merged)
 }
 
 // ============================================================================
@@ -6645,30 +7017,66 @@ fn run_subset_with_guard(
                     }
                 }
 
+                let mut pending_sliced_2d: Vec<(&str, String)> = Vec::new();
                 for rel in &c.sliced_2d {
+                    let abs_ds_path = format!("{container_abs}/{rel}");
+                    if written_paths.insert(abs_ds_path.clone()) {
+                        pending_sliced_2d.push((rel.as_str(), abs_ds_path));
+                    }
+                }
+                let mut next_ds_and_prefetch: Option<(hdf5::Dataset, BackgroundDatasetPrefetch)> =
+                    if let Some(&(first_rel, _)) = pending_sliced_2d.first() {
+                        if cancel.as_ref().is_some_and(|check| check()) {
+                            return Err("NISAR_SUBSET_CANCELLED".to_owned());
+                        }
+                        let first_ds = c.group.dataset(first_rel).map_err(|err| {
+                            format!("NISAR_SCIENCE_DATASET_OPEN ({first_rel}): {err}")
+                        })?;
+                        let first_spans = collect_coalesced_2d_chunk_spans(
+                            &first_ds,
+                            c.row_start,
+                            c.row_end,
+                            c.col_start,
+                            c.col_end,
+                        );
+                        Some((
+                            first_ds,
+                            BackgroundDatasetPrefetch::spawn(Arc::clone(&session), first_spans),
+                        ))
+                    } else {
+                        None
+                    };
+
+                for (idx, (rel, abs_ds_path)) in pending_sliced_2d.iter().enumerate() {
                     if cancel.as_ref().is_some_and(|check| check()) {
                         return Err("NISAR_SUBSET_CANCELLED".to_owned());
                     }
-                    let abs_ds_path = format!("{container_abs}/{rel}");
-                    if !written_paths.insert(abs_ds_path.clone()) {
-                        continue;
+                    let (src_ds, prefetch_handle) = next_ds_and_prefetch
+                        .take()
+                        .expect("lookahead dataset prefetch must be staged");
+                    prefetch_handle.join()?;
+
+                    if let Some(&(next_rel, _)) = pending_sliced_2d.get(idx + 1) {
+                        let next_ds = c.group.dataset(next_rel).map_err(|err| {
+                            format!("NISAR_SCIENCE_DATASET_OPEN ({next_rel}): {err}")
+                        })?;
+                        let next_spans = collect_coalesced_2d_chunk_spans(
+                            &next_ds,
+                            c.row_start,
+                            c.row_end,
+                            c.col_start,
+                            c.col_end,
+                        );
+                        next_ds_and_prefetch = Some((
+                            next_ds,
+                            BackgroundDatasetPrefetch::spawn(Arc::clone(&session), next_spans),
+                        ));
                     }
+
                     let (parent_rel, ds_name) = match rel.rsplit_once('/') {
                         Some((p, n)) => (p, n),
-                        None => ("", rel.as_str()),
+                        None => ("", *rel),
                     };
-                    let src_ds = c
-                        .group
-                        .dataset(rel)
-                        .map_err(|err| format!("NISAR_SCIENCE_DATASET_OPEN ({rel}): {err}"))?;
-                    coalesce_and_prefetch_2d_chunks(
-                        &session,
-                        &src_ds,
-                        c.row_start,
-                        c.row_end,
-                        c.col_start,
-                        c.col_end,
-                    )?;
                     let dst_parent = if parent_rel.is_empty() {
                         ensure_group_path(&dst_container_grp, ".")?
                     } else {
@@ -6681,7 +7089,7 @@ fn run_subset_with_guard(
                         Some(&[(c.row_start, c.row_end), (c.col_start, c.col_end)]),
                     )?;
                     copied_datasets.push(abs_ds_path.clone());
-                    copied_scale_paths.push(abs_ds_path);
+                    copied_scale_paths.push(abs_ds_path.clone());
 
                     for seg in c
                         .rel_path
@@ -6701,30 +7109,68 @@ fn run_subset_with_guard(
                     }
                 }
 
+                let mut pending_masks: Vec<(&str, String, usize, usize)> = Vec::new();
                 for (rel, mask_c0, mask_c1) in &c.anomalous_mask_datasets {
+                    let abs_ds_path = format!("{container_abs}/{rel}");
+                    if written_paths.insert(abs_ds_path.clone()) {
+                        pending_masks.push((rel.as_str(), abs_ds_path, *mask_c0, *mask_c1));
+                    }
+                }
+                let mut next_mask_and_prefetch: Option<(hdf5::Dataset, BackgroundDatasetPrefetch)> =
+                    if let Some(&(first_rel, _, first_c0, first_c1)) = pending_masks.first() {
+                        if cancel.as_ref().is_some_and(|check| check()) {
+                            return Err("NISAR_SUBSET_CANCELLED".to_owned());
+                        }
+                        let first_ds = c.group.dataset(first_rel).map_err(|err| {
+                            format!("NISAR_SCIENCE_DATASET_OPEN ({first_rel}): {err}")
+                        })?;
+                        let first_spans = collect_coalesced_2d_chunk_spans(
+                            &first_ds,
+                            c.row_start,
+                            c.row_end,
+                            first_c0,
+                            first_c1,
+                        );
+                        Some((
+                            first_ds,
+                            BackgroundDatasetPrefetch::spawn(Arc::clone(&session), first_spans),
+                        ))
+                    } else {
+                        None
+                    };
+
+                for (idx, (rel, abs_ds_path, mask_c0, mask_c1)) in
+                    pending_masks.iter().enumerate()
+                {
                     if cancel.as_ref().is_some_and(|check| check()) {
                         return Err("NISAR_SUBSET_CANCELLED".to_owned());
                     }
-                    let abs_ds_path = format!("{container_abs}/{rel}");
-                    if !written_paths.insert(abs_ds_path.clone()) {
-                        continue;
+                    let (src_ds, prefetch_handle) = next_mask_and_prefetch
+                        .take()
+                        .expect("lookahead mask prefetch must be staged");
+                    prefetch_handle.join()?;
+
+                    if let Some(&(next_rel, _, next_c0, next_c1)) = pending_masks.get(idx + 1) {
+                        let next_ds = c.group.dataset(next_rel).map_err(|err| {
+                            format!("NISAR_SCIENCE_DATASET_OPEN ({next_rel}): {err}")
+                        })?;
+                        let next_spans = collect_coalesced_2d_chunk_spans(
+                            &next_ds,
+                            c.row_start,
+                            c.row_end,
+                            next_c0,
+                            next_c1,
+                        );
+                        next_mask_and_prefetch = Some((
+                            next_ds,
+                            BackgroundDatasetPrefetch::spawn(Arc::clone(&session), next_spans),
+                        ));
                     }
+
                     let (parent_rel, ds_name) = match rel.rsplit_once('/') {
                         Some((p, n)) => (p, n),
-                        None => ("", rel.as_str()),
+                        None => ("", *rel),
                     };
-                    let src_ds = c
-                        .group
-                        .dataset(rel)
-                        .map_err(|err| format!("NISAR_SCIENCE_DATASET_OPEN ({rel}): {err}"))?;
-                    coalesce_and_prefetch_2d_chunks(
-                        &session,
-                        &src_ds,
-                        c.row_start,
-                        c.row_end,
-                        *mask_c0,
-                        *mask_c1,
-                    )?;
                     let dst_parent = if parent_rel.is_empty() {
                         ensure_group_path(&dst_container_grp, ".")?
                     } else {
@@ -6737,7 +7183,7 @@ fn run_subset_with_guard(
                         Some(&[(c.row_start, c.row_end), (*mask_c0, *mask_c1)]),
                     )?;
                     copied_datasets.push(abs_ds_path.clone());
-                    copied_scale_paths.push(abs_ds_path);
+                    copied_scale_paths.push(abs_ds_path.clone());
                 }
             }
 
@@ -14943,5 +15389,90 @@ mod tests {
             .contains("NISAR_SCIENCE_ROOT_BAND_INVALID"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_range_prefetch_respects_memory_ceiling_and_writes_all_spans() {
+        let span_size = 4096u64;
+        let spans: Vec<(u64, u64)> = (0..12)
+            .map(|i| (i * span_size, (i + 1) * span_size))
+            .collect();
+        let memory_ceiling = (span_size as usize) * 2;
+        let active_fetches = Arc::new(AtomicUsize::new(0));
+        let peak_concurrent = Arc::new(AtomicUsize::new(0));
+        let active_clone = Arc::clone(&active_fetches);
+        let peak_clone = Arc::clone(&peak_concurrent);
+
+        let fetch_fn = Arc::new(move |start: u64, end_incl: u64| {
+            let now = active_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_clone.fetch_max(now, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(5));
+            let len = (end_incl - start + 1) as usize;
+            let fill = ((start / span_size) as u8).wrapping_add(1);
+            let data = vec![fill; len];
+            active_clone.fetch_sub(1, Ordering::SeqCst);
+            Ok(data)
+        });
+
+        let mut written: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let peak_bytes = run_bounded_range_prefetch(
+            spans.clone(),
+            4,
+            memory_ceiling,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|| false),
+            fetch_fn,
+            |offset, bytes| {
+                written.insert(offset, bytes.to_vec());
+                Ok(())
+            },
+        )
+        .expect("bounded range prefetch should succeed");
+
+        assert_eq!(written.len(), spans.len());
+        for (i, (start, end)) in spans.iter().enumerate() {
+            let payload = written.get(start).expect("span should be written");
+            assert_eq!(payload.len(), (*end - *start) as usize);
+            assert!(payload.iter().all(|&b| b == (i as u8).wrapping_add(1)));
+        }
+        assert!(
+            peak_bytes <= memory_ceiling,
+            "peak in-flight bytes {peak_bytes} exceeded ceiling {memory_ceiling}"
+        );
+        assert!(
+            peak_concurrent.load(Ordering::SeqCst) <= 2,
+            "concurrency must be bounded by memory ceiling"
+        );
+    }
+
+    #[test]
+    fn bounded_range_prefetch_aborts_cleanly_on_cancellation() {
+        let spans: Vec<(u64, u64)> = (0..16).map(|i| (i * 1024, (i + 1) * 1024)).collect();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_check = Arc::clone(&cancelled);
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let fetched_clone = Arc::clone(&fetched);
+
+        let fetch_fn = Arc::new(move |start: u64, end_incl: u64| {
+            if fetched_clone.fetch_add(1, Ordering::SeqCst) >= 1 {
+                cancelled_check.store(true, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(5));
+            Ok(vec![0x5Au8; (end_incl - start + 1) as usize])
+        });
+
+        let cancelled_pred = Arc::clone(&cancelled);
+        let err = run_bounded_range_prefetch(
+            spans,
+            2,
+            2048,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move || cancelled_pred.load(Ordering::SeqCst)),
+            fetch_fn,
+            |_offset, _bytes| Ok(()),
+        )
+        .expect_err("cancellation must abort prefetch");
+        assert_eq!(err, "NISAR_SUBSET_CANCELLED");
+        assert!(fetched.load(Ordering::SeqCst) < 16);
     }
 }

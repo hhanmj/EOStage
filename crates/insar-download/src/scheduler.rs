@@ -35,6 +35,7 @@ use crate::TaskTransferSample;
 use insar_core::TaskPauseReason;
 
 const PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
+const PROGRESS_BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(200);
 const TRANSFER_CHECKPOINT_RETRY_INITIAL: Duration = Duration::from_millis(25);
 const TRANSFER_CHECKPOINT_RETRY_MAX: Duration = Duration::from_millis(500);
 
@@ -252,6 +253,99 @@ impl ProgressForwardingGate {
             self.last_rate_positive = progress.bytes_per_second > 0.0;
         }
         forward
+    }
+}
+
+/// Coordinator-side 200ms write-coalescing buffer for high-concurrency
+/// download progress updates. Steady-state active progress samples from
+/// concurrent workers are deduplicated per `(task_id, item_id)` and committed
+/// in a single `BEGIN IMMEDIATE ... COMMIT` SQLite transaction at most once
+/// per `PROGRESS_BATCH_COALESCE_WINDOW`, while state transitions, terminal
+/// byte counts, total-size updates, stopped transfers, disk-low pauses, and
+/// shutdown flush immediately.
+#[derive(Default)]
+struct CoalescedProgressBuffer {
+    pending: HashMap<(String, String), DownloadItemProgress>,
+    first_buffered_at: Option<Instant>,
+    last_observed: HashMap<(String, String), (insar_core::DownloadItemStatus, Option<u64>, bool)>,
+}
+
+impl CoalescedProgressBuffer {
+    /// Buffers `progress` (replacing any older buffered sample for the same
+    /// `(task_id, item_id)`) and returns `true` if the buffer should flush
+    /// immediately rather than waiting for the 200ms coalesce window.
+    fn push(&mut self, progress: DownloadItemProgress, now: Instant) -> bool {
+        let key = (progress.task_id.clone(), progress.item_id.clone());
+        let prev = self.last_observed.get(&key);
+        let status_changed = prev.is_none_or(|(status, _, _)| status != &progress.status);
+        let total_appeared_or_changed = progress.total_bytes.is_some()
+            && prev.is_none_or(|(_, total, _)| total != &progress.total_bytes);
+        let non_active = progress.status != insar_core::DownloadItemStatus::Active;
+        let terminal_bytes = progress
+            .total_bytes
+            .is_some_and(|total| progress.bytes_completed >= total);
+        let transfer_stopped =
+            prev.is_some_and(|(_, _, rate_pos)| *rate_pos) && progress.bytes_per_second <= 0.0;
+
+        self.last_observed.insert(
+            key.clone(),
+            (
+                progress.status.clone(),
+                progress.total_bytes,
+                progress.bytes_per_second > 0.0,
+            ),
+        );
+        self.pending.insert(key, progress);
+        self.first_buffered_at.get_or_insert(now);
+
+        non_active
+            || status_changed
+            || total_appeared_or_changed
+            || terminal_bytes
+            || transfer_stopped
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.first_buffered_at.is_some_and(|first| {
+            now.saturating_duration_since(first) >= PROGRESS_BATCH_COALESCE_WINDOW
+        })
+    }
+
+    fn next_flush_delay(&self, now: Instant) -> Option<Duration> {
+        self.first_buffered_at.map(|first| {
+            PROGRESS_BATCH_COALESCE_WINDOW.saturating_sub(now.saturating_duration_since(first))
+        })
+    }
+
+    /// Drops any stale buffered progress for a finished item so it can never
+    /// overwrite the terminal `download_results` row.
+    fn remove_item(&mut self, task_id: &str, item_id: &str) {
+        let key = (task_id.to_owned(), item_id.to_owned());
+        self.pending.remove(&key);
+        self.last_observed.remove(&key);
+        if self.pending.is_empty() {
+            self.first_buffered_at = None;
+        }
+    }
+
+    fn drain_batch(&mut self) -> Vec<DownloadItemProgress> {
+        self.first_buffered_at = None;
+        let mut batch: Vec<DownloadItemProgress> = self.pending.drain().map(|(_, p)| p).collect();
+        batch.sort_by(|a, b| a.task_id.cmp(&b.task_id).then_with(|| a.item_id.cmp(&b.item_id)));
+        batch
+    }
+
+    fn flush(&mut self, store: &mut TaskStore) -> usize {
+        if self.pending.is_empty() {
+            self.first_buffered_at = None;
+            return 0;
+        }
+        let batch = self.drain_batch();
+        persist_progress_batch(store, &batch)
     }
 }
 
@@ -2540,30 +2634,40 @@ fn coordinate(
     // One startup pass discovers persisted network pauses; once neither active
     // nor network-paused work exists, fingerprint polling stops completely.
     let mut network_watch_active = true;
+    let mut progress_batch = CoalescedProgressBuffer::default();
     loop {
         // §3.4: the nearest future orbit recheck folds into the existing
         // receive-timeout computation so a due check wakes the coordinator
         // without touching the poll interval constant.
+        let loop_now = Instant::now();
         let orbit_wake = orbit_wake_duration(&orbit_gate, orbit_clock.now_utc_seconds());
         let timeout = orbit_wake
             .map_or_else(
-                || checkpoints.receive_timeout(Instant::now(), poll_interval),
+                || checkpoints.receive_timeout(loop_now, poll_interval),
                 |wake| {
                     checkpoints
-                        .receive_timeout(Instant::now(), poll_interval)
+                        .receive_timeout(loop_now, poll_interval)
                         .min(wake)
                 },
             )
             .max(Duration::from_millis(1));
+        let timeout = progress_batch
+            .next_flush_delay(loop_now)
+            .map_or(timeout, |delay| timeout.min(delay));
         let receive_timeout = pending_cancelled
             .values()
-            .map(|pending| pending.retry_at.saturating_duration_since(Instant::now()))
+            .map(|pending| pending.retry_at.saturating_duration_since(loop_now))
             .fold(timeout, Duration::min);
         let message = receiver.recv_timeout(receive_timeout);
 
         disk.begin_iteration();
         let mut run_schedule = match message {
             Ok(Message::Shutdown) => {
+                if !progress_batch.is_empty() {
+                    if let Ok(mut store) = store.lock() {
+                        progress_batch.flush(&mut store);
+                    }
+                }
                 control.stopping.store(true, Ordering::SeqCst);
                 scans.shutdown();
                 for (tid, _) in running.keys() {
@@ -2611,15 +2715,21 @@ fn coordinate(
                     live_item_rates.remove(&(progress.task_id.clone(), progress.item_id.clone()));
                 }
                 let low = disk_reason_while_writing(&mut disk, &running, &progress);
-                if let Ok(mut store) = store.lock() {
-                    persist_progress(&mut store, &progress);
-                    if let Some(reason) = low {
-                        if pause_unless_paused(&mut store, &progress.task_id, &reason) {
-                            let _ = reconcile_live_controls(&store, &mut running);
+                let now = Instant::now();
+                let task_id = progress.task_id.clone();
+                let flush_now =
+                    progress_batch.push(progress, now) || low.is_some() || progress_batch.is_due(now);
+                if flush_now {
+                    if let Ok(mut store) = store.lock() {
+                        progress_batch.flush(&mut store);
+                        if let Some(reason) = low {
+                            if pause_unless_paused(&mut store, &task_id, &reason) {
+                                let _ = reconcile_live_controls(&store, &mut running);
+                            }
                         }
                     }
                 }
-                checkpoints.request(&progress.task_id, false, Instant::now());
+                checkpoints.request(&task_id, false, now);
                 false
             }
             Ok(Message::LocalScanReport(report)) => {
@@ -2854,6 +2964,7 @@ fn coordinate(
                 false
             }
             Ok(Message::Finished(result)) => {
+                progress_batch.remove_item(&result.task_id, &result.item_id);
                 last_remaining.remove(&(result.task_id.clone(), result.item_id.clone()));
                 live_item_rates.remove(&(result.task_id.clone(), result.item_id.clone()));
                 let finished_worker = running
@@ -3195,6 +3306,9 @@ fn coordinate(
             run_schedule = true;
         }
         if let Ok(mut store) = store.lock() {
+            if !progress_batch.is_empty() && (run_schedule || progress_batch.is_due(Instant::now())) {
+                progress_batch.flush(&mut store);
+            }
             if disk_refreshed && !running.is_empty() {
                 let eval_now = Instant::now();
                 let mut low_tasks: Vec<(String, TaskPauseReason)> = Vec::new();
@@ -5072,8 +5186,15 @@ fn spawn_if_missing(
     );
 }
 
+#[allow(dead_code)]
 fn persist_progress(store: &mut TaskStore, progress: &DownloadItemProgress) {
     let _ = store.save_scheduler_download_progress(progress);
+}
+
+fn persist_progress_batch(store: &mut TaskStore, batch: &[DownloadItemProgress]) -> usize {
+    store
+        .save_scheduler_download_progress_batch(batch)
+        .unwrap_or(0)
 }
 
 fn persist_result(store: &mut TaskStore, result: &DownloadItemResult) {
@@ -6584,5 +6705,206 @@ mod tests {
 
         drop(scheduler);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn coalesced_progress_buffer_deduplicates_within_200ms_and_flushes_immediately_on_transitions()
+    {
+        let mut buffer = CoalescedProgressBuffer::default();
+        let t0 = Instant::now();
+
+        let make = |task: &str,
+                    item: &str,
+                    status: DownloadItemStatus,
+                    bytes: u64,
+                    total: Option<u64>,
+                    bps: f64| DownloadItemProgress {
+            task_id: task.to_owned(),
+            item_id: item.to_owned(),
+            status,
+            bytes_completed: bytes,
+            total_bytes: total,
+            bytes_per_second: bps,
+            attempt: 1,
+            updated_at: "2026-12-23T00:00:00Z".to_owned(),
+        };
+
+        // First observation for an item flushes immediately (status/total appeared).
+        assert!(buffer.push(
+            make("t1", "i1", DownloadItemStatus::Active, 10, Some(100), 100.0),
+            t0
+        ));
+        let drained = buffer.drain_batch();
+        assert_eq!(drained.len(), 1);
+        assert!(buffer.is_empty());
+
+        // Steady-state Active updates within 200ms coalesce without immediate flush.
+        assert!(!buffer.push(
+            make("t1", "i1", DownloadItemStatus::Active, 20, Some(100), 100.0),
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(!buffer.push(
+            make("t1", "i1", DownloadItemStatus::Active, 35, Some(100), 120.0),
+            t0 + Duration::from_millis(120)
+        ));
+        assert!(!buffer.is_due(t0 + Duration::from_millis(249)));
+        assert!(buffer.is_due(t0 + Duration::from_millis(250)));
+        assert_eq!(
+            buffer.next_flush_delay(t0 + Duration::from_millis(150)),
+            Some(Duration::from_millis(100))
+        );
+
+        let drained = buffer.drain_batch();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].bytes_completed, 35);
+
+        // Terminal bytes (bytes_completed >= total_bytes) flush immediately.
+        assert!(buffer.push(
+            make("t1", "i1", DownloadItemStatus::Active, 100, Some(100), 100.0),
+            t0 + Duration::from_millis(300)
+        ));
+        let _ = buffer.drain_batch();
+
+        // Transfer stopped (positive -> 0.0) flushes immediately.
+        assert!(buffer.push(
+            make("t1", "i1", DownloadItemStatus::Active, 100, Some(100), 0.0),
+            t0 + Duration::from_millis(310)
+        ));
+        let _ = buffer.drain_batch();
+
+        // Non-Active status flushes immediately.
+        assert!(buffer.push(
+            make("t1", "i1", DownloadItemStatus::Paused, 50, Some(100), 0.0),
+            t0 + Duration::from_millis(320)
+        ));
+        let _ = buffer.drain_batch();
+
+        // remove_item discards stale buffered progress so it cannot race Finished.
+        assert!(buffer.push(
+            make("t1", "i2", DownloadItemStatus::Active, 10, Some(100), 50.0),
+            t0 + Duration::from_millis(330)
+        ));
+        let _ = buffer.drain_batch();
+        assert!(!buffer.push(
+            make("t1", "i2", DownloadItemStatus::Active, 40, Some(100), 50.0),
+            t0 + Duration::from_millis(340)
+        ));
+        buffer.remove_item("t1", "i2");
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.next_flush_delay(t0 + Duration::from_millis(350)), None);
+    }
+
+    #[test]
+    fn save_scheduler_download_progress_batch_commits_multiple_items_and_skips_stale_tasks() {
+        use insar_core::{
+            DownloadLayout, FrozenSearchBatch, SnapshotItem, StoreCreateTaskRequest,
+            StoreSearchBatchRequest,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "insar-progress-batch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+        let mut store = TaskStore::open(&db_path).unwrap();
+        let make_cand = |item_id: &str| SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: item_id.to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        let items: Vec<String> = (1..=8).map(|idx| format!("item-{idx}")).collect();
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-coalesce".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-23T00:00:00Z".to_owned(),
+                    aoi_name: "fixture".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: items.iter().map(|id| make_cand(id)).collect(),
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "batch-coalesce".to_owned(),
+                    checked_item_ids: vec![],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .unwrap();
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: "task-coalesce".to_owned(),
+                batch_id: "batch-coalesce".to_owned(),
+                selected_item_ids: items.clone(),
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 25,
+                output_root: dir.join("out"),
+                layout: DownloadLayout::Direct,
+                concurrency: 8,
+                created_at: "2026-12-23T00:00:00Z".to_owned(),
+            })
+            .unwrap();
+
+        let mut buffer = CoalescedProgressBuffer::default();
+        let now = Instant::now();
+        for (idx, item_id) in items.iter().enumerate() {
+            let _ = buffer.push(
+                DownloadItemProgress {
+                    task_id: "task-coalesce".to_owned(),
+                    item_id: item_id.clone(),
+                    status: DownloadItemStatus::Active,
+                    bytes_completed: (idx as u64 + 1) * 1024,
+                    total_bytes: Some(16_384),
+                    bytes_per_second: 512_000.0,
+                    attempt: 1,
+                    updated_at: "2026-12-23T00:00:01Z".to_owned(),
+                },
+                now,
+            );
+        }
+        // Include a stale/missing task entry to confirm it never aborts healthy siblings.
+        let _ = buffer.push(
+            DownloadItemProgress {
+                task_id: "missing-task".to_owned(),
+                item_id: "item-1".to_owned(),
+                status: DownloadItemStatus::Active,
+                bytes_completed: 512,
+                total_bytes: Some(1024),
+                bytes_per_second: 100.0,
+                attempt: 1,
+                updated_at: "2026-12-23T00:00:01Z".to_owned(),
+            },
+            now,
+        );
+
+        let persisted = buffer.flush(&mut store);
+        assert_eq!(persisted, 8);
+        assert!(buffer.is_empty());
+
+        let snapshot = store.load_download_snapshot("task-coalesce").unwrap();
+        assert_eq!(snapshot.progress.len(), 8);
+        assert_eq!(snapshot.revision, 8);
+        assert_eq!(snapshot.progress[0].item_id, "item-1");
+        assert_eq!(snapshot.progress[0].bytes_completed, 1024);
+        assert_eq!(snapshot.progress[7].item_id, "item-8");
+        assert_eq!(snapshot.progress[7].bytes_completed, 8192);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

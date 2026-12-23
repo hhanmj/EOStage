@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use insar_core::{
     DownloadEngineSnapshot, DownloadItemProgress, DownloadItemResult, DownloadItemStatus,
     DownloadOutcome,
@@ -82,6 +84,59 @@ impl TaskStore {
             persist_download_progress(&transaction, progress, expected_revision, false)?;
         transaction.commit()?;
         Ok(next_revision)
+    }
+
+    /// Scheduler-only coalesced progress batch commit.
+    ///
+    /// Persists multiple `DownloadItemProgress` samples inside a single
+    /// `BEGIN IMMEDIATE ... COMMIT` transaction while caching per-task
+    /// selected-item validation and download revision lookups across items of
+    /// the same task. Individual items whose task is no longer present or
+    /// valid are skipped so one stale task never blocks healthy siblings.
+    pub fn save_scheduler_download_progress_batch(
+        &mut self,
+        batch: &[DownloadItemProgress],
+    ) -> Result<usize, StoreError> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut selected_items_by_task: HashMap<&str, Option<HashSet<String>>> = HashMap::new();
+        let mut revision_by_task: HashMap<&str, u64> = HashMap::new();
+        let mut persisted = 0usize;
+
+        for progress in batch {
+            if progress.validate().is_err() || progress.updated_at.trim().is_empty() {
+                continue;
+            }
+            let task_id = progress.task_id.as_str();
+            let selected_items = match selected_items_by_task.entry(task_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let loaded = load_scheduler_selected_items(&transaction, task_id)?;
+                    entry.insert(loaded)
+                }
+            };
+            let Some(selected) = selected_items.as_ref() else {
+                continue;
+            };
+            if !selected.contains(&progress.item_id) {
+                continue;
+            }
+            let expected_revision = match revision_by_task.get(task_id).copied() {
+                Some(rev) => rev,
+                None => current_download_revision(&transaction, task_id)?,
+            };
+            let next_revision =
+                persist_download_progress(&transaction, progress, expected_revision, false)?;
+            revision_by_task.insert(task_id, next_revision);
+            persisted += 1;
+        }
+
+        transaction.commit()?;
+        Ok(persisted)
     }
 
     pub fn save_download_result(
@@ -370,6 +425,32 @@ fn validate_scheduler_item(
             "download item must be selected in the frozen task",
         ))
     }
+}
+
+fn load_scheduler_selected_items(
+    connection: &Connection,
+    task_id: &str,
+) -> Result<Option<HashSet<String>>, StoreError> {
+    let Some(runtime_json) = connection
+        .query_row(
+            "SELECT r.state_json
+             FROM task_runtime r
+             JOIN task_snapshots s ON s.task_id = r.task_id
+             WHERE r.task_id = ?1",
+            [task_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Ok(runtime) = serde_json::from_str::<insar_core::TaskRuntimeSnapshot>(&runtime_json) else {
+        return Ok(None);
+    };
+    if runtime.task_id != task_id || runtime.validate().is_err() {
+        return Ok(None);
+    }
+    Ok(Some(runtime.selected_item_ids.into_iter().collect()))
 }
 
 fn advance_revision(
