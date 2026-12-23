@@ -283,6 +283,47 @@ export function buildMintpyTimeSeriesGeometry(
   };
 }
 
+/**
+ * Choose X-axis date-label indexes for the MintPy time-series SVG without
+ * letting interior ticks collide with the final date label (or each other).
+ * The last date is always kept and any candidate closer than `minGapPx` to
+ * the last date (or to the previous kept label) is suppressed.
+ */
+export function selectTimeSeriesXAxisLabelIndexes(
+  points: readonly { x: number }[],
+  options?: { minGapPx?: number; maxLabels?: number }
+): number[] {
+  const n = points.length;
+  if (n <= 0) return [];
+  const minGap = options?.minGapPx ?? 60;
+  const maxLabels = options?.maxLabels ?? 6;
+  const last = n - 1;
+  const candidates = new Set<number>();
+  if (n <= 8) {
+    for (let i = 0; i < n; i += 1) candidates.add(i);
+  } else {
+    candidates.add(0);
+    const step = Math.max(1, Math.ceil(n / Math.max(1, maxLabels - 1)));
+    for (let i = step; i < last; i += step) candidates.add(i);
+  }
+  const sorted = [...candidates].sort((a, b) => a - b);
+  const selected: number[] = [];
+  const lastX = points[last].x;
+  for (const idx of sorted) {
+    if (idx === last) continue;
+    if (n > 1 && Math.abs(points[idx].x - lastX) < minGap) continue;
+    const prev = selected[selected.length - 1];
+    if (prev !== undefined && Math.abs(points[idx].x - points[prev].x) < minGap) continue;
+    selected.push(idx);
+  }
+  if (n === 1) {
+    if (selected.length === 0) selected.push(0);
+  } else {
+    selected.push(last);
+  }
+  return selected;
+}
+
 export function formatPixelSeriesTsv(params: {
   row: number;
   col: number;

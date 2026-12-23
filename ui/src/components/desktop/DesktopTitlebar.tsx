@@ -706,6 +706,7 @@ export function DesktopTitlebar({
           {contextSubtitle && (
             <span
               data-tauri-drag-region
+              data-testid="titlebar-context-subtitle"
               className="max-w-[120px] lg:max-w-[280px] truncate text-[12px] font-medium text-[#52525b] dark:text-[#a1a1aa]"
               title={contextSubtitle}
             >

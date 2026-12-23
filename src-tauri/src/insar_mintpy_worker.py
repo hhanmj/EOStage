@@ -36,6 +36,32 @@ def emit_json(payload: dict[str, Any]) -> None:
     print("EOSTAGE_JSON:" + json.dumps(payload, ensure_ascii=False), flush=True)
 
 
+def remove_appledouble_sidecars(root: Path) -> int:
+    """Remove macOS AppleDouble `._*` sidecars (ExFAT/FAT-safe cleanup).
+
+    On ExFAT volumes macOS creates `._<name>` resource-fork sidecars next to
+    real files; they can match MintPy/GeoTIFF wildcard globs such as
+    `*_unw_phase.tif` and break `load_data` with "not recognized as being in a
+    supported file format". Only files named `._*` are removed (never regular
+    dotfiles like `.eostage` or `.alignment_signature.json`).
+    """
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        for fname in filenames:
+            if not fname.startswith("._"):
+                continue
+            path = Path(dirpath) / fname
+            try:
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def parse_pair_dates_from_name(name: str) -> tuple[str, str] | None:
     dates = re.findall(r"(?<!\d)(20\d{6}|19\d{6})(?!\d)", name)
     if len(dates) >= 2:
@@ -47,6 +73,8 @@ def find_layer_file(pair_dir: Path, suffixes: tuple[str, ...]) -> Path | None:
     for suffix in suffixes:
         matches = sorted(pair_dir.glob(f"*{suffix}"))
         for m in matches:
+            if m.name.startswith("."):
+                continue
             if m.is_file():
                 return m
     return None
@@ -324,6 +352,8 @@ def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
         import shutil
         src_pair_dir = Path(pair["dir"])
         for meta_txt in sorted(src_pair_dir.glob("*.txt")):
+            if meta_txt.name.startswith("."):
+                continue
             if meta_txt.is_file():
                 shutil.copy2(meta_txt, p_out_dir / meta_txt.name)
 
@@ -501,6 +531,15 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
     mintpy_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(mintpy_dir)
 
+    # Defensive ExFAT cleanup: drop AppleDouble `._*` sidecars from the
+    # workspace (interferograms/, aligned/, mintpy/) before any MintPy glob.
+    # Only walk the parent when this really is a `<workspace>/mintpy` layout.
+    if mintpy_dir.name == "mintpy":
+        workspace_root = mintpy_dir.parent
+        if workspace_root != mintpy_dir:
+            remove_appledouble_sidecars(workspace_root)
+    remove_appledouble_sidecars(mintpy_dir)
+
     from mintpy.cli import smallbaselineApp
 
     # Run requested MintPy step inside host-managed directory
@@ -535,7 +574,14 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
 
         corrected_path = None
         if tropo_method != "no":
-            smallbaselineApp.main([str(cfg_path), "--dostep", "correct_troposphere"])
+            try:
+                smallbaselineApp.main([str(cfg_path), "--dostep", "correct_troposphere"])
+            except Exception as exc:
+                raise WorkerError(
+                    "MINTPY_TROPO_STAGE_FAILED",
+                    f"MintPy correct_troposphere ({tropo_method}) 执行失败: {exc}",
+                    {"troposphere": tropo_method},
+                ) from exc
             corrected_name = TROPO_TIMESERIES_FILES.get(tropo_method)
             corrected_path = mintpy_dir / corrected_name if corrected_name else None
             if corrected_path is None or not corrected_path.is_file():

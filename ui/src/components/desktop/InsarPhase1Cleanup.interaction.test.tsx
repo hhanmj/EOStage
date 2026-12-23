@@ -161,7 +161,7 @@ function installInsarAdapters(
         { step: "load_data", status: "completed", fingerprint: "f1", duration_ms: 110, skipped_cached: false, finished_at: "2026-12-23T00:00:01Z" },
         { step: "modify_network", status: "completed", fingerprint: "f2", duration_ms: 20, skipped_cached: false, finished_at: "2026-12-23T00:00:02Z" },
         { step: "reference_point", status: "completed", fingerprint: "f3", duration_ms: 30, skipped_cached: false, finished_at: "2026-12-23T00:00:03Z" },
-        { step: "correct_unwrap_error", status: "completed", fingerprint: "f4", duration_ms: 40, skipped_cached: false, finished_at: "2026-12-23T00:00:04Z" },
+        { step: "correct_unwrap_error", status: "skipped_disabled", fingerprint: "f4", duration_ms: 0, skipped_cached: false, finished_at: "2026-12-23T00:00:04Z" },
         { step: "invert_network", status: "completed", fingerprint: "f5", duration_ms: 210, skipped_cached: false, finished_at: "2026-12-23T00:00:05Z" },
       ],
       cfg_path: `${request.workspace_dir}/mintpy/smallbaselineApp.cfg`,
@@ -183,7 +183,10 @@ function installInsarAdapters(
       shape: [40, 50],
       crs_epsg: 32650,
       bounds_latlon: [31.7, 117.1, 31.95, 117.4],
-      dates: ["20261019", "20261031", "20261112"],
+      dates: [
+        "20241030", "20241111", "20241123", "20241205", "20241217",
+        "20250122", "20250203", "20250227", "20250311", "20250323", "20250404",
+      ],
       stats: { min_mm_yr: -8.1, max_mm_yr: 5.2, mean_mm_yr: -0.6, p98_abs_mm_yr: 7.4 },
       mode_quality: modeQuality ?? null,
     }),
@@ -198,10 +201,13 @@ function installInsarAdapters(
       velocity_mm_yr: -4.2,
       temporal_coherence: 0.93,
       fit_rms_mm: 1.1,
-      dates: ["20261019", "20261031", "20261112"],
-      raw_mm: [0, -1.8, -3.6],
-      corrected_mm: [0, -1.5, -3.2],
-      fitted_mm: [0, -1.6, -3.1],
+      dates: [
+        "20241030", "20241111", "20241123", "20241205", "20241217",
+        "20250122", "20250203", "20250227", "20250311", "20250323", "20250404",
+      ],
+      raw_mm: [0, -0.1, -6.8, -75.1, -20.5, -72.3, -117.0, -132.2, -46.1, -103.5, -135.5],
+      corrected_mm: [0, 0.1, -2.7, -4.6, -2.6, -7.0, -8.6, -11.3, 1.0, -5.3, -7.9],
+      fitted_mm: [0, -0.8, -1.7, -2.5, -3.4, -4.2, -5.1, -5.9, -6.8, -7.6, -8.5],
     }),
   };
   setInsarMintpyTestAdapterForTests({ ...baseMintpy, ...(overrides?.mintpy ?? {}) });
@@ -352,6 +358,10 @@ test("Phase 1 (a): entering #/insar auto-collapses DesktopActivityRail and keeps
       assert.equal(rail.dataset.sidebarState, "collapsed");
       assert.equal(rail.style.width, "52px");
     });
+    await waitFor(() => {
+      const subtitle = view.getByTestId("titlebar-context-subtitle");
+      assert.equal(subtitle.textContent, "InSAR 处理");
+    });
 
     // Manual toggle still expands the rail inside #/insar without persisting an auto-collapse override.
     await waitFor(() => {
@@ -441,6 +451,11 @@ test("Phase 1 (b): Step 04 shows the honest 7-stage timeline with troposphere mo
       assert.ok(summary.querySelector('[data-testid="insar-mode-quality-card"]') !== null);
       const cta = view.getByTestId("insar-step04-next-btn");
       assert.ok(cta.textContent?.includes("查看形变分析（步骤 05）"));
+      const unwrapStage = view.getByTestId("insar-pipeline-step-correct_unwrap_error");
+      assert.equal(unwrapStage.getAttribute("data-step-state"), "skipped");
+      assert.ok(unwrapStage.textContent?.includes("已跳过"));
+      assert.equal(unwrapStage.textContent?.includes("待执行"), false);
+      assert.ok(unwrapStage.querySelector("svg")?.getAttribute("class")?.includes("lucide-minus"));
     });
 
     // The CTA advances to Step 05.
@@ -484,6 +499,21 @@ test("Phase 1 (c): Step 05 / InsarMapOverlay render localized scientific labels 
     assert.equal(panel.textContent?.includes("LOS Velocity"), false);
     assert.equal(panel.textContent?.includes("Temp. Coh"), false);
     assert.equal(panel.textContent?.includes("Fit RMS"), false);
+
+    // X-axis date labels must not collide (11 dates, final 20250404 kept, penultimate 25-03-23 suppressed).
+    const xLabels = Array.from(
+      view.getByTestId("insar-pixel-timeseries-svg").querySelectorAll("text"),
+    )
+      .filter((el) => el.getAttribute("y") === "210")
+      .map((el) => ({ x: Number(el.getAttribute("x")), text: el.textContent ?? "" }));
+    assert.ok(xLabels.some((label) => label.text.includes("25-04-04")));
+    assert.equal(xLabels.some((label) => label.text.includes("25-03-23")), false);
+    for (let i = 1; i < xLabels.length; i += 1) {
+      assert.ok(
+        Math.abs(xLabels[i].x - xLabels[i - 1].x) >= 60,
+        `x-axis labels ${xLabels[i - 1].text} and ${xLabels[i].text} collide`,
+      );
+    }
 
     // Locked troposphere selector shows the localized note + quick jump back to Step 04.
     assert.equal((view.getByTestId("insar-tropo-select") as HTMLButtonElement).disabled, true);
@@ -698,8 +728,8 @@ test("Phase 1 (e): InsarProcessingPage keeps InsarInversionTab mounted across 04
       for (const key of STAGE_KEYS) {
         assert.equal(
           view.getByTestId(`insar-pipeline-step-${key}`).getAttribute("data-step-state"),
-          "completed",
-          `stage ${key} should stay completed across step switching`,
+          key === "correct_unwrap_error" ? "skipped" : "completed",
+          `stage ${key} should stay ${key === "correct_unwrap_error" ? "skipped" : "completed"} across step switching`,
         );
       }
       assert.ok(
@@ -732,7 +762,7 @@ test("Phase 1 (f1): tropoMethod=no renders the troposphere stage as 已跳过", 
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);
       const troposphere = view.getByTestId("insar-pipeline-step-troposphere_corrections");
-      assert.equal(troposphere.getAttribute("data-step-state"), "completed");
+      assert.equal(troposphere.getAttribute("data-step-state"), "skipped");
       assert.ok(troposphere.textContent?.includes("已跳过"));
     });
   } finally {
@@ -1185,6 +1215,60 @@ test("Phase 1 (j): hidden Step 01/02 mount keeps the real Step 03 stack count in
       const step03 = view.getByTestId("insar-module-03-btn");
       assert.ok(step03.textContent?.includes("(2)"));
       assert.equal(step03.textContent?.includes("(0)"), false);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+
+test("Phase 1 (f6): correct_troposphere failure attributes failed to Stage 7 while Stage 6 stays completed", async () => {
+  const failStages = [
+    { step: "load_data", status: "completed", fingerprint: "f1", duration_ms: 110, skipped_cached: false, finished_at: "2026-12-23T00:00:01Z" },
+    { step: "modify_network", status: "completed", fingerprint: "f2", duration_ms: 20, skipped_cached: false, finished_at: "2026-12-23T00:00:02Z" },
+    { step: "reference_point", status: "completed", fingerprint: "f3", duration_ms: 30, skipped_cached: false, finished_at: "2026-12-23T00:00:03Z" },
+    { step: "correct_unwrap_error", status: "skipped_disabled", fingerprint: "f4", duration_ms: 0, skipped_cached: false, finished_at: "2026-12-23T00:00:04Z" },
+    { step: "invert_network", status: "completed", fingerprint: "f5", duration_ms: 210, skipped_cached: false, finished_at: "2026-12-23T00:00:05Z" },
+  ];
+  installInsarAdapters(PHASE1_STACK, PASS_VERDICT, {
+    mintpy: {
+      runPipeline: async () => {
+        throw new Error("MINTPY_TROPO_STAGE_FAILED: timeseries_SET.h5 missing");
+      },
+      getRunStatus: async (workspaceDir) => ({
+        run_id: "run-tropo-fail",
+        workspace_dir: workspaceDir,
+        mintpy_dir: `${workspaceDir}/mintpy`,
+        state: "failed",
+        current_step: "troposphere_corrections",
+        stages: failStages,
+        cfg_path: `${workspaceDir}/mintpy/smallbaselineApp.cfg`,
+        updated_at: "2026-12-23T00:00:06Z",
+        error: {
+          code: "MINTPY_TROPO_STAGE_FAILED",
+          summary: "correct_troposphere failed",
+          actionable_fix: "check troposphere inputs",
+        },
+        logs_tail: ["correct_troposphere failed"],
+      }),
+    },
+  });
+  const view = render(renderTab("04"));
+  try {
+    await waitFor(() => assert.ok(view.getByTestId("insar-run-mintpy-pipeline-btn") !== null));
+    fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("insar-pipeline-step-invert_network").getAttribute("data-step-state"),
+        "completed",
+      );
+      assert.equal(
+        view.getByTestId("insar-pipeline-step-troposphere_corrections").getAttribute("data-step-state"),
+        "failed",
+      );
+      assert.ok(view.getByTestId("insar-pipeline-step-correct_unwrap_error").textContent?.includes("已跳过"));
+      assert.ok(view.getByTestId("insar-pipeline-state-badge").textContent?.includes("失败"));
+      assert.equal(view.queryByTestId("insar-step04-completion-summary"), null);
     });
   } finally {
     cleanup();

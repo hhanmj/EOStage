@@ -13249,7 +13249,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return activeWorkbenchSourceLabel;
     }
     if (route === "insar") {
-      return translate("panels.hyp3.actionBtn");
+      return translate("shell.titlebar.routes.insar");
     }
     if (route === "downloads") {
       return groupedC1Tasks.length > 0

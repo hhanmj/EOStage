@@ -2175,14 +2175,38 @@ LAYER_SUFFIXES = (
 )
 
 
+def is_ignored_name(path: Path) -> bool:
+    """Ignore hidden files and macOS AppleDouble ._* sidecars on ExFAT."""
+    return path.name.startswith(".")
+
+
+def remove_appledouble_sidecars(root: Path) -> int:
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for path in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if not path.name.startswith("._"):
+            continue
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def extract_zips(input_dir: Path, unzip_dir: Path) -> list[Path]:
     unzip_dir.mkdir(parents=True, exist_ok=True)
     extracted = []
     for zpath in sorted(input_dir.rglob("*.zip")):
+        if is_ignored_name(zpath):
+            continue
         target = unzip_dir / zpath.stem
         if not target.exists():
             with zipfile.ZipFile(zpath, "r") as zf:
                 zf.extractall(target)
+            remove_appledouble_sidecars(target)
         extracted.append(target)
     return extracted
 
@@ -2220,8 +2244,15 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, default=Path("./aligned_${safeBatch}"))
     args = parser.parse_args()
 
-    extracted_dirs = extract_zips(args.input_dir, args.work_dir / "_unzipped")
-    corrs = [next(iter(d.rglob("*_corr.tif")), None) for d in extracted_dirs]
+    remove_appledouble_sidecars(args.input_dir)
+    remove_appledouble_sidecars(args.work_dir)
+    extracted_dirs = [
+        d for d in extract_zips(args.input_dir, args.work_dir / "_unzipped") if not is_ignored_name(d)
+    ]
+    corrs = [
+        next((p for p in d.rglob("*_corr.tif") if not is_ignored_name(p)), None)
+        for d in extracted_dirs
+    ]
     corrs = [p for p in corrs if p is not None]
     if not corrs:
         raise SystemExit("No *_corr.tif found under input directory.")
@@ -2233,7 +2264,7 @@ def main() -> None:
         out_dir = args.work_dir / d.name
         out_dir.mkdir(parents=True, exist_ok=True)
         for tif in sorted(d.rglob("*.tif")):
-            if not any(tif.name.endswith(sfx) for sfx in LAYER_SUFFIXES):
+            if is_ignored_name(tif) or not any(tif.name.endswith(sfx) for sfx in LAYER_SUFFIXES):
                 continue
             out_tif = out_dir / tif.name.replace(".tif", "_clip.tif")
             if out_tif.exists():
@@ -2249,6 +2280,8 @@ def main() -> None:
                 resampleAlg=resample,
                 creationOptions=["COMPRESS=DEFLATE", "TILED=YES"],
             )
+    remove_appledouble_sidecars(args.input_dir)
+    remove_appledouble_sidecars(args.work_dir)
     print(f"Aligned products ready under {args.work_dir}. Next: smallbaselineApp.py smallbaselineApp.cfg")
 
 

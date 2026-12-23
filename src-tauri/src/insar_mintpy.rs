@@ -873,6 +873,8 @@ fn run_worker_sync_with_logs(
             "MISSING_DEM_GEOMETRY" => "MISSING_DEM_GEOMETRY",
             "MINTPY_BASE_MISSING" => "MINTPY_BASE_MISSING",
             "MINTPY_OUTPUT_MISSING" => "MINTPY_OUTPUT_MISSING",
+            "MINTPY_TROPO_STAGE_FAILED" => "MINTPY_TROPO_STAGE_FAILED",
+            "MINTPY_TROPO_OUTPUT_MISSING" => "MINTPY_TROPO_OUTPUT_MISSING",
             "RESULT_NOT_READY" => "RESULT_NOT_READY",
             "EXPORT_EMPTY_DATA" => "EXPORT_EMPTY_DATA",
             _ => "INSAR_WORKER_ERROR",
@@ -1194,7 +1196,7 @@ fn has_file_with_suffix(dir: &Path, suffixes: &[&str]) -> bool {
         let p = entry.path();
         if p.is_file() {
             if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if suffixes.iter().any(|suf| name.ends_with(suf)) {
+                if !name.starts_with('.') && suffixes.iter().any(|suf| name.ends_with(suf)) {
                     return true;
                 }
             }
@@ -1224,7 +1226,7 @@ fn collect_relative_pair_signature(input_root: &Path) -> Vec<String> {
             for f in files.flatten() {
                 let fp = f.path();
                 if let Some(fname) = fp.file_name().and_then(|s| s.to_str()) {
-                    if fname.ends_with(".tif") {
+                    if !fname.starts_with('.') && fname.ends_with(".tif") {
                         let size = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
                         rows.push(format!("{dir_name}/{fname}:{size}"));
                     }
@@ -1337,29 +1339,29 @@ pub fn generate_hyp3_mintpy_cfg(
     let rel_root = compute_relative_glob_root(mintpy_dir, effective_input);
     let prefers_clipped = has_any_clipped_layer(effective_input);
     let suf_unw = if prefers_clipped {
-        "*_unw_phase_clip.tif"
+        "[!.]*_unw_phase_clip.tif"
     } else {
-        "*_unw_phase*.tif"
+        "[!.]*_unw_phase*.tif"
     };
     let suf_cor = if prefers_clipped {
-        "*_corr_clip.tif"
+        "[!.]*_corr_clip.tif"
     } else {
-        "*_corr*.tif"
+        "[!.]*_corr*.tif"
     };
     let suf_dem = if prefers_clipped {
-        "*_dem_clip.tif"
+        "[!.]*_dem_clip.tif"
     } else {
-        "*_dem*.tif"
+        "[!.]*_dem*.tif"
     };
     let suf_lv_theta = if prefers_clipped {
-        "*_lv_theta_clip.tif"
+        "[!.]*_lv_theta_clip.tif"
     } else {
-        "*_lv_theta*.tif"
+        "[!.]*_lv_theta*.tif"
     };
     let suf_lv_phi = if prefers_clipped {
-        "*_lv_phi_clip.tif"
+        "[!.]*_lv_phi_clip.tif"
     } else {
-        "*_lv_phi*.tif"
+        "[!.]*_lv_phi*.tif"
     };
 
     let has_conncomp_all = all_pairs_have_layer(effective_input, CONNCOMP_SUFFIXES);
@@ -1377,14 +1379,14 @@ pub fn generate_hyp3_mintpy_cfg(
         ],
     );
     let suf_cc = if prefers_clipped {
-        "*_conncomp_clip.tif"
+        "[!.]*_conncomp_clip.tif"
     } else {
-        "*_conncomp*.tif"
+        "[!.]*_conncomp*.tif"
     };
     let suf_wm = if prefers_clipped {
-        "*_water_mask_clip.tif"
+        "[!.]*_water_mask_clip.tif"
     } else {
-        "*_water_mask*.tif"
+        "[!.]*_water_mask*.tif"
     };
 
     let coh_based = params.network_coherence_based.unwrap_or(true);
@@ -1414,22 +1416,22 @@ pub fn generate_hyp3_mintpy_cfg(
         "mintpy.load.processor         = hyp3".to_owned(),
         "mintpy.load.updateMode        = yes".to_owned(),
         "mintpy.load.autoPath          = no".to_owned(),
-        format!("mintpy.load.unwFile           = {rel_root}/*/{suf_unw}"),
-        format!("mintpy.load.corFile           = {rel_root}/*/{suf_cor}"),
+        format!("mintpy.load.unwFile           = {rel_root}/[!.]*/{suf_unw}"),
+        format!("mintpy.load.corFile           = {rel_root}/[!.]*/{suf_cor}"),
         if has_conncomp_any {
-            format!("mintpy.load.connCompFile      = {rel_root}/*/{suf_cc}")
+            format!("mintpy.load.connCompFile      = {rel_root}/[!.]*/{suf_cc}")
         } else {
             "mintpy.load.connCompFile      = None".to_owned()
         },
-        format!("mintpy.load.demFile           = {rel_root}/*/{suf_dem}"),
-        format!("mintpy.load.incAngleFile      = {rel_root}/*/{suf_lv_theta}"),
+        format!("mintpy.load.demFile           = {rel_root}/[!.]*/{suf_dem}"),
+        format!("mintpy.load.incAngleFile      = {rel_root}/[!.]*/{suf_lv_theta}"),
         if has_lv_phi {
-            format!("mintpy.load.azAngleFile       = {rel_root}/*/{suf_lv_phi}")
+            format!("mintpy.load.azAngleFile       = {rel_root}/[!.]*/{suf_lv_phi}")
         } else {
             "mintpy.load.azAngleFile       = None".to_owned()
         },
         if has_water_mask {
-            format!("mintpy.load.waterMaskFile     = {rel_root}/*/{suf_wm}")
+            format!("mintpy.load.waterMaskFile     = {rel_root}/[!.]*/{suf_wm}")
         } else {
             "mintpy.load.waterMaskFile     = None".to_owned()
         },
@@ -1476,7 +1478,7 @@ pub fn generate_hyp3_mintpy_cfg(
         "mintpy.networkInversion.minNormVelocity = yes".to_owned(),
         format!("mintpy.networkInversion.maskDataset = {mask_dataset}"),
         format!("mintpy.networkInversion.maskThreshold = {:.3}", mask_thresh),
-        "mintpy.solidEarthTides        = yes".to_owned(),
+        "mintpy.solidEarthTides        = no".to_owned(),
     ]);
     lines.extend(tropo_lines);
     lines.extend([
@@ -1496,7 +1498,8 @@ fn any_pair_has_layer(root: &Path, suffixes: &[&str]) -> bool {
     };
     entries.flatten().any(|e| {
         let p = e.path();
-        p.is_dir() && has_file_with_suffix(&p, suffixes)
+        let dir_name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        !dir_name.starts_with('.') && p.is_dir() && has_file_with_suffix(&p, suffixes)
     })
 }
 
@@ -1507,7 +1510,8 @@ fn all_pairs_have_layer(root: &Path, suffixes: &[&str]) -> bool {
     let mut pair_count = 0usize;
     for e in entries.flatten() {
         let p = e.path();
-        if !p.is_dir() {
+        let dir_name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        if dir_name.starts_with('.') || !p.is_dir() {
             continue;
         }
         if has_file_with_suffix(&p, UNW_PHASE_SUFFIXES) {
@@ -1670,6 +1674,14 @@ pub fn compute_portable_stage_fingerprint(
         _ => {}
     }
     bytes_to_hex(&hasher.finalize())[..16].to_owned()
+}
+
+pub(crate) fn is_troposphere_stage_failure(step: &str, error_code: &str) -> bool {
+    step == "invert_network"
+        && matches!(
+            error_code,
+            "MINTPY_TROPO_STAGE_FAILED" | "MINTPY_TROPO_OUTPUT_MISSING"
+        )
 }
 
 fn stage_marker_path(mintpy_dir: &Path, step: &str) -> PathBuf {
@@ -2821,7 +2833,7 @@ pub fn run_pipeline_with_events(
                     );
                 }
             }
-            let (stage_res, peak_mem) = run_worker_sync_with_logs(
+            let stage_result = run_worker_sync_with_logs(
                 app_data_dir,
                 req.params.conda_env_path.as_deref(),
                 "run_stage",
@@ -2830,7 +2842,62 @@ pub fn run_pipeline_with_events(
                 &controller,
                 Some(&mut logs_tail),
                 make_log_cb(step),
-            )?;
+            );
+            let (stage_res, peak_mem) = match stage_result {
+                Ok(value) => value,
+                Err(err) if is_troposphere_stage_failure(step, &err.code) => {
+                    // MintPy invert_network itself completed; the failure happened in
+                    // the post-MintPy correct_troposphere sub-step. Keep Stage 6
+                    // completed and attribute the failure to Stage 7 in the UI.
+                    let elapsed_ms = t0.elapsed().as_millis() as u64;
+                    let rec = InsarStageRecord {
+                        step: (*step).to_owned(),
+                        status: "completed".to_owned(),
+                        fingerprint: fp.clone(),
+                        duration_ms: elapsed_ms,
+                        skipped_cached: false,
+                        finished_at: Utc::now().to_rfc3339(),
+                        message: Some(
+                            "MintPy invert_network completed; correct_troposphere failed"
+                                .to_owned(),
+                        ),
+                    };
+                    stages_out.push(rec.clone());
+                    emit_pipeline_event(
+                        event_sink.as_ref(),
+                        InsarPipelineEvent::StepFinished {
+                            run_id: run_id.clone(),
+                            workspace_dir: ws_str.clone(),
+                            step: rec.step,
+                            status: rec.status,
+                            duration_ms: elapsed_ms,
+                            fingerprint: Some(fp.clone()),
+                            skipped_cached: false,
+                            message: rec.message,
+                            timestamp: Utc::now().to_rfc3339(),
+                        },
+                    );
+                    let failed_step = "troposphere_corrections".to_owned();
+                    status.current_step = Some(failed_step.clone());
+                    status.stages = stages_out.clone();
+                    status.logs_tail = logs_tail.clone();
+                    status.updated_at = Utc::now().to_rfc3339();
+                    persist_run_status(&mintpy_dir, &status);
+                    runtime.record_status(&run_key, &status);
+                    emit_pipeline_event(
+                        event_sink.as_ref(),
+                        InsarPipelineEvent::StepStarted {
+                            run_id: run_id.clone(),
+                            workspace_dir: ws_str.clone(),
+                            step: failed_step,
+                            step_index: STAGE_ORDER.len() + 2,
+                            timestamp: status.updated_at.clone(),
+                        },
+                    );
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             if let Some(mem) = peak_mem {
                 max_peak_mem = Some(max_peak_mem.map_or(mem, |cur| cur.max(mem)));
@@ -4115,7 +4182,7 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
         assert!(cfg.contains("mintpy.network.keepMinSpanTree = yes"));
         assert!(cfg.contains("mintpy.networkInversion.maskDataset = no"));
         assert!(cfg.contains("mintpy.load.updateMode        = yes"));
-        assert!(cfg.contains("mintpy.solidEarthTides        = yes"));
+        assert!(cfg.contains("mintpy.solidEarthTides        = no"));
         assert!(cfg.contains("mintpy.troposphericDelay.method = no"));
 
         for (method, expected, extra) in [
@@ -4141,6 +4208,8 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
                 &params,
             );
             assert!(tropo_cfg.contains(&format!("mintpy.troposphericDelay.method = {expected}")));
+            assert!(tropo_cfg.contains("mintpy.solidEarthTides        = no"));
+            assert!(tropo_cfg.contains("../interferograms/[!.]*/[!.]*"));
             if let Some(extra_line) = extra {
                 assert!(tropo_cfg.contains(extra_line));
             }
@@ -4230,14 +4299,37 @@ def write_h5(path, value):
     with h5py.File(path, "w") as f:
         f.create_dataset("value", data=value.encode())
 
+cfg_flags = {"fail_tropo": False}
+
+def read_cfg(mintpy_dir):
+    cfg = {}
+    cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+    if cfg_path.is_file():
+        for line in cfg_path.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.strip().startswith('#'):
+                key, value = line.split("=", 1)
+                cfg[key.strip()] = value.strip()
+    return cfg
+
 def fake_main(args):
     step = args[-1]
     calls.append(step)
     mintpy_dir = Path.cwd()
+    cfg = read_cfg(mintpy_dir)
+    if step == "load_data":
+        leaked = [p for p in mintpy_dir.parent.rglob("*") if p.name.startswith("._")]
+        if leaked:
+            raise RuntimeError(f"AppleDouble sidecar leaked into load_data: {leaked}")
     if step == "invert_network":
         write_h5(mintpy_dir / "timeseries.h5", "raw")
     elif step == "correct_troposphere":
-        method = (mintpy_dir / "smallbaselineApp.cfg").read_text().split("=", 1)[1].strip()
+        set_mode = str(cfg.get("mintpy.solidEarthTides", "no")).strip().lower()
+        input_name = "timeseries_SET.h5" if set_mode in ("yes", "true") else "timeseries.h5"
+        if not (mintpy_dir / input_name).is_file():
+            raise FileNotFoundError(input_name)
+        if cfg_flags["fail_tropo"]:
+            raise RuntimeError("synthetic correct_troposphere failure")
+        method = str(cfg.get("mintpy.troposphericDelay.method", "")).strip()
         write_h5(mintpy_dir / corrected_files[method], "corrected:" + method)
 
 mintpy = types.ModuleType("mintpy")
@@ -4257,9 +4349,18 @@ for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
         try:
             mintpy_dir = Path(temp_dir)
             cfg_path = mintpy_dir / "smallbaselineApp.cfg"
-            cfg_path.write_text(f"mintpy.troposphericDelay.method = {method}\n", encoding="utf-8")
+            cfg_path.write_text(
+                f"mintpy.solidEarthTides = no\nmintpy.troposphericDelay.method = {method}\n",
+                encoding="utf-8",
+            )
+            # ExFAT AppleDouble sidecars in the workspace must be cleaned before any MintPy glob.
+            (mintpy_dir / "interferograms" / "pairA").mkdir(parents=True, exist_ok=True)
+            (mintpy_dir / "aligned" / "pairA").mkdir(parents=True, exist_ok=True)
+            (mintpy_dir / "interferograms" / "pairA" / "._S1A_unw_phase.tif").write_text("appledouble", encoding="utf-8")
+            (mintpy_dir / "aligned" / "pairA" / "._S1A_unw_phase_clip.tif").write_text("appledouble", encoding="utf-8")
             calls.clear()
             module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
+            assert not [p for p in mintpy_dir.rglob("*") if p.name.startswith("._")], method
             expected_calls = ["invert_network"] if method == "no" else ["invert_network", "correct_troposphere"]
             assert calls == expected_calls, (method, calls)
             expected = "raw" if method == "no" else "corrected:" + method
@@ -4269,6 +4370,47 @@ for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
             assert (mintpy_dir / ".eostage_pipeline_tropo").read_text() == method
         finally:
             os.chdir(original_cwd)
+
+# load_data stage must clean AppleDouble `._*` sidecars in the workspace before MintPy globs.
+with tempfile.TemporaryDirectory() as temp_dir:
+    try:
+        mintpy_dir = Path(temp_dir)
+        cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+        cfg_path.write_text(
+            "mintpy.solidEarthTides = no\nmintpy.troposphericDelay.method = no\n",
+            encoding="utf-8",
+        )
+        (mintpy_dir / "interferograms" / "pairB").mkdir(parents=True, exist_ok=True)
+        (mintpy_dir / "aligned" / "pairB").mkdir(parents=True, exist_ok=True)
+        (mintpy_dir / "interferograms" / "pairB" / "._S1AA_unw_phase.tif").write_text("x", encoding="utf-8")
+        (mintpy_dir / "aligned" / "pairB" / "._S1AA_unw_phase_clip.tif").write_text("x", encoding="utf-8")
+        calls.clear()
+        module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "load_data"})
+        assert calls == ["load_data"], calls
+        assert not [p for p in mintpy_dir.rglob("*") if p.name.startswith("._")]
+    finally:
+        os.chdir(original_cwd)
+
+# correct_troposphere failure must carry a distinct worker error code for stage attribution.
+with tempfile.TemporaryDirectory() as temp_dir:
+    try:
+        mintpy_dir = Path(temp_dir)
+        cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+        cfg_path.write_text(
+            "mintpy.solidEarthTides = no\nmintpy.troposphericDelay.method = height_correlation\n",
+            encoding="utf-8",
+        )
+        cfg_flags["fail_tropo"] = True
+        calls.clear()
+        try:
+            module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
+            raise AssertionError("expected MINTPY_TROPO_STAGE_FAILED")
+        except module.WorkerError as we:
+            assert we.code == "MINTPY_TROPO_STAGE_FAILED", we.code
+        cfg_flags["fail_tropo"] = False
+        assert calls == ["invert_network", "correct_troposphere"]
+    finally:
+        os.chdir(original_cwd)
 "#,
         )
         .unwrap();
@@ -4283,6 +4425,30 @@ for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
             String::from_utf8_lossy(&output.stderr)
         );
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn troposphere_stage_failure_attribution_helper_only_matches_invert_network_tropo_errors() {
+        assert!(is_troposphere_stage_failure(
+            "invert_network",
+            "MINTPY_TROPO_STAGE_FAILED"
+        ));
+        assert!(is_troposphere_stage_failure(
+            "invert_network",
+            "MINTPY_TROPO_OUTPUT_MISSING"
+        ));
+        assert!(!is_troposphere_stage_failure(
+            "load_data",
+            "MINTPY_TROPO_STAGE_FAILED"
+        ));
+        assert!(!is_troposphere_stage_failure(
+            "invert_network",
+            "INSAR_WORKER_ERROR"
+        ));
+        assert!(!is_troposphere_stage_failure(
+            "modify_network",
+            "MINTPY_TROPO_OUTPUT_MISSING"
+        ));
     }
 
     #[test]

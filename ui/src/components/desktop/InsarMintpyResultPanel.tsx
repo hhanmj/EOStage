@@ -27,6 +27,7 @@ import {
   PINNED_SERIES_COLORS,
   buildMintpyTimeSeriesGeometry,
   formatPixelSeriesTsv,
+  selectTimeSeriesXAxisLabelIndexes,
   MINTPY_PLOT_COLORS,
   RDBU_R_LEGEND_GRADIENT,
   type PinnedPixelSeriesInput,
@@ -254,6 +255,11 @@ export function InsarMintpyResultPanel({
       }
     );
   }, [pixelData, weatherReport?.flagged_dates, pinnedPoints]);
+
+  const xLabelIndexSet = useMemo(
+    () => new Set(seriesGeo ? selectTimeSeriesXAxisLabelIndexes(seriesGeo.points) : []),
+    [seriesGeo],
+  );
 
   const activeCrosshairFrac = useMemo(() => {
     if (pixelData?.status === "ok" && pixelData.row != null && pixelData.col != null && nRows > 0 && nCols > 0) {
@@ -1121,10 +1127,7 @@ export function InsarMintpyResultPanel({
                         stroke={MINTPY_PLOT_COLORS.crosshairRing}
                         strokeWidth={isHovered ? 1.5 : 1}
                       />
-                      {(seriesGeo.points.length <= 8 ||
-                        idx === 0 ||
-                        idx === seriesGeo.points.length - 1 ||
-                        idx % Math.ceil(seriesGeo.points.length / 5) === 0) && (
+                      {xLabelIndexSet.has(idx) && (
                         <text
                           x={pt.x}
                           y={seriesGeo.height - 10}

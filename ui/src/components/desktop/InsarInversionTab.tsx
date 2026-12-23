@@ -8,6 +8,7 @@ import {
   FolderOpen,
   FolderPlus,
   Layers,
+  Minus,
   Play,
   RefreshCw,
   Settings,
@@ -1263,11 +1264,15 @@ export function InsarInversionTab({
       (Boolean(workspaceError) && !prepCompleted);
     const tropoRunning = runningPipeline && pipelineStatus?.state === "completed";
     const tropoFailed =
-      runStageFailure?.stage === "troposphere_corrections" && !runStageFailure.cancelled;
+      (runStageFailure?.stage === "troposphere_corrections" && !runStageFailure.cancelled) ||
+      (pipelineStatus?.state === "failed" &&
+        pipelineStatus?.current_step === "troposphere_corrections");
     const tropoCancelled =
       (runStageFailure?.stage === "troposphere_corrections" &&
         Boolean(runStageFailure.cancelled)) ||
-      (effectiveRunState === "cancelled" && pipelineStatus?.state === "completed");
+      (effectiveRunState === "cancelled" &&
+        (pipelineStatus?.state === "completed" ||
+          pipelineStatus?.current_step === "troposphere_corrections"));
     const tropoCompleted = effectiveRunState === "completed";
 
     return INSAR_PIPELINE_DISPLAY_STAGES.map((meta) => {
@@ -1288,7 +1293,8 @@ export function InsarInversionTab({
             | "completed"
             | "cached"
             | "failed"
-            | "cancelled",
+            | "cancelled"
+            | "skipped",
           durationMs: undefined as number | undefined,
         };
       }
@@ -1302,7 +1308,9 @@ export function InsarInversionTab({
             : tropoRunning
               ? "running"
               : tropoCompleted
-                ? "completed"
+                ? tropoMethod === "no"
+                  ? "skipped"
+                  : "completed"
                 : "pending";
         return {
           key: meta.key,
@@ -1313,7 +1321,8 @@ export function InsarInversionTab({
             | "completed"
             | "cached"
             | "failed"
-            | "cancelled",
+            | "cancelled"
+            | "skipped",
           durationMs: undefined as number | undefined,
         };
       }
@@ -1336,15 +1345,17 @@ export function InsarInversionTab({
             ? "completed"
             : matched?.status === "skipped_cached"
               ? "cached"
-              : matched?.status === "failed"
-                ? "failed"
-                : matched?.status === "cancelled"
-                  ? "cancelled"
-                  : isFailedStep
+              : matched?.status === "skipped_disabled" || matched?.status === "skipped"
+                ? "skipped"
+                  : matched?.status === "failed"
                     ? "failed"
-                    : matched?.status === "running"
-                      ? "running"
-                      : "pending";
+                    : matched?.status === "cancelled"
+                      ? "cancelled"
+                      : isFailedStep
+                        ? "failed"
+                        : matched?.status === "running"
+                          ? "running"
+                          : "pending";
       return {
         key: meta.key,
         label: t(meta.labelKey),
@@ -1354,7 +1365,8 @@ export function InsarInversionTab({
           | "completed"
           | "cached"
           | "failed"
-          | "cancelled",
+          | "cancelled"
+          | "skipped",
         durationMs: matched?.duration_ms,
       };
     });
@@ -1366,6 +1378,7 @@ export function InsarInversionTab({
     runStageFailure,
     runningPipeline,
     t,
+    tropoMethod,
     troposphereModeLabel,
     workspaceError,
     workspaceResult,
@@ -2282,6 +2295,8 @@ export function InsarInversionTab({
                   const statusLabel =
                     stepState === "running"
                       ? t("panels.hyp3.pipelineStatusRunning")
+                      : stepState === "skipped"
+                        ? t("panels.hyp3.pipelineStatusSkipped")
                       : stepState === "cancelled"
                         ? t("panels.hyp3.pipelineStatusCancelled")
                         : stepState === "cached"
@@ -2319,6 +2334,11 @@ export function InsarInversionTab({
                               className="h-4 w-4 text-sp-success-text"
                               strokeWidth={1.75}
                             />
+                          ) : stepState === "skipped" ? (
+                            <Minus
+                              className="h-4 w-4 text-sp-text-muted"
+                              strokeWidth={1.75}
+                            />
                           ) : stepState === "running" ? (
                             <RefreshCw
                               className="h-4 w-4 text-sp-text animate-spin"
@@ -2344,7 +2364,7 @@ export function InsarInversionTab({
                           <div
                             className={cn(
                               "text-[12.5px] truncate",
-                              stepState === "pending"
+                              stepState === "pending" || stepState === "skipped"
                                 ? "text-sp-text-secondary"
                                 : "font-semibold text-sp-text"
                             )}
@@ -2362,6 +2382,8 @@ export function InsarInversionTab({
                           "font-mono text-xs tabular-nums shrink-0",
                           stepState === "completed" || stepState === "cached"
                             ? "text-sp-success-text font-semibold"
+                            : stepState === "skipped"
+                              ? "text-sp-text-muted font-semibold"
                             : stepState === "running"
                               ? "text-sp-text font-semibold"
                               : stepState === "cancelled"

@@ -6,6 +6,7 @@ import {
   extractPairDatesFromFilename,
   formatPixelSeriesTsv,
   normalizeDateKey,
+  selectTimeSeriesXAxisLabelIndexes,
 } from "./insarMintpyPlot.ts";
 
 test("normalizeDateKey handles ISO and compact MintPy dates", () => {
@@ -89,4 +90,31 @@ test("extractPairDatesFromFilename parses HyP3 interferogram pair dates cleanly"
     temporalDays: 60,
   });
   assert.equal(extractPairDatesFromFilename("S1A_IW_SLC_single_20260913.zip"), null);
+});
+
+
+test("selectTimeSeriesXAxisLabelIndexes suppresses colliding final date ticks for 11 epochs", () => {
+  const dates = [
+    "20241030", "20241111", "20241123", "20241205", "20241217",
+    "20250122", "20250203", "20250227", "20250311", "20250323", "20250404",
+  ];
+  const geo = buildMintpyTimeSeriesGeometry(
+    {
+      dates,
+      raw_mm: dates.map((_, i) => -i * 10),
+      corrected_mm: dates.map((_, i) => -i * 7),
+      fitted_mm: dates.map((_, i) => -i * 7),
+    },
+    520,
+    220
+  );
+  assert.ok(geo);
+  const indexes = selectTimeSeriesXAxisLabelIndexes(geo.points);
+  assert.equal(indexes[indexes.length - 1], 10, "final date label must be rendered");
+  for (let k = 1; k < indexes.length; k += 1) {
+    const gap = Math.abs(geo.points[indexes[k]].x - geo.points[indexes[k - 1]].x);
+    assert.ok(gap >= 60, `x-axis labels ${indexes[k - 1]}->${indexes[k]} collide: gap=${gap}`);
+  }
+  assert.equal(indexes.includes(9), false, "penultimate 20250323 label must be suppressed next to 20250404");
+  assert.deepEqual(indexes, [0, 3, 6, 10]);
 });
