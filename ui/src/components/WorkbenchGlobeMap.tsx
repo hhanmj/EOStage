@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { FeatureCollection } from "geojson";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Feature, FeatureCollection } from "geojson";
 import type { GeoJSONSource, ImageSource, Map as MapLibreMap } from "maplibre-gl";
+import type { SceneHoverStore } from "@/lib/sceneHoverStore";
 import type { Bbox } from "@/lib/bridge";
 import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
 import { defaultMapFitReporter } from "@/shell/api/mapFitReporter";
@@ -233,25 +234,44 @@ function syncCollection(
   }
 }
 
+const GLOBE_SCENES_SOURCE_ID = "globe-scenes";
+
+function safeSetSceneFeatureState(
+  map: MapLibreMap | null,
+  sceneId: string | null | undefined,
+  state: { hover?: boolean; selected?: boolean },
+): void {
+  if (!map || !sceneId) return;
+  if (typeof map.setFeatureState !== "function") return;
+  if (!map.getSource(GLOBE_SCENES_SOURCE_ID)) return;
+  try {
+    map.setFeatureState({ source: GLOBE_SCENES_SOURCE_ID, id: sceneId }, state);
+  } catch {
+    // Style may be mid-reload or feature may not exist in current source.
+  }
+}
+
 function syncSceneCollection(
   map: MapLibreMap,
   data: FeatureCollection,
   opacityScale = 1,
   visible = true,
 ) {
-  const sourceId = "globe-scenes";
+  const sourceId = GLOBE_SCENES_SOURCE_ID;
   const layerId = "globe-scene-fill";
   const outlineId = `${layerId}-outline`;
   const hoveredHaloId = "globe-hovered-halo";
   const colorExpr = ["coalesce", ["get", "color"], MAP_GENERAL_FOOTPRINT_COLOR];
   const sceneScale = Math.max(0, Math.min(1, opacityScale));
   const vis = visible ? "visible" : "none";
+  const isHoveredExpr = ["boolean", ["feature-state", "hover"], false];
+  const isSelectedExpr = ["boolean", ["feature-state", "selected"], false];
 
   const existing = map.getSource(sourceId);
   if (existing?.type === "geojson") {
     (existing as GeoJSONSource).setData(data as never);
   } else {
-    map.addSource(sourceId, { type: "geojson", data: data as never });
+    map.addSource(sourceId, { type: "geojson", data: data as never, promoteId: "sceneId" });
   }
   const fillOpacityExpr = 0;
   if (!map.getLayer(layerId)) {
@@ -269,26 +289,44 @@ function syncSceneCollection(
     map.setLayoutProperty(layerId, "visibility", vis);
     map.setPaintProperty(layerId, "fill-opacity", fillOpacityExpr as never);
   }
+  const hoveredHaloWidthExpr = [
+    "case",
+    ["all", isHoveredExpr, ["!", isSelectedExpr]],
+    7,
+    0,
+  ];
   if (!map.getLayer(hoveredHaloId)) {
     map.addLayer({
       id: hoveredHaloId,
       type: "line",
       source: sourceId,
-      filter: ["all", ["==", ["get", "hovered"], true], ["!=", ["get", "selected"], true]],
       layout: { visibility: vis },
-      paint: { "line-color": "#fde047", "line-width": 7, "line-opacity": 0.9 * sceneScale },
+      paint: {
+        "line-color": "#fde047",
+        "line-width": hoveredHaloWidthExpr as never,
+        "line-opacity": 0.9 * sceneScale,
+      },
     });
   } else {
     map.setLayoutProperty(hoveredHaloId, "visibility", vis);
+    map.setPaintProperty(hoveredHaloId, "line-width", hoveredHaloWidthExpr as never);
     map.setPaintProperty(hoveredHaloId, "line-opacity", 0.9 * sceneScale);
   }
   const lineOpacityExpr = [
     "case",
-    ["boolean", ["get", "hovered"], false],
+    ["any", isHoveredExpr, isSelectedExpr],
     0.95 * sceneScale,
     ["boolean", ["get", "isGeneral"], false],
     0.92 * sceneScale,
     0.82 * sceneScale,
+  ];
+  const lineWidthExpr = [
+    "case",
+    ["any", isHoveredExpr, isSelectedExpr],
+    3.2,
+    ["boolean", ["get", "isGeneral"], false],
+    2.2,
+    1.8,
   ];
   if (!map.getLayer(outlineId)) {
     map.addLayer({
@@ -298,19 +336,13 @@ function syncSceneCollection(
       layout: { visibility: vis },
       paint: {
         "line-color": colorExpr as never,
-        "line-width": [
-          "case",
-          ["boolean", ["get", "hovered"], false],
-          3.2,
-          ["boolean", ["get", "isGeneral"], false],
-          2.2,
-          1.8,
-        ] as never,
+        "line-width": lineWidthExpr as never,
         "line-opacity": lineOpacityExpr as never,
       },
     });
   } else {
     map.setLayoutProperty(outlineId, "visibility", vis);
+    map.setPaintProperty(outlineId, "line-width", lineWidthExpr as never);
     map.setPaintProperty(outlineId, "line-opacity", lineOpacityExpr as never);
   }
 }
@@ -710,6 +742,10 @@ export function WorkbenchGlobeMap({
   fitBbox,
   fitResetEpoch = 0,
   layers,
+  selectedSceneId = null,
+  hoveredSceneId = null,
+  hoverStore = null,
+  swipePosition,
   onSceneSelect,
   onSceneDoubleClick,
   onSceneHover,
@@ -746,6 +782,10 @@ export function WorkbenchGlobeMap({
   fitBbox?: Bbox | null;
   fitResetEpoch?: number;
   layers: GlobeLayers;
+  selectedSceneId?: string | null;
+  hoveredSceneId?: string | null;
+  hoverStore?: SceneHoverStore | null;
+  swipePosition?: number;
   onSceneSelect?: (sceneId: string) => void;
   onSceneDoubleClick?: (sceneId: string) => void;
   onSceneHover?: (sceneId: string | null, point: { x: number; y: number } | null) => void;
@@ -776,6 +816,63 @@ export function WorkbenchGlobeMap({
   const mapRef = useRef<MapLibreMap | null>(null);
   const styleReadyRef = useRef(false);
   const [styleVersion, setStyleVersion] = useState(0);
+
+  // O(1) lookup map from sceneId -> GeoJSON Feature for the tiny 1-2 feature highlight overlay.
+  const sceneFeatureByIdMap = useMemo(() => {
+    const lookup = new Map<string, Feature>();
+    for (const feat of layers.scenes.features) {
+      const id = (feat.properties as { sceneId?: unknown } | null)?.sceneId;
+      if (typeof id === "string" && id.length > 0) {
+        lookup.set(id, feat);
+      }
+    }
+    return lookup;
+  }, [layers.scenes]);
+  const sceneFeatureByIdRef = useRef(sceneFeatureByIdMap);
+  sceneFeatureByIdRef.current = sceneFeatureByIdMap;
+
+  const selectedSceneIdRef = useRef<string | null>(selectedSceneId ?? null);
+  const hoveredSceneIdRef = useRef<string | null>(hoveredSceneId ?? hoverStore?.getSnapshot() ?? null);
+  const appliedSelectedIdRef = useRef<string | null>(null);
+  const appliedHoveredIdRef = useRef<string | null>(null);
+  const swipePositionRef = useRef<number | undefined>(swipePosition);
+  swipePositionRef.current = swipePosition;
+
+  const buildSelectedOverlayCollection = useCallback((selId: string | null): FeatureCollection => {
+    if (selId) {
+      const matched = sceneFeatureByIdRef.current.get(selId);
+      if (matched) {
+        return { type: "FeatureCollection", features: [matched] };
+      }
+    }
+    return layersRef.current.selectedScenes;
+  }, []);
+
+  const applySelectedInteractionState = useCallback((map: MapLibreMap, nextSelectedId: string | null) => {
+    const prevSelectedId = appliedSelectedIdRef.current;
+    if (prevSelectedId && prevSelectedId !== nextSelectedId) {
+      safeSetSceneFeatureState(map, prevSelectedId, { selected: false });
+    }
+    if (nextSelectedId) {
+      safeSetSceneFeatureState(map, nextSelectedId, { selected: true });
+    }
+    appliedSelectedIdRef.current = nextSelectedId;
+    const cur = layersRef.current;
+    const scenesVisible = cur.scenesVisible ?? true;
+    const scenesOpacity = cur.scenesOpacity ?? 1;
+    syncSelectedSceneCollection(map, buildSelectedOverlayCollection(nextSelectedId), scenesOpacity, scenesVisible);
+  }, [buildSelectedOverlayCollection]);
+
+  const applyHoveredInteractionState = useCallback((map: MapLibreMap, nextHoveredId: string | null) => {
+    const prevHoveredId = appliedHoveredIdRef.current;
+    if (prevHoveredId && prevHoveredId !== nextHoveredId) {
+      safeSetSceneFeatureState(map, prevHoveredId, { hover: false });
+    }
+    if (nextHoveredId) {
+      safeSetSceneFeatureState(map, nextHoveredId, { hover: true });
+    }
+    appliedHoveredIdRef.current = nextHoveredId;
+  }, []);
 
   const projectionRef = useRef<MapLibreProjectionType>(projection);
   const isVisibleRef = useRef(isVisible);
@@ -1108,7 +1205,12 @@ export function WorkbenchGlobeMap({
         aoiVisible,
       );
       syncSceneCollection(map, cur.scenes, scenesOpacity, scenesVisible);
-      syncSelectedSceneCollection(map, cur.selectedScenes, scenesOpacity, scenesVisible);
+      // Re-apply O(1) feature-state and tiny 1-feature selected overlay after
+      // source creation, geometry update, or basemap style.load reload.
+      appliedSelectedIdRef.current = null;
+      appliedHoveredIdRef.current = null;
+      applySelectedInteractionState(map, selectedSceneIdRef.current);
+      applyHoveredInteractionState(map, hoveredSceneIdRef.current);
       syncRasterImages(map, cur.images);
       syncGeeRasterLayers(map, cur.geeRasterLayers ?? [], activeGeeRasterIdsRef.current);
       syncLocalPmTilesLayer(map, cur.localPmTiles, activePmTilesSigRef);
@@ -1128,7 +1230,7 @@ export function WorkbenchGlobeMap({
           enabled: Boolean(swipe?.enabled),
           leftLayer: swipe?.leftLayer ?? null,
           rightLayer: swipe?.rightLayer ?? null,
-          positionPct: swipe?.positionPct ?? 50,
+          positionPct: typeof swipePositionRef.current === "number" ? swipePositionRef.current : (swipe?.positionPct ?? 50),
           beforeLayerId: "globe-aoi-fill",
         });
       }
@@ -1604,11 +1706,39 @@ export function WorkbenchGlobeMap({
     syncAllLayers(map);
   }, [layers, styleVersion, syncAllLayers]);
 
-  // Fast-path swipe split slider update without rebuilding sources.
+  // O(1) selected scene highlight via feature-state + tiny 1-feature overlay (zero setData on globe-scenes).
+  useEffect(() => {
+    const nextSelected = selectedSceneId ?? null;
+    selectedSceneIdRef.current = nextSelected;
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+    applySelectedInteractionState(map, nextSelected);
+  }, [selectedSceneId, styleVersion, applySelectedInteractionState]);
+
+  // O(1) hovered scene highlight via feature-state (zero setData on any GeoJSON source).
+  useEffect(() => {
+    const resolvedHover = hoveredSceneId ?? hoverStore?.getSnapshot() ?? null;
+    hoveredSceneIdRef.current = resolvedHover;
+    const map = mapRef.current;
+    if (map && styleReadyRef.current) {
+      applyHoveredInteractionState(map, resolvedHover);
+    }
+    if (!hoverStore) return;
+    return hoverStore.subscribe(() => {
+      const nextHover = hoveredSceneId ?? hoverStore.getSnapshot() ?? null;
+      hoveredSceneIdRef.current = nextHover;
+      const activeMap = mapRef.current;
+      if (!activeMap || !styleReadyRef.current) return;
+      applyHoveredInteractionState(activeMap, nextHover);
+    });
+  }, [hoveredSceneId, hoverStore, styleVersion, applyHoveredInteractionState]);
+
+  // Fast-path swipe split slider update without rebuilding GeoJSON sources.
+  const effectiveSwipePosition = typeof swipePosition === "number" ? swipePosition : (layers.swipe?.positionPct ?? 50);
   useEffect(() => {
     if (!swipeControllerRef.current || !layers.swipe?.enabled) return;
-    swipeControllerRef.current.setSplitPosition(layers.swipe.positionPct);
-  }, [layers.swipe?.enabled, layers.swipe?.positionPct]);
+    swipeControllerRef.current.setSplitPosition(effectiveSwipePosition);
+  }, [layers.swipe?.enabled, effectiveSwipePosition]);
 
   // Sync AOI draw / edit mode onto PR1's `aoiDrawController` and re-sync
   // external `layers.aoi` edits whenever not actively dragging.

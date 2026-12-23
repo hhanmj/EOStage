@@ -135,6 +135,7 @@ import {
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, rasterSourceId, unwrapDatelineGeometry, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import type { SceneHoverStore } from "@/lib/sceneHoverStore";
 
 function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boolean {
   if (!geometry || typeof geometry !== "object") return false;
@@ -1657,6 +1658,7 @@ export interface WorkbenchMapProps {
   scenes?: SceneRow[];
   selectedSceneId?: string | null;
   hoveredSceneId?: string | null;
+  hoverStore?: SceneHoverStore | null;
   stackSizeFor?: (sceneId: string) => number;
   stackScenesFor?: (sceneId: string) => SceneRow[];
   preview?: PreviewRuntimeState;
@@ -1805,6 +1807,7 @@ function WorkbenchMapComponent({
   scenes = [],
   selectedSceneId = null,
   hoveredSceneId = null,
+  hoverStore = null,
   stackSizeFor,
   stackScenesFor,
   preview,
@@ -3206,25 +3209,14 @@ function WorkbenchMapComponent({
     if (!selectedScene) return baseScenes;
     return [...baseScenes.slice(0, MAP_SCENE_DISPLAY_LIMIT - 1), selectedScene];
   }, [admittedSceneEntries, selectedSceneId]);
-  const orderedSceneEntries = useMemo(() => {
-    const entries = visibleScenes;
-    const activeHover = effectiveHoveredSceneId ?? hoveredSceneId;
-    if (!selectedSceneId && !activeHover) return entries;
-    return [
-      ...entries.filter(
-        (entry) =>
-          sceneIdentity(entry.scene) !== selectedSceneId &&
-          sceneIdentity(entry.scene) !== activeHover
-      ),
-      ...entries.filter(
-        (entry) =>
-          activeHover &&
-          sceneIdentity(entry.scene) === activeHover &&
-          sceneIdentity(entry.scene) !== selectedSceneId
-      ),
-      ...entries.filter((entry) => sceneIdentity(entry.scene) === selectedSceneId),
-    ];
-  }, [effectiveHoveredSceneId, hoveredSceneId, selectedSceneId, visibleScenes]);
+  // O(1) lookup table for map hover tooltips without 3x array filtering on hover/select.
+  const visibleSceneByIdMap = useMemo(() => {
+    const lookup = new Map<string, (typeof visibleScenes)[number]>();
+    for (const entry of visibleScenes) {
+      lookup.set(sceneIdentity(entry.scene), entry);
+    }
+    return lookup;
+  }, [visibleScenes]);
   const aoiPolygons = useMemo(() => geometryPolygons(renderedAoi), [renderedAoi]);
   const aoiOverlayBbox = aoiGeometry && !renderedAoi
     ? null
@@ -4228,8 +4220,10 @@ function WorkbenchMapComponent({
           ...scene, footprint_geojson: displayGeometry, footprint_bbox: displayFootprint.bbox,
         }),
       ),
-      selectedSceneId,
-      hoveredSceneId: effectiveHoveredSceneId ?? hoveredSceneId,
+      // Hover/select/swipe interaction states are decoupled from GeoJSON rebuilds
+      // and applied in O(1) via MapLibre setFeatureState + isolated swipe effect.
+      selectedSceneId: null,
+      hoveredSceneId: null,
       images,
       externalVectors,
       geeRasterLayers,
@@ -4252,7 +4246,7 @@ function WorkbenchMapComponent({
             enabled: true,
             leftLayer: resolvedSwipeLeft,
             rightLayer: resolvedSwipeRight,
-            positionPct: hasControlledPair ? swipePosition : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50),
+            positionPct: 50,
           }
         : null,
       aoiVisible,
@@ -4264,11 +4258,12 @@ function WorkbenchMapComponent({
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileStatus, previewTileLayer, displayPreviewBbox, previewMapVisible, preview?.url,
     globeMode, displayAoi, admittedSceneEntries,
-    aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes, selectedSceneId, effectiveHoveredSceneId, hoveredSceneId,
-    adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, geeLayerSnap.swipe,
+    aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes,
+    adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers,
+    geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
     renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
-    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition]);
+    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer]);
 
   return (
     <div
@@ -4353,16 +4348,20 @@ function WorkbenchMapComponent({
         fitBbox={displayFitBbox}
         fitResetEpoch={cameraFitResetEpoch}
         layers={globeLayers}
+        selectedSceneId={selectedSceneId}
+        hoveredSceneId={effectiveHoveredSceneId}
+        hoverStore={hoverStore}
+        swipePosition={swipeLeftLayer && swipeRightLayer ? swipePosition : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50)}
         onSceneSelect={handleSceneSelect}
         onSceneDoubleClick={handleSceneDoubleClick}
         onSceneHover={(sceneId, point) => {
           setMapHoveredSceneId(sceneId);
+          hoverStore?.setHoveredSceneId(sceneId);
           if (!sceneId || !point || disableSceneHoverCard) {
             hideSceneTooltip();
             return;
           }
-          const foundIdx = orderedSceneEntries.findIndex((e) => sceneIdentity(e.scene) === sceneId);
-          const found = foundIdx >= 0 ? orderedSceneEntries[foundIdx] : null;
+          const found = visibleSceneByIdMap.get(sceneId) ?? null;
           if (found) {
             hideAoiTooltip();
             scheduleSceneTooltip({ scene: found.scene, index: found.index, anchor: point });

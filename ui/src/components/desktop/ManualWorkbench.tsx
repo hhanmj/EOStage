@@ -33,6 +33,8 @@ import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StableButtonLabel } from "@/components/ui/button";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
+import { useVirtualList } from "@/lib/useVirtualList";
+import { createSceneHoverStore } from "@/lib/sceneHoverStore";
 import {
   canSceneShowMapPreview,
   useWorkbenchMapPreview,
@@ -1325,7 +1327,6 @@ export function ManualWorkbench({
     removePinnedPreview,
     handlePinnedPreviewError,
     hoveredSceneId,
-    setHoveredSceneId,
     selectedSceneObj,
     hasMapPreviewAvailable,
     activePreviewTileLayer,
@@ -1415,9 +1416,103 @@ export function ManualWorkbench({
     });
   }, [selectedSceneId, effectiveGroupingMode, sortedScenes]);
 
+  // External hover store keeps pointer-move hover state out of ManualWorkbench React state.
+  const sceneHoverStoreRef = React.useRef<ReturnType<typeof createSceneHoverStore> | null>(null);
+  if (sceneHoverStoreRef.current === null) {
+    sceneHoverStoreRef.current = createSceneHoverStore();
+  }
+  const identityIndexRef = React.useRef(identityIndex);
+  identityIndexRef.current = identityIndex;
+  const handleHoverSceneChange = useCallback((id: string | null) => {
+    const resolved = id ? (identityIndexRef.current.toIdentity.get(id) ?? id) : null;
+    sceneHoverStoreRef.current?.setHoveredSceneId(resolved);
+  }, []);
+  const handleSelectSceneRow = useCallback((id: string) => {
+    onSelectScene(id || null);
+  }, [onSelectScene]);
+
   const resultsScrollRef = React.useRef<HTMLDivElement | null>(null);
   const firstSceneId = scenes[0]?.scene_id ?? null;
   const activeBatchResetKey = `${activeResourceId}::${activeSourceView?.batch_id ?? ""}::${firstSceneId ?? ""}`;
+
+  // Flattened virtual row model supporting both grouped SAR stacks and flat scene lists.
+  type VirtualResultRow =
+    | {
+        kind: "stack-header";
+        key: string;
+        stack: NonNullable<typeof groupedSarStacks>[number];
+      }
+    | {
+        kind: "stack-scene";
+        key: string;
+        stackKey: string;
+        groupHiddenOnMap: boolean;
+        scene: SceneRow;
+        sIdx: number;
+      }
+    | {
+        kind: "scene";
+        key: string;
+        scene: SceneRow;
+        idx: number;
+      };
+
+  const virtualResultRows = useMemo<VirtualResultRow[]>(() => {
+    const rows: VirtualResultRow[] = [];
+    if (groupedSarStacks) {
+      for (const stack of groupedSarStacks) {
+        rows.push({ kind: "stack-header", key: `stack-header::${stack.key}`, stack });
+        if (!collapsedStackKeys.has(stack.key)) {
+          const hiddenOnMap = isGroupHiddenOnMap(groupMapVisibility, stack.key);
+          for (let sIdx = 0; sIdx < stack.items.length; sIdx += 1) {
+            const scene = stack.items[sIdx];
+            rows.push({
+              kind: "stack-scene",
+              key: `stack-scene::${stack.key}::${scene.scene_id}`,
+              stackKey: stack.key,
+              groupHiddenOnMap: hiddenOnMap,
+              scene,
+              sIdx,
+            });
+          }
+        }
+      }
+    } else {
+      for (let idx = 0; idx < sortedScenes.length; idx += 1) {
+        const scene = sortedScenes[idx];
+        rows.push({ kind: "scene", key: `scene::${scene.scene_id}`, scene, idx });
+      }
+    }
+    return rows;
+  }, [groupedSarStacks, collapsedStackKeys, groupMapVisibility, sortedScenes]);
+
+  const sceneIdToVirtualIndex = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < virtualResultRows.length; i += 1) {
+      const row = virtualResultRows[i];
+      if (row.kind === "scene" || row.kind === "stack-scene") {
+        map.set(row.scene.scene_id, i);
+      }
+    }
+    return map;
+  }, [virtualResultRows]);
+
+  const estimateResultRowSize = useCallback(
+    (index: number) => (virtualResultRows[index]?.kind === "stack-header" ? 36 : 96),
+    [virtualResultRows],
+  );
+  const getResultRowKey = useCallback(
+    (index: number) => virtualResultRows[index]?.key ?? index,
+    [virtualResultRows],
+  );
+  const resultsVirtualList = useVirtualList({
+    count: virtualResultRows.length,
+    getScrollElement: () => resultsScrollRef.current,
+    estimateSize: estimateResultRowSize,
+    getItemKey: getResultRowKey,
+    overscan: 6,
+  });
+
   React.useLayoutEffect(() => {
     if (resultsScrollRef.current) {
       resultsScrollRef.current.scrollTop = 0;
@@ -1426,6 +1521,10 @@ export function ManualWorkbench({
 
   React.useEffect(() => {
     if (!selectedSceneId) return;
+    const virtualIdx = sceneIdToVirtualIndex.get(selectedSceneId);
+    if (virtualIdx !== undefined) {
+      resultsVirtualList.scrollToIndex(virtualIdx, { align: "auto" });
+    }
     const timer = setTimeout(() => {
       const escapedSceneId = window.CSS?.escape ? window.CSS.escape(selectedSceneId) : selectedSceneId.replaceAll('"', '\\"');
       const el = document.querySelector(`[data-scene-id="${escapedSceneId}"]`);
@@ -1452,15 +1551,15 @@ export function ManualWorkbench({
       }
     }, 50);
     return () => clearTimeout(timer);
-  }, [selectedSceneId, firstSceneId]);
+  }, [selectedSceneId, firstSceneId, sceneIdToVirtualIndex, resultsVirtualList.scrollToIndex]);
 
   const prevResourceIdRef = React.useRef(activeResourceId);
   React.useEffect(() => {
     if (prevResourceIdRef.current !== activeResourceId) {
       prevResourceIdRef.current = activeResourceId;
-      setHoveredSceneId(null);
+      sceneHoverStoreRef.current?.setHoveredSceneId(null);
     }
-  }, [activeResourceId, setHoveredSceneId]);
+  }, [activeResourceId]);
 
   React.useEffect(() => {
     if (activeResourceId !== "auxiliary.xyz-tiles.v1") {
@@ -1551,6 +1650,7 @@ export function ManualWorkbench({
       hoveredSceneId={
         hoveredSceneId ? (identityIndex.toIdentity.get(hoveredSceneId) ?? hoveredSceneId) : null
       }
+      hoverStore={sceneHoverStoreRef.current}
       preview={mapPreviewState}
       pinnedPreviews={mapPreviewEnabled ? pinnedPreviews : []}
       onPinnedPreviewError={handlePinnedPreviewError}
@@ -2813,312 +2913,292 @@ export function ManualWorkbench({
         ) : (
           <div ref={resultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto sp-scroll-gutter pb-20">
             <div className="flex flex-col">
-              {groupedSarStacks ? (
-                groupedSarStacks.map((stack) => {
-                  const stackIds = stack.items.map((s) => s.scene_id);
-                  const groupCollapsed = collapsedStackKeys.has(stack.key);
-                  const groupHiddenOnMap = isGroupHiddenOnMap(groupMapVisibility, stack.key);
-                  const groupIsSolo = groupMapVisibility.soloGroupKey === stack.key;
-                  const stackCheckState = checkStateInScope(
-                    stackIds,
-                    checkedSceneIds,
-                    allMatchState
-                  );
-                  const allStackChecked = stackCheckState === "all";
-                  const countBadgeText = stack.confirmed
-                    ? effectiveGroupingMode === "track"
-                      ? t("mapWorkbench.results.trackGroupCount", { count: stack.items.length })
-                      : t("mapWorkbench.results.frameGroupCount", { count: stack.items.length })
-                    : effectiveGroupingMode === "track"
-                      ? isUnconfirmedTrackLabel(stack.label)
-                        ? ""
-                        : t("mapWorkbench.results.unconfirmedTrack")
-                      : isUnconfirmedStackLabel(stack.label)
-                        ? ""
-                        : t("mapWorkbench.results.unconfirmedStack");
-                  return (
-                    <div
-                      key={stack.key}
-                      data-map-hidden={groupHiddenOnMap ? "true" : "false"}
-                      className={cn(
-                        "border-b transition-opacity duration-fast",
-                        groupHiddenOnMap
-                          ? "border-dashed border-sp-line opacity-65"
-                          : "border-sp-line/60"
-                      )}
-                    >
+              {/* Virtualized scenes.map (flat list & grouped SAR stacks) */}
+              <div
+                style={{
+                  height: resultsVirtualList.totalSize,
+                  position: "relative",
+                  width: "100%",
+                }}
+              >
+                {resultsVirtualList.virtualItems.map((vItem) => {
+                  const item = virtualResultRows[vItem.index];
+                  if (!item) return null;
+                  if (item.kind === "stack-header") {
+                    const { stack } = item;
+                    const stackIds = stack.items.map((s) => s.scene_id);
+                    const groupCollapsed = collapsedStackKeys.has(stack.key);
+                    const groupHiddenOnMap = isGroupHiddenOnMap(groupMapVisibility, stack.key);
+                    const groupIsSolo = groupMapVisibility.soloGroupKey === stack.key;
+                    const stackCheckState = checkStateInScope(
+                      stackIds,
+                      checkedSceneIds,
+                      allMatchState
+                    );
+                    const allStackChecked = stackCheckState === "all";
+                    const countBadgeText = stack.confirmed
+                      ? effectiveGroupingMode === "track"
+                        ? t("mapWorkbench.results.trackGroupCount", { count: stack.items.length })
+                        : t("mapWorkbench.results.frameGroupCount", { count: stack.items.length })
+                      : effectiveGroupingMode === "track"
+                        ? isUnconfirmedTrackLabel(stack.label)
+                          ? ""
+                          : t("mapWorkbench.results.unconfirmedTrack")
+                        : isUnconfirmedStackLabel(stack.label)
+                          ? ""
+                          : t("mapWorkbench.results.unconfirmedStack");
+                    return (
                       <div
-                        data-testid={`sar-stack-group-${stack.key}`}
+                        key={item.key}
+                        ref={(el) => resultsVirtualList.measureElement(vItem.index, el)}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          transform: `translateY(${vItem.start}px)`,
+                        }}
                         data-map-hidden={groupHiddenOnMap ? "true" : "false"}
-                        data-map-solo={groupIsSolo ? "true" : "false"}
                         className={cn(
-                          "sticky top-0 z-10 flex items-center justify-between gap-1.5 backdrop-blur-xs px-2.5 xl:px-3 py-1.5 border-b text-xs",
-                          groupHiddenOnMap
-                            ? "bg-sp-surface-muted/80 border-dashed border-sp-line"
-                            : "bg-sp-surface-muted/95 border-sp-line"
+                          "transition-opacity duration-fast",
+                          groupHiddenOnMap ? "opacity-65" : ""
                         )}
                       >
-                        <button
-                          type="button"
-                          role="checkbox"
-                          data-testid={`group-select-checkbox-${stack.key}`}
-                          aria-checked={
-                            stackCheckState === "some"
-                              ? "mixed"
-                              : stackCheckState === "all"
-                                ? "true"
-                                : "false"
-                          }
-                          aria-label={
-                            allStackChecked
-                              ? t("mapWorkbench.results.unselectGroup")
-                              : t("mapWorkbench.results.selectGroup")
-                          }
-                          title={
-                            allStackChecked
-                              ? t("mapWorkbench.results.unselectGroup")
-                              : t("mapWorkbench.results.selectGroup")
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (onToggleSelectCurrentPage) {
-                              onToggleSelectCurrentPage(stackIds);
-                            } else {
-                              for (const id of stackIds) {
-                                const checked = isRowCheckedInScope(
-                                  id,
-                                  rowStates?.get(id),
-                                  checkedSceneIds,
-                                  allMatchState
-                                );
-                                if (allStackChecked ? checked : !checked) {
-                                  onToggleCheckScene(id);
+                        <div
+                          data-testid={`sar-stack-group-${stack.key}`}
+                          data-map-hidden={groupHiddenOnMap ? "true" : "false"}
+                          data-map-solo={groupIsSolo ? "true" : "false"}
+                          className={cn(
+                            "flex items-center justify-between gap-1.5 backdrop-blur-xs px-2.5 xl:px-3 py-1.5 border-b text-xs",
+                            groupHiddenOnMap
+                              ? "bg-sp-surface-muted/80 border-dashed border-sp-line"
+                              : "bg-sp-surface-muted/95 border-sp-line"
+                          )}
+                        >
+                          <button
+                            type="button"
+                            role="checkbox"
+                            data-testid={`group-select-checkbox-${stack.key}`}
+                            aria-checked={
+                              stackCheckState === "some"
+                                ? "mixed"
+                                : stackCheckState === "all"
+                                  ? "true"
+                                  : "false"
+                            }
+                            aria-label={
+                              allStackChecked
+                                ? t("mapWorkbench.results.unselectGroup")
+                                : t("mapWorkbench.results.selectGroup")
+                            }
+                            title={
+                              allStackChecked
+                                ? t("mapWorkbench.results.unselectGroup")
+                                : t("mapWorkbench.results.selectGroup")
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (onToggleSelectCurrentPage) {
+                                onToggleSelectCurrentPage(stackIds);
+                              } else {
+                                for (const id of stackIds) {
+                                  const checked = isRowCheckedInScope(
+                                    id,
+                                    rowStates?.get(id),
+                                    checkedSceneIds,
+                                    allMatchState
+                                  );
+                                  if (allStackChecked ? checked : !checked) {
+                                    onToggleCheckScene(id);
+                                  }
                                 }
                               }
-                            }
-                          }}
-                          className={cn(
-                            "w-4 h-4 rounded-[3px] flex items-center justify-center transition-colors duration-fast ease-sp shrink-0 cursor-pointer",
-                            stackCheckState !== "none"
-                              ? "bg-sp-accent-strong text-sp-accent-ink"
-                              : "bg-sp-surface text-transparent ring-1 ring-sp-line hover:ring-sp-accent"
-                          )}
-                        >
-                          {stackCheckState === "all" && <Check className="w-3 h-3 stroke-[2.5]" />}
-                          {stackCheckState === "some" && <Minus className="w-3 h-3 stroke-[2.5]" />}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => toggleStackCollapse(stack.key)}
-                          aria-expanded={!groupCollapsed}
-                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer select-none hover:opacity-85"
-                        >
-                          {groupCollapsed ? (
-                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-                          ) : (
-                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-                          )}
-                          <Layers className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
-                          <span
-                            className={cn(
-                              "truncate font-semibold",
-                              groupHiddenOnMap ? "text-sp-text-muted line-through" : "text-sp-text"
-                            )}
-                            title={stack.label}
-                          >
-                            {stack.label}
-                          </span>
-                          {countBadgeText && (
-                            <span className="shrink-0 rounded-sp-sm bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary border border-sp-line tabular-nums">
-                              {countBadgeText}
-                            </span>
-                          )}
-                        </button>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            data-testid={`group-map-eye-${stack.key}`}
-                            aria-pressed={groupHiddenOnMap}
-                            aria-label={
-                              groupHiddenOnMap
-                                ? t("mapWorkbench.results.showGroupOnMap")
-                                : t("mapWorkbench.results.hideGroupOnMap")
-                            }
-                            title={
-                              groupHiddenOnMap
-                                ? t("mapWorkbench.results.showGroupOnMap")
-                                : t("mapWorkbench.results.hideGroupOnMap")
-                            }
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleToggleGroupMapVisibility(stack.key);
                             }}
                             className={cn(
-                              "h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border transition-colors duration-fast ease-sp cursor-pointer",
-                              groupHiddenOnMap
-                                ? "border-sp-line bg-sp-surface text-sp-text-muted hover:text-sp-text hover:bg-sp-hover"
-                                : "border-transparent text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
+                              "w-4 h-4 rounded-[3px] flex items-center justify-center transition-colors duration-fast ease-sp shrink-0 cursor-pointer",
+                              stackCheckState !== "none"
+                                ? "bg-sp-accent-strong text-sp-accent-ink"
+                                : "bg-sp-surface text-transparent ring-1 ring-sp-line hover:ring-sp-accent"
                             )}
                           >
-                            {groupHiddenOnMap ? (
-                              <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                            {stackCheckState === "all" && <Check className="w-3 h-3 stroke-[2.5]" />}
+                            {stackCheckState === "some" && <Minus className="w-3 h-3 stroke-[2.5]" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleStackCollapse(stack.key)}
+                            aria-expanded={!groupCollapsed}
+                            className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer select-none hover:opacity-85"
+                          >
+                            {groupCollapsed ? (
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
                             ) : (
-                              <Eye className="h-3.5 w-3.5 shrink-0" />
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                            )}
+                            <Layers className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
+                            <span
+                              className={cn(
+                                "truncate font-semibold",
+                                groupHiddenOnMap ? "text-sp-text-muted line-through" : "text-sp-text"
+                              )}
+                              title={stack.label}
+                            >
+                              {stack.label}
+                            </span>
+                            {countBadgeText && (
+                              <span className="shrink-0 rounded-sp-sm bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary border border-sp-line tabular-nums">
+                                {countBadgeText}
+                              </span>
                             )}
                           </button>
-                          <button
-                            type="button"
-                            data-testid={`group-map-solo-${stack.key}`}
-                            aria-pressed={groupIsSolo}
-                            aria-label={
-                              groupIsSolo
-                                ? t("mapWorkbench.results.exitSoloGroupOnMap")
-                                : t("mapWorkbench.results.soloGroupOnMap")
-                            }
-                            title={
-                              groupIsSolo
-                                ? t("mapWorkbench.results.exitSoloGroupOnMap")
-                                : t("mapWorkbench.results.soloGroupOnMap")
-                            }
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleToggleGroupMapSolo(stack.key);
-                            }}
-                            className={cn(
-                              "h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border transition-colors duration-fast ease-sp cursor-pointer",
-                              groupIsSolo
-                                ? "border-sp-accent/60 bg-sp-selected text-sp-accent"
-                                : "border-transparent text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
-                            )}
-                          >
-                            <Focus className="h-3.5 w-3.5 shrink-0" />
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              data-testid={`group-map-eye-${stack.key}`}
+                              aria-pressed={groupHiddenOnMap}
+                              aria-label={
+                                groupHiddenOnMap
+                                  ? t("mapWorkbench.results.showGroupOnMap")
+                                  : t("mapWorkbench.results.hideGroupOnMap")
+                              }
+                              title={
+                                groupHiddenOnMap
+                                  ? t("mapWorkbench.results.showGroupOnMap")
+                                  : t("mapWorkbench.results.hideGroupOnMap")
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleGroupMapVisibility(stack.key);
+                              }}
+                              className={cn(
+                                "h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border transition-colors duration-fast ease-sp cursor-pointer",
+                                groupHiddenOnMap
+                                  ? "border-sp-line bg-sp-surface text-sp-text-muted hover:text-sp-text hover:bg-sp-hover"
+                                  : "border-transparent text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
+                              )}
+                            >
+                              {groupHiddenOnMap ? (
+                                <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5 shrink-0" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`group-map-solo-${stack.key}`}
+                              aria-pressed={groupIsSolo}
+                              aria-label={
+                                groupIsSolo
+                                  ? t("mapWorkbench.results.exitSoloGroupOnMap")
+                                  : t("mapWorkbench.results.soloGroupOnMap")
+                              }
+                              title={
+                                groupIsSolo
+                                  ? t("mapWorkbench.results.exitSoloGroupOnMap")
+                                  : t("mapWorkbench.results.soloGroupOnMap")
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleGroupMapSolo(stack.key);
+                              }}
+                              className={cn(
+                                "h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border transition-colors duration-fast ease-sp cursor-pointer",
+                                groupIsSolo
+                                  ? "border-sp-accent/60 bg-sp-selected text-sp-accent"
+                                  : "border-transparent text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
+                              )}
+                            >
+                              <Focus className="h-3.5 w-3.5 shrink-0" />
+                            </button>
+                          </div>
                         </div>
                       </div>
-                      {!groupCollapsed && stack.items.map((scene, sIdx) => (
-                        <CatalogResultRow
-                          key={scene.scene_id}
-                          scene={scene}
-                          className="sp-stagger-fade-row"
-                          style={{ "--row-index": Math.min(sIdx, 10) } as React.CSSProperties}
-                          batchId={shownBatchId}
-                          rowState={rowStates?.get(scene.scene_id)}
-                          task={
-                            rowStates?.get(scene.scene_id)?.task_id
-                              ? tasksById?.get(rowStates.get(scene.scene_id)!.task_id!)
-                              : undefined
-                          }
-                          isSelected={selectedSceneId === scene.scene_id}
-                          isChecked={isRowCheckedInScope(
-                            scene.scene_id,
-                            rowStates?.get(scene.scene_id),
-                            checkedSceneIds,
-                            allMatchState
-                          )}
-                          isCreating={creatingItemIds?.has(scene.scene_id)}
-                          isFailureExpanded={expandedFailureSceneIds.has(scene.scene_id)}
-                          family={activeSourceFamily}
-                          hideDownload={isSearchOnly}
-                          onToggleFailureExpand={handleToggleFailureExpand}
-                          onSelectScene={(id) => onSelectScene(id || null)}
-                          onFocusScene={handleFocusScene}
-                          onHoverChange={setHoveredSceneId}
-                          onToggleCheckScene={onToggleCheckScene}
-                          onRowAction={onRowAction}
-                          canOpticalAoiClip={canRowOpticalAoiClip ? canRowOpticalAoiClip(scene) : false}
-                          onOpticalAoiClip={onOpenRowOpticalAoiClip}
-                          onPreviewScene={onPreviewGeeScene}
-                          isPreviewPinned={pinnedPreviewIds.has(scene.scene_id)}
-                          onTogglePinPreview={
-                            scene.scene_id.startsWith("wayback::")
-                              ? undefined
-                              : togglePinPreviewScene
-                          }
-                          companionStatusText={
-                            isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
-                              ? [
-                                  isSentinel1 && companionState.preciseOrbit
-                                    ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0
-                                      ? t("panels.companionDownload.orbitMatched", { count: 1 })
-                                      : t("panels.companionDownload.orbitPending", { count: 1 })
-                                    : null,
-                                  companionState.dem ? "30m DEM" : null,
-                                  companionState.gacos ? L.gacos.syncSubmitLabel : null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(" · ")
-                              : undefined
-                          }
-                        />
-                      ))}
+                    );
+                  }
+                  const scene = item.scene;
+                  const rowIdx = item.kind === "stack-scene" ? item.sIdx : item.idx;
+                  const isStackScene = item.kind === "stack-scene";
+                  return (
+                    <div
+                      key={item.key}
+                      ref={(el) => resultsVirtualList.measureElement(vItem.index, el)}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${vItem.start}px)`,
+                      }}
+                      className={cn(isStackScene && item.groupHiddenOnMap && "opacity-65")}
+                    >
+                      <CatalogResultRow
+                        scene={scene}
+                        className="sp-stagger-fade-row"
+                        style={{ "--row-index": Math.min(rowIdx, 10) } as React.CSSProperties}
+                        batchId={shownBatchId}
+                        rowState={rowStates?.get(scene.scene_id)}
+                        task={
+                          rowStates?.get(scene.scene_id)?.task_id
+                            ? tasksById?.get(rowStates.get(scene.scene_id)!.task_id!)
+                            : undefined
+                        }
+                        isSelected={selectedSceneId === scene.scene_id}
+                        isChecked={isRowCheckedInScope(
+                          scene.scene_id,
+                          rowStates?.get(scene.scene_id),
+                          checkedSceneIds,
+                          allMatchState
+                        )}
+                        isCreating={creatingItemIds?.has(scene.scene_id)}
+                        isFailureExpanded={expandedFailureSceneIds.has(scene.scene_id)}
+                        family={activeSourceFamily}
+                        hideDownload={isSearchOnly}
+                        onToggleFailureExpand={handleToggleFailureExpand}
+                        onSelectScene={handleSelectSceneRow}
+                        onFocusScene={handleFocusScene}
+                        onHoverChange={handleHoverSceneChange}
+                        onToggleCheckScene={onToggleCheckScene}
+                        onRowAction={onRowAction}
+                        canOpticalAoiClip={canRowOpticalAoiClip ? canRowOpticalAoiClip(scene) : false}
+                        onOpticalAoiClip={onOpenRowOpticalAoiClip}
+                        onPreviewScene={
+                          !isStackScene && scene.scene_id.startsWith("wayback::")
+                            ? onPreviewWaybackScene
+                            : onPreviewGeeScene
+                        }
+                        isPreviewPinned={
+                          !isStackScene && scene.scene_id.startsWith("wayback::")
+                            ? Boolean(
+                                waybackPreviewActive &&
+                                  scene.scene_id === `wayback::${waybackTimelineCtx?.activeVersionId ?? ""}`,
+                              )
+                            : pinnedPreviewIds.has(scene.scene_id)
+                        }
+                        onTogglePinPreview={
+                          scene.scene_id.startsWith("wayback::")
+                            ? undefined
+                            : togglePinPreviewScene
+                        }
+                        companionStatusText={
+                          isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
+                            ? [
+                                isSentinel1 && companionState.preciseOrbit
+                                  ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0
+                                    ? t("panels.companionDownload.orbitMatched", { count: 1 })
+                                    : t("panels.companionDownload.orbitPending", { count: 1 })
+                                  : null,
+                                companionState.dem ? "30m DEM" : null,
+                                companionState.gacos ? L.gacos.syncSubmitLabel : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")
+                            : undefined
+                        }
+                      />
                     </div>
                   );
-                })
-              ) : (
-                /* scenes.map (accumulated items) */
-                sortedScenes.map((scene, idx) => (
-                  <CatalogResultRow
-                    key={scene.scene_id}
-                    scene={scene}
-                    className="sp-stagger-fade-row"
-                    style={{ "--row-index": Math.min(idx, 10) } as React.CSSProperties}
-                    batchId={shownBatchId}
-                    rowState={rowStates?.get(scene.scene_id)}
-                    task={
-                      rowStates?.get(scene.scene_id)?.task_id
-                        ? tasksById?.get(rowStates.get(scene.scene_id)!.task_id!)
-                        : undefined
-                    }
-                    isSelected={selectedSceneId === scene.scene_id}
-                    isChecked={isRowCheckedInScope(scene.scene_id, rowStates?.get(scene.scene_id), checkedSceneIds, allMatchState)}
-                    isCreating={creatingItemIds?.has(scene.scene_id)}
-                    isFailureExpanded={expandedFailureSceneIds.has(scene.scene_id)}
-                    family={activeSourceFamily}
-                    hideDownload={isSearchOnly}
-                    onToggleFailureExpand={handleToggleFailureExpand}
-                    onSelectScene={(id) => onSelectScene(id || null)}
-                    onFocusScene={handleFocusScene}
-                    onHoverChange={setHoveredSceneId}
-                    onToggleCheckScene={onToggleCheckScene}
-                    onRowAction={onRowAction}
-                    canOpticalAoiClip={canRowOpticalAoiClip ? canRowOpticalAoiClip(scene) : false}
-                    onOpticalAoiClip={onOpenRowOpticalAoiClip}
-                    onPreviewScene={
-                      scene.scene_id.startsWith("wayback::")
-                        ? onPreviewWaybackScene
-                        : onPreviewGeeScene
-                    }
-                    isPreviewPinned={
-                      scene.scene_id.startsWith("wayback::")
-                        ? Boolean(
-                            waybackPreviewActive &&
-                              scene.scene_id === `wayback::${waybackTimelineCtx?.activeVersionId ?? ""}`,
-                          )
-                        : pinnedPreviewIds.has(scene.scene_id)
-                    }
-                    onTogglePinPreview={
-                      scene.scene_id.startsWith("wayback::")
-                        ? undefined
-                        : togglePinPreviewScene
-                    }
-                    companionStatusText={
-                      isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
-                        ? [
-                            isSentinel1 && companionState.preciseOrbit
-                              ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0
-                                ? t("panels.companionDownload.orbitMatched", { count: 1 })
-                                : t("panels.companionDownload.orbitPending", { count: 1 })
-                              : null,
-                            companionState.dem ? "30m DEM" : null,
-                            companionState.gacos ? L.gacos.syncSubmitLabel : null,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")
-                        : undefined
-                    }
-                  />
-                ))
-              )}
+                })}
+              </div>
               {arrival !== "ready" && !loadMoreError && (
                 <div
                   data-testid="result-page-loading"

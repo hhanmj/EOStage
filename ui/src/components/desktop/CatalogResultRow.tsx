@@ -103,7 +103,7 @@ export function ProductName({ value }: { value: string }) {
   );
 }
 
-export function CatalogResultRow({
+export const CatalogResultRow = React.memo(function CatalogResultRow({
   scene,
   batchId,
   rowState,
@@ -833,4 +833,4 @@ export function CatalogResultRow({
       </div>
     </div>
   );
-}
+});
