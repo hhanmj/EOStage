@@ -195,6 +195,16 @@ export function InsarProcessingPage({
   const [inversionRuntime, setInversionRuntime] =
     useState<InsarInversionRuntimeSummary | null>(null);
 
+  const refreshEntryStackCount = useCallback(async () => {
+    if (!(isTauriDesktopHost() || hasIfgManifestTestAdapterForTests())) return;
+    try {
+      const res = await ifgManifestList();
+      setEntryStackCount(res.stacks.length);
+    } catch {
+      // Non-fatal; the manifest panel surfaces its own errors.
+    }
+  }, []);
+
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
@@ -223,19 +233,11 @@ export function InsarProcessingPage({
         }
       });
 
-    if (isTauriDesktopHost() || hasIfgManifestTestAdapterForTests()) {
-      ifgManifestList()
-        .then((res) => {
-          if (!cancelled) {
-            setEntryStackCount(res.stacks.length);
-          }
-        })
-        .catch(() => {});
-    }
+    void refreshEntryStackCount();
     return () => {
       cancelled = true;
     };
-  }, [active, inspectExternalGisOverride]);
+  }, [active, inspectExternalGisOverride, refreshEntryStackCount]);
 
   useEffect(() => {
     if (focusTabRequest?.tab) {
@@ -435,8 +437,9 @@ export function InsarProcessingPage({
   // every page render (which could otherwise re-issue getState repeatedly).
   const handlePanelDownloadCompleted = useCallback(() => {
     void refreshLocalState();
+    void refreshEntryStackCount();
     onDownloadCompleted?.();
-  }, [refreshLocalState, onDownloadCompleted]);
+  }, [refreshLocalState, refreshEntryStackCount, onDownloadCompleted]);
 
   useEffect(() => {
     let cancelled = false;

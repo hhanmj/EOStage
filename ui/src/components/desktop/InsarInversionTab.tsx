@@ -96,7 +96,7 @@ export interface InsarInversionRuntimeSummary {
   mintpyReady: boolean;
   envLabel: string;
   probing: boolean;
-  stackCount: number;
+  stackCount: number | null;
   activeStackName: string | null;
   pipelineState: string | null;
   hasResults: boolean;
@@ -361,6 +361,18 @@ export function InsarInversionTab({
     void refreshManifest();
   }, [active, jobsDownloadSig, refreshManifest, usingBridgeFallback]);
 
+  // Hidden on Steps 01/02: still refresh on a real download-signature change
+  // once the manifest was loaded at least once, so Step 03's badge updates
+  // live after Step 02 downloads complete.
+  const lastHiddenManifestSigRef = useRef<string | null>(jobsDownloadSig);
+  useEffect(() => {
+    const prevSig = lastHiddenManifestSigRef.current;
+    lastHiddenManifestSigRef.current = jobsDownloadSig;
+    if (active || usingBridgeFallback) return;
+    if (!hasLoadedManifestOnce || prevSig === jobsDownloadSig) return;
+    void refreshManifest();
+  }, [active, hasLoadedManifestOnce, jobsDownloadSig, refreshManifest, usingBridgeFallback]);
+
   useEffect(() => {
     if (!hasLoadedManifestOnce || loadingManifest) return;
     if (manifestStacks.length === 0) {
@@ -528,7 +540,7 @@ export function InsarInversionTab({
         activeCondaEnvInfo?.name ||
         (hasMintpy ? t("panels.hyp3.inversionEnvReady") : t("panels.hyp3.inversionEnvMissing")),
       probing: probingEnv,
-      stackCount: manifestStacks.length,
+      stackCount: hasLoadedManifestOnce ? manifestStacks.length : null,
       activeStackName: activeStack?.name ?? null,
       pipelineState: effectiveState === "idle" ? null : effectiveState,
       hasResults: Boolean(overviewData && activePipelineWs),
@@ -568,6 +580,7 @@ export function InsarInversionTab({
     hasMintpy,
     manifestError,
     manifestErrorCode,
+    hasLoadedManifestOnce,
     manifestStacks.length,
     onRuntimeStatusChange,
     overviewData,

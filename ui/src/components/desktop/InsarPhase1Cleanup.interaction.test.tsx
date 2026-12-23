@@ -1142,3 +1142,51 @@ test("Phase 1 (h3): multi-Conda machines keep the insar-conda-env-select accessi
     cleanup();
   }
 });
+
+test("Phase 1 (j): hidden Step 01/02 mount keeps the real Step 03 stack count instead of (0)", async () => {
+  const secondStack: IfgStackSummary = {
+    ...PHASE1_STACK,
+    stack_id: "stack-phase1-b",
+    name: "batch-phase1-b",
+  };
+  installInsarAdapters(PHASE1_STACK, undefined, {
+    ifg: {
+      listManifests: async () => ({
+        manifest_path: "/tmp/ifg_product_manifest.v1.json",
+        reconciled_hyp3_count: 0,
+        stacks: [PHASE1_STACK, secondStack],
+      }),
+    },
+  });
+  const view = render(
+    <InsarProcessingPage
+      scenes={[]}
+      onOpenAccountSettings={() => {}}
+      inspectExternalGisOverride={async () => MINTBY_ENV_REPORT}
+    />,
+  );
+  try {
+    // Starts on Step 01 while InsarInversionTab is mounted hidden (manifest not loaded there yet).
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-compose-subview-plan") !== null);
+      const step03 = view.getByTestId("insar-module-03-btn");
+      assert.ok(
+        step03.textContent?.includes("(2)"),
+        `expected Step 03 badge to show (2), got: ${step03.textContent}`,
+      );
+      assert.equal(step03.textContent?.includes("(0)"), false);
+      assert.equal(step03.getAttribute("data-active"), "false");
+    });
+
+    // Switching to Step 02 keeps the real stack count while the Inversion tab stays hidden.
+    fireEvent.click(view.getByTestId("insar-compose-subview-jobs"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("hyp3-jobs-panel") !== null);
+      const step03 = view.getByTestId("insar-module-03-btn");
+      assert.ok(step03.textContent?.includes("(2)"));
+      assert.equal(step03.textContent?.includes("(0)"), false);
+    });
+  } finally {
+    cleanup();
+  }
+});
