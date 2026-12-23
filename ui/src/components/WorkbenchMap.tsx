@@ -2804,9 +2804,22 @@ function WorkbenchMapComponent({
         (overlayUrl.length > 0 && entry.url?.trim() === overlayUrl),
     );
   }, [effectiveGeodataOverlay, pinnedPreviews]);
+  const isGeodataOverlayDuplicatedByGeeTileLayer = useMemo(() => {
+    if (!effectiveGeodataOverlay || effectiveGeodataOverlay.tileUrlTemplate) return false;
+    if (!effectiveGeodataOverlay.id.startsWith("gee-composite::")) return false;
+    const overlayAssetId = effectiveGeodataOverlay.id.slice("gee-composite::".length).trim();
+    const overlayUrl = effectiveGeodataOverlay.previewDataUrl?.trim() || "";
+    return geeLayerSnap.layers.some(
+      (layer) =>
+        Boolean(layer.tileUrlTemplate) &&
+        ((overlayAssetId.length > 0 && layer.datasetId === overlayAssetId) ||
+          (overlayUrl.length > 0 && layer.previewDataUrl?.trim() === overlayUrl)),
+    );
+  }, [effectiveGeodataOverlay, geeLayerSnap.layers]);
   const hasGeodataOverlayAvailable = Boolean(
     effectiveGeodataOverlay &&
       !isGeodataOverlayDuplicatedByPinned &&
+      !isGeodataOverlayDuplicatedByGeeTileLayer &&
       (effectiveGeodataOverlay.tileUrlTemplate ||
         (effectiveGeodataOverlay.previewDataUrl && isValidBbox(renderedGeodataOverlayBbox))),
   );
@@ -4587,6 +4600,13 @@ function WorkbenchMapComponent({
         onSetLayerAsAoi={handleSetLayerAsAoi}
         probeModeActive={geeProbeMode}
         onToggleProbeMode={() => setGeeProbeMode((prev) => !prev)}
+        bottomOffsetClassName={
+          declutter
+            ? geodataOverlayToggleChip || topControls
+              ? "bottom-[7.5rem]"
+              : "bottom-[5.25rem]"
+            : "bottom-9"
+        }
       />
       )}
 

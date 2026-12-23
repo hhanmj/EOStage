@@ -625,7 +625,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     afterEnd: "後期終了日",
     maxCloudLabel: "雲量上限 ({cloud}%)",
     areaThresholdLabel: "面積集計しきい値（任意）",
-    areaThresholdPlaceholder: "例: 0.2 (km²)",
+    areaThresholdPlaceholder: "例: 0.2",
     currentExtentSelected: "現在の範囲：{aoi}",
     drawnAoiFallback: "選択済み対象領域",
     defaultHefeiExtent: "現在の範囲：合肥サンプル領域（地図での枠選択や地域検索で更新可能）",

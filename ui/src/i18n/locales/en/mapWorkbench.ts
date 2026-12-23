@@ -631,7 +631,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     afterEnd: "After End",
     maxCloudLabel: "Max Cloud ({cloud}%)",
     areaThresholdLabel: "Area Threshold (optional)",
-    areaThresholdPlaceholder: "e.g., 0.2 for km²",
+    areaThresholdPlaceholder: "e.g. 0.2",
     currentExtentSelected: "Extent: {aoi}",
     drawnAoiFallback: "Selected study AOI",
     defaultHefeiExtent: "Extent: Default Hefei sample area (draw on map or search region to update)",

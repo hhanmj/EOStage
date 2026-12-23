@@ -146,6 +146,7 @@ export function GeeLayerStackHud({
   onSetLayerAsAoi,
   probeModeActive = false,
   onToggleProbeMode,
+  bottomOffsetClassName = "bottom-9",
 }: {
   workspaceId?: MapWorkspaceId;
   swipeLeftLayer?: MapSwipeLayerSpec | null;
@@ -156,6 +157,7 @@ export function GeeLayerStackHud({
   onSetLayerAsAoi?: (layer: GeeMapLayerItem) => void;
   probeModeActive?: boolean;
   onToggleProbeMode?: () => void;
+  bottomOffsetClassName?: string;
 } = {}) {
   const { t } = useI18n();
   const { layers, swipe } = useGeeLayerStore(workspaceId);
@@ -461,7 +463,10 @@ export function GeeLayerStackHud({
 
       {layers.length > 0 && (
       <div
-        className="pointer-events-auto absolute bottom-9 left-3 z-[630] flex flex-col items-start gap-2"
+        className={cn(
+          "pointer-events-auto absolute left-3 z-[630] flex flex-col items-start gap-2",
+          bottomOffsetClassName,
+        )}
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}

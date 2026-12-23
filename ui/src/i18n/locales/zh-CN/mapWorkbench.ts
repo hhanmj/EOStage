@@ -623,7 +623,7 @@ export const mapWorkbench = {
     afterEnd: "后一期终点",
     maxCloudLabel: "云量上限 ({cloud}%)",
     areaThresholdLabel: "面积统计阈值 (可选)",
-    areaThresholdPlaceholder: "如 0.2（单位 km²）",
+    areaThresholdPlaceholder: "如 0.2",
     currentExtentSelected: "当前范围：{aoi}",
     drawnAoiFallback: "已框选研究区",
     defaultHefeiExtent: "当前范围：默认合肥示例区（可在地图框选或搜行政区更新）",

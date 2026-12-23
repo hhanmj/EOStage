@@ -2179,6 +2179,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return;
     }
     const meta = (activeScene.native_metadata || {}) as Record<string, unknown>;
+    const hasLiveGeeTiles =
+      typeof meta.tile_url_template === "string" && meta.tile_url_template.trim().length > 0;
+    if (activeScene.scene_id.startsWith("gee-composite::") && hasLiveGeeTiles) {
+      // Live GEE XYZ tiles are owned by `GeeLayerStackHud` / `mapLayerStore`; never mount a
+      // duplicate static PNG `geodataRasterOverlay` on top (which would hide dynamic restyles).
+      setGeodataRasterOverlay((prev) =>
+        prev && prev.id.startsWith("gee-composite::") ? null : prev,
+      );
+      return;
+    }
     const previewUrl =
       thumbnailUrlFor(activeScene) ||
       (typeof meta.preview_url === "string" && meta.preview_url.trim()
