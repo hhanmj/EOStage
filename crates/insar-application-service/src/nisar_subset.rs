@@ -3051,7 +3051,22 @@ pub(crate) fn validate_source_projection_v2(
         && text("quality_status") == Some(NISAR_VALIDATED_QUALITY_STATUS)
         && resolved.crid != NISAR_P05023_CRID
         && asset.reference.collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID;
-    if !common_matches || (!provisional && !validated) {
+    let active_overlay = if !provisional && !validated {
+        text("collection_profile_id").is_some_and(|pid| {
+            insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_profile(
+                &asset.reference.collection_id,
+                pid,
+            )
+            .is_some_and(|spec| {
+                spec.supports_client_subset_v2
+                    && text("logical_dataset") == Some(spec.logical_dataset.as_str())
+                    && text("quality_status") == Some(spec.quality_status.as_str())
+            })
+        })
+    } else {
+        false
+    };
+    if !common_matches || (!provisional && !validated && !active_overlay) {
         return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
     }
     Ok(())
@@ -3168,13 +3183,17 @@ fn validate_source_projection(
             NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
         )
     });
+    let logical_matches = item.metadata.get("logical_dataset").and_then(Value::as_str)
+        == Some(NISAR_LOGICAL_DATASET)
+        || text("logical_dataset")
+            .is_some_and(insar_provider::asf::nisar_catalog::is_active_nisar_rslc_logical_dataset);
     if item.provider_id != NISAR_PROVIDER_ID
-        || item.metadata.get("logical_dataset").and_then(Value::as_str)
-            != Some(NISAR_LOGICAL_DATASET)
+        || !logical_matches
         || text("processing_level") != Some(NISAR_REQUIRED_PRODUCT_TYPE)
         || text("production_configuration") != Some("PR")
         || !resolved.is_some_and(|profile| {
-            profile.crid != NISAR_P05036_CRID
+            (text("logical_dataset") != Some(NISAR_LOGICAL_DATASET)
+                || profile.crid != NISAR_P05036_CRID)
                 && nisar_granule_crid_matches(&item.display_name, &profile.crid)
         })
     {

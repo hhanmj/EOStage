@@ -401,6 +401,19 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
             _ => return Err(invalid("NISAR 裁剪来源的发布版本不受支持")),
         }
     };
+    let active_overlay_spec = if (collection_concept_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID
+        && short_name == NISAR_VALIDATED_COLLECTION_SHORT_NAME)
+        || (collection_concept_id == NISAR_NATIVE_COLLECTION_ID
+            && short_name == NISAR_COLLECTION_SHORT_NAME)
+    {
+        None
+    } else {
+        insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_short_name(
+            collection_concept_id,
+            short_name,
+        )
+        .filter(|spec| spec.supports_client_subset_v2)
+    };
     let (
         native_collection_id,
         logical_dataset,
@@ -408,7 +421,21 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
         quality_status,
         expected_short_name,
         remote_subset_policy_id,
-    ) = if is_validated {
+    ) = if let Some(ref spec) = active_overlay_spec {
+        let policy_id = if spec.quality_status == NISAR_VALIDATED_QUALITY_STATUS {
+            NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID
+        } else {
+            NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID
+        };
+        (
+            spec.native_collection_id.as_str(),
+            spec.logical_dataset.as_str(),
+            spec.profile_id.as_str(),
+            spec.quality_status.as_str(),
+            spec.short_name.as_str(),
+            policy_id,
+        )
+    } else if is_validated {
         (
             NISAR_VALIDATED_NATIVE_COLLECTION_ID,
             NISAR_VALIDATED_LOGICAL_DATASET,

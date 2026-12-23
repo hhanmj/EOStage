@@ -726,14 +726,27 @@ impl LiveCatalogSearch for AsfCatalogClient {
         cancelled: &(dyn Fn() -> bool + Sync),
         progress: &dyn Fn(CatalogSearchProviderProgress),
     ) -> ProviderResult<CatalogSearchResponse> {
-        let (route, profile) = resolve_asf_typed_catalogue_profile(query)?;
-        match route {
-            AsfTypedCatalogueRoute::Alos2 => {
+        match resolve_asf_typed_catalogue_profile(query) {
+            Ok((AsfTypedCatalogueRoute::Alos2, profile)) => {
                 self.search_alos2_with_progress(query, profile, cancelled, progress)
             }
-            AsfTypedCatalogueRoute::Nisar => {
+            Ok((AsfTypedCatalogueRoute::Nisar, profile)) => {
                 self.search_nisar_with_progress(query, profile, cancelled, progress)
             }
+            Err(err) if err.code == "CATALOGUE_ROUTE_UNAVAILABLE" => {
+                if let Some(active_spec) =
+                    insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                        &query.logical_dataset,
+                        &query.provider_id,
+                        &query.native_collection_id,
+                    )
+                {
+                    self.search_nisar_active_overlay(query, &active_spec, cancelled, progress)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
         }
     }
 }
@@ -1074,6 +1087,16 @@ impl LiveCatalogSearch for ProductionCatalogRouter {
             | (NISAR_LOGICAL_DATASET, NISAR_PROVIDER_ID, NISAR_NATIVE_COLLECTION_ID) => {
                 self.asf.search_catalog(query, cancelled)
             }
+            (logical_dataset, provider_id, native_collection_id)
+                if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                    logical_dataset,
+                    provider_id,
+                    native_collection_id,
+                )
+                .is_some() =>
+            {
+                self.asf.search_catalog(query, cancelled)
+            }
             (BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_PROVIDER_ID, BHOONIDHI_NATIVE_COLLECTION_ID) => {
                 self.bhoonidhi
                     .as_ref()
@@ -1241,6 +1264,17 @@ impl LiveCatalogSearch for ProductionCatalogRouter {
             | (NISAR_LOGICAL_DATASET, NISAR_PROVIDER_ID, NISAR_NATIVE_COLLECTION_ID) => self
                 .asf
                 .search_catalog_streaming(query, cancelled, sink, progress),
+            (logical_dataset, provider_id, native_collection_id)
+                if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                    logical_dataset,
+                    provider_id,
+                    native_collection_id,
+                )
+                .is_some() =>
+            {
+                self.asf
+                    .search_catalog_streaming(query, cancelled, sink, progress)
+            }
             (BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_PROVIDER_ID, BHOONIDHI_NATIVE_COLLECTION_ID) => {
                 self.bhoonidhi
                     .as_ref()
@@ -1278,6 +1312,17 @@ impl LiveCatalogSearch for ProductionCatalogRouter {
             | (NISAR_LOGICAL_DATASET, NISAR_PROVIDER_ID, NISAR_NATIVE_COLLECTION_ID) => self
                 .asf
                 .search_catalog_with_progress(query, cancelled, progress),
+            (logical_dataset, provider_id, native_collection_id)
+                if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                    logical_dataset,
+                    provider_id,
+                    native_collection_id,
+                )
+                .is_some() =>
+            {
+                self.asf
+                    .search_catalog_with_progress(query, cancelled, progress)
+            }
             (BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_PROVIDER_ID, BHOONIDHI_NATIVE_COLLECTION_ID) => {
                 self.bhoonidhi
                     .as_ref()

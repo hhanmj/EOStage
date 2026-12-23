@@ -163,7 +163,7 @@ pub fn map_nisar_rslc_umm_granule_for_active(
         .ok_or_else(|| scope_error("footprint"))?;
 
     let product_key =
-        provider_product_key(NISAR_PROVIDER_ID, NISAR_NATIVE_COLLECTION_ID, &concept_id)
+        provider_product_key(NISAR_PROVIDER_ID, &spec.native_collection_id, &concept_id)
             .map_err(|_| product_identity_error("provider_product_key"))?;
     let graph = classify_nisar_assets(
         envelope.granule.get("assets").unwrap_or(&Value::Null),

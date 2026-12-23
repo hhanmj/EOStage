@@ -148,6 +148,39 @@ fn live_geolocation_product_profile_for_identity<'a>(
                 identity.crid.as_str(),
             ))
         }
+        (NISAR_PROVIDER_ID, collection_id, profile_id, quality_status)
+            if swath == NISAR_SUBSET_SWATH
+                && matches!(
+                    quality_status,
+                    NisarSubsetQualityStatusV2::Validated | NisarSubsetQualityStatusV2::Provisional
+                )
+                && crate::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_profile(
+                    collection_id,
+                    profile_id,
+                )
+                .is_some_and(|spec| {
+                    spec.supports_client_subset_v2
+                        && spec
+                            .quality_status
+                            .eq_ignore_ascii_case(match quality_status {
+                                NisarSubsetQualityStatusV2::Validated => "Validated",
+                                NisarSubsetQualityStatusV2::Provisional => "Provisional",
+                            })
+                })
+                && NisarRslcProductSpecificationProfileRegistry
+                    .resolve_v2_release(
+                        &identity.crid,
+                        Some(&identity.product_specification_version),
+                        NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+                    )
+                    .is_some()
+                && supported_dataset_polarizations(frequency).contains(&polarization) =>
+        {
+            Ok((
+                identity.product_specification_version.as_str(),
+                identity.crid.as_str(),
+            ))
+        }
         (
             "isro.nrsc.bhoonidhi",
             "NISAR_SSAR_RSLC",
@@ -296,8 +329,8 @@ pub fn prepare_nisar_subset_intent_v2(
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: snapshot_item.provider_id.clone(),
-            collection_id: collection_id.to_owned(),
-            collection_profile_id: collection_profile_id.to_owned(),
+            collection_id,
+            collection_profile_id,
             provider_product_id: asset.reference.provider_product_id.clone(),
             provider_product_key: asset.reference.provider_product_key.clone(),
             product_specification_version,
@@ -643,13 +676,7 @@ pub fn plan_nisar_subset(
 
 fn source_product_profile(
     item: &SnapshotItem,
-) -> ProviderResult<(
-    &'static str,
-    &'static str,
-    String,
-    String,
-    NisarSubsetQualityStatusV2,
-)> {
+) -> ProviderResult<(String, String, String, String, NisarSubsetQualityStatusV2)> {
     if item.provider_id != NISAR_PROVIDER_ID {
         return Err(not_supported("provider"));
     }
@@ -693,43 +720,79 @@ fn source_product_profile(
         && policy.collection_profile_id.as_deref() == Some(NISAR_VALIDATED_PROFILE_ID)
         && metadata_text(item, "collection_profile_id") == Some(NISAR_VALIDATED_PROFILE_ID)
         && resolved.crid != NISAR_P05023_CRID;
-    if !common_matches || (!provisional && !validated) {
+    if !common_matches {
         return Err(not_supported("product_scope"));
     }
-    // `logical_dataset` and `quality_status` are derived from the frozen
-    // collection profile bound above. Catalog snapshots may omit them, but a
-    // snapshot that carries one must still agree with its profile, so a
-    // mismatched label stays fail-closed.
-    let (logical_dataset, quality_status) = if provisional {
-        (NISAR_LOGICAL_DATASET, NISAR_QUALITY_STATUS)
-    } else {
-        (
-            NISAR_VALIDATED_LOGICAL_DATASET,
-            NISAR_VALIDATED_QUALITY_STATUS,
+    if provisional || validated {
+        // `logical_dataset` and `quality_status` are derived from the frozen
+        // collection profile bound above. Catalog snapshots may omit them, but a
+        // snapshot that carries one must still agree with its profile, so a
+        // mismatched label stays fail-closed.
+        let (logical_dataset, quality_status) = if provisional {
+            (NISAR_LOGICAL_DATASET, NISAR_QUALITY_STATUS)
+        } else {
+            (
+                NISAR_VALIDATED_LOGICAL_DATASET,
+                NISAR_VALIDATED_QUALITY_STATUS,
+            )
+        };
+        if metadata_text(item, "logical_dataset").is_some_and(|value| value != logical_dataset)
+            || metadata_text(item, "quality_status").is_some_and(|value| value != quality_status)
+        {
+            return Err(not_supported("product_scope"));
+        }
+        return if provisional {
+            Ok((
+                NISAR_NATIVE_COLLECTION_ID.to_owned(),
+                NISAR_PROFILE_ID.to_owned(),
+                resolved.crid,
+                resolved.product_specification_version,
+                NisarSubsetQualityStatusV2::Provisional,
+            ))
+        } else {
+            Ok((
+                NISAR_VALIDATED_NATIVE_COLLECTION_ID.to_owned(),
+                NISAR_VALIDATED_PROFILE_ID.to_owned(),
+                resolved.crid,
+                resolved.product_specification_version,
+                NisarSubsetQualityStatusV2::Validated,
+            ))
+        };
+    }
+
+    let profile_id = policy
+        .collection_profile_id
+        .as_deref()
+        .filter(|pid| metadata_text(item, "collection_profile_id") == Some(*pid))
+        .ok_or_else(|| not_supported("product_scope"))?;
+    let active_spec =
+        crate::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_profile(
+            &asset.reference.collection_id,
+            profile_id,
         )
-    };
-    if metadata_text(item, "logical_dataset").is_some_and(|value| value != logical_dataset)
-        || metadata_text(item, "quality_status").is_some_and(|value| value != quality_status)
+        .filter(|spec| spec.supports_client_subset_v2)
+        .ok_or_else(|| not_supported("product_scope"))?;
+    if metadata_text(item, "logical_dataset")
+        .is_some_and(|value| value != active_spec.logical_dataset.as_str())
+        || metadata_text(item, "quality_status")
+            .is_some_and(|value| value != active_spec.quality_status.as_str())
     {
         return Err(not_supported("product_scope"));
     }
-    if provisional {
-        Ok((
-            NISAR_NATIVE_COLLECTION_ID,
-            NISAR_PROFILE_ID,
-            resolved.crid,
-            resolved.product_specification_version,
-            NisarSubsetQualityStatusV2::Provisional,
-        ))
+    let quality = if active_spec.quality_status == NISAR_VALIDATED_QUALITY_STATUS {
+        NisarSubsetQualityStatusV2::Validated
+    } else if active_spec.quality_status == NISAR_QUALITY_STATUS {
+        NisarSubsetQualityStatusV2::Provisional
     } else {
-        Ok((
-            NISAR_VALIDATED_NATIVE_COLLECTION_ID,
-            NISAR_VALIDATED_PROFILE_ID,
-            resolved.crid,
-            resolved.product_specification_version,
-            NisarSubsetQualityStatusV2::Validated,
-        ))
-    }
+        return Err(not_supported("product_scope"));
+    };
+    Ok((
+        active_spec.native_collection_id,
+        active_spec.profile_id,
+        resolved.crid,
+        resolved.product_specification_version,
+        quality,
+    ))
 }
 
 fn validate_supported_snapshot(item: &SnapshotItem) -> ProviderResult<()> {

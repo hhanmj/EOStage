@@ -6218,7 +6218,9 @@ pub async fn shell_refresh_control_plane(
         let state = app.state::<ApplicationServiceState>();
         let app_data_dir = crate::application::resolve_app_data_dir(&state);
         let result = crate::control_plane::refresh_now(&app_data_dir);
-        if result.outcome == "updated" {
+        if result.outcome == "updated"
+            || (result.outcome == "fallback_embedded" && result.previous_revision > 0)
+        {
             crate::control_plane::emit_updated_event(
                 &app,
                 &result.status,

@@ -10,10 +10,11 @@
 //! - Live `RwLock<Arc<...>>` hot-swap fanout to `ResourceRegistry`, `nisar_catalog`,
 //!   and `execution_policy::nisar`.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -23,11 +24,14 @@ use insar_core::control_plane_overlay::{
     EMBEDDED_OVERLAY_BASELINE_REVISION, MAX_REFRESH_HINT_SECONDS, MIN_REFRESH_HINT_SECONDS,
 };
 use insar_core::ed25519_trust::{TrustedEd25519Key, MAX_SIGNATURE_BYTES, MAX_SIGNED_JSON_BYTES};
-use insar_core::ResourceRegistry;
-use insar_download::{apply_nisar_overlay_policies, reset_nisar_overlay_policies};
+use insar_core::{set_active_control_plane_overlay_revision, ResourceRegistry};
+use insar_download::{
+    commit_nisar_overlay_policies, reset_nisar_overlay_policies, stage_nisar_overlay_policies,
+    NisarOverlayCollectionPolicy,
+};
 use insar_provider::asf::nisar_catalog::{
-    apply_nisar_catalog_overlay, apply_provider_collection_bindings_overlay,
-    reset_nisar_catalog_to_embedded, reset_provider_collection_bindings_to_embedded,
+    commit_nisar_catalog, reset_nisar_catalog_to_embedded, stage_nisar_catalog_overlay,
+    NisarProductCatalogRecord,
 };
 use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH};
 use reqwest::redirect::Policy as RedirectPolicy;
@@ -184,7 +188,7 @@ fn reset_all_overlays_to_embedded() {
     let _ = ResourceRegistry::reset_active_to_embedded();
     reset_nisar_catalog_to_embedded();
     reset_nisar_overlay_policies();
-    reset_provider_collection_bindings_to_embedded();
+    set_active_control_plane_overlay_revision(EMBEDDED_OVERLAY_BASELINE_REVISION);
 }
 
 /// Return the currently active control-plane status snapshot.
@@ -405,40 +409,65 @@ fn verify_overlay_pair(
     }
 }
 
-/// Unconditionally rebuild all runtime overlay registries from the compiled
-/// baseline so clearing/emptying any vector in a newer revision removes stale
-/// entries from prior revisions immediately (matching cold-start behavior).
-fn apply_verified_overlay_to_runtime(overlay: &ControlPlaneOverlayV1) -> Result<(), String> {
-    if overlay
-        .catalog_overlays
-        .resource_registry_patches
-        .is_empty()
-    {
-        ResourceRegistry::reset_active_to_embedded()?;
-    } else {
-        ResourceRegistry::apply_overlay_patches(
-            &overlay.catalog_overlays.resource_registry_patches,
-        )?;
-    }
-    if overlay.catalog_overlays.nisar_l_band_collections.is_empty() {
-        reset_nisar_catalog_to_embedded();
-        reset_nisar_overlay_policies();
-    } else {
-        apply_nisar_catalog_overlay(&overlay.catalog_overlays.nisar_l_band_collections)?;
-        apply_nisar_overlay_policies(&overlay.catalog_overlays.nisar_l_band_collections);
-    }
-    if overlay
+struct StagedOverlay {
+    registry: Arc<ResourceRegistry>,
+    catalog: Option<Arc<Vec<NisarProductCatalogRecord>>>,
+    policies: Option<Arc<HashMap<String, NisarOverlayCollectionPolicy>>>,
+}
+
+/// Build and semantically validate every runtime overlay replacement in memory
+/// WITHOUT mutating any live global slot or touching disk. Once validated,
+/// callers persist atomically and invoke [`commit_staged_overlay`] infallibly.
+fn stage_verified_overlay(overlay: &ControlPlaneOverlayV1) -> Result<StagedOverlay, String> {
+    if !overlay
         .catalog_overlays
         .provider_collection_bindings
         .is_empty()
     {
-        reset_provider_collection_bindings_to_embedded();
-    } else {
-        apply_provider_collection_bindings_overlay(
-            &overlay.catalog_overlays.provider_collection_bindings,
+        return Err(
+            "provider_collection_bindings is not yet supported by runtime consumers".to_owned(),
         );
     }
-    Ok(())
+    let registry = if overlay
+        .catalog_overlays
+        .resource_registry_patches
+        .is_empty()
+    {
+        Arc::new(ResourceRegistry::embedded()?)
+    } else {
+        let (candidate, _) = ResourceRegistry::stage_overlay_patches(
+            &overlay.catalog_overlays.resource_registry_patches,
+        )?;
+        candidate
+    };
+    let (catalog, policies) = if overlay.catalog_overlays.nisar_l_band_collections.is_empty() {
+        (None, None)
+    } else {
+        let (staged_catalog, _) =
+            stage_nisar_catalog_overlay(&overlay.catalog_overlays.nisar_l_band_collections);
+        let (staged_policies, _) =
+            stage_nisar_overlay_policies(&overlay.catalog_overlays.nisar_l_band_collections);
+        (Some(staged_catalog), Some(staged_policies))
+    };
+    Ok(StagedOverlay {
+        registry,
+        catalog,
+        policies,
+    })
+}
+
+/// Infallibly swap all pre-validated overlay snapshots into active globals.
+fn commit_staged_overlay(staged: StagedOverlay, revision: u64) {
+    ResourceRegistry::commit_active_registry(staged.registry);
+    match staged.catalog {
+        Some(catalog) => commit_nisar_catalog(catalog),
+        None => reset_nisar_catalog_to_embedded(),
+    }
+    match staged.policies {
+        Some(policies) => commit_nisar_overlay_policies(policies),
+        None => reset_nisar_overlay_policies(),
+    }
+    set_active_control_plane_overlay_revision(revision);
 }
 
 fn parse_overlay_expiry(raw: &str) -> Option<DateTime<Utc>> {
@@ -525,11 +554,15 @@ pub fn load_cached_overlay_on_startup_with_keys(
             }
         };
 
-    if let Err(err) = apply_verified_overlay_to_runtime(&overlay) {
-        eprintln!("CONTROL_PLANE_CACHE_APPLY_WARNING err={err}");
-        reset_all_overlays_to_embedded();
-        return fail_closed_status(&meta, "OVERLAY_APPLY_FAILED");
-    }
+    let staged = match stage_verified_overlay(&overlay) {
+        Ok(staged) => staged,
+        Err(err) => {
+            eprintln!("CONTROL_PLANE_CACHE_APPLY_WARNING err={err}");
+            reset_all_overlays_to_embedded();
+            return fail_closed_status(&meta, "OVERLAY_APPLY_FAILED");
+        }
+    };
+    commit_staged_overlay(staged, overlay.revision);
 
     let expires_at = parse_overlay_expiry(&overlay.expires_at);
     let status = ControlPlaneStatus {
@@ -991,6 +1024,29 @@ pub fn refresh_with_config(
                 };
             }
 
+            // Stage & semantically validate all runtime snapshots BEFORE
+            // overwriting the last-known-good on-disk cache files.
+            let staged = match stage_verified_overlay(&overlay) {
+                Ok(staged) => staged,
+                Err(apply_err) => {
+                    eprintln!("CONTROL_PLANE_APPLY_ERROR err={apply_err}");
+                    meta.last_checked_at = Some(now_str.clone());
+                    meta.last_error_code = Some("OVERLAY_APPLY_FAILED".to_owned());
+                    let _ = persist_meta(app_data_dir, &meta);
+                    let mut next_status = current;
+                    next_status.last_checked_at = Some(now_str);
+                    next_status.last_error_code = Some("OVERLAY_APPLY_FAILED".to_owned());
+                    set_status(next_status.clone(), active_expires_at);
+                    return ControlPlaneRefreshResult {
+                        outcome: "error".to_owned(),
+                        previous_revision: min_revision,
+                        upgraded: false,
+                        status: next_status,
+                        error_code: Some("OVERLAY_APPLY_FAILED".to_owned()),
+                    };
+                }
+            };
+
             // Persist atomically (.sig -> .json -> meta) BEFORE mutating live
             // in-memory registries so disk/rename failures fail closed cleanly.
             let mut next_meta = meta.clone();
@@ -1018,23 +1074,7 @@ pub fn refresh_with_config(
                 };
             }
 
-            if let Err(apply_err) = apply_verified_overlay_to_runtime(&overlay) {
-                eprintln!("CONTROL_PLANE_APPLY_ERROR err={apply_err}");
-                meta.last_checked_at = Some(now_str.clone());
-                meta.last_error_code = Some("OVERLAY_APPLY_FAILED".to_owned());
-                let _ = persist_meta(app_data_dir, &meta);
-                let mut next_status = current;
-                next_status.last_checked_at = Some(now_str);
-                next_status.last_error_code = Some("OVERLAY_APPLY_FAILED".to_owned());
-                set_status(next_status.clone(), active_expires_at);
-                return ControlPlaneRefreshResult {
-                    outcome: "error".to_owned(),
-                    previous_revision: min_revision,
-                    upgraded: false,
-                    status: next_status,
-                    error_code: Some("OVERLAY_APPLY_FAILED".to_owned()),
-                };
-            }
+            commit_staged_overlay(staged, overlay.revision);
 
             let expires_at = parse_overlay_expiry(&overlay.expires_at);
             let next_status = ControlPlaneStatus {

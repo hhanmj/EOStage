@@ -50,8 +50,9 @@ use insar_provider::planetary_computer_asset::{
 };
 use insar_provider::usgs_m2m::USGS_M2M_SESSION_PROFILE_ID;
 pub use nisar::{
-    apply_nisar_overlay_policies, evaluate_nisar_overlay_remote_subset_eligibility,
-    reset_nisar_overlay_policies, resolve_nisar_overlay_policy, NisarOverlayCollectionPolicy,
+    apply_nisar_overlay_policies, commit_nisar_overlay_policies,
+    evaluate_nisar_overlay_remote_subset_eligibility, reset_nisar_overlay_policies,
+    resolve_nisar_overlay_policy, stage_nisar_overlay_policies, NisarOverlayCollectionPolicy,
 };
 use nisar::{
     evaluate_nisar_remote_subset_resolver_eligibility, evaluate_nisar_resolver_cutover_eligibility,
@@ -540,13 +541,20 @@ pub fn validate_execution_policy(
             let definition = policies.get(&policy.policy_id).ok_or_else(|| {
                 ExecutionPolicyError::UnknownResolverPolicy(policy.policy_id.clone())
             })?;
-            let overlay_profile_matches = matches!(
-                definition.delivery_model,
-                ExecutionDeliveryModel::NisarRemoteSubset
-            ) && policy
-                .collection_profile_id
-                .as_deref()
-                .is_some_and(nisar::has_active_nisar_overlay_profile);
+            let overlay_profile_matches = match definition.delivery_model {
+                ExecutionDeliveryModel::NisarRemoteSubset => policy
+                    .collection_profile_id
+                    .as_deref()
+                    .is_some_and(nisar::has_active_nisar_overlay_profile),
+                ExecutionDeliveryModel::NisarArchiveFirst => {
+                    policy.collection_profile_id.as_deref().is_some_and(|pid| {
+                        insar_provider::asf::nisar_catalog::nisar_product_catalog_active()
+                            .iter()
+                            .any(|r| r.profile_id.as_deref() == Some(pid))
+                    })
+                }
+                _ => false,
+            };
             if !overlay_profile_matches
                 && (policy.collection_profile_id.as_deref()
                     != Some(definition.collection_profile_id)

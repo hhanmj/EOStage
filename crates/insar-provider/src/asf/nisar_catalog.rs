@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use insar_core::control_plane_overlay::{
     LocalizedText, NisarOverlayAvailability, NisarOverlayBand, NisarOverlayProductType,
-    NisarOverlayTier, NisarProductOverlayEntry, OverlayOperation, ProviderCollectionBindingOverlay,
+    NisarOverlayTier, NisarProductOverlayEntry, OverlayOperation,
 };
 use serde_json::{json, Value};
 
@@ -248,66 +248,20 @@ pub struct ActiveNisarOverlayRouteSpec {
     pub supports_client_subset_v2: bool,
 }
 
-fn active_provider_bindings_slot() -> &'static RwLock<Arc<Vec<ProviderCollectionBindingOverlay>>> {
-    static ACTIVE: OnceLock<RwLock<Arc<Vec<ProviderCollectionBindingOverlay>>>> = OnceLock::new();
-    ACTIVE.get_or_init(|| RwLock::new(Arc::new(Vec::new())))
-}
-
-/// Replace active `provider_collection_bindings` from a verified overlay.
-pub fn apply_provider_collection_bindings_overlay(bindings: &[ProviderCollectionBindingOverlay]) {
-    let mut guard = match active_provider_bindings_slot().write() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    *guard = Arc::new(bindings.to_vec());
-}
-
-/// Reset active `provider_collection_bindings` back to empty embedded state.
-pub fn reset_provider_collection_bindings_to_embedded() {
-    let mut guard = match active_provider_bindings_slot().write() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    *guard = Arc::new(Vec::new());
-}
-
-/// Read the active verified `provider_collection_bindings` snapshot.
-pub fn provider_collection_bindings_active() -> Arc<Vec<ProviderCollectionBindingOverlay>> {
-    match active_provider_bindings_slot().read() {
-        Ok(g) => Arc::clone(&g),
-        Err(p) => Arc::clone(&p.into_inner()),
-    }
-}
-
-/// Resolve an active overlay-registered NISAR L-band RSLC route for Manual
-/// Workbench typed catalogue search and dispatcher registration.
-pub fn resolve_active_nisar_rslc_route(
-    logical_dataset: &str,
-    provider_id: &str,
-    native_collection_id: &str,
+fn build_active_nisar_rslc_spec(
+    record: &NisarProductCatalogRecord,
 ) -> Option<ActiveNisarOverlayRouteSpec> {
-    if provider_id != NISAR_PROVIDER_ID {
+    if record.band != NisarBand::L
+        || record.product_type != NisarProductType::Rslc
+        || matches!(
+            record.availability,
+            NisarProductAvailability::PendingAgencyRelease
+                | NisarProductAvailability::ProtectedBhoonidhiPortal
+        )
+    {
         return None;
     }
-    let active = nisar_product_catalog_active();
-    let record = active.iter().find(|entry| {
-        if entry.band != NisarBand::L
-            || entry.product_type != NisarProductType::Rslc
-            || matches!(
-                entry.availability,
-                NisarProductAvailability::PendingAgencyRelease
-                    | NisarProductAvailability::ProtectedBhoonidhiPortal
-            )
-        {
-            return false;
-        }
-        if entry.collection_concept_id.as_deref() != Some(native_collection_id) {
-            return false;
-        }
-        let expected_logical = derived_nisar_rslc_logical_dataset(entry);
-        expected_logical == logical_dataset
-    })?;
-
+    let native_collection_id = record.collection_concept_id.as_deref()?;
     let (default_profile, quality_status, collection_version) = match record.tier {
         NisarReleaseTier::Validated => (
             NISAR_VALIDATED_PROFILE_ID,
@@ -321,13 +275,12 @@ pub fn resolve_active_nisar_rslc_route(
         ),
         NisarReleaseTier::AgencyStandard => return None,
     };
-
     Some(ActiveNisarOverlayRouteSpec {
         profile_id: record
             .profile_id
             .clone()
             .unwrap_or_else(|| default_profile.to_owned()),
-        logical_dataset: logical_dataset.to_owned(),
+        logical_dataset: derived_nisar_rslc_logical_dataset(record),
         provider_id: NISAR_PROVIDER_ID.to_owned(),
         native_collection_id: native_collection_id.to_owned(),
         short_name: record.short_name.clone(),
@@ -335,6 +288,54 @@ pub fn resolve_active_nisar_rslc_route(
         collection_version: collection_version.to_owned(),
         resolver_policy_id: NISAR_RESOLVER_POLICY_ID.to_owned(),
         supports_client_subset_v2: record.supports_client_subset_v2,
+    })
+}
+
+/// Resolve an active overlay-registered NISAR L-band RSLC route for Manual
+/// Workbench typed catalogue search and dispatcher registration.
+pub fn resolve_active_nisar_rslc_route(
+    logical_dataset: &str,
+    provider_id: &str,
+    native_collection_id: &str,
+) -> Option<ActiveNisarOverlayRouteSpec> {
+    if provider_id != NISAR_PROVIDER_ID {
+        return None;
+    }
+    let active = nisar_product_catalog_active();
+    active.iter().find_map(|entry| {
+        let spec = build_active_nisar_rslc_spec(entry)?;
+        (spec.native_collection_id == native_collection_id
+            && spec.logical_dataset == logical_dataset)
+            .then_some(spec)
+    })
+}
+
+/// Resolve an active overlay-registered NISAR L-band RSLC collection by CMR
+/// concept ID and collection profile ID (for V2 subset planning, geolocation,
+/// and HDF5 science-root resolution).
+pub fn resolve_active_nisar_rslc_by_collection_and_profile(
+    native_collection_id: &str,
+    profile_id: &str,
+) -> Option<ActiveNisarOverlayRouteSpec> {
+    let active = nisar_product_catalog_active();
+    active.iter().find_map(|entry| {
+        let spec = build_active_nisar_rslc_spec(entry)?;
+        (spec.native_collection_id == native_collection_id && spec.profile_id == profile_id)
+            .then_some(spec)
+    })
+}
+
+/// Resolve an active overlay-registered NISAR L-band RSLC collection by CMR
+/// concept ID and short name (for direct scene freezing).
+pub fn resolve_active_nisar_rslc_by_collection_and_short_name(
+    native_collection_id: &str,
+    short_name: &str,
+) -> Option<ActiveNisarOverlayRouteSpec> {
+    let active = nisar_product_catalog_active();
+    active.iter().find_map(|entry| {
+        let spec = build_active_nisar_rslc_spec(entry)?;
+        (spec.native_collection_id == native_collection_id && spec.short_name == short_name)
+            .then_some(spec)
     })
 }
 
@@ -435,7 +436,10 @@ pub fn clear_test_baseline_override() {
 
 /// Apply verified control-plane overlay entries on top of the immutable
 /// baseline and atomically swap the live active catalog snapshot.
-pub fn apply_nisar_catalog_overlay(entries: &[NisarProductOverlayEntry]) -> Result<usize, String> {
+/// Stage a verified overlay catalog snapshot without mutating the active global slot.
+pub fn stage_nisar_catalog_overlay(
+    entries: &[NisarProductOverlayEntry],
+) -> (Arc<Vec<NisarProductCatalogRecord>>, usize) {
     let mut merged = current_base_records();
     let mut applied = 0usize;
 
@@ -534,11 +538,21 @@ pub fn apply_nisar_catalog_overlay(entries: &[NisarProductOverlayEntry]) -> Resu
         }
     }
 
+    (Arc::new(merged), applied)
+}
+
+/// Infallibly commit a pre-staged overlay catalog snapshot into the active slot.
+pub fn commit_nisar_catalog(snapshot: Arc<Vec<NisarProductCatalogRecord>>) {
     let mut guard = match active_catalog_slot().write() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    *guard = Arc::new(merged);
+    *guard = snapshot;
+}
+
+pub fn apply_nisar_catalog_overlay(entries: &[NisarProductOverlayEntry]) -> Result<usize, String> {
+    let (snapshot, applied) = stage_nisar_catalog_overlay(entries);
+    commit_nisar_catalog(snapshot);
     Ok(applied)
 }
 

@@ -67,6 +67,22 @@ struct SarBurstCacheIdentity {
     burst_index: Option<i64>,
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ACTIVE_OVERLAY_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Record the active verified control-plane overlay revision (`0` for the
+/// embedded baseline) so typed catalogue cache keys re-key whenever an overlay
+/// changes without altering baseline cache keys.
+pub fn set_active_control_plane_overlay_revision(revision: u64) {
+    ACTIVE_OVERLAY_REVISION.store(revision, Ordering::Release);
+}
+
+/// Read the active verified control-plane overlay revision (`0` for embedded).
+pub fn active_control_plane_overlay_revision() -> u64 {
+    ACTIVE_OVERLAY_REVISION.load(Ordering::Acquire)
+}
+
 #[derive(Serialize)]
 struct CatalogSearchCacheIdentity {
     family: &'static str,
@@ -78,6 +94,8 @@ struct CatalogSearchCacheIdentity {
     cursor: String,
     result_limit: Option<u64>,
     filters: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overlay_revision: Option<u64>,
 }
 
 fn cache_error(
@@ -180,6 +198,10 @@ pub fn catalog_search_cache_key(query: &CatalogSearchQuery) -> ProviderResult<St
             .to_owned(),
         result_limit: query.result_limit,
         filters: Value::Object(query.filters.clone()),
+        overlay_revision: {
+            let rev = active_control_plane_overlay_revision();
+            (rev > 0).then_some(rev)
+        },
     };
     let raw = serde_json::to_vec(&identity).expect("catalogue cache identity always serializes");
     Ok(format!("{:x}", Sha256::digest(raw)))
@@ -1080,7 +1102,7 @@ fn catalog_dataset_family(logical_dataset: &str) -> CatalogDatasetFamily {
         CatalogDatasetFamily::LandsatC2L2
     } else if trimmed == "optical.hls.l30.v2" || trimmed == "optical.hls.s30.v2" {
         CatalogDatasetFamily::Hls
-    } else if trimmed == "sar.nisar.l.rslc.provisional.v1" {
+    } else if trimmed.starts_with("sar.nisar.l.rslc.") {
         CatalogDatasetFamily::Nisar
     } else if trimmed == "sar.alos-2.palsar-2.scansar.l1.1.v1" {
         CatalogDatasetFamily::Alos2

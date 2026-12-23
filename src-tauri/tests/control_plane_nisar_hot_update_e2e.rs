@@ -37,8 +37,7 @@ use insar_provider::asf::nisar::{
 use insar_provider::asf::nisar_catalog::{
     build_cmr_umm_search_url, clear_test_baseline_override, filter_nisar_items_by_release_tier,
     install_test_baseline_provisional_only, lookup_nisar_l_band_entries,
-    nisar_product_catalog_active, parse_nisar_l_band_umm_items,
-    provider_collection_bindings_active, resolve_active_nisar_rslc_route,
+    nisar_product_catalog_active, parse_nisar_l_band_umm_items, resolve_active_nisar_rslc_route,
     resolve_nisar_l_band_cmr_short_names_for_tiers, NisarProductType,
 };
 use insar_provider::asf::CmrGranuleEnvelope;
@@ -867,27 +866,12 @@ fn round1_audit_ssot_downgrade_reset_expiry_and_unix_hardening() {
     let (pair, trusted) = generate_key(KEY_ID_PRIMARY, true);
     let keys = vec![trusted];
 
-    // Build revision 2026122301 with a binding + a brand-new future overlay collection
-    // (C9999000001-ASF) AND Validated (C3622236985-ASF) so we prove real production
-    // execution paths work for overlay-only collections with zero hardcoding.
+    // Build revision 2026122301 with empty provider_collection_bindings + a brand-new
+    // future overlay collection (C9999000001-ASF) AND Validated (C3622236985-ASF) so
+    // we prove real production execution paths work for overlay-only collections.
     let mut doc =
         build_nisar_validated_overlay_json(2026122301, KEY_ID_PRIMARY, "2027-06-21T00:00:00Z");
-    doc["catalog_overlays"]["provider_collection_bindings"] = json!([
-        {
-            "operation": "upsert",
-            "binding_id": "nisar.l.rslc.validated.primary",
-            "provider_endpoint_id": "asf_cmr_umm",
-            "mission": "NISAR",
-            "product_family": "RSLC",
-            "short_name": "NISAR_L1_RSLC_V1",
-            "collection_id": "C3622236985-ASF",
-            "release_tier": "validated",
-            "temporal_start": "2026-10-21T00:00:00Z",
-            "temporal_end": null,
-            "aliases": ["NISAR_L1_RSLC_V1"],
-            "deprecation_notice": null
-        }
-    ]);
+    doc["catalog_overlays"]["provider_collection_bindings"] = json!([]);
     doc["catalog_overlays"]["nisar_l_band_collections"]
         .as_array_mut()
         .unwrap()
@@ -1067,11 +1051,111 @@ fn round1_audit_ssot_downgrade_reset_expiry_and_unix_hardening() {
         ResolverCutoverEligibility::Invalid(_)
     ));
 
-    // [P2-3] provider_collection_bindings_active + lookup_nisar_l_band_entries
-    // + parse_nisar_l_band_umm_items reading supports_client_subset_v2 from overlay.
-    let bindings = provider_collection_bindings_active();
-    assert_eq!(bindings.len(), 1);
-    assert_eq!(bindings[0].collection_id, "C3622236985-ASF");
+    // [R2-P2-1] Non-empty provider_collection_bindings fails closed (no silent no-op).
+    let mut unsupported_binding_doc =
+        build_nisar_validated_overlay_json(2026122304, KEY_ID_PRIMARY, "2027-06-21T00:00:00Z");
+    unsupported_binding_doc["catalog_overlays"]["provider_collection_bindings"] = json!([
+        {
+            "operation": "upsert",
+            "binding_id": "nisar.l.rslc.validated.primary",
+            "provider_endpoint_id": "asf_cmr_umm",
+            "mission": "NISAR",
+            "product_family": "RSLC",
+            "short_name": "NISAR_L1_RSLC_V1",
+            "collection_id": "C3622236985-ASF",
+            "release_tier": "validated",
+            "temporal_start": "2026-10-21T00:00:00Z",
+            "temporal_end": null,
+            "aliases": ["NISAR_L1_RSLC_V1"],
+            "deprecation_notice": null
+        }
+    ]);
+    let unsupported_json = serde_json::to_vec(&unsupported_binding_doc).unwrap();
+    let unsupported_sig = sign_overlay(&pair, &unsupported_json);
+    server.set_payload(MockRoutePayload {
+        status: 200,
+        json_body: unsupported_json.clone(),
+        sig_body: unsupported_sig,
+        etag: sha256_etag(&unsupported_json),
+    });
+    let binding_reject = refresh_with_config(&temp.path, &cfg, true);
+    assert_eq!(
+        binding_reject.error_code.as_deref(),
+        Some("OVERLAY_SCHEMA_INVALID")
+    );
+    assert_eq!(binding_reject.status.applied_revision, 2026122301);
+
+    // [R2-P1-1] Semantic apply failure (unknown base_resource_id) MUST NOT
+    // overwrite last-known-good on-disk .json/.sig/meta or mutate live memory.
+    let mut bad_base_doc =
+        build_nisar_validated_overlay_json(2026122305, KEY_ID_PRIMARY, "2027-06-21T00:00:00Z");
+    bad_base_doc["catalog_overlays"]["resource_registry_patches"][0]["base_resource_id"] =
+        json!("science.does.not.exist.v1");
+    let bad_base_json = serde_json::to_vec(&bad_base_doc).unwrap();
+    let bad_base_sig = sign_overlay(&pair, &bad_base_json);
+    server.set_payload(MockRoutePayload {
+        status: 200,
+        json_body: bad_base_json.clone(),
+        sig_body: bad_base_sig,
+        etag: sha256_etag(&bad_base_json),
+    });
+    let bad_apply = refresh_with_config(&temp.path, &cfg, true);
+    assert_eq!(bad_apply.outcome, "error");
+    assert_eq!(
+        bad_apply.error_code.as_deref(),
+        Some("OVERLAY_APPLY_FAILED")
+    );
+    assert_eq!(bad_apply.status.applied_revision, 2026122301);
+    assert!(ResourceRegistry::active()
+        .unwrap()
+        .resource("science.nisar.l.rslc.validated.v1")
+        .is_some());
+    // Cold restart must still load intact last-known-good revision 2026122301 from disk.
+    reset_runtime_for_tests();
+    let intact_restart =
+        load_cached_overlay_on_startup_with_keys(&temp.path, fixed_now(), Some(&keys));
+    assert_eq!(intact_restart.source, "cache");
+    assert_eq!(intact_restart.applied_revision, 2026122301);
+
+    // [R2-P2-2] sar_cache re-keys on overlay revision change and treats all
+    // sar.nisar.l.rslc.* datasets as CatalogDatasetFamily::Nisar.
+    let cache_query = CatalogSearchQuery {
+        logical_dataset: "sar.nisar.l.rslc.validated.v1".to_owned(),
+        provider_id: NISAR_PROVIDER_ID.to_owned(),
+        native_collection_id: "C3622236985-ASF".to_owned(),
+        aoi_geojson: None,
+        cursor: None,
+        result_limit: Some(25),
+        filters: Map::from_iter([(
+            "datetime".to_owned(),
+            json!({"start": "2026-12-01T00:00:00Z", "end": "2026-12-31T23:59:59Z"}),
+        )]),
+    };
+    let key_r1 = insar_core::catalog_search_cache_key(&cache_query).unwrap();
+    insar_core::set_active_control_plane_overlay_revision(2026122399);
+    let key_r2 = insar_core::catalog_search_cache_key(&cache_query).unwrap();
+    assert_ne!(
+        key_r1, key_r2,
+        "cache key must change across overlay revisions"
+    );
+    insar_core::set_active_control_plane_overlay_revision(2026122301);
+    assert_eq!(
+        insar_core::catalog_search_cache_key(&cache_query).unwrap(),
+        key_r1
+    );
+    let mut cached_track = cache_query.clone();
+    cached_track.filters.insert("track".to_owned(), json!(45));
+    let mut req_orbit = cache_query.clone();
+    req_orbit
+        .filters
+        .insert("relative_orbit".to_owned(), json!(45));
+    assert!(
+        insar_core::catalog_query_superset_contains(&cached_track, &req_orbit),
+        "sar.nisar.l.rslc.validated.v1 must preserve NISAR track/relative_orbit superset rules"
+    );
+
+    // [P2-3] lookup_nisar_l_band_entries + parse_nisar_l_band_umm_items reading
+    // supports_client_subset_v2 from overlay.
     let entries = lookup_nisar_l_band_entries(NisarProductType::Rslc);
     assert!(entries
         .iter()
@@ -1164,7 +1248,6 @@ fn round1_audit_ssot_downgrade_reset_expiry_and_unix_hardening() {
         .unwrap()
         .resource("science.nisar.l.rslc.validated.v1")
         .is_none());
-    assert!(provider_collection_bindings_active().is_empty());
     assert!(nisar_product_catalog_active()
         .iter()
         .all(|r| r.short_name != "NISAR_L1_RSLC_V2_TEST"));

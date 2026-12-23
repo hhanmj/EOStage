@@ -120,9 +120,12 @@ fn active_nisar_overlay_policies_slot(
     ACTIVE.get_or_init(|| RwLock::new(Arc::new(HashMap::new())))
 }
 
-/// Replace the active overlay collection policy index from verified overlay
-/// entries (`RSLC` with `supports_client_subset_v2 == true`).
-pub fn apply_nisar_overlay_policies(entries: &[NisarProductOverlayEntry]) -> usize {
+/// Stage the active overlay collection policy index from verified overlay
+/// entries (`RSLC` with `supports_client_subset_v2 == true`) without mutating
+/// the global slot. Call [`commit_nisar_overlay_policies`] after persistence.
+pub fn stage_nisar_overlay_policies(
+    entries: &[NisarProductOverlayEntry],
+) -> (Arc<HashMap<String, NisarOverlayCollectionPolicy>>, usize) {
     let mut next = HashMap::new();
     for entry in entries {
         if entry.product_type != NisarOverlayProductType::Rslc
@@ -151,6 +154,21 @@ pub fn apply_nisar_overlay_policies(entries: &[NisarProductOverlayEntry]) -> usi
             .profile_id
             .clone()
             .unwrap_or_else(|| default_profile.to_owned());
+        let dataset = if collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID
+            || (entry.tier == NisarOverlayTier::Validated
+                && entry.profile_id.as_deref() == Some(NISAR_VALIDATED_PROFILE_ID))
+        {
+            NISAR_VALIDATED_LOGICAL_DATASET.to_owned()
+        } else if collection_id == NISAR_NATIVE_COLLECTION_ID
+            || (entry.tier == NisarOverlayTier::Provisional
+                && entry.profile_id.as_deref() == Some(NISAR_PROFILE_ID))
+        {
+            NISAR_LOGICAL_DATASET.to_owned()
+        } else if let Some(pid) = entry.profile_id.as_deref() {
+            format!("sar.{}", pid.strip_prefix("asf.").unwrap_or(pid))
+        } else {
+            default_dataset.to_owned()
+        };
         next.insert(
             collection_id.to_owned(),
             NisarOverlayCollectionPolicy {
@@ -160,16 +178,28 @@ pub fn apply_nisar_overlay_policies(entries: &[NisarProductOverlayEntry]) -> usi
                 profile_id,
                 crid: entry.crid.clone(),
                 product_specification_version: entry.product_specification_version.clone(),
-                dataset: default_dataset.to_owned(),
+                dataset,
             },
         );
     }
     let count = next.len();
+    (Arc::new(next), count)
+}
+
+/// Infallibly swap a pre-staged overlay policy snapshot into the active slot.
+pub fn commit_nisar_overlay_policies(snapshot: Arc<HashMap<String, NisarOverlayCollectionPolicy>>) {
     let mut guard = match active_nisar_overlay_policies_slot().write() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    *guard = Arc::new(next);
+    *guard = snapshot;
+}
+
+/// Replace the active overlay collection policy index from verified overlay
+/// entries (`RSLC` with `supports_client_subset_v2 == true`).
+pub fn apply_nisar_overlay_policies(entries: &[NisarProductOverlayEntry]) -> usize {
+    let (snapshot, count) = stage_nisar_overlay_policies(entries);
+    commit_nisar_overlay_policies(snapshot);
     count
 }
 
@@ -544,15 +574,59 @@ pub(super) fn evaluate_nisar_resolver_cutover_eligibility(
     if item.provider_id != NISAR_PROVIDER_ID {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::Provider);
     }
-    if metadata_text(item, "dataset") != Some(NISAR_LOGICAL_DATASET)
-        || metadata_text(item, "logical_dataset") != Some(NISAR_LOGICAL_DATASET)
+    let item_dataset = metadata_text(item, "logical_dataset");
+    let item_collection = metadata_text(item, "native_collection_id");
+    let item_profile = metadata_text(item, "collection_profile_id");
+    let active_overlay_spec = match (item_dataset, item_collection) {
+        (Some(ds), Some(cid))
+            if ds != NISAR_LOGICAL_DATASET || cid != NISAR_NATIVE_COLLECTION_ID =>
+        {
+            insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                ds,
+                NISAR_PROVIDER_ID,
+                cid,
+            )
+        }
+        _ => None,
+    };
+    let (
+        expected_dataset,
+        expected_collection,
+        expected_profile,
+        expected_short_name,
+        expected_version,
+        expected_quality,
+    ) = if let Some(ref spec) = active_overlay_spec {
+        if item_profile != Some(spec.profile_id.as_str()) {
+            return ResolverCutoverEligibility::Ineligible(EligibilityReason::CollectionProfile);
+        }
+        (
+            spec.logical_dataset.as_str(),
+            spec.native_collection_id.as_str(),
+            spec.profile_id.as_str(),
+            spec.short_name.as_str(),
+            spec.collection_version.as_str(),
+            spec.quality_status.as_str(),
+        )
+    } else {
+        (
+            NISAR_LOGICAL_DATASET,
+            NISAR_NATIVE_COLLECTION_ID,
+            NISAR_PROFILE_ID,
+            NISAR_COLLECTION_SHORT_NAME,
+            NISAR_COLLECTION_VERSION,
+            NISAR_QUALITY_STATUS,
+        )
+    };
+    if metadata_text(item, "dataset") != Some(expected_dataset)
+        || metadata_text(item, "logical_dataset") != Some(expected_dataset)
     {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::Dataset);
     }
-    if metadata_text(item, "native_collection_id") != Some(NISAR_NATIVE_COLLECTION_ID) {
+    if metadata_text(item, "native_collection_id") != Some(expected_collection) {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::NativeCollection);
     }
-    if metadata_text(item, "collection_profile_id") != Some(NISAR_PROFILE_ID) {
+    if metadata_text(item, "collection_profile_id") != Some(expected_profile) {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::CollectionProfile);
     }
     if metadata_text(item, "identity_rule_id") != Some(NISAR_IDENTITY_RULE_ID)
@@ -564,13 +638,13 @@ pub(super) fn evaluate_nisar_resolver_cutover_eligibility(
     if metadata_text(item, "delivery_model") != Some("archive_first") {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::DeliveryModel);
     }
-    if metadata_text(item, "product_family") != Some(NISAR_COLLECTION_SHORT_NAME) {
+    if metadata_text(item, "product_family") != Some(expected_short_name) {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::ProductFamily);
     }
     if metadata_text(item, "processing_level") != Some(NISAR_REQUIRED_PRODUCT_TYPE) {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::ProcessingLevel);
     }
-    if metadata_text(item, "quality_status") != Some(NISAR_QUALITY_STATUS) {
+    if metadata_text(item, "quality_status") != Some(expected_quality) {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::ProductType);
     }
 
@@ -582,7 +656,15 @@ pub(super) fn evaluate_nisar_resolver_cutover_eligibility(
             ))
         }
     };
-    if !valid_nisar_scope(item, properties, policy.policy_id) {
+    let expected_identity = ExpectedNisarArchiveIdentity {
+        logical_dataset: expected_dataset,
+        collection_concept_id: expected_collection,
+        collection_short_name: expected_short_name,
+        collection_version: expected_version,
+        collection_profile_id: expected_profile,
+        quality_status: expected_quality,
+    };
+    if !valid_nisar_scope(item, properties, policy.policy_id, expected_identity) {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::ProductType);
     }
 
@@ -648,17 +730,14 @@ pub(super) fn evaluate_nisar_resolver_cutover_eligibility(
     else {
         return invalid(ExecutionPolicyError::MissingIdentity("provider_product_id"));
     };
-    let expected_product_key = match provider_product_key(
-        NISAR_PROVIDER_ID,
-        NISAR_NATIVE_COLLECTION_ID,
-        provider_product_id,
-    ) {
-        Ok(value) => value,
-        Err(_) => return invalid(ExecutionPolicyError::InvalidStableAssetKey),
-    };
+    let expected_product_key =
+        match provider_product_key(NISAR_PROVIDER_ID, expected_collection, provider_product_id) {
+            Ok(value) => value,
+            Err(_) => return invalid(ExecutionPolicyError::InvalidStableAssetKey),
+        };
     if metadata_text(item, "provider_product_key") != Some(expected_product_key.as_str())
         || reference.provider_id != NISAR_PROVIDER_ID
-        || reference.collection_id != NISAR_NATIVE_COLLECTION_ID
+        || reference.collection_id != expected_collection
         || reference.provider_product_id != provider_product_id
         || reference.provider_product_key != expected_product_key
         || item.item_id != reference.provider_product_key
@@ -732,27 +811,37 @@ pub(super) fn evaluate_nisar_resolver_cutover_eligibility(
     }))
 }
 
+struct ExpectedNisarArchiveIdentity<'a> {
+    logical_dataset: &'a str,
+    collection_concept_id: &'a str,
+    collection_short_name: &'a str,
+    collection_version: &'a str,
+    collection_profile_id: &'a str,
+    quality_status: &'a str,
+}
+
 fn valid_nisar_scope(
     item: &SnapshotItem,
     properties: &Map<String, Value>,
     policy_id: &str,
+    expected: ExpectedNisarArchiveIdentity<'_>,
 ) -> bool {
     let property_text = |key| properties.get(key).and_then(Value::as_str);
     let identity_matches = property_text("provider_product_key") == Some(item.item_id.as_str())
         && property_text("provider_product_id") == metadata_text(item, "provider_product_id")
         && property_text("cmr_granule_concept_id") == metadata_text(item, "provider_product_id")
         && property_text("producer_granule_id") == Some(item.display_name.as_str())
-        && property_text("logical_dataset") == Some(NISAR_LOGICAL_DATASET)
-        && property_text("collection_concept_id") == Some(NISAR_NATIVE_COLLECTION_ID)
-        && property_text("collection_short_name") == Some(NISAR_COLLECTION_SHORT_NAME)
-        && property_text("collection_version") == Some(NISAR_COLLECTION_VERSION)
-        && property_text("collection_profile_id") == Some(NISAR_PROFILE_ID)
+        && property_text("logical_dataset") == Some(expected.logical_dataset)
+        && property_text("collection_concept_id") == Some(expected.collection_concept_id)
+        && property_text("collection_short_name") == Some(expected.collection_short_name)
+        && property_text("collection_version") == Some(expected.collection_version)
+        && property_text("collection_profile_id") == Some(expected.collection_profile_id)
         && property_text("identity_rule_id") == Some(NISAR_IDENTITY_RULE_ID)
         && property_text("filename_rule_id") == Some(NISAR_FILENAME_RULE_ID)
         && property_text("resolver_policy_id") == Some(policy_id);
     let scope_matches = property_text("processing_level") == Some(NISAR_REQUIRED_PRODUCT_TYPE)
         && property_text("science_level") == Some(NISAR_SCIENCE_LEVEL)
-        && property_text("quality_status") == Some(NISAR_QUALITY_STATUS)
+        && property_text("quality_status") == Some(expected.quality_status)
         && property_text("production_configuration") == Some(NISAR_PRODUCTION_CONFIGURATION)
         && property_text("band") == Some(NISAR_BAND)
         && property_text("frame_coverage")

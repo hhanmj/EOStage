@@ -549,10 +549,10 @@ fn validate_catalog_overlays(catalog: &CatalogOverlaysV1) -> Result<(), OverlayE
             "nisar_l_band_collections exceeds cap {MAX_NISAR_OVERLAY_ENTRIES}"
         )));
     }
-    if catalog.provider_collection_bindings.len() > MAX_PROVIDER_BINDING_OVERLAY_ENTRIES {
-        return Err(OverlayError::SchemaInvalid(format!(
-            "provider_collection_bindings exceeds cap {MAX_PROVIDER_BINDING_OVERLAY_ENTRIES}"
-        )));
+    if !catalog.provider_collection_bindings.is_empty() {
+        return Err(OverlayError::SchemaInvalid(
+            "provider_collection_bindings is not yet supported by runtime consumers".to_owned(),
+        ));
     }
     if catalog.resource_registry_patches.len() > MAX_RESOURCE_REGISTRY_PATCH_ENTRIES {
         return Err(OverlayError::SchemaInvalid(format!(

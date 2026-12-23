@@ -16143,7 +16143,14 @@ fn validate_complete_catalogue_response(
     if query.logical_dataset == ALOS2_LOGICAL_DATASET {
         return validate_complete_alos2_catalogue_response(response, query);
     }
-    if query.logical_dataset == NISAR_LOGICAL_DATASET {
+    if query.logical_dataset == NISAR_LOGICAL_DATASET
+        || insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+            &query.logical_dataset,
+            &query.provider_id,
+            &query.native_collection_id,
+        )
+        .is_some()
+    {
         return validate_complete_nisar_catalogue_response(response, query);
     }
     if query.logical_dataset == BHOONIDHI_LOGICAL_DATASET {
@@ -16224,6 +16231,12 @@ fn validate_catalogue_streamed_stats(
     if query.logical_dataset == ALOS2_LOGICAL_DATASET
         || query.logical_dataset == NISAR_LOGICAL_DATASET
         || query.logical_dataset == BHOONIDHI_LOGICAL_DATASET
+        || insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+            &query.logical_dataset,
+            &query.provider_id,
+            &query.native_collection_id,
+        )
+        .is_some()
     {
         return Err(catalogue_provider_error(
             "CATALOGUE_RESPONSE_INVALID",
@@ -16260,55 +16273,88 @@ fn validate_catalogue_collection(
     route_use: RouteUse,
     live_acceptance_candidate: bool,
 ) -> Result<(), ApplicationServiceError> {
-    let route = resolve_catalogue_route(
+    if let Ok(route) = resolve_catalogue_route(
         &query.logical_dataset,
         &query.provider_id,
         &query.native_collection_id,
         route_use,
         live_acceptance_candidate,
-    )
-    .map_err(|_| {
-        catalogue_provider_error("CATALOGUE_RESPONSE_INVALID", "目录响应路由无效", "route")
-    })?;
-    let profile = CollectionProfileRegistry
-        .get(route.collection_profile_id)
-        .ok_or_else(|| {
-            catalogue_provider_error(
+    ) {
+        let profile = CollectionProfileRegistry
+            .get(route.collection_profile_id)
+            .ok_or_else(|| {
+                catalogue_provider_error(
+                    "CATALOGUE_RESPONSE_INVALID",
+                    "目录响应集合档案无效",
+                    "profile",
+                )
+            })?;
+        if collection.logical_dataset != query.logical_dataset
+            || collection.provider_id != query.provider_id
+            || collection.native_collection_id != query.native_collection_id
+            || collection.collection_profile_id != profile.profile_id
+            || collection.identity_rule_id != profile.identity_rule_id
+            || collection.filename_rule_id != profile.filename_rule_id
+            || collection.delivery_model != CatalogDeliveryModel::ArchiveFirst
+        {
+            return Err(catalogue_provider_error(
                 "CATALOGUE_RESPONSE_INVALID",
-                "目录响应集合档案无效",
-                "profile",
-            )
-        })?;
-    if collection.logical_dataset != query.logical_dataset
-        || collection.provider_id != query.provider_id
-        || collection.native_collection_id != query.native_collection_id
-        || collection.collection_profile_id != profile.profile_id
-        || collection.identity_rule_id != profile.identity_rule_id
-        || collection.filename_rule_id != profile.filename_rule_id
-        || collection.delivery_model != CatalogDeliveryModel::ArchiveFirst
-    {
-        return Err(catalogue_provider_error(
-            "CATALOGUE_RESPONSE_INVALID",
-            "目录响应集合与请求不匹配",
-            "collection",
-        ));
+                "目录响应集合与请求不匹配",
+                "collection",
+            ));
+        }
+        let production_invalid = matches!(route_use, RouteUse::Production)
+            && if live_acceptance_candidate {
+                !collection.production_enabled
+            } else {
+                !route.production_enabled
+                    || !profile.production_enabled
+                    || !collection.production_enabled
+            };
+        if production_invalid {
+            return Err(catalogue_provider_error(
+                "CATALOGUE_RESPONSE_INVALID",
+                "目录响应集合未启用生产能力",
+                "production_enabled",
+            ));
+        }
+        return Ok(());
     }
-    let production_invalid = matches!(route_use, RouteUse::Production)
-        && if live_acceptance_candidate {
-            !collection.production_enabled
-        } else {
-            !route.production_enabled
-                || !profile.production_enabled
-                || !collection.production_enabled
-        };
-    if production_invalid {
-        return Err(catalogue_provider_error(
-            "CATALOGUE_RESPONSE_INVALID",
-            "目录响应集合未启用生产能力",
-            "production_enabled",
-        ));
+
+    if let Some(active_spec) = insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+        &query.logical_dataset,
+        &query.provider_id,
+        &query.native_collection_id,
+    ) {
+        if collection.logical_dataset != active_spec.logical_dataset
+            || collection.provider_id != active_spec.provider_id
+            || collection.native_collection_id != active_spec.native_collection_id
+            || collection.collection_profile_id != active_spec.profile_id
+            || collection.identity_rule_id != NISAR_IDENTITY_RULE_ID
+            || collection.filename_rule_id != NISAR_FILENAME_RULE_ID
+            || collection.delivery_model != CatalogDeliveryModel::ArchiveFirst
+        {
+            return Err(catalogue_provider_error(
+                "CATALOGUE_RESPONSE_INVALID",
+                "目录响应集合与请求不匹配",
+                "collection",
+            ));
+        }
+        if matches!(route_use, RouteUse::Production) && !collection.production_enabled {
+            return Err(catalogue_provider_error(
+                "CATALOGUE_RESPONSE_INVALID",
+                "目录响应集合未启用生产能力",
+                "production_enabled",
+            ));
+        }
+        return Ok(());
     }
-    Ok(())
+
+    Err(catalogue_provider_error(
+        "CATALOGUE_RESPONSE_INVALID",
+        "目录响应路由无效",
+        "route",
+    ))
 }
 
 /// The shared collection/statistics contract of a complete catalogue result.
@@ -17479,7 +17525,10 @@ fn frozen_preview_plan(item: &SnapshotItem) -> Result<FrozenPreviewPlan, Applica
         ));
     }
     let logical_dataset = item.metadata.get("logical_dataset").and_then(Value::as_str);
-    if logical_dataset == Some(NISAR_LOGICAL_DATASET) {
+    if logical_dataset == Some(NISAR_LOGICAL_DATASET)
+        || logical_dataset
+            .is_some_and(insar_provider::asf::nisar_catalog::is_active_nisar_rslc_logical_dataset)
+    {
         if item.provider_id != NISAR_PROVIDER_ID
             || item
                 .metadata
@@ -18370,6 +18419,15 @@ fn map_catalogue_product(
         }
         ALOS2_LOGICAL_DATASET => map_alos2_catalogue_product(product, query),
         NISAR_LOGICAL_DATASET => map_nisar_rslc_catalogue_product(product, query),
+        _ if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+            &query.logical_dataset,
+            &query.provider_id,
+            &query.native_collection_id,
+        )
+        .is_some() =>
+        {
+            map_nisar_rslc_catalogue_product(product, query)
+        }
         BHOONIDHI_LOGICAL_DATASET => map_bhoonidhi_catalogue_product(product, query),
         "optical.sentinel-2.l2a" | "optical.sentinel-2.l1c" | "optical.sentinel-3.standard" => {
             map_sentinel2_catalogue_product(product, query, route_use)
@@ -19761,10 +19819,51 @@ fn map_nisar_rslc_catalogue_product(
     let profile = CollectionProfileRegistry
         .for_logical_dataset(NISAR_LOGICAL_DATASET)
         .expect("NISAR profile is statically registered");
+    let active_spec = if query.logical_dataset == NISAR_LOGICAL_DATASET
+        && query.provider_id == NISAR_PROVIDER_ID
+        && query.native_collection_id == NISAR_NATIVE_COLLECTION_ID
+    {
+        None
+    } else {
+        insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+            &query.logical_dataset,
+            &query.provider_id,
+            &query.native_collection_id,
+        )
+    };
+    let (
+        expected_logical_dataset,
+        expected_native_collection_id,
+        expected_short_name,
+        expected_collection_version,
+        expected_profile_id,
+        expected_quality_status,
+        expected_resolver_policy_id,
+    ) = if let Some(ref spec) = active_spec {
+        (
+            spec.logical_dataset.as_str(),
+            spec.native_collection_id.as_str(),
+            spec.short_name.as_str(),
+            spec.collection_version.as_str(),
+            spec.profile_id.as_str(),
+            spec.quality_status.as_str(),
+            spec.resolver_policy_id.as_str(),
+        )
+    } else {
+        (
+            NISAR_LOGICAL_DATASET,
+            NISAR_NATIVE_COLLECTION_ID,
+            NISAR_COLLECTION_SHORT_NAME,
+            NISAR_COLLECTION_VERSION,
+            NISAR_PROFILE_ID,
+            NISAR_QUALITY_STATUS,
+            NISAR_RESOLVER_POLICY_ID,
+        )
+    };
     if query.validate().is_err()
-        || query.logical_dataset != NISAR_LOGICAL_DATASET
+        || query.logical_dataset != expected_logical_dataset
         || query.provider_id != NISAR_PROVIDER_ID
-        || query.native_collection_id != NISAR_NATIVE_COLLECTION_ID
+        || query.native_collection_id != expected_native_collection_id
         || product.provider_id != NISAR_PROVIDER_ID
         || product.source_kind != DataSourceKind::Sar
         || product.product_kind != ProductKind::SarProduct
@@ -19816,10 +19915,10 @@ fn map_nisar_rslc_catalogue_product(
             "properties",
         ));
     }
-    if properties.get("quality_status").and_then(Value::as_str) != Some(NISAR_QUALITY_STATUS) {
+    if properties.get("quality_status").and_then(Value::as_str) != Some(expected_quality_status) {
         return Err(catalogue_provider_error(
             "NISAR_QUALITY_STATUS_MISMATCH",
-            "NISAR 产品不是 Provisional 质量状态",
+            "NISAR 产品质量状态与目录集合不匹配",
             "quality_status",
         ));
     }
@@ -19902,7 +20001,7 @@ fn map_nisar_rslc_catalogue_product(
 
     let item_id = provider_product_key(
         NISAR_PROVIDER_ID,
-        NISAR_NATIVE_COLLECTION_ID,
+        expected_native_collection_id,
         &product.product_id,
     )
     .map_err(|_| {
@@ -19913,11 +20012,12 @@ fn map_nisar_rslc_catalogue_product(
         )
     })?;
     let collection_matches = nisar_property_text(properties, "logical_dataset")?
-        == NISAR_LOGICAL_DATASET
-        && nisar_property_text(properties, "collection_concept_id")? == NISAR_NATIVE_COLLECTION_ID
-        && nisar_property_text(properties, "collection_short_name")? == NISAR_COLLECTION_SHORT_NAME
-        && nisar_property_text(properties, "collection_version")? == NISAR_COLLECTION_VERSION
-        && nisar_property_text(properties, "collection_profile_id")? == NISAR_PROFILE_ID
+        == expected_logical_dataset
+        && nisar_property_text(properties, "collection_concept_id")?
+            == expected_native_collection_id
+        && nisar_property_text(properties, "collection_short_name")? == expected_short_name
+        && nisar_property_text(properties, "collection_version")? == expected_collection_version
+        && nisar_property_text(properties, "collection_profile_id")? == expected_profile_id
         && nisar_property_text(properties, "identity_rule_id")? == NISAR_IDENTITY_RULE_ID
         && nisar_property_text(properties, "filename_rule_id")? == NISAR_FILENAME_RULE_ID
         && nisar_property_text(properties, "resolver_policy_id")?
@@ -20008,19 +20108,19 @@ fn map_nisar_rslc_catalogue_product(
     let mut metadata = Map::from_iter([
         (
             "dataset".to_owned(),
-            Value::String(NISAR_LOGICAL_DATASET.to_owned()),
+            Value::String(expected_logical_dataset.to_owned()),
         ),
         (
             "logical_dataset".to_owned(),
-            Value::String(NISAR_LOGICAL_DATASET.to_owned()),
+            Value::String(expected_logical_dataset.to_owned()),
         ),
         (
             "native_collection_id".to_owned(),
-            Value::String(NISAR_NATIVE_COLLECTION_ID.to_owned()),
+            Value::String(expected_native_collection_id.to_owned()),
         ),
         (
             "collection_profile_id".to_owned(),
-            Value::String(NISAR_PROFILE_ID.to_owned()),
+            Value::String(expected_profile_id.to_owned()),
         ),
         (
             "identity_rule_id".to_owned(),
@@ -20037,7 +20137,7 @@ fn map_nisar_rslc_catalogue_product(
         ),
         (
             "resolver_policy_id".to_owned(),
-            Value::String(NISAR_RESOLVER_POLICY_ID.to_owned()),
+            Value::String(expected_resolver_policy_id.to_owned()),
         ),
         (
             "provider_product_id".to_owned(),
@@ -20049,7 +20149,7 @@ fn map_nisar_rslc_catalogue_product(
         ),
         (
             "product_family".to_owned(),
-            Value::String(NISAR_COLLECTION_SHORT_NAME.to_owned()),
+            Value::String(expected_short_name.to_owned()),
         ),
         (
             "processing_level".to_owned(),
@@ -20057,7 +20157,7 @@ fn map_nisar_rslc_catalogue_product(
         ),
         (
             "quality_status".to_owned(),
-            Value::String(NISAR_QUALITY_STATUS.to_owned()),
+            Value::String(expected_quality_status.to_owned()),
         ),
         ("source_kind".to_owned(), Value::String("sar".to_owned())),
         (
@@ -20093,7 +20193,7 @@ fn map_nisar_rslc_catalogue_product(
     let access = FrozenAssetAccess {
         reference: StableAssetReference {
             provider_id: NISAR_PROVIDER_ID.to_owned(),
-            collection_id: NISAR_NATIVE_COLLECTION_ID.to_owned(),
+            collection_id: expected_native_collection_id.to_owned(),
             provider_product_id: product.product_id.clone(),
             provider_product_key: item_id.clone(),
             canonical_product_key: None,
@@ -20118,8 +20218,8 @@ fn map_nisar_rslc_catalogue_product(
         asset_access: Some(access),
         execution_policy: Some(AssetExecutionPolicy {
             authority: AssetExecutionAuthority::ResolverAuthoritative,
-            policy_id: NISAR_RESOLVER_POLICY_ID.to_owned(),
-            collection_profile_id: Some(NISAR_PROFILE_ID.to_owned()),
+            policy_id: expected_resolver_policy_id.to_owned(),
+            collection_profile_id: Some(expected_profile_id.to_owned()),
         }),
     };
     item.validate().map_err(|_| {

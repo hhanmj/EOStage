@@ -1090,7 +1090,10 @@ pub(crate) fn exact_nisar_primary_href(locator: &str, expected_file_name: Option
         && parsed.query().is_none()
         && parsed.fragment().is_none()
         && *root == "NISAR"
-        && *collection == NISAR_COLLECTION_SHORT_NAME
+        && (*collection == NISAR_COLLECTION_SHORT_NAME
+            || insar_provider::asf::nisar_catalog::nisar_product_catalog_active()
+                .iter()
+                .any(|record| record.short_name == *collection))
         && !product.is_empty()
         && *file_name == format!("{product}.h5")
         && expected_file_name.is_none_or(|expected| *file_name == expected)

@@ -680,10 +680,12 @@ impl ResourceRegistry {
         Ok(())
     }
 
-    /// Clone the embedded baseline, apply verified overlay patches, run full
-    /// `validate()`, and atomically swap the active `Arc<ResourceRegistry>` only
-    /// if validation succeeds.
-    pub fn apply_overlay_patches(patches: &[ResourceRegistryPatch]) -> Result<usize, String> {
+    /// Clone the embedded baseline, apply verified overlay patches, and run full
+    /// `validate()` without mutating the active global slot. Call
+    /// [`Self::commit_active_registry`] after persistence succeeds.
+    pub fn stage_overlay_patches(
+        patches: &[ResourceRegistryPatch],
+    ) -> Result<(Arc<Self>, usize), String> {
         let mut candidate = Self::embedded()?;
         let mut applied = 0usize;
         for patch in patches {
@@ -691,11 +693,26 @@ impl ResourceRegistry {
             applied += 1;
         }
         candidate.validate()?;
-        let slot = Self::active_slot()?;
-        let mut guard = slot
-            .write()
-            .map_err(|_| "active resource registry lock poisoned".to_owned())?;
-        *guard = Arc::new(candidate);
+        Ok((Arc::new(candidate), applied))
+    }
+
+    /// Infallibly swap a pre-validated registry snapshot into the active slot.
+    pub fn commit_active_registry(registry: Arc<Self>) {
+        if let Ok(slot) = Self::active_slot() {
+            let mut guard = match slot.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = registry;
+        }
+    }
+
+    /// Clone the embedded baseline, apply verified overlay patches, run full
+    /// `validate()`, and atomically swap the active `Arc<ResourceRegistry>` only
+    /// if validation succeeds.
+    pub fn apply_overlay_patches(patches: &[ResourceRegistryPatch]) -> Result<usize, String> {
+        let (candidate, applied) = Self::stage_overlay_patches(patches)?;
+        Self::commit_active_registry(candidate);
         Ok(applied)
     }
 
