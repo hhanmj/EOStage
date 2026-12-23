@@ -536,9 +536,16 @@ pub fn validate_execution_policy(
             let definition = policies.get(&policy.policy_id).ok_or_else(|| {
                 ExecutionPolicyError::UnknownResolverPolicy(policy.policy_id.clone())
             })?;
-            if policy.collection_profile_id.as_deref() != Some(definition.collection_profile_id)
-                || !profiles.has_resolver_profile(definition.collection_profile_id)
-            {
+            let profile_id_allowed = match policy.collection_profile_id.as_deref() {
+                Some(profile_id) => {
+                    (profile_id == definition.collection_profile_id
+                        || (definition.policy_id == NISAR_RESOLVER_POLICY_ID_V2
+                            && profile_id == NISAR_VALIDATED_PROFILE_ID))
+                        && profiles.has_resolver_profile(profile_id)
+                }
+                None => false,
+            };
+            if !profile_id_allowed {
                 return Err(ExecutionPolicyError::ResolverProfileMismatch);
             }
             Ok(ValidatedExecutionPolicy::ResolverAuthoritative(definition))
