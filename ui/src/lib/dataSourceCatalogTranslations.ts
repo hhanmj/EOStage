@@ -1826,6 +1826,50 @@ export const CATALOG_ITEM_TRANSLATIONS: Record<
       ],
     },
   },
+  "science.swot.l2-hr.hydrology.v1": {
+    en: {
+      name: "SWOT L2 Land Hydrology (NASA PO.DAAC)",
+      subtitle: "Ka-Band KaRIn Interferometric Altimeter · Lake/River Vectors & 100m/250m WSE Rasters · PO.DAAC",
+      band: "Ka-Band KaRIn Wide-Swath Interferometric Altimeter (35.75 GHz · L2 HR Version D)",
+      era: "2023–Present",
+      provider: "NASA PO.DAAC",
+      satellites: "SWOT (KaRIn High-Rate Version D)",
+      timeRange: "2023-03–Present",
+      accountText: "Earthdata (Account-free search)",
+      description:
+        "NASA PO.DAAC SWOT Level-2 KaRIn High-Rate Land Hydrology Version D archive covering three core collections: lake water surface elevation, area, and storage vectors (SWOT_L2_HR_LakeSP_D, Shapefile .zip), river reach and node network vectors (SWOT_L2_HR_RiverSP_D, Shapefile .zip), and 100 m / 250 m water surface elevation and water mask grids (SWOT_L2_HR_Raster_D, NetCDF-4 .nc). Supports account-free NASA CMR discovery with exact local polygon filtering and one-click loading into the local map layer stack after download.",
+      filters: [
+        "Sub-product (LakeSP / RiverSP / Raster)",
+        "Subtype & Resolution (Obs/Prior / Reach/Node / 100m/250m)",
+        "Cycle / Pass / Continent Basin Code",
+      ],
+      usageNotes: [
+        "Search queries NASA CMR UMM-G directly without an account, sending the outer AOI bounding box remotely and applying exact local polygon intersection filtering.",
+        "Downloads reuse NASA Earthdata Bearer authentication with resumable part-file integrity checks; downloaded .zip Shapefiles and .nc NetCDF-4 rasters can be loaded directly onto the map layer stack.",
+      ],
+    },
+    ja: {
+      name: "SWOT L2 陸域水文 (NASA PO.DAAC)",
+      subtitle: "Kaバンド KaRIn 干渉高度計 · 湖沼/河川ベクター & 100m/250m 水面標高ラスタ · PO.DAAC",
+      band: "Kaバンド KaRIn 広幅干渉レーダー高度計 (35.75 GHz · L2 HR Version D)",
+      era: "2023–現在",
+      provider: "NASA PO.DAAC",
+      satellites: "SWOT (KaRIn High-Rate Version D)",
+      timeRange: "2023-03〜現在",
+      accountText: "Earthdata（検索は認証不要）",
+      description:
+        "NASA PO.DAAC が配信する SWOT 衛星 KaRIn 高分解能陸域水文プロダクト（Version D）。湖沼水位・面積・貯水量ベクター（SWOT_L2_HR_LakeSP_D、Shapefile .zip）、河川リーチ／ノード網ベクター（SWOT_L2_HR_RiverSP_D、Shapefile .zip）、および 100 m / 250 m 水面標高・水域マスク格子（SWOT_L2_HR_Raster_D、NetCDF-4 .nc）の 3 コレクションを統合。アカウント不要の CMR 検索・ローカル精密ポリゴン交差判定と、保存後のワンクリック地図レイヤー読み込みに対応します。",
+      filters: [
+        "サブプロダクト (LakeSP / RiverSP / Raster)",
+        "サブタイプ・解像度 (Obs/Prior / Reach/Node / 100m/250m)",
+        "Cycle 周期番号 / Pass 軌道番号 / 大陸流域コード",
+      ],
+      usageNotes: [
+        "検索時は認証不要で NASA CMR UMM-G に外接矩形を送信し、ローカルで研究領域ポリゴンとの厳密な交差フィルタを実行します。",
+        "取得時は既存の NASA Earthdata Bearer 認証と再開可能な整合性検証エンジンを利用し、保存後の .zip ベクターおよび .nc ラスタを地図レイヤースタックへ直接読み込めます。",
+      ],
+    },
+  },
 };
 
 function localizeCatalogEraFallback(era: string | undefined, locale: Locale): string | undefined {

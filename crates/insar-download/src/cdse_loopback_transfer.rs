@@ -821,7 +821,9 @@ fn cdse_integrity_conflicts_never_publish_a_final_file() {
             if result.outcome == DownloadOutcome::Failed
     ));
     assert!(!checksum_destination.exists());
-    assert!(part_path(&checksum_destination).exists());
+    // A corrupt `.part` whose bytes fail the Provider checksum is removed
+    // immediately: it is never promoted and never resumed from.
+    assert!(!part_path(&checksum_destination).exists());
     assert_eq!(checksum_server.finish().len(), 1);
 
     let size_destination = temp.0.join("size.SAFE.zip");

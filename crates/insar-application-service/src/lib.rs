@@ -57,6 +57,7 @@ mod retry_fallback;
 pub mod s1_burst_safe_plan;
 mod sentinel2_band_delivery;
 mod stac_fixture;
+pub mod swot_filename;
 
 pub use s1_burst_safe_plan::{
     plan_s1_burst_safe, S1BurstSafeEsdWarning, S1BurstSafePlanBurstInput, S1BurstSafePlanReport,
@@ -259,9 +260,12 @@ use insar_provider::catalog::{
     NISAR_BAND, NISAR_COLLECTION_SHORT_NAME, NISAR_COLLECTION_VERSION, NISAR_FILENAME_RULE_ID,
     NISAR_FLIGHT_DIRECTIONS, NISAR_FRAME_COVERAGES, NISAR_FREQUENCY_A_POLARIZATIONS,
     NISAR_FREQUENCY_B_POLARIZATIONS, NISAR_IDENTITY_RULE_ID, NISAR_LOGICAL_DATASET,
-    NISAR_LOOK_DIRECTIONS, NISAR_NATIVE_COLLECTION_ID, NISAR_PRODUCTION_CONFIGURATION,
-    NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_RANGE_BANDWIDTHS,
-    NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID, NISAR_SCIENCE_LEVEL,
+    NISAR_LOOK_DIRECTIONS, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05036_CRID,
+    NISAR_PRODUCTION_CONFIGURATION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS,
+    NISAR_RANGE_BANDWIDTHS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
+    NISAR_SCIENCE_LEVEL, NISAR_VALIDATED_COLLECTION_SHORT_NAME, NISAR_VALIDATED_COLLECTION_VERSION,
+    NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
     USGS_LANDSAT_C2_L2_LEGACY_SCENE_FILENAME_RULE_ID,
 };
 use insar_provider::cdse::archive_filename::archive_filename_from_odata_name_for_rule;
@@ -17448,7 +17452,10 @@ fn frozen_preview_plan(item: &SnapshotItem) -> Result<FrozenPreviewPlan, Applica
         ));
     }
     let logical_dataset = item.metadata.get("logical_dataset").and_then(Value::as_str);
-    if logical_dataset == Some(NISAR_LOGICAL_DATASET) {
+    if matches!(
+        logical_dataset,
+        Some(NISAR_LOGICAL_DATASET) | Some(NISAR_VALIDATED_LOGICAL_DATASET)
+    ) {
         if item.provider_id != NISAR_PROVIDER_ID
             || item
                 .metadata
@@ -18338,7 +18345,9 @@ fn map_catalogue_product(
             map_reviewed_mpc_catalogue_product(product, query)
         }
         ALOS2_LOGICAL_DATASET => map_alos2_catalogue_product(product, query),
-        NISAR_LOGICAL_DATASET => map_nisar_rslc_catalogue_product(product, query),
+        NISAR_LOGICAL_DATASET | NISAR_VALIDATED_LOGICAL_DATASET => {
+            map_nisar_rslc_catalogue_product(product, query)
+        }
         BHOONIDHI_LOGICAL_DATASET => map_bhoonidhi_catalogue_product(product, query),
         "optical.sentinel-2.l2a" | "optical.sentinel-2.l1c" | "optical.sentinel-3.standard" => {
             map_sentinel2_catalogue_product(product, query, route_use)
@@ -19785,13 +19794,46 @@ fn map_nisar_rslc_catalogue_product(
             "properties",
         ));
     }
-    if properties.get("quality_status").and_then(Value::as_str) != Some(NISAR_QUALITY_STATUS) {
-        return Err(catalogue_provider_error(
-            "NISAR_QUALITY_STATUS_MISMATCH",
-            "NISAR 产品不是 Provisional 质量状态",
-            "quality_status",
-        ));
-    }
+    let is_validated = match properties.get("quality_status").and_then(Value::as_str) {
+        Some(NISAR_QUALITY_STATUS) => false,
+        Some(NISAR_VALIDATED_QUALITY_STATUS) => true,
+        _ => {
+            return Err(catalogue_provider_error(
+                "NISAR_QUALITY_STATUS_MISMATCH",
+                "NISAR 产品不是 Provisional 或 Validated 质量状态",
+                "quality_status",
+            ));
+        }
+    };
+    let (
+        expected_logical_dataset,
+        expected_collection_id,
+        expected_short_name,
+        expected_collection_version,
+        expected_profile_id,
+        expected_quality_status,
+        disallowed_crid,
+    ) = if is_validated {
+        (
+            NISAR_VALIDATED_LOGICAL_DATASET,
+            NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+            NISAR_VALIDATED_COLLECTION_SHORT_NAME,
+            NISAR_VALIDATED_COLLECTION_VERSION,
+            NISAR_VALIDATED_PROFILE_ID,
+            NISAR_VALIDATED_QUALITY_STATUS,
+            NISAR_P05023_CRID,
+        )
+    } else {
+        (
+            NISAR_LOGICAL_DATASET,
+            NISAR_NATIVE_COLLECTION_ID,
+            NISAR_COLLECTION_SHORT_NAME,
+            NISAR_COLLECTION_VERSION,
+            NISAR_PROFILE_ID,
+            NISAR_QUALITY_STATUS,
+            NISAR_P05036_CRID,
+        )
+    };
     let crid = nisar_property_text(properties, "crid")?;
     let product_specification_version =
         nisar_property_text(properties, "product_specification_version")?;
@@ -19809,7 +19851,8 @@ fn map_nisar_rslc_catalogue_product(
     let product_specification_profile = NisarRslcProductSpecificationProfileRegistry
         .for_crid(crid)
         .filter(|profile| {
-            profile.product_specification_version == product_specification_version
+            profile.crid != disallowed_crid
+                && profile.product_specification_version == product_specification_version
                 && profile.registry_version == product_specification_profile_registry_version
                 && profile.resolver_policy_id == NISAR_RESOLVER_POLICY_ID
         })
@@ -19864,14 +19907,14 @@ fn map_nisar_rslc_catalogue_product(
     if !scope_matches {
         return Err(catalogue_provider_error(
             "ASF_PRODUCT_SCOPE_MISMATCH",
-            "NISAR 产品超出 Provisional L-band RSLC 范围",
+            "NISAR 产品超出受支持的 L-band RSLC 范围（Validated / Provisional）",
             "nisar_scope",
         ));
     }
 
     let item_id = provider_product_key(
         NISAR_PROVIDER_ID,
-        NISAR_NATIVE_COLLECTION_ID,
+        expected_collection_id,
         &product.product_id,
     )
     .map_err(|_| {
@@ -19882,11 +19925,11 @@ fn map_nisar_rslc_catalogue_product(
         )
     })?;
     let collection_matches = nisar_property_text(properties, "logical_dataset")?
-        == NISAR_LOGICAL_DATASET
-        && nisar_property_text(properties, "collection_concept_id")? == NISAR_NATIVE_COLLECTION_ID
-        && nisar_property_text(properties, "collection_short_name")? == NISAR_COLLECTION_SHORT_NAME
-        && nisar_property_text(properties, "collection_version")? == NISAR_COLLECTION_VERSION
-        && nisar_property_text(properties, "collection_profile_id")? == NISAR_PROFILE_ID
+        == expected_logical_dataset
+        && nisar_property_text(properties, "collection_concept_id")? == expected_collection_id
+        && nisar_property_text(properties, "collection_short_name")? == expected_short_name
+        && nisar_property_text(properties, "collection_version")? == expected_collection_version
+        && nisar_property_text(properties, "collection_profile_id")? == expected_profile_id
         && nisar_property_text(properties, "identity_rule_id")? == NISAR_IDENTITY_RULE_ID
         && nisar_property_text(properties, "filename_rule_id")? == NISAR_FILENAME_RULE_ID
         && nisar_property_text(properties, "resolver_policy_id")?
@@ -19977,19 +20020,19 @@ fn map_nisar_rslc_catalogue_product(
     let mut metadata = Map::from_iter([
         (
             "dataset".to_owned(),
-            Value::String(NISAR_LOGICAL_DATASET.to_owned()),
+            Value::String(expected_logical_dataset.to_owned()),
         ),
         (
             "logical_dataset".to_owned(),
-            Value::String(NISAR_LOGICAL_DATASET.to_owned()),
+            Value::String(expected_logical_dataset.to_owned()),
         ),
         (
             "native_collection_id".to_owned(),
-            Value::String(NISAR_NATIVE_COLLECTION_ID.to_owned()),
+            Value::String(expected_collection_id.to_owned()),
         ),
         (
             "collection_profile_id".to_owned(),
-            Value::String(NISAR_PROFILE_ID.to_owned()),
+            Value::String(expected_profile_id.to_owned()),
         ),
         (
             "identity_rule_id".to_owned(),
@@ -20018,7 +20061,7 @@ fn map_nisar_rslc_catalogue_product(
         ),
         (
             "product_family".to_owned(),
-            Value::String(NISAR_COLLECTION_SHORT_NAME.to_owned()),
+            Value::String(expected_short_name.to_owned()),
         ),
         (
             "processing_level".to_owned(),
@@ -20026,7 +20069,7 @@ fn map_nisar_rslc_catalogue_product(
         ),
         (
             "quality_status".to_owned(),
-            Value::String(NISAR_QUALITY_STATUS.to_owned()),
+            Value::String(expected_quality_status.to_owned()),
         ),
         ("source_kind".to_owned(), Value::String("sar".to_owned())),
         (
@@ -20062,7 +20105,7 @@ fn map_nisar_rslc_catalogue_product(
     let access = FrozenAssetAccess {
         reference: StableAssetReference {
             provider_id: NISAR_PROVIDER_ID.to_owned(),
-            collection_id: NISAR_NATIVE_COLLECTION_ID.to_owned(),
+            collection_id: expected_collection_id.to_owned(),
             provider_product_id: product.product_id.clone(),
             provider_product_key: item_id.clone(),
             canonical_product_key: None,
@@ -20088,7 +20131,7 @@ fn map_nisar_rslc_catalogue_product(
         execution_policy: Some(AssetExecutionPolicy {
             authority: AssetExecutionAuthority::ResolverAuthoritative,
             policy_id: NISAR_RESOLVER_POLICY_ID.to_owned(),
-            collection_profile_id: Some(NISAR_PROFILE_ID.to_owned()),
+            collection_profile_id: Some(expected_profile_id.to_owned()),
         }),
     };
     item.validate().map_err(|_| {

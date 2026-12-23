@@ -35,7 +35,7 @@ const CONCISE_DATASET_LABELS: Readonly<Record<string, string>> = {
   "science.hls.s30.v1": "HLS S30",
   "science.hls.s30.v2": "HLS S30",
   "science.nisar.l.rslc.validated.v1": "NISAR RSLC (Validated)",
-  "science.nisar.l.rslc.provisional.v1": "NISAR RSLC (Provisional)",
+  "science.nisar.l.rslc.provisional.v1": "NISAR RSLC (Validated + Provisional)",
   "science.nisar.s.ssar.rslc.v1": "NISAR S-SAR RSLC",
   "science.alos-2.palsar-2.scansar-l1.1.v1": "ALOS-2 ScanSAR",
   "science.alos.palsar.v1": "ALOS PALSAR",
