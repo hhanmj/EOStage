@@ -1,16 +1,26 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { asfFullSceneTaskItemFromScene, SWOT_L2_HYDROLOGY_RESOURCE_ID } from "./asfFullSceneTask.ts";
+import {
+  asfFullSceneTaskItemFromScene,
+  isContinentalPassSwotFootprint,
+  SWOT_L2_HYDROLOGY_RESOURCE_ID,
+} from "./asfFullSceneTask.ts";
 import { mapOpenGeodataResponseToScenes } from "./openGeodataSceneMapper.ts";
 import { buildSceneRowMetaDisplay } from "./catalogProductInfo.ts";
 import {
   taskDataTypeKey,
   normalizeTaskDisplayName,
+  normalizeTaskProviderLabel,
   taskDataChannelLabel,
   taskScienceParamSummary,
 } from "../components/desktop/downloadFilterLogic.ts";
-import { resolveResultListDomain } from "../shell/api/resultListContract.ts";
+import { resolveTaskDetailProviderLabel } from "../components/desktop/taskDetailLogic.ts";
+import { humanTaskLabel } from "../shell/api/taskCardNaming.ts";
+import {
+  resolveResultListCapabilities,
+  resolveResultListDomain,
+} from "../shell/api/resultListContract.ts";
 
 const TEST_BASE = "https://data.podaac.earthdatacloud.nasa.gov/podaac";
 
@@ -183,5 +193,98 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
     const scienceSummary = taskScienceParamSummary(swotTask);
     assert.ok(scienceSummary?.includes("LakeSP"), `expected LakeSP in summary, got: ${scienceSummary}`);
     assert.ok(scienceSummary?.includes("Raster 100m"), `expected Raster 100m in summary, got: ${scienceSummary}`);
+    assert.ok(scienceSummary?.includes("Pass 245"), `expected Pass 245 in summary, got: ${scienceSummary}`);
+    assert.ok(!scienceSummary?.includes("Track 245"), `SWOT must never display Track: ${scienceSummary}`);
+
+    // Bug A regression: shared asf.catalog worker adapter with legacy/generic task title or provider
+    // must still display SWOT L2, NASA PO.DAAC, and Pass <N> (never Sentinel-1, ASF, or Track <N>).
+    const label = humanTaskLabel({
+      provider_id: "asf.catalog",
+      dataset_id: SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      selected_count: 1,
+      task_id: "task-swot-lakesp-1",
+    });
+    assert.equal(label.title, "SWOT L2");
+    assert.equal(label.subtitle, "NASA PO.DAAC");
+
+    const legacySwotRow = {
+      ...swotTask,
+      name: "Sentinel-1",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      data_channel: "",
+      card_summary: {
+        sar_modes: { values: ["LakeSP"], total_unique_count: 1 },
+        relative_orbits: { values: ["165"], total_unique_count: 1 },
+      },
+    } as any;
+    assert.equal(normalizeTaskDisplayName(legacySwotRow), "SWOT L2");
+    assert.equal(normalizeTaskProviderLabel(legacySwotRow.provider, legacySwotRow), "NASA PO.DAAC");
+    assert.equal(
+      resolveTaskDetailProviderLabel(legacySwotRow, "science", "未知", "未知渠道"),
+      "NASA PO.DAAC",
+    );
+    assert.equal(taskScienceParamSummary(legacySwotRow), "LakeSP · Pass 165");
+  });
+
+  it("uses Pass sort label and hides continental-pass LakeSP/RiverSP boxes by default while keeping Raster tiles visible", () => {
+    const caps = resolveResultListCapabilities({
+      resourceId: SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      sourceFamily: "sar",
+      scenes: [],
+    });
+    const orbitSort = caps.sortKeys.find((k) => k.key === "relativeOrbit");
+    assert.equal(orbitSort?.label, "Pass");
+    assert.equal(caps.supportsStackGrouping, false);
+    assert.equal(caps.supportsTrackGrouping, false);
+
+    const lakespContinental = mapOpenGeodataResponseToScenes(
+      SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      {
+        items: [
+          {
+            id: "SWOT_L2_HR_LakeSP_Obs_001_165_AF_20230727T022830_20230727T024111_PGD0_01",
+            file_name: "SWOT_L2_HR_LakeSP_Obs_001_165_AF_20230727T022830_20230727T024111_PGD0_01.zip",
+            subproduct: "LakeSP",
+            geometry_source: "bounding_rectangle",
+            is_continental_pass: true,
+            bbox: [31.72, -28.7, 39.89, 15.01],
+          },
+          {
+            id: "SWOT_L2_HR_RiverSP_Reach_001_193_AF_20230728T022951_20230728T024152_PGD0_01",
+            file_name: "SWOT_L2_HR_RiverSP_Reach_001_193_AF_20230728T022951_20230728T024152_PGD0_01.zip",
+            subproduct: "RiverSP",
+            geometry_source: "bounding_rectangle",
+            is_continental_pass: true,
+            bbox: [28.45, -32.1, 37.65, 15.54],
+          },
+          {
+            id: "SWOT_L2_HR_Raster_100m_UTM36M_N_x_x_x_001_221_077F_20230729T023743_20230729T023754_PGD0_01",
+            file_name: "SWOT_L2_HR_Raster_100m_UTM36M_N_x_x_x_001_221_077F_20230729T023743_20230729T023754_PGD0_01.nc",
+            subproduct: "Raster",
+            geometry_source: "gpolygon",
+            is_continental_pass: false,
+            bbox: [31.49, -1.23, 32.8, 0.08],
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [31.4906, -1.0614],
+                  [32.6285, -1.2292],
+                  [32.7951, -0.0838],
+                  [31.6574, 0.0838],
+                  [31.4906, -1.0614],
+                ],
+              ],
+            },
+          },
+        ],
+      },
+      { west: 31.8, south: -1.0, east: 32.4, north: -0.4 },
+      "2023-08-01",
+    );
+    assert.equal(isContinentalPassSwotFootprint(lakespContinental[0]), true);
+    assert.equal(isContinentalPassSwotFootprint(lakespContinental[1]), true);
+    assert.equal(isContinentalPassSwotFootprint(lakespContinental[2]), false);
   });
 });

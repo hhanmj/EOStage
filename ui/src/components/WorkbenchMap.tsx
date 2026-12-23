@@ -1,4 +1,5 @@
 import { formatByteSize } from "@/lib/formatByteSize";
+import { isContinentalPassSwotFootprint } from "@/lib/asfFullSceneTask";
 import { metersPerPixel, resolveMetricScale } from "@/lib/mapScale";
 import { uniqueAttributionLinks } from "@/lib/mapAttribution";
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
@@ -2386,7 +2387,12 @@ function WorkbenchMapComponent({
     [aoiDisplayAuthority, aoiEnvelope, aoiGeometry, providerCrs, scenes, unsupportedAoiProjection],
   );
   const displaySceneUnion = useMemo(
-    () => unionBbox(admittedSceneEntries.map((entry) => entry.displayFootprint.bbox)),
+    () =>
+      unionBbox(
+        admittedSceneEntries
+          .filter((entry) => !isContinentalPassSwotFootprint(entry.scene))
+          .map((entry) => entry.displayFootprint.bbox),
+      ),
     [admittedSceneEntries],
   );
   const displayAoiFocusBbox = useMemo(() => {
@@ -3195,17 +3201,26 @@ function WorkbenchMapComponent({
   );
   const layerBackdropRef = useRef<HTMLDivElement | null>(null);
   const layerPanelRef = useRef<HTMLDivElement | null>(null);
+  const activeHoveredSceneKey = effectiveHoveredSceneId ?? hoveredSceneId;
   const visibleScenes = useMemo(() => {
-    const baseScenes = admittedSceneEntries.slice(0, MAP_SCENE_DISPLAY_LIMIT);
-    if (!selectedSceneId || baseScenes.some((entry) => sceneIdentity(entry.scene) === selectedSceneId)) {
-      return baseScenes;
-    }
-    const selectedScene = admittedSceneEntries.find(
-      (entry) => sceneIdentity(entry.scene) === selectedSceneId,
+    const nonContinental = admittedSceneEntries.filter(
+      (entry) => !isContinentalPassSwotFootprint(entry.scene),
     );
-    if (!selectedScene) return baseScenes;
-    return [...baseScenes.slice(0, MAP_SCENE_DISPLAY_LIMIT - 1), selectedScene];
-  }, [admittedSceneEntries, selectedSceneId]);
+    const baseScenes = nonContinental.slice(0, MAP_SCENE_DISPLAY_LIMIT);
+    const keepIds = new Set<string>();
+    if (selectedSceneId) keepIds.add(selectedSceneId);
+    if (activeHoveredSceneKey) keepIds.add(activeHoveredSceneKey);
+    if (keepIds.size === 0) return baseScenes;
+    const extras = admittedSceneEntries.filter((entry) => {
+      const id = sceneIdentity(entry.scene);
+      return keepIds.has(id) && !baseScenes.some((b) => sceneIdentity(b.scene) === id);
+    });
+    if (extras.length === 0) return baseScenes;
+    return [
+      ...baseScenes.slice(0, Math.max(0, MAP_SCENE_DISPLAY_LIMIT - extras.length)),
+      ...extras,
+    ];
+  }, [activeHoveredSceneKey, admittedSceneEntries, selectedSceneId]);
   const orderedSceneEntries = useMemo(() => {
     const entries = visibleScenes;
     const activeHover = effectiveHoveredSceneId ?? hoveredSceneId;
@@ -4223,11 +4238,22 @@ function WorkbenchMapComponent({
       preserveWorldCopy: !globeMode,
       aoiGeometry: aoiVisible ? (globeMode ? aoiGeometry : displayAoi) : null,
       aoiBbox: aoiVisible && (globeMode || !aoiGeometry) ? (aoiBbox ?? smokeAoiBbox) : null,
-      scenes: !footprintsVisible ? [] : globeMode ? scenes : admittedSceneEntries.map(
-        ({ scene, displayGeometry, displayFootprint }) => ({
-          ...scene, footprint_geojson: displayGeometry, footprint_bbox: displayFootprint.bbox,
-        }),
-      ),
+      scenes: !footprintsVisible
+        ? []
+        : globeMode
+          ? scenes.filter((scene) => {
+              if (!isContinentalPassSwotFootprint(scene)) return true;
+              const id = sceneIdentity(scene);
+              return (
+                (selectedSceneId !== null && id === selectedSceneId) ||
+                (activeHoveredSceneKey !== null && id === activeHoveredSceneKey)
+              );
+            })
+          : visibleScenes.map(
+              ({ scene, displayGeometry, displayFootprint }) => ({
+                ...scene, footprint_geojson: displayGeometry, footprint_bbox: displayFootprint.bbox,
+              }),
+            ),
       selectedSceneId,
       hoveredSceneId: effectiveHoveredSceneId ?? hoveredSceneId,
       images,
@@ -4263,7 +4289,7 @@ function WorkbenchMapComponent({
   }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileStatus, previewTileLayer, displayPreviewBbox, previewMapVisible, preview?.url,
-    globeMode, displayAoi, admittedSceneEntries,
+    globeMode, displayAoi, admittedSceneEntries, visibleScenes, activeHoveredSceneKey,
     aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes, selectedSceneId, effectiveHoveredSceneId, hoveredSceneId,
     adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, geeLayerSnap.swipe,
     renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,

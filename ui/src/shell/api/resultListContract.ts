@@ -172,6 +172,8 @@ const NO_SPATIAL_STACK_KEY_RESOURCE_IDS = new Set<string>([
   "mpc_s1_rtc",
   "science.isro.eos04.mrs-l2b.v1",
   "bhoonidhi_eos04_mrs_l2b",
+  "science.swot.l2-hr.hydrology.v1",
+  "swot_l2_hydrology",
 ]);
 
 /**
@@ -450,10 +452,14 @@ export function resolveResultListCapabilities({
     sortKeys.push({ key, label });
   };
 
+  const normalizedResourceId = (resourceId ?? "").trim().toLowerCase();
+  const isSwot =
+    normalizedResourceId === "science.swot.l2-hr.hydrology.v1" ||
+    normalizedResourceId === "swot_l2_hydrology";
   switch (domain) {
     case "sar_orbital":
       if (!hasScenes || hasDate) pushSort("date", t("mapWorkbench.results.date"));
-      if (!hasScenes || hasPath) pushSort("relativeOrbit", "Path");
+      if (!hasScenes || hasPath) pushSort("relativeOrbit", isSwot ? "Pass" : "Path");
       if (!hasScenes || hasFrame) pushSort("frame", "Frame");
       if (!hasScenes || hasSize) pushSort("size", t("mapWorkbench.results.size"));
       break;

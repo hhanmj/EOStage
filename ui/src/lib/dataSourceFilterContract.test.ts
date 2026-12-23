@@ -204,7 +204,7 @@ test("SWOT L2 HR hydrology declares its domain-specific subproduct, cycle/pass a
   const spec = getDataSourceFilterSpec("science.swot.l2-hr.hydrology.v1");
   assert.equal(spec.aoiMode, "required");
   assert.equal(spec.timeMode, "range");
-  assert.equal(spec.supportsTrack, true);
+  assert.equal(spec.supportsTrack, false);
   assert.equal(spec.supportsSwotSubproduct, true);
   assert.equal(spec.supportsSwotCyclePass, true);
   assert.equal(spec.supportsSwotContinent, true);

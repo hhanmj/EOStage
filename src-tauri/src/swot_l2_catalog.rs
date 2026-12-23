@@ -894,6 +894,7 @@ fn extract_swot_umm_items(
 
     let (item_bbox, geometry) =
         insar_provider::asf::nisar_catalog::umm_spatial_polygon_and_bbox(umm, fallback_bbox);
+    let geometry_source = classify_umm_geometry_source(umm);
     let browse_url = browse_preferred.or(browse_fallback);
     let is_single_asset = science_assets.len() == 1;
     let mut out = Vec::with_capacity(science_assets.len());
@@ -983,12 +984,54 @@ fn extract_swot_umm_items(
             "checksum_value": checksum_value,
             "bbox": item_bbox,
             "geometry": geometry,
+            "geometry_source": geometry_source,
+            "is_continental_pass": matches!(parsed_meta.subproduct.as_str(), "LakeSP" | "RiverSP"),
             "already_downloaded": existing_local_path.is_some(),
             "local_file_path": existing_local_path,
         }));
     }
 
     out
+}
+
+fn classify_umm_geometry_source(umm: &Value) -> &'static str {
+    let has_valid_gpolygon = umm
+        .pointer("/SpatialExtent/HorizontalSpatialDomain/Geometry/GPolygons")
+        .and_then(Value::as_array)
+        .is_some_and(|polys| {
+            polys.iter().any(|poly| {
+                poly.pointer("/Boundary/Points")
+                    .and_then(Value::as_array)
+                    .is_some_and(|pts| pts.len() >= 3)
+            })
+        });
+    if has_valid_gpolygon {
+        return "gpolygon";
+    }
+    let has_valid_rect = umm
+        .pointer("/SpatialExtent/HorizontalSpatialDomain/Geometry/BoundingRectangles/0")
+        .is_some_and(|rect| {
+            rect.get("WestBoundingCoordinate")
+                .and_then(Value::as_f64)
+                .is_some()
+                && rect
+                    .get("SouthBoundingCoordinate")
+                    .and_then(Value::as_f64)
+                    .is_some()
+                && rect
+                    .get("EastBoundingCoordinate")
+                    .and_then(Value::as_f64)
+                    .is_some()
+                && rect
+                    .get("NorthBoundingCoordinate")
+                    .and_then(Value::as_f64)
+                    .is_some()
+        });
+    if has_valid_rect {
+        "bounding_rectangle"
+    } else {
+        "fallback_bbox"
+    }
 }
 
 fn confirm_swot_item_matches_filters(item: &Value, parsed: &ParsedSwotL2Request) -> bool {
@@ -2029,6 +2072,58 @@ mod tests {
             polygons[0][1].as_array().expect("hole ring").len(),
             5,
             "ExclusiveZone boundaries become interior rings"
+        );
+    }
+
+    #[test]
+    fn swot_geometry_source_prefers_rotated_gpolygon_over_bounding_rectangle() {
+        let raster_umm = json!({
+            "SpatialExtent": {
+                "HorizontalSpatialDomain": {
+                    "Geometry": {
+                        "BoundingRectangles": [{
+                            "WestBoundingCoordinate": 31.4906,
+                            "SouthBoundingCoordinate": -1.2292,
+                            "EastBoundingCoordinate": 32.7951,
+                            "NorthBoundingCoordinate": 0.0838
+                        }],
+                        "GPolygons": [{
+                            "Boundary": { "Points": [
+                                { "Latitude": -1.0614, "Longitude": 31.4906 },
+                                { "Latitude": -1.2292, "Longitude": 32.6285 },
+                                { "Latitude": -0.0838, "Longitude": 32.7951 },
+                                { "Latitude": 0.0838, "Longitude": 31.6574 }
+                            ]}
+                        }]
+                    }
+                }
+            }
+        });
+        assert_eq!(classify_umm_geometry_source(&raster_umm), "gpolygon");
+        let (_, geom) =
+            insar_provider::asf::nisar_catalog::umm_spatial_polygon_and_bbox(&raster_umm, [0.0; 4]);
+        let ring = geom["coordinates"][0].as_array().expect("ring");
+        assert_eq!(ring.len(), 5);
+        assert_eq!(ring[0][0].as_f64(), Some(31.4906));
+        assert_eq!(ring[0][1].as_f64(), Some(-1.0614));
+
+        let lakesp_umm = json!({
+            "SpatialExtent": {
+                "HorizontalSpatialDomain": {
+                    "Geometry": {
+                        "BoundingRectangles": [{
+                            "WestBoundingCoordinate": 31.7224,
+                            "SouthBoundingCoordinate": -28.6953,
+                            "EastBoundingCoordinate": 39.8896,
+                            "NorthBoundingCoordinate": 15.0134
+                        }]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            classify_umm_geometry_source(&lakesp_umm),
+            "bounding_rectangle"
         );
     }
 

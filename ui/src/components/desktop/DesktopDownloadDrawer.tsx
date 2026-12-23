@@ -1992,7 +1992,7 @@ export function TaskCard({
                     </>
                   ) : (
                     <span className="font-mono text-xs text-sp-text-muted truncate">
-                      {(normalizeTaskProviderLabel(task.provider) || t("downloads.task.unknownSource"))} · {compactTypeLabel}
+                      {(normalizeTaskProviderLabel(task.provider, task) || t("downloads.task.unknownSource"))} · {compactTypeLabel}
                     </span>
                   )}
                 </div>
@@ -2394,7 +2394,7 @@ export function TaskDetailView({
   const supportsSourceBatch = useMemo(() => hasSupportedCatalogSourceBatch(task), [task]);
   const pendingNisarRecovery = hasPendingNisarRecovery(task.task_id);
   const displayTitle = normalizeTaskDisplayName(task);
-  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const providerLabel = normalizeTaskProviderLabel(task.provider, task);
   const durationLabel = formatTaskDuration(task.created_at, task.updated_at);
 
   const copyText = async (value: string, setter: (state: "idle" | "copied" | "failed") => void) => {

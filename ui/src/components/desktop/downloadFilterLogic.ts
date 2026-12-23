@@ -1490,6 +1490,9 @@ export function normalizeTaskDisplayName(
   if (isNisarRadarTask(task)) {
     return "NISAR";
   }
+  if (taskDataTypeKey(task) === "SWOT") {
+    return "SWOT L2";
+  }
   if (isSentinel1BurstTask(task, extraItems)) {
     return "Sentinel-1";
   }
@@ -1513,7 +1516,13 @@ export function normalizeTaskDisplayName(
 /**
  * 规范化任务卡片来源提供方标签，隐藏 compat.* 等内部路由代号。
  */
-export function normalizeTaskProviderLabel(provider: string | null | undefined): string {
+export function normalizeTaskProviderLabel(
+  provider: string | null | undefined,
+  task?: NisarTaskClassificationInput | null,
+): string {
+  if (task && taskDataTypeKey(task) === "SWOT") {
+    return "NASA PO.DAAC";
+  }
   const raw = (provider || "").trim();
   if (!raw) return "";
   const mapped = CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toLowerCase()];
@@ -1778,8 +1787,8 @@ function summarizeFromCardSummary(
     const parts: string[] = [];
     const modeSummary = compactJoinValueList(cs.sar_modes, 3, "/");
     if (modeSummary) parts.push(modeSummary);
-    const trackSummary = compactJoinValueList(cs.relative_orbits, 3, "/");
-    if (trackSummary) parts.push(t("downloads.row.scienceTrack", { value: trackSummary }));
+    const passSummary = compactJoinValueList(cs.relative_orbits, 3, "/");
+    if (passSummary) parts.push(t("downloads.row.sciencePass", { value: passSummary }));
     return parts.length > 0 ? parts.join(" · ") : null;
   }
 

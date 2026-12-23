@@ -85,7 +85,7 @@ const STATIC_AOI_SPEC: DataSourceFilterSpec = {
 const SWOT_L2_HR_SPEC: DataSourceFilterSpec = {
   aoiMode: "required",
   timeMode: "range",
-  supportsTrack: true,
+  supportsTrack: false,
   supportsSwotSubproduct: true,
   supportsSwotCyclePass: true,
   supportsSwotContinent: true,

@@ -214,6 +214,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     mapHiddenGroupsBanner: "地図で {count} グループのフットプリントを非表示",
     mapSoloGroupBanner: "地図で 1 グループのみ表示中（{count} グループ非表示）",
     restoreAllMapGroups: "すべて表示に戻す",
+    swotContinentalPassHint: "大陸スケールの Pass 範囲は既定で非表示（行にカーソルを合わせるか選択すると表示）",
 
     checkedNone: "0 件選択済み",
     checkedKnown: "{checked} 件選択済み（{size}）",

@@ -328,6 +328,7 @@ export const downloads = {
     scienceOrbitAsc: "升轨",
     scienceOrbitDesc: "降轨",
     scienceTrack: "Track {value}",
+    sciencePass: "Pass {value}",
     scienceBands: "波段 {value}",
     scienceFullBands: "全波段",
     sciencePlatform: "平台 {value}",

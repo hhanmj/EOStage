@@ -216,6 +216,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     mapHiddenGroupsBanner: "{count} group(s) hidden on map",
     mapSoloGroupBanner: "Soloing 1 group on map ({count} hidden)",
     restoreAllMapGroups: "Restore all",
+    swotContinentalPassHint: "Continental-pass footprints are hidden by default (hover or select a row to preview)",
 
     checkedNone: "0 selected",
     checkedKnown: "{checked} selected ({size})",

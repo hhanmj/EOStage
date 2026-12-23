@@ -333,6 +333,7 @@ export const downloads: Messages["downloads"] = {
     scienceOrbitAsc: "Ascending",
     scienceOrbitDesc: "Descending",
     scienceTrack: "Track {value}",
+    sciencePass: "Pass {value}",
     scienceBands: "Bands {value}",
     scienceFullBands: "Full bands",
     sciencePlatform: "Platform {value}",

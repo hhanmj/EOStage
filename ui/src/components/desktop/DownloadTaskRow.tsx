@@ -1153,7 +1153,7 @@ export function DownloadTaskRow({
         : inlineItems;
   const isBurstTask = isSentinel1BurstTask(task, currentNisarItems);
   const displayTitle = normalizeTaskDisplayName(task, currentNisarItems);
-  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const providerLabel = normalizeTaskProviderLabel(task.provider, task);
   const dataChannelLabel = taskDataChannelLabel(task.data_channel);
   const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
   const showDataChannel =

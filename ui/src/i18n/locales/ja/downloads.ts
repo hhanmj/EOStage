@@ -330,6 +330,7 @@ export const downloads: Messages["downloads"] = {
     scienceOrbitAsc: "昇交軌道",
     scienceOrbitDesc: "降交軌道",
     scienceTrack: "Track {value}",
+    sciencePass: "Pass {value}",
     scienceBands: "バンド {value}",
     scienceFullBands: "全バンド",
     sciencePlatform: "プラットフォーム {value}",

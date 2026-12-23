@@ -209,14 +209,22 @@ export function taskDeliveryProvider(source: SarTaskNameSource): TaskDeliveryPro
   const batchId = source.batch_id?.trim() ?? "";
   const dsLower = (source.dataset_id || "").trim().toLowerCase();
   const rawProviderLower = (source.operation?.source_provider?.trim() || source.provider_id?.trim() || "").toLowerCase();
-  if (
+  const sceneDatasets = [
+    ...(source.snapshot_scenes ?? []),
+    ...(source.snapshot ?? []),
+  ].map((scene) => (scene.sar_product?.dataset || scene.dataset || "").trim().toLowerCase());
+  const queryDatasetsLower = queryDatasets(source.batch_context).map((ds) => ds.trim().toLowerCase());
+  const isSwot =
     dsLower === "science.swot.l2-hr.hydrology.v1" ||
     dsLower === "swot_l2_hydrology" ||
     dsLower.includes("swot.l2") ||
+    dsLower.includes("swot_l2") ||
+    sceneDatasets.some((ds) => ds.includes("swot")) ||
+    queryDatasetsLower.some((ds) => ds.includes("swot")) ||
     batchId.startsWith("swot-l2-") ||
     rawProviderLower === "nasa.podaac.earthdata" ||
-    rawProviderLower === "podaac.swot.l2-hr.hydrology.v1"
-  ) {
+    rawProviderLower === "podaac.swot.l2-hr.hydrology.v1";
+  if (isSwot) {
     return { id: "nasa.podaac.earthdata", label: "NASA PO.DAAC", officialUrl: null };
   }
   let providerId = "";
