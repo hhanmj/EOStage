@@ -17,3 +17,8 @@ Tropospheric water vapor stratification and turbulence frequently mask slow tect
 1. Extract exact UTC sensing mid-times (`HH:MM` UTC) and bounding box (`[W, E, S, N]` with $0.1^\circ$ margin) from the selected SAR stack.
 2. Deduplicate acquisition dates while validating that UTC time-of-day remains consistent across the same relative orbit (`Path`).
 3. When importing delivered GACOS `.tar.gz` / `.zip` archives, verify `.ztd` / `.ztd.rsc` or GeoTIFF grid extent and date completeness against every interferometric epoch.
+
+## Boundaries
+
+- **Auth prerequisites**: Submitting a GACOS request requires GACOS account credentials configured in desktop settings; importing delivered GACOS archives needs no network credentials.
+- **Out of scope**: Do not use for synchronous catalog searches, for generating synthetic zenith delays, or for unwrapping interferograms.

@@ -23,3 +23,8 @@ license: Apache-2.0
 | 要解决的问题 | 配方 |
 |---|---|
 | 检查预览与交付是否被混为同一成功状态 | [check-workbench-states.md](references/check-workbench-states.md) |
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; the output is a requirement, state-contract and acceptance document only.
+- **Out of scope**: Do not use for implementing interface code, for claiming files landed on disk before they exist, or for designing satellite processing chains.

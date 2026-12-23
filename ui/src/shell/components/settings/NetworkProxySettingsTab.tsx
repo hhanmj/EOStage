@@ -11,16 +11,19 @@ import { t, useI18n, type MessageKey } from "@/i18n";
 import { SpSelect } from "@/components/ui/SpSelect";
 import type {
   GlobalProxyMode,
+  NetworkScenePreset,
   SourceProxyOverride,
   SourceChannelId,
 } from "../../api/types.ts";
 import {
   DEFAULT_GLOBAL_PROXY_MODE,
+  NETWORK_SCENE_PRESETS,
   PROXY_MODE_OPTIONS,
   KNOWN_NETWORK_SOURCES,
   SOURCE_OVERRIDE_OPTIONS,
+  applyNetworkScenePreset,
   assembleManualProxyUrl,
-  getDefaultSourceOverrides,
+  detectActiveNetworkScenePreset,
   normalizeSourceOverrides,
   parseManualProxyFields,
   resolveEffectiveChannelMode,
@@ -34,6 +37,7 @@ import {
   getLastKnownNetworkSettings,
   getNetworkSettings,
   saveNetworkSettings,
+  subscribeNetworkSettingsChanges,
   probeProviderConnectivity,
   openExternalUrl,
   type NetworkSettings,
@@ -179,6 +183,16 @@ export function NetworkProxySettingsTab() {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    return subscribeNetworkSettingsChanges((updated) => {
+      if (!updated || !mountedRef.current || pendingSaveRef.current) return;
+      loadedRawSettingsRef.current = updated;
+      setLoadedRawSettings(updated);
+      setGlobalMode(projectProxyMode(updated));
+      setSourceOverrides(normalizeSourceOverrides(updated.source_overrides));
+    });
   }, []);
 
   const persistNetworkSettings = useCallback(
@@ -364,7 +378,7 @@ export function NetworkProxySettingsTab() {
     });
   };
 
-  const handleResetChannelOverrides = () => {
+  const handleSelectScenePreset = (preset: NetworkScenePreset) => {
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
@@ -372,18 +386,27 @@ export function NetworkProxySettingsTab() {
     invalidateStaleProbeState();
     proxyModeDirtyRef.current = true;
     overridesDirtyRef.current = true;
-    const defaults = getDefaultSourceOverrides();
-    setGlobalMode(DEFAULT_GLOBAL_PROXY_MODE);
-    setSourceOverrides(defaults);
+    const next = applyNetworkScenePreset(preset);
+    setGlobalMode(next.global_mode);
+    setSourceOverrides(next.source_overrides);
     setValidationError(null);
     void persistNetworkSettings(
-      DEFAULT_GLOBAL_PROXY_MODE,
+      next.global_mode,
       manualHost,
       manualPort,
-      defaults,
-      { reportInvalid: true },
+      next.source_overrides,
+      { reportInvalid: anyRouteUsesManual(next.global_mode, next.source_overrides) },
     );
   };
+
+  const handleResetChannelOverrides = () => {
+    handleSelectScenePreset("smart_split");
+  };
+
+  const activePreset = useMemo(
+    () => detectActiveNetworkScenePreset(globalMode, sourceOverrides),
+    [globalMode, sourceOverrides],
+  );
 
   const scheduleManualAutoSave = (nextHost: string, nextPort: string, schemeOverride?: string) => {
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
@@ -554,6 +577,63 @@ export function NetworkProxySettingsTab() {
           <span>{loadError}</span>
         </div>
       )}
+
+      {/* 0. 一键网络场景预设（3 档场景化预设，零复杂配置负担） */}
+      <div className="eo-settings-section" data-testid="network-scene-presets-section">
+        <div className="flex flex-col gap-1">
+          <h3 className="text-[13px] font-semibold text-sp-text-secondary">
+            {t("settings.network.presetsTitle")}
+          </h3>
+          <p className="text-xs leading-relaxed text-sp-text-muted">
+            {t("settings.network.presetsDescription")}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {NETWORK_SCENE_PRESETS.map((preset) => {
+            const isActive = activePreset === preset;
+            return (
+              <button
+                key={preset}
+                type="button"
+                data-testid={`network-preset-${preset}`}
+                aria-pressed={isActive}
+                onClick={() => handleSelectScenePreset(preset)}
+                className={`flex flex-col items-start gap-2 rounded-card border p-3 text-left text-[13px] transition-colors duration-200 cursor-pointer ${
+                  isActive
+                    ? "border-sp-accent bg-sp-surface-muted"
+                    : "border-sp-line bg-sp-surface hover:bg-sp-hover"
+                }`}
+              >
+                <div className="flex w-full items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="font-semibold text-sp-text">
+                      {t(`settings.network.presets.${preset}.title` as MessageKey)}
+                    </span>
+                    {preset === "smart_split" && (
+                      <span className="inline-flex shrink-0 items-center rounded-full border border-sp-line bg-sp-canvas px-2 py-0 text-xs text-sp-accent-strong">
+                        {t("settings.network.presets.smart_split.badge")}
+                      </span>
+                    )}
+                  </div>
+                  {isActive && (
+                    <CheckCircle2
+                      className="h-4 w-4 shrink-0 text-sp-accent-fill"
+                      aria-hidden="true"
+                    />
+                  )}
+                </div>
+                <span className="text-xs leading-relaxed text-sp-text-secondary">
+                  {t(`settings.network.presets.${preset}.description` as MessageKey)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <p className="text-xs leading-relaxed text-sp-text-muted">
+          {t("settings.network.aiBoundaryNote")}
+        </p>
+      </div>
 
       {/* 1. 全局默认出站模式 + 可选手动 HTTP 代理地址 */}
       <div className="eo-settings-section">
@@ -781,22 +861,31 @@ export function NetworkProxySettingsTab() {
                   data-testid={`network-channel-row-${src.id}`}
                   className="grid grid-cols-1 gap-2 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_104px_auto_132px] sm:items-center sm:gap-3"
                 >
-                  <div className="flex min-w-0 items-center">
-                    <a
-                      href={ep.site}
-                      data-testid={`network-channel-link-${src.id}`}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        void handleOpenProviderSite(ep.site);
-                      }}
-                      className="inline-flex min-w-0 max-w-full items-center gap-1 text-[13px] text-sp-text hover:text-sp-accent-strong cursor-pointer"
-                      title={ep.site}
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <div className="flex min-w-0 items-center">
+                      <a
+                        href={ep.site}
+                        data-testid={`network-channel-link-${src.id}`}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          void handleOpenProviderSite(ep.site);
+                        }}
+                        className="inline-flex min-w-0 max-w-full items-center gap-1 text-[13px] text-sp-text hover:text-sp-accent-strong cursor-pointer"
+                        title={ep.site}
+                      >
+                        <h4 className="min-w-0 truncate text-[13px] font-normal text-current">
+                          {t(`settings.network.channels.${src.id}` as MessageKey)}
+                        </h4>
+                        <ExternalLink className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
+                      </a>
+                    </div>
+                    <p
+                      data-testid={`network-channel-subtitle-${src.id}`}
+                      className="truncate text-xs text-sp-text-muted"
+                      title={t(`settings.network.channelSubtitles.${src.id}` as MessageKey)}
                     >
-                      <h4 className="min-w-0 truncate text-[13px] font-normal text-current">
-                        {t(`settings.network.channels.${src.id}` as MessageKey)}
-                      </h4>
-                      <ExternalLink className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                    </a>
+                      {t(`settings.network.channelSubtitles.${src.id}` as MessageKey)}
+                    </p>
                   </div>
                   <div
                     data-testid={`network-probe-status-${src.id}`}

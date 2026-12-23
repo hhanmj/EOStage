@@ -42,6 +42,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     unsupportedControl: "Unsupported control type: {control}",
     orbitDirection: "Orbit direction",
     beamMode: "Beam mode",
+    beamModeSwath: "Beam mode / Swath",
+    swath: "Swath",
     lookDirection: "Look direction",
     lookRight: "Right",
     lookLeft: "Left",

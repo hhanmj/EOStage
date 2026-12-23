@@ -2960,6 +2960,10 @@ impl ApplicationServiceError {
                 "ASF_QUERY_UNSUPPORTED" => "ASF_QUERY_UNSUPPORTED",
                 "ASF_PAGINATION_INVALID" => "ASF_PAGINATION_INVALID",
                 "ASF_IDENTITY_CONFLICT" => "ASF_IDENTITY_CONFLICT",
+                "ASF_TIMEOUT" => "ASF_TIMEOUT",
+                "ASF_SERVER_ERROR" => "ASF_SERVER_ERROR",
+                "ASF_TRANSPORT_FAILED" => "ASF_TRANSPORT_FAILED",
+                "ASF_RATE_LIMITED" => "ASF_RATE_LIMITED",
                 "CATALOGUE_CAPABILITY_UNAVAILABLE" => "CATALOGUE_CAPABILITY_UNAVAILABLE",
                 "CATALOGUE_REQUEST_CANCELLED" => "CATALOGUE_REQUEST_CANCELLED",
                 "CATALOGUE_REQUEST_DUPLICATE" => "CATALOGUE_REQUEST_DUPLICATE",
@@ -22979,6 +22983,10 @@ mod tests {
             "ASF_QUERY_UNSUPPORTED",
             "ASF_PAGINATION_INVALID",
             "ASF_IDENTITY_CONFLICT",
+            "ASF_TIMEOUT",
+            "ASF_SERVER_ERROR",
+            "ASF_TRANSPORT_FAILED",
+            "ASF_RATE_LIMITED",
         ] {
             let error = ApplicationServiceError::Provider(
                 ContractError::new(code, "fixture", Map::new()).expect("safe fixture error"),

@@ -12,3 +12,8 @@ description: "Ocean tides, coastal sea-level correction, and global bathymetry w
 - **软件栈**：`pyTMD`（支持在设置中心 -> 运行环境与工具中一键确认安装到 Conda 环境）。
 
 详尽建模公式、OTL 潮汐负荷改正与 `pyTMD` 代码示例见 [references/eot20-pytmd-gebco.md](references/eot20-pytmd-gebco.md)。
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required for local pyTMD tide evaluation; downloading EOT20, GEBCO or ETOPO tiles needs access to the public mirrors that serve them.
+- **Out of scope**: Do not use for tsunami modeling, storm-surge forecasting, or for estimating vertical land motion.

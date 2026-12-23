@@ -50,3 +50,7 @@ Every GEE task summary must report:
 1. Exact verified collection ID(s), temporal range, cloud/QA mask rule, and radiometric scale rule.
 2. Observed availability count or preflight dimensions from tool responses (`gee_check_availability` / `gee_export_preflight`).
 3. Cloud analysis summary or verified output raster path(s) and CRS/resolution from `gee_chunked_download`.
+## Boundaries
+
+- **Auth prerequisites**: Requires an active Google Earth Engine OAuth session and a configured Google Cloud Project (`ee.Initialize(project=...)`), verified via `gee_quota_status` before cloud execution.
+- **Out of scope**: Do not use for offline local raster processing, SAR complex SLC phase interferometry (D-InSAR/SBAS), or bypassing GEE EECU/pixel export limits without `gee_export_preflight`.

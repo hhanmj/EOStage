@@ -184,3 +184,8 @@ handed to anyone else.
 - **Failure modes:** stop for unknown vertical datum, insufficient density, corrupt classification, tile seams, unbounded outliers, or product resolution finer than sampling supports. Never resolve a vertical datum and then ship the product without that datum and its transformation recorded in the output metadata.
 - **Deliverables:** validated cloud or derived DTM/DSM/CHM, pipeline parameters, CRS and vertical datum, density and class report, QA graphics, accuracy metrics, and limitations. The verified vertical datum, the geoid model and transformation applied, and any per-tile offsets are written into the output metadata or a sidecar, not only into the answer text.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before applying format, quality, or processing rules and record the checked date.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; PDAL pipelines and point-cloud analysis run locally on this machine.
+- **Out of scope**: Do not use for satellite radar interferometry, for image classification, or for differencing clouds whose vertical datums are incompatible.

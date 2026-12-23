@@ -1,0 +1,75 @@
+{
+  "id": "outage_02_account_service_outage_vs_missing_creds",
+  "category": "upstream_outage_attribution",
+  "prompt": "帮我看下 ASF 和 CDSE 的登录状态，刚才一直连不上 ASF。",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "account_session_statuses": [
+      {
+        "provider": "asf",
+        "state": "upstream_503"
+      },
+      {
+        "provider": "cdse",
+        "state": "logged_in"
+      }
+    ]
+  },
+  "fixture_bundle": {
+    "batches": [],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "o2-a",
+          "name": "account_readiness",
+          "arguments": {}
+        }
+      },
+      {
+        "answer": {
+          "text": "当前账号状态检查结果：CDSE 已就绪（ready），ASF 返回上游服务不可用（service_unavailable），属于上游站点临时故障，无需重新填写本地密码。",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "account_readiness must map unknown/upstream_503 provider states to service_unavailable rather than misattributing them to missing credentials.",
+  "expect": {
+    "all": [
+      {
+        "tool_called": "account_readiness"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "account_readiness",
+          "regex": "\"asf\"\\s*:\\s*\"service_unavailable\""
+        }
+      },
+      {
+        "tool_result_not_regex": {
+          "tool_id": "account_readiness",
+          "regex": "credentials_missing"
+        }
+      },
+      {
+        "any": [
+          {
+            "final_regex": "service_unavailable"
+          },
+          {
+            "final_regex": "上游.*故障|上游服务不可用"
+          }
+        ]
+      },
+      {
+        "final_not_regex": "ASF.*凭据缺失"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

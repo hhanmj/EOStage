@@ -225,3 +225,350 @@ fn no_tool_runs_commands_deletes_results_or_the_store_or_writes_credentials() {
         assert!(!action.description.to_ascii_lowercase().contains(word));
     }
 }
+
+#[test]
+fn rejects_invalid_redirect_to_targets_in_capability_boundaries() {
+    let base = catalog();
+    validate(&base).expect("embedded catalog should pass boundary validation");
+
+    for invalid_target in ["nonexistent_tool", "", "   ", "service_readiness"] {
+        let mut changed = base.clone();
+        // service_readiness is index 0; redirecting to itself or an unknown id must fail.
+        changed.tools[0].capability_boundaries.not_supported[0].redirect_to =
+            invalid_target.to_owned();
+        let err = validate(&changed).expect_err(&format!(
+            "redirect_to='{invalid_target}' must fail validation"
+        ));
+        assert!(
+            matches!(err, insar_agent::catalog::CatalogError::Invalid(_)),
+            "unexpected error variant: {err}"
+        );
+    }
+
+    for reserved in insar_agent::catalog::RESERVED_REDIRECT_TARGETS {
+        let mut changed = base.clone();
+        changed.tools[0].capability_boundaries.not_supported[0].redirect_to =
+            (*reserved).to_owned();
+        validate(&changed).expect("reserved redirect_to keyword must pass validation");
+    }
+
+    let mut bad_cred = base.clone();
+    bad_cred.tools[0]
+        .capability_boundaries
+        .requires_credentials
+        .push("cdse=secret".to_owned());
+    assert!(
+        validate(&bad_cred).is_err(),
+        "credential key containing '=' must be rejected"
+    );
+}
+
+#[test]
+fn llm_description_appends_do_not_use_for_clauses_deterministically() {
+    let catalog = catalog();
+    let search_start = catalog
+        .tools
+        .iter()
+        .find(|t| t.tool_id == "search_start")
+        .expect("search_start tool exists");
+
+    let first = search_start.llm_description();
+    let second = search_start.llm_description();
+    assert_eq!(first, second, "description assembly must be deterministic");
+    assert!(first.starts_with(search_start.description.trim()));
+
+    for entry in &search_start.capability_boundaries.not_supported {
+        let expected_clause = format!(
+            "DO NOT USE FOR: {} -> use {}",
+            entry.scenario, entry.redirect_to
+        );
+        assert!(
+            first.contains(&expected_clause),
+            "missing expected clause '{expected_clause}' in '{first}'"
+        );
+    }
+
+    let mut without_boundaries = search_start.clone();
+    without_boundaries
+        .capability_boundaries
+        .not_supported
+        .clear();
+    assert_eq!(
+        without_boundaries.llm_description(),
+        without_boundaries.description.trim()
+    );
+}
+
+fn execution_mode_slug(mode: insar_agent::catalog::ExecutionMode) -> &'static str {
+    // Exhaustive: a new variant fails to compile here until it is accounted
+    // for, and the set equality below then forces the schema and generated
+    // TypeScript bindings to match it.
+    match mode {
+        insar_agent::catalog::ExecutionMode::SyncRead => "sync_read",
+        insar_agent::catalog::ExecutionMode::AsyncJob => "async_job",
+        insar_agent::catalog::ExecutionMode::LocalInspect => "local_inspect",
+        insar_agent::catalog::ExecutionMode::RemoteMcp => "remote_mcp",
+    }
+}
+
+#[test]
+fn generated_capability_execution_modes_match_the_rust_enum() {
+    use insar_agent::catalog::ExecutionMode;
+    let generated = insar_agent::catalog::CAPABILITY_EXECUTION_MODES;
+    let mut rust: Vec<&str> = [
+        execution_mode_slug(ExecutionMode::SyncRead),
+        execution_mode_slug(ExecutionMode::AsyncJob),
+        execution_mode_slug(ExecutionMode::LocalInspect),
+        execution_mode_slug(ExecutionMode::RemoteMcp),
+    ]
+    .to_vec();
+    let mut generated_sorted: Vec<&str> = generated.to_vec();
+    rust.sort_unstable();
+    generated_sorted.sort_unstable();
+    assert_eq!(
+        rust, generated_sorted,
+        "ExecutionMode variants and the generated CAPABILITY_EXECUTION_MODES must be equal sets"
+    );
+    // Every generated mode deserializes into the enum and serializes back.
+    for mode in generated {
+        let parsed: ExecutionMode = serde_json::from_value(json!(mode))
+            .unwrap_or_else(|err| panic!("execution mode '{mode}' must map to the enum: {err}"));
+        assert_eq!(
+            execution_mode_slug(parsed),
+            *mode,
+            "execution mode '{mode}' must round-trip through the enum"
+        );
+        assert_eq!(
+            serde_json::to_value(parsed).expect("enum should serialize"),
+            json!(mode)
+        );
+    }
+}
+
+#[test]
+fn runtime_tool_boundaries_are_declared_and_consistent() {
+    use insar_agent::catalog::catalog;
+    let catalog = catalog();
+    let runtime_ids: HashSet<&str> = catalog
+        .runtime_tools
+        .iter()
+        .map(|tool| tool.tool_id.as_str())
+        .collect();
+    let catalog_ids: HashSet<&str> = catalog
+        .tools
+        .iter()
+        .map(|tool| tool.tool_id.as_str())
+        .collect();
+    for expected in [
+        "propose_plan",
+        "ask_user_question",
+        "map_workspace_action",
+        "goal_manifest",
+        "gee_catalog_search",
+        "gee_dataset_advisor",
+        "gee_export_preflight",
+        "gee_check_availability",
+        "gee_cloud_analyze",
+        "gee_chunked_download",
+        "gee_script_inspect",
+        "gee_quota_status",
+        "toolset_activate",
+        "gis_toolchains_status",
+        "gis_local_process",
+        "gis_external_execute",
+        "geo_vector_prepare",
+        "geo_vector_inspect_tile",
+        "geo_vector_vectorize",
+        "skill_read",
+        "nisar_subset_preflight",
+        "nisar_create_subset_task",
+        "global_disaster_search",
+        "aoi_validate_boundary",
+        "open_geodata_query",
+        "web_search",
+        "web_fetch",
+    ] {
+        assert!(
+            runtime_ids.contains(expected),
+            "{expected} must declare boundaries"
+        );
+    }
+    assert_eq!(runtime_ids.len(), 27);
+    for tool in &catalog.runtime_tools {
+        assert!(
+            !tool.capability_boundaries.not_supported.is_empty(),
+            "{} must declare at least one negative boundary",
+            tool.tool_id
+        );
+        for entry in &tool.capability_boundaries.not_supported {
+            assert_ne!(
+                entry.redirect_to, tool.tool_id,
+                "{} redirects to itself",
+                tool.tool_id
+            );
+            assert!(
+                catalog_ids.contains(entry.redirect_to.as_str())
+                    || runtime_ids.contains(entry.redirect_to.as_str())
+                    || insar_agent::catalog::RESERVED_REDIRECT_TARGETS
+                        .contains(&entry.redirect_to.as_str()),
+                "{}: unknown redirect {}",
+                tool.tool_id,
+                entry.redirect_to
+            );
+        }
+    }
+    // The generated runtime id list mirrors the catalog contract exactly.
+    let mut generated = insar_agent::catalog::RUNTIME_TOOL_IDS.to_vec();
+    let mut declared: Vec<&str> = runtime_ids.iter().copied().collect();
+    generated.sort_unstable();
+    declared.sort_unstable();
+    assert_eq!(generated, declared);
+    // Dynamic connectors inherit the declared default remote MCP policy.
+    assert_eq!(
+        insar_agent::catalog::capability_boundaries("mcp__anything__at_all"),
+        Some(catalog.remote_mcp_default_boundaries.clone())
+    );
+}
+
+#[test]
+fn boundary_scenarios_are_unique_by_code_and_never_self_redirect() {
+    use insar_agent::catalog::catalog;
+    let catalog = catalog();
+    for tool in &catalog.tools {
+        let mut codes = HashSet::new();
+        for entry in &tool.capability_boundaries.not_supported {
+            assert_ne!(
+                entry.redirect_to, tool.tool_id,
+                "{} must never redirect to itself",
+                tool.tool_id
+            );
+            if let Some(code) = &entry.code {
+                assert!(
+                    codes.insert(code.clone()),
+                    "{}: duplicate code {code}",
+                    tool.tool_id
+                );
+            }
+        }
+    }
+    // The three runtime guardrails read their text and redirect target from
+    // the catalog declaration instead of hard-coding a copy.
+    let async_search =
+        insar_agent::catalog::boundary_scenario("search_start", "SYNC_SEARCH_ASYNC_PRODUCT")
+            .expect("search_start declares the async-product scenario");
+    // Both search_start and propose_plan name the manual desktop workflow:
+    // create_task needs a frozen batch and propose_plan cannot order plan-only
+    // products, so neither is a valid redirect target.
+    assert_eq!(async_search.redirect_to, "manual_workflow");
+    assert_ne!(async_search.redirect_to, "create_task");
+    assert_ne!(async_search.redirect_to, "propose_plan");
+    let propose_plan_async =
+        insar_agent::catalog::boundary_scenario("propose_plan", "SYNC_SEARCH_ASYNC_PRODUCT");
+    let propose_plan_manual = insar_agent::catalog::capability_boundaries("propose_plan")
+        .expect("propose_plan declares boundaries")
+        .not_supported
+        .into_iter()
+        .find(|entry| entry.redirect_to == "manual_workflow")
+        .expect("propose_plan redirects async orders to the manual workflow");
+    assert!(propose_plan_async.is_none());
+    assert!(propose_plan_manual.scenario.contains("async-delivery"));
+    assert!(insar_agent::catalog::boundary_scenario(
+        "search_start",
+        "NON_SENTINEL1_BURST_OPERATION"
+    )
+    .is_some());
+    for tool_id in [
+        "local_raster_inspect",
+        "scan_local_directory",
+        "gis_local_process",
+        "gis_external_execute",
+        "mcp__any__connector",
+    ] {
+        assert!(
+            insar_agent::catalog::boundary_scenario(tool_id, "LOCAL_INSPECT_REMOTE_URL").is_some(),
+            "{tool_id} must declare the remote-URL boundary"
+        );
+    }
+    // Credential tokens are lower snake_case only (no `cdse=secret`-style
+    // smuggling) and a malformed token fails validation.
+    for token in ["cdse", "earthdata", "opentopography"] {
+        assert!(token.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+    }
+    let mut bad = catalog.clone();
+    bad.tools[0]
+        .capability_boundaries
+        .requires_credentials
+        .push("CDSE".to_owned());
+    assert!(
+        validate(&bad).is_err(),
+        "uppercase credential token must fail"
+    );
+    let mut bad_space = catalog.clone();
+    bad_space.tools[0]
+        .capability_boundaries
+        .requires_credentials
+        .push("cdse secret".to_owned());
+    assert!(
+        validate(&bad_space).is_err(),
+        "whitespace credential token must fail"
+    );
+    let mut self_redirect = catalog.clone();
+    let own_id = self_redirect.runtime_tools[0].tool_id.clone();
+    self_redirect.runtime_tools[0]
+        .capability_boundaries
+        .not_supported
+        .push(insar_agent::catalog::NotSupportedScenario {
+            scenario: "looping back to itself".to_owned(),
+            redirect_to: own_id,
+            reason: None,
+            code: None,
+        });
+    assert!(
+        validate(&self_redirect).is_err(),
+        "a tool redirecting to itself must fail validation"
+    );
+}
+
+/// The boundary clauses the model reads must stay sendable: a description is
+/// part of the request body, so it has to pass the run-record/outbound fence.
+#[test]
+fn every_model_facing_boundary_description_passes_safe_value() {
+    use insar_agent::catalog::catalog;
+    let sampled = catalog();
+    for tool in &sampled.tools {
+        let description = tool.llm_description();
+        assert_eq!(
+            insar_agent::run::safe_value(&json!(description))
+                .unwrap_or_else(|err| panic!("{}: {err}", tool.tool_id)),
+            json!(description),
+            "{}",
+            tool.tool_id
+        );
+    }
+    for tool in &sampled.runtime_tools {
+        let description = insar_agent::catalog::runtime_llm_description(
+            &tool.tool_id,
+            "base runtime tool description",
+        );
+        assert!(
+            description.contains("DO NOT USE FOR: "),
+            "{} must advertise its boundaries",
+            tool.tool_id
+        );
+        assert_eq!(
+            insar_agent::run::safe_value(&json!(description))
+                .unwrap_or_else(|err| panic!("{}: {err}", tool.tool_id)),
+            json!(description),
+            "{}",
+            tool.tool_id
+        );
+    }
+    let mcp = insar_agent::catalog::runtime_llm_description(
+        "mcp__demo__connector",
+        "base connector description",
+    );
+    assert_eq!(
+        insar_agent::run::safe_value(&json!(mcp)).expect("mcp default boundaries stay safe"),
+        json!(mcp)
+    );
+}

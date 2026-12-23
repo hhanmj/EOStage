@@ -18,3 +18,7 @@ license: GPL-3.0-or-later
 ## 3. 外部专业软件协同与交付（`gis_external_execute`）
 - 无头算子执行：`action: "list_algorithms"` / `"run_algorithm"`，输出文件自动限制在受控输出目录并做脱敏与字节非空校验。
 - 一键交付工程：`action: "deliver_project"` 自动写入带真实空间外接矩形的 `eostage_catalog.geojson` 与规范 XML 格式的 `eostage_delivery.qgs` 工程文件。
+## Boundaries
+
+- **Auth prerequisites**: No remote authentication required; external algorithm execution requires the corresponding local GIS toolchain (`rustgis`, `geolibre`, `qgis`, or `arcgis_pro`) reported as ready by `gis_toolchains_status`.
+- **Out of scope**: Do not use for arbitrary shell command execution, remote cloud compute jobs, or silently downsampling/quantizing scientific floating-point rasters to 8-bit integers.

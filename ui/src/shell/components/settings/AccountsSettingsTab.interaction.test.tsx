@@ -294,11 +294,12 @@ test("NetworkProxySettingsTab removes manual save button, auto-saves sanitized p
   assert.equal(view.queryByTestId("network-tianditu-token-input"), null, "Tianditu token must not be placed under NetworkProxySettingsTab");
   assert.equal(view.queryByTestId("network-tianditu-shared-notice"), null);
 
-  // All 9 unified channels (including GEE, GACOS, COMET-LiCSAR) render once with portal links
+  // All 10 unified channels (including GEE, Public Data Buckets, GACOS, COMET-LiCSAR) render once with portal links
   assert.ok(view.getByTestId("network-channel-row-gee"));
+  assert.ok(view.getByTestId("network-channel-row-public_data"));
   assert.ok(view.getByTestId("network-channel-row-gacos"));
   assert.ok(view.getByTestId("network-channel-row-comet_licsar"));
-  assert.ok(view.getByText("COMET-LiCSAR 干涉图门户"));
+  assert.ok(view.getByText("COMET-LiCSAR"));
   assert.equal(view.queryByTestId("network-probe-row-gee"), null);
 
   // Wait for initial load, then click "自动识别系统代理" -> immediate auto-save + toast

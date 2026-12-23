@@ -32,6 +32,8 @@ const PUBLIC_REDIRECT_ALLOWLIST_DOMAINS: &[&str] = &[
     "unr.edu",
     "github.com",
     "githubusercontent.com",
+    "huggingface.co",
+    "hf.co",
 ];
 
 const EARTHDATA_REDIRECT_ALLOWLIST_DOMAINS: &[&str] = &[

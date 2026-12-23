@@ -149,3 +149,8 @@ description: 当任务涉及 Earth Engine Python 光学或 SAR 遥感、物候�
 | CCDC 密集时序谐波断点监测 | [ccdc-harmonic-breakpoints.md](references/ccdc-harmonic-breakpoints.md) |
 | Sentinel-1 线性功率域 Lee 相干斑滤波 | [s1-speckle-lee-filter.md](references/s1-speckle-lee-filter.md) |
 | 服务端跨传感器集合时间空间配对 (`ee.Join`) | [ee-temporal-collection-join.md](references/ee-temporal-collection-join.md) |
+
+## Boundaries
+
+- **Auth prerequisites**: The 83 Google Earth Engine recipes require Earth Engine OAuth credentials and a configured Cloud project; the 16 local GeoTIFF recipes need no credentials.
+- **Out of scope**: Do not use for running arbitrary Python outside the recipe sandbox, for bypassing Earth Engine compute quotas, or for reporting exports that were never executed.

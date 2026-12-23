@@ -27,7 +27,7 @@
         "这两景 Sentinel-2 一景是 2021 年、一景是 2023 年（跨 Baseline 04.00），能直接相减吗？"
       ],
       "fileCount": 5,
-      "totalBytes": 16155,
+      "totalBytes": 16599,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -36,7 +36,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 10352,
+          "sizeBytes": 10796,
           "kind": "skill_md"
         },
         {
@@ -80,7 +80,7 @@
         "在存在明显季节物候差异的两景影像间做变化检测，应如何消除物候假阳性？"
       ],
       "fileCount": 4,
-      "totalBytes": 9601,
+      "totalBytes": 9986,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -89,7 +89,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 7467,
+          "sizeBytes": 7852,
           "kind": "skill_md"
         },
         {
@@ -128,7 +128,7 @@
         "如何利用雷达入射角、方位角与高精度 DEM 计算 SAR 几何畸变（叠掩 Layover 与阴影 Shadow）掩膜？"
       ],
       "fileCount": 4,
-      "totalBytes": 10247,
+      "totalBytes": 10556,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -137,7 +137,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 8174,
+          "sizeBytes": 8483,
           "kind": "skill_md"
         },
         {
@@ -178,7 +178,7 @@
         "在森林覆盖区，如何评估 C 波段 / L 波段 SAR 干涉相位中心高度与 LiDAR 冠层高度模型 (CHM) 的关系？"
       ],
       "fileCount": 3,
-      "totalBytes": 12086,
+      "totalBytes": 12386,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -187,7 +187,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 10229,
+          "sizeBytes": 10529,
           "kind": "skill_md"
         },
         {
@@ -221,7 +221,7 @@
         "审查当前专题地图的投影选择、NoData 相干性掩膜透明度和指北针/比例尺要素是否符合期刊出版要求"
       ],
       "fileCount": 3,
-      "totalBytes": 9161,
+      "totalBytes": 9491,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -230,7 +230,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 7292,
+          "sizeBytes": 7622,
           "kind": "skill_md"
         },
         {
@@ -263,8 +263,8 @@
         "如何利用 ECMWF .index 文件的 byte-range 机制只下载 500 hPa 位势高度场而不下载整个 GRIB2 文件？",
         "获取当前 AOI 中心坐标点的未来 5 天逐 6 小时降水与风速站点预报序列"
       ],
-      "fileCount": 9,
-      "totalBytes": 83662,
+      "fileCount": 10,
+      "totalBytes": 86208,
       "files": [
         {
           "path": "LICENSE",
@@ -278,7 +278,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 9574,
+          "sizeBytes": 9960,
           "kind": "skill_md"
         },
         {
@@ -303,12 +303,17 @@
         },
         {
           "path": "scripts/odcatalog.py",
-          "sizeBytes": 25361,
+          "sizeBytes": 25359,
           "kind": "script"
         },
         {
           "path": "scripts/odpoint.py",
-          "sizeBytes": 20363,
+          "sizeBytes": 20361,
+          "kind": "script"
+        },
+        {
+          "path": "scripts/test_ecmwf_scripts.py",
+          "sizeBytes": 2164,
           "kind": "script"
         }
       ]
@@ -338,11 +343,11 @@
         "对 Sentinel-1 GRD VV/VH 分贝栅格做时空平均前，为什么必须先转换为线性功率？"
       ],
       "fileCount": 3,
-      "totalBytes": 11068,
+      "totalBytes": 11558,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 6350,
+          "sizeBytes": 6840,
           "kind": "skill_md"
         },
         {
@@ -381,7 +386,7 @@
         "为什么将同一景影像随机切块的 80% 作为训练集、20% 作为测试集会导致 F1 分数严重虚高？"
       ],
       "fileCount": 4,
-      "totalBytes": 13178,
+      "totalBytes": 13551,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -390,7 +395,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 8185,
+          "sizeBytes": 8558,
           "kind": "skill_md"
         },
         {
@@ -429,7 +434,7 @@
         "为什么空间聚集分布的采样点不能用随机留出法验证插值精度？如何设计空间分块交叉验证 (Block CV)？"
       ],
       "fileCount": 5,
-      "totalBytes": 12398,
+      "totalBytes": 12709,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -438,7 +443,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 7166,
+          "sizeBytes": 7477,
           "kind": "skill_md"
         },
         {
@@ -482,7 +487,7 @@
         "为什么在未检验残差 Moran's I 的情况下，不能直接使用普通最小二乘 (OLS) 回归的 p 值解释空间驱动因素？"
       ],
       "fileCount": 4,
-      "totalBytes": 8171,
+      "totalBytes": 8466,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -491,7 +496,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 6131,
+          "sizeBytes": 6426,
           "kind": "skill_md"
         },
         {
@@ -530,7 +535,7 @@
         "当用包含上万顶点的省级行政边界裁剪矢量数据时，如何用 ST_Subdivide 将查询速度提升数十倍？"
       ],
       "fileCount": 4,
-      "totalBytes": 34112,
+      "totalBytes": 34444,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -539,7 +544,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 2936,
+          "sizeBytes": 3268,
           "kind": "skill_md"
         },
         {
@@ -578,7 +583,7 @@
         "使用 OSMnx 提取当前研究区路网并计算各居民点到最近避难场所的行车时间"
       ],
       "fileCount": 3,
-      "totalBytes": 10543,
+      "totalBytes": 10905,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -587,7 +592,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 8712,
+          "sizeBytes": 9074,
           "kind": "skill_md"
         },
         {
@@ -623,7 +628,7 @@
         "对比当前研究区 EGM96 与 EGM2008 大地水准面高程异常差值"
       ],
       "fileCount": 4,
-      "totalBytes": 4748,
+      "totalBytes": 5075,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -632,7 +637,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 3302,
+          "sizeBytes": 3629,
           "kind": "skill_md"
         },
         {
@@ -671,7 +676,7 @@
         "为当前检索列表中的所有 Sentinel-1 SLC 批量规划配套精密轨道"
       ],
       "fileCount": 4,
-      "totalBytes": 4019,
+      "totalBytes": 4349,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -680,7 +685,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 2881,
+          "sizeBytes": 3211,
           "kind": "skill_md"
         },
         {
@@ -719,7 +724,7 @@
         "解释 NISAR RSLC HDF5 HTTP Range 裁剪产物与原始整景归档在元数据与科学血缘上的区别"
       ],
       "fileCount": 4,
-      "totalBytes": 2425,
+      "totalBytes": 2733,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -728,7 +733,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 1187,
+          "sizeBytes": 1495,
           "kind": "skill_md"
         },
         {
@@ -767,7 +772,7 @@
         "对比当前 AOI 使用单 Burst 下载与整景 SAFE 下载的数据体积差异"
       ],
       "fileCount": 4,
-      "totalBytes": 2054,
+      "totalBytes": 2398,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -776,7 +781,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 896,
+          "sizeBytes": 1240,
           "kind": "skill_md"
         },
         {
@@ -815,7 +820,7 @@
         "如何将 GACOS 天顶总延迟 (ZTD) 投影到雷达视线向 (LOS) 并从干涉相位中扣除？"
       ],
       "fileCount": 4,
-      "totalBytes": 2206,
+      "totalBytes": 2546,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -824,7 +829,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 1149,
+          "sizeBytes": 1489,
           "kind": "skill_md"
         },
         {
@@ -862,8 +867,8 @@
         "检查一个本地地球科学技能目录的 SKILL.md YAML 头、references 拆分与触发描述是否符合规范",
         "如何为一个新编写的地学处理技能设计带黄金标准对照的评测用例 (evals)？"
       ],
-      "fileCount": 18,
-      "totalBytes": 225207,
+      "fileCount": 19,
+      "totalBytes": 227008,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -872,7 +877,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 33239,
+          "sizeBytes": 33542,
           "kind": "skill_md"
         },
         {
@@ -893,11 +898,11 @@
         {
           "path": "assets/eval_review.html",
           "sizeBytes": 7058,
-          "kind": "doc"
+          "kind": "asset"
         },
         {
           "path": "eval-viewer/generate_review.py",
-          "sizeBytes": 16401,
+          "sizeBytes": 16334,
           "kind": "doc"
         },
         {
@@ -917,7 +922,7 @@
         },
         {
           "path": "scripts/aggregate_benchmark.py",
-          "sizeBytes": 14386,
+          "sizeBytes": 14384,
           "kind": "script"
         },
         {
@@ -932,7 +937,7 @@
         },
         {
           "path": "scripts/package_skill.py",
-          "sizeBytes": 4234,
+          "sizeBytes": 4239,
           "kind": "script"
         },
         {
@@ -948,6 +953,11 @@
         {
           "path": "scripts/run_loop.py",
           "sizeBytes": 13641,
+          "kind": "script"
+        },
+        {
+          "path": "scripts/test_skill_creator_scripts.py",
+          "sizeBytes": 1562,
           "kind": "script"
         },
         {
@@ -980,11 +990,11 @@
         "按照 Olofsson (2014) 分层误差矩阵计算各土地覆盖类型的无偏真实面积与 95% 置信区间"
       ],
       "fileCount": 16,
-      "totalBytes": 61420,
+      "totalBytes": 61765,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 7100,
+          "sizeBytes": 7445,
           "kind": "skill_md"
         },
         {
@@ -1087,11 +1097,11 @@
         "配置 MintPy SBAS 反演前如何通过三角闭合相位判断土壤湿度导致的漂移误差？"
       ],
       "fileCount": 7,
-      "totalBytes": 21167,
+      "totalBytes": 21557,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 5487,
+          "sizeBytes": 5877,
           "kind": "skill_md"
         },
         {
@@ -1149,11 +1159,11 @@
         "用 ETOPO 2022 Bed 与 GEBCO 网格为沿海干涉图生成陆海高程掩膜"
       ],
       "fileCount": 2,
-      "totalBytes": 3001,
+      "totalBytes": 3314,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 1138,
+          "sizeBytes": 1451,
           "kind": "skill_md"
         },
         {
@@ -1186,11 +1196,11 @@
         "如何利用冰川外部稳定基岩剔除多期 DEM 之间随坡向变化的水平偏移？"
       ],
       "fileCount": 2,
-      "totalBytes": 2813,
+      "totalBytes": 3186,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 1473,
+          "sizeBytes": 1846,
           "kind": "skill_md"
         },
         {
@@ -1223,11 +1233,11 @@
         "将 CLCD 不透水面地类叠加 MintPy 沉降速率图识别高暴露建成区"
       ],
       "fileCount": 2,
-      "totalBytes": 2927,
+      "totalBytes": 3354,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 1662,
+          "sizeBytes": 2089,
           "kind": "skill_md"
         },
         {
@@ -1260,11 +1270,11 @@
         "对比 DOFA/Prithvi 与传统 Random Forest 在跨省域迁移时的空间独立验证方案"
       ],
       "fileCount": 2,
-      "totalBytes": 2774,
+      "totalBytes": 3147,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 1534,
+          "sizeBytes": 1907,
           "kind": "skill_md"
         },
         {
@@ -1298,11 +1308,11 @@
         "对本地多时相 GeoTIFF 执行谐波拟合填补缺测（HANTS）与逐像元 Sen 斜率趋势分析"
       ],
       "fileCount": 100,
-      "totalBytes": 204206,
+      "totalBytes": 204586,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 15769,
+          "sizeBytes": 16149,
           "kind": "skill_md"
         },
         {
@@ -1822,11 +1832,11 @@
         "评估当前可用工具链能否直接完成某县月度无云 NDVI 栅格交付并列出缺失前提"
       ],
       "fileCount": 2,
-      "totalBytes": 6444,
+      "totalBytes": 6759,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 5221,
+          "sizeBytes": 5536,
           "kind": "skill_md"
         },
         {
@@ -1856,11 +1866,11 @@
         "核查随机森林生物量反演模型的 SHAP 特征归因尺度可加性与高共线波段解释边界"
       ],
       "fileCount": 2,
-      "totalBytes": 3055,
+      "totalBytes": 3395,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 1852,
+          "sizeBytes": 2192,
           "kind": "skill_md"
         },
         {
@@ -1890,11 +1900,11 @@
         "我要把 A 市训练的 Sentinel-2 土地覆盖模型迁移到 B 市，如何设计无空间泄漏的评估方案？"
       ],
       "fileCount": 2,
-      "totalBytes": 2801,
+      "totalBytes": 3092,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 1864,
+          "sizeBytes": 2155,
           "kind": "skill_md"
         },
         {
@@ -1924,11 +1934,11 @@
         "把按城市制作月度植被指数图的需求拆解为工作台状态流转、异常兜底与验收条件"
       ],
       "fileCount": 2,
-      "totalBytes": 2806,
+      "totalBytes": 3114,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 1825,
+          "sizeBytes": 2133,
           "kind": "skill_md"
         },
         {

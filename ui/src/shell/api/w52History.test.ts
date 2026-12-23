@@ -223,6 +223,68 @@ test("W5-2d Agent History Logic Specification", async (t) => {
     }
   );
 
+  await t.test(
+    "sessionTitleFromRequest: strips embedded skill prompt blocks (SKILL.md frontmatter + body) and keeps only user text",
+    () => {
+      const skillBlock =
+        "---\n" +
+        "name: radar-satellite-analysis\n" +
+        'description: "SAR & radar satellite analysis"\n' +
+        "license: GPL-3.0-or-later\n" +
+        "---\n" +
+        "\n" +
+        "# Radar & SAR Satellite Analysis\n" +
+        "\n" +
+        "## Trigger\n" +
+        "\n" +
+        "Activate this skill whenever drafting SAR pairs.\n";
+
+      // Real regression: sent wire text = user text + "\n\n" + trimmed SKILL.md
+      assert.strictEqual(
+        sessionTitleFromRequest(`草稿持久化 789\n\n${skillBlock.trim()}`),
+        "草稿持久化 789"
+      );
+      // Untrimmed SKILL.md block (restored draft before send)
+      assert.strictEqual(
+        sessionTitleFromRequest(`  草稿持久化   789  \n\n${skillBlock}`),
+        "草稿持久化 789"
+      );
+      // Multiple skill blocks: everything from the first block onward is payload
+      const secondBlock = skillBlock.replace(
+        "radar-satellite-analysis",
+        "s1-tops-burst"
+      );
+      assert.strictEqual(
+        sessionTitleFromRequest(
+          `检查 Sentinel-1\n\n${skillBlock.trim()}\n\n${secondBlock.trim()}`
+        ),
+        "检查 Sentinel-1"
+      );
+      // formatSkillInjectionPrompt prefix blocks are stripped as well
+      assert.strictEqual(
+        sessionTitleFromRequest(
+          "匹配精密轨道\n\n[工作流/技能: SAR 与雷达卫星分析]\n---\nname: radar-satellite-analysis\n"
+        ),
+        "匹配精密轨道"
+      );
+      // Only a skill block remains -> null so callers fall back to the default title
+      assert.strictEqual(sessionTitleFromRequest(skillBlock), null);
+      assert.strictEqual(sessionTitleFromRequest(skillBlock.trim()), null);
+      assert.strictEqual(sessionTitleFromRequest(`   \n\n${skillBlock.trim()}`), null);
+      // A bare `---` rule or prose mentioning a name field is not a skill block
+      assert.strictEqual(
+        sessionTitleFromRequest("对比 2025-07 与 2025-08\n---\nname 字段说明"),
+        "对比 2025-07 与 2025-08 --- name 字段说明"
+      );
+      // Long user text followed by a skill block still truncates 40 clean chars
+      const longUserText = "测".repeat(45);
+      assert.strictEqual(
+        sessionTitleFromRequest(`${longUserText}\n\n${skillBlock.trim()}`),
+        "测".repeat(40) + "…"
+      );
+    }
+  );
+
   // 5. nextHistoryDeleteState state machine
   await t.test(
     "nextHistoryDeleteState: request from idle/failed transitions to confirming(id); unchanged if already confirming/deleting",

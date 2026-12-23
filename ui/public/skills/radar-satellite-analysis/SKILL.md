@@ -68,3 +68,8 @@ Every pairing or data-preparation response MUST conclude with:
 1. **Track & Sensor Summary**: Sensor, beam/mode, flight direction (`ASCENDING`/`DESCENDING`), relative orbit (`pathNumber`/Frame), polarization, and total candidate scenes inspected.
 2. **Structured Candidate Pair Table**: Columns for `Master UTC`, `Slave UTC`, `Path / Track`, `Direction`, `Bt (days)`, `Bperp (m)` (or catalog-reported / unknown notice), `Polarization`, and `Companion Prerequisites` (`POEORB`/`RESORB`, `WGS84 DEM`, `GACOS`).
 3. **Submitted Plan Status**: Exact `propose_plan` status (`pending_approval`, `executed`, or `rejected`) grounded solely in observed tool output.
+
+## Boundaries
+
+- **Auth prerequisites**: The planning guidance needs no credentials; searching or downloading scenes from authenticated providers (Copernicus CDSE, NASA Earthdata, ASF, ALOS-2 or AW3D) uses the provider credentials configured in desktop settings, while public catalogs need none.
+- **Out of scope**: Do not use for optical-only land-cover classification, for tuning phase-unwrapping solvers, or for synchronous catalog searches of plan-only products such as GACOS or ERA5.

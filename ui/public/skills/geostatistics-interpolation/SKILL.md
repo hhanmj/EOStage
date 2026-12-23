@@ -133,3 +133,8 @@ Other models use other range factors; prefer passing the model object.
 - **Failure modes:** withhold a confident surface when sampling is too sparse, dependence is absent, duplicates dominate, distance units are invalid, or uncertainty is uncalibrated.
 - **Deliverables:** prediction surface, uncertainty surface, variogram and parameters, validation table, sampling-support mask, and method limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before relying on package APIs or defaults and record the checked date.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; all interpolation runs on sample values the user provides or has loaded locally.
+- **Out of scope**: Do not use for point-density heatmaps, for satellite image resampling, or for presenting an interpolated surface as measured observations.

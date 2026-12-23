@@ -1,0 +1,77 @@
+name: Provider Endpoint Health
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Endpoint tier to probe"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - core
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  endpoint-health:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate provider endpoint registry offline
+        run: python3 scripts/check_endpoints.py --offline-validate
+
+      - name: Run live keyless provider endpoint liveness probes
+        id: probe
+        continue-on-error: true
+        env:
+          PROBE_TIER: ${{ inputs.tier || 'all' }}
+        run: |
+          set +e
+          python3 scripts/check_endpoints.py \
+            --live \
+            --tier "$PROBE_TIER" \
+            --retries 2 \
+            --json-report endpoint-health-report.json \
+            --markdown-summary endpoint-health-summary.md
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+
+      - name: Write endpoint health step summary
+        if: always()
+        run: |
+          if [ -f endpoint-health-summary.md ]; then
+            cat endpoint-health-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Endpoint health summary was not generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload endpoint health reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: provider-endpoint-health-${{ inputs.tier || 'all' }}
+          path: |
+            endpoint-health-report.json
+            endpoint-health-summary.md
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Enforce core-tier liveness gate
+        if: steps.probe.outputs.exit_code != '0'
+        run: |
+          echo "Provider endpoint health check failed with exit code ${{ steps.probe.outputs.exit_code }}."
+          exit "${{ steps.probe.outputs.exit_code }}"

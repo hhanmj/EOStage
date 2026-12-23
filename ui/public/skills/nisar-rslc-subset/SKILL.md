@@ -18,3 +18,8 @@ Full NISAR L-band / S-band RSLC HDF5 granules frequently exceed $20\text{–}60\
    - Before issuing science chunk HTTP Range requests, freeze the source granule identity (`SHA-256` / `CMR concept ID`), effective AOI geometry digest, selected frequency (`A` or `B`), and polarizations (`HH`, `HV`, `VV`, `VH`, `RH`, `RV`).
 2. **Client-Derived Provenance**:
    - Output HDF5 and sidecar JSON must explicitly record `derived_identity_authority = client_derived` so downstream pipelines never confuse a spatial subset with the full archive granule.
+
+## Boundaries
+
+- **Auth prerequisites**: Remote NISAR and ALOS-2 HTTP Range access requires NASA Earthdata credentials; subsetting granules that are already local needs none.
+- **Out of scope**: Do not use for full-granule bulk downloads, for Sentinel-1 burst extraction, or for interferometric processing.

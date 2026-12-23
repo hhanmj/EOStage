@@ -5,11 +5,18 @@
 
 import {
   GEOSCIENCE_SKILL_PACKAGES,
+  loadGeoscienceSkillFile,
+  loadGeoscienceSkillPayload,
   type GeoscienceSkillPackage,
+  type GeoscienceSkillPayload,
   type SkillFileEntry,
 } from "./geoscienceSkillsCatalog";
 
-export type { GeoscienceSkillPackage, SkillFileEntry };
+export type { GeoscienceSkillPackage, GeoscienceSkillPayload, SkillFileEntry };
+export {
+  loadGeoscienceSkillFile as loadBuiltinSkillFile,
+  loadGeoscienceSkillPayload as loadBuiltinSkillPayload,
+};
 
 export type SkillDiscipline =
   | "insar-sar"
@@ -25,6 +32,13 @@ export interface AgentSkill {
   description: string;
   overview?: string;
   prompt: string;
+  /**
+   * Alternate prompt blocks that still identify this skill in a draft.
+   * Built-in skills start from a localized placeholder (`overviewZh`) until the
+   * lazy SKILL.md payload resolves, so both forms must stay recognisable as the
+   * same skill capsule across hydration.
+   */
+  promptAliases?: readonly string[];
   isBuiltin: boolean;
   category: "core" | "sar" | "dem" | "orbit" | "gis" | "earth" | "custom";
   discipline?: SkillDiscipline;
@@ -51,7 +65,7 @@ export const AGENT_SKILLS_STORAGE_KEY = "eostage.agent.customSkills.v1";
 export const DISABLED_SKILLS_STORAGE_KEY = "eostage.agent.disabledSkills.v1";
 
 /**
- * 将 29 个真实地球科学与 InSAR 技能包映射为标准 AgentSkill
+ * 将 29 个真实地球科学与 InSAR 技能包映射为标准 AgentSkill（正文 SKILL.md 按需懒加载）
  */
 export const GEOSCIENCE_SKILLS: readonly AgentSkill[] = GEOSCIENCE_SKILL_PACKAGES.map(
   (pkg): AgentSkill => ({
@@ -60,7 +74,7 @@ export const GEOSCIENCE_SKILLS: readonly AgentSkill[] = GEOSCIENCE_SKILL_PACKAGE
     nameEn: pkg.nameEn,
     description: pkg.shortDescriptionZh,
     overview: pkg.overviewZh,
-    prompt: pkg.skillMd,
+    prompt: pkg.skillMd ?? pkg.overviewZh,
     isBuiltin: true,
     category:
       pkg.discipline === "insar-sar"
@@ -93,6 +107,86 @@ export const GEOSCIENCE_SKILLS: readonly AgentSkill[] = GEOSCIENCE_SKILL_PACKAGE
  * 全部内置地球科学与 InSAR 技能（由 ui/public/skills 权威包生成；核心对话行为规则已下沉至 Rust SYSTEM_PROMPT）
  */
 export const BUILTIN_SKILLS: readonly AgentSkill[] = [...GEOSCIENCE_SKILLS];
+
+/**
+ * Lazily hydrated SKILL.md bodies keyed by built-in skill id. The catalog is a
+ * lightweight card index, so the full SKILL.md only exists after the payload
+ * chunk resolves; every consumer must observe the hydrated text instead of the
+ * placeholder overview.
+ */
+const hydratedBuiltinSkillPrompts = new Map<string, string>();
+const skillHydrationListeners = new Set<() => void>();
+const skillHydrationRequests = new Map<string, Promise<string | null>>();
+
+function notifySkillHydration(): void {
+  for (const listener of Array.from(skillHydrationListeners)) {
+    listener();
+  }
+}
+
+export function subscribeSkillHydration(listener: () => void): () => void {
+  skillHydrationListeners.add(listener);
+  return () => {
+    skillHydrationListeners.delete(listener);
+  };
+}
+
+export function getHydratedBuiltinSkillPrompt(skillId: string): string | undefined {
+  return hydratedBuiltinSkillPrompts.get(skillId);
+}
+
+/** Load the lazy SKILL.md payload for one built-in skill and cache it by id. */
+export function hydrateBuiltinSkillPrompt(skillId: string): Promise<string | null> {
+  const cached = hydratedBuiltinSkillPrompts.get(skillId);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const inflight = skillHydrationRequests.get(skillId);
+  if (inflight) return inflight;
+  const request = loadGeoscienceSkillPayload(skillId)
+    .then((payload) => {
+      const skillMd = payload?.skillMd ?? null;
+      if (skillMd && hydratedBuiltinSkillPrompts.get(skillId) !== skillMd) {
+        hydratedBuiltinSkillPrompts.set(skillId, skillMd);
+        notifySkillHydration();
+      }
+      return skillMd;
+    })
+    .catch(() => null)
+    .finally(() => {
+      skillHydrationRequests.delete(skillId);
+    });
+  skillHydrationRequests.set(skillId, request);
+  return request;
+}
+
+/** Hydrate every built-in SKILL.md (single lazy chunk request) for full-text search. */
+export async function hydrateAllBuiltinSkillPrompts(): Promise<void> {
+  await Promise.all(BUILTIN_SKILLS.map((skill) => hydrateBuiltinSkillPrompt(skill.id)));
+}
+
+/** True while any built-in SKILL.md has not been loaded into the registry yet. */
+export function hasUnhydratedBuiltinSkills(): boolean {
+  return BUILTIN_SKILLS.some((skill) => !hydratedBuiltinSkillPrompts.has(skill.id));
+}
+
+/** True when `skillId` names one of the bundled built-in skills. */
+export function isBuiltinSkillId(skillId: string): boolean {
+  return BUILTIN_SKILLS.some((skill) => skill.id === skillId);
+}
+
+function withHydratedBuiltinPrompt(skill: AgentSkill): AgentSkill {
+  if (!skill.isBuiltin) return skill;
+  const hydrated = hydratedBuiltinSkillPrompts.get(skill.id);
+  const placeholder = BUILTIN_SKILLS.find((entry) => entry.id === skill.id)?.prompt;
+  const prompt = hydrated ?? skill.prompt;
+  const aliases = [placeholder, skill.prompt, hydrated].filter(
+    (value): value is string => typeof value === "string" && value.length > 0 && value !== prompt,
+  );
+  if (aliases.length === 0) {
+    return prompt === skill.prompt ? skill : { ...skill, prompt };
+  }
+  const promptAliases = Array.from(new Set(aliases));
+  return { ...skill, prompt, promptAliases };
+}
 
 export function loadDisabledSkillIds(): Set<string> {
   if (typeof window === "undefined" || !window.localStorage) return new Set();
@@ -162,7 +256,7 @@ export function saveCustomSkills(skills: AgentSkill[]): void {
 
 export function getAllSkills(): AgentSkill[] {
   const custom = loadCustomSkills();
-  return [...BUILTIN_SKILLS, ...custom];
+  return [...BUILTIN_SKILLS.map(withHydratedBuiltinPrompt), ...custom];
 }
 
 export function getEnabledAgentSkills(): AgentSkill[] {

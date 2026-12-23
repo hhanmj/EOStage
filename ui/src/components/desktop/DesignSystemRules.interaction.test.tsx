@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import React, { useState } from "react";
 import { render, cleanup, fireEvent } from "../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
 import { AgentComposer } from "./AgentComposer";
 import { AgentPlanCard } from "./AgentPlanCard";
 import { AgentRunListStrip } from "./AgentRunListStrip";
@@ -106,7 +107,7 @@ test("EOStage UI 设计规范回归验证套件（同心圆角、固定控件尺
 
   await suite.test(
     "3. 选择技能拆分为 /skill 标签，不向 textarea 倾倒长提示词，同时保持完整回调字符串",
-    () => {
+    async () => {
       let latestWireValue = "";
       const view = render(
         <ControlledComposerHarness
@@ -128,8 +129,14 @@ test("EOStage UI 设计规范回归验证套件（同心圆角、固定控件尺
 
       const textarea = view.container.querySelector("textarea") as HTMLTextAreaElement;
       assert.equal(textarea.value, "请处理西安区域");
-      assert.ok(latestWireValue.includes("Radar & SAR Satellite Analysis"));
-      assert.ok(latestWireValue.startsWith("请处理西安区域\n\n"));
+      // The authoritative SKILL.md is lazily hydrated, so the wire value switches
+      // from the placeholder block to SKILL.md asynchronously.
+      await waitFor(() => {
+        assert.ok(latestWireValue.includes("Radar & SAR Satellite Analysis"));
+        assert.ok(latestWireValue.startsWith("请处理西安区域\n\n"));
+      });
+      assert.equal(textarea.value, "请处理西安区域");
+      assert.ok(view.getByTestId("composer-skill-chip-radar-satellite-analysis"));
 
       // 点击芯片移除按钮恢复纯文本
       const removeBtn = chip.querySelector("button")!;

@@ -46,3 +46,8 @@ Consult `references/vertical-datum-protocol.md` for the standard product-to-datu
 1. Source DEM product, horizontal CRS, and verified source vertical datum ($H$).
 2. Readiness state of `runtime/gis` and the matched geoid grid file ($N$).
 3. Coverage verification against the target SAR/AOI footprint and output target (via `propose_plan` or confirmed local path).
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; geoid grids are part of the local GIS runtime and the conversion runs offline.
+- **Out of scope**: Do not use for converting imagery between projected coordinate systems, for DEMs whose vertical datum is unknown, or for estimating deformation time series.

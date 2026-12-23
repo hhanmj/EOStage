@@ -25,15 +25,96 @@ export type WorkbenchFileDropEvent = {
   scaleFactor?: number;
 };
 
-function hasTauriInternals(): boolean {
-  if (typeof window === "undefined") return false;
+function readTauriInternals(): Record<string, unknown> | null {
+  if (typeof window === "undefined") return null;
   const win = window as unknown as Record<string, unknown>;
-  return Boolean(win.__TAURI_INTERNALS__ && typeof (win.__TAURI_INTERNALS__ as Record<string, unknown>).invoke === "function");
+  const internals = win.__TAURI_INTERNALS__;
+  if (!internals || typeof internals !== "object") return null;
+  return internals as Record<string, unknown>;
+}
+
+// `listen` needs both the IPC invoke and the callback registry. JSDOM stubs that only inject
+// `invoke` (no transformCallback) can never subscribe natively, so skip them silently; a complete
+// bridge whose native subscription is rejected must stay observable instead of being swallowed.
+function hasTauriEventBridge(): boolean {
+  const internals = readTauriInternals();
+  return Boolean(
+    internals &&
+      typeof internals.invoke === "function" &&
+      typeof internals.transformCallback === "function"
+  );
+}
+
+export type DesktopHostEventSubscriptionStage = "listen" | "unlisten";
+
+export interface DesktopHostEventSubscriptionFailure {
+  eventName: DesktopHostEventName;
+  stage: DesktopHostEventSubscriptionStage;
+  error: unknown;
+  message: string;
+}
+
+export interface DesktopHostEventSubscribeOptions {
+  onError?: (failure: DesktopHostEventSubscriptionFailure) => void;
+}
+
+const subscriptionFailureCounts = new Map<DesktopHostEventName, number>();
+
+// Diagnostic counter for the host events that have no polling fallback, so a denied or broken
+// native subscription can be asserted in tests and inspected at runtime.
+export function readDesktopHostEventSubscriptionFailures(
+  eventName?: DesktopHostEventName
+): number {
+  if (!eventName) {
+    let total = 0;
+    for (const count of subscriptionFailureCounts.values()) total += count;
+    return total;
+  }
+  return subscriptionFailureCounts.get(eventName) ?? 0;
+}
+
+export function resetDesktopHostEventSubscriptionFailures(): void {
+  subscriptionFailureCounts.clear();
+}
+
+function describeHostEventError(error: unknown): string {
+  if (!error) return "unknown error";
+  if (error instanceof Error) return error.message || error.name;
+  if (typeof error === "string") return error;
+  try {
+    return JSON.stringify(error) ?? String(error);
+  } catch {
+    return String(error);
+  }
+}
+
+function reportHostEventSubscriptionFailure(
+  eventName: DesktopHostEventName,
+  stage: DesktopHostEventSubscriptionStage,
+  error: unknown,
+  onError?: (failure: DesktopHostEventSubscriptionFailure) => void
+): void {
+  subscriptionFailureCounts.set(eventName, (subscriptionFailureCounts.get(eventName) ?? 0) + 1);
+  const message = describeHostEventError(error);
+  // Several host events (update progress, file drop, rate-limit cooldown, agent live deltas,
+  // AOI/search sync) have no polling fallback, so a rejected subscription must never be silent.
+  console.error(
+    `[desktopHostEvents] failed to ${stage} host event "${eventName}": ${message}`,
+    error
+  );
+  if (onError) {
+    try {
+      onError({ eventName, stage, error, message });
+    } catch {
+      // A throwing diagnostic listener must not break the unsubscribe path.
+    }
+  }
 }
 
 export function subscribeDesktopHostEvent<T = Record<string, unknown>>(
   eventName: DesktopHostEventName,
-  handler: (payload: T) => void
+  handler: (payload: T) => void,
+  options?: DesktopHostEventSubscribeOptions
 ): () => void {
   if (typeof window === "undefined") {
     return () => {};
@@ -41,6 +122,7 @@ export function subscribeDesktopHostEvent<T = Record<string, unknown>>(
 
   let disposed = false;
   let unlistenTauri: (() => void) | null = null;
+  const onError = options?.onError;
 
   const customEventName = `eostage-host:${eventName}`;
   const domListener = (ev: Event) => {
@@ -50,7 +132,7 @@ export function subscribeDesktopHostEvent<T = Record<string, unknown>>(
   };
   window.addEventListener(customEventName, domListener);
 
-  if (hasTauriInternals()) {
+  if (hasTauriEventBridge()) {
     tauriListen<T>(eventName, (event) => {
       if (disposed) return;
       handler(event.payload);
@@ -58,16 +140,19 @@ export function subscribeDesktopHostEvent<T = Record<string, unknown>>(
       .then((fn) => {
         if (disposed) {
           try {
-            void Promise.resolve(fn()).catch(() => {});
-          } catch {
+            void Promise.resolve(fn()).catch((err) =>
+              reportHostEventSubscriptionFailure(eventName, "unlisten", err, onError)
+            );
+          } catch (err) {
             // ignore unlisten failure after unmount
+            reportHostEventSubscriptionFailure(eventName, "unlisten", err, onError);
           }
         } else {
           unlistenTauri = fn;
         }
       })
-      .catch(() => {
-        // Non-fatal in partial bridge environments; streamPoll fallback remains active.
+      .catch((err) => {
+        reportHostEventSubscriptionFailure(eventName, "listen", err, onError);
       });
   }
 
@@ -76,9 +161,11 @@ export function subscribeDesktopHostEvent<T = Record<string, unknown>>(
     window.removeEventListener(customEventName, domListener);
     if (unlistenTauri) {
       try {
-        void Promise.resolve(unlistenTauri()).catch(() => {});
-      } catch {
-        // ignore unlisten failure
+        void Promise.resolve(unlistenTauri()).catch((err) =>
+          reportHostEventSubscriptionFailure(eventName, "unlisten", err, onError)
+        );
+      } catch (err) {
+        reportHostEventSubscriptionFailure(eventName, "unlisten", err, onError);
       }
       unlistenTauri = null;
     }

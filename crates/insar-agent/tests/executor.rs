@@ -596,3 +596,153 @@ fn non_terminal_search_progress_polls_do_not_stall_executor_while_terminal_repea
         Err(ExecutionError::Stalled)
     ));
 }
+
+fn approved_plan_for(store: &mut TaskStore, tool_id: &str, input: &Value, plan_id: &str) {
+    let intent = json!({
+        "steps": [{"tool_id": tool_id, "input": input, "event_id": format!("{plan_id}-0")}],
+        "card_snapshot": {"source": "fixture", "range": "one", "estimated_bytes": 0, "output_dir": "relative", "output": "relative"}
+    });
+    let row = build_plan(
+        AgentPlanRow {
+            plan_id: plan_id.into(),
+            session_id: "session-test".into(),
+            run_id: "run-execution".into(),
+            created_at: "2026-10-23T09:00:00Z".into(),
+            model_route: "manual".into(),
+            plan_json: String::new(),
+            plan_hash: String::new(),
+            max_tier: 2,
+            status: "draft".into(),
+            expires_at: "2026-10-23T09:30:00Z".into(),
+            store_revision_seen: 0,
+        },
+        &intent,
+    )
+    .unwrap();
+    store.save_agent_plan(&row).unwrap();
+    let receipt = AgentApprovalRow {
+        approval_id: format!("approval-{plan_id}"),
+        plan_id: row.plan_id.clone(),
+        plan_hash_seen: row.plan_hash.clone(),
+        snapshot_json: json!({"source": "fixture", "range": "one", "estimated_bytes": 0, "output_dir": "relative", "output": "relative"})
+            .to_string(),
+        decision: "approved".into(),
+        decided_at: "2026-10-23T09:01:00Z".into(),
+        decided_via: "desktop_card".into(),
+        mode: None,
+        rewritten_from_plan_hash: None,
+    };
+    approve(store, &row.plan_id, &receipt, 0, "2026-10-23T09:01:00Z").unwrap();
+}
+
+/// Issue #113 P0-1: an approved search_start step for an async-delivery
+/// product is still rejected inside `authorize_step`, before the port runs.
+#[test]
+fn authorize_step_rejects_an_approved_search_for_an_async_product() {
+    let (root, mut store, mut writer) = setup("guardrail-authorize-search");
+    let input = json!({
+        "resource_id": "atmospheric.gacos.ztd.v1",
+        "aoi": {"ref": "context_aoi"},
+        "time_range": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"},
+        "filters": {}
+    });
+    approved_plan_for(&mut store, "search_start", &input, "plan-guardrail-search");
+    let mut executor = Executor::new(OfflinePort {
+        submits: 0,
+        reads: 0,
+        store_path: root.join("store.db"),
+        unknown: false,
+        found: false,
+    });
+    let error = executor
+        .submit_approved(
+            &mut store,
+            "plan-guardrail-search",
+            0,
+            "2026-10-23T09:02:00Z",
+            "search_start",
+            &input,
+            &mut writer,
+        )
+        .expect_err("an async-delivery product must not reach the service");
+    match error {
+        ExecutionError::Guardrail(rejection) => {
+            assert_eq!(rejection.code, "SYNC_SEARCH_ASYNC_PRODUCT");
+            assert_eq!(rejection.tool_id, "search_start");
+            assert_eq!(rejection.suggested_tool_id, "manual_workflow");
+            assert_eq!(
+                rejection.violated_scenario,
+                "requesting async-delivery products such as GACOS or HyP3"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+        executor.into_port().submits,
+        0,
+        "the guardrail must stop the step before the port is called"
+    );
+}
+
+/// Issue #113 P0-1/P0-2: an approved `gis_external_execute` step that names a
+/// remote URL in `input_paths` is rejected inside `authorize_extension_step`.
+#[test]
+fn authorize_extension_step_rejects_remote_paths() {
+    let remote = concat!("https", "://", "tiles.invalid/dem.tif");
+    for (label, input) in [
+        (
+            "input_paths",
+            json!({
+                "toolchain": "conda",
+                "action": "run_algorithm",
+                "algorithm": "raster_inspect",
+                "input_paths": [remote]
+            }),
+        ),
+        (
+            "conda params.input",
+            json!({
+                "toolchain": "conda",
+                "action": "run_algorithm",
+                "algorithm": "hdf5_inspect",
+                "params": {"input": remote}
+            }),
+        ),
+        (
+            "qgis LAYERS",
+            json!({
+                "toolchain": "qgis",
+                "action": "run_algorithm",
+                "algorithm": "native:clip",
+                "params": {"LAYERS": [remote], "INPUT": remote}
+            }),
+        ),
+    ] {
+        let (_root, mut store, _writer) = setup("guardrail-authorize-external");
+        approved_plan_for(
+            &mut store,
+            "gis_external_execute",
+            &input,
+            "plan-guardrail-external",
+        );
+        let error = match insar_agent::executor::authorize_extension_step(
+            &mut store,
+            "plan-guardrail-external",
+            0,
+            "2026-10-23T09:02:00Z",
+            "gis_external_execute",
+            &input,
+        ) {
+            Ok(()) => panic!("{label}: remote input must be rejected for an extension tool"),
+            Err(error) => error,
+        };
+        match error {
+            ExecutionError::Guardrail(rejection) => {
+                assert_eq!(rejection.code, "LOCAL_INSPECT_REMOTE_URL", "{label}");
+                assert_eq!(rejection.tool_id, "gis_external_execute", "{label}");
+                assert_eq!(rejection.suggested_tool_id, "external_plugin", "{label}");
+            }
+            other => panic!("{label}: unexpected error: {other:?}"),
+        }
+    }
+}

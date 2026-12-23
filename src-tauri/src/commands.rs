@@ -3313,6 +3313,51 @@ pub async fn application_plan_s1_burst_safe(
 }
 
 #[tauri::command]
+pub async fn application_plan_local_s1_burst_safe(
+    window: tauri::WebviewWindow,
+    request: insar_s1_safe::LocalBurstSafePlanRequest,
+) -> Result<insar_s1_safe::LocalBurstSafePlanReport, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        insar_s1_safe::plan_local_s1_burst_safe(&request).map_err(|err| {
+            ShellError::application_service_with_context("V3_LOCAL_S1_BURST_SAFE_PLAN_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_reconstruct_local_s1_burst_safe(
+    window: tauri::WebviewWindow,
+    request: insar_s1_safe::LocalBurstSafeReconstructRequest,
+) -> Result<insar_s1_safe::LocalBurstSafeReconstructReport, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        insar_s1_safe::reconstruct_local_s1_burst_safe(&request).map_err(|err| {
+            ShellError::application_service_with_context(
+                "V3_LOCAL_S1_BURST_SAFE_RECONSTRUCT_FAILED",
+                err,
+            )
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    // Record the directories this host just verified so the renderer can reveal
+    // them through the host-validated folder opener without a broader grant.
+    if let Some(directories) =
+        app.try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>()
+    {
+        directories.record(std::path::Path::new(&report.output_dir));
+        for created in &report.created_safe_dirs {
+            directories.record(std::path::Path::new(&created.safe_dir));
+        }
+    }
+    Ok(report)
+}
+
+#[tauri::command]
 pub async fn application_append_burst_asset_task(
     window: tauri::WebviewWindow,
     request: BurstAppendAssetTaskRequest,
@@ -6024,7 +6069,16 @@ pub async fn shell_download_and_apply_app_update(
         let application = app.state::<AgentHostState>().application().clone();
         let on_progress: crate::app_update::AppUpdateProgressCallback = std::sync::Arc::new(
             move |progress: crate::app_update::AppUpdateDownloadProgress| {
-                let _ = emit_app.emit("app-update:download-progress", &progress);
+                // Route through the shared host event emitter so native debug bridges observe
+                // update progress exactly like the other host events.
+                match serde_json::to_value(&progress) {
+                    Ok(payload) => {
+                        crate::emit_host_event(&emit_app, "app-update:download-progress", payload)
+                    }
+                    Err(error) => eprintln!(
+                        "[EOStage][event] app-update:download-progress serialize failed: {error}"
+                    ),
+                }
             },
         );
         crate::app_update::download_and_apply_app_update_with_progress(
@@ -9577,6 +9631,36 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "application_plan_local_s1_burst_safe" => {
+            let arg_request: insar_s1_safe::LocalBurstSafePlanRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_plan_local_s1_burst_safe(
+                window.clone(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_reconstruct_local_s1_burst_safe" => {
+            let arg_request: insar_s1_safe::LocalBurstSafeReconstructRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_reconstruct_local_s1_burst_safe(
+                window.clone(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "application_append_burst_asset_task" => {
             let arg_request: BurstAppendAssetTaskRequest =
                 extract_cdp_arg(args, "request", "request")?;
@@ -11801,5 +11885,45 @@ pub async fn application_reveal_local_file(
         "ok": true,
         "path": path_for_ack.to_string_lossy().to_string(),
         "directory": directory.unwrap_or_default(),
+    }))
+}
+
+/// Reveal a host-verified output directory in the operating system file manager.
+///
+/// Unlike `application_reveal_local_file` this opens a directory, so the target is
+/// validated against the output directories this host recorded after a verified
+/// local write plus the configured export roots; the renderer cannot name an
+/// arbitrary folder.
+#[tauri::command]
+pub async fn application_reveal_local_directory(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_directories = app
+        .try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>()
+        .map(|state| state.snapshot())
+        .unwrap_or_default();
+    let resolved = crate::local_file_actions::validate_local_directory_action_target(
+        &path,
+        default_root.as_deref(),
+        &approved_directories,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::reveal_local_directory(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_REVEAL_LOCAL_FILE_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
     }))
 }
