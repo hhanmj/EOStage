@@ -28,6 +28,8 @@ import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StableButtonLabel } from "@/components/ui/button";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
+import { useVirtualList } from "@/lib/useVirtualList";
+import { createSceneHoverStore } from "@/lib/sceneHoverStore";
 import {
   canSceneShowMapPreview,
   useWorkbenchMapPreview,
@@ -101,6 +103,7 @@ import {
   resolveResultListDomain,
   type ResultQuickFilterId,
 } from "@/shell/api/resultListContract";
+import { isGroupHiddenOnMap } from "@/shell/api/resultGrouping";
 import {
   mapPanelMode,
   showMapButton,
@@ -118,7 +121,10 @@ import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import { CatalogResultRow } from "./CatalogResultRow";
 import { ManualConditionsPanel } from "./ManualConditionsPanel";
 import type { GeeSyncedResultsPayload } from "./GeeCatalogAutocomplete";
-import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
+import { LazyChunkErrorBoundary, lazyWithRetry } from "./LazyChunkErrorBoundary";
+const DataSourceCatalogModal = lazyWithRetry(() =>
+  import("./DataSourceCatalogModal").then((m) => ({ default: m.DataSourceCatalogModal })),
+);
 import { CompanionDownloadPopover } from "./CompanionDownloadPopover";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { CatalogSkeletonRows } from "@/components/ui/Skeleton";
@@ -1283,7 +1289,6 @@ export function ManualWorkbench({
     removePinnedPreview,
     handlePinnedPreviewError,
     hoveredSceneId,
-    setHoveredSceneId,
     selectedSceneObj,
     hasMapPreviewAvailable,
     activePreviewTileLayer,
@@ -1310,17 +1315,167 @@ export function ManualWorkbench({
     [filterVisibleStackScenes, stackScenesFor]
   );
 
+  // External hover store keeps pointer-move hover state out of ManualWorkbench React state.
+  const sceneHoverStoreRef = React.useRef<ReturnType<typeof createSceneHoverStore> | null>(null);
+  if (sceneHoverStoreRef.current === null) {
+    sceneHoverStoreRef.current = createSceneHoverStore();
+  }
+  const identityIndexRef = React.useRef(identityIndex);
+  identityIndexRef.current = identityIndex;
+  const hoveredFromRowIdRef = React.useRef<string | null>(null);
+  const handleHoverSceneChange = useCallback((id: string | null) => {
+    const resolved = id ? (identityIndexRef.current.toIdentity.get(id) ?? id) : null;
+    hoveredFromRowIdRef.current = resolved;
+    sceneHoverStoreRef.current?.setHoveredSceneId(resolved);
+  }, []);
+  const handleSelectSceneRow = useCallback((id: string) => {
+    onSelectScene(id || null);
+  }, [onSelectScene]);
   const resultsScrollRef = React.useRef<HTMLDivElement | null>(null);
+  const [resultsScrollEl, setResultsScrollEl] = useState<HTMLDivElement | null>(null);
+  const setResultsScrollRef = useCallback((el: HTMLDivElement | null) => {
+    resultsScrollRef.current = el;
+    setResultsScrollEl((prev) => (prev === el ? prev : el));
+  }, []);
   const firstSceneId = scenes[0]?.scene_id ?? null;
   const activeBatchResetKey = `${activeResourceId}::${activeSourceView?.batch_id ?? ""}::${firstSceneId ?? ""}`;
+
+  // Flattened virtual row model supporting both grouped SAR stacks and flat scene lists.
+  type VirtualResultRow =
+    | {
+        kind: "stack-header";
+        key: string;
+        stack: NonNullable<typeof groupedSarStacks>[number];
+      }
+    | {
+        kind: "stack-scene";
+        key: string;
+        stackKey: string;
+        groupHiddenOnMap: boolean;
+        scene: SceneRow;
+        sIdx: number;
+      }
+    | {
+        kind: "scene";
+        key: string;
+        scene: SceneRow;
+        idx: number;
+      };
+
+  const virtualResultRows = useMemo<VirtualResultRow[]>(() => {
+    const rows: VirtualResultRow[] = [];
+    if (groupedSarStacks) {
+      for (const stack of groupedSarStacks) {
+        rows.push({ kind: "stack-header", key: `stack-header::${stack.key}`, stack });
+        if (!collapsedStackKeys.has(stack.key)) {
+          const hiddenOnMap = isGroupHiddenOnMap(groupMapVisibility, stack.key);
+          for (let sIdx = 0; sIdx < stack.items.length; sIdx += 1) {
+            const scene = stack.items[sIdx];
+            rows.push({
+              kind: "stack-scene",
+              key: `stack-scene::${stack.key}::${scene.scene_id}`,
+              stackKey: stack.key,
+              groupHiddenOnMap: hiddenOnMap,
+              scene,
+              sIdx,
+            });
+          }
+        }
+      }
+    } else {
+      for (let idx = 0; idx < sortedScenes.length; idx += 1) {
+        const scene = sortedScenes[idx];
+        rows.push({ kind: "scene", key: `scene::${scene.scene_id}`, scene, idx });
+      }
+    }
+    return rows;
+  }, [groupedSarStacks, collapsedStackKeys, groupMapVisibility, sortedScenes]);
+
+  const sceneIdToVirtualIndex = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < virtualResultRows.length; i += 1) {
+      const row = virtualResultRows[i];
+      if (row.kind === "scene" || row.kind === "stack-scene") {
+        map.set(row.scene.scene_id, i);
+      }
+    }
+    return map;
+  }, [virtualResultRows]);
+
+  const estimateResultRowSize = useCallback(
+    (index: number) => (virtualResultRows[index]?.kind === "stack-header" ? 36 : 96),
+    [virtualResultRows],
+  );
+  const getResultRowKey = useCallback(
+    (index: number) => virtualResultRows[index]?.key ?? index,
+    [virtualResultRows],
+  );
+  const resultsVirtualList = useVirtualList({
+    count: virtualResultRows.length,
+    getScrollElement: () => resultsScrollRef.current,
+    scrollElement: resultsScrollEl,
+    estimateSize: estimateResultRowSize,
+    getItemKey: getResultRowKey,
+    overscan: 6,
+  });
+
+  // Clear row-initiated hover state when virtual scrolling, filtering, sorting,
+  // collapsing a SAR stack, clearing results, or collapsing the results pane
+  // unmounts the hovered row without firing `onMouseLeave`.
+  React.useEffect(() => {
+    const hoveredRowId = hoveredFromRowIdRef.current;
+    if (!hoveredRowId) return;
+    const store = sceneHoverStoreRef.current;
+    if (!store || store.getSnapshot() !== hoveredRowId) {
+      hoveredFromRowIdRef.current = null;
+      return;
+    }
+    if (columnLayout.collapsed.results) {
+      hoveredFromRowIdRef.current = null;
+      store.setHoveredSceneId(null);
+      return;
+    }
+    let stillRendered = false;
+    for (const vItem of resultsVirtualList.virtualItems) {
+      const row = virtualResultRows[vItem.index];
+      if (!row || (row.kind !== "scene" && row.kind !== "stack-scene")) continue;
+      const identity = identityIndexRef.current.toIdentity.get(row.scene.scene_id) ?? row.scene.scene_id;
+      if (identity === hoveredRowId) {
+        stillRendered = true;
+        break;
+      }
+    }
+    if (!stillRendered) {
+      hoveredFromRowIdRef.current = null;
+      store.setHoveredSceneId(null);
+    }
+  }, [resultsVirtualList.virtualItems, virtualResultRows, columnLayout.collapsed.results]);
+
   React.useLayoutEffect(() => {
     if (resultsScrollRef.current) {
       resultsScrollRef.current.scrollTop = 0;
     }
   }, [activeBatchResetKey]);
 
+  const prevScrolledSelectedSceneIdRef = React.useRef<string | null>(null);
   React.useEffect(() => {
-    if (!selectedSceneId) return;
+    if (!selectedSceneId) {
+      prevScrolledSelectedSceneIdRef.current = null;
+      return;
+    }
+    // Only follow selection into view when `selectedSceneId` actually changes
+    // (or once a newly selected row becomes present after stack auto-expand).
+    // Rebuilds of `sceneIdToVirtualIndex` from "Load more" pagination or group
+    // visibility toggles must preserve the user's current scroll position.
+    if (prevScrolledSelectedSceneIdRef.current === selectedSceneId) {
+      return;
+    }
+    const virtualIdx = sceneIdToVirtualIndex.get(selectedSceneId);
+    if (virtualIdx === undefined) {
+      return;
+    }
+    prevScrolledSelectedSceneIdRef.current = selectedSceneId;
+    resultsVirtualList.scrollToIndex(virtualIdx, { align: "auto" });
     const timer = setTimeout(() => {
       const escapedSceneId = window.CSS?.escape ? window.CSS.escape(selectedSceneId) : selectedSceneId.replaceAll('"', '\\"');
       const el = document.querySelector(`[data-scene-id="${escapedSceneId}"]`);
@@ -1347,15 +1502,16 @@ export function ManualWorkbench({
       }
     }, 50);
     return () => clearTimeout(timer);
-  }, [selectedSceneId, firstSceneId]);
+  }, [selectedSceneId, firstSceneId, sceneIdToVirtualIndex, resultsVirtualList.scrollToIndex]);
 
   const prevResourceIdRef = React.useRef(activeResourceId);
   React.useEffect(() => {
     if (prevResourceIdRef.current !== activeResourceId) {
       prevResourceIdRef.current = activeResourceId;
-      setHoveredSceneId(null);
+      hoveredFromRowIdRef.current = null;
+      sceneHoverStoreRef.current?.setHoveredSceneId(null);
     }
-  }, [activeResourceId, setHoveredSceneId]);
+  }, [activeResourceId]);
 
   React.useEffect(() => {
     if (activeResourceId !== "auxiliary.xyz-tiles.v1") {
@@ -1446,6 +1602,7 @@ export function ManualWorkbench({
       hoveredSceneId={
         hoveredSceneId ? (identityIndex.toIdentity.get(hoveredSceneId) ?? hoveredSceneId) : null
       }
+      hoverStore={sceneHoverStoreRef.current}
       preview={mapPreviewState}
       pinnedPreviews={mapPreviewEnabled ? pinnedPreviews : []}
       onPinnedPreviewError={handlePinnedPreviewError}
@@ -2595,7 +2752,7 @@ export function ManualWorkbench({
             );
           })()
         ) : (
-          <div ref={resultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto sp-scroll-gutter pb-20">
+          <div ref={setResultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto sp-scroll-gutter pb-20">
             <div className="flex flex-col">
               <SceneGroupedResultsList
                 scenes={sortedScenes}
@@ -2604,6 +2761,10 @@ export function ManualWorkbench({
                 collapsedKeys={collapsedStackKeys}
                 groupMapVisibility={groupMapVisibility}
                 rowStates={rowStates}
+                virtualization={{
+                  virtualList: resultsVirtualList,
+                  rows: virtualResultRows,
+                }}
                 getGroupCheckState={(selectableGroupIds) =>
                   checkStateInScope(selectableGroupIds, checkedSceneIds, allMatchState)
                 }
@@ -2628,73 +2789,76 @@ export function ManualWorkbench({
                 }}
                 onToggleMapVisibility={(key) => handleToggleGroupMapVisibility(key)}
                 onToggleMapSolo={handleToggleGroupMapSolo}
-                renderRow={(scene, idx) => (
-                  <CatalogResultRow
-                    key={scene.scene_id}
-                    scene={scene}
-                    className="sp-stagger-fade-row"
-                    style={{ "--row-index": Math.min(idx, 10) } as React.CSSProperties}
-                    batchId={shownBatchId}
-                    rowState={rowStates?.get(scene.scene_id)}
-                    task={
-                      rowStates?.get(scene.scene_id)?.task_id
-                        ? tasksById?.get(rowStates.get(scene.scene_id)!.task_id!)
-                        : undefined
-                    }
-                    isSelected={selectedSceneId === scene.scene_id}
-                    isChecked={isRowCheckedInScope(
-                      scene.scene_id,
-                      rowStates?.get(scene.scene_id),
-                      checkedSceneIds,
-                      allMatchState
-                    )}
-                    isCreating={creatingItemIds?.has(scene.scene_id)}
-                    isFailureExpanded={expandedFailureSceneIds.has(scene.scene_id)}
-                    family={activeSourceFamily}
-                    hideDownload={isSearchOnly}
-                    onToggleFailureExpand={handleToggleFailureExpand}
-                    onSelectScene={(id) => onSelectScene(id || null)}
-                    onFocusScene={handleFocusScene}
-                    onHoverChange={setHoveredSceneId}
-                    onToggleCheckScene={onToggleCheckScene}
-                    onRowAction={onRowAction}
-                    canOpticalAoiClip={canRowOpticalAoiClip ? canRowOpticalAoiClip(scene) : false}
-                    onOpticalAoiClip={onOpenRowOpticalAoiClip}
-                    onPreviewScene={
-                      !groupedSarStacks && scene.scene_id.startsWith("wayback::")
-                        ? onPreviewWaybackScene
-                        : onPreviewGeeScene
-                    }
-                    isPreviewPinned={
-                      !groupedSarStacks && scene.scene_id.startsWith("wayback::")
-                        ? Boolean(
-                            waybackPreviewActive &&
-                              scene.scene_id === `wayback::${waybackTimelineCtx?.activeVersionId ?? ""}`,
-                          )
-                        : pinnedPreviewIds.has(scene.scene_id)
-                    }
-                    onTogglePinPreview={
-                      scene.scene_id.startsWith("wayback::")
-                        ? undefined
-                        : togglePinPreviewScene
-                    }
-                    companionStatusText={
-                      isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
-                        ? [
-                            isSentinel1 && companionState.preciseOrbit
-                              ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0
-                                ? t("panels.companionDownload.orbitMatched", { count: 1 })
-                                : t("panels.companionDownload.orbitPending", { count: 1 })
-                              : null,
-                            companionState.dem ? "30m DEM" : null,
-                            companionState.gacos ? L.gacos.syncSubmitLabel : null,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")
-                        : undefined
-                    }
-                  />
-                )}
+                renderRow={(scene, rowIdx, meta) => {
+                  const isStackScene = Boolean(meta?.isStackScene);
+                  return (
+                    <CatalogResultRow
+                      key={scene.scene_id}
+                      scene={scene}
+                      className="sp-stagger-fade-row"
+                      style={{ "--row-index": Math.min(rowIdx, 10) } as React.CSSProperties}
+                      batchId={shownBatchId}
+                      rowState={rowStates?.get(scene.scene_id)}
+                      task={
+                        rowStates?.get(scene.scene_id)?.task_id
+                          ? tasksById?.get(rowStates.get(scene.scene_id)!.task_id!)
+                          : undefined
+                      }
+                      isSelected={selectedSceneId === scene.scene_id}
+                      isChecked={isRowCheckedInScope(
+                        scene.scene_id,
+                        rowStates?.get(scene.scene_id),
+                        checkedSceneIds,
+                        allMatchState
+                      )}
+                      isCreating={creatingItemIds?.has(scene.scene_id)}
+                      isFailureExpanded={expandedFailureSceneIds.has(scene.scene_id)}
+                      family={activeSourceFamily}
+                      hideDownload={isSearchOnly}
+                      onToggleFailureExpand={handleToggleFailureExpand}
+                      onSelectScene={handleSelectSceneRow}
+                      onFocusScene={handleFocusScene}
+                      onHoverChange={handleHoverSceneChange}
+                      onToggleCheckScene={onToggleCheckScene}
+                      onRowAction={onRowAction}
+                      canOpticalAoiClip={canRowOpticalAoiClip ? canRowOpticalAoiClip(scene) : false}
+                      onOpticalAoiClip={onOpenRowOpticalAoiClip}
+                      onPreviewScene={
+                        !isStackScene && scene.scene_id.startsWith("wayback::")
+                          ? onPreviewWaybackScene
+                          : onPreviewGeeScene
+                      }
+                      isPreviewPinned={
+                        !isStackScene && scene.scene_id.startsWith("wayback::")
+                          ? Boolean(
+                              waybackPreviewActive &&
+                                scene.scene_id === `wayback::${waybackTimelineCtx?.activeVersionId ?? ""}`,
+                            )
+                          : pinnedPreviewIds.has(scene.scene_id)
+                      }
+                      onTogglePinPreview={
+                        scene.scene_id.startsWith("wayback::")
+                          ? undefined
+                          : togglePinPreviewScene
+                      }
+                      companionStatusText={
+                        isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
+                          ? [
+                              isSentinel1 && companionState.preciseOrbit
+                                ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0
+                                  ? t("panels.companionDownload.orbitMatched", { count: 1 })
+                                  : t("panels.companionDownload.orbitPending", { count: 1 })
+                                : null,
+                              companionState.dem ? "30m DEM" : null,
+                              companionState.gacos ? L.gacos.syncSubmitLabel : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")
+                          : undefined
+                      }
+                    />
+                  );
+                }}
               />
               {arrival !== "ready" && !loadMoreError && (
                 <div
@@ -2827,28 +2991,34 @@ export function ManualWorkbench({
       </section>
       )}
 
-      <DataSourceCatalogModal
-        isOpen={catalogOpen}
-        lockedToGee={catalogGeeOnly || scientificMode === "gee"}
-        onClose={() => {
-          setCatalogOpen(false);
-          setCatalogGeeOnly(false);
-        }}
-        availableSources={availableSources}
-        activeResourceId={activeResourceId}
-        onSelectSource={(resourceId) => {
-          void Promise.resolve(onSelectSource(resourceId)).catch(() => {});
-        }}
-        workingBbox={workingAoi}
-        onOpenAccountSettings={
-          onOpenSettings
-            ? () => {
+      {catalogOpen && (
+        <LazyChunkErrorBoundary compact>
+          <React.Suspense fallback={null}>
+            <DataSourceCatalogModal
+              isOpen={catalogOpen}
+              lockedToGee={catalogGeeOnly || scientificMode === "gee"}
+              onClose={() => {
                 setCatalogOpen(false);
-                onOpenSettings();
+                setCatalogGeeOnly(false);
+              }}
+              availableSources={availableSources}
+              activeResourceId={activeResourceId}
+              onSelectSource={(resourceId) => {
+                void Promise.resolve(onSelectSource(resourceId)).catch(() => {});
+              }}
+              workingBbox={workingAoi}
+              onOpenAccountSettings={
+                onOpenSettings
+                  ? () => {
+                      setCatalogOpen(false);
+                      onOpenSettings();
+                    }
+                  : undefined
               }
-            : undefined
-        }
-      />
+            />
+          </React.Suspense>
+        </LazyChunkErrorBoundary>
+      )}
 
       {/* 就地登录引导弹窗（Component 自身已是 fixed z-[2600] 模态层，避免外层 stacking context 压低层级） */}
       {inlineLoginError && onCloseInlineLogin && onSuccessInlineLogin && onOpenSettings && (

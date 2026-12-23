@@ -27,6 +27,7 @@ import {
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { SceneRow } from "@/lib/bridge";
+import type { VirtualListResult } from "@/lib/useVirtualList";
 import {
   isUnconfirmedStackLabel,
   isUnconfirmedTrackLabel,
@@ -475,6 +476,27 @@ export function SceneResultGroupHeader({
   );
 }
 
+export type VirtualSceneResultRow =
+  | {
+      kind: "stack-header";
+      key: string;
+      stack: SceneStackGroup;
+    }
+  | {
+      kind: "stack-scene";
+      key: string;
+      stackKey: string;
+      groupHiddenOnMap: boolean;
+      scene: SceneRow;
+      sIdx: number;
+    }
+  | {
+      kind: "scene";
+      key: string;
+      scene: SceneRow;
+      idx: number;
+    };
+
 export interface SceneGroupedResultsListProps {
   scenes: readonly SceneRow[];
   groups: readonly SceneStackGroup[] | null;
@@ -487,8 +509,13 @@ export interface SceneGroupedResultsListProps {
   onToggleGroupCheck?: (selectableSceneIds: string[], currentCheckState: GroupCheckState) => void;
   onToggleMapVisibility?: (groupKey: string) => void;
   onToggleMapSolo?: (groupKey: string) => void;
-  renderRow: (scene: SceneRow, index: number) => React.ReactNode;
+  renderRow: (scene: SceneRow, index: number, meta?: { isStackScene: boolean }) => React.ReactNode;
   groupItemsClassName?: string;
+  /** Optional windowing mode used by Map Workbench for large flat/grouped result sets. */
+  virtualization?: {
+    virtualList: VirtualListResult;
+    rows: readonly VirtualSceneResultRow[];
+  };
 }
 
 export function SceneGroupedResultsList({
@@ -505,9 +532,99 @@ export function SceneGroupedResultsList({
   onToggleMapSolo,
   renderRow,
   groupItemsClassName,
+  virtualization,
 }: SceneGroupedResultsListProps) {
+  if (virtualization) {
+    const { virtualList, rows } = virtualization;
+    return (
+      <div
+        style={{
+          height: virtualList.totalSize,
+          position: "relative",
+          width: "100%",
+        }}
+      >
+        {virtualList.virtualItems.map((vItem) => {
+          const item = rows[vItem.index];
+          if (!item) return null;
+          if (item.kind === "stack-header") {
+            const { stack } = item;
+            const selectableGroupIds = selectableIds(
+              stack.items,
+              (rowStates ?? new Map()) as Map<string, RowTaskState>
+            );
+            const groupCollapsed = collapsedKeys.has(stack.key);
+            const groupHiddenOnMap = isGroupHiddenOnMap(groupMapVisibility, stack.key);
+            const groupIsSolo = groupMapVisibility.soloGroupKey === stack.key;
+            const checkboxDisabled = selectableGroupIds.length === 0;
+            const checkState = getGroupCheckState(selectableGroupIds);
+            return (
+              <div
+                key={item.key}
+                ref={(el) => virtualList.measureElement(vItem.index, el)}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${vItem.start}px)`,
+                }}
+                data-map-hidden={groupHiddenOnMap ? "true" : "false"}
+                className={cn(
+                  "transition-opacity duration-fast",
+                  groupHiddenOnMap ? "opacity-65" : ""
+                )}
+              >
+                <SceneResultGroupHeader
+                  group={stack}
+                  groupingMode={groupingMode}
+                  isCollapsed={groupCollapsed}
+                  isHiddenOnMap={groupHiddenOnMap}
+                  isSoloOnMap={groupIsSolo}
+                  checkState={checkState}
+                  showCheckbox={Boolean(onToggleGroupCheck)}
+                  checkboxDisabled={checkboxDisabled}
+                  onToggleCollapse={() => onToggleCollapse(stack.key)}
+                  onToggleCheck={
+                    onToggleGroupCheck && !checkboxDisabled
+                      ? () => onToggleGroupCheck(selectableGroupIds, checkState)
+                      : undefined
+                  }
+                  onToggleMapVisibility={
+                    onToggleMapVisibility ? () => onToggleMapVisibility(stack.key) : undefined
+                  }
+                  onToggleMapSolo={
+                    onToggleMapSolo ? () => onToggleMapSolo(stack.key) : undefined
+                  }
+                />
+              </div>
+            );
+          }
+          const isStackScene = item.kind === "stack-scene";
+          const rowIdx = isStackScene ? item.sIdx : item.idx;
+          return (
+            <div
+              key={item.key}
+              ref={(el) => virtualList.measureElement(vItem.index, el)}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                transform: `translateY(${vItem.start}px)`,
+              }}
+              className={cn(isStackScene && item.groupHiddenOnMap && "opacity-65")}
+            >
+              {renderRow(item.scene, rowIdx, { isStackScene })}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
   if (!groups) {
-    return <>{scenes.map((scene, idx) => renderRow(scene, idx))}</>;
+    return <>{scenes.map((scene, idx) => renderRow(scene, idx, { isStackScene: false }))}</>;
   }
 
   return (

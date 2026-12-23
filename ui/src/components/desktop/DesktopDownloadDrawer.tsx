@@ -151,291 +151,27 @@ import { classifyTaskDomain, extractItemMetadataBadges } from "./taskTaxonomy.ts
 import { DownloadTaskRow } from "./DownloadTaskRow.tsx";
 import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
 import type { DownloadLayout } from "@/lib/generated/v3-contracts";
+import { useVirtualList } from "@/lib/useVirtualList";
+import { useSharedSecondNow } from "@/lib/sharedSecondTicker";
+import {
+  PREPARATION_MANUAL_DISMISS_AFTER_MS,
+  reconcilePendingPreparations,
+  shouldReconcilePendingPreparation,
+  upsertFailedPendingPreparation,
+  type DesktopPendingDownloadPreparation,
+  type DownloadTaskItem,
+  type TaskOutputRef,
+} from "@/lib/pendingDownloadPreparations";
 
-export interface DownloadTaskItem {
-  id: string;
-  name: string;
-  provider: string;
-  dataset: string;
-  status: "running" | "paused" | "completed" | "failed" | "queued";
-  doneBytes: number;
-  totalBytes: number | null;
-  speed: string;
-  outputDir?: string;
-  error?: string | null;
-}
-
-/** 「打开目录」交给上层的任务引用：上层按任务保存目录命令打开（不传本机路径）。 */
-export type TaskOutputRef = { task_id: string; revision: number };
-
-/** Threshold (ms) after which a still-spinning `preparing` card exposes a manual dismiss escape hatch. */
-export const PREPARATION_MANUAL_DISMISS_AFTER_MS = 15_000;
-
-export interface DesktopPendingDownloadPreparation {
-  id: string;
-  title: string;
-  count: number;
-  preparedCount?: number;
-  phase?: "preparing" | "committing";
-  outputRoot: string;
-  status: "preparing" | "failed";
-  createdAtMs?: number;
-  createdTaskId?: string | null;
-  sourceBatchId?: string | null;
-  baselineTaskIds?: readonly string[];
-  resourceId?: string | null;
-  error?: string | null;
-  onRetry?: () => void | Promise<void>;
-  actionAccountId?: AccountId | null;
-  actionLabel?: string | null;
-}
-
-function normalizePreparationOutputDir(raw: string | null | undefined): string {
-  const cleaned = String(raw ?? "")
-    .trim()
-    .replace(/\\+/g, "/")
-    .replace(/\/+$/, "");
-  return /^[a-zA-Z]:(\/|$)/.test(cleaned) ? cleaned.toLowerCase() : cleaned;
-}
-
-function extractDatasetFamilies(tokens: ReadonlyArray<string | null | undefined>): Set<string> {
-  const joined = tokens
-    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-    .join(" ")
-    .toLowerCase();
-  const families = new Set<string>();
-  if (!joined) return families;
-  if (/sentinel[-_\s]?2|\bs2[ab]?\b/.test(joined)) families.add("sentinel2");
-  if (/sentinel[-_\s]?1|\bs1[abcd]?\b|slc[-_\s]?burst/.test(joined)) families.add("sentinel1");
-  if (/worldcover/.test(joined)) families.add("worldcover");
-  if (/landsat/.test(joined)) families.add("landsat");
-  if (/\bhls\b/.test(joined)) families.add("hls");
-  if (/nisar/.test(joined)) families.add("nisar");
-  if (/alos|palsar/.test(joined)) families.add("alos");
-  if (/jrc|gsw|surface[-_\s]?water/.test(joined)) families.add("jrc");
-  if (/modis/.test(joined)) families.add("modis");
-  if (/sentinel[-_\s]?5p|\bs5p\b/.test(joined)) families.add("sentinel5p");
-  if (/era5/.test(joined)) families.add("era5");
-  if (/overture/.test(joined)) families.add("overture");
-  if (/noaa/.test(joined)) families.add("noaa");
-  if (/declass|corona/.test(joined)) families.add("usgs_declass");
-  if (/bhoonidhi|eos[-_\s]?04|resourcesat|irs[-_\s]?1a/.test(joined)) families.add("bhoonidhi");
-  if (/opera/.test(joined)) families.add("opera");
-  if (/\bgem\b|active[-_\s]?fault/.test(joined)) families.add("gem");
-  if (/\bgee\b|earth[-_\s]?engine/.test(joined)) families.add("gee");
-  if (/xyz|wayback/.test(joined)) families.add("xyz");
-  if (/\bdem\b|cop30|glo[-_\s]?30|srtm/.test(joined)) families.add("dem");
-  if (/orbit|poeorb|resorb/.test(joined)) families.add("orbit");
-  if (/gacos/.test(joined)) families.add("gacos");
-  if (/licsar|comet/.test(joined)) families.add("licsar");
-  if (/seasat/.test(joined)) families.add("seasat");
-  if (/terrasar/.test(joined)) families.add("terrasar");
-  return families;
-}
-
-function resolveTaskBatchId(task: ApplicationTask): string {
-  const direct = typeof task.batch_id === "string" ? task.batch_id.trim() : "";
-  if (direct) return direct;
-  const legacy = (task as { source_batch_id?: unknown }).source_batch_id;
-  return typeof legacy === "string" ? legacy.trim() : "";
-}
-
-function findReconcilableTaskId(
-  prep: DesktopPendingDownloadPreparation,
-  tasks: readonly ApplicationTask[],
-  claimedTaskIds?: ReadonlySet<string>,
-): string | null {
-  if (prep.status !== "preparing" || tasks.length === 0) return null;
-  const hasBaselineSnapshot = Array.isArray(prep.baselineTaskIds);
-  const baselineSet =
-    hasBaselineSnapshot && prep.baselineTaskIds && prep.baselineTaskIds.length > 0
-      ? new Set(prep.baselineTaskIds)
-      : null;
-
-  const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
-  if (explicitTaskId) {
-    const matched = tasks.find(
-      (task) =>
-        task.task_id === explicitTaskId &&
-        !baselineSet?.has(task.task_id) &&
-        !claimedTaskIds?.has(task.task_id),
-    );
-    return matched ? matched.task_id : null;
-  }
-
-  const createdAtMs =
-    typeof prep.createdAtMs === "number" && Number.isFinite(prep.createdAtMs)
-      ? prep.createdAtMs
-      : null;
-  if (createdAtMs === null) return null;
-
-  const prepDir = normalizePreparationOutputDir(prep.outputRoot);
-  const prepBatchId = typeof prep.sourceBatchId === "string" ? prep.sourceBatchId.trim() : "";
-  const prepFamilies = extractDatasetFamilies([prep.resourceId, prep.title]);
-  if (!prepDir || prepFamilies.size === 0) return null;
-
-  for (const task of tasks) {
-    if (baselineSet?.has(task.task_id) || claimedTaskIds?.has(task.task_id)) {
-      continue;
-    }
-    if (prepBatchId) {
-      const taskBatchId = resolveTaskBatchId(task);
-      if (taskBatchId !== prepBatchId) {
-        continue;
-      }
-    }
-    const rawTaskTs = task.created_at || "";
-    const taskTsMs = rawTaskTs ? Date.parse(rawTaskTs) : NaN;
-    if (!Number.isFinite(taskTsMs)) {
-      continue;
-    }
-    const hasSubsecondPrecision = /T\d{2}:\d{2}:\d{2}\.\d+/.test(rawTaskTs);
-    const minAllowedTaskTsMs =
-      !hasSubsecondPrecision && hasBaselineSnapshot
-        ? Math.floor(createdAtMs / 1_000) * 1_000
-        : createdAtMs;
-    if (taskTsMs < minAllowedTaskTsMs) {
-      continue;
-    }
-    const taskDir = normalizePreparationOutputDir(taskOutputDir(task));
-    if (!taskDir || prepDir !== taskDir) {
-      continue;
-    }
-    const taskFamilies = extractDatasetFamilies([
-      task.dataset,
-      task.name,
-      task.provider,
-      task.source_provider_id,
-      task.task_type,
-    ]);
-    for (const fam of prepFamilies) {
-      if (taskFamilies.has(fam)) {
-        return task.task_id;
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * Returns true when an active `preparing` placeholder card corresponds to a real
- * task already present in `tasks` (either in the active queue or archived history).
- * Failed preparation cards (`status === "failed"`) are never auto-dismissed.
- */
-export function shouldReconcilePendingPreparation(
-  prep: DesktopPendingDownloadPreparation,
-  tasks: readonly ApplicationTask[],
-): boolean {
-  return findReconcilableTaskId(prep, tasks) !== null;
-}
-
-/**
- * Reconciles active `preparing` placeholder cards against `tasks` with 1-to-1
- * task claiming so a single newly arrived task can never clear multiple
- * concurrent preparation cards targeting the same `(outputRoot, dataset)`.
- *
- * Idempotent across repeated calls with unchanged `tasks`: every newly claimed
- * task ID is merged into surviving `preparing` cards' `baselineTaskIds`, and
- * optional `externallyClaimedTaskIds` are excluded from claiming.
- */
-export function reconcilePendingPreparations(
-  preparations: readonly DesktopPendingDownloadPreparation[],
-  tasks: readonly ApplicationTask[],
-  externallyClaimedTaskIds?: ReadonlySet<string>,
-): DesktopPendingDownloadPreparation[] {
-  if (preparations.length === 0 || tasks.length === 0) {
-    return preparations as DesktopPendingDownloadPreparation[];
-  }
-  const preparingItems = preparations.filter((item) => item.status === "preparing");
-  if (preparingItems.length === 0) {
-    return preparations as DesktopPendingDownloadPreparation[];
-  }
-
-  const claimedTaskIds = new Set<string>(externallyClaimedTaskIds ?? []);
-  const newlyClaimedTaskIds: string[] = [];
-  const reconciledPrepIds = new Set<string>();
-
-  for (const prep of preparingItems) {
-    const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
-    if (!explicitTaskId) continue;
-    const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
-    if (matchedTaskId) {
-      claimedTaskIds.add(matchedTaskId);
-      newlyClaimedTaskIds.push(matchedTaskId);
-      reconciledPrepIds.add(prep.id);
-    }
-  }
-
-  const heuristicItems = preparingItems
-    .filter((prep) => {
-      const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
-      return !explicitTaskId && !reconciledPrepIds.has(prep.id);
-    })
-    .slice()
-    .sort(
-      (a, b) =>
-        (a.createdAtMs ?? Number.POSITIVE_INFINITY) - (b.createdAtMs ?? Number.POSITIVE_INFINITY),
-    );
-
-  for (const prep of heuristicItems) {
-    const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
-    if (matchedTaskId) {
-      claimedTaskIds.add(matchedTaskId);
-      newlyClaimedTaskIds.push(matchedTaskId);
-      reconciledPrepIds.add(prep.id);
-    }
-  }
-
-  if (reconciledPrepIds.size === 0) {
-    return preparations as DesktopPendingDownloadPreparation[];
-  }
-
-  return preparations
-    .filter((item) => !reconciledPrepIds.has(item.id))
-    .map((item) => {
-      if (item.status !== "preparing" || newlyClaimedTaskIds.length === 0) {
-        return item;
-      }
-      const existingBaseline = Array.isArray(item.baselineTaskIds) ? item.baselineTaskIds : [];
-      const additions = newlyClaimedTaskIds.filter((id) => !existingBaseline.includes(id));
-      if (additions.length === 0) {
-        return item;
-      }
-      return {
-        ...item,
-        baselineTaskIds: [...existingBaseline, ...additions],
-      };
-    });
-}
-
-/**
- * Marks a pending download preparation as `"failed"` and upserts it back into
- * `prev` if it was no longer present, ensuring error details and `Retry` are
- * never silently lost.
- */
-export function upsertFailedPendingPreparation(
-  prev: readonly DesktopPendingDownloadPreparation[],
-  fallback: DesktopPendingDownloadPreparation,
-  patch: {
-    error: string;
-    actionAccountId?: AccountId | null;
-    actionLabel?: string | null;
-  },
-): DesktopPendingDownloadPreparation[] {
-  const applyPatch = (
-    base: DesktopPendingDownloadPreparation,
-  ): DesktopPendingDownloadPreparation => ({
-    ...base,
-    status: "failed",
-    error: patch.error,
-    ...(patch.actionAccountId ? { actionAccountId: patch.actionAccountId } : {}),
-    ...(patch.actionLabel ? { actionLabel: patch.actionLabel } : {}),
-  });
-  if (prev.some((item) => item.id === fallback.id)) {
-    return prev.map((item) => (item.id === fallback.id ? applyPatch(item) : item));
-  }
-  return [applyPatch(fallback), ...prev];
-}
+export {
+  PREPARATION_MANUAL_DISMISS_AFTER_MS,
+  reconcilePendingPreparations,
+  shouldReconcilePendingPreparation,
+  upsertFailedPendingPreparation,
+  type DesktopPendingDownloadPreparation,
+  type DownloadTaskItem,
+  type TaskOutputRef,
+};
 
 export interface DesktopDownloadDrawerProps {
   open: boolean;
@@ -453,6 +189,8 @@ export interface DesktopDownloadDrawerProps {
   variant?: "drawer" | "page";
   /** 打开时直接进入该任务详情；nonce 变化即为一次新请求 */
   focusTaskRequest?: { taskId: string; nonce: number } | null;
+  /** 消费掉 focusTaskRequest 后通知宿主清理，避免下次常规打开抽屉被旧通知劫持 */
+  onConsumeFocusTask?: (nonce: number) => void;
   onHistoricalMutationApplied?: () => void | Promise<void>;
   newTaskPolicy?: { concurrency: number; layout: DownloadLayout } | null;
   defaultOutputRoot?: string | null;
@@ -493,6 +231,8 @@ function isDeterministicTypedError(err: unknown): boolean {
   return true;
 }
 
+const EMPTY_COMPANIONS: ApplicationTask[] = [];
+
 export function DesktopDownloadDrawer({
   open,
   onClose = () => {},
@@ -502,6 +242,7 @@ export function DesktopDownloadDrawer({
   harnessData,
   variant = "drawer",
   focusTaskRequest = null,
+  onConsumeFocusTask,
   onHistoricalMutationApplied,
   newTaskPolicy = null,
   defaultOutputRoot = null,
@@ -518,16 +259,8 @@ export function DesktopDownloadDrawer({
   const [selectedTaskDetail, setSelectedTaskDetail] = useState<ApplicationTask | null>(null);
   const retryingPreparationIdsRef = useRef(new Set<string>());
   const [retryingPreparationIds, setRetryingPreparationIds] = useState<Set<string>>(new Set());
-  const [prepNowMs, setPrepNowMs] = useState<number>(() => Date.now());
   const hasPreparingCards = pendingPreparations.some((item) => item.status === "preparing");
-  useEffect(() => {
-    if (!(isPage || open) || !hasPreparingCards) return;
-    setPrepNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      setPrepNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [isPage, open, hasPreparingCards]);
+  const prepNowMs = useSharedSecondNow((isPage || open) && hasPreparingCards);
 
   // 对话框状态
   const [fallbackConfirmTask, setFallbackConfirmTask] = useState<ApplicationTask | null>(null);
@@ -600,7 +333,16 @@ export function DesktopDownloadDrawer({
     }
   }, [open, reloadTasks, resetFallbackState]);
 
+  const panelElementRef = useRef<HTMLDivElement | null>(null);
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  // Capture trigger focus synchronously before commit/autoFocus when mounted already open (e.g. first lazy open).
+  const initialFocusCapturedRef = useRef(false);
+  if (!initialFocusCapturedRef.current) {
+    initialFocusCapturedRef.current = true;
+    if (open && !isPage && typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      previousActiveElementRef.current = document.activeElement;
+    }
+  }
   const prevOpenRef = useRef(open);
 
   const returnFocus = useCallback(() => {
@@ -615,7 +357,10 @@ export function DesktopDownloadDrawer({
     if (isPage) return;
     if (open && !prevOpenRef.current) {
       if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
-        previousActiveElementRef.current = document.activeElement;
+        const active = document.activeElement;
+        if (!panelElementRef.current?.contains(active)) {
+          previousActiveElementRef.current = active;
+        }
       }
     } else if (!open && prevOpenRef.current) {
       returnFocus();
@@ -682,7 +427,8 @@ export function DesktopDownloadDrawer({
     if (!target) return;
     appliedFocusNonceRef.current = focusTaskRequest.nonce;
     setSelectedTaskDetail(target);
-  }, [open, focusTaskRequest, allTasks]);
+    onConsumeFocusTask?.(focusTaskRequest.nonce);
+  }, [open, focusTaskRequest, allTasks, onConsumeFocusTask]);
   const latestTasks = useRef(allTasks);
   latestTasks.current = allTasks;
   fallbackDialogTaskRef.current = fallbackConfirmTask;
@@ -1028,47 +774,57 @@ export function DesktopDownloadDrawer({
     [onTaskAction]
   );
 
+  // Keep stable refs for row action callbacks so 1s prepNowMs ticks never invalidate DownloadTaskRow React.memo.
+  const reloadTasksRef = useRef(reloadTasks);
+  reloadTasksRef.current = reloadTasks;
+  const onHistoricalMutationAppliedRef = useRef(onHistoricalMutationApplied);
+  onHistoricalMutationAppliedRef.current = onHistoricalMutationApplied;
+  const selectedTaskDetailRef = useRef(selectedTaskDetail);
+  selectedTaskDetailRef.current = selectedTaskDetail;
+  const tRef = useRef(t);
+  tRef.current = t;
+
   // 任务动作触发：统一经 taskActionRunner 执行（使用最新修订号，遇冲突自动刷新重试一次）
-  const handlePause = async (taskId: string) => {
-    const task = allTasks.find((t) => t.task_id === taskId);
+  const handlePause = useCallback(async (taskId: string) => {
+    const task = latestTasks.current.find((t) => t.task_id === taskId);
     await actionRunner.run(taskId, "pause", task?.revision);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, [actionRunner]);
 
-  const handleResume = async (taskId: string) => {
-    const task = allTasks.find((t) => t.task_id === taskId);
+  const handleResume = useCallback(async (taskId: string) => {
+    const task = latestTasks.current.find((t) => t.task_id === taskId);
     await actionRunner.run(taskId, "resume", task?.revision);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, [actionRunner]);
 
-  const handleRetry = async (taskId: string) => {
-    const task = allTasks.find((t) => t.task_id === taskId);
+  const handleRetry = useCallback(async (taskId: string) => {
+    const task = latestTasks.current.find((t) => t.task_id === taskId);
     await actionRunner.run(taskId, "retry", task?.revision);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, [actionRunner]);
 
-  const handleCancel = async (taskId: string) => {
-    const task = allTasks.find((t) => t.task_id === taskId);
+  const handleCancel = useCallback(async (taskId: string) => {
+    const task = latestTasks.current.find((t) => t.task_id === taskId);
     await actionRunner.run(taskId, "cancel", task?.revision);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, [actionRunner]);
 
-  const handleOrbitAction = async (task: ApplicationTask, item: Parameters<typeof orbitItemAction>[1], action: OrbitRowAction) => {
+  const handleOrbitAction = useCallback(async (task: ApplicationTask, item: Parameters<typeof orbitItemAction>[1], action: OrbitRowAction) => {
     await orbitItemAction(task, item, action);
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, []);
 
-  const handleItemAction = async (
+  const handleItemAction = useCallback(async (
     task: ApplicationTask,
     item: TaskSceneItem,
     action: UnifiedTaskItemAction
   ) => {
-    if (!item.item_id) throw new Error(t("downloads.drawer.missingItemIdError"));
+    if (!item.item_id) throw new Error(tRef.current("downloads.drawer.missingItemIdError"));
     const unified = getOptionalUnifiedBridge();
     if (unified?.taskItemAction) {
       await unified.taskItemAction(task.task_id, task.revision, item.item_id, action);
@@ -1095,11 +851,11 @@ export function DesktopDownloadDrawer({
         });
       }
     }
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
-  };
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, []);
 
-  const handleDeleteHistoryTask = async (taskId: string) => {
+  const handleDeleteHistoryTask = useCallback(async (taskId: string) => {
     const appBridge = getOptionalApplicationBridge();
     if (appBridge?.unified?.taskDeleteHistory) {
       await appBridge.unified.taskDeleteHistory(taskId);
@@ -1109,15 +865,80 @@ export function DesktopDownloadDrawer({
         deleted_at: new Date().toISOString(),
       });
     } else {
-      throw new Error(t("downloads.drawer.deleteHistoryItemUnsupportedError"));
+      throw new Error(tRef.current("downloads.drawer.deleteHistoryItemUnsupportedError"));
     }
-    if (selectedTaskDetail?.task_id === taskId) {
+    if (selectedTaskDetailRef.current?.task_id === taskId) {
       setSelectedTaskDetail(null);
     }
     setInternalTasks((prev) => prev.filter((t) => t.task_id !== taskId));
-    await reloadTasks();
-    await onHistoricalMutationApplied?.();
+    await reloadTasksRef.current();
+    await onHistoricalMutationAppliedRef.current?.();
+  }, []);
+
+  const rowDispatchRef = useRef({
+    toggleTaskPriority,
+    handlePause,
+    handleResume,
+    handleRetry,
+    openFallback,
+    handleCancel,
+    handleDeleteHistoryTask,
+  });
+  rowDispatchRef.current = {
+    toggleTaskPriority,
+    handlePause,
+    handleResume,
+    handleRetry,
+    openFallback,
+    handleCancel,
+    handleDeleteHistoryTask,
   };
+
+  type CachedRowHandlers = {
+    onTogglePriority: () => Promise<void>;
+    onPause: () => Promise<void>;
+    onResume: () => Promise<void>;
+    onRetry: () => Promise<void>;
+    onRetryFallback: () => void;
+    onViewDetails: () => void;
+    onCancel: () => Promise<void>;
+    onDeleteHistory: () => Promise<void>;
+  };
+  const rowHandlersCacheRef = useRef<Map<string, CachedRowHandlers>>(new Map());
+  const getRowHandlers = useCallback((taskId: string): CachedRowHandlers => {
+    let cached = rowHandlersCacheRef.current.get(taskId);
+    if (!cached) {
+      cached = {
+        onTogglePriority: () => rowDispatchRef.current.toggleTaskPriority(taskId),
+        onPause: () => rowDispatchRef.current.handlePause(taskId),
+        onResume: () => rowDispatchRef.current.handleResume(taskId),
+        onRetry: () => rowDispatchRef.current.handleRetry(taskId),
+        onRetryFallback: () => {
+          const target = latestTasks.current.find((t) => t.task_id === taskId);
+          if (target) rowDispatchRef.current.openFallback(target);
+        },
+        onViewDetails: () => {
+          const target = latestTasks.current.find((t) => t.task_id === taskId);
+          if (target) setSelectedTaskDetail(target);
+        },
+        onCancel: () => rowDispatchRef.current.handleCancel(taskId),
+        onDeleteHistory: () => rowDispatchRef.current.handleDeleteHistoryTask(taskId),
+      };
+      rowHandlersCacheRef.current.set(taskId, cached);
+    }
+    return cached;
+  }, []);
+
+  useEffect(() => {
+    const cache = rowHandlersCacheRef.current;
+    if (cache.size <= allTasks.length + 32) return;
+    const activeIds = new Set(allTasks.map((t) => t.task_id));
+    for (const id of cache.keys()) {
+      if (!activeIds.has(id)) {
+        cache.delete(id);
+      }
+    }
+  }, [allTasks]);
 
   const handleFirstStepRetryFallback = async () => {
     if (!fallbackConfirmTask || fallbackLoading || fallbackUncertain) return;
@@ -1259,6 +1080,7 @@ export function DesktopDownloadDrawer({
 
   const panelBody = (
     <div
+      ref={panelElementRef}
       tabIndex={-1}
       className={cn(
         "flex h-full flex-col relative outline-none",
@@ -1538,6 +1360,7 @@ export function DesktopDownloadDrawer({
                     ))}
                     {queueRows.map(({ task }) => {
                       const isHighPriority = prioritizedTaskIds.includes(task.task_id);
+                      const rowHandlers = getRowHandlers(task.task_id);
                       return (
                         <DownloadTaskRow
                           key={task.task_id}
@@ -1545,17 +1368,17 @@ export function DesktopDownloadDrawer({
                           mapWorkspaceId={mapWorkspaceId}
                           compact={!isPage}
                           canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
-                          companions={[]}
+                          companions={EMPTY_COMPANIONS}
                           independentOrbit={isOrbitTaskRecord(task)}
                           priority={isHighPriority ? "high" : "normal"}
-                          onTogglePriority={isPage ? () => toggleTaskPriority(task.task_id) : undefined}
-                          onPause={() => handlePause(task.task_id)}
-                          onResume={() => handleResume(task.task_id)}
-                          onRetry={() => handleRetry(task.task_id)}
-                          onRetryFallback={() => openFallback(task)}
-                          onViewDetails={() => setSelectedTaskDetail(task)}
+                          onTogglePriority={isPage ? rowHandlers.onTogglePriority : undefined}
+                          onPause={rowHandlers.onPause}
+                          onResume={rowHandlers.onResume}
+                          onRetry={rowHandlers.onRetry}
+                          onRetryFallback={rowHandlers.onRetryFallback}
+                          onViewDetails={rowHandlers.onViewDetails}
                           onOpenFolder={onOpenFolder}
-                          onCancel={() => handleCancel(task.task_id)}
+                          onCancel={rowHandlers.onCancel}
                           onItemAction={isPage ? handleItemAction : undefined}
                           onOrbitAction={handleOrbitAction}
                           onOrbitAnnouncement={setOrbitAnnouncement}
@@ -1622,6 +1445,7 @@ export function DesktopDownloadDrawer({
                 ) : (
                   <div className="space-y-1">
                     {historyRows.map(({ task }) => {
+                      const rowHandlers = getRowHandlers(task.task_id);
                       return (
                         <div key={task.task_id} id={`task-card-${task.task_id}`} data-task-status={task.status}>
                           <DownloadTaskRow
@@ -1629,18 +1453,18 @@ export function DesktopDownloadDrawer({
                             mapWorkspaceId={mapWorkspaceId}
                             compact={!isPage}
                             canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
-                            companions={[]}
+                            companions={EMPTY_COMPANIONS}
                             independentOrbit={isOrbitTaskRecord(task)}
                             priority="normal"
                             onTogglePriority={undefined}
-                            onPause={() => handlePause(task.task_id)}
-                            onResume={() => handleResume(task.task_id)}
-                            onRetry={() => handleRetry(task.task_id)}
-                            onRetryFallback={() => openFallback(task)}
-                            onViewDetails={() => setSelectedTaskDetail(task)}
+                            onPause={rowHandlers.onPause}
+                            onResume={rowHandlers.onResume}
+                            onRetry={rowHandlers.onRetry}
+                            onRetryFallback={rowHandlers.onRetryFallback}
+                            onViewDetails={rowHandlers.onViewDetails}
                             onOpenFolder={onOpenFolder}
-                            onCancel={() => handleCancel(task.task_id)}
-                            onDeleteHistory={isPage ? () => handleDeleteHistoryTask(task.task_id) : undefined}
+                            onCancel={rowHandlers.onCancel}
+                            onDeleteHistory={isPage ? rowHandlers.onDeleteHistory : undefined}
                             onItemAction={isPage ? handleItemAction : undefined}
                             onOrbitAction={handleOrbitAction}
                             onOrbitAnnouncement={setOrbitAnnouncement}
@@ -2838,6 +2662,68 @@ export function TaskDetailView({
     });
   }, [pageItems, itemQuery, itemStatusFilter, outputDir]);
 
+  const orbitDetailScrollRef = useRef<HTMLDivElement | null>(null);
+  const [orbitDetailScrollEl, setOrbitDetailScrollEl] = useState<HTMLDivElement | null>(null);
+  const setOrbitDetailScrollRef = useCallback((el: HTMLDivElement | null) => {
+    orbitDetailScrollRef.current = el;
+    setOrbitDetailScrollEl((prev) => (prev === el ? prev : el));
+  }, []);
+  const imageryDetailScrollRef = useRef<HTMLDivElement | null>(null);
+  const [imageryDetailScrollEl, setImageryDetailScrollEl] = useState<HTMLDivElement | null>(null);
+  const setImageryDetailScrollRef = useCallback((el: HTMLDivElement | null) => {
+    imageryDetailScrollRef.current = el;
+    setImageryDetailScrollEl((prev) => (prev === el ? prev : el));
+  }, []);
+  const imageryFallbackScrollRef = useRef<HTMLDivElement | null>(null);
+  const [imageryFallbackScrollEl, setImageryFallbackScrollEl] = useState<HTMLDivElement | null>(null);
+  const setImageryFallbackScrollRef = useCallback((el: HTMLDivElement | null) => {
+    imageryFallbackScrollRef.current = el;
+    setImageryFallbackScrollEl((prev) => (prev === el ? prev : el));
+  }, []);
+
+  const orbitDetailVirtualList = useVirtualList({
+    count: detailKind === "orbit" ? pageItems.length : 0,
+    getScrollElement: () => orbitDetailScrollRef.current,
+    scrollElement: orbitDetailScrollEl,
+    estimateSize: useCallback(() => 64, []),
+    getItemKey: useCallback((index: number) => pageItems[index]?.item.item_id ?? index, [pageItems]),
+    overscan: 6,
+    gap: 8,
+    fallbackViewportHeight: 288,
+  });
+
+  const imageryDetailVirtualList = useVirtualList({
+    count: detailKind === "imagery" ? filteredPageItems.length : 0,
+    getScrollElement: () => imageryDetailScrollRef.current,
+    scrollElement: imageryDetailScrollEl,
+    estimateSize: useCallback(() => 84, []),
+    getItemKey: useCallback(
+      (index: number) => filteredPageItems[index]?.item.item_id ?? index,
+      [filteredPageItems],
+    ),
+    overscan: 6,
+    gap: 8,
+    fallbackViewportHeight: 320,
+  });
+
+  const imageryFallbackSceneItemsCount =
+    detailKind === "imagery" && pageItems.length === 0 && !isCurrentPageError && task.scene_items
+      ? task.scene_items.length
+      : 0;
+  const imageryFallbackSceneItemsVirtualList = useVirtualList({
+    count: imageryFallbackSceneItemsCount,
+    getScrollElement: () => imageryFallbackScrollRef.current,
+    scrollElement: imageryFallbackScrollEl,
+    estimateSize: useCallback(() => 64, []),
+    getItemKey: useCallback(
+      (index: number) => task.scene_items?.[index]?.item_id ?? task.scene_items?.[index]?.scene_id ?? index,
+      [task.scene_items],
+    ),
+    overscan: 6,
+    gap: 8,
+    fallbackViewportHeight: 288,
+  });
+
   const loadAllTaskItems = async (
     errorFallback: string,
   ): Promise<
@@ -3746,54 +3632,66 @@ export function TaskDetailView({
           {pageLoading && pageItems.length === 0 ? (
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
           ) : pageItems.length > 0 ? (
-            <div className="space-y-2 max-h-72 overflow-y-auto">
-              {pageItems.map((entry) => {
-                const deliveredOrbitPath = resolveDeliveredFilePath(entry, outputDir);
-                const eofName =
-                  extractPathBasename(deliveredOrbitPath) ??
-                  entry.orbit_recheck?.expected_file_name ??
-                  entry.item.display_name;
-                const orbitType =
-                  entry.orbit_recheck?.orbit_type ??
-                  (deliveredOrbitPath?.includes("RESORB")
-                    ? "RESORB"
-                    : deliveredOrbitPath?.includes("POEORB")
-                      ? "POEORB"
-                      : null);
-                return (
-                  <div
-                    key={entry.item.item_id}
-                    className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1"
-                  >
-                    <div className="flex items-center justify-between gap-2 min-w-0">
-                      <span className="font-mono font-semibold text-sp-text truncate" title={eofName}>
-                        {eofName}
-                      </span>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {orbitType && (
-                          <span className="rounded-sp-sm bg-sp-surface-muted px-2 py-1 font-mono text-xs text-sp-text-secondary">
-                            {orbitType}
-                          </span>
-                        )}
-                        <span className="text-sp-text-muted">{localizedItemStatus(entry.status)}</span>
+            <div ref={setOrbitDetailScrollRef} className="max-h-72 overflow-y-auto">
+              <div style={{ height: orbitDetailVirtualList.totalSize, position: "relative", width: "100%" }}>
+                {orbitDetailVirtualList.virtualItems.map((vItem) => {
+                  const entry = pageItems[vItem.index];
+                  if (!entry) return null;
+                  const deliveredOrbitPath = resolveDeliveredFilePath(entry, outputDir);
+                  const eofName =
+                    extractPathBasename(deliveredOrbitPath) ??
+                    entry.orbit_recheck?.expected_file_name ??
+                    entry.item.display_name;
+                  const orbitType =
+                    entry.orbit_recheck?.orbit_type ??
+                    (deliveredOrbitPath?.includes("RESORB")
+                      ? "RESORB"
+                      : deliveredOrbitPath?.includes("POEORB")
+                        ? "POEORB"
+                        : null);
+                  return (
+                    <div
+                      key={entry.item.item_id}
+                      ref={(el) => orbitDetailVirtualList.measureElement(vItem.index, el)}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${vItem.start}px)`,
+                      }}
+                      className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <span className="font-mono font-semibold text-sp-text truncate" title={eofName}>
+                          {eofName}
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {orbitType && (
+                            <span className="rounded-sp-sm bg-sp-surface-muted px-2 py-1 font-mono text-xs text-sp-text-secondary">
+                              {orbitType}
+                            </span>
+                          )}
+                          <span className="text-sp-text-muted">{localizedItemStatus(entry.status)}</span>
+                        </div>
                       </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-sp-text-muted">
+                        <span className="truncate font-mono">
+                          {formatAcquisitionTimestamp(entry.item.acquisition_datetime) || entry.item.display_name}
+                        </span>
+                        <span className="font-mono tabular-nums shrink-0">
+                          {entry.total_bytes
+                            ? `${formatBytes(entry.bytes_completed)} / ${formatBytes(entry.total_bytes)}`
+                            : formatBytes(entry.bytes_completed)}
+                        </span>
+                      </div>
+                      {entry.failure?.reason_zh && (
+                        <div className="text-sp-danger-text">{entry.failure.reason_zh}</div>
+                      )}
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-sp-text-muted">
-                      <span className="truncate font-mono">
-                        {formatAcquisitionTimestamp(entry.item.acquisition_datetime) || entry.item.display_name}
-                      </span>
-                      <span className="font-mono tabular-nums shrink-0">
-                        {entry.total_bytes
-                          ? `${formatBytes(entry.bytes_completed)} / ${formatBytes(entry.total_bytes)}`
-                          : formatBytes(entry.bytes_completed)}
-                      </span>
-                    </div>
-                    {entry.failure?.reason_zh && (
-                      <div className="text-sp-danger-text">{entry.failure.reason_zh}</div>
-                    )}
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
           ) : !isCurrentPageError && ((task.scene_items && task.scene_items.length > 0) || (task.scene_ids && task.scene_ids.length > 0)) ? (
             <div className="space-y-2 max-h-72 overflow-y-auto">
@@ -4137,8 +4035,11 @@ export function TaskDetailView({
               <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
             ) : pageItems.length > 0 ? (
               filteredPageItems.length > 0 ? (
-                <div className="space-y-2 max-h-80 overflow-y-auto">
-                  {filteredPageItems.map((entry) => {
+                <div ref={setImageryDetailScrollRef} className="max-h-80 overflow-y-auto">
+                  <div style={{ height: imageryDetailVirtualList.totalSize, position: "relative", width: "100%" }}>
+                  {imageryDetailVirtualList.virtualItems.map((vItem) => {
+                    const entry = filteredPageItems[vItem.index];
+                    if (!entry) return null;
                     const canPreview = hasPreviewableQuicklook(entry.item);
                     const quicklookUrl = extractSnapshotItemQuicklookUrl(entry.item);
                     const deliveredFilePath = resolveDeliveredFilePath(entry, outputDir);
@@ -4153,6 +4054,14 @@ export function TaskDetailView({
                     return (
                       <div
                         key={entry.item.item_id}
+                        ref={(el) => imageryDetailVirtualList.measureElement(vItem.index, el)}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          transform: `translateY(${vItem.start}px)`,
+                        }}
                         className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2 min-w-0">
@@ -4267,27 +4176,42 @@ export function TaskDetailView({
                       </div>
                     );
                   })}
+                  </div>
                 </div>
               ) : (
                 <div className="text-xs text-sp-text-muted">{t("downloads.detail.noMatchingItems")}</div>
               )
             ) : !isCurrentPageError && task.scene_items && task.scene_items.length > 0 ? (
-              <div className="space-y-2 max-h-72 overflow-y-auto">
-                {task.scene_items.map((item) => (
-                  <div
-                    key={item.item_id ?? item.scene_id}
-                    className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1"
-                  >
-                    <div className="flex items-center justify-between gap-2 min-w-0">
-                      <span className="font-mono font-semibold text-sp-text truncate">{item.scene_id}</span>
-                      <span className="text-sp-text-muted shrink-0">{localizedItemStatus(item.status)}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 text-sp-text-muted font-mono tabular-nums">
-                      <span>{item.total_bytes ? `${formatBytes(item.done_bytes)} / ${formatBytes(item.total_bytes)}` : formatBytes(item.done_bytes)}</span>
-                    </div>
-                    {item.failure?.reason_zh && <div className="text-sp-danger-text">{item.failure.reason_zh}</div>}
-                  </div>
-                ))}
+              <div ref={setImageryFallbackScrollRef} className="max-h-72 overflow-y-auto">
+                <div style={{ height: imageryFallbackSceneItemsVirtualList.totalSize, position: "relative", width: "100%" }}>
+                  {imageryFallbackSceneItemsVirtualList.virtualItems.map((vItem) => {
+                    const item = task.scene_items![vItem.index];
+                    if (!item) return null;
+                    return (
+                      <div
+                        key={item.item_id ?? item.scene_id}
+                        ref={(el) => imageryFallbackSceneItemsVirtualList.measureElement(vItem.index, el)}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          transform: `translateY(${vItem.start}px)`,
+                        }}
+                        className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2 min-w-0">
+                          <span className="font-mono font-semibold text-sp-text truncate">{item.scene_id}</span>
+                          <span className="text-sp-text-muted shrink-0">{localizedItemStatus(item.status)}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-sp-text-muted font-mono tabular-nums">
+                          <span>{item.total_bytes ? `${formatBytes(item.done_bytes)} / ${formatBytes(item.total_bytes)}` : formatBytes(item.done_bytes)}</span>
+                        </div>
+                        {item.failure?.reason_zh && <div className="text-sp-danger-text">{item.failure.reason_zh}</div>}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             ) : !isCurrentPageError && task.scene_ids && task.scene_ids.length > 0 ? (
               <div className="max-h-48 overflow-y-auto space-y-1 rounded-sp-sm bg-sp-canvas p-2 font-mono text-xs text-sp-text-secondary">
