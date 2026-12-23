@@ -165,3 +165,96 @@ fn repository_bundled_skills_embed_text_files_only() {
         "expected at least 29 bundled skills, saw {skills}"
     );
 }
+
+#[test]
+fn extensionless_standard_text_files_are_embedded_case_insensitively() {
+    let root = temp_root("standard-names");
+    let skill_dir = root.join("docs-demo");
+    write(&skill_dir, "SKILL.md", b"---\nname: docs-demo\n---\n");
+    for (name, body) in [
+        ("LICENSE", "Apache License\nVersion 2.0\n"),
+        ("NOTICE", "Copyright notice body\n"),
+        ("Readme", "readme body\n"),
+        ("CHANGELOG", "changelog body\n"),
+        ("COPYING", "copying body\n"),
+        ("AUTHORS", "authors body\n"),
+    ] {
+        write(&skill_dir, name, body.as_bytes());
+    }
+    // Non-standard extensionless files stay excluded unless they carry a
+    // Python shebang.
+    write(
+        &skill_dir,
+        "scripts/mystery",
+        b"plain text without extension\n",
+    );
+    write(
+        &skill_dir,
+        "scripts/tool",
+        b"#!/usr/bin/env python3\nprint('ok')\n",
+    );
+
+    // UTF-8 validation still applies to extensionless license files.
+    let bad_utf8_dir = root.join("bad-utf8");
+    write(&bad_utf8_dir, "SKILL.md", b"---\nname: bad-utf8\n---\n");
+    write(&bad_utf8_dir, "LICENSE", b"bad \xff\xfe utf8\n");
+
+    let files = collect(&skill_dir);
+    assert_eq!(
+        files,
+        vec![
+            "AUTHORS".to_owned(),
+            "CHANGELOG".to_owned(),
+            "COPYING".to_owned(),
+            "LICENSE".to_owned(),
+            "NOTICE".to_owned(),
+            "Readme".to_owned(),
+            "SKILL.md".to_owned(),
+            "scripts/tool".to_owned(),
+        ],
+        "standard extensionless text files must be embedded case-insensitively"
+    );
+    assert!(!files.iter().any(|rel| rel == "scripts/mystery"));
+    assert!(!skill_embed::is_embeddable_text(
+        &skill_dir.join("scripts/mystery")
+    ));
+    assert!(skill_embed::is_embeddable_text(&skill_dir.join("NOTICE")));
+    assert!(skill_embed::is_embeddable_text(&skill_dir.join("Readme")));
+    assert!(!skill_embed::is_embeddable_text(
+        &bad_utf8_dir.join("LICENSE")
+    ));
+    let bad_files = collect(&bad_utf8_dir);
+    assert!(!bad_files.iter().any(|rel| rel == "LICENSE"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repository_ecmwf_open_data_embeds_extensionless_license_and_notice() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let skills_root = manifest_dir.join("../ui/public/skills");
+    let ecmwf_dir = skills_root.join("ecmwf-open-data");
+    let files = collect(&ecmwf_dir);
+    for expected in ["LICENSE", "NOTICE"] {
+        assert!(
+            files.iter().any(|rel| rel == expected),
+            "ecmwf-open-data embedded list missing {expected}: {files:?}"
+        );
+        assert!(
+            skill_embed::is_embeddable_text(&ecmwf_dir.join(expected)),
+            "ecmwf-open-data/{expected} must be embeddable text"
+        );
+    }
+
+    let out_dir = temp_root("ecmwf-codegen").join("out");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+    skill_embed::generate_embedded_builtin_skills(&skills_root, &out_dir);
+    let generated = fs::read_to_string(out_dir.join("embedded_builtin_skills.rs"))
+        .expect("read generated file");
+    for expected in ["LICENSE", "NOTICE"] {
+        let entry = format!("(\"ecmwf-open-data\", \"{expected}\"");
+        assert!(
+            generated.contains(&entry),
+            "generated embedded table missing ecmwf-open-data/{expected}"
+        );
+    }
+}

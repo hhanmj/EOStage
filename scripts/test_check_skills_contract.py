@@ -644,6 +644,76 @@ class CheckSkillsContractTests(unittest.TestCase):
         )
         self.assertEqual(self._script_errors(legitimate), [])
 
+    def test_ast_guard_blocks_subprocess_function_aliases_partials_and_module_aliases(self) -> None:
+        cases = {
+            # PR #146 thread PRRT_kwDOV-KneM7HzSA7 exact reviewer examples
+            "run assigned from subprocess.run": (
+                'import subprocess\nrun = subprocess.run\nrun("echo test", shell=True)\n',
+                "forbidden reference to 'subprocess.run' as a value",
+            ),
+            "partial(subprocess.run, shell=True)": (
+                "from functools import partial\nimport subprocess\n"
+                "partial(subprocess.run, shell=True)\n",
+                "forbidden functools.partial applied to banned callable 'subprocess.run'",
+            ),
+            "functools.partial(subprocess.Popen, shell=True)": (
+                "import functools, subprocess\n"
+                "functools.partial(subprocess.Popen, shell=True)(['id'])\n",
+                "forbidden functools.partial applied to banned callable 'subprocess.Popen'",
+            ),
+            "Popen alias then shell=True": (
+                "import subprocess\np = subprocess.Popen\np('id', shell=True)\n",
+                "forbidden reference to 'subprocess.Popen' as a value",
+            ),
+            "check_output alias then call": (
+                "import subprocess\nc = subprocess.check_output\nc(['id'], 0)\n",
+                "forbidden reference to 'subprocess.check_output' as a value",
+            ),
+            # Unchecked module aliasing must not slip past the attribute checks
+            "module alias subprocess shell": (
+                'import subprocess\nsp = subprocess\nsp.run("echo test", shell=True)\n',
+                "unsafe 'sp.run(..., shell=True)'",
+            ),
+            "module alias chain subprocess": (
+                'import subprocess\na = subprocess\nb = a\nb.Popen("id", shell=True)\n',
+                "unsafe 'b.Popen(..., shell=True)'",
+            ),
+            "annotated module alias subprocess": (
+                'import subprocess\nsp: object = subprocess\n'
+                'sp.run("echo test", shell=True)\n',
+                "unsafe 'sp.run(..., shell=True)'",
+            ),
+            "module alias positional shell": (
+                'import subprocess\nsp = subprocess\nsp.Popen("id", 0, None, None, None, None, None, True)\n',
+                "unsafe subprocess call 'sp.Popen(...)' passes positional arguments beyond args",
+            ),
+            "module alias os": (
+                'import os\no = os\no.system("id")\n',
+                "forbidden call 'o.system()'",
+            ),
+            "module alias importlib": (
+                "import importlib\nil = importlib\nil.import_module('os')\n",
+                "dynamically loads managed module 'os' ('os')",
+            ),
+            "module alias sys": (
+                "import sys\ns = sys\ns.modules['os']\n",
+                "forbidden sys.modules access (dynamic module registry)",
+            ),
+        }
+        for label, (source, needle) in cases.items():
+            with self.subTest(label=label):
+                joined = "\n".join(self._script_errors(source))
+                self.assertIn(needle, joined)
+
+        legitimate = (
+            "import subprocess\n"
+            "sp = subprocess\n"
+            "sp.run(['ls'], shell=False, capture_output=True)\n"
+            "sp.Popen(['ls'], stdout=subprocess.PIPE)\n"
+            "subprocess.run(['ls'], shell=False)\n"
+        )
+        self.assertEqual(self._script_errors(legitimate), [])
+
     def test_console_guard_requires_real_ast_reconfiguration(self) -> None:
         comment_only = (
             "# PYTHONUTF8=1 and sys.stdout.reconfigure(...) are only mentioned here\n"

@@ -631,6 +631,41 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                             f"{display_name}:{node.lineno}: forbidden import 'from sys import modules'"
                         )
 
+    # Track module alias assignments (for example `sp = subprocess` or
+    # `o = os`) so calls routed through an alias still hit the same attribute
+    # and shell checks instead of slipping past the static gate.
+    module_alias_sets: tuple[set[str], ...] = (
+        os_aliases,
+        subprocess_aliases,
+        pty_aliases,
+        importlib_aliases,
+        builtins_aliases,
+        operator_aliases,
+        functools_aliases,
+        sys_aliases,
+    )
+    alias_changed = True
+    while alias_changed:
+        alias_changed = False
+        for alias_node in ast.walk(tree):
+            alias_value: ast.AST | None = None
+            alias_targets: list[ast.AST] = []
+            if isinstance(alias_node, ast.Assign):
+                alias_value = alias_node.value
+                alias_targets = list(alias_node.targets)
+            elif isinstance(alias_node, ast.AnnAssign) and alias_node.value is not None:
+                alias_value = alias_node.value
+                alias_targets = [alias_node.target]
+            if not isinstance(alias_value, ast.Name):
+                continue
+            for aliases in module_alias_sets:
+                if alias_value.id not in aliases:
+                    continue
+                for target in alias_targets:
+                    if isinstance(target, ast.Name) and target.id not in aliases:
+                        aliases.add(target.id)
+                        alias_changed = True
+
     has_utf8_guard = _has_utf8_console_guard(tree)
 
     def _banned_value_target(node: ast.AST) -> str | None:

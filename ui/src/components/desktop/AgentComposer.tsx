@@ -347,7 +347,17 @@ export function AgentComposer({
   );
 
   const pendingSkillSwapsRef = useRef<Map<string, string>>(new Map());
-  const pendingSubmitRef = useRef(false);
+  // A submit deferred until the lazy SKILL.md finishes hydrating is bound to the
+  // session it was requested in; switching conversations cancels it so a
+  // destination draft is never auto-submitted by a stale pending submit.
+  const pendingSubmitRef = useRef<{ sessionId: string | null } | null>(null);
+  const lastSessionIdRef = useRef<string | null>(sessionId);
+
+  useEffect(() => {
+    if (lastSessionIdRef.current === sessionId) return;
+    lastSessionIdRef.current = sessionId;
+    pendingSubmitRef.current = null;
+  }, [sessionId]);
 
   // Swap the placeholder prompt block for the lazily loaded SKILL.md once it
   // resolves. Only that exact block is replaced, so text typed in the meantime
@@ -370,9 +380,15 @@ export function AgentComposer({
   }, [value, skillHydrationVersion, onInputChange]);
 
   // Sending before hydration must never ship the localized placeholder: hold the
-  // submit until every selected built-in skill has its SKILL.md in the draft.
+  // submit until every selected built-in skill has its SKILL.md in the draft,
+  // and only for the session whose submit was requested.
   useEffect(() => {
-    if (!pendingSubmitRef.current) return;
+    const pending = pendingSubmitRef.current;
+    if (!pending) return;
+    if (pending.sessionId !== sessionId) {
+      pendingSubmitRef.current = null;
+      return;
+    }
     const stillPending = selectedSkills.some(
       (skill) => skill.isBuiltin && !getHydratedBuiltinSkillPrompt(skill.id)
     );
@@ -383,9 +399,9 @@ export function AgentComposer({
       return !hydrated || value.includes(hydrated);
     });
     if (!draftReady) return;
-    pendingSubmitRef.current = false;
+    pendingSubmitRef.current = null;
     onSubmit();
-  }, [value, selectedSkills, skillHydrationVersion, onSubmit]);
+  }, [value, selectedSkills, skillHydrationVersion, onSubmit, sessionId]);
 
   const inlineEntityTokens = useMemo(
     () => tokenizeChatEntities(cleanText).filter((seg) => seg.kind !== "text"),
@@ -701,14 +717,14 @@ export function AgentComposer({
       (skill) => skill.isBuiltin && !getHydratedBuiltinSkillPrompt(skill.id)
     );
     if (unhydrated.length > 0) {
-      pendingSubmitRef.current = true;
+      pendingSubmitRef.current = { sessionId };
       for (const skill of unhydrated) {
         void hydrateBuiltinSkillPrompt(skill.id);
       }
       return;
     }
     onSubmit();
-  }, [canSend, onSubmit, selectedSkills]);
+  }, [canSend, onSubmit, selectedSkills, sessionId]);
 
   const handleCompositionStart = useCallback(() => {
     onImeCompositionStart(imeGuardRef.current);

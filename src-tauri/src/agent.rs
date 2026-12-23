@@ -11009,6 +11009,31 @@ data: [DONE]
     }
 
     #[test]
+    fn ecmwf_open_data_embeds_extensionless_license_and_notice() {
+        // PR #146 thread PRRT_kwDOV-KneM7HzSBA: standalone embedded fallback must
+        // keep resolving the extensionless LICENSE and NOTICE files.
+        let embedded_files = embedded_builtin_skill_files("ecmwf-open-data");
+        for expected in ["SKILL.md", "LICENSE", "NOTICE"] {
+            assert!(
+                embedded_files.iter().any(|f| f == expected),
+                "embedded ecmwf-open-data files missing {expected}: {embedded_files:?}"
+            );
+        }
+        let license = read_embedded_builtin_skill_file("ecmwf-open-data", "LICENSE")
+            .expect("embedded ecmwf-open-data/LICENSE present");
+        assert!(
+            license.contains("Apache License"),
+            "unexpected embedded LICENSE body: {license}"
+        );
+        let notice = read_embedded_builtin_skill_file("ecmwf-open-data", "NOTICE")
+            .expect("embedded ecmwf-open-data/NOTICE present");
+        assert!(
+            notice.contains("European Centre for Medium-Range Weather Forecasts"),
+            "unexpected embedded NOTICE body: {notice}"
+        );
+    }
+
+    #[test]
     fn skill_read_empty_paths_falls_back_to_file_path_and_missing_paths_error() {
         // 1. `paths: []` with `file_path: "SKILL.md"` MUST fall back to reading SKILL.md
         //    instead of silently returning `{ ok: true, files: [] }`.

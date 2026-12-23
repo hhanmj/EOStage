@@ -16,11 +16,29 @@ const EMBEDDED_TEXT_EXTENSIONS: &[&str] = &[
     "xml", "csv", "toml", "ini", "cfg",
 ];
 
+/// Extensionless standard text filenames (matched case-insensitively) that are
+/// safe to embed through `include_str!`, for example `ecmwf-open-data/LICENSE`
+/// and `ecmwf-open-data/NOTICE`.
+const EMBEDDED_TEXT_BASENAMES: &[&str] = &[
+    "license",
+    "notice",
+    "readme",
+    "copying",
+    "authors",
+    "changelog",
+];
+
 /// Windows shell metadata files that must never be embedded.
 const IGNORED_FILE_NAMES: &[&str] = &["thumbs.db", "desktop.ini"];
 
 /// Cache directories that must never be embedded.
 const IGNORED_DIR_NAMES: &[&str] = &["__pycache__"];
+
+fn is_standard_text_basename(name: &str) -> bool {
+    EMBEDDED_TEXT_BASENAMES
+        .iter()
+        .any(|standard| name.eq_ignore_ascii_case(standard))
+}
 
 fn has_python_shebang(path: &Path) -> bool {
     let Ok(file) = fs::File::open(path) else {
@@ -51,7 +69,7 @@ pub fn is_embeddable_text(path: &Path) -> bool {
         .map(str::to_ascii_lowercase);
     let allowed = match extension.as_deref() {
         Some(ext) => EMBEDDED_TEXT_EXTENSIONS.contains(&ext),
-        None => has_python_shebang(path),
+        None => is_standard_text_basename(name) || has_python_shebang(path),
     };
     if !allowed {
         return false;
