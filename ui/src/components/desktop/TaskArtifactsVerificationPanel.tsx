@@ -88,7 +88,7 @@ export function TaskArtifactsVerificationPanel({
           const groupStatus = effectiveGroupStatus(group);
           const outputDir = taskOutputDir(task);
           const title = normalizeTaskDisplayName(task);
-          const providerLabel = normalizeTaskProviderLabel(task.provider);
+          const providerLabel = normalizeTaskProviderLabel(task.provider, task);
           const isOrbitTask = isOrbitTaskRecord(task);
           const isBurstTask = isSentinel1BurstTask(task);
           const badgeLabel = isOrbitTask

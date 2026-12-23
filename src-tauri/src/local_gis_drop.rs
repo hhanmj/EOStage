@@ -926,6 +926,7 @@ fn inspect_geojson_file_handle(
     // Only normalize polygonal features for optional one-click "Set as AOI";
     // Point/LineString layers remain directly previewable on the map.
     let mut aoi_geometry = Value::Null;
+    let mut aoi_geometry_deferred = false;
     if render_preview && wgs84_bbox.is_some() {
         let polygonal_features: Vec<Value> = fc
             .get("features")
@@ -935,21 +936,24 @@ fn inspect_geojson_file_handle(
             .filter(|f| f.get("geometry").is_some_and(is_polygonal_geometry))
             .cloned()
             .collect();
-        if !polygonal_features.is_empty() && within_eager_aoi_normalize_budget(&polygonal_features)
-        {
-            let poly_fc = json!({
-                "type": "FeatureCollection",
-                "features": polygonal_features,
-            });
-            if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
-                geojson: poly_fc,
-                feature_ids: Vec::new(),
-                name_field: display_field.clone(),
-                download_mode: Some("merge".to_owned()),
-            }) {
-                if let Some(geom) = norm.get("geometry") {
-                    aoi_geometry = geom.clone();
+        if !polygonal_features.is_empty() {
+            if within_eager_aoi_normalize_budget(&polygonal_features) {
+                let poly_fc = json!({
+                    "type": "FeatureCollection",
+                    "features": polygonal_features,
+                });
+                if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
+                    geojson: poly_fc,
+                    feature_ids: Vec::new(),
+                    name_field: display_field.clone(),
+                    download_mode: Some("merge".to_owned()),
+                }) {
+                    if let Some(geom) = norm.get("geometry") {
+                        aoi_geometry = geom.clone();
+                    }
                 }
+            } else {
+                aoi_geometry_deferred = true;
             }
         }
     }
@@ -974,6 +978,7 @@ fn inspect_geojson_file_handle(
         "preview_data_url": Value::Null,
         "vector_geojson": if render_preview { fc } else { Value::Null },
         "aoi_geometry": aoi_geometry,
+        "aoi_geometry_deferred": aoi_geometry_deferred,
         "metadata": {
             "driver": ext.to_ascii_uppercase(),
             "width": Value::Null,
@@ -1417,6 +1422,7 @@ fn inspect_vector_file(
                 .or_else(|| resolve_vector_bbox_and_crs(&preview, &geojson).0);
             let resolved_crs = wgs84_bbox.map(|_| "EPSG:4326".to_owned());
             let mut aoi_geometry = Value::Null;
+            let mut aoi_geometry_deferred = false;
             if render_preview && geojson.is_object() && wgs84_bbox.is_some() {
                 let polygonal_features: Vec<Value> = geojson
                     .get("features")
@@ -1427,22 +1433,24 @@ fn inspect_vector_file(
                     .take(500)
                     .cloned()
                     .collect();
-                if !polygonal_features.is_empty()
-                    && within_eager_aoi_normalize_budget(&polygonal_features)
-                {
-                    let poly_fc = json!({
-                        "type": "FeatureCollection",
-                        "features": polygonal_features,
-                    });
-                    if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
-                        geojson: poly_fc,
-                        feature_ids: Vec::new(),
-                        name_field: display_field.as_str().map(ToOwned::to_owned),
-                        download_mode: Some("merge".to_owned()),
-                    }) {
-                        if let Some(geom) = norm.get("geometry") {
-                            aoi_geometry = geom.clone();
+                if !polygonal_features.is_empty() {
+                    if within_eager_aoi_normalize_budget(&polygonal_features) {
+                        let poly_fc = json!({
+                            "type": "FeatureCollection",
+                            "features": polygonal_features,
+                        });
+                        if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
+                            geojson: poly_fc,
+                            feature_ids: Vec::new(),
+                            name_field: display_field.as_str().map(ToOwned::to_owned),
+                            download_mode: Some("merge".to_owned()),
+                        }) {
+                            if let Some(geom) = norm.get("geometry") {
+                                aoi_geometry = geom.clone();
+                            }
                         }
+                    } else {
+                        aoi_geometry_deferred = true;
                     }
                 }
             }
@@ -1469,6 +1477,7 @@ fn inspect_vector_file(
                 "preview_data_url": Value::Null,
                 "vector_geojson": if render_preview { geojson } else { Value::Null },
                 "aoi_geometry": aoi_geometry,
+                "aoi_geometry_deferred": aoi_geometry_deferred,
                 "metadata": {
                     "driver": ext.to_ascii_uppercase(),
                     "width": Value::Null,
@@ -2314,6 +2323,7 @@ mod tests {
         assert!(res["vector_geojson"]["features"].as_array().unwrap().len() == 438);
         // Must skip the slow eager aoi_normalize merge on large multi-polygon layers
         assert!(res["aoi_geometry"].is_null());
+        assert_eq!(res["aoi_geometry_deferred"], true);
         // Polygon 0 retains all 20 interior holes
         assert_eq!(
             res["vector_geojson"]["features"][0]["geometry"]["coordinates"]

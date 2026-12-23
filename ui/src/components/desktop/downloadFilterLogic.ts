@@ -2962,6 +2962,103 @@ function summarizeAtmosphere(
  * and multi-scene tasks. Extracts ONLY real attributes present in task/item metadata
  * or official canonical scene filenames — never fabricates defaults.
  */
+function summarizeSwotFallback(
+  task: NisarTaskClassificationInput,
+  items: readonly NisarHierarchyItemInput[],
+): string | null {
+  const modes: string[] = [];
+  const passes: string[] = [];
+
+  const processItem = (
+    meta: Record<string, unknown> | null,
+    texts: readonly string[],
+  ) => {
+    const props = isRecord(meta?.properties) ? meta.properties : null;
+    const explicit =
+      stringValue(meta?.product_type) ??
+      stringValue(meta?.product_family) ??
+      stringValue(meta?.swot_subproduct) ??
+      stringValue(meta?.subproduct) ??
+      stringValue(props?.product_type) ??
+      stringValue(props?.subproduct);
+    const explicitRes =
+      stringValue(meta?.resolution) ?? stringValue(props?.resolution);
+    const candidates = explicit ? [explicit, ...texts] : texts;
+    let badge: string | null = null;
+    for (const candidate of candidates) {
+      const up = candidate.toUpperCase();
+      if (
+        up.includes("RASTER_100M") ||
+        up === "RASTER 100M" ||
+        (up.includes("RASTER") && explicitRes === "100m")
+      ) {
+        badge = "Raster 100m";
+        break;
+      }
+      if (
+        up.includes("RASTER_250M") ||
+        up === "RASTER 250M" ||
+        (up.includes("RASTER") && explicitRes === "250m")
+      ) {
+        badge = "Raster 250m";
+        break;
+      }
+      if (up.includes("LAKESP")) {
+        badge = "LakeSP";
+        break;
+      }
+      if (up.includes("RIVERSP")) {
+        badge = "RiverSP";
+        break;
+      }
+      if (up.includes("RASTER")) {
+        badge = "Raster";
+      }
+    }
+    if (badge) modes.push(badge);
+
+    let pass =
+      positiveIntString(meta?.pass) ??
+      positiveIntString(meta?.relative_orbit) ??
+      positiveIntString(props?.pass) ??
+      positiveIntString(props?.relative_orbit);
+    if (!pass) {
+      for (const candidate of texts) {
+        const match =
+          /SWOT_L2_HR_(?:LakeSP|RiverSP)_[^_]+_\d{3}_(\d{3})(?:_|$)/i.exec(candidate) ??
+          /SWOT_L2_HR_Raster_\d+m_.*_\d{3}_(\d{3})_\d{3}[A-Z](?:_|$)/i.exec(candidate);
+        if (match?.[1]) {
+          const parsed = Number.parseInt(match[1], 10);
+          if (Number.isInteger(parsed) && parsed > 0) {
+            pass = String(parsed);
+            break;
+          }
+        }
+      }
+    }
+    if (pass) passes.push(pass);
+  };
+
+  for (const item of items) {
+    processItem(isRecord(item.metadata) ? item.metadata : null, itemTextCandidates(item));
+  }
+  for (const sceneId of task.scene_ids ?? []) {
+    if (sceneId && sceneId.trim()) {
+      processItem(null, [sceneId.trim()]);
+    }
+  }
+  if (modes.length === 0 && passes.length === 0 && task.name) {
+    processItem(null, [task.name]);
+  }
+
+  const parts: string[] = [];
+  const modeSummary = compactJoinValues(modes, 3, "/");
+  if (modeSummary) parts.push(modeSummary);
+  const passSummary = compactJoinValues(passes, 3, "/");
+  if (passSummary) parts.push(t("downloads.row.sciencePass", { value: passSummary }));
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function taskScienceParamSummary(
   task: NisarTaskClassificationInput | null | undefined,
   loadedContext?: unknown,
@@ -3030,6 +3127,10 @@ export function taskScienceParamSummary(
     typeKey === "JRC 地表水"
   ) {
     return summarizeOptical(task, items);
+  }
+
+  if (typeKey === "SWOT") {
+    return summarizeSwotFallback(task, items);
   }
 
   if (

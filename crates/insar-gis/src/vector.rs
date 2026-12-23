@@ -1264,20 +1264,20 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
     // Shapefile stores all parts flat. Nesting depth across every containing
     // ring distinguishes exteriors (even) from holes (odd), including islands
     // inside holes. A hole belongs only to its immediate enclosing exterior.
-    // Pre-filtering by bbox and ring area avoids O(R^2 * V) ray-casts on
-    // complex multi-part polygons (e.g. SWOT LakeSP).
+    // Pre-filter strictly by bounding-box point containment (never net signed
+    // area, because self-intersecting outer rings can cancel signed area below
+    // a genuine interior hole's area) to skip disjoint ray-casts safely.
     let mut depths = vec![0usize; ring_count];
     if ring_count > 1 {
         for index in 0..ring_count {
             let [px, py] = rings[index][0];
-            let area = ring_stats[index].1;
             let mut depth = 0usize;
             for other_index in 0..ring_count {
                 if other_index == index {
                     continue;
                 }
-                let ([min_x, min_y, max_x, max_y], other_area) = ring_stats[other_index];
-                if other_area < area || px < min_x || px > max_x || py < min_y || py > max_y {
+                let [min_x, min_y, max_x, max_y] = ring_stats[other_index].0;
+                if px < min_x || px > max_x || py < min_y || py > max_y {
                     continue;
                 }
                 if point_in_ring_f64(px, py, &rings[other_index]) {
@@ -1293,19 +1293,18 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
         .filter(|(_, depth)| *depth % 2 == 0)
         .map(|(index, _)| (index, vec![index]))
         .collect();
+    let mut orphan_exteriors: Vec<(usize, Vec<usize>)> = Vec::new();
     for (index, &depth) in depths.iter().enumerate() {
         if depth % 2 == 0 {
             continue;
         }
         let [px, py] = rings[index][0];
-        let area = ring_stats[index].1;
         let parent = polygon_ring_indices
             .iter()
             .enumerate()
             .filter(|(_, (outer, _))| {
-                let ([min_x, min_y, max_x, max_y], other_area) = ring_stats[*outer];
+                let [min_x, min_y, max_x, max_y] = ring_stats[*outer].0;
                 depths[*outer] < depth
-                    && other_area >= area
                     && px >= min_x
                     && px <= max_x
                     && py >= min_y
@@ -1321,10 +1320,18 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
                             .total_cmp(&ring_stats[*right_outer].1)
                     })
             })
-            .map(|(position, _)| position)
-            .expect("odd-depth ring has an enclosing exterior");
-        polygon_ring_indices[parent].1.push(index);
+            .map(|(position, _)| position);
+        if let Some(parent_pos) = parent {
+            polygon_ring_indices[parent_pos].1.push(index);
+        } else {
+            // Dirty topologies (e.g. equal-area mutually enclosing rings or
+            // partially overlapping multi-ring parts) can leave an odd-depth
+            // ring with no even-depth enclosing exterior. Promote it to a
+            // standalone exterior instead of panicking.
+            orphan_exteriors.push((index, vec![index]));
+        }
     }
+    polygon_ring_indices.extend(orphan_exteriors);
     let mut ring_values: Vec<Option<Value>> = rings
         .into_iter()
         .map(|ring| {
@@ -1335,13 +1342,20 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
         .collect();
     let polygons: Vec<Vec<Value>> = polygon_ring_indices
         .into_iter()
-        .map(|(_, indices)| {
-            indices
+        .filter_map(|(_, indices)| {
+            let rings: Vec<Value> = indices
                 .into_iter()
-                .map(|idx| ring_values[idx].take().expect("ring used once"))
-                .collect()
+                .filter_map(|idx| ring_values[idx].take())
+                .collect();
+            (!rings.is_empty()).then_some(rings)
         })
         .collect();
+    if polygons.is_empty() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "Shapefile Polygon 未包含有效环",
+        ));
+    }
     if polygons.len() == 1 {
         Ok(json!({ "type": "Polygon", "coordinates": polygons.into_iter().next().unwrap() }))
     } else {
@@ -2346,5 +2360,105 @@ fn parse_polyline_record(content: &[u8]) -> Result<Option<Value>, NativeGisError
             "type": "MultiLineString",
             "coordinates": lines,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_polygon_record;
+
+    fn build_polygon_record(rings: &[Vec<[f64; 2]>]) -> Vec<u8> {
+        let num_parts = rings.len() as i32;
+        let num_points: usize = rings.iter().map(Vec::len).sum();
+        let mut buf = Vec::with_capacity(44 + rings.len() * 4 + num_points * 16);
+        buf.extend_from_slice(&5i32.to_le_bytes()); // Polygon shape type
+                                                    // bbox [xmin, ymin, xmax, ymax]
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for ring in rings {
+            for &[x, y] in ring {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+        for v in [min_x, min_y, max_x, max_y] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&num_parts.to_le_bytes());
+        buf.extend_from_slice(&(num_points as i32).to_le_bytes());
+        let mut offset = 0i32;
+        for ring in rings {
+            buf.extend_from_slice(&offset.to_le_bytes());
+            offset += ring.len() as i32;
+        }
+        for ring in rings {
+            for &[x, y] in ring {
+                buf.extend_from_slice(&x.to_le_bytes());
+                buf.extend_from_slice(&y.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_polygon_record_handles_equal_area_mutually_enclosing_rings_without_panic() {
+        // Two equal-area squares whose first vertices fall inside each other.
+        let r0 = vec![[1.0, 1.0], [5.0, 1.0], [5.0, 5.0], [1.0, 5.0], [1.0, 1.0]];
+        let r1 = vec![[4.0, 4.0], [0.0, 4.0], [0.0, 0.0], [4.0, 0.0], [4.0, 4.0]];
+        let geom = parse_polygon_record(&build_polygon_record(&[r0, r1])).expect("must not panic");
+        assert_eq!(geom["type"], "MultiPolygon");
+        assert_eq!(geom["coordinates"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn parse_polygon_record_handles_partial_overlap_three_ring_nesting_without_panic() {
+        // R1: [0,0]..[6,5] (area 30, depth 0)
+        // R0: [1,1]..[6,6] (area 25, first vertex inside R1 -> depth 1, protrudes y > 5)
+        // R2: [5.2,5.2]..[5.8,5.8] (area 0.36, inside R0 \ R1 -> depth 1, no even-depth container)
+        let r1 = vec![[0.0, 0.0], [6.0, 0.0], [6.0, 5.0], [0.0, 5.0], [0.0, 0.0]];
+        let r0 = vec![[1.0, 1.0], [6.0, 1.0], [6.0, 6.0], [1.0, 6.0], [1.0, 1.0]];
+        let r2 = vec![[5.2, 5.2], [5.8, 5.2], [5.8, 5.8], [5.2, 5.8], [5.2, 5.2]];
+        let geom =
+            parse_polygon_record(&build_polygon_record(&[r0, r1, r2])).expect("must not panic");
+        assert_eq!(geom["type"], "MultiPolygon");
+        let polys = geom["coordinates"].as_array().unwrap();
+        // R1 contains R0[0] so R0 attaches as a hole of R1; R2 has depth 1 with
+        // no even-depth enclosing exterior and is safely promoted to standalone.
+        assert_eq!(polys.len(), 2);
+        assert_eq!(polys[0].as_array().unwrap().len(), 2);
+        assert_eq!(polys[1].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parse_polygon_record_preserves_hole_inside_self_intersecting_outer_ring() {
+        // Bowtie / figure-8 outer ring whose positive and negative lobe areas
+        // cancel to 0.0 net signed area, with a small hole strictly inside one lobe.
+        // Left lobe triangle: (0,0)-(10,10)-(10,0) has area 50;
+        // Right lobe triangle: (10,0)-(20,0)-(10,10)... make symmetric bowtie around (10,5):
+        let outer = vec![
+            [0.0, 0.0],
+            [0.0, 10.0],
+            [10.0, 5.0],
+            [20.0, 10.0],
+            [20.0, 0.0],
+            [10.0, 5.0],
+            [0.0, 0.0],
+        ];
+        // Hole strictly inside left lobe (area 4.0 > net outer area 0.0).
+        let hole = vec![[1.0, 4.0], [3.0, 4.0], [3.0, 6.0], [1.0, 6.0], [1.0, 4.0]];
+        let geom =
+            parse_polygon_record(&build_polygon_record(&[outer, hole])).expect("must not panic");
+        assert_eq!(geom["type"], "Polygon");
+        assert_eq!(
+            geom["coordinates"].as_array().unwrap().len(),
+            2,
+            "hole must remain attached to self-intersecting outer ring"
+        );
     }
 }

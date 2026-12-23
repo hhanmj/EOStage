@@ -273,6 +273,7 @@ export type DesktopLocalGisInspectResult =
       preview_data_url?: string | null;
       vector_geojson?: DesktopJsonObject | null;
       aoi_geometry?: DesktopJsonObject | null;
+      aoi_geometry_deferred?: boolean;
       metadata?: DesktopLocalGisMetadata;
     }
   | {

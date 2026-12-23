@@ -287,4 +287,69 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
     assert.equal(isContinentalPassSwotFootprint(lakespContinental[1]), true);
     assert.equal(isContinentalPassSwotFootprint(lakespContinental[2]), false);
   });
+
+  it("extracts SWOT summary without card_summary and handles object/antimeridian footprint_bbox", () => {
+    const noSummarySwotTask = {
+      task_id: "task-swot-legacy-no-summary",
+      name: "SWOT L2",
+      dataset: SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      source_provider_id: "asf.catalog",
+      provider: "asf.catalog",
+      task_type: "asf_full_scene",
+      status: "completed",
+      card_summary: null,
+      scene_ids: [
+        "SWOT_L2_HR_LakeSP_Obs_022_012_AF_20241001T190247_20241001T191646_PGD0_01.zip",
+        "SWOT_L2_HR_Raster_100m_UTM36M_N_x_x_x_022_045_077F_20241001T190247_20241001T190258_PGD0_01.nc",
+      ],
+    } as any;
+    assert.equal(
+      taskScienceParamSummary(noSummarySwotTask),
+      "LakeSP/Raster 100m · Pass 12/45",
+    );
+
+    // Object-shaped footprint_bbox for a compact cross-antimeridian SWOT tile (west > east)
+    const compactCross180BboxOnly = {
+      dataset: SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      scene_id: "SWOT_L2_HR_Raster_100m_UTM01M_N_x_x_x_010_005_010F_20240101T000000_20240101T000010_PGD0_01.nc",
+      file_name: "SWOT_L2_HR_Raster_100m_UTM01M_N_x_x_x_010_005_010F_20240101T000000_20240101T000010_PGD0_01.nc",
+      native_metadata: { subproduct: "Raster", geometry_source: "bounding_rectangle" },
+      footprint_bbox: { west: 179.4, south: -1.0, east: -179.3, north: 0.3, crs: "EPSG:4326" },
+      footprint_geojson: null,
+    } as any;
+    assert.equal(isContinentalPassSwotFootprint(compactCross180BboxOnly), false);
+
+    // Object-shaped footprint_bbox for a tall continental LakeSP granule with no footprint_geojson
+    const tallLakespBboxOnly = {
+      dataset: SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      scene_id: "SWOT_L2_HR_LakeSP_Obs_010_165_AF_20240101T000000_20240101T001200_PGD0_01.zip",
+      file_name: "SWOT_L2_HR_LakeSP_Obs_010_165_AF_20240101T000000_20240101T001200_PGD0_01.zip",
+      native_metadata: { subproduct: "LakeSP", geometry_source: "bounding_rectangle", is_continental_pass: true },
+      footprint_bbox: { west: 31.7, south: -28.7, east: 39.9, north: 15.0, crs: "EPSG:4326" },
+      footprint_geojson: null,
+    } as any;
+    assert.equal(isContinentalPassSwotFootprint(tallLakespBboxOnly), true);
+
+    // Normalized [-179.4, 179.3] bbox backed by a compact cross-180° polygon
+    const normalizedCross180WithGeom = {
+      dataset: SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      scene_id: "SWOT_L2_HR_Raster_100m_UTM01M_N_x_x_x_010_005_010F_20240101T000000_20240101T000010_PGD0_01.nc",
+      file_name: "SWOT_L2_HR_Raster_100m_UTM01M_N_x_x_x_010_005_010F_20240101T000000_20240101T000010_PGD0_01.nc",
+      native_metadata: { subproduct: "Raster", geometry_source: "bounding_rectangle" },
+      footprint_bbox: { west: -179.3, south: -1.0, east: 179.4, north: 0.3, crs: "EPSG:4326" },
+      footprint_geojson: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [179.4, -1.0],
+            [-179.3, -1.0],
+            [-179.3, 0.3],
+            [179.4, 0.3],
+            [179.4, -1.0],
+          ],
+        ],
+      },
+    } as any;
+    assert.equal(isContinentalPassSwotFootprint(normalizedCross180WithGeom), false);
+  });
 });

@@ -21,30 +21,76 @@ export function isSwotSceneRow(scene: Pick<SceneRow, "dataset" | "scene_id" | "f
   );
 }
 
-function footprintSpanDegrees(scene: Pick<SceneRow, "footprint_bbox" | "footprint_geojson">): { latSpan: number; lonSpan: number } | null {
-  const bbox = scene.footprint_bbox;
+function minimalLonSpanDegrees(longitudes: readonly number[]): number | null {
+  const normalized: number[] = [];
+  for (const lon of longitudes) {
+    if (!Number.isFinite(lon)) continue;
+    const wrapped = ((lon % 360) + 360) % 360;
+    normalized.push(wrapped);
+  }
+  if (normalized.length === 0) return null;
+  if (normalized.length === 1) return 0;
+  normalized.sort((a, b) => a - b);
+  let maxGap = 0;
+  for (let i = 1; i < normalized.length; i += 1) {
+    const gap = normalized[i]! - normalized[i - 1]!;
+    if (gap > maxGap) maxGap = gap;
+  }
+  const wrapGap = normalized[0]! + 360 - normalized[normalized.length - 1]!;
+  if (wrapGap > maxGap) maxGap = wrapGap;
+  return Math.max(0, 360 - maxGap);
+}
+
+function bboxSpanDegrees(bbox: unknown): { latSpan: number; lonSpan: number } | null {
+  let west: number;
+  let south: number;
+  let east: number;
+  let north: number;
   if (
     Array.isArray(bbox) &&
     bbox.length === 4 &&
     bbox.every((v) => typeof v === "number" && Number.isFinite(v))
   ) {
-    return {
-      lonSpan: Math.abs(bbox[2]! - bbox[0]!),
-      latSpan: Math.abs(bbox[3]! - bbox[1]!),
-    };
+    [west, south, east, north] = bbox as [number, number, number, number];
+  } else if (bbox && typeof bbox === "object") {
+    const rec = bbox as Record<string, unknown>;
+    if (
+      typeof rec.west !== "number" ||
+      typeof rec.south !== "number" ||
+      typeof rec.east !== "number" ||
+      typeof rec.north !== "number" ||
+      !Number.isFinite(rec.west) ||
+      !Number.isFinite(rec.south) ||
+      !Number.isFinite(rec.east) ||
+      !Number.isFinite(rec.north)
+    ) {
+      return null;
+    }
+    west = rec.west;
+    south = rec.south;
+    east = rec.east;
+    north = rec.north;
+  } else {
+    return null;
   }
-  const geom = scene.footprint_geojson as { type?: string; coordinates?: unknown } | null | undefined;
+  const lonSpan = west > east ? east + 360 - west : east - west;
+  return {
+    lonSpan: Math.min(360, Math.max(0, lonSpan)),
+    latSpan: Math.abs(north - south),
+  };
+}
+
+function geojsonSpanDegrees(geojson: unknown): { latSpan: number; lonSpan: number } | null {
+  const geom = geojson as { type?: string; coordinates?: unknown } | null | undefined;
   if (!geom || !Array.isArray(geom.coordinates)) return null;
-  let minLon = Infinity;
-  let maxLon = -Infinity;
+  const longitudes: number[] = [];
   let minLat = Infinity;
   let maxLat = -Infinity;
   const walk = (node: unknown) => {
     if (!Array.isArray(node) || node.length === 0) return;
     if (typeof node[0] === "number" && typeof node[1] === "number") {
       if (Number.isFinite(node[0]) && Number.isFinite(node[1])) {
-        minLon = Math.min(minLon, node[0]);
-        maxLon = Math.max(maxLon, node[0]);
+        longitudes.push(node[0]);
         minLat = Math.min(minLat, node[1]);
         maxLat = Math.max(maxLat, node[1]);
       }
@@ -53,8 +99,26 @@ function footprintSpanDegrees(scene: Pick<SceneRow, "footprint_bbox" | "footprin
     for (const child of node) walk(child);
   };
   walk(geom.coordinates);
-  if (!Number.isFinite(minLon) || !Number.isFinite(minLat)) return null;
-  return { lonSpan: maxLon - minLon, latSpan: maxLat - minLat };
+  const lonSpan = minimalLonSpanDegrees(longitudes);
+  if (lonSpan === null || !Number.isFinite(minLat)) return null;
+  return { lonSpan, latSpan: maxLat - minLat };
+}
+
+function footprintSpanDegrees(
+  scene: Pick<SceneRow, "footprint_bbox" | "footprint_geojson">,
+): { latSpan: number; lonSpan: number } | null {
+  const bboxSpan = bboxSpanDegrees(scene.footprint_bbox);
+  if (bboxSpan) {
+    // Some serializers normalize antimeridian-crossing bboxes into [-179.5, 179.5]
+    // (naive span ~359°). When polygon coordinates exist, prefer their minimal
+    // circular longitude arc span so compact cross-180° tiles stay accurate.
+    if (bboxSpan.lonSpan > 180) {
+      const geomSpan = geojsonSpanDegrees(scene.footprint_geojson);
+      if (geomSpan) return geomSpan;
+    }
+    return bboxSpan;
+  }
+  return geojsonSpanDegrees(scene.footprint_geojson);
 }
 
 /**

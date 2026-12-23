@@ -51,6 +51,7 @@ import {
   inspectLocalGisFile,
   partitionDroppedMapPaths,
   pushLocalGisResultToMapLayer,
+  requiresDeferredVectorAoiResolution,
   runMixedMapDrop,
 } from "@/lib/localGisDrop";
 import {
@@ -59,6 +60,7 @@ import {
   isCancelledWorkingAoiResult,
   isTauriDesktopHost,
   openExternalUrl,
+  previewAoiFile,
   setWorkingAoi,
   type AoiPreviewOk,
   type Bbox,
@@ -1997,6 +1999,47 @@ function WorkbenchMapComponent({
 
   const handleSetLayerAsAoi = useCallback(
     (layer: GeeMapLayerItem) => {
+      if (requiresDeferredVectorAoiResolution(layer)) {
+        if (!isTauriDesktopHost() || !layer.localPath) {
+          setVectorDropError(t("mapWorkbench.conditions.vectorImportFailed"));
+          return;
+        }
+        const version = ++vectorImportVersionRef.current;
+        const epoch = advanceWorkingAoiMutationEpoch();
+        const isCurrent = () =>
+          version === vectorImportVersionRef.current &&
+          epoch === captureWorkingAoiMutationEpoch();
+        setVectorImportBusy(true);
+        void previewAoiFile(layer.localPath)
+          .then((preview) => {
+            if (!isCurrent()) return;
+            if (!preview.ok) {
+              setVectorDropError(preview.error || t("mapWorkbench.conditions.vectorImportFailed"));
+              return;
+            }
+            if ((preview.features?.length ?? 0) > 1) {
+              setVectorDropError(null);
+              setPendingVectorPreview(preview);
+              return;
+            }
+            if ((preview.features?.length ?? 0) === 0 || !preview.geojson) {
+              setVectorDropError(t("mapWorkbench.conditions.vectorImportFailed"));
+              return;
+            }
+            setVectorDropError(null);
+            return importPreview(preview, layer.title, undefined, undefined, { version, epoch });
+          })
+          .catch((err) => {
+            if (!isCurrent()) return;
+            setVectorDropError(
+              vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")),
+            );
+          })
+          .finally(() => {
+            if (isCurrent()) setVectorImportBusy(false);
+          });
+        return;
+      }
       const [west, south, east, north] = layer.bbox;
       const bbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
       const rectGeometry: Record<string, unknown> = {
@@ -2042,7 +2085,7 @@ function WorkbenchMapComponent({
           });
       }
     },
-    [onVectorAoiImported, t],
+    [importPreview, onVectorAoiImported, t],
   );
 
   useNativeVectorDropTarget({

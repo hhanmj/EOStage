@@ -610,6 +610,7 @@ export interface GeeMapLayerItem {
   sourceKind?: "gee" | "local_raster" | "local_vector";
   localPath?: string | null;
   aoiGeometry?: Record<string, unknown> | null;
+  aoiGeometryDeferred?: boolean;
   bbox: [number, number, number, number];
   visible: boolean;
   opacity: number;
