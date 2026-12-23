@@ -1727,10 +1727,11 @@ export function WorkbenchGlobeMap({
     lastFitSigRef.current = "";
   }, [fitResetEpoch]);
 
-  // Focus camera when `fitBbox` or `focusBoundsRequest` updates.
+  // Focus camera when `fitBbox` or `focusBoundsRequest` updates (wait until visible so
+  // hidden mounted views like ManualWorkbench do not consume a focus token at width=0).
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReadyRef.current) return;
+    if (!map || !styleReadyRef.current || !isVisible) return;
     const focusToken = focusBoundsRequest ? (focusBoundsRequest.nonce ?? focusBoundsRequest.seq ?? 0) : -1;
     if (focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox)) {
       lastFocusSeqRef.current = focusToken;
@@ -1747,7 +1748,7 @@ export function WorkbenchGlobeMap({
         }
       }
     }
-  }, [fitBbox, fitResetEpoch, focusBoundsRequest, styleVersion, applyCameraFocus]);
+  }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, styleVersion, applyCameraFocus]);
 
   return (
     <SharedMapLibreView

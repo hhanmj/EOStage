@@ -1,0 +1,250 @@
+{
+  "schema_version": 1,
+  "registry_id": "eostage.provider-endpoints.v1",
+  "endpoints": [
+    {
+      "id": "asf_search_api",
+      "name": "ASF Search API",
+      "provider": "asf",
+      "tier": "core",
+      "url": "https://api.daac.asf.alaska.edu/services/search/param?dataset=SENTINEL-1&maxResults=1&output=count",
+      "method": "GET",
+      "expected_status": [
+        200
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/asf/client.rs::ASF_SEARCH_URL",
+      "notes": "Keyless Sentinel-1 count query against ASF metadata search endpoint; ASF requires a searchable filter such as dataset."
+    },
+    {
+      "id": "nasa_cmr",
+      "name": "NASA CMR Granules API",
+      "provider": "nasa_cmr",
+      "tier": "core",
+      "url": "https://cmr.earthdata.nasa.gov/search/granules.json?provider=ASF&page_size=1",
+      "method": "GET",
+      "expected_status": [
+        200
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/asf/client.rs::CMR_GRANULES_URL",
+      "notes": "Keyless single-granule probe for NASA Common Metadata Repository scoped to the ASF provider; CMR rejects unscoped granule queries."
+    },
+    {
+      "id": "asf_s1_orbits",
+      "name": "ASF Sentinel-1 Orbits",
+      "provider": "asf_orbits",
+      "tier": "core",
+      "url": "https://s1-orbits.asf.alaska.edu/scene/",
+      "method": "HEAD",
+      "expected_status": [
+        200,
+        403,
+        404
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/orbit_download.rs::ORBIT_SCENE_ENDPOINT",
+      "notes": "Scene orbit prefix requires a scene identifier; 200/403/404 confirms TLS and origin liveness."
+    },
+    {
+      "id": "cdse_odata_products",
+      "name": "CDSE OData Products",
+      "provider": "cdse",
+      "tier": "core",
+      "url": "https://catalogue.dataspace.copernicus.eu/odata/v1/Products?$top=1",
+      "method": "GET",
+      "expected_status": [
+        200
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/cdse/catalog_client.rs::CDSE_ODATA_CATALOGUE_BASE",
+      "notes": "Keyless single-product probe against the Copernicus Data Space Ecosystem OData Products collection; CDSE does not serve an OData $metadata document."
+    },
+    {
+      "id": "planetary_computer_stac",
+      "name": "Microsoft Planetary Computer STAC",
+      "provider": "planetary_computer",
+      "tier": "core",
+      "url": "https://planetarycomputer.microsoft.com/api/stac/v1/",
+      "method": "GET",
+      "expected_status": [
+        200
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/planetary_computer.rs::PLANETARY_COMPUTER_STAC_ORIGIN",
+      "notes": "Public STAC catalog landing page."
+    },
+    {
+      "id": "earth_search_stac",
+      "name": "Element84 Earth Search STAC",
+      "provider": "earth_search",
+      "tier": "core",
+      "url": "https://earth-search.aws.element84.com/v1/",
+      "method": "GET",
+      "expected_status": [
+        200
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/catalog/earth_search.rs::EARTH_SEARCH_STAC_ENDPOINT",
+      "notes": "Public STAC catalog landing page."
+    },
+    {
+      "id": "usgs_m2m_stable",
+      "name": "USGS M2M Stable Origin",
+      "provider": "usgs_m2m",
+      "tier": "core",
+      "url": "https://m2m.cr.usgs.gov/api/api/json/stable/",
+      "method": "GET",
+      "expected_status": [
+        200,
+        401,
+        403,
+        404,
+        405
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/usgs_m2m/endpoint.rs::USGS_M2M_STABLE_ORIGIN",
+      "notes": "Keyless origin reachability probe; the bare root answers 404 Invalid Endpoint and API calls expect authenticated POST, so 401/403/404/405 all indicate a live origin."
+    },
+    {
+      "id": "cdse_stac",
+      "name": "CDSE STAC Root",
+      "provider": "cdse_stac",
+      "tier": "optional",
+      "url": "https://stac.dataspace.copernicus.eu/v1/",
+      "method": "GET",
+      "expected_status": [
+        200
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/cdse/backend.rs::CDSE_STAC_SEARCH_ENDPOINT",
+      "notes": "Public STAC landing page for Copernicus Data Space Ecosystem."
+    },
+    {
+      "id": "dlr_eoc_stac",
+      "name": "DLR EOC STAC Root",
+      "provider": "dlr_eoc",
+      "tier": "optional",
+      "url": "https://geoservice.dlr.de/eoc/ogc/stac/v1/",
+      "method": "GET",
+      "expected_status": [
+        200
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/open_eo_catalog.rs::DLR_EOC_STAC_SEARCH_URL",
+      "notes": "Public STAC landing page for German Aerospace Center (DLR) EOC catalog."
+    },
+    {
+      "id": "isro_bhoonidhi_stac",
+      "name": "ISRO Bhoonidhi STAC Root",
+      "provider": "bhoonidhi",
+      "tier": "optional",
+      "url": "https://bhoonidhi-api.nrsc.gov.in/",
+      "method": "GET",
+      "expected_status": [
+        200,
+        301,
+        302,
+        401,
+        403,
+        404
+      ],
+      "timeout_seconds": 20,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/bhoonidhi/mod.rs::BHOONIDHI_API_BASE_URL",
+      "notes": "Keyless root reachability probe for ISRO NRSC Bhoonidhi API; the gateway answers 301 to the canonical host and redirects are never followed."
+    },
+    {
+      "id": "gdacs_geojson_api",
+      "name": "GDACS GeoJSON API",
+      "provider": "gdacs",
+      "tier": "optional",
+      "url": "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH",
+      "method": "GET",
+      "expected_status": [
+        200,
+        204
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/gdacs.rs::GDACS_EVENTS_SEARCH_URL",
+      "notes": "Keyless public disaster event GeoJSON feed; 204 indicates no matching active events."
+    },
+    {
+      "id": "gacos_root",
+      "name": "GACOS Root",
+      "provider": "gacos",
+      "tier": "optional",
+      "url": "http://www.gacos.net/",
+      "method": "GET",
+      "expected_status": [
+        200,
+        301,
+        302,
+        403
+      ],
+      "timeout_seconds": 20,
+      "auth": "none",
+      "transport_exception": "Mirrors the plaintext http:// GACOS_WEB_ROOT constant registered by the GACOS delivery source; plaintext probes are not followed to an unverified scheme.",
+      "source_ref": "crates/insar-provider/src/gacos_delivery.rs::GACOS_WEB_ROOT",
+      "notes": "Plaintext root reachability probe for Generic Atmospheric Correction Online Service; redirects are never followed, so 301/302 is a healthy origin response."
+    },
+    {
+      "id": "geoboundaries_api",
+      "name": "geoBoundaries API",
+      "provider": "geoboundaries",
+      "tier": "optional",
+      "url": "https://www.geoboundaries.org/api/current/",
+      "method": "GET",
+      "expected_status": [
+        200,
+        403,
+        404
+      ],
+      "timeout_seconds": 20,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/geoboundaries.rs::GEOBOUNDARIES_API_ROOT",
+      "notes": "Public geoBoundaries current release API root."
+    },
+    {
+      "id": "osm_nominatim",
+      "name": "OSM Nominatim",
+      "provider": "nominatim",
+      "tier": "optional",
+      "url": "https://nominatim.osm.org/status",
+      "method": "GET",
+      "expected_status": [
+        200
+      ],
+      "timeout_seconds": 12,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/boundary.rs::NOMINATIM_SEARCH_URL",
+      "notes": "Lightweight status endpoint on OSM Nominatim official short alias."
+    },
+    {
+      "id": "aliyun_datav_boundary",
+      "name": "Aliyun DataV Admin Boundary Root",
+      "provider": "datav",
+      "tier": "optional",
+      "url": "https://geo.datav.aliyun.com/areas_v3/bound/100000.json",
+      "method": "GET",
+      "expected_status": [
+        200,
+        403
+      ],
+      "timeout_seconds": 12,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/boundary.rs::DATAV_BOUNDARY_ROOT",
+      "notes": "Keyless probe against national boundary GeoJSON under DataV areas_v3 root."
+    }
+  ]
+}

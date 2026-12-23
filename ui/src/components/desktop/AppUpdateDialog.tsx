@@ -16,7 +16,7 @@ import {
   createUpdateAttemptId,
   formatReleaseDate,
   formatUpdateMirrorLabel,
-  formatUpdateProgressReadout,
+  formatUpdateProgressParts,
   formatUpdateSwitchNotice,
   formatVersionDisplay,
   isUpdateCancelledError,
@@ -278,7 +278,7 @@ export function AppUpdateDialog({
   const displayVersion = formatVersionDisplay(activeSnapshot.latest_version);
   const releaseDateText = formatReleaseDate(activeSnapshot.published_at, locale);
   const progressPercent = computeUpdateDownloadPercent(effectiveProgress);
-  const progressReadout = formatUpdateProgressReadout(effectiveProgress, t);
+  const progressParts = formatUpdateProgressParts(effectiveProgress, t);
   const mirrorLabel = formatUpdateMirrorLabel(effectiveProgress?.mirror, t);
   const mirrorSwitchNotice = formatUpdateSwitchNotice(effectiveProgress, t);
   const manualLinks = resolveManualDownloadLinks(activeSnapshot);
@@ -535,23 +535,19 @@ export function AppUpdateDialog({
             data-testid="update-dialog-progress"
             className="mt-4 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2.5 space-y-2"
           >
+            {/* The mirror badge and cancel affordance sit on the header row; the readout gets the
+                full row width so size, percentage and live rate never get truncated. */}
             <div className="flex items-center justify-between gap-2 text-xs">
-              <div className="flex min-w-0 items-center gap-2">
-                {mirrorLabel && (
-                  <span
-                    data-testid="update-dialog-mirror-badge"
-                    className="shrink-0 rounded-[4px] border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary"
-                  >
-                    {mirrorLabel}
-                  </span>
-                )}
+              {mirrorLabel ? (
                 <span
-                  data-testid="update-dialog-progress-text"
-                  className="min-w-0 truncate text-sp-text tabular-nums"
+                  data-testid="update-dialog-mirror-badge"
+                  className="min-w-0 shrink rounded-[4px] border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary break-words"
                 >
-                  {progressReadout}
+                  {mirrorLabel}
                 </span>
-              </div>
+              ) : (
+                <span aria-hidden="true" />
+              )}
               <button
                 type="button"
                 data-testid="update-dialog-cancel-btn"
@@ -560,6 +556,20 @@ export function AppUpdateDialog({
               >
                 {t("shell.appUpdate.cancelDownloadBtn")}
               </button>
+            </div>
+            <div
+              data-testid="update-dialog-progress-text"
+              className="text-xs leading-snug text-sp-text whitespace-normal break-words"
+            >
+              <span className="tabular-nums">{progressParts.primary}</span>
+              {progressParts.speed && (
+                <span
+                  data-testid="update-dialog-progress-speed"
+                  className="ml-1.5 whitespace-nowrap font-medium text-sp-text-secondary tabular-nums"
+                >
+                  {`· ${progressParts.speed}`}
+                </span>
+              )}
             </div>
             {mirrorSwitchNotice && (
               <div

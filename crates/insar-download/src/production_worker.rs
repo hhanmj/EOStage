@@ -9529,7 +9529,8 @@ mod tests {
     }
 
     #[test]
-    fn burst_resolver_authoritative_worker_completes_exact_tiff_and_xml_session_chain() {
+    fn local_reuse_burst_resolver_authoritative_worker_completes_exact_tiff_and_xml_session_chain()
+    {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -9659,6 +9660,46 @@ mod tests {
             }
         });
 
+        // Intact, unledgered extracted files must finish before admission.
+        let folder = output_root.join(BURST_NATIVE_PRODUCT_ID);
+        fs::create_dir_all(&folder).unwrap();
+        for (item, name, data) in [
+            (
+                &items[0],
+                BURST_TIFF_NAME,
+                crate::local_reuse::tests::tiff_bytes(&[1; 32], 0),
+            ),
+            (&items[1], BURST_XML_NAME, expected_xml.clone()),
+        ] {
+            let path = folder.join(name);
+            fs::write(&path, &data).unwrap();
+            let reused = worker.execute(
+                DownloadWork {
+                    task: task.clone(),
+                    item: item.clone(),
+                },
+                WorkerControl::default(),
+                &mut |_| {},
+            );
+            assert_eq!(reused.outcome, DownloadOutcome::Skipped);
+            assert_eq!(fs::read(&path).unwrap(), data);
+            assert_eq!(admission.snapshot().grants, 0);
+            fs::write(&path, &data[..data.len() - 1]).unwrap();
+        }
+        let conflicts = || {
+            fs::read_dir(&folder)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".eostage-conflict-")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(conflicts().is_empty());
+
         let results = items
             .iter()
             .cloned()
@@ -9683,6 +9724,11 @@ mod tests {
             [DownloadOutcome::Completed, DownloadOutcome::Completed]
         );
         assert!(results.iter().all(|result| result.attempt_count == 1));
+        let quarantined = conflicts();
+        assert_eq!(quarantined.len(), 2);
+        for entry in quarantined {
+            fs::remove_file(entry.path()).unwrap();
+        }
         assert_eq!(results[0].bytes_written, 1_024);
         assert_eq!(results[1].bytes_written, expected_xml.len() as u64);
         assert_eq!(

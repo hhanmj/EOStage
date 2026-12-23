@@ -1273,6 +1273,34 @@ export function migrateWorkspaceCloudLayers(
  * with zero shared mutable references. Subsequent edits, deletions, or turn-reverts
  * in the source Agent workspace never affect `"manual"`.
  */
+function computeUnionCloudBbox(
+  layers: CloudMapLayerItem[],
+): [number, number, number, number] | null {
+  let west = Infinity;
+  let south = Infinity;
+  let east = -Infinity;
+  let north = -Infinity;
+  for (const layer of layers) {
+    const b = layer.bbox;
+    if (
+      !Array.isArray(b) ||
+      b.length !== 4 ||
+      !b.every((n) => typeof n === "number" && Number.isFinite(n)) ||
+      b[0] >= b[2] ||
+      b[1] >= b[3]
+    ) {
+      continue;
+    }
+    if (b[0] < west) west = b[0];
+    if (b[1] < south) south = b[1];
+    if (b[2] > east) east = b[2];
+    if (b[3] > north) north = b[3];
+  }
+  return Number.isFinite(west) && west < east && south < north
+    ? [west, south, east, north]
+    : null;
+}
+
 export function copyWorkspaceCloudLayersToManual(
   sourceWorkspaceId: MapWorkspaceId,
 ): number {
@@ -1285,21 +1313,38 @@ export function copyWorkspaceCloudLayersToManual(
     return copy;
   });
   const copiedIds = new Set(clonedLayers.map((l) => l.id));
+  const unionBbox = computeUnionCloudBbox(clonedLayers);
   updateWorkspace("manual", (dst) => {
     const remainingDst = dst.cloud.layers.filter((l) => !copiedIds.has(l.id));
     const nextSwipe = src.swipe.enabled ? { ...src.swipe } : dst.cloud.swipe;
+    const focusNonce = unionBbox ? nextFocusSequence() : 0;
+    const nextZoomTarget = unionBbox
+      ? {
+          bbox: unionBbox,
+          nonce: focusNonce,
+          sourceKind: clonedLayers[0]?.sourceKind,
+        }
+      : dst.cloud.zoomTarget;
+    const nextViewportCommand = unionBbox
+      ? {
+          nonce: focusNonce,
+          bbox: {
+            west: unionBbox[0],
+            south: unionBbox[1],
+            east: unionBbox[2],
+            north: unionBbox[3],
+            crs: "EPSG:4326",
+          },
+          layerId: clonedLayers[0]?.id,
+        }
+      : dst.viewportCommand;
     return {
       ...dst,
+      viewportCommand: nextViewportCommand,
       cloud: {
         layers: [...clonedLayers, ...remainingDst],
         swipe: nextSwipe,
-        zoomTarget: clonedLayers[0]
-          ? {
-              bbox: [...clonedLayers[0].bbox] as [number, number, number, number],
-              nonce: nextFocusSequence(),
-              sourceKind: clonedLayers[0].sourceKind,
-            }
-          : dst.cloud.zoomTarget,
+        zoomTarget: nextZoomTarget,
       },
     };
   });

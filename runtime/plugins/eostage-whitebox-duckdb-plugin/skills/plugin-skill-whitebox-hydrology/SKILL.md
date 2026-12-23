@@ -18,3 +18,7 @@ license: GPL-3.0-or-later
    - `tool_name: "ExtractStreams"`, `tool_args: ["--flow_accum=sca.tif", "-o=streams.tif", "--threshold=1000.0"]`
 5. **地形湿度指数（WetnessIndex / TWI，滑坡易发性核心因子）**：
    - `tool_name: "WetnessIndex"`, `tool_args: ["--sca=sca.tif", "--slope=slope.tif", "-o=twi.tif"]`
+## Boundaries
+
+- **Auth prerequisites**: No authentication required; requires the local WhiteboxTools executable (`runtime/whitebox-cli`) and local DEM raster inputs.
+- **Out of scope**: Do not use for streaming remote HTTP/HTTPS DEM URLs directly, hydrodynamic 2D flood inundation simulation, or optical/SAR satellite scene retrieval.

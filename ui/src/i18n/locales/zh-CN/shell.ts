@@ -315,6 +315,7 @@ export const shell = {
     sharedDepsLabel: "本机共享运行依赖：",
     exampleTasksLabel: "示例任务",
     promptContentLabel: "提示词内容 (SKILL.md)",
+    promptPreviewLoading: "正在按需加载 SKILL.md…",
     copyFileContent: "复制文件内容",
     readingLocalSkillFile: "正在读取本地技能包文件 {node}…",
     authorFileCountFooter: "{author} · {count} 个文件",

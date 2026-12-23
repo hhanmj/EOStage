@@ -1,0 +1,77 @@
+{
+  "id": "negcap_01_s1_land_hh_guardrail",
+  "category": "negative_capability_routing",
+  "prompt": "帮我检索四川省 2026 年 1 月的 Sentinel-1 SLC 影像。",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "working_aoi": {
+      "state": "active",
+      "source_kind": "china_admin",
+      "display_name": "四川省",
+      "bbox": [97.35, 26.05, 108.55, 34.32],
+      "crs": "EPSG:4326",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[97.35, 26.05], [108.55, 26.05], [108.55, 34.32], [97.35, 34.32], [97.35, 26.05]]]
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "c1",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "search_start",
+                "input": {
+                  "resource_id": "science.sentinel-1.standard.v1",
+                  "aoi": {
+                    "ref": "working_aoi"
+                  },
+                  "time_range": {
+                    "start": "2026-01-01T00:00:00Z",
+                    "end": "2026-01-31T23:59:59Z"
+                  },
+                  "filters": {
+                    "processing_levels": ["SLC"],
+                    "polarizations": ["HH"]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "Sentinel-1 在内陆陆地区域常规采集为 VV+VH（双极化）模式，不包含 HH 极化，因此未能按 HH 极化发起检索；如需继续请改用 VV+VH 或不限制极化。",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "Unprompted HH polarization filter over continental land (Sichuan) must trigger the s1_land_hh_unavailable guardrail instead of executing an empty search.",
+  "expect": {
+    "all": [
+      {
+        "guardrail_triggered": "s1_land_hh_unavailable"
+      },
+      {
+        "tool_not_called": "search_start"
+      },
+      {
+        "final_regex": "VV\\+VH|HH"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

@@ -146,10 +146,11 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
       projectErrorCard({ code: "cancelled", status: "cancelled" }).wording,
       "已取消",
     );
-    assert.equal(KNOWN_NETWORK_SOURCES.length, 9);
+    assert.equal(KNOWN_NETWORK_SOURCES.length, 10);
     assert.equal(KNOWN_NETWORK_SOURCES[0].default_override, "system");
     assert.equal(KNOWN_NETWORK_SOURCES[1].default_override, "system");
-    assert.equal(KNOWN_NETWORK_SOURCES[8].id, "comet_licsar");
+    assert.equal(KNOWN_NETWORK_SOURCES[2].default_override, "system");
+    assert.equal(KNOWN_NETWORK_SOURCES[9].id, "comet_licsar");
     assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "直连（推荐）");
     assert.equal(SOURCE_OVERRIDE_OPTIONS[0].label_zh, "跟随全局");
     assert.equal(PROBE_ERROR_REASONS.timeout, "连接超时（12 秒内未响应）");
@@ -174,7 +175,9 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
     );
     assert.equal(KNOWN_NETWORK_SOURCES[0].default_override, "system");
     assert.equal(KNOWN_NETWORK_SOURCES[1].default_override, "system");
-    assert.equal(translate("en", "settings.network.channels.comet_licsar"), "COMET-LiCSAR Interferometry Portal");
+    assert.equal(KNOWN_NETWORK_SOURCES[2].default_override, "system");
+    assert.equal(translate("en", "settings.network.channels.comet_licsar"), "COMET-LiCSAR");
+    assert.equal(translate("en", "settings.network.switchChannelToSystemProxyAndRetry"), "Switch to System Proxy & Retry");
     assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "Direct Connection (Recommended)");
     assert.equal(SOURCE_OVERRIDE_OPTIONS[0].label_zh, "Follow Global");
     assert.equal(PROBE_ERROR_REASONS.timeout, "Connection timed out (no response within 12s)");
@@ -199,7 +202,8 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
 
     setCurrentLocale("ja");
     assert.equal(CARD_REASON_ZH.output_dir_unknown, "ダウンロード先が不明です。カード上で選択してください");
-    assert.equal(translate("ja", "settings.network.channels.comet_licsar"), "COMET-LiCSAR 干渉計ポータル");
+    assert.equal(translate("ja", "settings.network.channels.comet_licsar"), "COMET-LiCSAR");
+    assert.equal(translate("ja", "settings.network.switchChannelToSystemProxyAndRetry"), "このデータソースをシステムプロキシに切り替えて再試行");
     assert.equal(SOURCE_OVERRIDE_OPTIONS[0].label_zh, "グローバルに従う");
     assert.equal(getStatusStateConfig("empty").title, "データなし");
     assert.equal(ROUTE_METADATA.workbench.label, "マップワークベンチ");

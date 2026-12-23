@@ -42,6 +42,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     unsupportedControl: "未対応のコントロールタイプ: {control}",
     orbitDirection: "軌道方向",
     beamMode: "ビームモード",
+    beamModeSwath: "ビームモード / スワス",
+    swath: "スワス",
     lookDirection: "視線方向",
     lookRight: "右視",
     lookLeft: "左視",

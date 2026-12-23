@@ -10,6 +10,7 @@ mod batch_page;
 mod batch_progress;
 mod cache_maintenance;
 pub mod card_summary;
+mod companion_cancel;
 mod core_restore;
 mod dem_deliverables;
 mod download;

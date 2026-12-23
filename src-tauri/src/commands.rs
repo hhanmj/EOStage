@@ -325,12 +325,20 @@ pub fn shell_window_toggle_maximize(
 }
 
 #[tauri::command]
-pub fn application_service_readiness(
+pub async fn application_service_readiness(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<insar_application_service::ServiceReadiness, ShellError> {
     validate_application_window(&window)?;
-    state.readiness().map_err(application_error)
+    let app = window.app_handle().clone();
+    // Readiness may read the platform credential store on a cold or
+    // invalidated presence cache; never block the Tauri UI thread on it.
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .readiness()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1769,39 +1777,53 @@ pub fn application_usgs_session_status(
 }
 
 #[tauri::command]
-pub fn application_usgs_login(
+pub async fn application_usgs_login(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: UsgsM2mLoginRequest,
 ) -> Result<UsgsM2mDesktopSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    let UsgsM2mLoginRequest {
-        username,
-        application_token,
-    } = request;
-    let request = if username.trim().is_empty() && application_token.is_empty() {
-        let (username, application_token) =
-            resolve_desktop_usgs_login().map_err(credential_error)?;
-        UsgsM2mLoginRequest {
-            username: username.to_string(),
-            application_token: application_token.to_string(),
-        }
-    } else {
-        UsgsM2mLoginRequest {
+    let app = window.app_handle().clone();
+    // Login performs network I/O and a USGS failure can run the bounded
+    // on-failure probe; keep it off the Tauri UI thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        let UsgsM2mLoginRequest {
             username,
             application_token,
-        }
-    };
-    state.usgs_m2m_login(request).map_err(application_error)
+        } = request;
+        let request = if username.trim().is_empty() && application_token.is_empty() {
+            let (username, application_token) =
+                resolve_desktop_usgs_login().map_err(credential_error)?;
+            UsgsM2mLoginRequest {
+                username: username.to_string(),
+                application_token: application_token.to_string(),
+            }
+        } else {
+            UsgsM2mLoginRequest {
+                username,
+                application_token,
+            }
+        };
+        app.state::<ApplicationServiceState>()
+            .usgs_m2m_login(request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_usgs_logout(
+pub async fn application_usgs_logout(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<UsgsM2mDesktopSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    state.usgs_m2m_logout().map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .usgs_m2m_logout()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -3313,6 +3335,51 @@ pub async fn application_plan_s1_burst_safe(
 }
 
 #[tauri::command]
+pub async fn application_plan_local_s1_burst_safe(
+    window: tauri::WebviewWindow,
+    request: insar_s1_safe::LocalBurstSafePlanRequest,
+) -> Result<insar_s1_safe::LocalBurstSafePlanReport, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        insar_s1_safe::plan_local_s1_burst_safe(&request).map_err(|err| {
+            ShellError::application_service_with_context("V3_LOCAL_S1_BURST_SAFE_PLAN_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_reconstruct_local_s1_burst_safe(
+    window: tauri::WebviewWindow,
+    request: insar_s1_safe::LocalBurstSafeReconstructRequest,
+) -> Result<insar_s1_safe::LocalBurstSafeReconstructReport, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        insar_s1_safe::reconstruct_local_s1_burst_safe(&request).map_err(|err| {
+            ShellError::application_service_with_context(
+                "V3_LOCAL_S1_BURST_SAFE_RECONSTRUCT_FAILED",
+                err,
+            )
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    // Record the directories this host just verified so the renderer can reveal
+    // them through the host-validated folder opener without a broader grant.
+    if let Some(directories) =
+        app.try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>()
+    {
+        directories.record(std::path::Path::new(&report.output_dir));
+        for created in &report.created_safe_dirs {
+            directories.record(std::path::Path::new(&created.safe_dir));
+        }
+    }
+    Ok(report)
+}
+
+#[tauri::command]
 pub async fn application_append_burst_asset_task(
     window: tauri::WebviewWindow,
     request: BurstAppendAssetTaskRequest,
@@ -3628,7 +3695,41 @@ fn validate_application_window(window: &tauri::WebviewWindow) -> Result<(), Shel
     Ok(())
 }
 
+/// Provider outage diagnostic attached additively to a production error
+/// response. `DiagnosticContractError` keeps the legacy `ContractError`
+/// serialization byte-identical when no confirmed outage is cached.
+fn provider_error_diagnostic_context(
+    error: &insar_application_service::ApplicationServiceError,
+) -> Option<insar_core::ErrorDiagnosticContext> {
+    match error {
+        insar_application_service::ApplicationServiceError::Provider(source) => {
+            insar_provider::diagnostics::diagnostic_contract_error(source.clone()).diagnostic
+        }
+        insar_application_service::ApplicationServiceError::UsgsM2m(_)
+        | insar_application_service::ApplicationServiceError::Cdse(_)
+        | insar_application_service::ApplicationServiceError::CdseQuicklook(_)
+        | insar_application_service::ApplicationServiceError::PlanetaryComputer(_) => {
+            insar_provider::diagnostics::provider_id_for_error_code(error.code())
+                .and_then(insar_provider::diagnostics::upstream_outage_report_for)
+                .map(|report| insar_core::ErrorDiagnosticContext {
+                    upstream_outage: Some(report),
+                    credential_presence: None,
+                })
+        }
+        _ => None,
+    }
+}
+
 fn application_error(error: insar_application_service::ApplicationServiceError) -> ShellError {
+    let diagnostic_context = provider_error_diagnostic_context(&error);
+    let shell = application_error_base(error);
+    match diagnostic_context {
+        Some(context) => shell.with_diagnostic_context(context),
+        None => shell,
+    }
+}
+
+fn application_error_base(error: insar_application_service::ApplicationServiceError) -> ShellError {
     let code = error.code();
     if let insar_application_service::ApplicationServiceError::DemRangeLimitExceeded {
         width,
@@ -3705,6 +3806,7 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
                 message_key: "application_service.dem_native_gis_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                diagnostic_context: None,
             };
         }
         if *capability == "formal_dem_credential" {
@@ -3713,6 +3815,7 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
                 message_key: "application_service.dem_credential_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                diagnostic_context: None,
             };
         }
         return ShellError::application_service_with_unavailable_context(
@@ -3825,7 +3928,11 @@ fn application_sar_error(
         },
         max_results: query.max_results,
     };
-    ShellError::application_sar_search(code, context, diagnostic)
+    let shell = ShellError::application_sar_search(code, context, diagnostic);
+    match provider_error_diagnostic_context(&error) {
+        Some(diagnostic_context) => shell.with_diagnostic_context(diagnostic_context),
+        None => shell,
+    }
 }
 
 fn sanitize_optional_diagnostic_scalar(value: Option<&str>) -> Option<String> {
@@ -4123,8 +4230,129 @@ mod tests {
     use insar_application_service::{
         ApplicationSarSearchAndFreezeRequest, ApplicationServiceError,
     };
-    use insar_core::ContractError;
+    use insar_core::{ContractError, ServiceHealth, UpstreamOutageReport};
     use serde_json::{json, Map, Value};
+
+    static UPSTREAM_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn provider_outage_diagnostic_context_is_attached_additively() {
+        let _guard = UPSTREAM_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let provider_failure = || {
+            ApplicationServiceError::Provider(
+                ContractError::new("ASF_SERVER_ERROR", "upstream unavailable", Map::new())
+                    .expect("bounded fixture error"),
+            )
+        };
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let plain = application_error(provider_failure());
+        assert!(plain.diagnostic_context.is_none());
+        let legacy_json = serde_json::to_value(&plain).expect("error serializes");
+        assert!(legacy_json.get("diagnostic_context").is_none());
+
+        insar_provider::diagnostics::global_upstream_status_cache().insert(UpstreamOutageReport {
+            provider_id: "asf_earthdata".to_owned(),
+            status: ServiceHealth::Outage,
+            banner_summary: Some("Scheduled maintenance".to_owned()),
+            status_page_url: "https://search.asf.alaska.edu/".to_owned(),
+            checked_at_utc: "2026-12-23T00:00:00Z".to_owned(),
+            probe_error: Some("HTTP 503".to_owned()),
+        });
+        let with_diagnostic = application_error(provider_failure());
+        let context = with_diagnostic
+            .diagnostic_context
+            .as_ref()
+            .expect("confirmed outage attaches diagnostic context");
+        assert_eq!(
+            context
+                .upstream_outage
+                .as_ref()
+                .and_then(|report| report.banner_summary.as_deref()),
+            Some("Scheduled maintenance")
+        );
+        let serialized = serde_json::to_value(&with_diagnostic).expect("error serializes");
+        assert_eq!(serialized["code"], legacy_json["code"]);
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["provider_id"],
+            "asf_earthdata"
+        );
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["status"],
+            "outage"
+        );
+
+        // A confirmed outage for another provider never attaches to this error,
+        // and clearing the cache restores the byte-identical legacy shape.
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let cleared = application_error(provider_failure());
+        assert!(cleared.diagnostic_context.is_none());
+        assert_eq!(
+            serde_json::to_value(&cleared).expect("error serializes"),
+            legacy_json
+        );
+    }
+
+    #[test]
+    fn usgs_m2m_error_diagnostic_context_is_attached_additively() {
+        use insar_provider::usgs_m2m::{UsgsM2mEndpointClass, UsgsM2mError, UsgsM2mErrorCode};
+
+        let _guard = UPSTREAM_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let usgs_failure = || {
+            ApplicationServiceError::UsgsM2m(UsgsM2mError::new(
+                UsgsM2mErrorCode::Timeout,
+                UsgsM2mEndpointClass::LoginToken,
+            ))
+        };
+
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let plain = application_error(usgs_failure());
+        assert!(plain.diagnostic_context.is_none());
+        let legacy_json = serde_json::to_value(&plain).expect("error serializes");
+        assert!(legacy_json.get("diagnostic_context").is_none());
+
+        insar_provider::diagnostics::global_upstream_status_cache().insert(UpstreamOutageReport {
+            provider_id: "usgs_m2m".to_owned(),
+            status: ServiceHealth::Outage,
+            banner_summary: Some("USGS M2M maintenance".to_owned()),
+            status_page_url: "https://earthexplorer.usgs.gov/".to_owned(),
+            checked_at_utc: "2026-12-23T00:00:00Z".to_owned(),
+            probe_error: Some("HTTP 503".to_owned()),
+        });
+        let with_diagnostic = application_error(usgs_failure());
+        let context = with_diagnostic
+            .diagnostic_context
+            .as_ref()
+            .expect("confirmed usgs_m2m outage attaches diagnostic context");
+        assert_eq!(
+            context
+                .upstream_outage
+                .as_ref()
+                .and_then(|report| report.banner_summary.as_deref()),
+            Some("USGS M2M maintenance")
+        );
+        let serialized = serde_json::to_value(&with_diagnostic).expect("error serializes");
+        assert_eq!(serialized["code"], legacy_json["code"]);
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["provider_id"],
+            "usgs_m2m"
+        );
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["status"],
+            "outage"
+        );
+
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let cleared = application_error(usgs_failure());
+        assert!(cleared.diagnostic_context.is_none());
+        assert_eq!(
+            serde_json::to_value(&cleared).expect("error serializes"),
+            legacy_json
+        );
+    }
 
     #[test]
     fn application_error_preserves_localized_aoi_parser_diagnostics() {
@@ -6024,7 +6252,16 @@ pub async fn shell_download_and_apply_app_update(
         let application = app.state::<AgentHostState>().application().clone();
         let on_progress: crate::app_update::AppUpdateProgressCallback = std::sync::Arc::new(
             move |progress: crate::app_update::AppUpdateDownloadProgress| {
-                let _ = emit_app.emit("app-update:download-progress", &progress);
+                // Route through the shared host event emitter so native debug bridges observe
+                // update progress exactly like the other host events.
+                match serde_json::to_value(&progress) {
+                    Ok(payload) => {
+                        crate::emit_host_event(&emit_app, "app-update:download-progress", payload)
+                    }
+                    Err(error) => eprintln!(
+                        "[EOStage][event] app-update:download-progress serialize failed: {error}"
+                    ),
+                }
             },
         );
         crate::app_update::download_and_apply_app_update_with_progress(
@@ -7156,10 +7393,7 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_service_readiness" => {
-            match application_service_readiness(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-            ) {
+            match tauri::async_runtime::block_on(application_service_readiness(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8513,11 +8747,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_usgs_login" => {
             let arg_request: UsgsM2mLoginRequest = extract_cdp_arg(args, "request", "request")?;
-            match application_usgs_login(
+            match tauri::async_runtime::block_on(application_usgs_login(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8527,7 +8760,7 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_usgs_logout" => {
-            match application_usgs_logout(window.clone(), app.state::<ApplicationServiceState>()) {
+            match tauri::async_runtime::block_on(application_usgs_logout(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -9576,6 +9809,36 @@ pub fn dispatch_macos_cdp_command(
         "application_plan_s1_burst_safe" => {
             let arg_request: S1BurstSafePlanRequest = extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(application_plan_s1_burst_safe(
+                window.clone(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_plan_local_s1_burst_safe" => {
+            let arg_request: insar_s1_safe::LocalBurstSafePlanRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_plan_local_s1_burst_safe(
+                window.clone(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_reconstruct_local_s1_burst_safe" => {
+            let arg_request: insar_s1_safe::LocalBurstSafeReconstructRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_reconstruct_local_s1_burst_safe(
                 window.clone(),
                 arg_request,
             )) {
@@ -11811,5 +12074,45 @@ pub async fn application_reveal_local_file(
         "ok": true,
         "path": path_for_ack.to_string_lossy().to_string(),
         "directory": directory.unwrap_or_default(),
+    }))
+}
+
+/// Reveal a host-verified output directory in the operating system file manager.
+///
+/// Unlike `application_reveal_local_file` this opens a directory, so the target is
+/// validated against the output directories this host recorded after a verified
+/// local write plus the configured export roots; the renderer cannot name an
+/// arbitrary folder.
+#[tauri::command]
+pub async fn application_reveal_local_directory(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_directories = app
+        .try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>()
+        .map(|state| state.snapshot())
+        .unwrap_or_default();
+    let resolved = crate::local_file_actions::validate_local_directory_action_target(
+        &path,
+        default_root.as_deref(),
+        &approved_directories,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::reveal_local_directory(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_REVEAL_LOCAL_FILE_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
     }))
 }

@@ -143,3 +143,8 @@ large DEMs (no explicit fill needed — least-cost routing).
 - **Failure modes:** reject products from DSM misuse, geographic-unit slope, vertical datum mismatch, unconditioned barriers, nodata contamination, unsnapped outlets, or resolution unsupported by source data.
 - **Deliverables:** conditioned DEM, derivatives and hydrologic products, parameter and threshold record, CRS and vertical datum, QA maps, validation metrics, and limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before applying tool algorithms or product rules and record the checked date.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; DEM terrain and drainage analysis runs locally with the bundled GIS runtime.
+- **Out of scope**: Do not use for vertical datum conversion, for processing raw LiDAR point clouds before building a DEM, or for operational flood forecasting.

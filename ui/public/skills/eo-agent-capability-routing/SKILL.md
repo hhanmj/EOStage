@@ -47,3 +47,8 @@ license: Apache-2.0
 3. Same-CRS requests may return `identity_same_crs`; do not describe that as a datum transformation.
 4. Cross-CRS conversion must return `method: "proj_crs_to_crs"`, `ballpark: false`, `epoch_used: false`, operation name/accuracy, PROJ version, runtime ID, runtime manifest hash, and operation area of use. Numeric output preserves the raw transform result; only `formatted` is rounded for display. Do not claim more precision than `operation_accuracy_m`.
 5. `COORDINATE_CRS_UNAVAILABLE` means the runtime lacks a required CRS definition. `TRANSFORMATION_PARAMETERS_REQUIRED` means no non-ballpark operation met the requested precision or local parameters/grids are missing. `COORDINATE_ACCURACY_UNKNOWN` means PROJ did not publish operation accuracy. `GIS_RUNTIME_UNAVAILABLE` means the native runtime is unavailable. `COORDINATE_EPOCH_REQUIRED` means P0 cannot safely perform the operation. `COORDINATE_TRANSFORM_FAILED` means execution failed or returned invalid coordinates. Report these states directly; never substitute an identity result.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; this is a planning and capability-matching procedure over the tools the host already exposes.
+- **Out of scope**: Do not use for executing raster analysis, for downloading data, or for inventing tools and capabilities the host does not expose.

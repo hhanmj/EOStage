@@ -430,8 +430,8 @@ export function sarFilterProfile(resourceId: string): SarFilterProfile | null {
           : [...rawModes];
       beamModes = {
         key: "beam_modes",
-        options,
-        multiple: true,
+        options: sarSearch.supports_burst ? [...options, "IW1", "IW2", "IW3"] : options,
+        multiple: !sarSearch.supports_burst,
       };
     }
 
@@ -459,7 +459,7 @@ export function sarFilterProfile(resourceId: string): SarFilterProfile | null {
           key: "relative_orbit",
           min: sarSearch.track_filter?.minimum ?? null,
           max: sarSearch.track_filter?.maximum ?? null,
-          supportsRange: true,
+          supportsRange: !sarSearch.supports_burst,
           platformLimits: trackLimits,
         }
       : null;
@@ -754,7 +754,9 @@ export function buildSarFilters(
       const validBeams = input.beamModes.filter((mode) =>
         profile.beamModes!.options.includes(mode)
       );
-      if (validBeams.length > 0) {
+      if (profile.selector === "SLC-BURST" && /^IW[123]$/.test(validBeams[0] ?? "")) {
+        filters.burst = { subswath: validBeams[0] };
+      } else if (validBeams.length > 0) {
         filters[profile.beamModes.key] = validBeams;
       }
     }

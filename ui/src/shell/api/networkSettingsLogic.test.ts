@@ -3,11 +3,16 @@ import test from "node:test";
 import {
   DEFAULT_GLOBAL_PROXY_MODE,
   KNOWN_NETWORK_SOURCES,
+  applyNetworkScenePreset,
   assembleManualProxyUrl,
+  detectActiveNetworkScenePreset,
   getDefaultNetworkProxySettings,
+  isNetworkTransportFailure,
   normalizeSourceOverrides,
   parseManualProxyFields,
   resolveEffectiveChannelMode,
+  resolveNetworkChannelForContext,
+  shouldOfferSwitchToSystemProxyRetry,
   projectProxyMode,
   proxyFieldsForMode,
   validateProxyUrl,
@@ -78,12 +83,13 @@ test("saving the system mode persists an enabled proxy with an empty url", () =>
   }
 });
 
-test("per-channel defaults route only GEE and Bhoonidhi through proxy while all others stay direct (9/9 parity)", () => {
+test("per-channel Smart Split defaults route GEE, Bhoonidhi, and PublicData through proxy while 7 direct-friendly channels stay direct (10/10 parity)", () => {
   assert.deepEqual(
     KNOWN_NETWORK_SOURCES.map((s) => s.id),
     [
       "gee",
       "bhoonidhi",
+      "public_data",
       "earthdata",
       "cdse",
       "usgs_m2m",
@@ -93,6 +99,7 @@ test("per-channel defaults route only GEE and Bhoonidhi through proxy while all 
       "comet_licsar",
     ],
   );
+  assert.equal(KNOWN_NETWORK_SOURCES.length, 10);
   assert.equal(KNOWN_NETWORK_SOURCES.length, TEST_ENDPOINTS.length);
   assert.deepEqual(
     KNOWN_NETWORK_SOURCES.map((s) => s.probeId).sort(),
@@ -100,13 +107,17 @@ test("per-channel defaults route only GEE and Bhoonidhi through proxy while all 
   );
   const defaults = getDefaultNetworkProxySettings();
   assert.equal(defaults.global_mode, "direct");
+  assert.equal(
+    detectActiveNetworkScenePreset(defaults.global_mode, defaults.source_overrides),
+    "smart_split",
+  );
   for (const src of KNOWN_NETWORK_SOURCES) {
     assert.equal((src as { badge_zh?: string }).badge_zh, undefined);
     const eff = resolveEffectiveChannelMode(
       defaults.global_mode,
       defaults.source_overrides[src.id]!,
     );
-    if (src.id === "gee" || src.id === "bhoonidhi") {
+    if (src.id === "gee" || src.id === "bhoonidhi" || src.id === "public_data") {
       assert.equal(eff, "system");
     } else {
       assert.equal(eff, "direct");
@@ -114,16 +125,110 @@ test("per-channel defaults route only GEE and Bhoonidhi through proxy while all 
   }
   const normalized = normalizeSourceOverrides({
     gee: "manual",
+    bhoonidhi: "direct",
     comet_licsar: "manual",
     unknown_key: "manual",
   } as Record<string, string>);
   assert.equal(normalized.gee, "manual");
+  assert.equal(normalized.bhoonidhi, "direct");
   assert.equal(normalized.comet_licsar, "manual");
-  assert.equal(normalized.bhoonidhi, "system");
+  assert.equal(normalized.public_data, "system");
   assert.equal(normalized.earthdata, "follow_global");
   assert.equal(resolveEffectiveChannelMode("direct", normalized.gee), "manual");
-  assert.equal(resolveEffectiveChannelMode("direct", normalized.comet_licsar), "manual");
+  assert.equal(resolveEffectiveChannelMode("direct", normalized.bhoonidhi), "direct");
+  assert.equal(resolveEffectiveChannelMode("direct", normalized.public_data), "system");
   assert.equal(resolveEffectiveChannelMode("direct", normalized.earthdata), "direct");
+});
+
+test("three one-click network scene presets apply and detect cleanly", () => {
+  const smart = applyNetworkScenePreset("smart_split");
+  assert.equal(detectActiveNetworkScenePreset(smart.global_mode, smart.source_overrides), "smart_split");
+  assert.equal(resolveEffectiveChannelMode(smart.global_mode, smart.source_overrides.gee), "system");
+  assert.equal(resolveEffectiveChannelMode(smart.global_mode, smart.source_overrides.public_data), "system");
+  assert.equal(resolveEffectiveChannelMode(smart.global_mode, smart.source_overrides.cdse), "direct");
+
+  const allSys = applyNetworkScenePreset("all_system");
+  assert.equal(detectActiveNetworkScenePreset(allSys.global_mode, allSys.source_overrides), "all_system");
+  for (const src of KNOWN_NETWORK_SOURCES) {
+    assert.equal(resolveEffectiveChannelMode(allSys.global_mode, allSys.source_overrides[src.id]), "system");
+  }
+
+  const allDir = applyNetworkScenePreset("all_direct");
+  assert.equal(detectActiveNetworkScenePreset(allDir.global_mode, allDir.source_overrides), "all_direct");
+  for (const src of KNOWN_NETWORK_SOURCES) {
+    assert.equal(resolveEffectiveChannelMode(allDir.global_mode, allDir.source_overrides[src.id]), "direct");
+  }
+
+  const custom = { ...smart.source_overrides, cdse: "system" as const };
+  assert.equal(detectActiveNetworkScenePreset("direct", custom), null);
+});
+
+test("GEM-15 routes to gee, FABDEM & Active Faults route to public_data, and transport error guidance ignores auth/disk failures", () => {
+  assert.equal(
+    resolveNetworkChannelForContext({ resourceId: "dem.gem15-dtm.v1", providerId: "dem" }),
+    "gee",
+  );
+  assert.equal(
+    resolveNetworkChannelForContext({ demSource: "GEM15_PUBLIC", providerId: "DEM" }),
+    "gee",
+  );
+  assert.equal(
+    resolveNetworkChannelForContext({ errorText: "GET storage.googleapis.com timed out" }),
+    "gee",
+  );
+  assert.equal(
+    resolveNetworkChannelForContext({ resourceId: "dem.fabdem.v1", providerId: "dem" }),
+    "public_data",
+  );
+  assert.equal(
+    resolveNetworkChannelForContext({ resourceId: "geodesy.gem.active-faults.v1" }),
+    "public_data",
+  );
+  assert.equal(
+    resolveNetworkChannelForContext({ errorText: "TLS error connecting to cdn-lfs-us-1.huggingface.co" }),
+    "public_data",
+  );
+  assert.equal(
+    resolveNetworkChannelForContext({ errorText: "connection reset on raw.githubusercontent.com" }),
+    "public_data",
+  );
+  assert.equal(
+    resolveNetworkChannelForContext({ resourceId: "science.sentinel-2.l2a.v1" }),
+    "cdse",
+  );
+
+  assert.equal(isNetworkTransportFailure({ message: "failed to lookup address information: nodename nor servname" }), true);
+  assert.equal(isNetworkTransportFailure({ message: "tcp connect error: Connection reset by peer" }), true);
+  assert.equal(isNetworkTransportFailure({ message: "TLS handshake failed: unexpected EOF" }), true);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "连接超时" }), true);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "未找到该场景当前可用的官方下载地址" }), false);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "当前产品类型不支持实时下载解析" }), false);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "CMR 返回的下载元数据无效" }), false);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL005"], message: "redirect host not in allowlist" }), false);
+
+  assert.equal(isNetworkTransportFailure({ codes: ["DL004"], message: "HTTP 401 Unauthorized" }), false);
+  assert.equal(isNetworkTransportFailure({ codes: ["DL003"], message: "磁盘空间不足" }), false);
+  assert.equal(isNetworkTransportFailure({ codes: ["CDSE_AUTH_FAILED"], message: "登录凭据无效" }), false);
+
+  const defaults = getDefaultNetworkProxySettings();
+  assert.equal(
+    shouldOfferSwitchToSystemProxyRetry({
+      globalMode: defaults.global_mode,
+      sourceOverrides: defaults.source_overrides,
+      channelId: "cdse",
+      message: "Connection timed out",
+    }),
+    true,
+  );
+  assert.equal(
+    shouldOfferSwitchToSystemProxyRetry({
+      globalMode: defaults.global_mode,
+      sourceOverrides: defaults.source_overrides,
+      channelId: "public_data",
+      message: "Connection timed out",
+    }),
+    false,
+  );
 });
 
 test("probe endpoint list covers every provider with valid site links", () => {
@@ -139,6 +244,7 @@ test("probe endpoint list covers every provider with valid site links", () => {
       "gee",
       "gacos",
       "comet_licsar",
+      "public_data",
     ],
   );
   for (const ep of TEST_ENDPOINTS) {

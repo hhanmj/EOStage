@@ -324,6 +324,9 @@ fn step_up_segment_cap(current: u8) -> Option<u8> {
 struct HostCapState {
     cap: u8,
     last_throttled: Instant,
+    blocked_until: Instant,
+    healthy_since: Option<Instant>,
+    last_progress: Instant,
     clean_completions: u32,
 }
 
@@ -371,7 +374,7 @@ impl HostConcurrencyTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(state) = guard.get(&key) {
-            if now.saturating_duration_since(state.last_throttled) >= self.full_expiry {
+            if now.saturating_duration_since(state.blocked_until) >= self.full_expiry {
                 guard.remove(&key);
                 None
             } else {
@@ -385,15 +388,27 @@ impl HostConcurrencyTracker {
     /// Records a rate-limit signal (HTTP 429 or segmented 503 concurrency refusal) for `url`'s host,
     /// stepping down its allowed segment ceiling with burst debouncing.
     pub fn record_rate_limit(&self, url: &Url, attempted_segments: u8) -> Option<u8> {
+        self.record_pressure(url, attempted_segments, None)
+    }
+
+    pub(crate) fn record_pressure(
+        &self,
+        url: &Url,
+        attempted_segments: u8,
+        retry: Option<Duration>,
+    ) -> Option<u8> {
         let key = canonical_host_key(url)?;
         let now = Instant::now();
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|_, v| now.saturating_duration_since(v.last_throttled) < self.full_expiry);
+        guard.retain(|_, v| now.saturating_duration_since(v.blocked_until) < self.full_expiry);
 
+        let blocked_until = now.checked_add(retry.unwrap_or_default()).unwrap_or(now);
         if let Some(existing) = guard.get_mut(&key) {
+            existing.blocked_until = existing.blocked_until.max(blocked_until);
+            existing.healthy_since = None;
             if now.saturating_duration_since(existing.last_throttled) < self.step_down_debounce {
                 existing.clean_completions = 0;
                 return Some(existing.cap);
@@ -422,6 +437,9 @@ impl HostConcurrencyTracker {
             HostCapState {
                 cap: next_cap,
                 last_throttled: now,
+                blocked_until,
+                healthy_since: None,
+                last_progress: now,
                 clean_completions: 0,
             },
         );
@@ -430,10 +448,33 @@ impl HostConcurrencyTracker {
 
     /// Records a clean transfer completion, gradually recovering stepped-down hosts.
     pub fn record_clean_completion(&self, url: &Url) {
+        self.observe(url, Instant::now(), true);
+    }
+
+    pub(crate) fn progress(&self, url: &Url) {
+        self.observe(url, Instant::now(), false);
+    }
+
+    pub(crate) fn stall(&self, url: &Url) {
+        if let Some(key) = canonical_host_key(url) {
+            if let Some(state) = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                state.healthy_since = None;
+                state.clean_completions = 0;
+                state.blocked_until = state.blocked_until.max(Instant::now());
+            }
+        }
+    }
+
+    fn observe(&self, url: &Url, now: Instant, completion: bool) {
         let Some(key) = canonical_host_key(url) else {
             return;
         };
-        let now = Instant::now();
+
         let mut guard = self
             .entries
             .lock()
@@ -441,19 +482,32 @@ impl HostConcurrencyTracker {
         let Some(existing) = guard.get_mut(&key) else {
             return;
         };
-        let elapsed = now.saturating_duration_since(existing.last_throttled);
+        if now < existing.blocked_until {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(existing.blocked_until);
         if elapsed >= self.full_expiry {
             guard.remove(&key);
             return;
         }
-        existing.clean_completions = existing.clean_completions.saturating_add(1);
-        let ready = (elapsed >= self.recovery_interval && existing.clean_completions >= 2)
-            || elapsed >= self.recovery_interval.saturating_mul(2);
+        let ready = if completion {
+            existing.clean_completions = existing.clean_completions.saturating_add(1);
+            (elapsed >= self.recovery_interval && existing.clean_completions >= 2)
+                || elapsed >= self.recovery_interval.saturating_mul(2)
+        } else {
+            if now.saturating_duration_since(existing.last_progress) > Duration::from_secs(10) {
+                existing.healthy_since = None;
+            }
+            existing.last_progress = now;
+            now.saturating_duration_since(*existing.healthy_since.get_or_insert(now))
+                >= self.recovery_interval
+        };
         if ready {
             match step_up_segment_cap(existing.cap) {
                 Some(next) if next < 8 => {
                     existing.cap = next;
-                    existing.last_throttled = now;
+                    existing.blocked_until = now;
+                    existing.healthy_since = None;
                     existing.clean_completions = 0;
                 }
                 _ => {
@@ -1203,6 +1257,40 @@ mod tests {
             first, 4096,
             "idle period before first stream must not accumulate extra burst tokens"
         );
+    }
+
+    #[test]
+    fn progress_recovers_in_steps_after_repeated_pressure() {
+        let t = HostConcurrencyTracker::with_timings(
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+        );
+        let u = Url::parse("https://example.org/scene.zip").unwrap();
+        t.record_rate_limit(&u, 4);
+        t.progress(&u);
+        t.record_pressure(&u, 4, Some(Duration::from_secs(90)));
+        let start = t
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .blocked_until;
+        for i in [10, 5, 1] {
+            t.observe(&u, start - Duration::from_secs(i), false);
+        }
+        assert_eq!(t.effective_cap(&u), Some(2));
+        for i in [0, 5, 6] {
+            t.observe(&u, start + Duration::from_secs(i), false);
+        }
+        assert_eq!(t.effective_cap(&u), Some(4));
+        t.stall(&u);
+        t.observe(&u, start + Duration::from_secs(11), false);
+        assert_eq!(t.effective_cap(&u), Some(4));
+        t.observe(&u, start + Duration::from_secs(16), false);
+        assert_eq!(t.effective_cap(&u), None);
     }
 
     #[test]

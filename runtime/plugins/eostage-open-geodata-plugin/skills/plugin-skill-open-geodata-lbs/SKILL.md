@@ -18,3 +18,7 @@ license: GPL-3.0-or-later
 ## 2. 国内互联网坐标系高精度互转（`application_lbs_coord_transform`）
 - 支持 `wgs84`、`cgcs2000`、`gcj02`（高德/腾讯火星坐标）、`bd09`（百度经纬度坐标）任意双向批量转换；
 - 逆转换采用 6 步不动点迭代（`gcj02 -> wgs84` 与 `bd09 -> gcj02`），往返闭合残差 `< 1e-10°`（优于 0.01 毫米）。
+## Boundaries
+
+- **Auth prerequisites**: No authentication or API key required for the bundled open endpoints (`open_dem_tiles`, `mca_xzqh`, `datav_bound`, `open_meteo_era5`, `overpass_osm`, `worldpop`) or local coordinate transforms.
+- **Out of scope**: Do not use for commercial high-resolution satellite ordering, authenticated SAR/optical archive downloads, or high-precision geodetic vertical datum shifts requiring local geoid grids.

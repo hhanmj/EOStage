@@ -47,14 +47,20 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import {
   type AgentSkill,
+  type GeoscienceSkillPayload,
   type SkillDiscipline,
   type SkillFileEntry,
   getAllSkills,
+  getHydratedBuiltinSkillPrompt,
+  hydrateAllBuiltinSkillPrompts,
+  loadBuiltinSkillFile,
+  loadBuiltinSkillPayload,
   saveCustomSkills,
   loadCustomSkills,
   exportCustomSkillsJson,
   importCustomSkillsFromJson,
   loadDisabledSkillIds,
+  subscribeSkillHydration,
   toggleSkillEnabled,
 } from "@/lib/agentSkills";
 import { syncDisabledPreferencesToBackend } from "@/lib/channelPreferences";
@@ -738,6 +744,19 @@ export function PluginsAndSkillsPage({
   // 页签 ① 技能 (Skills) 状态
   // ----------------------------------------------------
   const [skills, setSkills] = useState<AgentSkill[]>(getAllSkills);
+  const [skillHydrationVersion, setSkillHydrationVersion] = useState(0);
+  const searchHydrationRequestedRef = useRef(false);
+
+  // Hydrated SKILL.md bodies live in the lazy payload chunk: re-read them into
+  // the skills list whenever a payload resolves so search/preview can use them.
+  useEffect(
+    () =>
+      subscribeSkillHydration(() => {
+        setSkills(getAllSkills());
+        setSkillHydrationVersion((v) => v + 1);
+      }),
+    []
+  );
   const [disabledSkillIds, setDisabledSkillIds] =
     useState<Set<string>>(loadDisabledSkillIds);
   const [skillSearch, setSkillSearch] = useState("");
@@ -754,6 +773,9 @@ export function PluginsAndSkillsPage({
   const [inspectedSkillId, setInspectedSkillId] = useState<string | null>(null);
   const [inspectorActiveNode, setInspectorActiveNode] =
     useState<string>("__overview__");
+  const [loadedSkillPayloads, setLoadedSkillPayloads] = useState<
+    Record<string, GeoscienceSkillPayload>
+  >({});
   const [dynamicFileContent, setDynamicFileContent] = useState<
     Record<string, string>
   >({});
@@ -764,6 +786,26 @@ export function PluginsAndSkillsPage({
     const found = skills.find((s) => s.id === inspectedSkillId);
     return found ? localizeAgentSkillForDisplay(found, locale) : null;
   }, [skills, inspectedSkillId, locale]);
+
+  useEffect(() => {
+    if (!inspectedSkill?.isBuiltin) return;
+    if (loadedSkillPayloads[inspectedSkill.id]) return;
+    let cancelled = false;
+    loadBuiltinSkillPayload(inspectedSkill.id)
+      .then((payload) => {
+        if (!cancelled && payload) {
+          setLoadedSkillPayloads((prev) =>
+            prev[inspectedSkill.id]
+              ? prev
+              : { ...prev, [inspectedSkill.id]: payload },
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedSkill, loadedSkillPayloads]);
 
   const handleInspectSkill = (skill: AgentSkill) => {
     setInspectedSkillId(skill.id);
@@ -789,12 +831,27 @@ export function PluginsAndSkillsPage({
     if (skill.bundledFileContents?.[relPath] !== undefined) {
       return;
     }
+    const cachedPayload = loadedSkillPayloads[skill.id];
+    if (
+      cachedPayload &&
+      (relPath === "SKILL.md" ||
+        cachedPayload.bundledFileContents[relPath] !== undefined)
+    ) {
+      return;
+    }
     const cacheKey = `${skill.id}:${relPath}`;
     if (dynamicFileContent[cacheKey] !== undefined) {
       return;
     }
     setLoadingFilePath(relPath);
     try {
+      if (skill.isBuiltin) {
+        const lazyContent = await loadBuiltinSkillFile(skill.id, relPath);
+        if (lazyContent !== null) {
+          setDynamicFileContent((prev) => ({ ...prev, [cacheKey]: lazyContent }));
+          return;
+        }
+      }
       const resp = await fetch(`/skills/${skill.id}/${relPath}`);
       if (resp.ok) {
         const text = await resp.text();
@@ -857,12 +914,45 @@ export function PluginsAndSkillsPage({
     ) {
       return inspectedSkill.bundledFileContents[inspectorActiveNode];
     }
-    if (inspectorActiveNode === "SKILL.md") {
-      return inspectedSkill.prompt;
+    const cachedPayload = loadedSkillPayloads[inspectedSkill.id];
+    if (cachedPayload) {
+      if (inspectorActiveNode === "SKILL.md") {
+        return cachedPayload.skillMd;
+      }
+      if (cachedPayload.bundledFileContents[inspectorActiveNode] !== undefined) {
+        return cachedPayload.bundledFileContents[inspectorActiveNode];
+      }
     }
     const cacheKey = `${inspectedSkill.id}:${inspectorActiveNode}`;
-    return dynamicFileContent[cacheKey] || "";
-  }, [inspectedSkill, inspectorActiveNode, dynamicFileContent]);
+    if (dynamicFileContent[cacheKey] !== undefined) {
+      return dynamicFileContent[cacheKey];
+    }
+    if (inspectorActiveNode === "SKILL.md") {
+      return (
+        getHydratedBuiltinSkillPrompt(inspectedSkill.id) ?? inspectedSkill.prompt
+      );
+    }
+    return "";
+  }, [inspectedSkill, inspectorActiveNode, loadedSkillPayloads, dynamicFileContent]);
+
+  // In en/ja the pre-hydration placeholder prompt is Chinese overviewZh; hide it
+  // until the lazy SKILL.md payload resolves instead of leaking zh-CN text.
+  const inspectedHydratedPrompt = inspectedSkill
+    ? getHydratedBuiltinSkillPrompt(inspectedSkill.id)
+    : undefined;
+  const unhydratedBuiltinPromptHidden = Boolean(
+    inspectedSkill?.isBuiltin &&
+      locale !== "zh-CN" &&
+      !inspectedHydratedPrompt &&
+      !loadedSkillPayloads[inspectedSkill.id]?.skillMd
+  );
+  const inspectedPromptPreview = inspectedSkill
+    ? (loadedSkillPayloads[inspectedSkill.id]?.skillMd ??
+      inspectedHydratedPrompt ??
+      (unhydratedBuiltinPromptHidden
+        ? t("shell.pluginsPage.promptPreviewLoading")
+        : inspectedSkill.prompt))
+    : "";
 
   // 导入/导出与通过链接添加面板状态
   const [importPanelOpen, setImportPanelOpen] = useState(false);
@@ -1390,7 +1480,17 @@ export function PluginsAndSkillsPage({
 
   const handleCopyPrompt = async (skill: AgentSkill) => {
     try {
-      await navigator.clipboard.writeText(skill.prompt);
+      let text = skill.prompt;
+      if (skill.isBuiltin) {
+        const cached = loadedSkillPayloads[skill.id];
+        if (cached?.skillMd) {
+          text = cached.skillMd;
+        } else {
+          const loaded = await loadBuiltinSkillPayload(skill.id);
+          if (loaded?.skillMd) text = loaded.skillMd;
+        }
+      }
+      await navigator.clipboard.writeText(text);
       setCopiedSkillId(skill.id);
       setTimeout(() => setCopiedSkillId(null), 2000);
     } catch {
@@ -1430,6 +1530,7 @@ export function PluginsAndSkillsPage({
       if (!skillSearch.trim()) return true;
       const q = skillSearch.toLowerCase();
       const loc = localizeAgentSkillForDisplay(item, locale);
+      const hydratedPrompt = getHydratedBuiltinSkillPrompt(item.id) ?? "";
       return (
         item.name.toLowerCase().includes(q) ||
         loc.name.toLowerCase().includes(q) ||
@@ -1437,10 +1538,21 @@ export function PluginsAndSkillsPage({
         item.description.toLowerCase().includes(q) ||
         loc.description.toLowerCase().includes(q) ||
         (item.slashCommand && item.slashCommand.toLowerCase().includes(q)) ||
-        item.prompt.toLowerCase().includes(q)
+        item.prompt.toLowerCase().includes(q) ||
+        hydratedPrompt.toLowerCase().includes(q)
       );
     });
-  }, [skills, skillFilter, skillSearch, locale]);
+    // skillHydrationVersion re-checks the hydrated SKILL.md bodies once loaded
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skills, skillFilter, skillSearch, locale, skillHydrationVersion]);
+
+  // Searching for operators or libraries that only appear in SKILL.md needs the
+  // lazy payload chunk; hydrate once per search session.
+  useEffect(() => {
+    if (!skillSearch.trim() || searchHydrationRequestedRef.current) return;
+    searchHydrationRequestedRef.current = true;
+    void hydrateAllBuiltinSkillPrompts();
+  }, [skillSearch]);
 
   const [inspectedHubSkill, setInspectedHubSkill] =
     useState<ExtensionRegistryEntry | null>(null);
@@ -3251,7 +3363,7 @@ export function PluginsAndSkillsPage({
                             data-testid={`prompt-content-${inspectedSkill.id}`}
                             className="max-h-56 overflow-y-auto rounded-sp-sm bg-sp-card border border-sp-line p-3 font-mono text-xs text-sp-text leading-relaxed whitespace-pre-wrap select-text"
                           >
-                            {inspectedSkill.prompt}
+                            {inspectedPromptPreview}
                           </div>
                         </div>
                       </div>
@@ -3263,11 +3375,22 @@ export function PluginsAndSkillsPage({
                           </code>
                           <button
                             type="button"
+                            data-testid="inspector-copy-file-content-btn"
                             onClick={async () => {
                               try {
-                                await navigator.clipboard.writeText(
-                                  currentInspectedFileText,
-                                );
+                                let text = currentInspectedFileText;
+                                if (
+                                  inspectorActiveNode === "SKILL.md" &&
+                                  inspectedSkill.isBuiltin &&
+                                  !inspectedHydratedPrompt &&
+                                  !loadedSkillPayloads[inspectedSkill.id]?.skillMd
+                                ) {
+                                  const payload = await loadBuiltinSkillPayload(
+                                    inspectedSkill.id,
+                                  );
+                                  if (payload?.skillMd) text = payload.skillMd;
+                                }
+                                await navigator.clipboard.writeText(text);
                               } catch {
                                 // ignore
                               }
@@ -3283,7 +3406,10 @@ export function PluginsAndSkillsPage({
                           </div>
                         ) : (
                           <pre className="max-h-96 overflow-y-auto rounded-sp-sm bg-sp-card border border-sp-line p-3 font-mono text-xs text-sp-text leading-relaxed whitespace-pre-wrap">
-                            {currentInspectedFileText}
+                            {unhydratedBuiltinPromptHidden &&
+                            inspectorActiveNode === "SKILL.md"
+                              ? t("shell.pluginsPage.promptPreviewLoading")
+                              : currentInspectedFileText}
                           </pre>
                         )}
                       </div>

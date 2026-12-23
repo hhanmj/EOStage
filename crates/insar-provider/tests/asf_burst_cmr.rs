@@ -550,6 +550,21 @@ fn default_burst_search_elapsed_budget_covers_complete_desktop_pagination() {
 }
 
 #[test]
+fn asf_burst_path_and_swath_are_cmr_attributes() {
+    let mut search = query(None);
+    search.relative_orbit = Some(139);
+    search.burst.as_mut().unwrap().subswath = Some("IW3".into());
+    let page = build_burst_cmr_query(&search)
+        .unwrap()
+        .page_params("", 1, 250);
+    for value in ["int,PATH_NUMBER,139", "string,SUBSWATH_NAME,IW3"] {
+        assert!(page.contains(&("attribute[]".into(), value.into())));
+    }
+    search.relative_orbit = Some(176);
+    assert!(build_burst_cmr_query(&search).is_err());
+}
+
+#[test]
 fn rejects_every_burst_query_field_that_the_formal_route_cannot_honor() {
     type ValueMutation = Box<dyn Fn(&mut Value)>;
     let cases: Vec<(&str, ValueMutation)> = vec![
@@ -558,20 +573,12 @@ fn rejects_every_burst_query_field_that_the_formal_route_cannot_honor() {
             Box::new(|value| value["burst"]["burst_id"] = json!("legacy-id")),
         ),
         (
-            "burst.subswath",
-            Box::new(|value| value["burst"]["subswath"] = json!("IW3")),
-        ),
-        (
             "burst.burst_index",
             Box::new(|value| value["burst"]["burst_index"] = json!(0)),
         ),
         (
             "look_direction",
             Box::new(|value| value["look_direction"] = json!("RIGHT")),
-        ),
-        (
-            "relative_orbit",
-            Box::new(|value| value["relative_orbit"] = json!(139)),
         ),
         ("frame", Box::new(|value| value["frame"] = json!(1))),
         (

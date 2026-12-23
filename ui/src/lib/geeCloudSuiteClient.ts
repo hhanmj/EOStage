@@ -745,7 +745,6 @@ export function resolveSessionIdFromWorkspaceId(
   if (!sid || sid === "draft") return null;
   return sid;
 }
-
 // ============================================================================
 // Workspace-Bucketed Cloud Layer Facade (backed exclusively by `mapLayerStore`)
 // ============================================================================
@@ -814,6 +813,46 @@ export function pushGeeMapLayer(
   return pushWorkspaceCloudLayer(input, autoZoom, workspaceId);
 }
 
+export function formatCompactGeeDateRangeTag(
+  startDate?: string | null,
+  endDate?: string | null
+): string {
+  const s = (startDate ?? "").trim();
+  const e = (endDate ?? "").trim();
+  if (!s && !e) return "";
+  if (s && !e) return s;
+  if (!s && e) return e;
+  if (s === e) return s;
+  const sMatch = s.match(/^(\d{4})-(\d{2})(?:-\d{2})?$/);
+  const eMatch = e.match(/^(\d{4})-(\d{2})(?:-\d{2})?$/);
+  if (sMatch && eMatch) {
+    if (sMatch[1] === eMatch[1]) {
+      return sMatch[2] === eMatch[2]
+        ? `${sMatch[1]}-${sMatch[2]}`
+        : `${sMatch[1]}-${sMatch[2]}~${eMatch[2]}`;
+    }
+    return `${sMatch[1]}-${sMatch[2]}~${eMatch[1]}-${eMatch[2]}`;
+  }
+  return `${s}~${e}`;
+}
+
+export function resolveGeeArtifactDisplayTitle(record: GeeArtifactRecord): string {
+  const baseTitle = (record.title ?? "").trim();
+  const tr = record.data_layer_record?.time_range;
+  const startDate = record.start_date ?? (tr?.is_timeless ? null : tr?.start_date) ?? null;
+  const endDate = record.end_date ?? (tr?.is_timeless ? null : tr?.end_date) ?? null;
+  const tag = formatCompactGeeDateRangeTag(startDate, endDate);
+  if (!tag || !baseTitle) return baseTitle;
+  if (baseTitle.includes(tag) || (startDate && baseTitle.includes(startDate))) {
+    return baseTitle;
+  }
+  const trailingParen = baseTitle.match(/^(.*)\(([^()]+)\)\s*$/);
+  if (trailingParen) {
+    return `${trailingParen[1].trim()} (${trailingParen[2].trim()} · ${tag})`;
+  }
+  return `${baseTitle} (${tag})`;
+}
+
 export function pushGeeArtifactToMap(
   record: GeeArtifactRecord,
   mode: "single" | "swipe" = "single",
@@ -821,6 +860,7 @@ export function pushGeeArtifactToMap(
   options?: { createdAtEventSeq?: number | null; autoZoom?: boolean }
 ): void {
   const createdAtEventSeq = options?.createdAtEventSeq ?? null;
+  const displayTitle = resolveGeeArtifactDisplayTitle(record);
   if (
     mode === "swipe" &&
     (record.before_tile_url_template || record.before_preview_data_url) &&
@@ -830,7 +870,7 @@ export function pushGeeArtifactToMap(
     const afterId = `${record.artifact_id}-after`;
     const beforeLayer: GeeMapLayerItem = {
       id: beforeId,
-      title: t("mapWorkbench.gee.beforePeriodSuffix", { title: record.title }),
+      title: t("mapWorkbench.gee.beforePeriodSuffix", { title: displayTitle }),
       datasetId: record.dataset_id,
       operation: "before",
       bbox: record.bbox,
@@ -848,7 +888,7 @@ export function pushGeeArtifactToMap(
     };
     const afterLayer: GeeMapLayerItem = {
       id: afterId,
-      title: t("mapWorkbench.gee.afterPeriodSuffix", { title: record.title }),
+      title: t("mapWorkbench.gee.afterPeriodSuffix", { title: displayTitle }),
       datasetId: record.dataset_id,
       operation: "after",
       bbox: record.bbox,
@@ -877,7 +917,7 @@ export function pushGeeArtifactToMap(
   pushGeeMapLayer(
     {
       id: record.artifact_id,
-      title: record.title,
+      title: displayTitle,
       datasetId: record.dataset_id,
       operation: record.operation,
       bbox: record.bbox,

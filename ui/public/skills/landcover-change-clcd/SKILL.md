@@ -22,3 +22,8 @@ description: "Long-term 30m land cover transition matrix and hazard exposure ana
 | `9` | Wetland | 湿地 | 沿海/内陆湿地水位与沉降耦合 |
 
 转移矩阵计算代码与 InSAR 建成区沉降暴露统计见 [references/whu-clcd-transition-matrix.md](references/whu-clcd-transition-matrix.md)。
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required: the WHU CLCD product is published on a public Zenodo record and the desktop CLCD tooling downloads it without any login; local CLCD or WorldCover rasters and InSAR fields need none.
+- **Out of scope**: Do not use for sub-annual crop monitoring, for classifying new imagery, or for attributing land-cover change to deformation without independent evidence.

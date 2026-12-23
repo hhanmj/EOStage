@@ -394,7 +394,7 @@ def main():
         pr = run_summary[config]["pass_rate"]["mean"]
         label = config.replace("_", " ").title()
         print(f"  {label}: {pr*100:.1f}% pass rate")
-    print(f"  Delta:         {delta.get('pass_rate', '—')}")
+    print(f"  Delta:         {delta.get('pass_rate', '-')}")
 
 
 if __name__ == "__main__":

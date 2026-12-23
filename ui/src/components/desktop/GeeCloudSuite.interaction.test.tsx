@@ -1298,7 +1298,7 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
 
   assert.equal(resolveAgentToolDisplayName("gee_cloud_analyze"), "GEE Live Cloud Analysis");
   assert.ok(liveView.getByText("GEE Catalog Search (Official + Community)"));
-  assert.ok(liveView.getByText("Approve & Run Script"));
+  assert.ok(liveView.getByText("Approve & Run Cloud Analysis"));
   assert.ok(liveView.getByText("GEE Cloud Layer Stack (1)"));
   assert.ok(liveView.getByText(/Partner Research \(Partner\) · 150h \/ month/));
   assert.ok(liveView.getByText(/Cardless free research mode active/));
@@ -1327,7 +1327,7 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
   });
   await settle(40);
   const pushedEn = getGeeLayerStoreSnapshot().layers.find((l) => l.id === "art-live-locale");
-  assert.equal(pushedEn?.title, "Harmonized Sentinel-2 Surface Reflectance");
+  assert.equal(pushedEn?.title, "Harmonized Sentinel-2 Surface Reflectance (2025-05~06)");
 
   // Switch live to Japanese (`ja`)
   await act(async () => {
@@ -1337,7 +1337,7 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
 
   assert.equal(resolveAgentToolDisplayName("gee_cloud_analyze"), "GEE クラウドリアルタイム解析");
   assert.ok(liveView.getByText("GEE 全カタログ検索（公式＋コミュニティ）"));
-  assert.ok(liveView.getByText("承認してスクリプトを実行"));
+  assert.ok(liveView.getByText("承認してクラウド解析を実行"));
   assert.ok(liveView.getByText("GEE クラウド解析レイヤースタック (2)"));
   assert.ok(liveView.getByText(/パートナー研究枠 \(Partner\) · 月間 150 時間/));
   assert.ok(liveView.getByText(/現在はカード登録不要の無料研究モード/));
@@ -2358,11 +2358,22 @@ test("De-editorized Cloud Analysis Plan card & non-manual Agent workspace swipe 
   // Read-only provenance drawer is collapsed by default and contains ZERO editable code editors
   assert.equal(cardView.queryByTestId("gee-script-code-preview"), null);
   assert.equal(cardView.container.querySelector("textarea"), null);
-  await act(async () => {
-    fireEvent.click(cardView.getByTestId("cloud-analysis-provenance-toggle"));
-  });
-  assert.ok(cardView.getByTestId("gee-script-code-preview").textContent?.includes("COPERNICUS/S2_SR_HARMONIZED"));
-  assert.equal(cardView.container.querySelector("textarea"), null);
+  assert.ok(cardView.getByText("批准并执行云端分析"));
+  let scrollIntoViewCalled = 0;
+  const origScrollIntoView = window.HTMLElement.prototype.scrollIntoView;
+  window.HTMLElement.prototype.scrollIntoView = () => {
+    scrollIntoViewCalled += 1;
+  };
+  try {
+    await act(async () => {
+      fireEvent.click(cardView.getByTestId("cloud-analysis-provenance-toggle"));
+    });
+    assert.ok(cardView.getByTestId("gee-script-code-preview").textContent?.includes("COPERNICUS/S2_SR_HARMONIZED"));
+    assert.equal(cardView.container.querySelector("textarea"), null);
+    assert.ok(scrollIntoViewCalled >= 1, "expanding provenance drawer should smoothly scroll into view");
+  } finally {
+    window.HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+  }
   cardView.unmount();
 
   // Non-manual Agent workspace enables cloud layers & swipe controls without leaking to manual

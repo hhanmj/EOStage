@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -354,6 +354,19 @@ export function GeeScriptConfirmCard({
   const [scriptDoneResult, setScriptDoneResult] = useState<Record<string, any> | null>(null);
   const [downloadDoneSummary, setDownloadDoneSummary] = useState<Record<string, any> | null>(null);
   const [showCode, setShowCode] = useState(false);
+  const provenanceDrawerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showCode) return;
+    const node = provenanceDrawerRef.current;
+    if (node && typeof node.scrollIntoView === "function") {
+      try {
+        node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } catch {
+        // Ignore in synthetic jsdom environments that reject smooth options
+      }
+    }
+  }, [showCode]);
   const [resolvedPreview, setResolvedPreview] = useState<{
     approvalId: string;
     script: string | null;
@@ -645,7 +658,7 @@ export function GeeScriptConfirmCard({
         )}
 
         {showCode && (codeText || awaitingRedactedHydration) && (
-          <div className="flex flex-col gap-1">
+          <div ref={provenanceDrawerRef} className="flex flex-col gap-1">
             <span className="text-xs text-sp-text-muted">{t("agent.gee.provenanceDrawerHint")}</span>
             <pre
               data-testid="gee-script-code-preview"

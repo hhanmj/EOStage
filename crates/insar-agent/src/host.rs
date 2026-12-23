@@ -895,6 +895,12 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
         let summary = match tool.tool_id.as_str() {
             "service_readiness" => {
                 let raw = self.service.application_service_readiness()?;
+                // `AgentReadinessOutput` is a closed contract with the single
+                // `category` field, and the sanitized readiness diagnostics the
+                // application service now exposes (`credential_presence`,
+                // `upstream_status`) stay on that application payload. Agent
+                // trace safety also rejects any key naming credential material,
+                // so presence data must not be forwarded into a run summary.
                 json!({"category": if raw.get("status").and_then(Value::as_str) == Some("store_ready") { "ready" } else { "failed" }})
             }
             "capabilities_get" => self.service.application_provider_capabilities()?,

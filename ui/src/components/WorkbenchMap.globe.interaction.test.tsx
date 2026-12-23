@@ -3368,9 +3368,10 @@ test("Real-E2E: duplicate static gee-composite geodataRasterOverlay is suppresse
         "static geodata image source must not mount over live GEE XYZ tiles",
       );
       const panel = view.getByTestId("gee-layer-stack-panel");
+      const bottomPx = Number.parseInt(panel.parentElement?.style.bottom || "0", 10);
       assert.ok(
-        panel.parentElement?.className.includes("bottom-[5.25rem]"),
-        `GeeLayerStackHud must sit above bottom-left legend dock, got: ${panel.parentElement?.className}`,
+        bottomPx >= 84,
+        `GeeLayerStackHud must sit above bottom-left legend dock (>=84px), got: ${panel.parentElement?.style.bottom}`,
       );
     });
   } finally {
