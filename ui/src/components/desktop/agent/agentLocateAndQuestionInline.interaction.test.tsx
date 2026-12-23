@@ -490,7 +490,16 @@ test("Agent locate-map & inline ask_user_question UX regressions", async (suite)
       assert.strictEqual(
         turnToggles.length,
         2,
-        "turn process timeline must split into pre-question and post-question segments"
+        "turn process timeline must show continuation header when post-question tool calls exist"
+      );
+      assert.strictEqual(
+        turnToggles[1].getAttribute("data-turn-continuation"),
+        "true",
+        "post-question work block must be labeled as a continuation of the same turn"
+      );
+      assert.ok(
+        turnToggles[1].textContent?.includes("继续工作"),
+        `expected continuation label, got: ${turnToggles[1].textContent}`
       );
 
       // Assert strict chronological DOM order:
@@ -942,6 +951,227 @@ test("Agent locate-map & inline ask_user_question UX regressions", async (suite)
           window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }
         ).__TAURI_INTERNALS__ = originalTauri;
       }
+    }
+  );
+
+  await suite.test(
+    "8. Stepped 1-by-1 multi-question wizard: shows only 1 question at a time, auto-advances on single-select, supports Back/ArrowLeft/ArrowRight, submits all answers together, and settles compactly",
+    async () => {
+      const submitted: Array<{ answers: AgentQuestionAnswer[]; summary: string }> = [];
+      const wizardView = render(
+        <AgentQuestionCard
+          questionId="q-wizard"
+          titleZh="确认检索参数"
+          questionZh="请确认轨道与时间范围"
+          questions={[
+            {
+              id: "orbit",
+              header_zh: "轨道方向",
+              question_zh: "选择优先轨道方向：",
+              multi_select: false,
+              allow_custom: true,
+              options: [
+                { label_zh: "升轨", value: "ASCENDING", recommended: true },
+                { label_zh: "降轨", value: "DESCENDING" },
+              ],
+            },
+            {
+              id: "window",
+              header_zh: "时间范围",
+              question_zh: "选择时间窗口：",
+              multi_select: false,
+              allow_custom: true,
+              options: [
+                { label_zh: "近 3 个月", value: "3m", recommended: true },
+                { label_zh: "近 1 年", value: "1y" },
+              ],
+            },
+          ]}
+          options={[]}
+          onSubmitAnswers={(ans, summary) => {
+            submitted.push({ answers: ans, summary });
+          }}
+        />
+      );
+
+      // Step 1/2: only question 0 is visible
+      const card = wizardView.getByTestId("agent-question-card");
+      assert.strictEqual(card.getAttribute("data-active-step"), "1/2");
+      assert.ok(wizardView.getByTestId("agent-question-item-0"));
+      assert.ok(wizardView.queryByTestId("agent-question-item-1") === null);
+
+      // Click Q1 option 0 -> auto-advances to step 2/2 without submitting yet
+      fireEvent.click(wizardView.getByTestId("agent-question-option-0"));
+      assert.strictEqual(submitted.length, 0);
+      assert.strictEqual(card.getAttribute("data-active-step"), "2/2");
+      assert.ok(wizardView.getByTestId("agent-question-item-1"));
+      assert.ok(wizardView.queryByTestId("agent-question-item-0") === null);
+
+      // Back button returns to step 1/2 preserving previous selection
+      fireEvent.click(wizardView.getByTestId("agent-question-prev-btn"));
+      assert.strictEqual(card.getAttribute("data-active-step"), "1/2");
+      assert.strictEqual(
+        wizardView.getByTestId("agent-question-option-0").getAttribute("aria-pressed"),
+        "true"
+      );
+
+      // ArrowRight returns to step 2/2; selecting Q2 option 1 auto-submits all answers together
+      fireEvent.keyDown(card, { key: "ArrowRight" });
+      assert.strictEqual(card.getAttribute("data-active-step"), "2/2");
+      fireEvent.click(wizardView.getByTestId("agent-question-1-option-1"));
+      assert.strictEqual(submitted.length, 1);
+      assert.strictEqual(submitted[0].answers.length, 2);
+      assert.deepStrictEqual(submitted[0].answers[0].values, ["ASCENDING"]);
+      assert.deepStrictEqual(submitted[0].answers[1].values, ["1y"]);
+      assert.ok(submitted[0].summary.includes("轨道方向：升轨"));
+      assert.ok(submitted[0].summary.includes("时间范围：近 1 年"));
+      cleanup();
+
+      // Settled multi-question card is compact by default (no sprawling unselected pills)
+      const settled = render(
+        <AgentQuestionCard
+          questionId="q-wizard"
+          titleZh="确认检索参数"
+          questionZh="请确认轨道与时间范围"
+          status="answered"
+          readOnly={true}
+          answers={submitted[0].answers}
+          answerSummaryZh={submitted[0].summary}
+          questions={[
+            {
+              id: "orbit",
+              header_zh: "轨道方向",
+              question_zh: "选择优先轨道方向：",
+              options: [
+                { label_zh: "升轨", value: "ASCENDING", recommended: true },
+                { label_zh: "降轨", value: "DESCENDING" },
+              ],
+            },
+            {
+              id: "window",
+              header_zh: "时间范围",
+              question_zh: "选择时间窗口：",
+              options: [
+                { label_zh: "近 3 个月", value: "3m", recommended: true },
+                { label_zh: "近 1 年", value: "1y" },
+              ],
+            },
+          ]}
+          options={[]}
+        />
+      );
+      assert.ok(settled.queryByTestId("agent-question-option-0") === null);
+      assert.ok(settled.getByTestId("agent-question-answer-summary").textContent?.includes("轨道方向：升轨"));
+      fireEvent.click(settled.getByTestId("agent-question-expand-details"));
+      assert.ok(settled.getByTestId("agent-question-option-0"));
+      assert.ok(settled.getByTestId("agent-question-1-option-1"));
+    }
+  );
+
+  await suite.test(
+    "9. Post-answer reply with ONLY thinking (0 post-question tool calls) renders NO restarted '已工作' timer below the answered card",
+    async () => {
+      installBridge({
+        runsList: async () => [
+          {
+            run_id: "run-no-post-tools",
+            session_id: "sess-ux-inline",
+            status: "completed",
+            started_at: "2026-12-23T05:00:01Z",
+            ended_at: "2026-12-23T05:00:06Z",
+          },
+        ],
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0
+            ? {
+                events: [
+                  {
+                    seq: 1,
+                    ts: "2026-12-23T05:00:01Z",
+                    kind: "message",
+                    payload: {
+                      run_id: "run-no-post-tools",
+                      role: "user",
+                      text: "帮我确认轨道方向",
+                      context: null,
+                    },
+                  },
+                  {
+                    seq: 2,
+                    ts: "2026-12-23T05:00:02Z",
+                    kind: "tool_round",
+                    payload: {
+                      run_id: "run-no-post-tools",
+                      call_id: "call-pre-only",
+                      tool_id: "admin_boundary_search",
+                      status: "done",
+                      duration_ms: 250,
+                      summary_zh: "找到那曲市色尼区",
+                    },
+                  },
+                  {
+                    seq: 3,
+                    ts: "2026-12-23T05:00:03Z",
+                    kind: "question_card",
+                    payload: {
+                      run_id: "run-no-post-tools",
+                      question_id: "q-no-post-tools",
+                      title_zh: "确认轨道方向",
+                      question_zh: "选择轨道：",
+                      status: "answered",
+                      answer_summary_zh: "降轨",
+                      answers: [{ question_id: "q1", values: ["DESCENDING"], labels_zh: ["降轨"] }],
+                      options: [
+                        { label_zh: "升轨", value: "ASCENDING", recommended: true },
+                        { label_zh: "降轨", value: "DESCENDING" },
+                      ],
+                    },
+                  },
+                  {
+                    seq: 4,
+                    ts: "2026-12-23T05:00:05Z",
+                    kind: "thinking",
+                    payload: {
+                      run_id: "run-no-post-tools",
+                      step_index: 2,
+                      status: "done",
+                      text: "用户已选降轨，直接总结方案。",
+                      thinking_ms: 950,
+                    },
+                  },
+                  {
+                    seq: 5,
+                    ts: "2026-12-23T05:00:06Z",
+                    kind: "conclusion",
+                    payload: {
+                      run_id: "run-no-post-tools",
+                      text: "已按降轨方案为你准备完成。",
+                      claims: [],
+                    },
+                  },
+                ],
+                cursor: 5,
+              }
+            : { events: [], cursor },
+      });
+
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-ux-inline" />);
+      const qCard = await waitFor(() => view.getByTestId("agent-question-card"));
+      const replyEl = await waitFor(() => view.getByText("已按降轨方案为你准备完成。"));
+
+      // Only the pre-question process block should render a '已工作' header
+      const turnToggles = view.getAllByTestId("agent-turn-process-toggle");
+      assert.strictEqual(
+        turnToggles.length,
+        1,
+        "must NOT render a second '已工作 X 秒' header below the answered card when there are 0 post-question tool calls"
+      );
+      assert.ok(isStrictlyAfter(turnToggles[0], qCard));
+
+      // Lightweight inline thinking toggle renders directly below answered card and above reply
+      const postThink = view.getByTestId("agent-thinking-toggle");
+      assert.ok(isStrictlyAfter(qCard, postThink));
+      assert.ok(isStrictlyAfter(postThink, replyEl));
     }
   );
 });

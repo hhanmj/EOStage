@@ -667,6 +667,7 @@ interface TurnWorkProcessTreeProps {
   toolStepCount: number;
   runningToolHint: string | null;
   liveSummaryPreview: string | null;
+  isContinuation?: boolean;
   children: React.ReactNode;
 }
 
@@ -685,11 +686,13 @@ function TurnWorkProcessTree({
   toolStepCount,
   runningToolHint,
   liveSummaryPreview,
+  isContinuation = false,
   children,
 }: TurnWorkProcessTreeProps) {
   return (
     <div
       data-testid="agent-turn-process-block"
+      data-turn-continuation={isContinuation ? "true" : "false"}
       className="flex flex-col gap-1 w-full"
     >
       <UnifiedTurnProcessHeader
@@ -708,6 +711,7 @@ function TurnWorkProcessTree({
         toolStepCount={toolStepCount}
         runningToolHint={runningToolHint}
         liveSummaryPreview={liveSummaryPreview}
+        isContinuation={isContinuation}
       />
       {isExpanded && (
         <div
@@ -4183,6 +4187,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         leadingInlineThinking: { text: string; durationMs: number | null } | null;
         trailingInlineThinking: { text: string; durationMs: number | null } | null;
         ownsActiveLiveDelta: boolean;
+        isContinuation: boolean;
       }
     >();
     const nonFirstCollapsibleSet = new Set<number>();
@@ -4730,6 +4735,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         }
 
+        const segIsContinuation = hasQuestionInTurn && segIdx > 0 && segIsAfterLastQuestion;
+        const segIsInlineOnlyContinuation =
+          hasQuestionInTurn &&
+          segIdx > 0 &&
+          segIsAfterLastQuestion &&
+          segToolStepCount === 0 &&
+          segIndices.every((sIdx) => classifiedItems[sIdx].kind === "thinking");
+
         const segIsActive = hasQuestionInTurn
           ? segIsAfterLastQuestion && effectiveTurnActive
           : effectiveTurnActive;
@@ -4743,7 +4756,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
           ? durationMs
           : segments.length === 1 && segIsAfterLastQuestion
             ? durationMs
-            : Math.max(segSumThinkingMs + segSumToolMs, segIsActive ? durationMs : 0);
+            : segIsContinuation
+              ? segSumThinkingMs + segSumToolMs
+              : Math.max(segSumThinkingMs + segSumToolMs, segIsActive ? durationMs : 0);
+
+        // 提问后若无新工具调用（仅有简短思考），不渲染独立的「已工作 X.X 秒」新计时条；
+        // 直接把思考块以轻量单行「思考 · 持续了 X.X 秒」内联在回答后的卡片下方，保持同一轮连贯感。
+        if (segIsInlineOnlyContinuation) {
+          return;
+        }
 
         const isExpanded =
           expandedTurns[segKey] !== undefined
@@ -4789,6 +4810,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           leadingInlineThinking: isLastSegment ? effectiveLeadingInlineThinking : null,
           trailingInlineThinking: isLastSegment ? effectiveTrailingInlineThinking : null,
           ownsActiveLiveDelta,
+          isContinuation: segIsContinuation,
         });
 
         for (const cIdx of segIndices) {
@@ -7905,6 +7927,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               toolStepCount={processGroup.toolStepCount}
                               runningToolHint={processGroup.runningToolHint}
                               liveSummaryPreview={liveSummaryPreview}
+                              isContinuation={processGroup.isContinuation}
                             >
                               {processGroup.leadingInlineThinking && (
                                 <AgentThinkingCard

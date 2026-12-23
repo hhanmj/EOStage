@@ -2,14 +2,27 @@
  * AgentQuestionCard.tsx
  * Unified interactive inline clarification & filter-confirmation card for `ask_user_question`.
  * - Renders inline at the exact chronological position in the conversation stream.
- * - Supports 1..4 structured questions (single or multi-select + inline custom "Other" note)
- *   with vertical numbered option rows, subtle hover/selected states, and keyboard selection.
- * - Smoothly settles in place into a compact read-only Q&A summary once answered, skipped,
- *   superseded, cancelled, or viewed in history.
+ * - Multi-question prompts run as a compact stepped 1-by-1 wizard (only one question
+ *   visible at a time) with step indicator dots/counter, Back/Next controls, and
+ *   ArrowLeft/ArrowRight navigation so the card never overflows behind the composer.
+ * - Smoothly settles in place into a sleek 1-2 line compact Q&A summary once answered,
+ *   skipped, superseded, cancelled, or viewed in history, with an optional expand toggle
+ *   to inspect the original options.
  */
 
 import React, { useMemo, useRef, useState } from "react";
-import { Check, CheckCircle2, CornerDownLeft, HelpCircle, Lock, MessageSquarePlus, MinusCircle } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CornerDownLeft,
+  HelpCircle,
+  Lock,
+  MessageSquarePlus,
+  MinusCircle,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type {
@@ -74,6 +87,13 @@ interface QuestionDraft {
   customText: string;
 }
 
+const EMPTY_DRAFT: QuestionDraft = { values: [], customActive: false, customText: "" };
+
+function draftHasAnswer(draft: QuestionDraft | undefined): boolean {
+  if (!draft) return false;
+  return draft.values.length > 0 || (draft.customActive && draft.customText.trim().length > 0);
+}
+
 export function AgentQuestionCard({
   questionZh,
   options,
@@ -102,8 +122,11 @@ export function AgentQuestionCard({
   const [internalSelected, setInternalSelected] = useState<string | null>(null);
   const [internalMulti, setInternalMulti] = useState<string[]>([]);
   const [draftByQid, setDraftByQid] = useState<Record<string, QuestionDraft>>({});
+  const [activeQuestionIdx, setActiveQuestionIdx] = useState<number>(0);
   const [activeOptionIdx, setActiveOptionIdx] = useState<number>(-1);
+  const [settledExpanded, setSettledExpanded] = useState<boolean>(false);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pendingFocusFirstRef = useRef<boolean>(false);
 
   const normalizedQuestions: AgentQuestionItem[] = useMemo(() => {
     if (questions && questions.length > 0) {
@@ -121,7 +144,13 @@ export function AgentQuestionCard({
     ];
   }, [allowCustom, multiSelect, options, questionZh, questions, titleZh]);
 
-  const isMultiQuestion = normalizedQuestions.length > 1;
+  const totalQuestions = normalizedQuestions.length;
+  const isMultiQuestion = totalQuestions > 1;
+  const safeQuestionIdx = Math.max(0, Math.min(activeQuestionIdx, totalQuestions - 1));
+  const currentQuestion = normalizedQuestions[safeQuestionIdx];
+  const isFirstQuestion = safeQuestionIdx === 0;
+  const isLastQuestion = safeQuestionIdx === totalQuestions - 1;
+
   const settledStatus: AgentQuestionStatus | null =
     status && status !== "waiting"
       ? status
@@ -131,6 +160,7 @@ export function AgentQuestionCard({
           ? "answered"
           : null;
   const isLocked = Boolean(readOnly || settledStatus !== null);
+  const isDismissed = Boolean(dismissed || settledStatus === "dismissed");
   const interactionDisabled = Boolean(isLocked || disabled || submitting);
 
   const effectiveSelected =
@@ -142,23 +172,9 @@ export function AgentQuestionCard({
     ? effectiveMulti.length > 0
     : Boolean(effectiveSelected && effectiveSelected.trim().length > 0);
   const hasAnySettledSelection = isLocked || hasLegacySelection;
-
   const isStructuredSubmitMode = Boolean(onSubmitAnswers);
-  const hasAnyDraft = Object.values(draftByQid).some(
-    (d) => d.customActive || d.values.length > 0
-  );
-  const showSubmitAction =
-    isStructuredSubmitMode &&
-    !isLocked &&
-    (isMultiQuestion || Boolean(normalizedQuestions[0]?.multi_select) || hasAnyDraft);
-  const showFooterBar =
-    !isLocked &&
-    ((isStructuredSubmitMode && (showSubmitAction || Boolean(onDismiss))) ||
-      (!onSubmitAnswers && Boolean(normalizedQuestions[0]?.multi_select || multiSelect)) ||
-      (!isMultiQuestion && normalizedQuestions[0]?.options.length > 0));
 
-  const getDraft = (qid: string): QuestionDraft =>
-    draftByQid[qid] ?? { values: [], customActive: false, customText: "" };
+  const getDraft = (qid: string): QuestionDraft => draftByQid[qid] ?? EMPTY_DRAFT;
 
   const buildStructuredAnswers = (
     overrideMap?: Record<string, QuestionDraft>
@@ -169,7 +185,7 @@ export function AgentQuestionCard({
     let answeredCount = 0;
 
     for (const q of normalizedQuestions) {
-      const draft = source[q.id] ?? { values: [], customActive: false, customText: "" };
+      const draft = source[q.id] ?? EMPTY_DRAFT;
       const chosenOpts = q.options.filter((opt) => draft.values.includes(opt.value));
       const labelsZh = chosenOpts.map((opt) => opt.label_zh || opt.value);
       const customTrimmed = draft.customActive ? draft.customText.trim() : "";
@@ -189,7 +205,7 @@ export function AgentQuestionCard({
     }
     return {
       list,
-      summary: summaryParts.join("；"),
+      summary: summaryParts.join(" · "),
       answeredCount,
     };
   };
@@ -199,6 +215,25 @@ export function AgentQuestionCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [draftByQid, normalizedQuestions]
   );
+
+  const focusStepFirstOption = (focusFirst = true) => {
+    setActiveOptionIdx(focusFirst ? 0 : -1);
+    pendingFocusFirstRef.current = focusFirst;
+    queueMicrotask(() => {
+      if (pendingFocusFirstRef.current) {
+        pendingFocusFirstRef.current = false;
+        optionRefs.current[0]?.focus();
+      }
+    });
+  };
+
+  const goToQuestion = (targetIdx: number, focusFirst = false) => {
+    const clamped = Math.max(0, Math.min(targetIdx, totalQuestions - 1));
+    if (clamped === safeQuestionIdx) return;
+    optionRefs.current = [];
+    setActiveQuestionIdx(clamped);
+    focusStepFirstOption(focusFirst);
+  };
 
   const handleOptionClick = (q: AgentQuestionItem, opt: AgentQuestionOption) => {
     if (interactionDisabled) return;
@@ -218,25 +253,44 @@ export function AgentQuestionCard({
     }
 
     const qMulti = Boolean(q.multi_select);
-    if (!isMultiQuestion && !qMulti && !getDraft(q.id).customActive) {
+    const curDraft = getDraft(q.id);
+
+    // Single-select without active custom input: seamless progression
+    if (!qMulti && !curDraft.customActive) {
       const nextDraft: QuestionDraft = {
         values: [opt.value],
         customActive: false,
         customText: "",
       };
-      setDraftByQid((prev) => ({ ...prev, [q.id]: nextDraft }));
-      const answer: AgentQuestionAnswer = {
-        question_id: q.id,
-        values: [opt.value],
-        labels_zh: [opt.label_zh || opt.value],
-        custom_text: null,
-      };
-      void onSubmitAnswers([answer], opt.label_zh || opt.value);
+      const nextDraftMap = { ...draftByQid, [q.id]: nextDraft };
+      setDraftByQid(nextDraftMap);
+
+      if (!isMultiQuestion) {
+        const answer: AgentQuestionAnswer = {
+          question_id: q.id,
+          values: [opt.value],
+          labels_zh: [opt.label_zh || opt.value],
+          custom_text: null,
+        };
+        void onSubmitAnswers([answer], opt.label_zh || opt.value);
+        return;
+      }
+
+      if (!isLastQuestion) {
+        goToQuestion(safeQuestionIdx + 1, true);
+        return;
+      }
+
+      const built = buildStructuredAnswers(nextDraftMap);
+      if (built.answeredCount === totalQuestions) {
+        void onSubmitAnswers(built.list, built.summary);
+      }
       return;
     }
 
+    // Multi-select or custom input active: update draft and wait for explicit Next / Submit
     setDraftByQid((prev) => {
-      const cur = prev[q.id] ?? { values: [], customActive: false, customText: "" };
+      const cur = prev[q.id] ?? EMPTY_DRAFT;
       const nextValues = qMulti
         ? cur.values.includes(opt.value)
           ? cur.values.filter((v) => v !== opt.value)
@@ -255,7 +309,7 @@ export function AgentQuestionCard({
   const handleToggleCustom = (q: AgentQuestionItem) => {
     if (interactionDisabled) return;
     setDraftByQid((prev) => {
-      const cur = prev[q.id] ?? { values: [], customActive: false, customText: "" };
+      const cur = prev[q.id] ?? EMPTY_DRAFT;
       return {
         ...prev,
         [q.id]: {
@@ -293,7 +347,7 @@ export function AgentQuestionCard({
   };
 
   const handleCardKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (interactionDisabled || isMultiQuestion) return;
+    if (interactionDisabled) return;
     const target = e.target as HTMLElement | null;
     if (
       target &&
@@ -303,7 +357,23 @@ export function AgentQuestionCard({
     ) {
       return;
     }
-    const q = normalizedQuestions[0];
+
+    if (isMultiQuestion && e.key === "ArrowLeft") {
+      if (!isFirstQuestion) {
+        e.preventDefault();
+        goToQuestion(safeQuestionIdx - 1, true);
+      }
+      return;
+    }
+    if (isMultiQuestion && e.key === "ArrowRight") {
+      if (!isLastQuestion) {
+        e.preventDefault();
+        goToQuestion(safeQuestionIdx + 1, true);
+      }
+      return;
+    }
+
+    const q = currentQuestion;
     if (!q || q.options.length === 0) return;
 
     if (e.key === "ArrowDown") {
@@ -347,7 +417,7 @@ export function AgentQuestionCard({
   const isDocked = variant === "docked";
 
   const statusBadge = (() => {
-    if (dismissed || settledStatus === "dismissed") {
+    if (isDismissed) {
       return { testId: "agent-question-settled-badge", text: t("agent.question.dismissedBadge") };
     }
     if (settledStatus === "answered") {
@@ -400,336 +470,472 @@ export function AgentQuestionCard({
     };
   };
 
-  const settledIcon =
-    dismissed || settledStatus === "dismissed" ? (
-      <MinusCircle className="h-4 w-4 text-sp-text-muted shrink-0" />
-    ) : settledStatus === "answered" ? (
-      <CheckCircle2 className="h-4 w-4 text-sp-accent shrink-0" />
-    ) : (
-      <Lock className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
-    );
+  const settledIcon = isDismissed ? (
+    <MinusCircle className="h-4 w-4 text-sp-text-muted shrink-0" />
+  ) : settledStatus === "answered" ? (
+    <CheckCircle2 className="h-4 w-4 text-sp-accent shrink-0" />
+  ) : (
+    <Lock className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
+  );
 
-  const isDismissed = Boolean(dismissed || settledStatus === "dismissed");
   const headerTitleText =
     titleZh && titleZh.trim().length > 0 ? titleZh : t("agent.question.badge");
   const normalizedSummary = answerSummaryZh?.trim() ?? "";
+
+  // Compact summary line for settled state when no explicit summary string was provided
+  const computedSettledSummary = useMemo(() => {
+    if (normalizedSummary.length > 0) return normalizedSummary;
+    if (!isLocked || isDismissed) return "";
+    const parts: string[] = [];
+    for (const q of normalizedQuestions) {
+      const { values, customText } = resolvedSelectedForQuestion(q);
+      const labels = q.options
+        .filter((opt) => values.includes(opt.value))
+        .map((opt) => opt.label_zh || opt.value);
+      if (customText && customText.trim()) labels.push(customText.trim());
+      if (labels.length > 0) {
+        const prefix = isMultiQuestion && q.header_zh ? `${q.header_zh}：` : "";
+        parts.push(`${prefix}${labels.join("、")}`);
+      }
+    }
+    return parts.join(" · ");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [answers, effectiveMulti, effectiveSelected, isDismissed, isLocked, isMultiQuestion, normalizedQuestions, normalizedSummary]);
+
+  const hasAnyOptionsToInspect = normalizedQuestions.some((q) => q.options.length > 0);
+  const currentDraft = getDraft(currentQuestion.id);
+  const currentIsMulti = Boolean(
+    currentQuestion.multi_select || (!isMultiQuestion && multiSelect)
+  );
+  const currentAllowCustom =
+    currentQuestion.allow_custom !== false && allowCustom !== false;
+  const showNextButton =
+    isStructuredSubmitMode &&
+    !isLocked &&
+    isMultiQuestion &&
+    !isLastQuestion &&
+    (currentIsMulti || currentDraft.customActive);
+  const showSubmitAction =
+    isStructuredSubmitMode &&
+    !isLocked &&
+    ((isMultiQuestion && isLastQuestion) ||
+      (!isMultiQuestion && (currentIsMulti || currentDraft.customActive || currentDraft.values.length > 0)));
+  const showFooterBar =
+    !isLocked &&
+    ((isStructuredSubmitMode &&
+      (Boolean(onDismiss) || (isMultiQuestion && !isFirstQuestion) || showNextButton || showSubmitAction)) ||
+      (!onSubmitAnswers && currentIsMulti) ||
+      currentQuestion.options.length > 0);
+
+  const showCurrentPrompt =
+    currentQuestion.question_zh &&
+    (isMultiQuestion ||
+      !titleZh ||
+      currentQuestion.question_zh.trim() !== titleZh.trim());
+
+  const optionTestId = (qIdx: number, optIdx: number) =>
+    qIdx === 0 ? `agent-question-option-${optIdx}` : `agent-question-${qIdx}-option-${optIdx}`;
+
+  // Ultra-clean compact settled state: 1-2 lines by default with optional expand toggle
+  if (isLocked) {
+    return (
+      <div
+        data-testid="agent-question-card"
+        data-variant={variant}
+        data-status={settledStatus ?? "readonly"}
+        data-question-id={questionId ?? undefined}
+        data-readonly="true"
+        data-dismissed={isDismissed ? "true" : "false"}
+        className={cn(
+          "flex flex-col w-full rounded-xl border border-sp-line/80 bg-sp-surface/60 overflow-hidden transition-colors duration-fast ease-sp",
+          className
+        )}
+      >
+        <div className="flex items-center justify-between gap-2.5 px-3.5 py-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            {settledIcon}
+            <span className="text-xs font-semibold text-sp-text-secondary truncate shrink-0 max-w-[40%]">
+              {headerTitleText}
+            </span>
+            {!isDismissed && computedSettledSummary.length > 0 && (
+              <span
+                data-testid="agent-question-answer-summary"
+                className="min-w-0 truncate rounded-md border border-sp-accent/25 bg-sp-accent/10 px-2 py-0.5 text-xs font-medium text-sp-text select-text"
+                title={t("agent.question.selected", { label: computedSettledSummary })}
+              >
+                {t("agent.question.selected", { label: computedSettledSummary })}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {statusBadge && (
+              <span
+                data-testid={statusBadge.testId}
+                className="text-xs font-medium text-sp-text-muted shrink-0"
+              >
+                {statusBadge.text}
+              </span>
+            )}
+            {hasAnyOptionsToInspect && (
+              <button
+                type="button"
+                data-testid="agent-question-expand-details"
+                aria-expanded={settledExpanded}
+                onClick={() => setSettledExpanded((prev) => !prev)}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-sp-text-muted hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast cursor-pointer shrink-0"
+              >
+                <span>
+                  {settledExpanded
+                    ? t("agent.question.hideOptions")
+                    : t("agent.question.showOptions")}
+                </span>
+                <ChevronDown
+                  className={cn(
+                    "h-3.5 w-3.5 shrink-0 transition-transform duration-fast",
+                    settledExpanded && "rotate-180"
+                  )}
+                />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {settledExpanded && (
+          <div className="flex flex-col gap-2 border-t border-sp-line/60 px-3.5 py-2.5">
+            {normalizedQuestions.map((q, qIdx) => {
+              const { values: qSelectedValues, customText: settledCustomText } =
+                resolvedSelectedForQuestion(q);
+              return (
+                <div
+                  key={`${q.id}-${qIdx}`}
+                  data-testid={`agent-question-item-${qIdx}`}
+                  className={cn(
+                    "flex flex-col gap-1.5",
+                    isMultiQuestion && qIdx > 0 && "pt-2 border-t border-sp-line/60"
+                  )}
+                >
+                  <div className="flex flex-wrap items-baseline gap-1.5">
+                    {isMultiQuestion && (
+                      <span className="text-xs font-semibold text-sp-text-secondary tabular-nums">
+                        {qIdx + 1}. {q.header_zh || ""}
+                      </span>
+                    )}
+                    {q.question_zh && (
+                      <span className="text-xs text-sp-text-secondary select-text">
+                        {q.question_zh}
+                      </span>
+                    )}
+                  </div>
+                  {q.options.length > 0 && (
+                    <div
+                      data-testid={qIdx === 0 ? "agent-question-options" : undefined}
+                      className="flex flex-wrap items-center gap-1.5"
+                    >
+                      {q.options.map((opt, idx) => {
+                        const isSelected = qSelectedValues.includes(opt.value);
+                        return (
+                          <button
+                            key={`${opt.value}-${idx}`}
+                            type="button"
+                            data-testid={optionTestId(qIdx, idx)}
+                            data-option-value={opt.value}
+                            aria-pressed={isSelected}
+                            disabled
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs cursor-default",
+                              isSelected
+                                ? "border-sp-accent/35 bg-sp-accent/10 text-sp-text font-medium"
+                                : "border-transparent bg-sp-surface-muted/50 text-sp-text-muted"
+                            )}
+                          >
+                            {isSelected && <Check className="h-3 w-3 shrink-0 text-sp-accent" />}
+                            <span>{opt.label_zh}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {settledCustomText && settledCustomText.trim() !== computedSettledSummary && (
+                    <div className="text-xs text-sp-text-secondary bg-sp-surface-muted/70 rounded-md px-2.5 py-1 select-text">
+                      {t("agent.question.selected", { label: settledCustomText })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // Active waiting state: stepped 1-by-1 wizard (only ONE question visible at a time)
+  const { values: qSelectedValues } = resolvedSelectedForQuestion(currentQuestion);
 
   return (
     <div
       data-testid="agent-question-card"
       data-variant={variant}
-      data-status={settledStatus ?? (readOnly ? "readonly" : "waiting")}
+      data-status="waiting"
       data-question-id={questionId ?? undefined}
-      data-readonly={isLocked ? "true" : "false"}
-      data-dismissed={isDismissed ? "true" : "false"}
-      tabIndex={isLocked ? undefined : -1}
+      data-readonly="false"
+      data-dismissed="false"
+      data-active-step={isMultiQuestion ? `${safeQuestionIdx + 1}/${totalQuestions}` : undefined}
+      tabIndex={-1}
       onKeyDown={handleCardKeyDown}
       className={cn(
         "flex flex-col w-full rounded-xl border overflow-hidden transition-colors duration-fast ease-sp focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent/50",
-        isLocked
-          ? "border-sp-line/80 bg-sp-surface/60"
-          : isDocked
-            ? "border-sp-text-muted/35 bg-sp-card shadow-overlay"
-            : "border-sp-line bg-sp-card shadow-card",
+        isDocked
+          ? "border-sp-text-muted/35 bg-sp-card shadow-overlay"
+          : "border-sp-line bg-sp-card shadow-card",
         className
       )}
     >
       {/* Header */}
-      <div
-        className={cn(
-          "flex items-center justify-between gap-2.5",
-          isLocked
-            ? "px-3.5 py-2.5"
-            : "px-4 py-2.5 border-b border-sp-line/70 bg-sp-surface/50"
-        )}
-      >
+      <div className="flex items-center justify-between gap-2.5 px-4 py-2.5 border-b border-sp-line/70 bg-sp-surface/50">
         <div className="flex items-center gap-2 min-w-0 flex-1">
-          {isLocked ? (
-            settledIcon
-          ) : (
-            <HelpCircle className="h-4 w-4 text-sp-accent shrink-0" />
-          )}
-          <span
-            className={cn(
-              "text-xs font-semibold truncate",
-              isLocked ? "text-sp-text-secondary" : "text-sp-text"
-            )}
-          >
+          <HelpCircle className="h-4 w-4 text-sp-accent shrink-0" />
+          <span className="text-xs font-semibold text-sp-text truncate">
             {headerTitleText}
           </span>
-          {!isLocked && !isMultiQuestion && (multiSelect || normalizedQuestions[0]?.multi_select) && (
+          {currentIsMulti && (
             <span className="shrink-0 rounded-md bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium text-sp-text-muted border border-sp-line/60">
               {t("agent.question.multiSelectHint")}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {isLocked && !isDismissed && normalizedSummary.length > 0 && (
-            <span
-              data-testid="agent-question-answer-summary"
-              className="max-w-[320px] truncate rounded-md border border-sp-accent/25 bg-sp-accent/10 px-2 py-0.5 text-xs font-medium text-sp-text select-text"
-              title={t("agent.question.selected", { label: normalizedSummary })}
-            >
-              {t("agent.question.selected", { label: normalizedSummary })}
+        {isMultiQuestion && (
+          <div
+            data-testid="agent-question-step-indicator"
+            className="flex items-center gap-2 shrink-0"
+          >
+            <div className="flex items-center gap-1">
+              {normalizedQuestions.map((stepQ, sIdx) => {
+                const isCurrent = sIdx === safeQuestionIdx;
+                const isDone = draftHasAnswer(draftByQid[stepQ.id]);
+                return (
+                  <button
+                    key={stepQ.id}
+                    type="button"
+                    data-testid={`agent-question-step-dot-${sIdx}`}
+                    aria-label={t("agent.question.stepProgress", {
+                      current: sIdx + 1,
+                      total: totalQuestions,
+                    })}
+                    aria-current={isCurrent ? "step" : undefined}
+                    disabled={interactionDisabled}
+                    onClick={() => goToQuestion(sIdx, false)}
+                    className={cn(
+                      "inline-flex h-5 w-5 items-center justify-center rounded-full border text-xs font-medium tabular-nums transition-colors duration-fast cursor-pointer",
+                      isCurrent
+                        ? "border-sp-accent bg-sp-accent text-sp-canvas"
+                        : isDone
+                          ? "border-sp-accent/45 bg-sp-accent/15 text-sp-accent"
+                          : "border-sp-line bg-sp-surface text-sp-text-muted hover:bg-sp-hover hover:text-sp-text"
+                    )}
+                  >
+                    {isDone && !isCurrent ? (
+                      <Check className="h-3 w-3 shrink-0" />
+                    ) : (
+                      sIdx + 1
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="rounded-md bg-sp-surface-muted border border-sp-line/60 px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary tabular-nums">
+              {t("agent.question.stepProgress", {
+                current: safeQuestionIdx + 1,
+                total: totalQuestions,
+              })}
             </span>
-          )}
-          {statusBadge && (
-            <span
-              data-testid={statusBadge.testId}
-              className="text-xs font-medium text-sp-text-muted shrink-0"
-            >
-              {statusBadge.text}
-            </span>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
-      {/* Body */}
+      {/* Single active question body */}
       <div
-        className={cn(
-          "flex flex-col",
-          isLocked ? "px-3.5 pb-2.5 pt-0.5 gap-2" : "px-4 py-3 gap-3.5"
-        )}
+        key={`${currentQuestion.id}-${safeQuestionIdx}`}
+        data-testid={`agent-question-item-${safeQuestionIdx}`}
+        className="flex flex-col px-4 py-3 gap-2.5"
       >
-        {normalizedQuestions.map((q, qIdx) => {
-          const { values: qSelectedValues, customText: settledCustomText } =
-            resolvedSelectedForQuestion(q);
-          const draft = getDraft(q.id);
-          const qMulti = Boolean(
-            q.multi_select || (normalizedQuestions.length === 1 && multiSelect)
-          );
-          const qAllowCustom = q.allow_custom !== false && allowCustom !== false;
-          const showPrompt =
-            q.question_zh &&
-            (isMultiQuestion || !titleZh || q.question_zh.trim() !== titleZh.trim());
+        {(currentQuestion.header_zh && currentQuestion.header_zh !== headerTitleText) ||
+        showCurrentPrompt ? (
+          <div className="flex flex-wrap items-baseline gap-2">
+            {currentQuestion.header_zh && currentQuestion.header_zh !== headerTitleText && (
+              <span className="inline-flex items-center rounded-md bg-sp-surface-muted border border-sp-line/60 px-1.5 py-0.5 text-xs font-semibold text-sp-text-secondary shrink-0">
+                {currentQuestion.header_zh}
+              </span>
+            )}
+            {showCurrentPrompt && (
+              <div
+                data-testid="agent-question-prompt"
+                className="text-sm leading-[1.55] text-sp-text select-text break-words"
+              >
+                {currentQuestion.question_zh}
+              </div>
+            )}
+          </div>
+        ) : null}
 
-          return (
-            <div
-              key={`${q.id}-${qIdx}`}
-              data-testid={`agent-question-item-${qIdx}`}
-              className={cn(
-                "flex flex-col",
-                isLocked ? "gap-1.5" : "gap-2.5",
-                isMultiQuestion && qIdx > 0 && "pt-2.5 border-t border-sp-line/70"
-              )}
-            >
-              {(isMultiQuestion || (!isLocked && q.header_zh) || showPrompt) && (
-                <div className="flex flex-wrap items-baseline gap-2">
-                  {isMultiQuestion && (
-                    <span className="inline-flex items-center rounded-md bg-sp-surface-muted border border-sp-line/60 px-1.5 py-0.5 text-xs font-semibold text-sp-text-secondary tabular-nums">
-                      {qIdx + 1}. {q.header_zh || ""}
-                    </span>
-                  )}
-                  {!isMultiQuestion && !isLocked && q.header_zh && q.header_zh !== headerTitleText && (
-                    <span className="text-xs font-medium text-sp-text-secondary">
-                      {q.header_zh}
-                    </span>
-                  )}
-                  {showPrompt && (
-                    <div
-                      data-testid={qIdx === 0 ? "agent-question-prompt" : undefined}
-                      className={cn(
-                        "leading-[1.55] select-text break-words",
-                        isLocked ? "text-xs text-sp-text-secondary" : "text-sm text-sp-text"
-                      )}
-                    >
-                      {q.question_zh}
-                    </div>
-                  )}
-                </div>
-              )}
+        {currentQuestion.options.length > 0 && (
+          <div
+            data-testid="agent-question-options"
+            className="flex flex-col gap-1.5"
+          >
+            {currentQuestion.options.map((rawOpt, idx) => {
+              const opt = rawOpt as OptionWithOptionalDescription;
+              const isSelected = qSelectedValues.includes(opt.value);
+              const isKeyFocused = activeOptionIdx === idx;
+              const optDesc =
+                typeof opt.description_zh === "string" && opt.description_zh.trim()
+                  ? opt.description_zh.trim()
+                  : typeof opt.description === "string" && opt.description.trim()
+                    ? opt.description.trim()
+                    : null;
 
-              {q.options.length > 0 && (
-                <div
-                  data-testid={qIdx === 0 ? "agent-question-options" : undefined}
+              return (
+                <button
+                  key={`${opt.value}-${idx}`}
+                  ref={(el) => {
+                    optionRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  data-testid={optionTestId(safeQuestionIdx, idx)}
+                  data-option-value={opt.value}
+                  aria-pressed={isSelected}
+                  disabled={interactionDisabled}
+                  onFocus={() => setActiveOptionIdx(idx)}
+                  onMouseEnter={() => setActiveOptionIdx(idx)}
+                  onClick={() => handleOptionClick(currentQuestion, opt)}
                   className={cn(
-                    isLocked
-                      ? "flex flex-wrap items-center gap-1.5"
-                      : "flex flex-col gap-1.5"
+                    "group flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors duration-fast ease-sp focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent/50",
+                    !interactionDisabled && "cursor-pointer",
+                    interactionDisabled && "cursor-not-allowed opacity-55",
+                    isSelected
+                      ? "border-sp-accent bg-sp-accent/10 text-sp-text"
+                      : isKeyFocused
+                        ? "border-sp-accent/45 bg-sp-hover text-sp-text"
+                        : "border-sp-line bg-sp-surface/40 text-sp-text hover:border-sp-text-muted/40 hover:bg-sp-hover"
                   )}
                 >
-                  {q.options.map((rawOpt, idx) => {
-                    const opt = rawOpt as OptionWithOptionalDescription;
-                    const isSelected = qSelectedValues.includes(opt.value);
-                    const isKeyFocused =
-                      !isLocked && !isMultiQuestion && qIdx === 0 && activeOptionIdx === idx;
-                    const optDesc =
-                      typeof opt.description_zh === "string" && opt.description_zh.trim()
-                        ? opt.description_zh.trim()
-                        : typeof opt.description === "string" && opt.description.trim()
-                          ? opt.description.trim()
-                          : null;
-                    const testId =
-                      qIdx === 0
-                        ? `agent-question-option-${idx}`
-                        : `agent-question-${qIdx}-option-${idx}`;
-
-                    if (isLocked) {
-                      return (
-                        <button
-                          key={`${opt.value}-${idx}`}
-                          type="button"
-                          data-testid={testId}
-                          data-option-value={opt.value}
-                          aria-pressed={isSelected}
-                          disabled
-                          className={cn(
-                            "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs cursor-default",
-                            isSelected
-                              ? "border-sp-accent/35 bg-sp-accent/10 text-sp-text font-medium"
-                              : "border-transparent bg-sp-surface-muted/50 text-sp-text-muted"
-                          )}
-                        >
-                          {isSelected && (
-                            <Check className="h-3 w-3 shrink-0 text-sp-accent" />
-                          )}
-                          <span>{opt.label_zh}</span>
-                        </button>
-                      );
-                    }
-
-                    return (
-                      <button
-                        key={`${opt.value}-${idx}`}
-                        ref={(el) => {
-                          if (qIdx === 0) optionRefs.current[idx] = el;
-                        }}
-                        type="button"
-                        data-testid={testId}
-                        data-option-value={opt.value}
-                        aria-pressed={isSelected}
-                        disabled={interactionDisabled}
-                        onFocus={() => {
-                          if (!isMultiQuestion && qIdx === 0) setActiveOptionIdx(idx);
-                        }}
-                        onMouseEnter={() => {
-                          if (!isMultiQuestion && qIdx === 0) setActiveOptionIdx(idx);
-                        }}
-                        onClick={() => handleOptionClick(q, opt)}
-                        className={cn(
-                          "group flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors duration-fast ease-sp focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent/50",
-                          !interactionDisabled && "cursor-pointer",
-                          interactionDisabled && "cursor-not-allowed opacity-55",
-                          isSelected
-                            ? "border-sp-accent bg-sp-accent/10 text-sp-text"
-                            : isKeyFocused
-                              ? "border-sp-accent/45 bg-sp-hover text-sp-text"
-                              : "border-sp-line bg-sp-surface/40 text-sp-text hover:border-sp-text-muted/40 hover:bg-sp-hover"
-                        )}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            "mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center border text-xs font-medium tabular-nums transition-colors duration-fast",
-                            qMulti ? "rounded-[5px]" : "rounded-md",
-                            isSelected
-                              ? "border-sp-accent bg-sp-accent text-sp-canvas"
-                              : "border-sp-line bg-sp-card text-sp-text-secondary group-hover:border-sp-text-muted/45 group-hover:text-sp-text"
-                          )}
-                        >
-                          {isSelected ? (
-                            <Check className="h-3 w-3 shrink-0" />
-                          ) : (
-                            idx + 1
-                          )}
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center border text-xs font-medium tabular-nums transition-colors duration-fast",
+                      currentIsMulti ? "rounded-[5px]" : "rounded-md",
+                      isSelected
+                        ? "border-sp-accent bg-sp-accent text-sp-canvas"
+                        : "border-sp-line bg-sp-card text-sp-text-secondary group-hover:border-sp-text-muted/45 group-hover:text-sp-text"
+                    )}
+                  >
+                    {isSelected ? <Check className="h-3 w-3 shrink-0" /> : idx + 1}
+                  </span>
+                  <span className="flex-1 min-w-0 flex flex-col gap-0.5">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium leading-[1.45] text-sp-text">
+                        {opt.label_zh}
+                      </span>
+                      {!hasAnySettledSelection && opt.recommended && !isSelected && (
+                        <span className="inline-flex items-center rounded bg-sp-accent/10 px-1.5 py-0.5 text-xs font-medium text-sp-accent leading-none">
+                          {t("agent.question.recommended")}
                         </span>
-                        <span className="flex-1 min-w-0 flex flex-col gap-0.5">
-                          <span className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-medium leading-[1.45] text-sp-text">
-                              {opt.label_zh}
-                            </span>
-                            {!hasAnySettledSelection && opt.recommended && !isSelected && (
-                              <span className="inline-flex items-center rounded bg-sp-accent/10 px-1.5 py-0.5 text-xs font-medium text-sp-accent leading-none">
-                                {t("agent.question.recommended")}
-                              </span>
-                            )}
-                          </span>
-                          {optDesc && (
-                            <span className="text-xs leading-[1.45] text-sp-text-muted">
-                              {optDesc}
-                            </span>
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })}
-
-                  {isStructuredSubmitMode && qAllowCustom && !isLocked && (
-                    <button
-                      type="button"
-                      data-testid={`agent-question-${qIdx}-other-toggle`}
-                      aria-pressed={draft.customActive}
-                      disabled={interactionDisabled}
-                      onClick={() => handleToggleCustom(q)}
-                      className={cn(
-                        "flex w-full items-center gap-2.5 rounded-lg border border-dashed px-3 py-2 text-left text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
-                        draft.customActive
-                          ? "border-sp-accent bg-sp-accent/10 text-sp-accent"
-                          : "border-sp-text-muted/40 bg-transparent text-sp-text-secondary hover:border-sp-accent/45 hover:bg-sp-hover hover:text-sp-text",
-                        interactionDisabled && "opacity-55 cursor-not-allowed"
                       )}
-                    >
-                      <MessageSquarePlus className="h-4 w-4 shrink-0" />
-                      <span>{t("agent.question.otherOption")}</span>
-                    </button>
-                  )}
-                </div>
-              )}
+                    </span>
+                    {optDesc && (
+                      <span className="text-xs leading-[1.45] text-sp-text-muted">
+                        {optDesc}
+                      </span>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
 
-              {isStructuredSubmitMode && !isLocked && draft.customActive && (
-                <div className="flex items-center gap-2 pt-0.5">
-                  <input
-                    type="text"
-                    autoFocus
-                    data-testid={`agent-question-${qIdx}-custom-input`}
-                    value={draft.customText}
-                    disabled={interactionDisabled}
-                    onChange={(e) => handleCustomTextChange(q.id, e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !isMultiQuestion && currentAnswers.length > 0) {
-                        e.preventDefault();
-                        handleSubmitStructured();
-                      }
-                    }}
-                    placeholder={t("agent.question.customPlaceholder")}
-                    className="flex-1 min-w-0 rounded-lg border border-sp-line bg-sp-canvas px-3 py-1.5 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none select-text"
-                  />
-                  {!isMultiQuestion && !qMulti && (
-                    <button
-                      type="button"
-                      disabled={interactionDisabled || currentAnswers.length === 0}
-                      onClick={handleSubmitStructured}
-                      className="inline-flex items-center gap-1 rounded-lg bg-sp-accent px-3 py-1.5 text-xs font-medium text-sp-canvas hover:opacity-95 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed shrink-0 transition-opacity duration-fast"
-                    >
-                      <CornerDownLeft className="h-3.5 w-3.5 shrink-0" />
-                      <span>{t("agent.question.sendCustom")}</span>
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {isLocked &&
-                settledCustomText &&
-                settledCustomText.trim() !== normalizedSummary && (
-                  <div className="text-xs text-sp-text-secondary bg-sp-surface-muted/70 rounded-md px-2.5 py-1 select-text">
-                    {t("agent.question.selected", { label: settledCustomText })}
-                  </div>
+            {isStructuredSubmitMode && currentAllowCustom && (
+              <button
+                type="button"
+                data-testid={`agent-question-${safeQuestionIdx}-other-toggle`}
+                aria-pressed={currentDraft.customActive}
+                disabled={interactionDisabled}
+                onClick={() => handleToggleCustom(currentQuestion)}
+                className={cn(
+                  "flex w-full items-center gap-2.5 rounded-lg border border-dashed px-3 py-2 text-left text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
+                  currentDraft.customActive
+                    ? "border-sp-accent bg-sp-accent/10 text-sp-accent"
+                    : "border-sp-text-muted/40 bg-transparent text-sp-text-secondary hover:border-sp-accent/45 hover:bg-sp-hover hover:text-sp-text",
+                  interactionDisabled && "opacity-55 cursor-not-allowed"
                 )}
-            </div>
-          );
-        })}
+              >
+                <MessageSquarePlus className="h-4 w-4 shrink-0" />
+                <span>{t("agent.question.otherOption")}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {isStructuredSubmitMode && currentDraft.customActive && (
+          <div className="flex items-center gap-2 pt-0.5">
+            <input
+              type="text"
+              autoFocus
+              data-testid={`agent-question-${safeQuestionIdx}-custom-input`}
+              value={currentDraft.customText}
+              disabled={interactionDisabled}
+              onChange={(e) => handleCustomTextChange(currentQuestion.id, e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (isMultiQuestion && !isLastQuestion) {
+                    goToQuestion(safeQuestionIdx + 1, true);
+                  } else if (currentAnswers.length > 0) {
+                    handleSubmitStructured();
+                  }
+                }
+              }}
+              placeholder={t("agent.question.customPlaceholder")}
+              className="flex-1 min-w-0 rounded-lg border border-sp-line bg-sp-canvas px-3 py-1.5 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none select-text"
+            />
+            {!isMultiQuestion && !currentIsMulti && (
+              <button
+                type="button"
+                disabled={interactionDisabled || currentAnswers.length === 0}
+                onClick={handleSubmitStructured}
+                className="inline-flex items-center gap-1 rounded-lg bg-sp-accent px-3 py-1.5 text-xs font-medium text-sp-canvas hover:opacity-95 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed shrink-0 transition-opacity duration-fast"
+              >
+                <CornerDownLeft className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("agent.question.sendCustom")}</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Footer action bar */}
+      {/* Compact 1-row footer action bar */}
       {showFooterBar && (
         <div className="flex items-center justify-between gap-2 px-4 py-2 border-t border-sp-line/70 bg-sp-surface/50">
-          <span className="text-xs text-sp-text-muted select-none">
-            {!isMultiQuestion && normalizedQuestions[0]?.options.length > 0
-              ? t("agent.question.keyboardHint")
+          <span className="text-xs text-sp-text-muted select-none truncate">
+            {currentQuestion.options.length > 0
+              ? isMultiQuestion
+                ? t("agent.question.keyboardHintMulti")
+                : t("agent.question.keyboardHint")
               : ""}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
+            {isMultiQuestion && !isFirstQuestion && (
+              <button
+                type="button"
+                data-testid="agent-question-prev-btn"
+                disabled={interactionDisabled}
+                onClick={() => goToQuestion(safeQuestionIdx - 1, false)}
+                className="inline-flex items-center gap-0.5 rounded-lg border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed transition-colors duration-fast"
+              >
+                <ChevronLeft className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("agent.question.prevButton")}</span>
+              </button>
+            )}
             {isStructuredSubmitMode && onDismiss && (
               <button
                 type="button"
@@ -741,7 +947,19 @@ export function AgentQuestionCard({
                 {t("agent.question.skipButton")}
               </button>
             )}
-            {!onSubmitAnswers && (multiSelect || normalizedQuestions[0]?.multi_select) && (
+            {showNextButton && (
+              <button
+                type="button"
+                data-testid="agent-question-next-btn"
+                disabled={interactionDisabled}
+                onClick={() => goToQuestion(safeQuestionIdx + 1, true)}
+                className="inline-flex items-center gap-0.5 rounded-lg bg-sp-accent px-3 py-1 text-xs font-semibold text-sp-canvas hover:opacity-95 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed transition-opacity duration-fast"
+              >
+                <span>{t("agent.question.nextButton")}</span>
+                <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+              </button>
+            )}
+            {!onSubmitAnswers && currentIsMulti && (
               <button
                 type="button"
                 data-testid="agent-question-submit-multi"
@@ -765,7 +983,7 @@ export function AgentQuestionCard({
                   : isMultiQuestion
                     ? t("agent.question.submitProgressButton", {
                         answered: answeredCount,
-                        total: normalizedQuestions.length,
+                        total: totalQuestions,
                       })
                     : t("agent.question.submitButton")}
               </button>
