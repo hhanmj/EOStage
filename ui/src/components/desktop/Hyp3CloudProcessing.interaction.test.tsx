@@ -443,8 +443,8 @@ test("InsarProcessingPage surfaces partial chunk submit warning instead of switc
     });
     assert.equal(submittedCallbackFired, false);
     assert.equal(
-      view.getByTestId("insar-compose-subview-plan").getAttribute("aria-selected"),
-      "true"
+      view.getByTestId("insar-compose-subview-plan").getAttribute("aria-current"),
+      "step"
     );
   } finally {
     setHyp3TestAdapter(null);

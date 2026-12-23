@@ -1,12 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { GeoJSONSource, ImageSource, Map as MapLibreMap } from "maplibre-gl";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { GeoJSONSource, ImageSource, Map as MapLibreMap, RasterTileSource } from "maplibre-gl";
 import { MapPin } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
-import type { SceneRow } from "@/lib/bridge";
+import type { Bbox, SceneRow } from "@/lib/bridge";
 import { loadMapLibreRuntime } from "@/lib/spatial/maplibreRuntime";
-import { imageCoordinates } from "@/lib/spatial/globeLayers";
+import { buildGlobeLayers, imageCoordinates } from "@/lib/spatial/globeLayers";
+import { parseBoundsLatLonToBbox } from "@/lib/insarMapOverlay";
 import { MINTPY_PLOT_COLORS } from "@/lib/insarMintpyPlot";
+import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
+
+export interface InsarPinnedMapMarker {
+  id: string;
+  label: string;
+  color: string;
+  lat: number | null | undefined;
+  lon: number | null | undefined;
+}
 
 export interface InsarMapPreviewProps {
   /** Only mount WebGL MapLibre while route & tab are visible to avoid duplicate contexts. */
@@ -22,11 +32,28 @@ export interface InsarMapPreviewProps {
   referenceLon?: number | null;
   activePixelLat?: number | null;
   activePixelLon?: number | null;
+  pinnedPoints?: readonly InsarPinnedMapMarker[];
   onClickLatLon?: (lat: number, lon: number) => void;
   testId?: string;
 }
 
+export type MapLibreImageCornerTuple = [
+  [number, number],
+  [number, number],
+  [number, number],
+  [number, number],
+];
+
 type BoundsTuple = [number, number, number, number]; // [west, south, east, north]
+
+const LIGHT_BASEMAP_TILE = "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png";
+const DARK_BASEMAP_TILE = "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png";
+
+function readIsDarkTheme(): boolean {
+  if (typeof document === "undefined") return false;
+  const root = document.documentElement;
+  return root.classList.contains("dark") || root.getAttribute("data-theme") === "dark";
+}
 
 function detectWebGLSupport(): boolean {
   if (typeof document === "undefined") return false;
@@ -39,59 +66,58 @@ function detectWebGLSupport(): boolean {
   }
 }
 
-function sceneToFeature(scene: SceneRow): Record<string, unknown> | null {
-  const orbit = String(scene.orbit_direction ?? "").toUpperCase();
-  const track = scene.relative_orbit ?? scene.path ?? "";
-  const rawGeom = (scene as unknown as { geometry?: unknown }).geometry;
-  if (rawGeom && typeof rawGeom === "object") {
-    const geom = rawGeom as { type?: string; coordinates?: unknown };
-    if (
-      (geom.type === "Polygon" || geom.type === "MultiPolygon") &&
-      Array.isArray(geom.coordinates)
-    ) {
-      return {
-        type: "Feature",
-        geometry: geom,
-        properties: {
-          scene_id: scene.scene_id,
-          orbit,
-          track: String(track),
-        },
-      };
-    }
-  }
-  const bbox = (scene as unknown as { bbox?: number[] }).bbox;
-  if (
-    Array.isArray(bbox) &&
-    bbox.length === 4 &&
-    bbox.every((n) => typeof n === "number" && Number.isFinite(n))
-  ) {
-    const [w, s, e, n] = bbox;
-    return {
-      type: "Feature",
-      geometry: {
-        type: "Polygon",
-        coordinates: [
-          [
-            [w, s],
-            [e, s],
-            [e, n],
-            [w, n],
-            [w, s],
-          ],
-        ],
-      },
-      properties: {
-        scene_id: scene.scene_id,
-        orbit,
-        track: String(track),
-      },
-    };
-  }
-  return null;
+/**
+ * Unwraps `imageCoordinates(bbox)` (Position[][]) into the strict 4-corner
+ * 2D tuple required by MapLibre GL `ImageSource` (`[[w,n],[e,n],[e,s],[w,s]]`).
+ */
+export function toMapLibreImageCoordinates(bbox: Bbox): MapLibreImageCornerTuple {
+  const ring = imageCoordinates(bbox)[0];
+  return [
+    [Number(ring[0][0]), Number(ring[0][1])],
+    [Number(ring[1][0]), Number(ring[1][1])],
+    [Number(ring[2][0]), Number(ring[2][1])],
+    [Number(ring[3][0]), Number(ring[3][1])],
+  ];
 }
 
-function extendBoundsFromCoords(coords: unknown, acc: { w: number; s: number; e: number; n: number }): void {
+/**
+ * Extracts valid GeoJSON footprint features from real `SceneRow` records by
+ * reusing `buildGlobeLayers` (handles `footprint_geojson` Feature/Collection/Geometry,
+ * `footprint_bbox`, and dateline unwrapping).
+ */
+export function extractSceneFootprintFeatures(
+  scenes: readonly SceneRow[] | undefined,
+): Array<Record<string, unknown>> {
+  if (!scenes || scenes.length === 0) return [];
+  const orbitByKey = new Map<string, string>();
+  const built = buildGlobeLayers({ scenes });
+  for (let i = 0; i < scenes.length; i += 1) {
+    const scene = scenes[i];
+    const key = scene.product_key || scene.scene_id;
+    if (key) {
+      orbitByKey.set(key, String(scene.orbit_direction ?? "").toUpperCase());
+    }
+  }
+  return built.scenes.features.map((feature) => {
+    const props = (feature.properties ?? {}) as Record<string, unknown>;
+    const sceneKey = String(props.sceneId ?? props.sceneLabel ?? "");
+    const orbit = orbitByKey.get(sceneKey) ?? orbitByKey.get(String(props.sceneLabel ?? "")) ?? "";
+    return {
+      type: "Feature",
+      id: feature.id,
+      geometry: feature.geometry,
+      properties: {
+        ...props,
+        orbit,
+      },
+    };
+  });
+}
+
+function extendBoundsFromCoords(
+  coords: unknown,
+  acc: { w: number; s: number; e: number; n: number },
+): void {
   if (!Array.isArray(coords)) return;
   if (coords.length >= 2 && typeof coords[0] === "number" && typeof coords[1] === "number") {
     const [lon, lat] = coords as [number, number];
@@ -111,12 +137,26 @@ function extendBoundsFromCoords(coords: unknown, acc: { w: number; s: number; e:
 function computeFeaturesBounds(features: readonly Record<string, unknown>[]): BoundsTuple | null {
   const acc = { w: Infinity, s: Infinity, e: -Infinity, n: -Infinity };
   for (const f of features) {
-    const geom = f.geometry as { coordinates?: unknown } | undefined;
-    if (geom?.coordinates) extendBoundsFromCoords(geom.coordinates, acc);
+    const geom = f.geometry as { coordinates?: unknown; geometries?: unknown[] } | undefined;
+    if (!geom) continue;
+    if (Array.isArray(geom.geometries)) {
+      for (const child of geom.geometries) {
+        const g = child as { coordinates?: unknown } | undefined;
+        if (g?.coordinates) extendBoundsFromCoords(g.coordinates, acc);
+      }
+    } else if (geom.coordinates) {
+      extendBoundsFromCoords(geom.coordinates, acc);
+    }
   }
-  if (!Number.isFinite(acc.w) || !Number.isFinite(acc.s) || !Number.isFinite(acc.e) || !Number.isFinite(acc.n)) {
+  if (
+    !Number.isFinite(acc.w) ||
+    !Number.isFinite(acc.s) ||
+    !Number.isFinite(acc.e) ||
+    !Number.isFinite(acc.n)
+  ) {
     return null;
   }
+  if (!(acc.w < acc.e && acc.s < acc.n)) return null;
   return [acc.w, acc.s, acc.e, acc.n];
 }
 
@@ -125,6 +165,7 @@ function buildMarkerCollection(
   refLon: number | null | undefined,
   pxLat: number | null | undefined,
   pxLon: number | null | undefined,
+  pinnedPoints: readonly InsarPinnedMapMarker[] | undefined,
 ): Record<string, unknown> {
   const features: Array<Record<string, unknown>> = [];
   if (refLat != null && refLon != null && Number.isFinite(refLat) && Number.isFinite(refLon)) {
@@ -133,6 +174,27 @@ function buildMarkerCollection(
       geometry: { type: "Point", coordinates: [refLon, refLat] },
       properties: { kind: "insar_reference", label: "Ref ★" },
     });
+  }
+  if (pinnedPoints && pinnedPoints.length > 0) {
+    for (const pin of pinnedPoints) {
+      if (
+        pin.lat != null &&
+        pin.lon != null &&
+        Number.isFinite(pin.lat) &&
+        Number.isFinite(pin.lon)
+      ) {
+        features.push({
+          type: "Feature",
+          geometry: { type: "Point", coordinates: [pin.lon, pin.lat] },
+          properties: {
+            kind: "insar_pinned",
+            id: pin.id,
+            label: pin.label,
+            color: pin.color,
+          },
+        });
+      }
+    }
   }
   if (pxLat != null && pxLon != null && Number.isFinite(pxLat) && Number.isFinite(pxLon)) {
     features.push({
@@ -144,10 +206,221 @@ function buildMarkerCollection(
   return { type: "FeatureCollection", features };
 }
 
+export interface InsarPreviewSyncData {
+  footprintFeatures: readonly Record<string, unknown>[];
+  overlayDataUrl: string | null;
+  validOverlayBbox: Bbox | null;
+  overlayOpacity: number;
+  referenceLat: number | null | undefined;
+  referenceLon: number | null | undefined;
+  activePixelLat: number | null | undefined;
+  activePixelLon: number | null | undefined;
+  pinnedPoints: readonly InsarPinnedMapMarker[] | undefined;
+  targetBounds: BoundsTuple | null;
+  isDark: boolean;
+}
+
+export interface InsarPreviewSyncState {
+  lastFittedBoundsKey: string | null;
+  lastBasemapDark: boolean | null;
+}
+
+/**
+ * Pure idempotent synchronizer for the embedded MapLibre preview instance.
+ * Exported for unit testing exact `ImageSource` 4-corner coordinates, dynamic
+ * layer creation/removal, opacity updates, marker ordering, and `fitBounds`.
+ */
+export function syncInsarPreviewMap(
+  map: Pick<
+    MapLibreMap,
+    | "getSource"
+    | "addSource"
+    | "removeSource"
+    | "getLayer"
+    | "addLayer"
+    | "removeLayer"
+    | "setPaintProperty"
+    | "fitBounds"
+  >,
+  data: InsarPreviewSyncData,
+  state: InsarPreviewSyncState,
+): void {
+  // 0. Sync light/dark basemap tile URL when theme toggles
+  if (state.lastBasemapDark !== null && state.lastBasemapDark !== data.isDark) {
+    const basemapSource = map.getSource("basemap") as RasterTileSource | undefined;
+    const tileUrl = data.isDark ? DARK_BASEMAP_TILE : LIGHT_BASEMAP_TILE;
+    if (basemapSource && typeof basemapSource.setTiles === "function") {
+      basemapSource.setTiles([tileUrl]);
+    }
+  }
+  state.lastBasemapDark = data.isDark;
+
+  // 1. Footprints GeoJSON source + layers
+  const fpSource = map.getSource("insar-preview-footprints") as GeoJSONSource | undefined;
+  const fpData = { type: "FeatureCollection", features: data.footprintFeatures };
+  if (fpSource) {
+    fpSource.setData(fpData as never);
+  } else {
+    map.addSource("insar-preview-footprints", {
+      type: "geojson",
+      data: fpData as never,
+    });
+    map.addLayer({
+      id: "insar-preview-footprints-fill",
+      type: "fill",
+      source: "insar-preview-footprints",
+      paint: {
+        "fill-color": [
+          "match",
+          ["get", "orbit"],
+          "ASCENDING",
+          "#2563eb",
+          "DESCENDING",
+          "#d97706",
+          "#0ea5e9",
+        ],
+        "fill-opacity": 0.14,
+      },
+    });
+    map.addLayer({
+      id: "insar-preview-footprints-line",
+      type: "line",
+      source: "insar-preview-footprints",
+      paint: {
+        "line-color": [
+          "match",
+          ["get", "orbit"],
+          "ASCENDING",
+          "#2563eb",
+          "DESCENDING",
+          "#d97706",
+          "#0ea5e9",
+        ],
+        "line-width": 1.6,
+        "line-opacity": 0.85,
+      },
+    });
+  }
+
+  // 2. Ensure marker source/layers exist BEFORE inserting overlay so markers stay on top
+  const markerData = buildMarkerCollection(
+    data.referenceLat,
+    data.referenceLon,
+    data.activePixelLat,
+    data.activePixelLon,
+    data.pinnedPoints,
+  );
+  const markerSource = map.getSource("insar-preview-markers") as GeoJSONSource | undefined;
+  if (markerSource) {
+    markerSource.setData(markerData as never);
+  } else {
+    map.addSource("insar-preview-markers", {
+      type: "geojson",
+      data: markerData as never,
+    });
+    map.addLayer({
+      id: "insar-preview-markers-ref",
+      type: "circle",
+      source: "insar-preview-markers",
+      filter: ["==", ["get", "kind"], "insar_reference"],
+      paint: {
+        "circle-color": MINTPY_PLOT_COLORS.referenceStar,
+        "circle-radius": 6,
+        "circle-stroke-color": MINTPY_PLOT_COLORS.referenceStarStroke,
+        "circle-stroke-width": 2,
+      },
+    });
+    map.addLayer({
+      id: "insar-preview-markers-pinned",
+      type: "circle",
+      source: "insar-preview-markers",
+      filter: ["==", ["get", "kind"], "insar_pinned"],
+      paint: {
+        "circle-color": ["get", "color"],
+        "circle-radius": 5,
+        "circle-stroke-color": "#ffffff",
+        "circle-stroke-width": 1.8,
+      },
+    });
+    map.addLayer({
+      id: "insar-preview-markers-pixel",
+      type: "circle",
+      source: "insar-preview-markers",
+      filter: ["==", ["get", "kind"], "insar_pixel"],
+      paint: {
+        "circle-color": MINTPY_PLOT_COLORS.crosshair,
+        "circle-radius": 5,
+        "circle-stroke-color": MINTPY_PLOT_COLORS.crosshairRing,
+        "circle-stroke-width": 2,
+      },
+    });
+  }
+
+  // 3. Dynamically add / update / remove raster overlay BELOW marker layers
+  const existingOverlay = map.getSource("insar-preview-overlay") as ImageSource | undefined;
+  if (data.overlayDataUrl && data.validOverlayBbox) {
+    const coords = toMapLibreImageCoordinates(data.validOverlayBbox);
+    if (existingOverlay) {
+      existingOverlay.updateImage({
+        url: data.overlayDataUrl,
+        coordinates: coords,
+      });
+      if (map.getLayer("insar-preview-overlay-layer")) {
+        map.setPaintProperty("insar-preview-overlay-layer", "raster-opacity", data.overlayOpacity);
+      }
+    } else {
+      map.addSource("insar-preview-overlay", {
+        type: "image",
+        url: data.overlayDataUrl,
+        coordinates: coords,
+      });
+      const beforeId = map.getLayer("insar-preview-markers-ref")
+        ? "insar-preview-markers-ref"
+        : undefined;
+      map.addLayer(
+        {
+          id: "insar-preview-overlay-layer",
+          type: "raster",
+          source: "insar-preview-overlay",
+          paint: { "raster-opacity": data.overlayOpacity },
+        },
+        beforeId,
+      );
+    }
+  } else {
+    if (map.getLayer("insar-preview-overlay-layer")) {
+      map.removeLayer("insar-preview-overlay-layer");
+    }
+    if (existingOverlay) {
+      map.removeSource("insar-preview-overlay");
+    }
+  }
+
+  // 4. Re-fit camera whenever target bounds change
+  const boundsKey = data.targetBounds
+    ? data.targetBounds.map((v) => v.toFixed(6)).join(",")
+    : null;
+  if (boundsKey && boundsKey !== state.lastFittedBoundsKey && data.targetBounds) {
+    state.lastFittedBoundsKey = boundsKey;
+    try {
+      map.fitBounds(
+        [
+          [data.targetBounds[0], data.targetBounds[1]],
+          [data.targetBounds[2], data.targetBounds[3]],
+        ],
+        { padding: 28, duration: 0, maxZoom: 14 },
+      );
+    } catch {
+      // ignore fitBounds error for degenerate viewport
+    }
+  }
+}
+
 /**
  * Lightweight embedded MapLibre GL preview for InSAR Step 01 (Sentinel-1 footprints)
- * and Step 05 (geocoded MintPy LOS velocity raster overlay + reference/pixel markers).
- * Safely unmounts WebGL on route/tab exit and degrades cleanly without WebGL.
+ * and Step 05 (geocoded MintPy LOS velocity raster overlay + reference/pinned/pixel markers).
+ * Safely unmounts WebGL on route/tab exit, tracks ResizeObserver & theme, and degrades
+ * cleanly when WebGL is unavailable.
  */
 export function InsarMapPreview({
   active = true,
@@ -160,55 +433,108 @@ export function InsarMapPreview({
   referenceLon = null,
   activePixelLat = null,
   activePixelLon = null,
+  pinnedPoints,
   onClickLatLon,
   testId = "insar-map-preview",
 }: InsarMapPreviewProps) {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
+  const [mapInstance, setMapInstance] = useState<MapLibreMap | null>(null);
+  const styleLoadedRef = useRef(false);
+  const syncStateRef = useRef<InsarPreviewSyncState>({
+    lastFittedBoundsKey: null,
+    lastBasemapDark: null,
+  });
   const clickCbRef = useRef(onClickLatLon);
   clickCbRef.current = onClickLatLon;
   const [mapError, setMapError] = useState(false);
+  const [isDark, setIsDark] = useState<boolean>(() => readIsDarkTheme());
+
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const root = document.documentElement;
+    const sync = () => setIsDark(readIsDarkTheme());
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ["class", "data-theme"] });
+    return () => observer.disconnect();
+  }, []);
 
   const webglAvailable = useMemo(() => detectWebGLSupport(), []);
 
-  const footprintFeatures = useMemo(() => {
-    if (!scenes || scenes.length === 0) return [];
-    const out: Array<Record<string, unknown>> = [];
-    for (const scene of scenes) {
-      const feat = sceneToFeature(scene);
-      if (feat) out.push(feat);
-    }
-    return out;
-  }, [scenes]);
+  const footprintFeatures = useMemo(() => extractSceneFootprintFeatures(scenes), [scenes]);
 
-  const validOverlayBounds = useMemo<BoundsTuple | null>(() => {
-    if (
-      !overlayBoundsLatLon ||
-      overlayBoundsLatLon.length !== 4 ||
-      !overlayBoundsLatLon.every((n) => typeof n === "number" && Number.isFinite(n))
-    ) {
-      return null;
-    }
-    const [south, west, north, east] = overlayBoundsLatLon;
-    return [west, south, east, north];
-  }, [overlayBoundsLatLon]);
+  const validOverlayBbox = useMemo<Bbox | null>(
+    () => parseBoundsLatLonToBbox(overlayBoundsLatLon),
+    [overlayBoundsLatLon],
+  );
 
   const targetBounds = useMemo<BoundsTuple | null>(() => {
-    if (validOverlayBounds) return validOverlayBounds;
+    if (validOverlayBbox) {
+      return [
+        validOverlayBbox.west,
+        validOverlayBbox.south,
+        validOverlayBbox.east,
+        validOverlayBbox.north,
+      ];
+    }
     if (footprintFeatures.length > 0) return computeFeaturesBounds(footprintFeatures);
     return null;
-  }, [footprintFeatures, validOverlayBounds]);
+  }, [footprintFeatures, validOverlayBbox]);
+
+  // Always keep latest rendered props in a ref so async map.on("load") never reads stale closures.
+  const latestDataRef = useRef<InsarPreviewSyncData>({
+    footprintFeatures,
+    overlayDataUrl,
+    validOverlayBbox,
+    overlayOpacity,
+    referenceLat,
+    referenceLon,
+    activePixelLat,
+    activePixelLon,
+    pinnedPoints,
+    targetBounds,
+    isDark,
+  });
+  latestDataRef.current = {
+    footprintFeatures,
+    overlayDataUrl,
+    validOverlayBbox,
+    overlayOpacity,
+    referenceLat,
+    referenceLon,
+    activePixelLat,
+    activePixelLon,
+    pinnedPoints,
+    targetBounds,
+    isDark,
+  };
+
+  const handleResize = useCallback(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    try {
+      map.resize();
+    } catch {
+      // ignore resize race during teardown
+    }
+  }, []);
+
+  useDeferredMapResize(mapInstance, handleResize, !active);
 
   useEffect(() => {
     if (!active || !webglAvailable || !containerRef.current) return;
     let cancelled = false;
     let instance: MapLibreMap | null = null;
+    styleLoadedRef.current = false;
+    syncStateRef.current = { lastFittedBoundsKey: null, lastBasemapDark: null };
 
     const init = async () => {
       try {
         const maplibre = await loadMapLibreRuntime();
         if (cancelled || !containerRef.current) return;
+        const initData = latestDataRef.current;
         const map = new maplibre.Map({
           container: containerRef.current,
           attributionControl: false,
@@ -217,7 +543,7 @@ export function InsarMapPreview({
             sources: {
               basemap: {
                 type: "raster",
-                tiles: ["https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png"],
+                tiles: [initData.isDark ? DARK_BASEMAP_TILE : LIGHT_BASEMAP_TILE],
                 tileSize: 256,
               },
             },
@@ -231,122 +557,23 @@ export function InsarMapPreview({
               },
             ],
           },
-          center: targetBounds
-            ? [(targetBounds[0] + targetBounds[2]) / 2, (targetBounds[1] + targetBounds[3]) / 2]
+          center: initData.targetBounds
+            ? [
+                (initData.targetBounds[0] + initData.targetBounds[2]) / 2,
+                (initData.targetBounds[1] + initData.targetBounds[3]) / 2,
+              ]
             : [0, 20],
-          zoom: targetBounds ? 8 : 1.5,
+          zoom: initData.targetBounds ? 8 : 1.5,
         });
         instance = map;
         mapRef.current = map;
+        setMapInstance(map);
 
         map.on("load", () => {
           if (cancelled) return;
-          if (targetBounds) {
-            try {
-              map.fitBounds(
-                [
-                  [targetBounds[0], targetBounds[1]],
-                  [targetBounds[2], targetBounds[3]],
-                ],
-                { padding: 28, duration: 0, maxZoom: 14 },
-              );
-            } catch {
-              // ignore fitBounds error for degenerate box
-            }
-          }
-
-          if (!map.getSource("insar-preview-footprints")) {
-            map.addSource("insar-preview-footprints", {
-              type: "geojson",
-              data: { type: "FeatureCollection", features: footprintFeatures } as never,
-            });
-            map.addLayer({
-              id: "insar-preview-footprints-fill",
-              type: "fill",
-              source: "insar-preview-footprints",
-              paint: {
-                "fill-color": [
-                  "match",
-                  ["get", "orbit"],
-                  "ASCENDING",
-                  "#2563eb",
-                  "DESCENDING",
-                  "#d97706",
-                  "#0ea5e9",
-                ],
-                "fill-opacity": 0.14,
-              },
-            });
-            map.addLayer({
-              id: "insar-preview-footprints-line",
-              type: "line",
-              source: "insar-preview-footprints",
-              paint: {
-                "line-color": [
-                  "match",
-                  ["get", "orbit"],
-                  "ASCENDING",
-                  "#2563eb",
-                  "DESCENDING",
-                  "#d97706",
-                  "#0ea5e9",
-                ],
-                "line-width": 1.6,
-                "line-opacity": 0.85,
-              },
-            });
-          }
-
-          if (overlayDataUrl && validOverlayBounds && !map.getSource("insar-preview-overlay")) {
-            const [w, s, e, n] = validOverlayBounds;
-            map.addSource("insar-preview-overlay", {
-              type: "image",
-              url: overlayDataUrl,
-              coordinates: imageCoordinates({ west: w, south: s, east: e, north: n }) as never,
-            });
-            map.addLayer({
-              id: "insar-preview-overlay-layer",
-              type: "raster",
-              source: "insar-preview-overlay",
-              paint: { "raster-opacity": overlayOpacity },
-            });
-          }
-
-          if (!map.getSource("insar-preview-markers")) {
-            map.addSource("insar-preview-markers", {
-              type: "geojson",
-              data: buildMarkerCollection(
-                referenceLat,
-                referenceLon,
-                activePixelLat,
-                activePixelLon,
-              ) as never,
-            });
-            map.addLayer({
-              id: "insar-preview-markers-ref",
-              type: "circle",
-              source: "insar-preview-markers",
-              filter: ["==", ["get", "kind"], "insar_reference"],
-              paint: {
-                "circle-color": MINTPY_PLOT_COLORS.referenceStar,
-                "circle-radius": 6,
-                "circle-stroke-color": MINTPY_PLOT_COLORS.referenceStarStroke,
-                "circle-stroke-width": 2,
-              },
-            });
-            map.addLayer({
-              id: "insar-preview-markers-pixel",
-              type: "circle",
-              source: "insar-preview-markers",
-              filter: ["==", ["get", "kind"], "insar_pixel"],
-              paint: {
-                "circle-color": MINTPY_PLOT_COLORS.crosshair,
-                "circle-radius": 5,
-                "circle-stroke-color": MINTPY_PLOT_COLORS.crosshairRing,
-                "circle-stroke-width": 2,
-              },
-            });
-          }
+          styleLoadedRef.current = true;
+          syncStateRef.current.lastBasemapDark = initData.isDark;
+          syncInsarPreviewMap(map, latestDataRef.current, syncStateRef.current);
         });
 
         map.on("click", (ev) => {
@@ -363,6 +590,8 @@ export function InsarMapPreview({
 
     return () => {
       cancelled = true;
+      styleLoadedRef.current = false;
+      syncStateRef.current = { lastFittedBoundsKey: null, lastBasemapDark: null };
       if (instance) {
         try {
           instance.remove();
@@ -371,44 +600,27 @@ export function InsarMapPreview({
         }
       }
       mapRef.current = null;
+      setMapInstance(null);
     };
-    // Initialize/teardown strictly on active/webgl lifecycle; data updates sync in effect below.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, webglAvailable]);
 
-  // Synchronize live footprints / overlay / markers onto mounted MapLibre instance
+  // Synchronize live footprints / overlay / opacity / markers / theme / bounds onto mounted map
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !map.isStyleLoaded?.()) return;
-
-    const fpSource = map.getSource("insar-preview-footprints") as GeoJSONSource | undefined;
-    if (fpSource) {
-      fpSource.setData({ type: "FeatureCollection", features: footprintFeatures } as never);
-    }
-
-    const overlaySource = map.getSource("insar-preview-overlay") as ImageSource | undefined;
-    if (overlaySource && overlayDataUrl && validOverlayBounds) {
-      const [w, s, e, n] = validOverlayBounds;
-      overlaySource.updateImage({
-        url: overlayDataUrl,
-        coordinates: imageCoordinates({ west: w, south: s, east: e, north: n }) as never,
-      });
-    }
-
-    const markerSource = map.getSource("insar-preview-markers") as GeoJSONSource | undefined;
-    if (markerSource) {
-      markerSource.setData(
-        buildMarkerCollection(referenceLat, referenceLon, activePixelLat, activePixelLon) as never,
-      );
-    }
+    if (!map || !styleLoadedRef.current) return;
+    syncInsarPreviewMap(map, latestDataRef.current, syncStateRef.current);
   }, [
     footprintFeatures,
     overlayDataUrl,
-    validOverlayBounds,
+    validOverlayBbox,
+    overlayOpacity,
     referenceLat,
     referenceLon,
     activePixelLat,
     activePixelLon,
+    pinnedPoints,
+    targetBounds,
+    isDark,
   ]);
 
   if (!webglAvailable || mapError) {
@@ -456,7 +668,7 @@ export function InsarMapPreview({
       )}
     >
       <div ref={containerRef} className="h-full w-full" />
-      <div className="pointer-events-none absolute top-2 left-2 rounded-sp-xs border border-sp-line bg-sp-card/90 px-2 py-0.5 text-xs font-medium text-sp-text-secondary backdrop-blur-xs">
+      <div className="pointer-events-none absolute top-2 left-2 rounded-sp-sm border border-sp-line bg-sp-card/90 px-2 py-0.5 text-xs font-medium text-sp-text-secondary backdrop-blur-xs">
         {overlayDataUrl
           ? "MapLibre · LOS"
           : t("panels.hyp3.mapPreviewSceneCount", { count: String(footprintFeatures.length) })}

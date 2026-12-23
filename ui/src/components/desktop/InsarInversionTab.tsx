@@ -76,6 +76,7 @@ import { SpSelect } from "@/components/ui/SpSelect";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import {
   buildInsarMapOverlayFromResult,
+  createInsarMapGenerationTracker,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
 import {
@@ -349,6 +350,7 @@ export function InsarInversionTab({
   const [corrRefDate, setCorrRefDate] = useState<string>("auto");
   const [fitModel, setFitModel] = useState<"linear" | "linear_seasonal">("linear");
   const [lastPickedCoords, setLastPickedCoords] = useState<{ row: number; col: number } | null>(null);
+  const pixelQueryTrackerRef = useRef(createInsarMapGenerationTracker());
 
   const [queryingPixel, setQueryingPixel] = useState<boolean>(false);
   const [applyingCorrections, setApplyingCorrections] = useState<boolean>(false);
@@ -459,6 +461,7 @@ export function InsarInversionTab({
     setRunStageFailure(null);
     setRunCancelled(false);
     if (!runningPipeline) {
+      pixelQueryTrackerRef.current.resetOverlay();
       setActivePipelineWs("");
     }
   }, [selectedBatchName, deployment]);
@@ -834,22 +837,34 @@ export function InsarInversionTab({
       col: number,
       modelOverride?: "linear" | "linear_seasonal"
     ) => {
+      const token = pixelQueryTrackerRef.current.beginPixelQuery();
       setQueryingPixel(true);
-      setLastPickedCoords({ row, col });
       try {
-        const px = await insarMintpyQueryPixel({
+        const px = (await insarMintpyQueryPixel({
           workspace_dir: wsPath,
           conda_env_path: effectiveCondaPrefix,
           row,
           col,
           fit_model: modelOverride ?? fitModel,
-        });
-        setPixelData(px as unknown as MintpyPixelData);
+        })) as unknown as MintpyPixelData;
+        if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
+        if (px.status === "ok") {
+          setLastPickedCoords({
+            row: px.row ?? row,
+            col: px.col ?? col,
+          });
+        } else {
+          setLastPickedCoords(null);
+        }
+        setPixelData(px);
       } catch (err) {
+        if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
         setPipelineErrorCode(extractInsarErrorCode(err));
         setPipelineError(extractHyp3ErrorMessage(err));
       } finally {
-        setQueryingPixel(false);
+        if (pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) {
+          setQueryingPixel(false);
+        }
       }
     },
     [effectiveCondaPrefix, fitModel]
@@ -857,6 +872,7 @@ export function InsarInversionTab({
 
   const loadPixelByLatLon = useCallback(
     async (wsPath: string, lat: number, lon: number) => {
+      const token = pixelQueryTrackerRef.current.beginPixelQuery();
       setQueryingPixel(true);
       try {
         const px = (await insarMintpyQueryPixel({
@@ -866,15 +882,21 @@ export function InsarInversionTab({
           lon,
           fit_model: fitModel,
         })) as unknown as MintpyPixelData;
-        if (px.row != null && px.col != null) {
+        if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
+        if (px.status === "ok" && px.row != null && px.col != null) {
           setLastPickedCoords({ row: px.row, col: px.col });
+        } else {
+          setLastPickedCoords(null);
         }
         setPixelData(px);
       } catch (err) {
+        if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
         setPipelineErrorCode(extractInsarErrorCode(err));
         setPipelineError(extractHyp3ErrorMessage(err));
       } finally {
-        setQueryingPixel(false);
+        if (pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) {
+          setQueryingPixel(false);
+        }
       }
     },
     [effectiveCondaPrefix, fitModel]
@@ -896,6 +918,8 @@ export function InsarInversionTab({
     setWorkspaceErrorCode(null);
     setOverviewData(null);
     setPixelData(null);
+    setLastPickedCoords(null);
+    pixelQueryTrackerRef.current.resetOverlay();
     setWeatherReport(null);
     setLastExportInfo(null);
     runStartedAtRef.current = Date.now();

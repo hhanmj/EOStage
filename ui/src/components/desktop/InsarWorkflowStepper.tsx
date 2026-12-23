@@ -1,9 +1,7 @@
 import { Check, ChevronRight } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
-import type { InsarModuleKey } from "./InsarWorkflowPhase1Rail";
-
-export type { InsarModuleKey } from "./InsarWorkflowPhase1Rail";
+export type InsarModuleKey = "01" | "02" | "03" | "04" | "05";
 
 export interface InsarWorkflowStepperProps {
   activeModule: InsarModuleKey;
@@ -33,7 +31,6 @@ interface StepItem {
     | "panels.hyp3.workflowStep04Title"
     | "panels.hyp3.workflowStep05Title";
   testId: string;
-  role?: "tab";
   badge: string | null;
   done: boolean;
   prereqMissing: boolean;
@@ -70,7 +67,6 @@ export function InsarWorkflowStepper({
       key: "01",
       labelKey: "panels.hyp3.workflowStep01Title",
       testId: "insar-compose-subview-plan",
-      role: "tab",
       badge: activePairCount > 0 ? `${activePairCount}` : stagedCount > 0 ? `${stagedCount}` : null,
       done: stagedCount > 0 && earthdataReady,
       prereqMissing: !earthdataReady,
@@ -80,7 +76,6 @@ export function InsarWorkflowStepper({
       key: "02",
       labelKey: "panels.hyp3.workflowStep02Title",
       testId: "insar-compose-subview-jobs",
-      role: "tab",
       badge:
         activeCloudJobCount > 0
           ? `${activeCloudJobCount}`
@@ -139,8 +134,6 @@ export function InsarWorkflowStepper({
     >
       {/* Left: Compact Horizontal Steps 01 -> 02 -> 03 -> 04 -> 05 */}
       <div
-        role="tablist"
-        aria-label={t("panels.hyp3.tabCompose")}
         data-testid="insar-compose-subview-track"
         className="flex items-center gap-1 min-w-0 shrink-0"
       >
@@ -160,8 +153,6 @@ export function InsarWorkflowStepper({
               )}
               <button
                 type="button"
-                role={step.role}
-                aria-selected={step.role === "tab" ? isActive : undefined}
                 aria-current={isActive ? "step" : undefined}
                 data-active={isActive}
                 data-prereq-missing={step.prereqMissing ? "true" : undefined}
@@ -201,7 +192,7 @@ export function InsarWorkflowStepper({
                 {step.badge && (
                   <span
                     className={cn(
-                      "rounded-sp-xs px-1 py-0.5 font-mono text-xs font-semibold tabular-nums leading-none",
+                      "rounded-sp-sm px-1 py-0.5 font-mono text-xs font-semibold tabular-nums leading-none",
                       step.key === "04" && pipelineState === "failed"
                         ? "bg-sp-danger-bg text-sp-danger-text"
                         : (step.key === "02" && activeCloudJobCount > 0) ||

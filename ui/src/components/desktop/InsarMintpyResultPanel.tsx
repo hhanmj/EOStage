@@ -35,6 +35,7 @@ import {
 import { SpSelect } from "@/components/ui/SpSelect";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarMapPreview } from "./InsarMapPreview";
+import { parseBoundsLatLonToBbox } from "@/lib/insarMapOverlay";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { Hyp3MintpyTropoMethod } from "@/shell/api/hyp3";
 
@@ -221,8 +222,7 @@ export function InsarMintpyResultPanel({
   const [showDataTable, setShowDataTable] = useState(false);
   const hasOverlay = Boolean(
     overview.map_overlay_png_data_url &&
-      overview.map_overlay_bounds_latlon &&
-      overview.map_overlay_bounds_latlon.length === 4,
+      parseBoundsLatLonToBbox(overview.map_overlay_bounds_latlon),
   );
   const hasWebGL = useMemo(() => {
     if (typeof document === "undefined") return false;
@@ -236,6 +236,16 @@ export function InsarMintpyResultPanel({
   const [velocityViewMode, setVelocityViewMode] = useState<"map" | "static">(() =>
     hasOverlay && hasWebGL ? "map" : "static",
   );
+  const prevOverlayReadyRef = useRef(hasOverlay);
+
+  useEffect(() => {
+    if (!hasOverlay) {
+      setVelocityViewMode("static");
+    } else if (hasWebGL && !prevOverlayReadyRef.current) {
+      setVelocityViewMode("map");
+    }
+    prevOverlayReadyRef.current = hasOverlay;
+  }, [hasOverlay, hasWebGL, workspaceDir]);
 
   const nRows = overview.shape?.[0] ?? 0;
   const nCols = overview.shape?.[1] ?? 0;
@@ -672,6 +682,13 @@ export function InsarMintpyResultPanel({
               referenceLon={overview.reference_lon ?? null}
               activePixelLat={pixelData?.status === "ok" ? (pixelData.lat ?? null) : null}
               activePixelLon={pixelData?.status === "ok" ? (pixelData.lon ?? null) : null}
+              pinnedPoints={pinnedPoints.map((pin) => ({
+                id: pin.id,
+                label: pin.label,
+                color: pin.color,
+                lat: pin.lat,
+                lon: pin.lon,
+              }))}
               onClickLatLon={(lat, lon) => {
                 if (onPickLatLon) onPickLatLon(lat, lon);
               }}
