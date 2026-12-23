@@ -13,7 +13,6 @@ import {
   formatPipelineDuration,
   formatSanitizedDirDisplay,
 } from "@/lib/insarPipelineFormatting";
-import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
@@ -709,12 +708,37 @@ export function InsarNodeInspector({
 
         {activeTab === "qc" && (
           <div data-testid="insar-inspector-qc-panel" className="space-y-3 text-xs">
+            {/* Compact 1-line verdict badge; full InsarModeQualityCard lives in the right viewport to avoid duplication */}
             {node.node_id === "post_process" && modeQuality && (
-              <InsarModeQualityCard
-                verdict={modeQuality}
-                variant="flat"
-                onInterpretResults={onInterpretResults}
-              />
+              <div
+                data-testid="insar-inspector-qc-verdict-badge"
+                data-status={modeQuality.status}
+                className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-2.5 py-2"
+              >
+                <span className="text-sp-text-secondary shrink-0">
+                  {t("panels.insarCompare.metricQualityStatus")}
+                </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={cn(
+                      "rounded-sp-sm px-2 py-0.5 font-mono text-xs font-semibold shrink-0",
+                      modeQuality.status === "PASS"
+                        ? "bg-sp-success-bg text-sp-success-text"
+                        : modeQuality.status === "FAIL"
+                          ? "bg-sp-danger-bg text-sp-danger-text"
+                          : "bg-sp-warning-bg text-sp-warning-text",
+                    )}
+                  >
+                    {modeQuality.status}
+                  </span>
+                  {onInterpretResults && (
+                    <InsarAssistantTrigger
+                      scenario="interpret_result"
+                      onTrigger={onInterpretResults}
+                    />
+                  )}
+                </div>
+              </div>
             )}
 
             {qcReport?.blocking_error && (
@@ -747,18 +771,27 @@ export function InsarNodeInspector({
 
             {qcReport && Object.keys(qcReport.metrics).length > 0 ? (
               <dl className="divide-y divide-sp-divider/60 tabular-nums">
-                {Object.entries(qcReport.metrics).map(([k, v]) => (
-                  <div key={k} className="flex items-center justify-between gap-2 py-1.5">
-                    <dt className="font-mono text-sp-text-muted truncate">{k}</dt>
-                    <dd className="font-mono text-sp-text text-right shrink-0">
-                      {typeof v === "number"
-                        ? Number.isInteger(v)
-                          ? String(v)
-                          : v.toFixed(3)
-                        : String(v ?? "—")}
-                    </dd>
-                  </div>
-                ))}
+                {Object.entries(qcReport.metrics).map(([k, v]) => {
+                  const formatted =
+                    typeof v === "number"
+                      ? Number.isInteger(v)
+                        ? String(v)
+                        : v.toFixed(3)
+                      : String(v ?? "—");
+                  return (
+                    <div key={k} className="flex items-center justify-between gap-3 py-1.5 min-w-0">
+                      <dt className="font-mono text-sp-text-muted shrink-0 whitespace-nowrap">
+                        {k}
+                      </dt>
+                      <dd
+                        title={formatted}
+                        className="font-mono text-sp-text text-right min-w-0 flex-1 truncate"
+                      >
+                        {formatted}
+                      </dd>
+                    </div>
+                  );
+                })}
               </dl>
             ) : (
               <p className="text-sp-text-muted">{t("panels.insarWorkbench.noQcMetricsYet")}</p>

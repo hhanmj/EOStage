@@ -48,6 +48,14 @@ export interface InsarStandardWorkbenchViewProps {
   resultMeta: string | null;
   modeQuality: InsarModeQualityVerdict | null;
   workspaceDir: string | null;
+  overviewPreviewDataUrl?: string | null;
+  overviewStats?: {
+    min_mm_yr?: number | null;
+    max_mm_yr?: number | null;
+    mean_mm_yr?: number | null;
+    p98_abs_mm_yr?: number | null;
+    valid_sampled_pixels?: number | null;
+  } | null;
   logsTail: readonly string[];
   logsByStep: ReadonlyArray<{ step: string; line: string }>;
   onDiagnoseError?: (summary?: string | null) => void;
@@ -98,6 +106,8 @@ export function InsarStandardWorkbenchView({
   resultMeta,
   modeQuality,
   workspaceDir,
+  overviewPreviewDataUrl = null,
+  overviewStats = null,
   logsTail,
   logsByStep,
   onDiagnoseError,
@@ -119,8 +129,29 @@ export function InsarStandardWorkbenchView({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(DEFAULT_FALLBACK_NODE_ID);
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
   const [assetExplorerOpen, setAssetExplorerOpen] = useState<boolean>(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1180 : true,
+    typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
   );
+
+  // [P2 #7] Auto-collapse Asset Explorer on live resize below 1024px so backdrop never traps viewport.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleResize = () => {
+      setAssetExplorerOpen(window.innerWidth >= 1024);
+    };
+    window.addEventListener("resize", handleResize);
+    if (typeof window.matchMedia === "function") {
+      const mql = window.matchMedia("(min-width: 1024px)");
+      const handleMedia = (e: MediaQueryListEvent) => setAssetExplorerOpen(e.matches);
+      mql.addEventListener?.("change", handleMedia);
+      return () => {
+        window.removeEventListener("resize", handleResize);
+        mql.removeEventListener?.("change", handleMedia);
+      };
+    }
+    return () => {
+      window.removeEventListener("resize", handleResize);
+    };
+  }, []);
   const [mobilePane, setMobilePane] = useState<"inspector" | "viewport">("inspector");
   const [compareMode, setCompareMode] = useState(false);
   const [selectedCompareRunIds, setSelectedCompareRunIds] = useState<string[]>([]);
@@ -494,6 +525,13 @@ export function InsarStandardWorkbenchView({
     hasBoundSource &&
     pipelineState !== "running";
 
+  const isCurrentNodePlanned = Boolean(
+    activeNode &&
+      (inspection?.manifest.active_l2_engine === "rust_local" ||
+        activeRecipe?.engine_support_state === "planned_l2" ||
+        activeQcReport?.status === "planned"),
+  );
+
   return (
     <div
       data-testid="insar-standard-workbench"
@@ -659,16 +697,21 @@ export function InsarStandardWorkbenchView({
         >
           <InsarSyncedViewport
             activeNodeId={activeNode?.node_id ?? null}
+            isPlannedNode={isCurrentNodePlanned}
+            onSwitchToHyp3Cloud={handleSwitchToHyp3Cloud}
             compareMode={compareMode}
             runs={inspection?.manifest.runs ?? []}
             selectedCompareRunIds={selectedCompareRunIds}
             scenes={scenes}
             pairingNetwork={pairingNetwork}
             linkedStack={linkedStack}
+            linkedWorkspaceDir={inspection?.manifest.linked_mintpy_workspace_dir ?? null}
             jobsPanelNode={jobsPanelNode}
             modeQuality={modeQuality}
             hasResults={hasResults}
             resultMeta={resultMeta}
+            overviewPreviewDataUrl={overviewPreviewDataUrl}
+            overviewStats={overviewStats}
             logs={logsTail}
             logsByStep={logsByStep}
             workspaceDir={workspaceDir}

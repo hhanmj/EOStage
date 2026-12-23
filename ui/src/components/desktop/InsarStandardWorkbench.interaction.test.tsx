@@ -1446,3 +1446,240 @@ test("Carbon R2: completed non-default overrides stay non-stale when backend say
     Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
   }
 });
+
+test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + velocity preview, planned L2 isolation, live resize collapse, and linked workspace summary", async () => {
+  setCurrentLocale("zh-CN");
+  const originalWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+
+  // 1) [P1 #3] Zero projects still shows all 4 SOP options in Create Project modal.
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [],
+  });
+  try {
+    const emptyView = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: mintpyReadyReport,
+      }),
+    );
+    await waitFor(() => {
+      assert.ok(emptyView.getByTestId("insar-project-create-btn") !== null);
+    });
+    fireEvent.click(emptyView.getByTestId("insar-project-create-btn"));
+    await waitFor(() => {
+      assert.ok(emptyView.getByTestId("insar-project-initial-sop-select") !== null);
+    });
+    fireEvent.click(emptyView.getByTestId("insar-project-initial-sop-select"));
+    await waitFor(() => {
+      assert.ok(emptyView.getByRole("option", { name: /SOP-01/ }) !== null);
+      assert.ok(emptyView.getByRole("option", { name: /SOP-02/ }) !== null);
+      assert.ok(emptyView.getByRole("option", { name: /SOP-03/ }) !== null);
+      assert.ok(emptyView.getByRole("option", { name: /SOP-04/ }) !== null);
+    });
+    emptyView.unmount();
+  } finally {
+    cleanup();
+  }
+
+  // 2) [P1 #4, P1 #5, P2 #7, P2 #8] Populated workspace without linked_manifest_id.
+  const longVerdictId = "a".repeat(64);
+  let activeRecipeId: InsarSopRecipeId = "sop_03_hyp3_mintpy_sbas";
+  let activeEngine: InsarL2EngineKind = "hyp3_cloud";
+  const baseProj: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_desktop_audit",
+    name: "Mexico City Audit",
+    root_dir: "/virtual/mex_audit",
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T02:00:00Z",
+    active_recipe_id: activeRecipeId,
+    active_l2_engine: activeEngine,
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: "/virtual/ws_mex",
+    aoi_summary: null,
+    param_overrides: {},
+    runs: [],
+  };
+
+  const makeInsp = (): InsarProjectInspection => {
+    const recipe = BUILTIN_RECIPES.find((r) => r.recipe_id === activeRecipeId) ?? BUILTIN_RECIPES[2];
+    const manifest: InsarProjectManifest = {
+      ...baseProj,
+      active_recipe_id: activeRecipeId,
+      active_l2_engine: activeEngine,
+    };
+    const isPlanned = activeEngine === "rust_local" || recipe.engine_support_state === "planned_l2";
+    return {
+      manifest,
+      recipe,
+      available_recipes: BUILTIN_RECIPES,
+      assets: {
+        project_root: manifest.root_dir,
+        scanned_at: "2026-12-23T02:00:00Z",
+        buckets: [],
+        total_entries_scanned: 0,
+        truncated: false,
+      },
+      qc_reports: recipe.nodes.map((node) => ({
+        node_id: node.node_id,
+        layer: node.layer,
+        status: isPlanned ? "planned" : "pass",
+        stale_due_to_override: false,
+        metrics: node.node_id === "post_process" ? { verdict_id: longVerdictId } : {},
+        warnings: [],
+        blocking_error: null,
+        evidence_paths: [],
+        duration_ms: 900,
+        fingerprint: "1234567890abcdef",
+      })),
+      effective_params: {},
+    };
+  };
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: baseProj.project_id,
+        name: baseProj.name,
+        root_dir: baseProj.root_dir,
+        updated_at: baseProj.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    openProject: async () => ({ ...baseProj, active_recipe_id: activeRecipeId, active_l2_engine: activeEngine }),
+    inspectProject: async () => makeInsp(),
+    updateRecipe: async (req) => {
+      if (req.active_recipe_id) {
+        activeRecipeId = req.active_recipe_id;
+        const r = BUILTIN_RECIPES.find((x) => x.recipe_id === activeRecipeId) ?? BUILTIN_RECIPES[2];
+        activeEngine = req.active_l2_engine ?? r.default_l2_engine;
+      } else if (req.active_l2_engine) {
+        activeEngine = req.active_l2_engine;
+      }
+      return makeInsp();
+    },
+  });
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: async () => ({
+      run_id: "run_mex_1",
+      state: "completed",
+      workspace_dir: "/virtual/ws_mex",
+      mintpy_dir: "/virtual/ws_mex/mintpy",
+      current_step: null,
+      started_at: "2026-12-23T00:10:00Z",
+      updated_at: "2026-12-23T00:11:00Z",
+      finished_at: "2026-12-23T00:11:00Z",
+      steps: [],
+      logs_tail: [],
+      error: null,
+    }),
+    queryResult: async () => ({
+      status: "ok",
+      shape: [80, 90],
+      dates: ["20260101", "20260113"],
+      preview_png_data_url: "data:image/png;base64,iVBORw0KGgo=",
+      stats: {
+        min_mm_yr: -85.2,
+        max_mm_yr: 12.1,
+        mean_mm_yr: -6.4,
+        p98_abs_mm_yr: 62.3,
+        valid_sampled_pixels: 5120,
+      },
+      mode_quality: {
+        contract_version: 2,
+        schema_version: 2,
+        verdict_id: longVerdictId,
+        status: "PASS",
+        base_mode: "no",
+        corrected_mode: "pyaps",
+        mode: "pyaps",
+        comparison_scope: "no_vs_corrected_mintpy_products",
+        reasons: [],
+        metrics: {
+          stable_rms: {
+            pixel_count: 100,
+            no_median_mm: 3.0,
+            corrected_median_mm: 2.8,
+            no_p95_mm: 5.5,
+            corrected_p95_mm: 5.0,
+            median_ratio: 0.93,
+            p95_ratio: 0.91,
+          },
+          dem_correlation: {
+            no: 0.3,
+            corrected: 0.04,
+            signed_delta: -0.26,
+            magnitude_delta: -0.26,
+            absolute_change: 0.26,
+          },
+          valid_pixels: { no: 800, corrected: 799, retention_ratio: 0.999 },
+          high_signal_retention: {
+            verification_status: "VERIFIED",
+            method: "provided_fault_or_high_signal_mask",
+            paired_pixel_count: 800,
+            pixel_count: 30,
+            retention_ratio: 1.0,
+            field_correlation: 0.95,
+          },
+        },
+        thresholds: {},
+        inputs: {},
+      },
+    }),
+  });
+
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: mintpyReadyReport,
+      }),
+    );
+
+    // [P2 #8] Linked workspace summary visible on L2 stack prepare even with no linked_manifest_id.
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-pipeline-node-l2_stack_prepare") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-pipeline-node-l2_stack_prepare"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-viewport-linked-workspace-summary") !== null);
+    });
+
+    // [P1 #4] Post-process QC tab renders 1-line verdict badge (only ONE InsarModeQualityCard in DOM!) + real velocity preview.
+    fireEvent.click(view.getByTestId("insar-pipeline-node-post_process"));
+    fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-inspector-qc-verdict-badge") !== null);
+      assert.equal(view.getAllByTestId("insar-mode-quality-card").length, 1);
+      assert.ok(view.getByTestId("insar-viewport-velocity-preview-img") !== null);
+      const dd = view.getByTestId("insar-inspector-qc-panel").querySelector("dd");
+      assert.equal(dd?.getAttribute("title"), longVerdictId);
+      assert.ok(dd?.className.includes("truncate"));
+    });
+
+    // [P1 #5] Switching to SOP-01 (Planned L2) hides stale MintPy quality card and velocity preview.
+    fireEvent.click(view.getByTestId("insar-sop-select"));
+    fireEvent.click(await waitFor(() => view.getByRole("option", { name: /SOP-01/ })));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-viewport-planned-l2") !== null);
+      assert.equal(view.queryByTestId("insar-mode-quality-card"), null);
+      assert.equal(view.queryByTestId("insar-viewport-velocity-preview-img"), null);
+    });
+
+    // [P2 #7] Live resize below 1024px collapses Asset Explorer automatically.
+    assert.ok(view.queryByTestId("insar-asset-explorer") !== null);
+    Object.defineProperty(window, "innerWidth", { value: 920, configurable: true });
+    fireEvent(window, new Event("resize"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("insar-asset-explorer"), null);
+    });
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+  }
+});

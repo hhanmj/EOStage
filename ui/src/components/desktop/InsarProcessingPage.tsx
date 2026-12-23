@@ -1927,6 +1927,8 @@ export function InsarProcessingPage({
           resultMeta={inversionRuntime?.resultMeta ?? null}
           modeQuality={inversionRuntime?.modeQuality ?? null}
           workspaceDir={inversionRuntime?.workspaceDir ?? null}
+          overviewPreviewDataUrl={inversionRuntime?.previewPngDataUrl ?? null}
+          overviewStats={inversionRuntime?.overviewStats ?? null}
           logsTail={inversionRuntime?.logsTail ?? []}
           logsByStep={inversionRuntime?.logsByStep ?? []}
           onDiagnoseError={(summary) =>

@@ -127,6 +127,8 @@ export interface InsarInversionRuntimeSummary {
   /** Optional live log lines & active workspace dir projected to the standardized workbench. */
   workspaceDir?: string | null;
   mintpyDir?: string | null;
+  previewPngDataUrl?: string | null;
+  overviewStats?: MintpyOverviewData["stats"] | null;
   logsTail?: string[];
   logsByStep?: Array<{ step: string; line: string }>;
   runId?: string | null;
@@ -709,6 +711,8 @@ export function InsarInversionTab({
       ),
       workspaceDir: activePipelineWs || null,
       mintpyDir: pipelineStatus?.mintpy_dir ?? null,
+      previewPngDataUrl: overviewData?.preview_png_data_url ?? null,
+      overviewStats: overviewData?.stats ?? null,
       logsTail: pipelineStatus?.logs_tail ?? [],
       logsByStep: pipelineStatus?.logs_by_step ?? [],
       runId: pipelineStatus?.run_id ?? null,
@@ -1159,7 +1163,10 @@ export function InsarInversionTab({
         bounds.every((n) => typeof n === "number" && Number.isFinite(n))
           ? [bounds[0], bounds[1], bounds[2], bounds[3]]
           : null;
-      const resolvedEpochCount = resolvedStack?.epoch_dates.length ?? 0;
+      const resolvedEpochCount =
+        (resolvedStack?.epoch_dates.length ?? 0) > 0
+          ? resolvedStack!.epoch_dates.length
+          : (settledOverview?.dates?.length ?? 0);
       const resolvedPairCount = resolvedStack
         ? Math.max(resolvedStack.products.length, resolvedStack.product_count)
         : 0;

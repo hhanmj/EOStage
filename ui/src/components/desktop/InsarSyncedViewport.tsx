@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { ArrowRight, Map as MapIcon, Share2 } from "lucide-react";
+import { ArrowRight, FolderOpen, Layers, Map as MapIcon, Share2 } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import {
   buildBaselineNetworkFromIfgStack,
+  formatSanitizedDirDisplay,
   summarizeStackLayerCompleteness,
   type StackLayerKey,
 } from "@/lib/insarPipelineFormatting";
@@ -27,18 +28,40 @@ const STACK_LAYER_LABEL_KEYS: Record<StackLayerKey, MessageKey> = {
   conncomp: "panels.hyp3.stackLayerConncomp",
 };
 
+function isSafePngDataUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  return /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(raw.trim());
+}
+
+function formatStatNum(val: number | null | undefined, digits = 2): string {
+  return typeof val === "number" && Number.isFinite(val) ? val.toFixed(digits) : "—";
+}
+
+export interface InsarViewportVelocityStats {
+  min_mm_yr?: number | null;
+  max_mm_yr?: number | null;
+  mean_mm_yr?: number | null;
+  p98_abs_mm_yr?: number | null;
+  valid_sampled_pixels?: number | null;
+}
+
 export interface InsarSyncedViewportProps {
   activeNodeId: string | null;
+  isPlannedNode?: boolean;
+  onSwitchToHyp3Cloud?: () => void;
   compareMode: boolean;
   runs: readonly InsarProjectRunEntry[];
   selectedCompareRunIds: readonly string[];
   scenes: readonly SceneRow[];
   pairingNetwork: InsarBaselineNetwork | null;
   linkedStack: IfgStackSummary | null;
+  linkedWorkspaceDir?: string | null;
   jobsPanelNode: React.ReactNode;
   modeQuality?: InsarModeQualityVerdict | null;
   hasResults: boolean;
   resultMeta: string | null;
+  overviewPreviewDataUrl?: string | null;
+  overviewStats?: InsarViewportVelocityStats | null;
   logs: readonly string[];
   logsByStep?: ReadonlyArray<{ step: string; line: string }>;
   workspaceDir: string | null;
@@ -56,16 +79,21 @@ export interface InsarSyncedViewportProps {
  */
 export function InsarSyncedViewport({
   activeNodeId,
+  isPlannedNode = false,
+  onSwitchToHyp3Cloud,
   compareMode,
   runs,
   selectedCompareRunIds,
   scenes,
   pairingNetwork,
   linkedStack,
+  linkedWorkspaceDir = null,
   jobsPanelNode,
   modeQuality = null,
   hasResults,
   resultMeta,
+  overviewPreviewDataUrl = null,
+  overviewStats = null,
   logs,
   logsByStep,
   workspaceDir,
@@ -76,6 +104,17 @@ export function InsarSyncedViewport({
   const { t } = useI18n();
   const [l1View, setL1View] = useState<"map" | "baseline">("map");
 
+  const effectiveWorkspace = linkedWorkspaceDir?.trim() || workspaceDir?.trim() || null;
+  const latestRunWithPreview = [...runs]
+    .reverse()
+    .find((r) => isSafePngDataUrl(r.preview_png_data_url));
+  const velocityPreviewSrc = isSafePngDataUrl(overviewPreviewDataUrl)
+    ? overviewPreviewDataUrl!.trim()
+    : latestRunWithPreview?.preview_png_data_url?.trim() ?? null;
+  const effectiveStats: InsarViewportVelocityStats | null =
+    overviewStats ??
+    (latestRunWithPreview ? latestRunWithPreview.metrics : null);
+
   const renderMainCanvas = () => {
     if (compareMode && selectedCompareRunIds.length >= 2) {
       return (
@@ -83,6 +122,39 @@ export function InsarSyncedViewport({
           runs={runs}
           selectedRunIds={selectedCompareRunIds}
         />
+      );
+    }
+
+    // [P1 #5] Never leak stale L3 MintPy quality cards or previews under a Planned L2 node.
+    if (isPlannedNode) {
+      return (
+        <div
+          data-testid="insar-viewport-planned-l2"
+          className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 p-8 text-center bg-sp-surface"
+        >
+          <div className="flex h-10 w-10 items-center justify-center rounded-sp-md border border-dashed border-sp-line bg-sp-card text-sp-text-muted">
+            <Layers className="h-5 w-5" strokeWidth={1.5} />
+          </div>
+          <div className="space-y-1 max-w-md">
+            <h3 className="text-sm font-semibold text-sp-text">
+              {t("panels.insarWorkbench.plannedEngineTitle")}
+            </h3>
+            <p className="text-xs text-sp-text-muted leading-relaxed">
+              {t("panels.insarWorkbench.plannedEngineNotice")}
+            </p>
+          </div>
+          {onSwitchToHyp3Cloud && (
+            <button
+              type="button"
+              data-testid="insar-viewport-switch-to-hyp3-btn"
+              onClick={onSwitchToHyp3Cloud}
+              className="eo-settings-btn-primary h-7 px-3 text-xs whitespace-nowrap"
+            >
+              <span>{t("panels.insarWorkbench.switchToHyp3Btn")}</span>
+              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          )}
+        </div>
       );
     }
 
@@ -224,6 +296,49 @@ export function InsarSyncedViewport({
                 </p>
               )}
             </>
+          ) : effectiveWorkspace ? (
+            <div
+              data-testid="insar-viewport-linked-workspace-summary"
+              className="space-y-3 rounded-sp-sm border border-sp-line bg-sp-card p-3"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FolderOpen className="h-4 w-4 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+                  <span
+                    className="font-mono text-sp-text truncate"
+                    title={effectiveWorkspace}
+                  >
+                    {formatSanitizedDirDisplay(effectiveWorkspace)}
+                  </span>
+                </div>
+                <span
+                  className={cn(
+                    "rounded-sp-sm px-2 py-0.5 text-xs font-medium shrink-0",
+                    hasResults
+                      ? "bg-sp-success-bg text-sp-success-text"
+                      : "bg-sp-surface text-sp-text-secondary border border-sp-line",
+                  )}
+                >
+                  {hasResults
+                    ? t("panels.insarPipeline.statusPass")
+                    : t("panels.insarWorkbench.bindWorkspaceLabel")}
+                </span>
+              </div>
+              {velocityPreviewSrc && (
+                <img
+                  src={velocityPreviewSrc}
+                  data-testid="insar-viewport-ws-preview-img"
+                  alt={t("panels.hyp3.inversionResultTitle")}
+                  className="w-full max-h-[300px] object-contain rounded-sp-sm border border-sp-line bg-sp-canvas"
+                />
+              )}
+              <p
+                data-testid="insar-viewport-unbound-stack-hint"
+                className="text-xs text-sp-text-muted"
+              >
+                {t("panels.insarWorkbench.unboundStackHint")}
+              </p>
+            </div>
           ) : (
             <p
               data-testid="insar-viewport-unbound-stack-hint"
@@ -280,6 +395,52 @@ export function InsarSyncedViewport({
           </div>
         </div>
 
+        {velocityPreviewSrc && (
+          <div
+            data-testid="insar-viewport-velocity-preview"
+            className="space-y-2 rounded-sp-sm border border-sp-line bg-sp-card p-3"
+          >
+            <img
+              src={velocityPreviewSrc}
+              data-testid="insar-viewport-velocity-preview-img"
+              alt={t("panels.hyp3.inversionResultTitle")}
+              className="w-full max-h-[380px] object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas"
+            />
+            {effectiveStats && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-xs tabular-nums">
+                <div className="rounded-sp-sm bg-sp-surface px-2.5 py-1.5 border border-sp-divider">
+                  <div className="text-sp-text-muted">Min</div>
+                  <div className="font-mono font-medium text-sp-text">
+                    {formatStatNum(effectiveStats.min_mm_yr)} mm/yr
+                  </div>
+                </div>
+                <div className="rounded-sp-sm bg-sp-surface px-2.5 py-1.5 border border-sp-divider">
+                  <div className="text-sp-text-muted">Max</div>
+                  <div className="font-mono font-medium text-sp-text">
+                    {formatStatNum(effectiveStats.max_mm_yr)} mm/yr
+                  </div>
+                </div>
+                <div className="rounded-sp-sm bg-sp-surface px-2.5 py-1.5 border border-sp-divider">
+                  <div className="text-sp-text-muted">P98 |v|</div>
+                  <div className="font-mono font-medium text-sp-text">
+                    {formatStatNum(effectiveStats.p98_abs_mm_yr)} mm/yr
+                  </div>
+                </div>
+                <div className="rounded-sp-sm bg-sp-surface px-2.5 py-1.5 border border-sp-divider">
+                  <div className="text-sp-text-muted">
+                    {t("panels.insarCompare.metricValidPixels")}
+                  </div>
+                  <div className="font-mono font-medium text-sp-text">
+                    {typeof effectiveStats.valid_sampled_pixels === "number"
+                      ? String(effectiveStats.valid_sampled_pixels)
+                      : "—"}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {modeQuality && (
           <InsarModeQualityCard
             verdict={modeQuality}
@@ -288,8 +449,13 @@ export function InsarSyncedViewport({
           />
         )}
 
-        {!hasResults && !modeQuality && (
+        {!hasResults && !modeQuality && !velocityPreviewSrc && (
           <div className="py-12 text-center text-xs text-sp-text-muted space-y-2">
+            {effectiveWorkspace && (
+              <p className="font-mono text-xs text-sp-text" title={effectiveWorkspace}>
+                {formatSanitizedDirDisplay(effectiveWorkspace)}
+              </p>
+            )}
             <p>{t("panels.insarWorkbench.noQcMetricsYet")}</p>
             {linkedStack && (
               <p className="font-mono text-xs">

@@ -142,10 +142,23 @@ export function InsarAssetExplorer({
     });
   };
 
-  const recipeSelectOptions = availableRecipes.map((r) => ({
-    value: r.recipe_id,
-    label: t(r.label_key as MessageKey),
-  }));
+  const FALLBACK_SOP_OPTIONS: ReadonlyArray<{ value: InsarSopRecipeId; labelKey: MessageKey }> = [
+    { value: "sop_01_local_dinsar", labelKey: "panels.insarSop.sop01Label" },
+    { value: "sop_02_local_ipgs", labelKey: "panels.insarSop.sop02Label" },
+    { value: "sop_03_hyp3_mintpy_sbas", labelKey: "panels.insarSop.sop03Label" },
+    { value: "sop_04_external_timeseries", labelKey: "panels.insarSop.sop04Label" },
+  ];
+
+  const recipeSelectOptions =
+    availableRecipes.length > 0
+      ? availableRecipes.map((r) => ({
+          value: r.recipe_id,
+          label: t(r.label_key as MessageKey),
+        }))
+      : FALLBACK_SOP_OPTIONS.map((opt) => ({
+          value: opt.value,
+          label: t(opt.labelKey),
+        }));
 
   const manifestSelectOptions = [
     { value: "", label: t("panels.insarWorkbench.projectLinkNone") },

@@ -71,11 +71,17 @@ impl InsarProjectRuntimeState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum InsarSopRecipeId {
+    #[serde(rename = "sop_01_local_dinsar", alias = "sop01_local_dinsar")]
     Sop01LocalDinsar,
+    #[serde(rename = "sop_02_local_ipgs", alias = "sop02_local_ipgs")]
     Sop02LocalIpgs,
+    #[serde(rename = "sop_03_hyp3_mintpy_sbas", alias = "sop03_hyp3_mintpy_sbas")]
     Sop03Hyp3MintpySbas,
+    #[serde(
+        rename = "sop_04_external_timeseries",
+        alias = "sop04_external_timeseries"
+    )]
     Sop04ExternalTimeseries,
 }
 
@@ -1206,6 +1212,7 @@ fn scan_bucket_dir(
     bucket_dir: &Path,
     empty_reason_default: &str,
     remaining_budget: &mut usize,
+    skip_top_level_dirs: Option<&BTreeSet<String>>,
 ) -> InsarAssetBucket {
     let dir_path_str = bucket_dir.to_string_lossy().into_owned();
     let dir_meta = fs::symlink_metadata(bucket_dir);
@@ -1257,6 +1264,13 @@ fn scan_bucket_dir(
                 continue;
             };
             if meta.file_type().is_symlink() {
+                continue;
+            }
+            // Skip managed run snapshot subdirectories already listed via manifest.runs.
+            if depth == 0
+                && meta.is_dir()
+                && skip_top_level_dirs.is_some_and(|set| set.contains(fname))
+            {
                 continue;
             }
             *remaining_budget = remaining_budget.saturating_sub(1);
@@ -1312,13 +1326,22 @@ fn scan_project_assets(
     let mut buckets = Vec::with_capacity(BUCKET_SPECS.len());
     let mut global_truncated = false;
 
+    let recorded_run_ids: BTreeSet<String> =
+        manifest.runs.iter().map(|r| r.run_id.clone()).collect();
+
     for &(bucket_key, dir_name, empty_reason_default) in BUCKET_SPECS {
+        let skip_dirs = if bucket_key == "04_inversion_runs" && !recorded_run_ids.is_empty() {
+            Some(&recorded_run_ids)
+        } else {
+            None
+        };
         let mut bucket = scan_bucket_dir(
             bucket_key,
             dir_name,
             &root.join(dir_name),
             empty_reason_default,
             &mut remaining,
+            skip_dirs,
         );
         if bucket.truncated {
             global_truncated = true;
@@ -2249,12 +2272,19 @@ pub fn update_project_recipe(
         )?;
         let mut manifest = load_manifest_from_root(&root)?;
 
+        let recipe_changed = req
+            .active_recipe_id
+            .is_some_and(|next_id| next_id != manifest.active_recipe_id);
         let next_recipe_id = req.active_recipe_id.unwrap_or(manifest.active_recipe_id);
         let recipe = find_recipe(next_recipe_id);
 
         let next_engine = if let Some(explicit_engine) = req.active_l2_engine {
             validate_engine_allowed(&recipe, explicit_engine)?;
             explicit_engine
+        } else if recipe_changed {
+            // Reset to the newly selected recipe's default engine so switching
+            // SOP-01 (rust_local) back to SOP-03 never leaves rust_local sticky.
+            recipe.default_l2_engine
         } else if recipe
             .allowed_l2_engines
             .iter()
@@ -2337,6 +2367,23 @@ pub fn record_project_run(
                     .any(|c| matches!(c, Component::ParentDir))
             {
                 run.mintpy_dir = Some(ws_path.join("mintpy").to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    // Backfill real pair_count from the validated workspace input dir if omitted.
+    if run.metrics.pair_count.is_none() {
+        if let Some(ws_raw) = run
+            .workspace_dir
+            .as_deref()
+            .or(manifest.linked_mintpy_workspace_dir.as_deref())
+        {
+            if let Some(canon_ws) = validate_managed_external_dir(ws_raw, cfg!(test)) {
+                let input_root = locate_effective_input_root(&canon_ws, &canon_ws);
+                let pair_sig = collect_relative_pair_signature(&input_root);
+                if !pair_sig.is_empty() {
+                    run.metrics.pair_count = Some(pair_sig.len());
+                }
             }
         }
     }
@@ -3432,5 +3479,162 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(ext_err.code, "INSAR_PROJECT_UNSAFE_PATH");
+    }
+
+    #[test]
+    fn desktop_audit_sop_serde_wire_ids_engine_reset_and_run_scan_dedup() {
+        // [P0] Canonical wire format matches TS/as_str() and still parses legacy aliases.
+        let cases = [
+            (
+                InsarSopRecipeId::Sop01LocalDinsar,
+                "\"sop_01_local_dinsar\"",
+                "\"sop01_local_dinsar\"",
+            ),
+            (
+                InsarSopRecipeId::Sop02LocalIpgs,
+                "\"sop_02_local_ipgs\"",
+                "\"sop02_local_ipgs\"",
+            ),
+            (
+                InsarSopRecipeId::Sop03Hyp3MintpySbas,
+                "\"sop_03_hyp3_mintpy_sbas\"",
+                "\"sop03_hyp3_mintpy_sbas\"",
+            ),
+            (
+                InsarSopRecipeId::Sop04ExternalTimeseries,
+                "\"sop_04_external_timeseries\"",
+                "\"sop04_external_timeseries\"",
+            ),
+        ];
+        for (variant, canonical_json, legacy_json) in cases {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), canonical_json);
+            assert_eq!(
+                serde_json::from_str::<InsarSopRecipeId>(canonical_json).unwrap(),
+                variant
+            );
+            assert_eq!(
+                serde_json::from_str::<InsarSopRecipeId>(legacy_json).unwrap(),
+                variant
+            );
+            assert_eq!(canonical_json.trim_matches('"'), variant.as_str());
+        }
+
+        // [P1 #2] SOP-03 -> SOP-01 -> SOP-03 resets active_l2_engine back to hyp3_cloud.
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "EngineResetCase".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop03Hyp3MintpySbas),
+                active_l2_engine: Some(InsarL2EngineKind::Hyp3Cloud),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let switched_sop1 = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            switched_sop1.manifest.active_l2_engine,
+            InsarL2EngineKind::RustLocal
+        );
+
+        let switched_back = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: Some(InsarSopRecipeId::Sop03Hyp3MintpySbas),
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            switched_back.manifest.active_l2_engine,
+            InsarL2EngineKind::Hyp3Cloud
+        );
+
+        // [P2 #6] Raw files inside 04_Inversion_Runs/<run_id>/ are not duplicated beside manifest.runs.
+        let ws = _tmp.path().join("ws_dedup");
+        let derived = ws.join("mintpy").join("derived");
+        fs::create_dir_all(&derived).unwrap();
+        fs::write(derived.join("velocity_preview.png"), b"\x89PNG\r\n\x1a\nok").unwrap();
+        record_project_run(
+            &state,
+            &app_data,
+            &InsarProjectRecordRunRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                run: InsarProjectRunEntry {
+                    run_id: "run_dedup_1".to_owned(),
+                    recipe_id: InsarSopRecipeId::Sop03Hyp3MintpySbas,
+                    l2_engine: InsarL2EngineKind::Hyp3Cloud,
+                    created_at: "2026-12-23T01:00:00Z".to_owned(),
+                    finished_at: Some("2026-12-23T01:01:00Z".to_owned()),
+                    final_state: "completed".to_owned(),
+                    workspace_dir: Some(ws.to_string_lossy().into_owned()),
+                    mintpy_dir: Some(ws.join("mintpy").to_string_lossy().into_owned()),
+                    snapshot_dir: None,
+                    param_overrides_snapshot: BTreeMap::new(),
+                    metrics: InsarRunMetricsSnapshot::default(),
+                    mode_quality_status: Some("PASS".to_owned()),
+                    mode_quality_verdict_id: None,
+                    preview_png_path: Some(
+                        derived
+                            .join("velocity_preview.png")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    preview_png_data_url: None,
+                    map_overlay_png_path: None,
+                    map_overlay_bounds_latlon: None,
+                    timeseries_base_sha256: None,
+                },
+            },
+        )
+        .unwrap();
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let runs_bucket = insp
+            .assets
+            .buckets
+            .iter()
+            .find(|b| b.bucket_key == "04_inversion_runs")
+            .unwrap();
+        assert_eq!(runs_bucket.items.len(), 1);
+        assert_eq!(runs_bucket.items[0].asset_id, "run:run_dedup_1");
     }
 }
