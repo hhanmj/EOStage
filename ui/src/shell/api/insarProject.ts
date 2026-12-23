@@ -227,6 +227,12 @@ function valuesEquivalent(a: unknown, b: unknown): boolean {
  * Pure helper computing which recipe node IDs are currently stale due to
  * parameter overrides or backend QC staleness, propagating transitively
  * along `upstream_node_ids`.
+ *
+ * When `qcReport` contains a real backend report for a node, its authoritative
+ * `stale_due_to_override` flag is used instead of blindly flagging every
+ * non-default override as stale (so a completed run with non-default overrides
+ * stays green/cached). Pure frontend override-vs-default diffing is used only
+ * as a fallback for nodes without a matching backend `StageQcReport`.
  */
 export function computePipelineNodeStaleSet(
   recipe: InsarSopRecipe,
@@ -234,9 +240,11 @@ export function computePipelineNodeStaleSet(
   qcReport?: ReadonlyArray<StageQcReport> | null,
 ): Set<string> {
   const stale = new Set<string>();
+  const reportByNodeId = new Map<string, StageQcReport>();
 
-  if (qcReport) {
+  if (qcReport && qcReport.length > 0) {
     for (const report of qcReport) {
+      reportByNodeId.set(report.node_id, report);
       if (report.stale_due_to_override) {
         stale.add(report.node_id);
       }
@@ -244,6 +252,9 @@ export function computePipelineNodeStaleSet(
   }
 
   for (const node of recipe.nodes) {
+    if (reportByNodeId.has(node.node_id)) {
+      continue;
+    }
     for (const key of node.affected_param_keys) {
       if (!Object.prototype.hasOwnProperty.call(overrides, key)) continue;
       const overrideVal = overrides[key];

@@ -91,6 +91,7 @@ import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarLogDrawer } from "./InsarLogDrawer";
 import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import type { InsarParamPatch } from "@/lib/insarParamSuggestions";
+import type { InsarL2EngineKind, InsarSopRecipeId } from "@/shell/api/insarProject";
 import {
   INSAR_PIPELINE_DISPLAY_STAGES,
   resolveInsarEffectiveRunState,
@@ -131,6 +132,12 @@ export interface InsarInversionRuntimeSummary {
   runId?: string | null;
 }
 
+export interface InsarPipelineProjectContext {
+  projectId: string;
+  recipeId: InsarSopRecipeId;
+  l2Engine: InsarL2EngineKind;
+}
+
 export interface InsarPipelineSettledEvent {
   runId: string;
   finalState: "completed" | "failed" | "cancelled";
@@ -151,12 +158,18 @@ export interface InsarPipelineSettledEvent {
   mapOverlayBoundsLatLon: [number, number, number, number] | null;
   timeseriesBaseSha256: string | null;
   paramsSnapshot: Record<string, unknown>;
+  projectContext?: InsarPipelineProjectContext | null;
 }
 
 export interface InsarInversionWorkbenchController {
-  runPipeline: (overrideParams?: Record<string, unknown>, overrideWorkspaceDir?: string | null) => Promise<void>;
+  runPipeline: (
+    overrideParams?: Record<string, unknown>,
+    overrideWorkspaceDir?: string | null,
+    overrideManifestId?: string | null,
+    projectContext?: InsarPipelineProjectContext | null,
+  ) => Promise<void>;
   cancelPipeline: (overrideWorkspaceDir?: string | null) => Promise<void>;
-  hydrateWorkspace: (workspaceDir: string) => Promise<void>;
+  hydrateWorkspace: (workspaceDir: string | null) => Promise<void>;
   pushOverviewToMap: () => void;
   importLocalDir: () => Promise<void>;
   verifyStack: (stackId: string) => Promise<void>;
@@ -209,6 +222,8 @@ export interface InsarInversionTabProps {
   onPipelineSettled?: (event: InsarPipelineSettledEvent) => void;
   /** Fires when user imports/prepares a stack or workspace so parent can auto-link the project. */
   onStackOrWorkspaceBound?: (binding: { stackId?: string | null; workspaceDir?: string | null }) => void;
+  /** Fires after any manifest mutation (import/verify/remove) so parent refreshes stack lists & workbench QC. */
+  onManifestChanged?: () => void;
 }
 
 interface WorkspaceSummaryView {
@@ -305,6 +320,7 @@ export function InsarInversionTab({
   workbenchControllerRef,
   onPipelineSettled,
   onStackOrWorkspaceBound,
+  onManifestChanged,
 }: InsarInversionTabProps) {
   const { t } = useI18n();
   const [internalSubStep, setInternalSubStep] = useState<InsarInversionSubStep>("03");
@@ -331,7 +347,7 @@ export function InsarInversionTab({
   const [verifyingStackId, setVerifyingStackId] = useState<string | null>(null);
   const [removingStackId, setRemovingStackId] = useState<string | null>(null);
 
-  const [tropoMethod, setTropoMethod] = useState<Hyp3MintpyTropoMethod>("pyaps");
+  const [tropoMethod, setTropoMethod] = useState<Hyp3MintpyTropoMethod>("no");
   const [gisReport, setGisReport] = useState<ExternalGisInspectReport | null>(null);
   const [probingEnv, setProbingEnv] = useState<boolean>(false);
   const [selectedCondaPrefix, setSelectedCondaPrefix] = useState<string>("");
@@ -425,6 +441,7 @@ export function InsarInversionTab({
   const unsubPipelineRef = useRef<(() => void) | null>(null);
   const fallbackPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const receivedLiveEventRef = useRef<boolean>(false);
+  const hydrateGenRef = useRef<number>(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -449,14 +466,15 @@ export function InsarInversionTab({
     [jobs],
   );
 
-  const refreshManifest = useCallback(async () => {
+  const refreshManifest = useCallback(async (): Promise<IfgStackSummary[]> => {
     const canQueryManifest =
       isTauriDesktopHost() || hasIfgManifestTestAdapterForTests();
     if (!canQueryManifest) {
       setUsingBridgeFallback(true);
-      setManifestStacks(buildSyntheticStacksFromJobs(jobsRef.current, deployment));
+      const synth = buildSyntheticStacksFromJobs(jobsRef.current, deployment);
+      setManifestStacks(synth);
       setHasLoadedManifestOnce(true);
-      return;
+      return synth;
     }
     setUsingBridgeFallback(false);
     setLoadingManifest(true);
@@ -466,18 +484,20 @@ export function InsarInversionTab({
       const resp = await ifgManifestList();
       setManifestStacks(resp.stacks);
       setHasLoadedManifestOnce(true);
+      return resp.stacks;
     } catch (err) {
       setManifestErrorCode(extractInsarErrorCode(err));
       setManifestError(extractHyp3ErrorMessage(err));
+      return [];
     } finally {
       setLoadingManifest(false);
     }
   }, [deployment]);
 
   useEffect(() => {
-    if (!active && !usingBridgeFallback) return;
+    if (!active && !pageActive && !usingBridgeFallback) return;
     void refreshManifest();
-  }, [active, jobsDownloadSig, refreshManifest, usingBridgeFallback]);
+  }, [active, pageActive, jobsDownloadSig, refreshManifest, usingBridgeFallback]);
 
   // Hidden on Steps 01/02: still refresh on a real download-signature change
   // once the manifest was loaded at least once, so Step 03's badge updates
@@ -486,10 +506,10 @@ export function InsarInversionTab({
   useEffect(() => {
     const prevSig = lastHiddenManifestSigRef.current;
     lastHiddenManifestSigRef.current = jobsDownloadSig;
-    if (active || usingBridgeFallback) return;
+    if (active || pageActive || usingBridgeFallback) return;
     if (!hasLoadedManifestOnce || prevSig === jobsDownloadSig) return;
     void refreshManifest();
-  }, [active, hasLoadedManifestOnce, jobsDownloadSig, refreshManifest, usingBridgeFallback]);
+  }, [active, pageActive, hasLoadedManifestOnce, jobsDownloadSig, refreshManifest, usingBridgeFallback]);
 
   useEffect(() => {
     if (!hasLoadedManifestOnce || loadingManifest) return;
@@ -748,6 +768,7 @@ export function InsarInversionTab({
       });
       onSelectBatchName(summary.stack_id);
       onStackOrWorkspaceBound?.({ stackId: summary.stack_id });
+      onManifestChanged?.();
       setImportDirText("");
       setImportPanelOpen(false);
       emitTopToast({
@@ -787,6 +808,7 @@ export function InsarInversionTab({
       setManifestStacks((prev) =>
         prev.map((s) => (s.stack_id === updated.stack_id ? updated : s)),
       );
+      onManifestChanged?.();
       emitTopToast({
         tone: updated.mintpy_ready ? "success" : "danger",
         text: t("panels.hyp3.manifestVerifyDone", { name: updated.name }),
@@ -806,6 +828,7 @@ export function InsarInversionTab({
     try {
       await ifgManifestRemoveStack(stack.stack_id);
       setManifestStacks((prev) => prev.filter((s) => s.stack_id !== stack.stack_id));
+      onManifestChanged?.();
       emitTopToast({
         tone: "neutral",
         text: t("panels.hyp3.manifestRemoveDone", { name: stack.name }),
@@ -825,28 +848,57 @@ export function InsarInversionTab({
     }
   };
 
-  const prepareActiveStackWorkspace = async (): Promise<WorkspaceSummaryView> => {
-    if (!activeStack) {
+  const prepareActiveStackWorkspace = async (
+    explicitStack?: IfgStackSummary | null,
+    overrideParams?: Record<string, unknown>,
+    overrideWorkspaceDir?: string | null,
+  ): Promise<WorkspaceSummaryView> => {
+    const targetStack = explicitStack ?? activeStack;
+    if (!targetStack) {
       throw new Error(t("panels.hyp3.inversionNoBatchSelectedHint"));
     }
-    const parsedCoh = Number.parseFloat(coherenceThresholdText.trim());
+    const wsTarget =
+      overrideWorkspaceDir !== undefined
+        ? overrideWorkspaceDir?.trim() || null
+        : workspaceDir.trim() || null;
+    const parsedCoh =
+      typeof overrideParams?.network_min_coherence === "number"
+        ? overrideParams.network_min_coherence
+        : Number.parseFloat(coherenceThresholdText.trim());
     const cohVal =
       Number.isFinite(parsedCoh) && parsedCoh > 0 && parsedCoh <= 1 ? parsedCoh : null;
+    const rawUnwrap =
+      typeof overrideParams?.unwrap_error_method === "string" &&
+      overrideParams.unwrap_error_method.trim()
+        ? overrideParams.unwrap_error_method.trim()
+        : unwrapErrorMethod;
     const hyp3Unwrap: Hyp3MintpyUnwrapErrorMethod =
-      unwrapErrorMethod === "bridging+phase_closure" ? "bridging_phase_closure" : unwrapErrorMethod;
+      rawUnwrap === "bridging+phase_closure" || rawUnwrap === "bridging_phase_closure"
+        ? "bridging_phase_closure"
+        : (rawUnwrap as Hyp3MintpyUnwrapErrorMethod);
+    const effTropo = (
+      typeof overrideParams?.tropo_method === "string" && overrideParams.tropo_method.trim()
+        ? overrideParams.tropo_method.trim()
+        : tropoMethod
+    ) as Hyp3MintpyTropoMethod;
+    const effRefLalo =
+      typeof overrideParams?.reference_lalo === "string"
+        ? overrideParams.reference_lalo.trim() || null
+        : referenceLalo.trim() || null;
+
     if (usingBridgeFallback && !hasIfgManifestTestAdapterForTests()) {
       const res = await hyp3PrepareMintpyWorkspace({
         deployment,
-        batch_name: activeStack.name,
-        workspace_dir: workspaceDir.trim() || null,
-        use_gacos: tropoMethod === "gacos",
-        tropo_method: tropoMethod,
+        batch_name: targetStack.name,
+        workspace_dir: wsTarget,
+        use_gacos: effTropo === "gacos",
+        tropo_method: effTropo,
         unwrap_error_method: hyp3Unwrap,
         coherence_threshold: cohVal,
-        reference_lalo: referenceLalo.trim() || null,
+        reference_lalo: effRefLalo,
       });
       return {
-        stack_id: activeStack.stack_id,
+        stack_id: targetStack.stack_id,
         effective_input_dir: res.workspace_dir,
         workspace_dir: res.workspace_dir,
         unpacked_pair_count: res.unpacked_pair_count,
@@ -857,17 +909,17 @@ export function InsarInversionTab({
       };
     }
     const res = await ifgManifestPrepareWorkspace({
-      stack_id: activeStack.stack_id,
-      workspace_dir: workspaceDir.trim() || null,
-      use_gacos: tropoMethod === "gacos",
-      tropo_method: tropoMethod,
+      stack_id: targetStack.stack_id,
+      workspace_dir: wsTarget,
+      use_gacos: effTropo === "gacos",
+      tropo_method: effTropo,
       unwrap_error_method: hyp3Unwrap,
       coherence_threshold: cohVal,
-      reference_lalo: referenceLalo.trim() || null,
+      reference_lalo: effRefLalo,
     });
     setManifestStacks((prev) =>
       prev.map((s) =>
-        s.stack_id === activeStack.stack_id
+        s.stack_id === targetStack.stack_id
           ? { ...s, workspace_dir: res.workspace_dir }
           : s,
       ),
@@ -875,19 +927,21 @@ export function InsarInversionTab({
     return res;
   };
 
-  const handlePrepareWorkspace = async () => {
-    if (!activeStack) return;
+  const handlePrepareWorkspace = async (explicitStack?: IfgStackSummary | null) => {
+    const targetStack = explicitStack ?? activeStack;
+    if (!targetStack) return;
     setPreparingWorkspace(true);
     setWorkspaceError(null);
     setWorkspaceErrorCode(null);
     try {
-      const res = await prepareActiveStackWorkspace();
+      const res = await prepareActiveStackWorkspace(targetStack);
       setWorkspaceResult(res);
       setPipelinePrepDone(true);
       onStackOrWorkspaceBound?.({
-        stackId: res.stack_id ?? activeStack.stack_id,
+        stackId: res.stack_id ?? targetStack.stack_id,
         workspaceDir: res.workspace_dir,
       });
+      onManifestChanged?.();
       emitTopToast({
         tone: "success",
         text: t("panels.hyp3.inversionWorkspaceSuccess", {
@@ -977,9 +1031,44 @@ export function InsarInversionTab({
   const handleRunMintpyPipeline = async (
     overrideParams?: Record<string, unknown>,
     overrideWorkspaceDir?: string | null,
+    overrideManifestId?: string | null,
+    projectContext?: InsarPipelineProjectContext | null,
   ) => {
-    const canProceedWithExistingWs = Boolean(overrideWorkspaceDir?.trim());
-    if (!activeStack?.mintpy_ready && !canProceedWithExistingWs) return;
+    const invokedFromWorkbench =
+      overrideManifestId !== undefined || overrideWorkspaceDir !== undefined;
+    const explicitWs = overrideWorkspaceDir?.trim() || "";
+    const explicitMid = overrideManifestId?.trim() || "";
+    if (invokedFromWorkbench) {
+      if (!explicitWs && !explicitMid) {
+        setPipelineError(t("panels.insarWorkbench.unboundStackHint"));
+        return;
+      }
+    } else if (!activeStack?.mintpy_ready) {
+      return;
+    }
+
+    let resolvedStack: IfgStackSummary | null = null;
+    if (invokedFromWorkbench) {
+      if (explicitMid) {
+        let pool = manifestStacks;
+        if (!hasLoadedManifestOnce) {
+          pool = await refreshManifest();
+        }
+        resolvedStack = pool.find((st) => st.stack_id === explicitMid) ?? null;
+        if (!resolvedStack && !explicitWs) {
+          setPipelineError(t("panels.insarWorkbench.unboundStackHint"));
+          return;
+        }
+      }
+    } else {
+      resolvedStack = activeStack;
+    }
+
+    const canProceedWithExistingWs = Boolean(explicitWs);
+    if (!resolvedStack?.mintpy_ready && !canProceedWithExistingWs) {
+      setPipelineError(t("panels.insarWorkbench.unboundStackHint"));
+      return;
+    }
 
     setRunningPipeline(true);
     setPipelineError(null);
@@ -1001,7 +1090,7 @@ export function InsarInversionTab({
     runStartedAtRef.current = Date.now();
 
     let targetInputDir = "";
-    let targetWsDir = overrideWorkspaceDir?.trim() || "";
+    let targetWsDir = explicitWs;
     let phase: "prepare" | "mintpy" | "post" = "prepare";
 
     const effCohBased =
@@ -1070,13 +1159,17 @@ export function InsarInversionTab({
         bounds.every((n) => typeof n === "number" && Number.isFinite(n))
           ? [bounds[0], bounds[1], bounds[2], bounds[3]]
           : null;
+      const resolvedEpochCount = resolvedStack?.epoch_dates.length ?? 0;
+      const resolvedPairCount = resolvedStack
+        ? Math.max(resolvedStack.products.length, resolvedStack.product_count)
+        : 0;
       onPipelineSettled({
         runId: settledRunId?.trim() || makeUniqueFallbackRunId(),
         finalState,
         workspaceDir: targetWsDir || null,
         mintpyDir: settledMintpyDir,
-        pairCount: activeStackPairCount > 0 ? activeStackPairCount : null,
-        epochCount: activeStackEpochCount > 0 ? activeStackEpochCount : null,
+        pairCount: resolvedPairCount > 0 ? resolvedPairCount : null,
+        epochCount: resolvedEpochCount > 0 ? resolvedEpochCount : null,
         minMmYr: settledOverview?.stats?.min_mm_yr ?? null,
         maxMmYr: settledOverview?.stats?.max_mm_yr ?? null,
         meanMmYr: settledOverview?.stats?.mean_mm_yr ?? null,
@@ -1090,6 +1183,7 @@ export function InsarInversionTab({
         mapOverlayBoundsLatLon: validBounds,
         timeseriesBaseSha256: settledOverview?.provenance?.timeseries_base_sha256 ?? null,
         paramsSnapshot,
+        projectContext: projectContext ?? null,
       });
     };
 
@@ -1106,15 +1200,21 @@ export function InsarInversionTab({
     let lastObservedMintpyDir: string | null = null;
 
     try {
-      if (canProceedWithExistingWs && (!activeStack || !activeStack.mintpy_ready)) {
+      if (canProceedWithExistingWs && (!resolvedStack || !resolvedStack.mintpy_ready)) {
         targetInputDir = targetWsDir;
       } else {
         const needsPrep =
           !workspaceResult ||
-          workspaceResult.stack_id !== activeStack!.stack_id ||
+          workspaceResult.stack_id !== resolvedStack!.stack_id ||
           (targetWsDir && workspaceResult.workspace_dir !== targetWsDir) ||
           (workspaceDir.trim() && workspaceResult.workspace_dir !== workspaceDir.trim());
-        const prep = needsPrep ? await prepareActiveStackWorkspace() : workspaceResult;
+        const prep = needsPrep
+          ? await prepareActiveStackWorkspace(
+              resolvedStack,
+              overrideParams,
+              invokedFromWorkbench ? overrideWorkspaceDir ?? null : undefined,
+            )
+          : workspaceResult;
         if (!mountedRef.current) return;
         if (needsPrep) {
           setWorkspaceResult(prep);
@@ -1122,7 +1222,7 @@ export function InsarInversionTab({
         targetInputDir = prep.effective_input_dir || prep.workspace_dir;
         targetWsDir = prep.workspace_dir;
         onStackOrWorkspaceBound?.({
-          stackId: activeStack?.stack_id ?? null,
+          stackId: resolvedStack?.stack_id ?? null,
           workspaceDir: targetWsDir,
         });
       }
@@ -1333,14 +1433,35 @@ export function InsarInversionTab({
     workbenchControllerRef.current = {
       runPipeline: handleRunMintpyPipeline,
       cancelPipeline: handleCancelMintpy,
-      hydrateWorkspace: async (wsDir: string) => {
-        const trimmed = wsDir.trim();
-        if (!trimmed) return;
+      hydrateWorkspace: async (wsDir: string | null) => {
+        const gen = ++hydrateGenRef.current;
+        const trimmed = wsDir?.trim() ?? "";
+
+        // Always clear previous project results/logs immediately on switch.
+        pixelQueryTrackerRef.current.resetOverlay();
+        setOverviewData(null);
+        setCorrectionsReport(null);
+        setPixelData(null);
+        setLastPickedCoords(null);
+        setWeatherReport(null);
+        setLastExportInfo(null);
+        setPipelineStatus(null);
+        setPipelineError(null);
+        setPipelineErrorCode(null);
+        setPipelinePrescription(null);
+        setRunStageFailure(null);
+        setRunCancelled(false);
+
+        if (!trimmed) {
+          setActivePipelineWs("");
+          setWorkspaceDir("");
+          return;
+        }
         setActivePipelineWs(trimmed);
         setWorkspaceDir(trimmed);
         try {
           const snap = await insarMintpyGetRunStatus(trimmed);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || gen !== hydrateGenRef.current) return;
           setPipelineStatus(snap);
           if (snap.state === "completed") {
             try {
@@ -1348,7 +1469,7 @@ export function InsarInversionTab({
                 workspace_dir: trimmed,
                 conda_env_path: effectiveCondaPrefix,
               })) as MintpyOverviewData;
-              if (mountedRef.current) {
+              if (mountedRef.current && gen === hydrateGenRef.current) {
                 setOverviewData(ov);
                 setPipelineStatus((prev) =>
                   prev
@@ -1361,7 +1482,9 @@ export function InsarInversionTab({
             }
           }
         } catch {
-          // Linked workspace may not have a run yet.
+          if (!mountedRef.current || gen !== hydrateGenRef.current) return;
+          // Linked workspace has no run_status.json yet; keep cleared null state.
+          setPipelineStatus(null);
         }
       },
       pushOverviewToMap: () => {
@@ -1383,23 +1506,26 @@ export function InsarInversionTab({
         }
       },
       importLocalDir: async () => {
-        setImportPanelOpen(true);
+        await handleBrowseLocalManifestDir();
       },
       verifyStack: async (stackId: string) => {
-        const target = manifestStacks.find((st) => st.stack_id === stackId);
+        let pool = manifestStacks;
+        if (!hasLoadedManifestOnce) {
+          pool = await refreshManifest();
+        }
+        const target = pool.find((st) => st.stack_id === stackId);
         if (target) {
           await handleVerifyStack(target);
         }
       },
       prepareWorkspace: async (stackId: string) => {
-        if (activeStack?.stack_id !== stackId) {
-          const matched = manifestStacks.find((st) => st.stack_id === stackId);
-          if (matched) onSelectBatchName(matched.name);
+        let pool = manifestStacks;
+        if (!hasLoadedManifestOnce) {
+          pool = await refreshManifest();
         }
-        await handlePrepareWorkspace();
-        if (workspaceDir.trim()) {
-          onStackOrWorkspaceBound?.({ stackId, workspaceDir: workspaceDir.trim() });
-        }
+        const target = pool.find((st) => st.stack_id === stackId);
+        if (!target) return;
+        await handlePrepareWorkspace(target);
       },
       syncEffectiveParams: (eff: Record<string, unknown>) => {
         if (typeof eff.network_coherence_based === "boolean") {

@@ -138,4 +138,25 @@ describe("insarProject API helpers", () => {
     assert.equal(stale.has("correct_troposphere"), true);
     assert.equal(stale.has("post_process"), true);
   });
+
+  it("trusts backend stale_due_to_override=false even when non-default overrides exist", () => {
+    const reports: StageQcReport[] = SOP_03_FIXTURE.nodes.map((node) => ({
+      node_id: node.node_id,
+      layer: node.layer,
+      status: "pass",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      blocking_error: null,
+      evidence_paths: [],
+      duration_ms: 1000,
+      fingerprint: "deadbeef",
+    }));
+    const stale = computePipelineNodeStaleSet(
+      SOP_03_FIXTURE,
+      { network_min_coherence: 0.65, tropo_method: "pyaps" },
+      reports,
+    );
+    assert.equal(stale.size, 0);
+  });
 });

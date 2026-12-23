@@ -33,9 +33,9 @@ function formatParamValue(val: unknown): string {
   }
 }
 
-function isRenderablePreviewUrl(raw: string | null | undefined): boolean {
+function isSafePngDataUrl(raw: string | null | undefined): boolean {
   if (!raw) return false;
-  return /^(data:image\/|https?:\/\/|asset:|tauri:)/i.test(raw.trim());
+  return /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(raw.trim());
 }
 
 /**
@@ -116,15 +116,10 @@ export function InsarRunCompareView({
   ];
 
   const renderPreviewBox = (run: InsarProjectRunEntry, tag: string) => {
-    const dataUrl =
-      run.preview_png_data_url && isRenderablePreviewUrl(run.preview_png_data_url)
-        ? run.preview_png_data_url
-        : null;
-    const directUrl =
-      !dataUrl && isRenderablePreviewUrl(run.preview_png_path)
-        ? run.preview_png_path ?? null
-        : null;
-    const imgSrc = dataUrl ?? directUrl;
+    // Strictly allow only backend-validated PNG data URLs under Tauri's CSP.
+    const imgSrc = isSafePngDataUrl(run.preview_png_data_url)
+      ? run.preview_png_data_url!.trim()
+      : null;
     return (
       <div className="min-w-0 space-y-1.5">
         <div className="flex items-center justify-between gap-2 text-xs">

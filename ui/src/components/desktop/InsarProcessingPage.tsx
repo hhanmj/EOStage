@@ -227,7 +227,7 @@ export function InsarProcessingPage({
       InsarCurrentParamsSnapshot,
       "coherenceThreshold" | "tropoMethod" | "unwrapErrorMethod" | "referenceLalo"
     >
-  >({ coherenceThreshold: "0.4", tropoMethod: "pyaps", unwrapErrorMethod: "no", referenceLalo: "" });
+  >({ coherenceThreshold: "0.45", tropoMethod: "no", unwrapErrorMethod: "no", referenceLalo: "" });
   const [step04ParamPatch, setStep04ParamPatch] = useState<{
     nonce: number;
     patch: InsarParamPatch;
@@ -247,18 +247,32 @@ export function InsarProcessingPage({
   const workbenchControllerRef = useRef<InsarInversionWorkbenchController | null>(null);
   const activeProjectRef = useRef<InsarProjectInspection | null>(null);
 
+  const refreshEntryStackCount = useCallback(async () => {
+    if (!(isTauriDesktopHost() || hasIfgManifestTestAdapterForTests())) return;
+    try {
+      const res = await ifgManifestList();
+      setEntryStackCount(res.stacks.length);
+      setEntryStacks(res.stacks);
+    } catch {
+      // Non-fatal; the manifest panel surfaces its own errors.
+    }
+  }, []);
+
   const handlePipelineSettled = useCallback(
     (evt: InsarPipelineSettledEvent) => {
-      const proj = activeProjectRef.current;
-      if (!proj) return;
+      const ctx = evt.projectContext;
+      const fallbackProj = activeProjectRef.current;
+      const projectId = ctx?.projectId ?? fallbackProj?.manifest.project_id ?? null;
+      const recipeId = ctx?.recipeId ?? fallbackProj?.manifest.active_recipe_id ?? null;
+      const l2Engine = ctx?.l2Engine ?? fallbackProj?.manifest.active_l2_engine ?? null;
+      if (!projectId || !recipeId || !l2Engine) return;
       if (!(isTauriDesktopHost() || hasInsarProjectTestAdapterForTests())) return;
-      const projectId = proj.manifest.project_id;
       void recordInsarProjectRun({
         project_id: projectId,
         run: {
           run_id: evt.runId,
-          recipe_id: proj.manifest.active_recipe_id,
-          l2_engine: proj.manifest.active_l2_engine,
+          recipe_id: recipeId,
+          l2_engine: l2Engine,
           created_at: new Date().toISOString(),
           finished_at: new Date().toISOString(),
           final_state: evt.finalState,
@@ -296,9 +310,16 @@ export function InsarProcessingPage({
 
   const handleStackOrWorkspaceBound = useCallback(
     (binding: { stackId?: string | null; workspaceDir?: string | null }) => {
+      void refreshEntryStackCount();
       const proj = activeProjectRef.current;
-      if (!proj) return;
-      if (!(isTauriDesktopHost() || hasInsarProjectTestAdapterForTests())) return;
+      if (!proj) {
+        setProjectRefreshNonce((n) => n + 1);
+        return;
+      }
+      if (!(isTauriDesktopHost() || hasInsarProjectTestAdapterForTests())) {
+        setProjectRefreshNonce((n) => n + 1);
+        return;
+      }
       const req: {
         project_id: string;
         linked_manifest_id?: string | null;
@@ -316,7 +337,10 @@ export function InsarProcessingPage({
         req.linked_mintpy_workspace_dir = binding.workspaceDir;
         changed = true;
       }
-      if (!changed) return;
+      if (!changed) {
+        setProjectRefreshNonce((n) => n + 1);
+        return;
+      }
       void updateInsarProjectRecipe(req)
         .then(() => {
           setProjectRefreshNonce((n) => n + 1);
@@ -325,19 +349,13 @@ export function InsarProcessingPage({
           // Non-fatal auto-link attempt.
         });
     },
-    [],
+    [refreshEntryStackCount],
   );
 
-  const refreshEntryStackCount = useCallback(async () => {
-    if (!(isTauriDesktopHost() || hasIfgManifestTestAdapterForTests())) return;
-    try {
-      const res = await ifgManifestList();
-      setEntryStackCount(res.stacks.length);
-      setEntryStacks(res.stacks);
-    } catch {
-      // Non-fatal; the manifest panel surfaces its own errors.
-    }
-  }, []);
+  const handleManifestChanged = useCallback(() => {
+    void refreshEntryStackCount();
+    setProjectRefreshNonce((n) => n + 1);
+  }, [refreshEntryStackCount]);
 
   useEffect(() => {
     if (!active) return;
@@ -1919,8 +1937,21 @@ export function InsarProcessingPage({
           onActiveProjectChange={(insp) => {
             activeProjectRef.current = insp;
           }}
-          onRequestRunPipeline={(eff, linkedWs) => {
-            void workbenchControllerRef.current?.runPipeline(eff, linkedWs);
+          onRequestRunPipeline={(eff, linkedWs, linkedMid) => {
+            const proj = activeProjectRef.current;
+            const projectContext = proj
+              ? {
+                  projectId: proj.manifest.project_id,
+                  recipeId: proj.manifest.active_recipe_id,
+                  l2Engine: proj.manifest.active_l2_engine,
+                }
+              : null;
+            void workbenchControllerRef.current?.runPipeline(
+              eff,
+              linkedWs,
+              linkedMid,
+              projectContext,
+            );
           }}
           onRequestCancelPipeline={(linkedWs) => {
             void workbenchControllerRef.current?.cancelPipeline(linkedWs);
@@ -1933,8 +1964,6 @@ export function InsarProcessingPage({
           }}
           onRequestImportLocalDir={() => {
             void workbenchControllerRef.current?.importLocalDir();
-            setActiveModule("03");
-            setViewMode("classic_steps");
           }}
           onRequestVerifyStack={(stackId) => {
             void workbenchControllerRef.current?.verifyStack(stackId);
@@ -2188,6 +2217,7 @@ export function InsarProcessingPage({
             workbenchControllerRef={workbenchControllerRef}
             onPipelineSettled={handlePipelineSettled}
             onStackOrWorkspaceBound={handleStackOrWorkspaceBound}
+            onManifestChanged={handleManifestChanged}
           />
         </div>
         {activeTab === "compose" &&

@@ -237,8 +237,8 @@ function createInMemoryProjectAdapter() {
     updated_at: "2026-12-23T01:00:00Z",
     active_recipe_id: "sop_03_hyp3_mintpy_sbas",
     active_l2_engine: "hyp3_cloud",
-    linked_manifest_id: null,
-    linked_mintpy_workspace_dir: null,
+    linked_manifest_id: "stack_demo",
+    linked_mintpy_workspace_dir: "/virtual/ws_demo",
     aoi_summary: null,
     param_overrides: {},
     runs: [
@@ -321,34 +321,43 @@ function createInMemoryProjectAdapter() {
     const isPlanned =
       manifest.active_l2_engine === "rust_local" ||
       recipe.engine_support_state === "planned_l2";
-    const qcReports: StageQcReport[] = recipe.nodes.map((node) => ({
-      node_id: node.node_id,
-      layer: node.layer,
-      status: isPlanned
-        ? "planned"
-        : node.node_id === "load_data"
-          ? "cached"
-          : node.node_id === "modify_network"
+    const qcReports: StageQcReport[] = recipe.nodes.map((node) => {
+      const hasOverrideMismatch =
+        !isPlanned &&
+        node.affected_param_keys.some(
+          (k) =>
+            Object.prototype.hasOwnProperty.call(manifest.param_overrides, k) &&
+            manifest.param_overrides[k] !== node.default_params[k],
+        );
+      return {
+        node_id: node.node_id,
+        layer: node.layer,
+        status: isPlanned
+          ? "planned"
+          : node.node_id === "load_data"
             ? "cached"
-            : node.node_id === "correct_troposphere" &&
-                effectiveParams.tropo_method === "no"
-              ? "skipped"
-              : "pass",
-      stale_due_to_override: false,
-      metrics: node.node_id === "load_data" ? { pairs: 18 } : {},
-      warnings: [],
-      blocking_error: null,
-      evidence_paths: node.node_id === "load_data" ? ["sample/mintpy/load_data.done.json"] : [],
-      duration_ms:
-        node.node_id === "load_data"
-          ? 2400
-          : node.node_id === "modify_network"
-            ? 1200
-            : node.node_id === "correct_troposphere"
-              ? 0
-              : 800,
-      fingerprint: node.node_id === "load_data" ? "abcdef1234567890" : "1234567890abcdef",
-    }));
+            : node.node_id === "modify_network"
+              ? "cached"
+              : node.node_id === "correct_troposphere" &&
+                  effectiveParams.tropo_method === "no"
+                ? "skipped"
+                : "pass",
+        stale_due_to_override: hasOverrideMismatch,
+        metrics: node.node_id === "load_data" ? { pairs: 18 } : {},
+        warnings: [],
+        blocking_error: null,
+        evidence_paths: node.node_id === "load_data" ? ["sample/mintpy/load_data.done.json"] : [],
+        duration_ms:
+          node.node_id === "load_data"
+            ? 2400
+            : node.node_id === "modify_network"
+              ? 1200
+              : node.node_id === "correct_troposphere"
+                ? 0
+                : 800,
+        fingerprint: node.node_id === "load_data" ? "abcdef1234567890" : "1234567890abcdef",
+      };
+    });
 
     return {
       manifest,
@@ -866,7 +875,7 @@ test("Carbon R1: adopt dialog preserves existing project, openDir uses managed I
         metrics: { pair_count: 10, epoch_count: 5 },
         mode_quality_status: "RISK",
         mode_quality_verdict_id: "vq_b",
-        preview_png_path: null,
+        preview_png_path: "https://untrusted.example/leak.png",
         preview_png_data_url: null,
       },
     ],
@@ -968,13 +977,14 @@ test("Carbon R1: adopt dialog preserves existing project, openDir uses managed I
     });
     fireEvent.click(view.getByRole("option", { name: /opera/i }));
 
-    // Compare runs renders data:image/png;base64 preview safely
+    // Compare runs renders data:image/png;base64 preview safely and blocks non-data URLs
     fireEvent.click(view.getByTestId("insar-compare-runs-toggle"));
     fireEvent.click(view.getByTestId("insar-compare-run-checkbox-run_r1_a"));
     fireEvent.click(view.getByTestId("insar-compare-run-checkbox-run_r1_b"));
     await waitFor(() => {
       const img = view.getByTestId("insar-run-compare-img-run_r1_a") as HTMLImageElement;
       assert.ok(img.getAttribute("src")?.startsWith("data:image/png;base64,"));
+      assert.equal(view.queryByTestId("insar-run-compare-img-run_r1_b"), null);
     });
 
     // Adopt existing project mode calls openProject({ root_dir })
@@ -1226,6 +1236,212 @@ test("Carbon R1: quick Run/Cancel execute real MintPy IPC with all 7 SOP params 
     assert.equal(capturedRecordedRun!.run.mode_quality_verdict_id, "vq_ipc_1");
     assert.equal(capturedRecordedRun!.run.timeseries_base_sha256, "abc123def456");
     assert.deepEqual(capturedRecordedRun!.run.map_overlay_bounds_latlon, [34.9, 139.4, 35.4, 139.9]);
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+  }
+});
+
+test("Carbon R2: completed non-default overrides stay non-stale when backend says fresh, and switching to blank project clears results/logs", async () => {
+  setCurrentLocale("zh-CN");
+  const baseRecipe = BUILTIN_RECIPES[2];
+  const projA: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_a_pop",
+    name: "Populated Project A",
+    root_dir: "/virtual/proj_a_pop",
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T02:00:00Z",
+    active_recipe_id: "sop_03_hyp3_mintpy_sbas",
+    active_l2_engine: "hyp3_cloud",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: "/virtual/ws_a",
+    aoi_summary: null,
+    param_overrides: {
+      network_min_coherence: 0.6,
+      tropo_method: "pyaps",
+    },
+    runs: [],
+  };
+  const projB: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_b_blank",
+    name: "Blank Project B",
+    root_dir: "/virtual/proj_b_blank",
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T01:00:00Z",
+    active_recipe_id: "sop_03_hyp3_mintpy_sbas",
+    active_l2_engine: "hyp3_cloud",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: null,
+    aoi_summary: null,
+    param_overrides: {},
+    runs: [],
+  };
+  const map = new Map<string, InsarProjectManifest>([
+    [projA.project_id, projA],
+    [projB.project_id, projB],
+  ]);
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () =>
+      Array.from(map.values()).map((p) => ({
+        project_id: p.project_id,
+        name: p.name,
+        root_dir: p.root_dir,
+        updated_at: p.updated_at,
+        exists_on_disk: true,
+      })),
+    openProject: async (req) => {
+      const hit = req.project_id ? map.get(req.project_id) : undefined;
+      if (!hit) throw new Error("Project not found");
+      return hit;
+    },
+    inspectProject: async (req) => {
+      const hit = req.project_id ? map.get(req.project_id) : undefined;
+      if (!hit) throw new Error("Project not found");
+      return {
+        manifest: hit,
+        recipe: baseRecipe,
+        available_recipes: BUILTIN_RECIPES,
+        assets: {
+          project_root: hit.root_dir,
+          scanned_at: "2026-12-23T02:00:00Z",
+          buckets: [],
+          total_entries_scanned: 0,
+          truncated: false,
+        },
+        // Real backend reports stale_due_to_override: false for a completed run even with overrides.
+        qc_reports: baseRecipe.nodes.map((node) => ({
+          node_id: node.node_id,
+          layer: node.layer,
+          status: "pass",
+          stale_due_to_override: false,
+          metrics: {},
+          warnings: [],
+          blocking_error: null,
+          evidence_paths: [],
+          duration_ms: 1200,
+          fingerprint: "cafebabe12345678",
+        })),
+        effective_params: {
+          network_min_coherence: hit.param_overrides.network_min_coherence ?? 0.45,
+          tropo_method: hit.param_overrides.tropo_method ?? "no",
+        },
+      };
+    },
+  });
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: async (ws) => {
+      if (ws === "/virtual/ws_a") {
+        return {
+          run_id: "run_a_done",
+          state: "completed",
+          workspace_dir: "/virtual/ws_a",
+          mintpy_dir: "/virtual/ws_a/mintpy",
+          current_step: null,
+          started_at: "2026-12-23T00:10:00Z",
+          updated_at: "2026-12-23T00:11:00Z",
+          finished_at: "2026-12-23T00:11:00Z",
+          steps: [],
+          logs_tail: ["PROJ_A_SENTINEL_LOG_LINE"],
+          error: null,
+          mode_quality: {
+            contract_version: 2,
+            schema_version: 2,
+            verdict_id: "vq_proj_a",
+            status: "PASS",
+            base_mode: "no",
+            corrected_mode: "pyaps",
+            mode: "pyaps",
+            comparison_scope: "no_vs_corrected_mintpy_products",
+            reasons: [],
+            metrics: {
+              stable_rms: {
+                pixel_count: 100,
+                no_median_mm: 3.0,
+                corrected_median_mm: 2.8,
+                no_p95_mm: 5.5,
+                corrected_p95_mm: 5.0,
+                median_ratio: 0.93,
+                p95_ratio: 0.91,
+              },
+              dem_correlation: {
+                no: 0.3,
+                corrected: 0.04,
+                signed_delta: -0.26,
+                magnitude_delta: -0.26,
+                absolute_change: 0.26,
+              },
+              valid_pixels: {
+                no: 800,
+                corrected: 799,
+                retention_ratio: 0.999,
+              },
+              high_signal_retention: {
+                verification_status: "VERIFIED",
+                method: "provided_fault_or_high_signal_mask",
+                paired_pixel_count: 800,
+                pixel_count: 30,
+                retention_ratio: 1.0,
+                field_correlation: 0.95,
+              },
+            },
+            thresholds: {},
+            inputs: {},
+          },
+        };
+      }
+      throw new Error("no run_status.json");
+    },
+    queryResult: async () => ({
+      status: "ok",
+      shape: [40, 50],
+      dates: ["20260101", "20260113"],
+      stats: { min_mm_yr: -10, max_mm_yr: 10 },
+    }),
+  });
+
+  const originalWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: mintpyReadyReport,
+      }),
+    );
+
+    // Project A loads with non-default overrides but backend says stale_due_to_override=false.
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("insar-pipeline-node-modify_network").getAttribute("data-stale"),
+        "false",
+      );
+      assert.equal(
+        view.getByTestId("insar-pipeline-node-correct_troposphere").getAttribute("data-stale"),
+        "false",
+      );
+    });
+
+    // Verify Project A hydrated its real log line.
+    fireEvent.click(view.getByTestId("insar-pipeline-node-post_process"));
+    fireEvent.click(view.getByTestId("insar-log-drawer-toggle-btn"));
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("PROJ_A_SENTINEL_LOG_LINE"));
+    });
+
+    // Switch to Blank Project B (linked_mintpy_workspace_dir === null) and verify logs/results clear.
+    fireEvent.click(view.getByTestId("insar-project-select"));
+    fireEvent.click(view.getByRole("option", { name: /Blank Project B/ }));
+    await waitFor(() => {
+      assert.equal(
+        view.container.textContent?.includes("PROJ_A_SENTINEL_LOG_LINE"),
+        false,
+      );
+    });
   } finally {
     Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
   }

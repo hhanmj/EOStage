@@ -60,9 +60,10 @@ export interface InsarStandardWorkbenchViewProps {
   onRequestRunPipeline?: (
     effectiveParams: Record<string, unknown>,
     linkedWorkspaceDir: string | null,
+    linkedManifestId: string | null,
   ) => void;
   onRequestCancelPipeline?: (linkedWorkspaceDir: string | null) => void;
-  onHydrateWorkspace?: (workspaceDir: string) => void;
+  onHydrateWorkspace?: (workspaceDir: string | null) => void;
   onSyncEffectiveParams?: (effectiveParams: Record<string, unknown>) => void;
   onRequestImportLocalDir?: () => void;
   onRequestVerifyStack?: (stackId: string) => void;
@@ -126,7 +127,7 @@ export function InsarStandardWorkbenchView({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [createProjectError, setCreateProjectError] = useState<string | null>(null);
-  const lastHydratedWsRef = useRef<string | null>(null);
+  const lastHydratedKeyRef = useRef<string | null>(null);
 
   const canCallProjectApi = isTauriDesktopHost() || hasInsarProjectTestAdapterForTests();
 
@@ -146,10 +147,14 @@ export function InsarStandardWorkbenchView({
           );
         }
         const ws = next.manifest.linked_mintpy_workspace_dir?.trim() || null;
-        if (ws && ws !== lastHydratedWsRef.current) {
-          lastHydratedWsRef.current = ws;
+        const hydrateKey = `${next.manifest.project_id}::${ws ?? ""}`;
+        if (hydrateKey !== lastHydratedKeyRef.current) {
+          lastHydratedKeyRef.current = hydrateKey;
           onHydrateWorkspace?.(ws);
         }
+      } else if (lastHydratedKeyRef.current !== null) {
+        lastHydratedKeyRef.current = null;
+        onHydrateWorkspace?.(null);
       }
     },
     [onActiveProjectChange, onHydrateWorkspace, onSyncEffectiveParams],
@@ -195,7 +200,7 @@ export function InsarStandardWorkbenchView({
       try {
         await openInsarProject({ project_id: projectId });
         const next = await inspectInsarProject({ project_id: projectId });
-        lastHydratedWsRef.current = null;
+        lastHydratedKeyRef.current = null;
         setSelectedAssetId(null);
         setSelectedCompareRunIds([]);
         setCompareMode(false);
@@ -226,7 +231,7 @@ export function InsarStandardWorkbenchView({
         const list = await listInsarProjects();
         const next = await inspectInsarProject({ project_id: manifest.project_id });
         setProjects(list);
-        lastHydratedWsRef.current = null;
+        lastHydratedKeyRef.current = null;
         applyInspection(next, true);
         setCreateDialogOpen(false);
         emitTopToast({
@@ -261,7 +266,7 @@ export function InsarStandardWorkbenchView({
         const list = await listInsarProjects();
         const next = await inspectInsarProject({ project_id: manifest.project_id });
         setProjects(list);
-        lastHydratedWsRef.current = null;
+        lastHydratedKeyRef.current = null;
         setSelectedAssetId(null);
         setSelectedCompareRunIds([]);
         setCompareMode(false);
@@ -378,7 +383,7 @@ export function InsarStandardWorkbenchView({
           project_id: inspection.manifest.project_id,
           linked_mintpy_workspace_dir: nextWs,
         });
-        lastHydratedWsRef.current = null;
+        lastHydratedKeyRef.current = null;
         applyInspection(next);
       } catch (err) {
         emitTopToast({
@@ -476,11 +481,18 @@ export function InsarStandardWorkbenchView({
     }
   }, [handleSelectL2Engine, handleSelectRecipe, inspection]);
 
+  const hasBoundSource = Boolean(
+    inspection?.manifest.linked_manifest_id?.trim() ||
+      inspection?.manifest.linked_mintpy_workspace_dir?.trim(),
+  );
+
   const canRunCurrentPipeline =
     Boolean(inspection) &&
     inspection?.manifest.active_l2_engine !== "rust_local" &&
     inspection?.recipe.engine_support_state === "executable" &&
-    mintpyReady;
+    mintpyReady &&
+    hasBoundSource &&
+    pipelineState !== "running";
 
   return (
     <div
@@ -530,7 +542,8 @@ export function InsarStandardWorkbenchView({
           if (!inspection || !onRequestRunPipeline) return;
           onRequestRunPipeline(
             inspection.effective_params,
-            inspection.manifest.linked_mintpy_workspace_dir ?? workspaceDir,
+            inspection.manifest.linked_mintpy_workspace_dir ?? null,
+            inspection.manifest.linked_manifest_id ?? null,
           );
         }}
         onCancelPipeline={() => {

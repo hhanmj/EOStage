@@ -3418,10 +3418,12 @@ pub fn apply_corrections(
 }
 
 const MAX_PREVIEW_PNG_BYTES: u64 = 8 * 1024 * 1024;
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// Safely base64-encodes a non-symlink local PNG file (<= 8 MiB) as a
-/// WebView-safe `data:image/png;base64,...` URL. When `allowed_root` is
-/// supplied, the canonical file path must stay strictly inside that directory.
+/// Safely base64-encodes a non-symlink local PNG file (<= 8 MiB, valid 8-byte
+/// PNG header) as a WebView-safe `data:image/png;base64,...` URL. When
+/// `allowed_root` is supplied, the canonical file path must stay strictly
+/// inside that directory.
 pub(crate) fn encode_safe_png_data_url(path: &Path, allowed_root: Option<&Path>) -> Option<String> {
     if let Some(root) = allowed_root {
         let canon_root = fs::canonicalize(root).ok()?;
@@ -3435,6 +3437,9 @@ pub(crate) fn encode_safe_png_data_url(path: &Path, allowed_root: Option<&Path>)
         return None;
     }
     let bytes = fs::read(path).ok()?;
+    if bytes.len() < PNG_SIGNATURE.len() || &bytes[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        return None;
+    }
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Some(format!("data:image/png;base64,{b64}"))
 }

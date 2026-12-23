@@ -430,9 +430,9 @@ test("Phase 1 (b): Step 04 shows the honest 7-stage timeline with troposphere mo
     ]) {
       assert.ok(view.getByTestId(`insar-pipeline-step-${key}`) !== null, `missing stage ${key}`);
     }
-    // Default mode is PyAPS/ERA5 and the troposphere stage label shows it dynamically.
+    // Unified default mode matches SOP-03/04 & insar_mintpy.rs ("no").
     assert.ok(
-      view.getByTestId("insar-pipeline-step-correct_troposphere").textContent?.includes("PyAPS · ERA5"),
+      view.getByTestId("insar-pipeline-step-correct_troposphere").textContent?.includes("已跳过"),
     );
 
     // Switching mode updates the troposphere stage label.

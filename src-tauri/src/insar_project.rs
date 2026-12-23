@@ -1920,6 +1920,68 @@ fn find_linked_stack(
     list.stacks.into_iter().find(|s| s.stack_id == target_id)
 }
 
+fn is_disallowed_root_or_system_dir(canon: &Path) -> bool {
+    if canon.parent().is_none() {
+        return true;
+    }
+    // Reject obvious OS root directories (e.g. /etc, /usr, /bin, /System, C:\Windows).
+    let norm = canon
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/private",
+        "/private/etc",
+        "/private/var",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/system",
+        "/usr",
+        "/users",
+        "/var",
+        "/volumes",
+    ];
+    FORBIDDEN_EXACT.contains(&trimmed)
+        || trimmed.starts_with("/etc/")
+        || trimmed.starts_with("/private/etc/")
+        || trimmed.starts_with("/proc/")
+        || trimmed.starts_with("/sys/")
+        || trimmed.starts_with("/dev/")
+        || trimmed.starts_with("/system/")
+}
+
+/// Validates an external workspace or mintpy directory referenced by a manifest
+/// JSON before granting read or open-dir access. Never allows `/`, system
+/// directories, traversal, or symlink targets.
+fn validate_managed_external_dir(raw: &str, allow_temp_for_test: bool) -> Option<PathBuf> {
+    let checked = reject_traversal_or_relative("external_dir", raw).ok()?;
+    let validated = validate_output_dir(&checked.to_string_lossy(), allow_temp_for_test).ok()?;
+    let meta = fs::symlink_metadata(&validated).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let canon = fs::canonicalize(&validated).ok()?;
+    if is_disallowed_root_or_system_dir(&canon) {
+        return None;
+    }
+    Some(canon)
+}
+
 fn build_inspection(
     data_dir: &Path,
     ifg_state: &IfgManifestRuntimeState,
@@ -1942,16 +2004,34 @@ fn build_inspection(
         aggregate_stage_qc_reports(&manifest, &recipe, &effective_params, linked_stack.as_ref());
 
     // Hydrate WebView-safe preview_png_data_url for historical runs (kept out of on-disk manifest).
-    let root_path = Path::new(&manifest.root_dir);
+    // Never trust an unconstrained forged `run.snapshot_dir` from manifest JSON:
+    // previews must live strictly inside canonical `root_dir` or inside a
+    // validated workspace/mintpy directory belonging to this run.
+    let canon_root = fs::canonicalize(&manifest.root_dir).ok();
     for run in &mut manifest.runs {
         run.preview_png_data_url = run.preview_png_path.as_deref().and_then(|raw_path| {
-            let png_path = Path::new(raw_path);
-            let allowed_root = run
-                .snapshot_dir
-                .as_deref()
-                .map(Path::new)
-                .or(Some(root_path));
-            encode_safe_png_data_url(png_path, allowed_root)
+            let png_path = reject_traversal_or_relative("preview_png_path", raw_path).ok()?;
+            let canon_png = fs::canonicalize(&png_path).ok()?;
+
+            let mut allowed_roots: Vec<PathBuf> = Vec::new();
+            if let Some(ref cr) = canon_root {
+                allowed_roots.push(cr.clone());
+            }
+            if let Some(ws_raw) = run.workspace_dir.as_deref() {
+                if let Some(canon_ws) = validate_managed_external_dir(ws_raw, cfg!(test)) {
+                    allowed_roots.push(canon_ws);
+                }
+            }
+            if let Some(md_raw) = run.mintpy_dir.as_deref() {
+                if let Some(canon_md) = validate_managed_external_dir(md_raw, cfg!(test)) {
+                    allowed_roots.push(canon_md);
+                }
+            }
+            if let Some(matched_root) = allowed_roots.iter().find(|r| canon_png.starts_with(r)) {
+                encode_safe_png_data_url(&png_path, Some(matched_root))
+            } else {
+                None
+            }
         });
     }
 
@@ -2278,22 +2358,56 @@ pub fn record_project_run(
         });
 
     if let Some(src_png) = preview_candidate {
-        if let Ok(meta) = fs::symlink_metadata(&src_png) {
-            if !meta.file_type().is_symlink()
-                && meta.is_file()
-                && meta.len() <= MAX_SNAPSHOT_PNG_BYTES
-            {
-                let runs_dir = root.join("04_Inversion_Runs");
-                let snap_dir = runs_dir.join(&safe_run_id);
-                let ok_dir = fs::symlink_metadata(&runs_dir)
-                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                    .unwrap_or(true)
-                    && fs::create_dir_all(&snap_dir).is_ok();
-                if ok_dir {
-                    let dest_png = snap_dir.join("velocity_preview.png");
-                    if fs::copy(&src_png, &dest_png).is_ok() {
-                        run.snapshot_dir = Some(snap_dir.to_string_lossy().into_owned());
-                        run.preview_png_path = Some(dest_png.to_string_lossy().into_owned());
+        let mut allowed_src_roots: Vec<PathBuf> = Vec::new();
+        if let Ok(canon_root) = fs::canonicalize(&root) {
+            allowed_src_roots.push(canon_root);
+        }
+        if let Some(ws_raw) = run.workspace_dir.as_deref() {
+            if let Some(canon_ws) = validate_managed_external_dir(ws_raw, cfg!(test)) {
+                allowed_src_roots.push(canon_ws);
+            }
+        }
+        if let Some(md_raw) = run.mintpy_dir.as_deref() {
+            if let Some(canon_md) = validate_managed_external_dir(md_raw, cfg!(test)) {
+                allowed_src_roots.push(canon_md);
+            }
+        }
+        if let Some(linked_ws) = manifest.linked_mintpy_workspace_dir.as_deref() {
+            if let Some(canon_ws) = validate_managed_external_dir(linked_ws, cfg!(test)) {
+                allowed_src_roots.push(canon_ws);
+            }
+        }
+        let src_allowed =
+            reject_traversal_or_relative("preview_png_path", &src_png.to_string_lossy())
+                .ok()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .is_some_and(|canon_src| {
+                    allowed_src_roots.iter().any(|r| canon_src.starts_with(r))
+                });
+
+        if src_allowed {
+            if let Ok(meta) = fs::symlink_metadata(&src_png) {
+                if !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && meta.len() <= MAX_SNAPSHOT_PNG_BYTES
+                {
+                    let runs_dir = root.join("04_Inversion_Runs");
+                    let snap_dir = runs_dir.join(&safe_run_id);
+                    let runs_ok = fs::symlink_metadata(&runs_dir)
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(true);
+                    let snap_ok = fs::symlink_metadata(&snap_dir)
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(true);
+                    if runs_ok && snap_ok && fs::create_dir_all(&snap_dir).is_ok() {
+                        let dest_png = snap_dir.join("velocity_preview.png");
+                        let dest_ok = fs::symlink_metadata(&dest_png)
+                            .map(|m| !m.file_type().is_symlink() && m.is_file())
+                            .unwrap_or(true);
+                        if dest_ok && fs::copy(&src_png, &dest_png).is_ok() {
+                            run.snapshot_dir = Some(snap_dir.to_string_lossy().into_owned());
+                            run.preview_png_path = Some(dest_png.to_string_lossy().into_owned());
+                        }
                     }
                 }
             }
@@ -2335,23 +2449,42 @@ pub fn open_project_dir(
     })?;
 
     let mut allowed_roots = vec![canon_root.clone()];
+    // External linked workspace / run workspace_dir / mintpy_dir must pass full
+    // directory safety validation (no `/`, no system dirs, no symlinks).
     for raw_extra in [manifest.linked_mintpy_workspace_dir.as_deref()]
         .into_iter()
-        .chain(manifest.runs.iter().flat_map(|r| {
-            [
-                r.workspace_dir.as_deref(),
-                r.mintpy_dir.as_deref(),
-                r.snapshot_dir.as_deref(),
-            ]
-        }))
+        .chain(
+            manifest
+                .runs
+                .iter()
+                .flat_map(|r| [r.workspace_dir.as_deref(), r.mintpy_dir.as_deref()]),
+        )
         .flatten()
     {
-        let trimmed = raw_extra.trim();
+        if let Some(canon) = validate_managed_external_dir(raw_extra, cfg!(test)) {
+            allowed_roots.push(canon);
+        }
+    }
+    // Forged `run.snapshot_dir` entries outside canonical project root are NEVER allowed.
+    for raw_snap in manifest
+        .runs
+        .iter()
+        .filter_map(|r| r.snapshot_dir.as_deref())
+    {
+        let trimmed = raw_snap.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(canon) = fs::canonicalize(trimmed) {
-            allowed_roots.push(canon);
+        if let Ok(checked) = reject_traversal_or_relative("snapshot_dir", trimmed) {
+            if let Ok(meta) = fs::symlink_metadata(&checked) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    if let Ok(canon) = fs::canonicalize(&checked) {
+                        if canon.starts_with(&canon_root) {
+                            allowed_roots.push(canon);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3169,5 +3302,135 @@ mod tests {
             .as_deref()
             .is_some_and(|e| e.contains("INSAR_NET_EMPTY")));
         assert_eq!(qc["post_process"].status, StageQcStatus::Block);
+    }
+
+    #[test]
+    fn carbon_r2_rejects_forged_snapshot_dir_non_png_and_root_workspace() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "BoundaryR2".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop03Hyp3MintpySbas),
+                active_l2_engine: Some(InsarL2EngineKind::Hyp3Cloud),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        // External secret directory outside canon_root with a valid PNG and a non-PNG.
+        let outside_dir = _tmp.path().join("outside_secret");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_png = outside_dir.join("secret.png");
+        fs::write(&outside_png, b"\x89PNG\r\n\x1a\nsecret").unwrap();
+        let outside_txt = outside_dir.join("secret.txt");
+        fs::write(&outside_txt, b"NOT_A_PNG_SECRET").unwrap();
+
+        // Non-PNG file inside canon_root masquerading as velocity_preview.png.
+        let inside_snap = proj_root.join("04_Inversion_Runs").join("run_bad_png");
+        fs::create_dir_all(&inside_snap).unwrap();
+        let bad_png = inside_snap.join("velocity_preview.png");
+        fs::write(&bad_png, b"NOT_A_REAL_PNG_HEADER").unwrap();
+
+        // Forge manifest with external snapshot_dir, non-PNG inside root, and workspace_dir: "/".
+        let manifest_path = proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME);
+        let mut manifest: InsarProjectManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest.runs.push(InsarProjectRunEntry {
+            run_id: "run_forged_ext".to_owned(),
+            recipe_id: InsarSopRecipeId::Sop03Hyp3MintpySbas,
+            l2_engine: InsarL2EngineKind::Hyp3Cloud,
+            created_at: "2026-12-23T01:00:00Z".to_owned(),
+            finished_at: Some("2026-12-23T01:01:00Z".to_owned()),
+            final_state: "completed".to_owned(),
+            workspace_dir: Some("/".to_owned()),
+            mintpy_dir: None,
+            snapshot_dir: Some(outside_dir.to_string_lossy().into_owned()),
+            param_overrides_snapshot: BTreeMap::new(),
+            metrics: InsarRunMetricsSnapshot::default(),
+            mode_quality_status: None,
+            mode_quality_verdict_id: None,
+            preview_png_path: Some(outside_png.to_string_lossy().into_owned()),
+            preview_png_data_url: None,
+            map_overlay_png_path: None,
+            map_overlay_bounds_latlon: None,
+            timeseries_base_sha256: None,
+        });
+        manifest.runs.push(InsarProjectRunEntry {
+            run_id: "run_bad_png".to_owned(),
+            recipe_id: InsarSopRecipeId::Sop03Hyp3MintpySbas,
+            l2_engine: InsarL2EngineKind::Hyp3Cloud,
+            created_at: "2026-12-23T01:02:00Z".to_owned(),
+            finished_at: Some("2026-12-23T01:03:00Z".to_owned()),
+            final_state: "completed".to_owned(),
+            workspace_dir: None,
+            mintpy_dir: None,
+            snapshot_dir: Some(inside_snap.to_string_lossy().into_owned()),
+            param_overrides_snapshot: BTreeMap::new(),
+            metrics: InsarRunMetricsSnapshot::default(),
+            mode_quality_status: None,
+            mode_quality_verdict_id: None,
+            preview_png_path: Some(bad_png.to_string_lossy().into_owned()),
+            preview_png_data_url: None,
+            map_overlay_png_path: None,
+            map_overlay_bounds_latlon: None,
+            timeseries_base_sha256: None,
+        });
+        fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let ext_run = insp
+            .manifest
+            .runs
+            .iter()
+            .find(|r| r.run_id == "run_forged_ext")
+            .unwrap();
+        assert_eq!(ext_run.preview_png_data_url, None);
+        let bad_run = insp
+            .manifest
+            .runs
+            .iter()
+            .find(|r| r.run_id == "run_bad_png")
+            .unwrap();
+        assert_eq!(bad_run.preview_png_data_url, None);
+
+        // open_project_dir must reject "/" and forged outside snapshot_dir.
+        let root_err = open_project_dir(
+            &state,
+            &app_data,
+            &InsarProjectOpenDirRequest {
+                project_id: created.project_id.clone(),
+                target_path: Some("/".to_owned()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(root_err.code, "INSAR_PROJECT_UNSAFE_PATH");
+
+        let ext_err = open_project_dir(
+            &state,
+            &app_data,
+            &InsarProjectOpenDirRequest {
+                project_id: created.project_id,
+                target_path: Some(outside_dir.to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(ext_err.code, "INSAR_PROJECT_UNSAFE_PATH");
     }
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -123,6 +123,10 @@ export function InsarNodeInspector({
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<InspectorTab>("params");
   const [workspaceDraft, setWorkspaceDraft] = useState<string>(linkedWorkspaceDir ?? "");
+
+  useEffect(() => {
+    setWorkspaceDraft(linkedWorkspaceDir ?? "");
+  }, [linkedWorkspaceDir]);
 
   if (!recipe || !node) {
     return (
