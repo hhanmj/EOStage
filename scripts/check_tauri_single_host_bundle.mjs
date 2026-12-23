@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, readdir, readFile } from "node:fs/promises";
+import { access, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertDesktopAtlasCdnCspConsistency } from "./check_atlas_cdn_csp.mjs";
@@ -115,4 +115,79 @@ assertDesktopAtlasCdnCspConsistency({
   mode: "build",
 });
 
-console.log("Tauri single-host bundle graph is business-capable and PyWebView-free.");
+// Lazy built-in skills payload budget and chunk isolation (Item 156).
+const MAX_SKILL_PAYLOAD_CHUNK_BYTES = 1024 * 1024;
+const SKILL_PAYLOAD_CHUNK_RE = /^geoscienceSkillsPayloads-[A-Za-z0-9_-]+\.js$/;
+const SKILL_PAYLOAD_ONLY_MARKERS = [
+  "sys.dont_write_bytecode",
+  "Spatial cross-validation protocol",
+];
+
+const assetsDirectory = path.join(directory, "assets");
+const assetFiles = (
+  await readdir(assetsDirectory, { withFileTypes: true })
+)
+  .filter((entry) => entry.isFile())
+  .map((entry) => path.join(assetsDirectory, entry.name));
+const payloadChunks = assetFiles.filter((file) =>
+  SKILL_PAYLOAD_CHUNK_RE.test(path.basename(file))
+);
+assert.ok(
+  payloadChunks.length >= 1,
+  "missing lazy geoscience skills payload chunk (assets/geoscienceSkillsPayloads-*.js)"
+);
+
+const indexHtml = await readFile(path.join(directory, "index.html"), "utf8");
+const entrySrcMatch = indexHtml.match(
+  /<script[^>]+type="module"[^>]+src="\.\/([^"]+)"/
+);
+assert.ok(entrySrcMatch, "index.html must reference a module entry chunk");
+const entryChunkPath = path.join(directory, entrySrcMatch[1]);
+const entryChunk = await readFile(entryChunkPath, "utf8");
+for (const marker of SKILL_PAYLOAD_ONLY_MARKERS) {
+  assert.ok(
+    !entryChunk.includes(marker),
+    `main entry chunk must not inline lazy skills payload content (${marker})`
+  );
+}
+assert.match(
+  entryChunk,
+  /geoscienceSkillsPayloads-[A-Za-z0-9_-]+\.js/,
+  "main entry chunk must lazy-import the geoscience skills payload chunk"
+);
+
+for (const chunk of payloadChunks) {
+  const chunkName = path.basename(chunk);
+  const { size } = await stat(chunk);
+  assert.ok(size > 0, `lazy skills payload chunk ${chunkName} is empty`);
+  assert.ok(
+    size <= MAX_SKILL_PAYLOAD_CHUNK_BYTES,
+    `lazy skills payload chunk ${chunkName} is ${size} B, exceeding the 1 MB budget (${MAX_SKILL_PAYLOAD_CHUNK_BYTES} B)`
+  );
+  const content = await readFile(chunk, "utf8");
+  assert.ok(
+    content.includes("GEOSCIENCE_SKILL_PAYLOADS"),
+    `lazy skills payload chunk ${chunkName} is missing the GEOSCIENCE_SKILL_PAYLOADS export`
+  );
+  for (const marker of SKILL_PAYLOAD_ONLY_MARKERS) {
+    assert.ok(
+      content.includes(marker),
+      `lazy skills payload chunk ${chunkName} is missing expected SKILL.md payload content (${marker})`
+    );
+  }
+}
+
+for (const file of assetFiles) {
+  if (!file.endsWith(".js") || payloadChunks.includes(file)) continue;
+  const content = await readFile(file, "utf8");
+  for (const marker of SKILL_PAYLOAD_ONLY_MARKERS) {
+    assert.ok(
+      !content.includes(marker),
+      `chunk ${path.basename(file)} must not inline lazy skills payload content (${marker})`
+    );
+  }
+}
+
+console.log(
+  "Tauri single-host bundle graph is business-capable and PyWebView-free (lazy skills payload chunk within 1 MB budget)."
+);

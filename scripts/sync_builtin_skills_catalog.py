@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import zipfile
@@ -13,16 +14,23 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "ui" / "public" / "skills"
 MANIFEST_PATH = SKILLS_DIR / "manifest.json"
 CATALOG_TS_PATH = ROOT / "ui" / "src" / "lib" / "geoscienceSkillsCatalog.ts"
+PAYLOADS_TS_PATH = ROOT / "ui" / "src" / "lib" / "geoscienceSkillsPayloads.ts"
 
 CATALOG_HEADER = """/**
  * geoscienceSkillsCatalog.ts
- * 自动生成自 ui/public/skills/ 下的 {count} 个真实地球科学、GIS 与 InSAR 技能包
+ * Lightweight card metadata generated from ui/public/skills/ ({count} built-in skills).
+ * Full SKILL.md and bundled file payloads are lazy-loaded on demand from geoscienceSkillsPayloads.ts.
  */
 
 export interface SkillFileEntry {{
   path: string;
   sizeBytes: number;
-  kind: "skill_md" | "license" | "reference" | "script" | "agent" | "doc";
+  kind: "skill_md" | "license" | "reference" | "script" | "asset" | "agent" | "doc";
+}}
+
+export interface GeoscienceSkillPayload {{
+  skillMd: string;
+  bundledFileContents: Record<string, string>;
 }}
 
 export interface GeoscienceSkillPackage {{
@@ -45,11 +53,50 @@ export interface GeoscienceSkillPackage {{
   fileCount: number;
   totalBytes: number;
   files: SkillFileEntry[];
-  skillMd: string;
-  bundledFileContents: Record<string, string>;
+  skillMd?: string;
+  bundledFileContents?: Record<string, string>;
 }}
 
 export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = {json_payload};
+
+let payloadModulePromise: Promise<Readonly<Record<string, GeoscienceSkillPayload>>> | null = null;
+
+async function loadAllPayloads(): Promise<Readonly<Record<string, GeoscienceSkillPayload>>> {{
+  if (!payloadModulePromise) {{
+    payloadModulePromise = import("./geoscienceSkillsPayloads").then(
+      (mod) => mod.GEOSCIENCE_SKILL_PAYLOADS,
+    );
+  }}
+  return payloadModulePromise;
+}}
+
+export async function loadGeoscienceSkillPayload(
+  skillId: string,
+): Promise<GeoscienceSkillPayload | null> {{
+  const payloads = await loadAllPayloads();
+  return payloads[skillId] ?? null;
+}}
+
+export async function loadGeoscienceSkillFile(
+  skillId: string,
+  relPath: string,
+): Promise<string | null> {{
+  const payload = await loadGeoscienceSkillPayload(skillId);
+  if (!payload) return null;
+  if (relPath === "SKILL.md") return payload.skillMd;
+  return payload.bundledFileContents[relPath] ?? null;
+}}
+"""
+
+PAYLOADS_HEADER = """/**
+ * geoscienceSkillsPayloads.ts
+ * Lazy-loaded full SKILL.md and bundled file contents for {count} built-in skills.
+ * Dynamically imported on demand by geoscienceSkillsCatalog.ts.
+ */
+
+import type {{ GeoscienceSkillPayload }} from "./geoscienceSkillsCatalog";
+
+export const GEOSCIENCE_SKILL_PAYLOADS: Readonly<Record<string, GeoscienceSkillPayload>> = {json_payload};
 """
 
 NEW_SKILL_METADATA: list[dict] = [
@@ -223,6 +270,8 @@ def classify_kind(rel_path: str) -> str:
         return "reference"
     if rel_path.startswith("scripts/"):
         return "script"
+    if rel_path.startswith("assets/"):
+        return "asset"
     if rel_path.startswith("agents/"):
         return "agent"
     if rel_path.upper().startswith("LICENSE"):
@@ -230,14 +279,45 @@ def classify_kind(rel_path: str) -> str:
     return "doc"
 
 
-def load_existing_ts_catalog() -> dict[str, dict]:
-    ts_txt = CATALOG_TS_PATH.read_text(encoding="utf-8")
-    match = re.search(
-        r"GEOSCIENCE_SKILL_PACKAGES:\s*readonly\s+GeoscienceSkillPackage\[\]\s*=\s*(\[\s*\{[\s\S]*\n\]);",
-        ts_txt,
-    )
+
+CATALOG_PACKAGES_RE = re.compile(
+    r"GEOSCIENCE_SKILL_PACKAGES:\s*readonly\s+GeoscienceSkillPackage\[\]\s*=\s*(\[\s*\{[\s\S]*?\n\]|\[\]);"
+)
+PAYLOADS_MAP_RE = re.compile(
+    r"GEOSCIENCE_SKILL_PAYLOADS:\s*Readonly<Record<string,\s*GeoscienceSkillPayload>>\s*=\s*(\{[\s\S]*?\n\}|\{\});"
+)
+
+
+def load_catalog_packages(catalog_path: Path | None = None) -> list[dict]:
+    """Parse GEOSCIENCE_SKILL_PACKAGES from geoscienceSkillsCatalog.ts."""
+    path = catalog_path or CATALOG_TS_PATH
+    ts_txt = path.read_text(encoding="utf-8")
+    match = CATALOG_PACKAGES_RE.search(ts_txt)
     assert match is not None, "Failed to parse GEOSCIENCE_SKILL_PACKAGES from geoscienceSkillsCatalog.ts"
-    return {item["id"]: item for item in json.loads(match.group(1))}
+    return json.loads(match.group(1))
+
+
+def load_payload_map(payloads_path: Path | None = None) -> dict[str, dict]:
+    """Parse GEOSCIENCE_SKILL_PAYLOADS from geoscienceSkillsPayloads.ts."""
+    path = payloads_path or PAYLOADS_TS_PATH
+    if not path.is_file():
+        return {}
+    pl_match = PAYLOADS_MAP_RE.search(path.read_text(encoding="utf-8"))
+    if not pl_match:
+        return {}
+    return json.loads(pl_match.group(1))
+
+
+def load_existing_ts_catalog(
+    catalog_path: Path | None = None,
+    payloads_path: Path | None = None,
+) -> dict[str, dict]:
+    catalog = {item["id"]: item for item in load_catalog_packages(catalog_path)}
+    for sid, payload in load_payload_map(payloads_path).items():
+        if sid in catalog:
+            catalog[sid]["skillMd"] = payload.get("skillMd", "")
+            catalog[sid]["bundledFileContents"] = payload.get("bundledFileContents", {})
+    return catalog
 
 
 def assert_clean_skill_text(label: str, text: str, check_url_query: bool = True) -> None:
@@ -251,6 +331,8 @@ def collect_disk_files(skill_dir: Path) -> tuple[list[dict], int]:
     for p in sorted(skill_dir.rglob("*")):
         if not p.is_file() or p.name.startswith("."):
             continue
+        if "__pycache__" in p.parts or p.suffix in {".pyc", ".pyo"}:
+            continue
         rel = p.relative_to(skill_dir).as_posix()
         size_bytes = p.stat().st_size
         total_bytes += size_bytes
@@ -262,32 +344,27 @@ def collect_disk_files(skill_dir: Path) -> tuple[list[dict], int]:
     return files_meta, total_bytes
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Sync scrubbed built-in skills and regenerate catalog.")
-    parser.add_argument(
-        "--hub-dir",
-        type=Path,
-        default=Path.home() / "eostage-hub",
-        help="Path to local eostage-hub checkout containing plugins/*.zip",
-    )
-    parser.add_argument(
-        "--extract-from-hub",
-        action="store_true",
-        default=False,
-        help="Extract new skill files from hub plugin archives (default: treat ui/public/skills on disk as authoritative).",
-    )
-    args = parser.parse_args()
-    hub_plugins_dir = args.hub_dir.expanduser().resolve() / "plugins"
+def build_synced_outputs(
+    skills_dir: Path = SKILLS_DIR,
+    manifest_path: Path = MANIFEST_PATH,
+    catalog_path: Path = CATALOG_TS_PATH,
+    payloads_path: Path = PAYLOADS_TS_PATH,
+    hub_plugins_dir: Path | None = None,
+    extract_from_hub: bool = False,
+) -> tuple[str, str, str]:
+    """Regenerate manifest.json and the generated TS files in memory.
 
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    ts_by_id = load_existing_ts_catalog()
+    Returns (manifest_text, catalog_text, payloads_text).
+    """
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    ts_by_id = load_existing_ts_catalog(catalog_path, payloads_path)
 
     # 1. Refresh metadata & file counts from on-disk ui/public/skills (authoritative)
     existing_ids = {s["id"] for s in manifest["skills"]}
     new_ids = {m["id"] for m in NEW_SKILL_METADATA}
     for entry in manifest["skills"]:
         sid = entry["id"]
-        skill_dir = SKILLS_DIR / sid
+        skill_dir = skills_dir / sid
         assert skill_dir.is_dir(), f"Missing skill directory on disk: {skill_dir}"
         if sid not in new_ids:
             ts_pkg = ts_by_id.get(sid)
@@ -304,8 +381,9 @@ def main() -> None:
     # 2. Ensure the 5 bundled knowledge/methodology skills match metadata & disk (optional zip extract)
     for meta in NEW_SKILL_METADATA:
         sid = meta["id"]
-        skill_dir = SKILLS_DIR / sid
-        if args.extract_from_hub:
+        skill_dir = skills_dir / sid
+        if extract_from_hub:
+            assert hub_plugins_dir is not None
             zip_path = hub_plugins_dir / meta["zip_name"]
             assert zip_path.is_file(), f"Missing plugin archive: {zip_path}"
             prefix = f"skills/{sid}/"
@@ -359,14 +437,15 @@ def main() -> None:
         else:
             manifest["skills"].append(manifest_entry)
 
-    # 3. Refresh bundledFileContents from disk & write manifest.json and geoscienceSkillsCatalog.ts
+    # 3. Refresh bundledFileContents from disk & regenerate the catalog/payload TS sources
     manifest["generatedAt"] = "2026-11-20T18:20:00Z"
     manifest["totalSkills"] = len(manifest["skills"])
 
     ts_packages: list[dict] = []
+    ts_payloads: dict[str, dict] = {}
     for entry in manifest["skills"]:
         sid = entry["id"]
-        skill_dir = SKILLS_DIR / sid
+        skill_dir = skills_dir / sid
         ts_prev = ts_by_id.get(sid)
         skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
         assert_clean_skill_text(f"{sid}/SKILL.md", skill_md)
@@ -375,6 +454,8 @@ def main() -> None:
             bundled = {}
             for fmeta in entry["files"]:
                 rel = fmeta["path"]
+                if rel == "SKILL.md":
+                    continue
                 if rel.endswith((".md", ".txt", ".yaml", ".py")):
                     content = (skill_dir / rel).read_text(encoding="utf-8")
                     assert_clean_skill_text(f"{sid}/{rel}", content)
@@ -387,26 +468,245 @@ def main() -> None:
                 if fmeta.get("kind") == "license" and rel not in preserved_paths:
                     preserved_paths.append(rel)
             for rel in preserved_paths:
+                if rel == "SKILL.md":
+                    continue
                 disk_file = skill_dir / rel
                 if disk_file.is_file():
                     content = disk_file.read_text(encoding="utf-8")
                     assert_clean_skill_text(f"{sid}/{rel}", content, check_url_query=False)
                     bundled[rel] = content
-            bundled["SKILL.md"] = skill_md
 
-        pkg_obj = dict(entry)
-        pkg_obj["skillMd"] = skill_md
-        pkg_obj["bundledFileContents"] = bundled
-        ts_packages.append(pkg_obj)
+        ts_packages.append(dict(entry))
+        ts_payloads[sid] = {
+            "skillMd": skill_md,
+            "bundledFileContents": bundled,
+        }
 
-    MANIFEST_PATH.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
     catalog_ts = CATALOG_HEADER.format(
         count=len(ts_packages),
         json_payload=json.dumps(ts_packages, ensure_ascii=False, indent=2),
     )
+    payloads_ts = PAYLOADS_HEADER.format(
+        count=len(ts_payloads),
+        json_payload=json.dumps(ts_payloads, ensure_ascii=False, indent=2),
+    )
+    return manifest_text, catalog_ts, payloads_ts
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def check_sync(
+    skills_dir: Path = SKILLS_DIR,
+    manifest_path: Path = MANIFEST_PATH,
+    catalog_path: Path = CATALOG_TS_PATH,
+    payloads_path: Path = PAYLOADS_TS_PATH,
+) -> list[str]:
+    """Bidirectional consistency check: disk files <-> manifest.json <-> generated TS.
+
+    Returns a list of human-readable drift findings (empty list means in sync).
+    """
+    errors: list[str] = []
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_skills = [s for s in manifest.get("skills", []) if isinstance(s, dict)]
+    manifest_ids = {s.get("id") for s in manifest_skills if isinstance(s.get("id"), str)}
+    disk_ids = {
+        p.name
+        for p in sorted(skills_dir.iterdir())
+        if p.is_dir() and not p.name.startswith(".") and p.name != "__pycache__"
+    }
+
+    for sid in sorted(manifest_ids - disk_ids):
+        errors.append(f"manifest.json: skill {sid!r} has no directory under {skills_dir}")
+    for sid in sorted(disk_ids - manifest_ids):
+        errors.append(f"manifest.json: missing entry for disk skill {sid!r}")
+
+    for entry in manifest_skills:
+        sid = entry.get("id")
+        skill_dir = skills_dir / sid
+        if not isinstance(sid, str) or not skill_dir.is_dir():
+            continue
+        disk_files, disk_total_bytes = collect_disk_files(skill_dir)
+        disk_by_path = {f["path"]: f for f in disk_files}
+        manifest_files = [f for f in entry.get("files", []) if isinstance(f, dict)]
+        manifest_by_path = {f.get("path"): f for f in manifest_files}
+
+        for missing in sorted(set(disk_by_path) - set(manifest_by_path)):
+            errors.append(f"manifest.json:{sid}: disk file not listed in manifest.json: {missing}")
+        for extra in sorted(set(manifest_by_path) - set(disk_by_path)):
+            errors.append(f"manifest.json:{sid}: manifest.json lists a file missing on disk: {extra}")
+        for rel, disk_meta in sorted(disk_by_path.items()):
+            listed = manifest_by_path.get(rel)
+            if listed is not None and listed.get("sizeBytes") != disk_meta["sizeBytes"]:
+                errors.append(
+                    f"manifest.json:{sid}: sizeBytes drift for {rel!r} "
+                    f"(manifest {listed.get('sizeBytes')} vs disk {disk_meta['sizeBytes']})"
+                )
+        if entry.get("fileCount") != len(manifest_files):
+            errors.append(
+                f"manifest.json:{sid}: fileCount {entry.get('fileCount')} != {len(manifest_files)} listed files"
+            )
+        expected_total = sum(f.get("sizeBytes", 0) for f in manifest_files)
+        if entry.get("totalBytes") != disk_total_bytes or entry.get("totalBytes") != expected_total:
+            errors.append(
+                f"manifest.json:{sid}: totalBytes {entry.get('totalBytes')} != disk {disk_total_bytes} "
+                f"(listed files sum to {expected_total})"
+            )
+
+    catalog_packages = load_catalog_packages(catalog_path)
+    catalog_by_id = {pkg.get("id"): pkg for pkg in catalog_packages if isinstance(pkg, dict)}
+    for sid in sorted(manifest_ids - set(catalog_by_id)):
+        errors.append(f"geoscienceSkillsCatalog.ts: missing package {sid!r}")
+    for sid in sorted(set(catalog_by_id) - manifest_ids):
+        errors.append(f"geoscienceSkillsCatalog.ts: package {sid!r} missing from manifest.json")
+    for entry in manifest_skills:
+        sid = entry.get("id")
+        pkg = catalog_by_id.get(sid)
+        if pkg is None:
+            continue
+        manifest_files = [
+            (f.get("path"), f.get("sizeBytes"), f.get("kind")) for f in entry.get("files", [])
+        ]
+        catalog_files = [
+            (f.get("path"), f.get("sizeBytes"), f.get("kind")) for f in pkg.get("files", [])
+        ]
+        if catalog_files != manifest_files:
+            errors.append(
+                f"geoscienceSkillsCatalog.ts:{sid}: files/file sizes differ from manifest.json "
+                f"(catalog {len(catalog_files)} vs manifest {len(manifest_files)} entries)"
+            )
+        if pkg.get("fileCount") != entry.get("fileCount"):
+            errors.append(
+                f"geoscienceSkillsCatalog.ts:{sid}: fileCount {pkg.get('fileCount')} != manifest {entry.get('fileCount')}"
+            )
+        if pkg.get("totalBytes") != entry.get("totalBytes"):
+            errors.append(
+                f"geoscienceSkillsCatalog.ts:{sid}: totalBytes {pkg.get('totalBytes')} != manifest {entry.get('totalBytes')}"
+            )
+
+    payloads = load_payload_map(payloads_path)
+    if not payloads:
+        errors.append("geoscienceSkillsPayloads.ts: missing or unparseable GEOSCIENCE_SKILL_PAYLOADS map")
+    for sid in sorted(manifest_ids - set(payloads)):
+        errors.append(f"geoscienceSkillsPayloads.ts: missing payload for {sid!r}")
+    for sid in sorted(set(payloads) - manifest_ids):
+        errors.append(f"geoscienceSkillsPayloads.ts: payload {sid!r} missing from manifest.json")
+    for sid, payload in sorted(payloads.items()):
+        skill_dir = skills_dir / sid
+        if not skill_dir.is_dir():
+            continue
+        skill_md_path = skill_dir / "SKILL.md"
+        if not skill_md_path.is_file():
+            errors.append(f"geoscienceSkillsPayloads.ts:{sid}: SKILL.md missing on disk")
+            continue
+        disk_skill_md = skill_md_path.read_text(encoding="utf-8")
+        payload_skill_md = payload.get("skillMd", "")
+        if payload_skill_md != disk_skill_md:
+            errors.append(
+                f"geoscienceSkillsPayloads.ts:{sid}: SKILL.md content hash drift "
+                f"(payload {_sha256_text(payload_skill_md)} vs disk {_sha256_text(disk_skill_md)})"
+            )
+        bundled = payload.get("bundledFileContents", {})
+        disk_files, _ = collect_disk_files(skill_dir)
+        for rel, content in sorted(bundled.items()):
+            disk_file = skill_dir / rel
+            if not disk_file.is_file():
+                errors.append(f"geoscienceSkillsPayloads.ts:{sid}: bundled file missing on disk: {rel!r}")
+                continue
+            disk_text = disk_file.read_text(encoding="utf-8")
+            if disk_text != content:
+                errors.append(
+                    f"geoscienceSkillsPayloads.ts:{sid}: bundled content hash drift for {rel!r} "
+                    f"(payload {_sha256_text(content)} vs disk {_sha256_text(disk_text)})"
+                )
+        for fmeta in disk_files:
+            rel = fmeta["path"]
+            if rel == "SKILL.md" or rel in bundled:
+                continue
+            bundled_expected = sid in BUNDLE_ALL_TEXT_IDS and rel.endswith((".md", ".txt", ".yaml", ".py"))
+            if fmeta.get("kind") == "license" or bundled_expected:
+                errors.append(
+                    f"geoscienceSkillsPayloads.ts:{sid}: disk file not bundled in payload: {rel!r}"
+                )
+
+    try:
+        manifest_text, catalog_text, payloads_text = build_synced_outputs(
+            skills_dir, manifest_path, catalog_path, payloads_path
+        )
+    except AssertionError as exc:
+        errors.append(f"sync regeneration failed: {exc}")
+        return errors
+
+    for path, expected, label in (
+        (manifest_path, manifest_text, "manifest.json"),
+        (catalog_path, catalog_text, "geoscienceSkillsCatalog.ts"),
+        (payloads_path, payloads_text, "geoscienceSkillsPayloads.ts"),
+    ):
+        actual = path.read_text(encoding="utf-8")
+        if actual != expected:
+            errors.append(
+                f"{label}: out of sync with ui/public/skills on disk "
+                f"(sha256 {_sha256_text(actual)} vs regenerated {_sha256_text(expected)}); "
+                "run scripts/sync_builtin_skills_catalog.py"
+            )
+
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Sync scrubbed built-in skills and regenerate catalog.")
+    parser.add_argument(
+        "--hub-dir",
+        type=Path,
+        default=Path.home() / "eostage-hub",
+        help="Path to local eostage-hub checkout containing plugins/*.zip",
+    )
+    parser.add_argument(
+        "--extract-from-hub",
+        action="store_true",
+        default=False,
+        help="Extract new skill files from hub plugin archives (default: treat ui/public/skills on disk as authoritative).",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        default=False,
+        help="Verify disk files, manifest.json and generated TS files are in sync without writing anything.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.check:
+        if args.extract_from_hub:
+            parser.error("--check cannot be combined with --extract-from-hub")
+        errors = check_sync()
+        if errors:
+            print(f"Skills catalog sync check FAILED ({len(errors)} issue(s)):")
+            for err in errors:
+                print(f"  - {err}")
+            return 1
+        print(
+            "Skills catalog sync check PASSED (disk files, manifest.json, geoscienceSkillsCatalog.ts "
+            "and geoscienceSkillsPayloads.ts are in sync)."
+        )
+        return 0
+
+    hub_plugins_dir = args.hub_dir.expanduser().resolve() / "plugins"
+    manifest_text, catalog_ts, payloads_ts = build_synced_outputs(
+        hub_plugins_dir=hub_plugins_dir,
+        extract_from_hub=args.extract_from_hub,
+    )
+    MANIFEST_PATH.write_text(manifest_text, encoding="utf-8")
     CATALOG_TS_PATH.write_text(catalog_ts, encoding="utf-8")
-    print(f"Synced {len(ts_packages)} built-in skill packages to manifest.json and geoscienceSkillsCatalog.ts.")
+    PAYLOADS_TS_PATH.write_text(payloads_ts, encoding="utf-8")
+    skill_count = json.loads(manifest_text)["totalSkills"]
+    print(
+        f"Synced {skill_count} built-in skill packages to manifest.json, "
+        "geoscienceSkillsCatalog.ts (lightweight), and geoscienceSkillsPayloads.ts (lazy)."
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

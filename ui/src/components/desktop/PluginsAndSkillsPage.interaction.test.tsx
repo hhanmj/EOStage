@@ -1335,11 +1335,13 @@ test("AgentComposer - 技能与工作流真实注入测试", async (t) => {
     // 5) 弹层自动关闭
     assert.ok(queryByTestId("agent-skill-picker") === null);
 
-    // 6) 验证输入框已被真实注入该内置权威技能的英文规程提示词
-    assert.ok(
-      currentInput.includes("Radar & SAR Satellite Analysis"),
-      "输入框应包含 SAR 权威技能英文提示词核心内容"
-    );
+    // 6) 验证输入框已被真实注入该内置权威技能的英文规程提示词（支持按需懒加载）
+    await waitFor(() => {
+      assert.ok(
+        currentInput.includes("Radar & SAR Satellite Analysis"),
+        "输入框应包含 SAR 权威技能英文提示词核心内容"
+      );
+    });
   });
 
   await t.test("2. 已有文字时注入技能，提示词通过双换行无缝拼接", async () => {
@@ -1380,7 +1382,9 @@ test("AgentComposer - 技能与工作流真实注入测试", async (t) => {
     fireEvent.click(pairWorkflowItem);
 
     // 验证开头保留了原输入，后追加了完整提示词
-    assert.ok(currentInput.startsWith("请处理陕西省西安市区域\n\n"));
-    assert.ok(currentInput.includes("Radar & SAR Satellite Analysis"));
+    await waitFor(() => {
+      assert.ok(currentInput.startsWith("请处理陕西省西安市区域\n\n"));
+      assert.ok(currentInput.includes("Radar & SAR Satellite Analysis"));
+    });
   });
 });

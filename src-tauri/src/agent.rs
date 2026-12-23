@@ -2159,10 +2159,13 @@ fn collect_relative_skill_files(base_dir: &Path) -> Vec<String> {
             }
             if p.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !name.starts_with('.') {
+                if !name.starts_with('.') && name != "__pycache__" {
                     walk(base, &p, out);
                 }
             } else if p.is_file() {
+                if matches!(p.extension().and_then(|s| s.to_str()), Some("pyc" | "pyo")) {
+                    continue;
+                }
                 if let Ok(rel) = p.strip_prefix(base) {
                     let s = rel.to_string_lossy().replace('\\', "/");
                     if s != "skill.json" {
@@ -11315,6 +11318,36 @@ data: [DONE]
     }
 
     #[test]
+    fn skill_file_collection_skips_python_bytecode_caches() {
+        for (skill_id, rel, _) in EMBEDDED_BUILTIN_SKILLS {
+            assert!(
+                !rel.contains("__pycache__") && !rel.ends_with(".pyc") && !rel.ends_with(".pyo"),
+                "embedded builtin skill leaks python bytecode cache: {skill_id}/{rel}"
+            );
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("eostage-skill-cache-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("scripts/__pycache__")).unwrap();
+        std::fs::write(base.join("SKILL.md"), "# skill\n").unwrap();
+        std::fs::write(base.join("scripts/run.py"), "print('ok')\n").unwrap();
+        std::fs::write(
+            base.join("scripts/__pycache__/run.cpython-313.pyc"),
+            [0xff_u8, 0xfe, 0x00],
+        )
+        .unwrap();
+        std::fs::write(base.join("scripts/stale.pyc"), [0xff_u8, 0xfe]).unwrap();
+
+        let files = collect_relative_skill_files(&base);
+        assert_eq!(
+            files,
+            vec!["SKILL.md".to_owned(), "scripts/run.py".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn disabled_plugin_suppresses_skill_read_and_extension_mcp_tools() {
         let uniq = format!(
             "{}-{}",
@@ -11714,6 +11747,31 @@ data: [DONE]
             .as_str()
             .unwrap()
             .contains("COPERNICUS/S2_SR_HARMONIZED"));
+    }
+
+    #[test]
+    fn ecmwf_open_data_embeds_extensionless_license_and_notice() {
+        // PR #146 thread PRRT_kwDOV-KneM7HzSBA: standalone embedded fallback must
+        // keep resolving the extensionless LICENSE and NOTICE files.
+        let embedded_files = embedded_builtin_skill_files("ecmwf-open-data");
+        for expected in ["SKILL.md", "LICENSE", "NOTICE"] {
+            assert!(
+                embedded_files.iter().any(|f| f == expected),
+                "embedded ecmwf-open-data files missing {expected}: {embedded_files:?}"
+            );
+        }
+        let license = read_embedded_builtin_skill_file("ecmwf-open-data", "LICENSE")
+            .expect("embedded ecmwf-open-data/LICENSE present");
+        assert!(
+            license.contains("Apache License"),
+            "unexpected embedded LICENSE body: {license}"
+        );
+        let notice = read_embedded_builtin_skill_file("ecmwf-open-data", "NOTICE")
+            .expect("embedded ecmwf-open-data/NOTICE present");
+        assert!(
+            notice.contains("European Centre for Medium-Range Weather Forecasts"),
+            "unexpected embedded NOTICE body: {notice}"
+        );
     }
 
     #[test]

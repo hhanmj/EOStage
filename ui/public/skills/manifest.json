@@ -263,8 +263,8 @@
         "如何利用 ECMWF .index 文件的 byte-range 机制只下载 500 hPa 位势高度场而不下载整个 GRIB2 文件？",
         "获取当前 AOI 中心坐标点的未来 5 天逐 6 小时降水与风速站点预报序列"
       ],
-      "fileCount": 9,
-      "totalBytes": 83662,
+      "fileCount": 10,
+      "totalBytes": 85822,
       "files": [
         {
           "path": "LICENSE",
@@ -303,12 +303,17 @@
         },
         {
           "path": "scripts/odcatalog.py",
-          "sizeBytes": 25361,
+          "sizeBytes": 25359,
           "kind": "script"
         },
         {
           "path": "scripts/odpoint.py",
-          "sizeBytes": 20363,
+          "sizeBytes": 20361,
+          "kind": "script"
+        },
+        {
+          "path": "scripts/test_ecmwf_scripts.py",
+          "sizeBytes": 2164,
           "kind": "script"
         }
       ]
@@ -862,8 +867,8 @@
         "检查一个本地地球科学技能目录的 SKILL.md YAML 头、references 拆分与触发描述是否符合规范",
         "如何为一个新编写的地学处理技能设计带黄金标准对照的评测用例 (evals)？"
       ],
-      "fileCount": 18,
-      "totalBytes": 225207,
+      "fileCount": 19,
+      "totalBytes": 226705,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -893,11 +898,11 @@
         {
           "path": "assets/eval_review.html",
           "sizeBytes": 7058,
-          "kind": "doc"
+          "kind": "asset"
         },
         {
           "path": "eval-viewer/generate_review.py",
-          "sizeBytes": 16401,
+          "sizeBytes": 16334,
           "kind": "doc"
         },
         {
@@ -917,7 +922,7 @@
         },
         {
           "path": "scripts/aggregate_benchmark.py",
-          "sizeBytes": 14386,
+          "sizeBytes": 14384,
           "kind": "script"
         },
         {
@@ -932,7 +937,7 @@
         },
         {
           "path": "scripts/package_skill.py",
-          "sizeBytes": 4234,
+          "sizeBytes": 4239,
           "kind": "script"
         },
         {
@@ -948,6 +953,11 @@
         {
           "path": "scripts/run_loop.py",
           "sizeBytes": 13641,
+          "kind": "script"
+        },
+        {
+          "path": "scripts/test_skill_creator_scripts.py",
+          "sizeBytes": 1562,
           "kind": "script"
         },
         {
@@ -1825,14 +1835,14 @@
       "totalBytes": 6444,
       "files": [
         {
-          "path": "references/check-capability-prerequisites.md",
-          "sizeBytes": 1223,
-          "kind": "reference"
-        },
-        {
           "path": "SKILL.md",
           "sizeBytes": 5221,
           "kind": "skill_md"
+        },
+        {
+          "path": "references/check-capability-prerequisites.md",
+          "sizeBytes": 1223,
+          "kind": "reference"
         }
       ]
     },

@@ -6,6 +6,12 @@
 
 import type { AgentSkill } from "@/lib/agentSkills";
 
+export {
+  extractSkillFrontmatterIds,
+  looksLikeSkillPromptBlock,
+  stripSkillPromptBlocks,
+} from "@/lib/skillPromptBlocks";
+
 export type ChatEntityTokenKind = "text" | "skill" | "dataset" | "aoi";
 
 export interface ChatEntitySegment {
@@ -49,8 +55,34 @@ export function tokenizeChatEntities(text: string): ChatEntitySegment[] {
 }
 
 /**
+ * Find `needle` in `text` at a block boundary (start/end or whitespace).
+ *
+ * Skill prompts are injected into drafts and then sent through code paths that
+ * trim the message (e.g. `DesktopAgentWorkbench.handleSendMessage`), which drops
+ * the SKILL.md trailing newline. Matching trimmed blocks on whitespace boundaries
+ * keeps extraction tolerant to that without weakening the exact-prefix contract.
+ */
+function findSkillBlockIndex(text: string, needle: string, fromIndex: number): number {
+  let idx = text.indexOf(needle, fromIndex);
+  while (idx !== -1) {
+    const before = idx === 0 ? "" : text[idx - 1];
+    const after = idx + needle.length >= text.length ? "" : text[idx + needle.length];
+    if ((before === "" || /\s/.test(before)) && (after === "" || /\s/.test(after))) {
+      return idx;
+    }
+    idx = text.indexOf(needle, idx + 1);
+  }
+  return -1;
+}
+
+/**
  * Extract selected skills whose prompt block appears verbatim in `rawValue`,
  * leaving clean editable user text without mutating external prompt contracts.
+ *
+ * A skill matches through its current `prompt` or any of its `promptAliases`, so a
+ * capsule stays visible while a lazily loaded SKILL.md replaces the placeholder
+ * block in the draft. Candidate prompts are trimmed and matched on block
+ * boundaries so a message trimmed by the send path still folds into capsules.
  */
 export function extractSelectedSkillsFromPrompt(
   rawValue: string,
@@ -60,25 +92,40 @@ export function extractSelectedSkillsFromPrompt(
     return { selectedSkills: [], cleanText: rawValue };
   }
 
-  const orderedSkills = [...skills]
-    .filter((s) => s.prompt && s.prompt.trim().length >= 8)
-    .sort((a, b) => b.prompt.length - a.prompt.length);
+  const candidates = skills
+    .flatMap((skill) => {
+      const variants = Array.from(
+        new Set(
+          [skill.prompt, ...(skill.promptAliases ?? [])]
+            .filter(Boolean)
+            .map((text) => text.trim()),
+        ),
+      ).filter((text) => text.length >= 8);
+      return variants.map((text) => ({ text, skill }));
+    })
+    .sort((a, b) => b.text.length - a.text.length);
 
   let working = rawValue;
   const found: Array<{ pos: number; skill: AgentSkill }> = [];
+  const matchedSkillIds = new Set<string>();
 
-  for (const skill of orderedSkills) {
-    const idx = working.indexOf(skill.prompt);
-    if (idx === -1) continue;
-    found.push({ pos: idx, skill });
-    const before = working.slice(0, idx);
-    const after = working.slice(idx + skill.prompt.length);
-    const trimmedBefore = before.replace(/\n{1,2}$/, "");
-    const trimmedAfter = after.replace(/^\n{1,2}/, "");
-    working =
-      trimmedBefore && trimmedAfter
-        ? `${trimmedBefore}\n\n${trimmedAfter}`
-        : `${trimmedBefore}${trimmedAfter}`;
+  for (const { text, skill } of candidates) {
+    let idx = findSkillBlockIndex(working, text, 0);
+    while (idx !== -1) {
+      if (!matchedSkillIds.has(skill.id)) {
+        matchedSkillIds.add(skill.id);
+        found.push({ pos: idx, skill });
+      }
+      const before = working.slice(0, idx);
+      const after = working.slice(idx + text.length);
+      const trimmedBefore = before.replace(/\n{1,2}$/, "");
+      const trimmedAfter = after.replace(/^\n{1,2}/, "");
+      working =
+        trimmedBefore && trimmedAfter
+          ? `${trimmedBefore}\n\n${trimmedAfter}`
+          : `${trimmedBefore}${trimmedAfter}`;
+      idx = findSkillBlockIndex(working, text, 0);
+    }
   }
 
   found.sort((a, b) => a.pos - b.pos);
