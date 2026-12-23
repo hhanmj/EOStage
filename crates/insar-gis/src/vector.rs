@@ -1189,7 +1189,8 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
             "Shapefile Polygon 坐标被截断",
         ));
     }
-    let mut rings: Vec<Vec<Value>> = Vec::new();
+    let mut rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(parts);
+    let mut ring_stats: Vec<([f64; 4], f64)> = Vec::with_capacity(parts);
     let mut starts = Vec::with_capacity(parts);
     for index in 0..parts {
         starts.push(read_i32_le(content, parts_start + index * 4).unwrap_or(-1));
@@ -1203,7 +1204,7 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
                 "Shapefile Polygon ring 范围无效",
             ));
         }
-        let mut coords: Vec<[f64; 2]> = Vec::new();
+        let mut coords: Vec<[f64; 2]> = Vec::with_capacity((end - start) as usize);
         for point_index in start as usize..end as usize {
             let offset = points_start + point_index * 16;
             let x = read_f64_le(content, offset).ok_or_else(|| {
@@ -1226,99 +1227,133 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
             }
             push_deduped_point(&mut coords, x, y);
         }
-        rings.push(finalize_closed_ring(
-            coords,
-            "Shapefile Polygon ring 点数不足",
-        )?);
+        if let (Some(first), Some(last)) = (coords.first().copied(), coords.last().copied()) {
+            if first != last {
+                coords.push(first);
+            }
+        }
+        if coords.len() < 4 {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "Shapefile Polygon ring 点数不足",
+            ));
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut area2 = 0.0;
+        for edge in coords.windows(2) {
+            let [x1, y1] = edge[0];
+            let [x2, y2] = edge[1];
+            min_x = min_x.min(x1);
+            min_y = min_y.min(y1);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            area2 += x1 * y2 - x2 * y1;
+        }
+        let last = coords[coords.len() - 1];
+        min_x = min_x.min(last[0]);
+        min_y = min_y.min(last[1]);
+        max_x = max_x.max(last[0]);
+        max_y = max_y.max(last[1]);
+        ring_stats.push(([min_x, min_y, max_x, max_y], area2.abs() / 2.0));
+        rings.push(coords);
     }
+    let ring_count = rings.len();
     // Shapefile stores all parts flat. Nesting depth across every containing
     // ring distinguishes exteriors (even) from holes (odd), including islands
     // inside holes. A hole belongs only to its immediate enclosing exterior.
-    let depths = rings
-        .iter()
-        .enumerate()
-        .map(|(index, ring)| {
-            let point = &ring[0];
-            rings
-                .iter()
-                .enumerate()
-                .filter(|(other_index, other)| {
-                    *other_index != index
-                        && point_in_ring(
-                            point[0].as_f64().unwrap_or(f64::NAN),
-                            point[1].as_f64().unwrap_or(f64::NAN),
-                            other,
-                        )
-                })
-                .count()
-        })
-        .collect::<Vec<_>>();
-    let mut polygons: Vec<(usize, Vec<Vec<Value>>)> = depths
+    // Pre-filtering by bbox and ring area avoids O(R^2 * V) ray-casts on
+    // complex multi-part polygons (e.g. SWOT LakeSP).
+    let mut depths = vec![0usize; ring_count];
+    if ring_count > 1 {
+        for index in 0..ring_count {
+            let [px, py] = rings[index][0];
+            let area = ring_stats[index].1;
+            let mut depth = 0usize;
+            for other_index in 0..ring_count {
+                if other_index == index {
+                    continue;
+                }
+                let ([min_x, min_y, max_x, max_y], other_area) = ring_stats[other_index];
+                if other_area < area || px < min_x || px > max_x || py < min_y || py > max_y {
+                    continue;
+                }
+                if point_in_ring_f64(px, py, &rings[other_index]) {
+                    depth += 1;
+                }
+            }
+            depths[index] = depth;
+        }
+    }
+    let mut polygon_ring_indices: Vec<(usize, Vec<usize>)> = depths
         .iter()
         .enumerate()
         .filter(|(_, depth)| *depth % 2 == 0)
-        .map(|(index, _)| (index, vec![rings[index].clone()]))
+        .map(|(index, _)| (index, vec![index]))
         .collect();
-    for (index, ring) in rings.iter().enumerate() {
-        if depths[index] % 2 == 0 {
+    for (index, &depth) in depths.iter().enumerate() {
+        if depth % 2 == 0 {
             continue;
         }
-        let point = &ring[0];
-        let parent = polygons
+        let [px, py] = rings[index][0];
+        let area = ring_stats[index].1;
+        let parent = polygon_ring_indices
             .iter()
             .enumerate()
-            .filter(|(_, (outer, polygon))| {
-                depths[*outer] < depths[index]
-                    && point_in_ring(
-                        point[0].as_f64().unwrap_or(f64::NAN),
-                        point[1].as_f64().unwrap_or(f64::NAN),
-                        &polygon[0],
-                    )
+            .filter(|(_, (outer, _))| {
+                let ([min_x, min_y, max_x, max_y], other_area) = ring_stats[*outer];
+                depths[*outer] < depth
+                    && other_area >= area
+                    && px >= min_x
+                    && px <= max_x
+                    && py >= min_y
+                    && py <= max_y
+                    && point_in_ring_f64(px, py, &rings[*outer])
             })
-            .max_by(|(_, (left_outer, left)), (_, (right_outer, right))| {
+            .max_by(|(_, (left_outer, _)), (_, (right_outer, _))| {
                 depths[*left_outer]
                     .cmp(&depths[*right_outer])
                     .then_with(|| {
-                        signed_ring_area(&left[0])
-                            .abs()
-                            .total_cmp(&signed_ring_area(&right[0]).abs())
+                        ring_stats[*left_outer]
+                            .1
+                            .total_cmp(&ring_stats[*right_outer].1)
                     })
             })
             .map(|(position, _)| position)
             .expect("odd-depth ring has an enclosing exterior");
-        polygons[parent].1.push(ring.clone());
+        polygon_ring_indices[parent].1.push(index);
     }
+    let mut ring_values: Vec<Option<Value>> = rings
+        .into_iter()
+        .map(|ring| {
+            Some(Value::Array(
+                ring.into_iter().map(|[x, y]| json!([x, y])).collect(),
+            ))
+        })
+        .collect();
+    let polygons: Vec<Vec<Value>> = polygon_ring_indices
+        .into_iter()
+        .map(|(_, indices)| {
+            indices
+                .into_iter()
+                .map(|idx| ring_values[idx].take().expect("ring used once"))
+                .collect()
+        })
+        .collect();
     if polygons.len() == 1 {
-        Ok(json!({ "type": "Polygon", "coordinates": polygons[0].1 }))
+        Ok(json!({ "type": "Polygon", "coordinates": polygons.into_iter().next().unwrap() }))
     } else {
-        Ok(
-            json!({ "type": "MultiPolygon", "coordinates": polygons.into_iter().map(|(_, polygon)| polygon).collect::<Vec<_>>() }),
-        )
+        Ok(json!({ "type": "MultiPolygon", "coordinates": polygons }))
     }
 }
 
-fn signed_ring_area(ring: &[Value]) -> f64 {
-    let mut area = 0.0;
-    for (index, point) in ring.iter().enumerate() {
-        let next = &ring[(index + 1) % ring.len()];
-        area += point[0].as_f64().unwrap_or(0.0) * next[1].as_f64().unwrap_or(0.0)
-            - next[0].as_f64().unwrap_or(0.0) * point[1].as_f64().unwrap_or(0.0);
-    }
-    area / 2.0
-}
-
-fn point_in_ring(x: f64, y: f64, ring: &[Value]) -> bool {
+fn point_in_ring_f64(x: f64, y: f64, ring: &[[f64; 2]]) -> bool {
     let mut inside = false;
-    for (index, point) in ring.iter().enumerate() {
-        let next = &ring[(index + 1) % ring.len()];
-        let (x1, y1) = (
-            point[0].as_f64().unwrap_or(0.0),
-            point[1].as_f64().unwrap_or(0.0),
-        );
-        let (x2, y2) = (
-            next[0].as_f64().unwrap_or(0.0),
-            next[1].as_f64().unwrap_or(0.0),
-        );
+    for edge in ring.windows(2) {
+        let [x1, y1] = edge[0];
+        let [x2, y2] = edge[1];
         if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
             inside = !inside;
         }
@@ -1504,26 +1539,19 @@ fn build_map_vector_preview(
     .map(ToOwned::to_owned)
     .or_else(|| fields.iter().next().cloned());
 
-    let mut global_min_x = f64::INFINITY;
-    let mut global_min_y = f64::INFINITY;
-    let mut global_max_x = f64::NEG_INFINITY;
-    let mut global_max_y = f64::NEG_INFINITY;
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     let mut has_pts = false;
     for feature in features {
         if let Some(geom) = geometry_of(feature) {
-            let mut pts = Vec::new();
-            collect_points(geom, &mut pts);
-            for (x, y) in pts {
-                if x.is_finite() && y.is_finite() {
-                    global_min_x = global_min_x.min(x);
-                    global_min_y = global_min_y.min(y);
-                    global_max_x = global_max_x.max(x);
-                    global_max_y = global_max_y.max(y);
-                    has_pts = true;
-                }
-            }
+            extend_bounds_from_geometry(geom, &mut bounds, &mut has_pts);
         }
     }
+    let [mut global_min_x, mut global_min_y, mut global_max_x, mut global_max_y] = bounds;
     if !has_pts {
         return Err(error(
             NativeGisErrorCode::AoiGeometryInvalid,
@@ -1566,6 +1594,41 @@ fn build_map_vector_preview(
             }
         ],
     }))
+}
+
+fn extend_bounds_from_geometry(geom: &Value, bounds: &mut [f64; 4], has_pts: &mut bool) {
+    if geom.get("type").and_then(Value::as_str) == Some("GeometryCollection") {
+        if let Some(geoms) = geom.get("geometries").and_then(Value::as_array) {
+            for child in geoms {
+                extend_bounds_from_geometry(child, bounds, has_pts);
+            }
+        }
+        return;
+    }
+    if let Some(coords) = geom.get("coordinates") {
+        extend_bounds_from_coords(coords, bounds, has_pts);
+    }
+}
+
+fn extend_bounds_from_coords(val: &Value, bounds: &mut [f64; 4], has_pts: &mut bool) {
+    let Some(arr) = val.as_array() else {
+        return;
+    };
+    if arr.len() >= 2 && arr[0].is_number() && arr[1].is_number() {
+        if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+            if x.is_finite() && y.is_finite() {
+                bounds[0] = bounds[0].min(x);
+                bounds[1] = bounds[1].min(y);
+                bounds[2] = bounds[2].max(x);
+                bounds[3] = bounds[3].max(y);
+                *has_pts = true;
+            }
+        }
+        return;
+    }
+    for item in arr {
+        extend_bounds_from_coords(item, bounds, has_pts);
+    }
 }
 
 fn is_valid_any_map_geometry(geom: &Value) -> bool {

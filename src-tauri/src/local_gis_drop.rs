@@ -586,6 +586,58 @@ fn inspect_raster_file(
 }
 
 const MAX_GEOJSON_INSPECT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EAGER_AOI_NORMALIZE_FEATURES: usize = 64;
+const MAX_EAGER_AOI_NORMALIZE_RINGS: usize = 128;
+const MAX_EAGER_AOI_NORMALIZE_VERTICES: usize = 4_000;
+
+fn within_eager_aoi_normalize_budget(features: &[Value]) -> bool {
+    if features.len() > MAX_EAGER_AOI_NORMALIZE_FEATURES {
+        return false;
+    }
+    let mut rings = 0usize;
+    let mut vertices = 0usize;
+    for feature in features {
+        let Some(geom) = feature.get("geometry") else {
+            continue;
+        };
+        let Some(coords) = geom.get("coordinates").and_then(Value::as_array) else {
+            continue;
+        };
+        match geom.get("type").and_then(Value::as_str) {
+            Some("Polygon") => {
+                rings = rings.saturating_add(coords.len());
+                if rings > MAX_EAGER_AOI_NORMALIZE_RINGS {
+                    return false;
+                }
+                for ring in coords {
+                    vertices = vertices.saturating_add(ring.as_array().map_or(0, Vec::len));
+                    if vertices > MAX_EAGER_AOI_NORMALIZE_VERTICES {
+                        return false;
+                    }
+                }
+            }
+            Some("MultiPolygon") => {
+                for poly in coords {
+                    let Some(poly_rings) = poly.as_array() else {
+                        continue;
+                    };
+                    rings = rings.saturating_add(poly_rings.len());
+                    if rings > MAX_EAGER_AOI_NORMALIZE_RINGS {
+                        return false;
+                    }
+                    for ring in poly_rings {
+                        vertices = vertices.saturating_add(ring.as_array().map_or(0, Vec::len));
+                        if vertices > MAX_EAGER_AOI_NORMALIZE_VERTICES {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
 
 fn is_valid_geojson_position(val: &Value) -> bool {
     let Some(arr) = val.as_array() else {
@@ -883,7 +935,8 @@ fn inspect_geojson_file_handle(
             .filter(|f| f.get("geometry").is_some_and(is_polygonal_geometry))
             .cloned()
             .collect();
-        if !polygonal_features.is_empty() {
+        if !polygonal_features.is_empty() && within_eager_aoi_normalize_budget(&polygonal_features)
+        {
             let poly_fc = json!({
                 "type": "FeatureCollection",
                 "features": polygonal_features,
@@ -1374,7 +1427,9 @@ fn inspect_vector_file(
                     .take(500)
                     .cloned()
                     .collect();
-                if !polygonal_features.is_empty() {
+                if !polygonal_features.is_empty()
+                    && within_eager_aoi_normalize_budget(&polygonal_features)
+                {
                     let poly_fc = json!({
                         "type": "FeatureCollection",
                         "features": polygonal_features,
@@ -2137,6 +2192,140 @@ mod tests {
             },
         );
         assert_eq!(hello_res["ok"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_438_polygon_shapefile_zip_loads_under_500ms_debug() {
+        use std::io::Write;
+        let dir = temp_dir("swot_438_poly_perf");
+        let zip_path = dir.join("synthetic_lakesp_438.zip");
+
+        // Build a valid Shapefile (type 5 = Polygon) with 438 lake polygons,
+        // including a complex multi-part polygon with holes & islands inside holes.
+        let mut shp_records: Vec<u8> = Vec::new();
+        for i in 0..438u32 {
+            let ox = 32.0 + (i % 22) as f64 * 0.25;
+            let oy = -2.0 + (i / 22) as f64 * 0.25;
+            let (parts, pts): (Vec<i32>, Vec<[f64; 2]>) = if i == 0 {
+                // 1 outer ring + 20 disjoint holes
+                let mut parts = vec![0i32];
+                let mut pts = vec![
+                    [ox, oy],
+                    [ox + 0.2, oy],
+                    [ox + 0.2, oy + 0.2],
+                    [ox, oy + 0.2],
+                    [ox, oy],
+                ];
+                for h in 0..20u32 {
+                    parts.push(pts.len() as i32);
+                    let hx = ox + 0.01 + (h % 5) as f64 * 0.035;
+                    let hy = oy + 0.01 + (h / 5) as f64 * 0.035;
+                    pts.extend_from_slice(&[
+                        [hx, hy],
+                        [hx, hy + 0.02],
+                        [hx + 0.02, hy + 0.02],
+                        [hx + 0.02, hy],
+                        [hx, hy],
+                    ]);
+                }
+                (parts, pts)
+            } else {
+                (
+                    vec![0i32],
+                    vec![
+                        [ox, oy],
+                        [ox + 0.1, oy],
+                        [ox + 0.1, oy + 0.1],
+                        [ox, oy + 0.1],
+                        [ox, oy],
+                    ],
+                )
+            };
+            let content_len = 44 + parts.len() * 4 + pts.len() * 16;
+            shp_records.extend_from_slice(&(i + 1).to_be_bytes());
+            shp_records.extend_from_slice(&((content_len / 2) as i32).to_be_bytes());
+            shp_records.extend_from_slice(&5i32.to_le_bytes()); // Polygon
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &[x, y] in &pts {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            for v in [min_x, min_y, max_x, max_y] {
+                shp_records.extend_from_slice(&v.to_le_bytes());
+            }
+            shp_records.extend_from_slice(&(parts.len() as i32).to_le_bytes());
+            shp_records.extend_from_slice(&(pts.len() as i32).to_le_bytes());
+            for p in &parts {
+                shp_records.extend_from_slice(&p.to_le_bytes());
+            }
+            for &[x, y] in &pts {
+                shp_records.extend_from_slice(&x.to_le_bytes());
+                shp_records.extend_from_slice(&y.to_le_bytes());
+            }
+        }
+        let mut shp = vec![0u8; 100];
+        shp[0..4].copy_from_slice(&9994i32.to_be_bytes());
+        let file_len_words = ((100 + shp_records.len()) / 2) as i32;
+        shp[24..28].copy_from_slice(&file_len_words.to_be_bytes());
+        shp[28..32].copy_from_slice(&1000i32.to_le_bytes());
+        shp[32..36].copy_from_slice(&5i32.to_le_bytes());
+        for (off, v) in [(36, 32.0f64), (44, -2.0f64), (52, 38.0f64), (60, 4.0f64)] {
+            shp[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        shp.extend_from_slice(&shp_records);
+
+        let prj = br#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let file = fs::File::create(&zip_path).expect("create zip");
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("synthetic_lakesp_438.shp", opts)
+            .expect("start shp");
+        writer.write_all(&shp).expect("write shp");
+        writer
+            .start_file("synthetic_lakesp_438.prj", opts)
+            .expect("start prj");
+        writer.write_all(prj).expect("write prj");
+        writer.finish().expect("finish zip");
+
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::discover_product();
+        let t0 = std::time::Instant::now();
+        let res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: zip_path.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(res["ok"], true, "res={res}");
+        assert_eq!(res["can_map_preview"], true);
+        assert_eq!(res["metadata"]["feature_count"], 438);
+        assert!(res["vector_geojson"]["features"].as_array().unwrap().len() == 438);
+        // Must skip the slow eager aoi_normalize merge on large multi-polygon layers
+        assert!(res["aoi_geometry"].is_null());
+        // Polygon 0 retains all 20 interior holes
+        assert_eq!(
+            res["vector_geojson"]["features"][0]["geometry"]["coordinates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            21
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "438-polygon LakeSP zip took {elapsed:?} (expected < 500ms in debug mode)"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
