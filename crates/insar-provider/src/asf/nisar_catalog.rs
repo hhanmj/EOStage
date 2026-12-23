@@ -1,6 +1,12 @@
 //! Live NASA ASF CMR multi-product catalog & UMM-G metadata mappers for
 //! NASA ARIA S1-GUNW and NASA-ISRO NISAR L-band / S-band science products.
 
+use std::sync::{Arc, OnceLock, RwLock};
+
+use insar_core::control_plane_overlay::{
+    LocalizedText, NisarOverlayAvailability, NisarOverlayBand, NisarOverlayProductType,
+    NisarOverlayTier, NisarProductOverlayEntry, OverlayOperation,
+};
 use serde_json::{json, Value};
 
 /// Empty-state explanation when NASA CMR returns zero ARIA S1-GUNW granules.
@@ -144,6 +150,242 @@ pub struct NisarProductCatalogEntry {
     pub provider_endpoint: &'static str,
     pub supports_client_subset_v2: bool,
     pub notes: &'static str,
+}
+
+/// Owned runtime catalog record enabling zero-restart hot-updates from a
+/// verified control-plane overlay while preserving the compiled baseline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NisarProductCatalogRecord {
+    pub band: NisarBand,
+    pub product_type: NisarProductType,
+    pub science_level: String,
+    pub tier: NisarReleaseTier,
+    pub short_name: String,
+    pub collection_concept_id: Option<String>,
+    pub availability: NisarProductAvailability,
+    pub provider_endpoint: String,
+    pub supports_client_subset_v2: bool,
+    pub crid: Option<String>,
+    pub product_specification_version: Option<String>,
+    pub profile_id: Option<String>,
+    pub temporal_start: Option<String>,
+    pub temporal_end: Option<String>,
+    pub deprecation_notice: Option<LocalizedText>,
+    pub notes: String,
+}
+
+impl From<&NisarProductCatalogEntry> for NisarProductCatalogRecord {
+    fn from(entry: &NisarProductCatalogEntry) -> Self {
+        Self {
+            band: entry.band,
+            product_type: entry.product_type,
+            science_level: entry.science_level.to_owned(),
+            tier: entry.tier,
+            short_name: entry.short_name.to_owned(),
+            collection_concept_id: entry.collection_concept_id.map(str::to_owned),
+            availability: entry.availability,
+            provider_endpoint: entry.provider_endpoint.to_owned(),
+            supports_client_subset_v2: entry.supports_client_subset_v2,
+            crid: None,
+            product_specification_version: None,
+            profile_id: None,
+            temporal_start: None,
+            temporal_end: None,
+            deprecation_notice: None,
+            notes: entry.notes.to_owned(),
+        }
+    }
+}
+
+fn embedded_catalog_records() -> Vec<NisarProductCatalogRecord> {
+    NISAR_MULTI_PRODUCT_CATALOG
+        .iter()
+        .map(NisarProductCatalogRecord::from)
+        .collect()
+}
+
+fn active_catalog_slot() -> &'static RwLock<Arc<Vec<NisarProductCatalogRecord>>> {
+    static ACTIVE: OnceLock<RwLock<Arc<Vec<NisarProductCatalogRecord>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(Arc::new(embedded_catalog_records())))
+}
+
+fn test_baseline_slot() -> &'static RwLock<Option<Arc<Vec<NisarProductCatalogRecord>>>> {
+    static TEST_BASE: OnceLock<RwLock<Option<Arc<Vec<NisarProductCatalogRecord>>>>> =
+        OnceLock::new();
+    TEST_BASE.get_or_init(|| RwLock::new(None))
+}
+
+fn current_base_records() -> Vec<NisarProductCatalogRecord> {
+    if let Ok(guard) = test_baseline_slot().read() {
+        if let Some(base) = guard.as_ref() {
+            return (**base).clone();
+        }
+    }
+    embedded_catalog_records()
+}
+
+/// Return the live active NISAR catalog snapshot (`O(1)` `Arc` clone).
+pub fn nisar_product_catalog_active() -> Arc<Vec<NisarProductCatalogRecord>> {
+    match active_catalog_slot().read() {
+        Ok(guard) => Arc::clone(&guard),
+        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+    }
+}
+
+/// Reset the active NISAR catalog back to the compiled baseline (or the active
+/// test baseline override if installed).
+pub fn reset_nisar_catalog_to_embedded() {
+    let base = Arc::new(current_base_records());
+    let mut guard = match active_catalog_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = base;
+}
+
+/// Test-harness helper simulating an older client build compiled with
+/// `PROVISIONAL`-only L-band collections (`P05023`) and zero `VALIDATED` entries.
+#[doc(hidden)]
+pub fn install_test_baseline_provisional_only() {
+    let prov_only: Vec<NisarProductCatalogRecord> = embedded_catalog_records()
+        .into_iter()
+        .filter(|entry| !(entry.band == NisarBand::L && entry.tier == NisarReleaseTier::Validated))
+        .collect();
+    let arc = Arc::new(prov_only);
+    {
+        let mut base = match test_baseline_slot().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *base = Some(Arc::clone(&arc));
+    }
+    let mut active = match active_catalog_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *active = arc;
+}
+
+/// Clear the test baseline override and restore the compiled embedded catalog.
+#[doc(hidden)]
+pub fn clear_test_baseline_override() {
+    {
+        let mut base = match test_baseline_slot().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *base = None;
+    }
+    reset_nisar_catalog_to_embedded();
+}
+
+/// Apply verified control-plane overlay entries on top of the immutable
+/// baseline and atomically swap the live active catalog snapshot.
+pub fn apply_nisar_catalog_overlay(entries: &[NisarProductOverlayEntry]) -> Result<usize, String> {
+    let mut merged = current_base_records();
+    let mut applied = 0usize;
+
+    for overlay in entries {
+        let band = match overlay.band {
+            NisarOverlayBand::L => NisarBand::L,
+            NisarOverlayBand::S => NisarBand::S,
+        };
+        let product_type = match overlay.product_type {
+            NisarOverlayProductType::Rslc => NisarProductType::Rslc,
+            NisarOverlayProductType::Gslc => NisarProductType::Gslc,
+            NisarOverlayProductType::Gcov => NisarProductType::Gcov,
+            NisarOverlayProductType::Gunw => NisarProductType::Gunw,
+            NisarOverlayProductType::Goff => NisarProductType::Goff,
+            NisarOverlayProductType::Rifg => NisarProductType::Rifg,
+            NisarOverlayProductType::Runw => NisarProductType::Runw,
+            NisarOverlayProductType::Roff => NisarProductType::Roff,
+            NisarOverlayProductType::Sme2 => NisarProductType::Sme2,
+        };
+        let tier = match overlay.tier {
+            NisarOverlayTier::Validated => NisarReleaseTier::Validated,
+            NisarOverlayTier::Provisional => NisarReleaseTier::Provisional,
+            NisarOverlayTier::AgencyStandard => NisarReleaseTier::AgencyStandard,
+        };
+        let availability = match overlay.availability {
+            NisarOverlayAvailability::Available | NisarOverlayAvailability::LiveAsfCmr => {
+                NisarProductAvailability::LiveAsfCmr
+            }
+            NisarOverlayAvailability::LiveLimitedValidatedAsfCmr => {
+                NisarProductAvailability::LiveLimitedValidatedAsfCmr
+            }
+            NisarOverlayAvailability::PendingAgencyRelease
+            | NisarOverlayAvailability::Deprecated => {
+                NisarProductAvailability::PendingAgencyRelease
+            }
+            NisarOverlayAvailability::ProtectedBhoonidhiPortal => {
+                NisarProductAvailability::ProtectedBhoonidhiPortal
+            }
+        };
+        let endpoint = overlay.provider_endpoint_id.endpoint_url().to_owned();
+
+        let existing_idx = merged.iter().position(|r| {
+            r.band == band
+                && r.product_type == product_type
+                && r.tier == tier
+                && r.short_name.eq_ignore_ascii_case(&overlay.short_name)
+        });
+
+        match overlay.operation {
+            OverlayOperation::Deprecate => {
+                if let Some(idx) = existing_idx {
+                    merged[idx].availability = NisarProductAvailability::PendingAgencyRelease;
+                    merged[idx].deprecation_notice = overlay.deprecation_notice.clone();
+                    if let Some(end) = &overlay.temporal_end {
+                        merged[idx].temporal_end = Some(end.clone());
+                    }
+                    applied += 1;
+                }
+            }
+            OverlayOperation::Upsert => {
+                let record = NisarProductCatalogRecord {
+                    band,
+                    product_type,
+                    science_level: overlay.science_level.clone(),
+                    tier,
+                    short_name: overlay.short_name.clone(),
+                    collection_concept_id: overlay.collection_concept_id.clone(),
+                    availability,
+                    provider_endpoint: endpoint,
+                    supports_client_subset_v2: overlay.supports_client_subset_v2,
+                    crid: overlay.crid.clone(),
+                    product_specification_version: overlay.product_specification_version.clone(),
+                    profile_id: overlay.profile_id.clone(),
+                    temporal_start: overlay.temporal_start.clone(),
+                    temporal_end: overlay.temporal_end.clone(),
+                    deprecation_notice: overlay.deprecation_notice.clone(),
+                    notes: overlay.notes.clone().unwrap_or_default(),
+                };
+                if let Some(idx) = existing_idx {
+                    merged[idx] = record;
+                } else {
+                    // Place newly registered Validated entries ahead of Provisional
+                    // entries of the same product type so primary order stays deterministic.
+                    let insert_at = if tier == NisarReleaseTier::Validated {
+                        merged
+                            .iter()
+                            .position(|r| r.band == band && r.product_type == product_type)
+                            .unwrap_or(merged.len())
+                    } else {
+                        merged.len()
+                    };
+                    merged.insert(insert_at, record);
+                }
+                applied += 1;
+            }
+        }
+    }
+
+    let mut guard = match active_catalog_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = Arc::new(merged);
+    Ok(applied)
 }
 
 const ASF_CMR_UMM_URL: &str = "https://cmr.earthdata.nasa.gov/search/granules.umm_json";
@@ -425,6 +667,23 @@ pub fn nisar_product_catalog() -> &'static [NisarProductCatalogEntry] {
     NISAR_MULTI_PRODUCT_CATALOG
 }
 
+pub fn lookup_nisar_l_band_entries_active(
+    product_type: NisarProductType,
+) -> Vec<NisarProductCatalogRecord> {
+    nisar_product_catalog_active()
+        .iter()
+        .filter(|entry| {
+            entry.band == NisarBand::L
+                && entry.product_type == product_type
+                && !matches!(
+                    entry.availability,
+                    NisarProductAvailability::PendingAgencyRelease
+                )
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn lookup_nisar_l_band_entries(
     product_type: NisarProductType,
 ) -> Vec<&'static NisarProductCatalogEntry> {
@@ -442,38 +701,35 @@ pub fn lookup_nisar_l_band_entries(
 }
 
 /// Resolve a user/API token (e.g. `GCOV`, `NISAR_GSLC`, `NISAR_L2_GUNW_V1`, `SME2`)
-/// into the matching ASF CMR collection short name(s). Returns exact collection when
-/// a full collection short name is supplied, or all live collections (Validated +
-/// Provisional) for a bare NISAR product code.
-pub fn resolve_nisar_l_band_cmr_short_names(
-    raw: &str,
-) -> Option<(NisarProductType, Vec<&'static str>)> {
+/// into the matching ASF CMR collection short name(s) from the live active catalog.
+pub fn resolve_nisar_l_band_cmr_short_names(raw: &str) -> Option<(NisarProductType, Vec<String>)> {
     resolve_nisar_l_band_cmr_short_names_for_tiers(raw, true, true)
 }
 
-/// Resolve a user/API token into matching L-band ASF CMR collection short name(s),
-/// optionally filtered by release tier (Validated V1 and/or Provisional).
-/// If both flags are `false`, falls back to including both tiers.
+/// Resolve a user/API token into matching L-band ASF CMR collection short name(s)
+/// from the live active catalog, optionally filtered by release tier (Validated V1
+/// and/or Provisional). If both flags are `false`, falls back to including both tiers.
 pub fn resolve_nisar_l_band_cmr_short_names_for_tiers(
     raw: &str,
     include_validated: bool,
     include_provisional: bool,
-) -> Option<(NisarProductType, Vec<&'static str>)> {
+) -> Option<(NisarProductType, Vec<String>)> {
     let (allow_val, allow_prov) = if !include_validated && !include_provisional {
         (true, true)
     } else {
         (include_validated, include_provisional)
     };
     let normalized = raw.trim().to_ascii_uppercase();
-    if let Some(exact) = NISAR_MULTI_PRODUCT_CATALOG.iter().find(|entry| {
+    let active = nisar_product_catalog_active();
+    if let Some(exact) = active.iter().find(|entry| {
         entry.band == NisarBand::L
             && !matches!(
                 entry.availability,
                 NisarProductAvailability::PendingAgencyRelease
             )
-            && entry.short_name == normalized
+            && entry.short_name.eq_ignore_ascii_case(&normalized)
     }) {
-        return Some((exact.product_type, vec![exact.short_name]));
+        return Some((exact.product_type, vec![exact.short_name.clone()]));
     }
 
     let candidate_code = normalized
@@ -489,15 +745,22 @@ pub fn resolve_nisar_l_band_cmr_short_names_for_tiers(
         .unwrap_or(candidate_code);
 
     let product_type = NisarProductType::from_code(candidate_code)?;
-    let entries = lookup_nisar_l_band_entries(product_type);
-    let filtered: Vec<&'static str> = entries
+    let filtered: Vec<String> = active
         .iter()
+        .filter(|entry| {
+            entry.band == NisarBand::L
+                && entry.product_type == product_type
+                && !matches!(
+                    entry.availability,
+                    NisarProductAvailability::PendingAgencyRelease
+                )
+        })
         .filter(|entry| match entry.tier {
             NisarReleaseTier::Validated => allow_val,
             NisarReleaseTier::Provisional => allow_prov,
             NisarReleaseTier::AgencyStandard => true,
         })
-        .map(|entry| entry.short_name)
+        .map(|entry| entry.short_name.clone())
         .collect();
     // Never silently fall back to Provisional when the caller explicitly requested
     // Validated-only (e.g. SME2 has no published Validated collection on CMR yet).
@@ -963,20 +1226,21 @@ pub fn parse_nisar_l_band_umm_items(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let active_catalog = nisar_product_catalog_active();
         let catalog_entry = collection_concept_id
             .as_deref()
             .and_then(|cid| {
-                NISAR_MULTI_PRODUCT_CATALOG
+                active_catalog
                     .iter()
-                    .find(|e| e.collection_concept_id == Some(cid))
+                    .find(|e| e.collection_concept_id.as_deref() == Some(cid))
             })
             .or_else(|| {
                 if let Some(sn) = umm_collection_short_name {
-                    NISAR_MULTI_PRODUCT_CATALOG
+                    active_catalog
                         .iter()
                         .find(|e| e.short_name.eq_ignore_ascii_case(sn))
                 } else {
-                    NISAR_MULTI_PRODUCT_CATALOG
+                    active_catalog
                         .iter()
                         .find(|e| e.short_name.eq_ignore_ascii_case(default_short_name))
                 }
@@ -991,7 +1255,7 @@ pub fn parse_nisar_l_band_umm_items(
                 NisarReleaseTier::Provisional => "provisional",
                 NisarReleaseTier::AgencyStandard => "agency_standard",
             };
-            (rt, entry.tier.label(), entry.short_name)
+            (rt, entry.tier.label(), entry.short_name.as_str())
         } else {
             let effective_short_name = umm_collection_short_name.unwrap_or(default_short_name);
             let upper_short = effective_short_name.to_ascii_uppercase();
@@ -1163,8 +1427,9 @@ mod tests {
             vec!["NISAR_L2_GCOV_V1", "NISAR_L2_GCOV_PROVISIONAL_V1"]
         );
 
+        let short_name_refs: Vec<&str> = short_names.iter().map(String::as_str).collect();
         let url = build_cmr_umm_search_url(
-            &short_names,
+            &short_name_refs,
             [-120.0, 34.0, -118.0, 36.0],
             Some(("2026-10-01", "2026-11-01")),
             15,

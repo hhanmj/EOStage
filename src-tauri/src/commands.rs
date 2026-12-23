@@ -6199,6 +6199,40 @@ pub async fn shell_diagnostics_upload(
 }
 
 #[tauri::command]
+pub async fn shell_get_control_plane_status(
+    window: tauri::WebviewWindow,
+) -> Result<crate::control_plane::ControlPlaneStatus, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || Ok(crate::control_plane::current_status()))
+        .await
+        .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn shell_refresh_control_plane(
+    window: tauri::WebviewWindow,
+) -> Result<crate::control_plane::ControlPlaneRefreshResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data_dir = crate::application::resolve_app_data_dir(&state);
+        let result = crate::control_plane::refresh_now(&app_data_dir);
+        if result.outcome == "updated" {
+            crate::control_plane::emit_updated_event(
+                &app,
+                &result.status,
+                result.previous_revision,
+                result.upgraded,
+            );
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn shell_check_app_update(
     window: tauri::WebviewWindow,
 ) -> Result<crate::app_update::AppUpdateCheckResult, ShellError> {
@@ -11765,6 +11799,26 @@ pub fn dispatch_macos_cdp_command(
         }
         "shell_diagnostics_upload" => {
             match tauri::async_runtime::block_on(shell_diagnostics_upload(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "shell_get_control_plane_status" => {
+            match tauri::async_runtime::block_on(shell_get_control_plane_status(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "shell_refresh_control_plane" => {
+            match tauri::async_runtime::block_on(shell_refresh_control_plane(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

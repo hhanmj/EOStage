@@ -1,5 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock, RwLock};
 
+use insar_core::control_plane_overlay::{
+    NisarOverlayProductType, NisarOverlayTier, NisarProductOverlayEntry, OverlayOperation,
+};
 use insar_core::{
     provider_product_key, stable_asset_key, AssetAccessScheme, AssetRole, FrozenAssetAccess,
     SnapshotItem,
@@ -94,6 +98,246 @@ pub(super) static ASF_NISAR_VALIDATED_REMOTE_SUBSET_POLICY_V2: AssetExecutionPol
         auth_refresh_policy_id: AuthRefreshPolicyId::EarthdataStandardV1,
         artifact_validator_binding: None,
     };
+
+/// Overlay-registered NISAR RSLC remote subset V2 collection metadata.
+/// Network route validation (`valid_nisar_route` / `valid_nisar_remote_subset_href`)
+/// remains strictly hardcoded in Rust and cannot be widened by an overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NisarOverlayCollectionPolicy {
+    pub collection_concept_id: String,
+    pub short_name: String,
+    pub quality_status: String,
+    pub profile_id: String,
+    pub crid: Option<String>,
+    pub product_specification_version: Option<String>,
+    pub dataset: String,
+}
+
+fn active_nisar_overlay_policies_slot(
+) -> &'static RwLock<Arc<HashMap<String, NisarOverlayCollectionPolicy>>> {
+    static ACTIVE: OnceLock<RwLock<Arc<HashMap<String, NisarOverlayCollectionPolicy>>>> =
+        OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(Arc::new(HashMap::new())))
+}
+
+/// Replace the active overlay collection policy index from verified overlay
+/// entries (`RSLC` with `supports_client_subset_v2 == true`).
+pub fn apply_nisar_overlay_policies(entries: &[NisarProductOverlayEntry]) -> usize {
+    let mut next = HashMap::new();
+    for entry in entries {
+        if entry.product_type != NisarOverlayProductType::Rslc
+            || !entry.supports_client_subset_v2
+            || entry.operation != OverlayOperation::Upsert
+        {
+            continue;
+        }
+        let Some(collection_id) = entry.collection_concept_id.as_deref() else {
+            continue;
+        };
+        let (quality_status, default_profile, default_dataset) = match entry.tier {
+            NisarOverlayTier::Validated => (
+                NISAR_VALIDATED_QUALITY_STATUS,
+                NISAR_VALIDATED_PROFILE_ID,
+                NISAR_VALIDATED_LOGICAL_DATASET,
+            ),
+            NisarOverlayTier::Provisional => (
+                NISAR_QUALITY_STATUS,
+                NISAR_PROFILE_ID,
+                NISAR_LOGICAL_DATASET,
+            ),
+            NisarOverlayTier::AgencyStandard => continue,
+        };
+        let profile_id = entry
+            .profile_id
+            .clone()
+            .unwrap_or_else(|| default_profile.to_owned());
+        next.insert(
+            collection_id.to_owned(),
+            NisarOverlayCollectionPolicy {
+                collection_concept_id: collection_id.to_owned(),
+                short_name: entry.short_name.clone(),
+                quality_status: quality_status.to_owned(),
+                profile_id,
+                crid: entry.crid.clone(),
+                product_specification_version: entry.product_specification_version.clone(),
+                dataset: default_dataset.to_owned(),
+            },
+        );
+    }
+    let count = next.len();
+    let mut guard = match active_nisar_overlay_policies_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = Arc::new(next);
+    count
+}
+
+/// Clear all overlay-registered NISAR collection policies.
+pub fn reset_nisar_overlay_policies() {
+    let mut guard = match active_nisar_overlay_policies_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = Arc::new(HashMap::new());
+}
+
+/// Look up an overlay-registered NISAR RSLC collection policy by CMR concept ID.
+pub fn resolve_nisar_overlay_policy(collection_id: &str) -> Option<NisarOverlayCollectionPolicy> {
+    let guard = match active_nisar_overlay_policies_slot().read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.get(collection_id).cloned()
+}
+
+/// Evaluate V2 remote-subset eligibility for a NISAR collection registered via
+/// a verified control-plane overlay. Keeps the hardcoded ASF HTTPS host and S3
+/// bucket boundaries immutable.
+pub fn evaluate_nisar_overlay_remote_subset_eligibility(
+    item: &SnapshotItem,
+) -> Option<ResolverCutoverEligibility> {
+    let collection_id = metadata_text(item, "native_collection_id")?;
+    let overlay_policy = resolve_nisar_overlay_policy(collection_id)?;
+    if item.provider_id != NISAR_PROVIDER_ID {
+        return Some(ResolverCutoverEligibility::Ineligible(
+            EligibilityReason::Provider,
+        ));
+    }
+    if metadata_text(item, "delivery_kind") != Some(NISAR_SUBSET_V2_DELIVERY_KIND) {
+        return Some(ResolverCutoverEligibility::Ineligible(
+            EligibilityReason::DeliveryModel,
+        ));
+    }
+    if metadata_text(item, "dataset") != Some(overlay_policy.dataset.as_str())
+        || metadata_text(item, "logical_dataset") != Some(overlay_policy.dataset.as_str())
+    {
+        return Some(ResolverCutoverEligibility::Ineligible(
+            EligibilityReason::Dataset,
+        ));
+    }
+    if metadata_text(item, "collection_profile_id") != Some(overlay_policy.profile_id.as_str()) {
+        return Some(ResolverCutoverEligibility::Ineligible(
+            EligibilityReason::CollectionProfile,
+        ));
+    }
+    let Some(resolved_release) = metadata_text(item, "crid").and_then(|crid| {
+        NisarRslcProductSpecificationProfileRegistry.resolve_v2_release(
+            crid,
+            metadata_text(item, "product_specification_version"),
+            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        )
+    }) else {
+        return Some(ResolverCutoverEligibility::Ineligible(
+            EligibilityReason::ProductType,
+        ));
+    };
+    if !nisar_granule_crid_matches(&item.display_name, &resolved_release.crid) {
+        return Some(ResolverCutoverEligibility::Ineligible(
+            EligibilityReason::ProductType,
+        ));
+    }
+    if metadata_text(item, "product_family") != Some(overlay_policy.short_name.as_str())
+        || metadata_text(item, "processing_level") != Some(NISAR_REQUIRED_PRODUCT_TYPE)
+        || metadata_text(item, "quality_status") != Some(overlay_policy.quality_status.as_str())
+        || !["frequency_a_polarization", "frequency_b_polarization"]
+            .into_iter()
+            .any(|key| metadata_text(item, key).is_some_and(|value| !value.is_empty()))
+    {
+        return Some(ResolverCutoverEligibility::Ineligible(
+            EligibilityReason::ProductType,
+        ));
+    }
+    let Some(access) = item.asset_access.as_ref() else {
+        return Some(invalid(ExecutionPolicyError::MissingAssetAccess));
+    };
+    if let Err(reason) = access.validate() {
+        return Some(invalid(ExecutionPolicyError::InvalidAssetAccess(reason)));
+    }
+    let static_policy = if overlay_policy.quality_status == NISAR_VALIDATED_QUALITY_STATUS {
+        &ASF_NISAR_VALIDATED_REMOTE_SUBSET_POLICY_V2
+    } else {
+        &ASF_NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_V2
+    };
+    if !static_policy.approved_asset_roles.contains(&access.role)
+        || access.descriptor.scheme != AssetAccessScheme::EarthdataHttps
+        || !static_policy
+            .approved_resolver_ids
+            .contains(&access.descriptor.resolver_id.as_str())
+        || !access.descriptor.requires_credentials
+        || !access
+            .descriptor
+            .credential_profile
+            .as_deref()
+            .is_some_and(|value| static_policy.approved_credential_profiles.contains(&value))
+    {
+        return Some(ResolverCutoverEligibility::Ineligible(
+            EligibilityReason::AssetRole,
+        ));
+    }
+    let Some(file_name) = access.file_name.as_deref() else {
+        return Some(invalid(ExecutionPolicyError::InvalidFilename));
+    };
+    if !safe_basename(file_name)
+        || file_name != format!("{}.h5", item.display_name)
+        || file_name.len() > NISAR_MAX_FILE_NAME_BYTES
+        || access.expected_size_bytes.is_none_or(|size| size == 0)
+    {
+        return Some(invalid(ExecutionPolicyError::InvalidAssetAccess(
+            "safe HDF5 file name and positive source size are required".to_owned(),
+        )));
+    }
+    let Some(stable_href) = access.descriptor.stable_href.as_deref() else {
+        return Some(invalid(ExecutionPolicyError::InvalidAssetAccess(
+            "stable href is required".to_owned(),
+        )));
+    };
+    if !valid_nisar_remote_subset_href(stable_href, file_name) {
+        return Some(invalid(ExecutionPolicyError::InvalidAssetAccess(
+            "stable href is not an approved ASF NISAR product route".to_owned(),
+        )));
+    }
+    let reference = &access.reference;
+    let Some(provider_product_id) = metadata_text(item, "provider_product_id")
+        .filter(|value| safe_basename(value) && value.len() <= 512)
+    else {
+        return Some(invalid(ExecutionPolicyError::MissingIdentity(
+            "provider_product_id",
+        )));
+    };
+    let expected_product_key =
+        match provider_product_key(NISAR_PROVIDER_ID, collection_id, provider_product_id) {
+            Ok(value) => value,
+            Err(_) => return Some(invalid(ExecutionPolicyError::InvalidStableAssetKey)),
+        };
+    if metadata_text(item, "provider_product_key") != Some(expected_product_key.as_str())
+        || reference.provider_id != NISAR_PROVIDER_ID
+        || reference.collection_id != collection_id
+        || reference.provider_product_id != provider_product_id
+        || reference.provider_product_key != expected_product_key
+        || item.item_id != reference.provider_product_key
+        || reference.canonical_product_key.is_some()
+    {
+        return Some(invalid(ExecutionPolicyError::IdentityMismatch(
+            "stable_reference",
+        )));
+    }
+    let expected_stable_key =
+        match stable_asset_key(&reference.provider_product_key, &reference.asset_key) {
+            Ok(value) => value,
+            Err(_) => return Some(invalid(ExecutionPolicyError::InvalidStableAssetKey)),
+        };
+    if reference.stable_asset_key != expected_stable_key {
+        return Some(invalid(ExecutionPolicyError::InvalidStableAssetKey));
+    }
+    Some(ResolverCutoverEligibility::Eligible(Box::new(
+        EligibleResolverAsset {
+            frozen_access: access.clone(),
+            policy: static_policy,
+            artifact_validation_plan: None,
+        },
+    )))
+}
 
 pub(super) fn evaluate_nisar_remote_subset_resolver_eligibility(
     item: &SnapshotItem,

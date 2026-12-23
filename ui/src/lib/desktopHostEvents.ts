@@ -16,7 +16,8 @@ export type DesktopHostEventName =
   | "workbench:file-drop"
   | "app-update:download-progress"
   | "download:rate-limit-cooldown"
-  | "nisar:subset-mosaic-done";
+  | "nisar:subset-mosaic-done"
+  | "eostage:control-plane-updated";
 
 export type WorkbenchFileDropEvent = {
   kind: "hover" | "over" | "drop" | "cancel";

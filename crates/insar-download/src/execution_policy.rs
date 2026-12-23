@@ -49,6 +49,10 @@ use insar_provider::planetary_computer_asset::{
     MPC_SENTINEL2_L2A_BAND_PROFILE_ID, PLANETARY_COMPUTER_REVIEWED_PROVIDER_ID,
 };
 use insar_provider::usgs_m2m::USGS_M2M_SESSION_PROFILE_ID;
+pub use nisar::{
+    apply_nisar_overlay_policies, evaluate_nisar_overlay_remote_subset_eligibility,
+    reset_nisar_overlay_policies, resolve_nisar_overlay_policy, NisarOverlayCollectionPolicy,
+};
 use nisar::{
     evaluate_nisar_remote_subset_resolver_eligibility, evaluate_nisar_resolver_cutover_eligibility,
     ASF_NISAR_COMPLETE_HDF5_POLICY_V1, ASF_NISAR_COMPLETE_HDF5_POLICY_V2,

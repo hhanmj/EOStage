@@ -1130,8 +1130,8 @@ pub(crate) fn with_opentopography_readiness(
     } else {
         CredentialReadinessState::Missing
     };
-    let registry = ResourceRegistry::embedded_ref()
-        .expect("embedded resource registry is a valid repository contract");
+    let registry = ResourceRegistry::active()
+        .expect("active resource registry is a valid repository contract");
     for resource in &registry.resources {
         for route in &resource.common().provider_routes {
             if route.provider_id == "opentopography" {

@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
+use crate::control_plane_overlay::{OverlayOperation, ResourceRegistryPatch};
 use crate::{
     ActionRule, DatasetCapabilities, FilterDescriptor, FilterPlatformLimit, FilterValueType,
     SarSourceCapability, SarSourceSearchKind,
@@ -646,6 +648,55 @@ impl ResourceRegistry {
             Ok(registry) => Ok(registry),
             Err(error) => Err(error.clone()),
         }
+    }
+
+    fn active_slot() -> Result<&'static RwLock<Arc<ResourceRegistry>>, String> {
+        static ACTIVE: OnceLock<RwLock<Arc<ResourceRegistry>>> = OnceLock::new();
+        if let Some(lock) = ACTIVE.get() {
+            return Ok(lock);
+        }
+        let embedded = Arc::new(Self::embedded()?);
+        Ok(ACTIVE.get_or_init(|| RwLock::new(embedded)))
+    }
+
+    /// Return the currently active resource registry snapshot (embedded baseline
+    /// merged with any verified control-plane overlay patches).
+    pub fn active() -> Result<Arc<Self>, String> {
+        let slot = Self::active_slot()?;
+        let guard = slot
+            .read()
+            .map_err(|_| "active resource registry lock poisoned".to_owned())?;
+        Ok(Arc::clone(&guard))
+    }
+
+    /// Reset the active registry back to the immutable embedded baseline.
+    pub fn reset_active_to_embedded() -> Result<(), String> {
+        let embedded = Arc::new(Self::embedded()?);
+        let slot = Self::active_slot()?;
+        let mut guard = slot
+            .write()
+            .map_err(|_| "active resource registry lock poisoned".to_owned())?;
+        *guard = embedded;
+        Ok(())
+    }
+
+    /// Clone the embedded baseline, apply verified overlay patches, run full
+    /// `validate()`, and atomically swap the active `Arc<ResourceRegistry>` only
+    /// if validation succeeds.
+    pub fn apply_overlay_patches(patches: &[ResourceRegistryPatch]) -> Result<usize, String> {
+        let mut candidate = Self::embedded()?;
+        let mut applied = 0usize;
+        for patch in patches {
+            apply_single_registry_patch(&mut candidate, patch)?;
+            applied += 1;
+        }
+        candidate.validate()?;
+        let slot = Self::active_slot()?;
+        let mut guard = slot
+            .write()
+            .map_err(|_| "active resource registry lock poisoned".to_owned())?;
+        *guard = Arc::new(candidate);
+        Ok(applied)
     }
 
     pub fn resource(&self, resource_id: &str) -> Option<&ResourceDescriptor> {
@@ -1788,4 +1839,303 @@ pub fn project_effective_capability(
         EffectiveCapabilityState::Executable,
         EffectiveCapabilityReason::Ready,
     )
+}
+
+fn overlay_suffix(resource_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(resource_id.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "ov.{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+fn suffixed_id(original: &str, suffix: &str) -> String {
+    let max_prefix = 160usize.saturating_sub(suffix.len() + 1);
+    let prefix = if original.len() > max_prefix {
+        &original[..max_prefix]
+    } else {
+        original
+    };
+    format!("{prefix}.{suffix}")
+}
+
+fn apply_single_registry_patch(
+    registry: &mut ResourceRegistry,
+    patch: &ResourceRegistryPatch,
+) -> Result<(), String> {
+    if let Some(existing) = registry
+        .resources
+        .iter_mut()
+        .find(|r| r.common().resource_id == patch.resource_id)
+    {
+        match patch.operation {
+            OverlayOperation::Deprecate => match existing {
+                ResourceDescriptor::ScienceDataset { common, .. }
+                | ResourceDescriptor::Orbit { common, .. }
+                | ResourceDescriptor::Dem { common, .. }
+                | ResourceDescriptor::Atmospheric { common, .. } => {
+                    common.lifecycle = StaticCapabilityLifecycle::Retired;
+                    for route in &mut common.provider_routes {
+                        route.lifecycle = StaticCapabilityLifecycle::Retired;
+                    }
+                    for capability in &mut common.capabilities {
+                        capability.lifecycle = StaticCapabilityLifecycle::Retired;
+                    }
+                }
+            },
+            OverlayOperation::Upsert => {
+                update_descriptor_from_patch(existing, patch, false);
+            }
+        }
+        return Ok(());
+    }
+
+    if patch.operation == OverlayOperation::Deprecate {
+        return Err(format!(
+            "cannot deprecate unknown resource_id '{}'",
+            patch.resource_id
+        ));
+    }
+
+    let base = registry
+        .resource(&patch.base_resource_id)
+        .cloned()
+        .ok_or_else(|| format!("unknown base_resource_id '{}'", patch.base_resource_id))?;
+
+    let suffix = overlay_suffix(&patch.resource_id);
+    let next_projection_order = registry
+        .resources
+        .iter()
+        .filter_map(|r| match r {
+            ResourceDescriptor::ScienceDataset { science, .. } => {
+                science.sar_search.as_ref().map(|s| s.projection_order)
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    let mut cloned = base;
+    rewrite_cloned_descriptor_ids(
+        &mut cloned,
+        &patch.resource_id,
+        &suffix,
+        next_projection_order,
+    );
+    update_descriptor_from_patch(&mut cloned, patch, true);
+    registry.resources.push(cloned);
+    Ok(())
+}
+
+fn rewrite_cloned_descriptor_ids(
+    descriptor: &mut ResourceDescriptor,
+    new_resource_id: &str,
+    suffix: &str,
+    next_projection_order: u32,
+) {
+    let mut route_map = BTreeMap::new();
+    let mut asset_schema_map = BTreeMap::new();
+    let mut delivery_map = BTreeMap::new();
+    let mut validation_map = BTreeMap::new();
+
+    match descriptor {
+        ResourceDescriptor::ScienceDataset { common, science } => {
+            common.resource_id = new_resource_id.to_owned();
+            for route in &mut common.provider_routes {
+                let new_id = suffixed_id(&route.route_id, suffix);
+                route_map.insert(route.route_id.clone(), new_id.clone());
+                route.route_id = new_id;
+            }
+            for schema in &mut common.asset_schemas {
+                let new_id = suffixed_id(&schema.asset_schema_id, suffix);
+                asset_schema_map.insert(schema.asset_schema_id.clone(), new_id.clone());
+                schema.asset_schema_id = new_id;
+            }
+            for profile in &mut common.delivery_profiles {
+                let new_id = suffixed_id(&profile.delivery_profile_id, suffix);
+                delivery_map.insert(profile.delivery_profile_id.clone(), new_id.clone());
+                profile.delivery_profile_id = new_id;
+            }
+            for profile in &mut common.validation_profiles {
+                let new_id = suffixed_id(&profile.validation_profile_id, suffix);
+                validation_map.insert(profile.validation_profile_id.clone(), new_id.clone());
+                profile.validation_profile_id = new_id;
+            }
+            for cap in &mut common.capabilities {
+                cap.capability_id = suffixed_id(&cap.capability_id, suffix);
+                for route_id in &mut cap.provider_route_ids {
+                    if let Some(mapped) = route_map.get(route_id) {
+                        *route_id = mapped.clone();
+                    }
+                }
+                if let Some(id) = &mut cap.asset_schema_id {
+                    if let Some(mapped) = asset_schema_map.get(id) {
+                        *id = mapped.clone();
+                    }
+                }
+                if let Some(id) = &mut cap.delivery_profile_id {
+                    if let Some(mapped) = delivery_map.get(id) {
+                        *id = mapped.clone();
+                    }
+                }
+                if let Some(id) = &mut cap.validation_profile_id {
+                    if let Some(mapped) = validation_map.get(id) {
+                        *id = mapped.clone();
+                    }
+                }
+            }
+            if let Some(search) = &mut science.sar_search {
+                if let Some(mapped) = route_map.get(&search.provider_route_id) {
+                    search.provider_route_id = mapped.clone();
+                }
+                search.projection_order = next_projection_order;
+                if search.logical_dataset.is_some() {
+                    search.logical_dataset = Some(format!("sar.{new_resource_id}"));
+                }
+            }
+            if science.catalogue_logical_dataset.is_some() {
+                science.catalogue_logical_dataset = Some(format!("cat.{new_resource_id}"));
+            }
+        }
+        ResourceDescriptor::Orbit { common, .. }
+        | ResourceDescriptor::Dem { common, .. }
+        | ResourceDescriptor::Atmospheric { common, .. } => {
+            common.resource_id = new_resource_id.to_owned();
+            for route in &mut common.provider_routes {
+                let new_id = suffixed_id(&route.route_id, suffix);
+                route_map.insert(route.route_id.clone(), new_id.clone());
+                route.route_id = new_id;
+            }
+            for cap in &mut common.capabilities {
+                cap.capability_id = suffixed_id(&cap.capability_id, suffix);
+                for route_id in &mut cap.provider_route_ids {
+                    if let Some(mapped) = route_map.get(route_id) {
+                        *route_id = mapped.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn update_descriptor_from_patch(
+    descriptor: &mut ResourceDescriptor,
+    patch: &ResourceRegistryPatch,
+    is_new_clone: bool,
+) {
+    match descriptor {
+        ResourceDescriptor::ScienceDataset { common, science } => {
+            common.display_name = patch.display_name.clone();
+            common.descriptor_version = common.descriptor_version.saturating_add(1);
+            for route in &mut common.provider_routes {
+                route.native_collection_id = Some(patch.native_collection_id.clone());
+            }
+            if let Some(start) = &patch.temporal_start {
+                science.acquisition_time_range = Some(AcquisitionTimeRange {
+                    start: start.clone(),
+                    end: patch.temporal_end.clone(),
+                });
+            }
+            if let Some(spec) = &patch.product_specification_version {
+                if let Some(first) = science.product_variants.first_mut() {
+                    first.specification_version = Some(spec.clone());
+                }
+            }
+            if let Some(search) = &mut science.sar_search {
+                if is_new_clone {
+                    search.selector = patch.collection_short_name.clone();
+                }
+                if let Some(filters) = &mut search.source_filters {
+                    if let Some(qs) = &patch.quality_status {
+                        filters.fixed.insert(
+                            "quality_status".to_owned(),
+                            RegistryScalarValue::String(qs.clone()),
+                        );
+                    }
+                    if let Some(crid) = &patch.crid {
+                        filters
+                            .fixed
+                            .insert("crid".to_owned(), RegistryScalarValue::String(crid.clone()));
+                    }
+                    if let Some(spec) = &patch.product_specification_version {
+                        filters.fixed.insert(
+                            "product_specification_version".to_owned(),
+                            RegistryScalarValue::String(spec.clone()),
+                        );
+                    }
+                }
+            }
+            common.license_provenance.citation = Some(patch.display_name.clone());
+        }
+        ResourceDescriptor::Orbit { common, .. }
+        | ResourceDescriptor::Dem { common, .. }
+        | ResourceDescriptor::Atmospheric { common, .. } => {
+            common.display_name = patch.display_name.clone();
+            common.descriptor_version = common.descriptor_version.saturating_add(1);
+            for route in &mut common.provider_routes {
+                route.native_collection_id = Some(patch.native_collection_id.clone());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use crate::control_plane_overlay::{AllowlistedProviderEndpointId, OverlayOperation};
+
+    #[test]
+    fn apply_overlay_patches_adds_nisar_validated_and_fails_closed_on_unknown_base() {
+        ResourceRegistry::reset_active_to_embedded().unwrap();
+        let embedded = ResourceRegistry::embedded_ref().unwrap();
+        assert!(embedded
+            .resource("science.nisar.l.rslc.validated.v1")
+            .is_none());
+
+        let patch = ResourceRegistryPatch {
+            operation: OverlayOperation::Upsert,
+            resource_id: "science.nisar.l.rslc.validated.v1".to_owned(),
+            base_resource_id: "science.nisar.l.rslc.provisional.v1".to_owned(),
+            display_name: "NISAR L-Band RSLC (Validated)".to_owned(),
+            provider_endpoint_id: AllowlistedProviderEndpointId::AsfCmrUmm,
+            native_collection_id: "C3622236985-ASF".to_owned(),
+            collection_short_name: "NISAR_L1_RSLC_V1".to_owned(),
+            quality_status: Some("Validated".to_owned()),
+            crid: Some("P05036".to_owned()),
+            product_specification_version: Some("1.6.0".to_owned()),
+            temporal_start: Some("2026-10-21T00:00:00Z".to_owned()),
+            temporal_end: None,
+            deprecation_notice: None,
+        };
+        let count = ResourceRegistry::apply_overlay_patches(std::slice::from_ref(&patch)).unwrap();
+        assert_eq!(count, 1);
+
+        let active = ResourceRegistry::active().unwrap();
+        let added = active
+            .resource("science.nisar.l.rslc.validated.v1")
+            .expect("validated resource added");
+        assert_eq!(added.common().display_name, "NISAR L-Band RSLC (Validated)");
+        assert!(added
+            .common()
+            .provider_routes
+            .iter()
+            .all(|r| r.native_collection_id.as_deref() == Some("C3622236985-ASF")));
+        assert!(embedded
+            .resource("science.nisar.l.rslc.validated.v1")
+            .is_none());
+
+        // Bad patch must fail closed and leave previous active registry intact.
+        let mut bad = patch;
+        bad.resource_id = "science.nisar.l.bad.v1".to_owned();
+        bad.base_resource_id = "does.not.exist".to_owned();
+        assert!(ResourceRegistry::apply_overlay_patches(&[bad]).is_err());
+        let still_active = ResourceRegistry::active().unwrap();
+        assert!(still_active
+            .resource("science.nisar.l.rslc.validated.v1")
+            .is_some());
+        ResourceRegistry::reset_active_to_embedded().unwrap();
+    }
 }

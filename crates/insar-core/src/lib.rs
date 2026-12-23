@@ -2,8 +2,10 @@ mod asf;
 mod burst_assets;
 mod cache;
 mod catalog_identity;
+pub mod control_plane_overlay;
 mod coordinate;
 mod dataset_presentation;
+pub mod ed25519_trust;
 mod error;
 mod frozen_task_graph;
 #[rustfmt::skip]

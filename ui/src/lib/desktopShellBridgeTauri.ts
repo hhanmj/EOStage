@@ -4668,6 +4668,64 @@ export function createTauriDesktopShellBridge(
           message_zh: string;
         };
       },
+      getControlPlaneStatus: async () => {
+        return (await dependencies.invoke("shell_get_control_plane_status")) as {
+          source: string;
+          applied_revision: number;
+          last_checked_at: string | null;
+          last_updated_at: string | null;
+          source_host: string | null;
+          last_http_status: number | null;
+          last_error_code: string | null;
+          refresh_hint_seconds: number;
+          release_notice: {
+            channel: string;
+            latest_version: string;
+            recommended_version: string;
+            min_supported_version: string;
+            published_at: string;
+            severity: string | null;
+            summary_en: string | null;
+            summary_zh_cn: string | null;
+            summary_ja: string | null;
+            github_releases_url: string | null;
+            cn_mirror_url: string | null;
+            release_manifest_url: string | null;
+          } | null;
+        };
+      },
+      refreshControlPlane: async () => {
+        return (await dependencies.invoke("shell_refresh_control_plane")) as {
+          outcome: string;
+          previous_revision?: number;
+          upgraded?: boolean;
+          status: {
+            source: string;
+            applied_revision: number;
+            last_checked_at: string | null;
+            last_updated_at: string | null;
+            source_host: string | null;
+            last_http_status: number | null;
+            last_error_code: string | null;
+            refresh_hint_seconds: number;
+            release_notice: {
+              channel: string;
+              latest_version: string;
+              recommended_version: string;
+              min_supported_version: string;
+              published_at: string;
+              severity: string | null;
+              summary_en: string | null;
+              summary_zh_cn: string | null;
+              summary_ja: string | null;
+              github_releases_url: string | null;
+              cn_mirror_url: string | null;
+              release_manifest_url: string | null;
+            } | null;
+          };
+          error_code: string | null;
+        };
+      },
       checkAppUpdate: async () => {
         return (await dependencies.invoke("shell_check_app_update")) as {
           current_version: string;

@@ -2059,7 +2059,7 @@ fn legacy_dataset(input: &mut Value) {
 /// The registry selector of a legacy ASF source; `None` for any other.
 fn legacy_selector(input: &Value) -> Option<String> {
     let resource = input.get("resource_id").and_then(Value::as_str)?;
-    let registry = insar_core::ResourceRegistry::embedded_ref().ok()?;
+    let registry = insar_core::ResourceRegistry::active().ok()?;
     let Some(insar_core::ResourceDescriptor::ScienceDataset { science, .. }) =
         registry.resource(resource)
     else {
@@ -2102,7 +2102,7 @@ fn legacy_filter_problem(input: &Value) -> Option<String> {
 
 fn optical_schema(input: &Value) -> Option<&'static insar_core::SearchFilterSchema> {
     let resource = input.get("resource_id").and_then(Value::as_str)?;
-    let registry = insar_core::ResourceRegistry::embedded_ref().ok()?;
+    let registry = insar_core::ResourceRegistry::active().ok()?;
     let Some(insar_core::ResourceDescriptor::ScienceDataset { science, .. }) =
         registry.resource(resource)
     else {
@@ -3403,7 +3403,7 @@ fn format_mcp_card_product_summary(op: &str, input: &Value) -> String {
 /// source, a SAR source by provider and selector (`query.dataset`), or
 /// matching `provider_route_id` / `native_collection_id`.
 fn source_resource_id(provider: &str, query: &serde_json::Map<String, Value>) -> Option<String> {
-    let registry = insar_core::ResourceRegistry::embedded_ref().ok()?;
+    let registry = insar_core::ResourceRegistry::active().ok()?;
     let text = |key: &str| {
         query
             .get(key)

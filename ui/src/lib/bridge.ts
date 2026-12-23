@@ -12503,6 +12503,57 @@ export async function uploadDiagnosticReports() {
   };
 }
 
+export interface ControlPlaneReleaseNoticeView {
+  channel: string;
+  latest_version: string;
+  recommended_version: string;
+  min_supported_version: string;
+  published_at: string;
+  severity: string | null;
+  summary_en: string | null;
+  summary_zh_cn: string | null;
+  summary_ja: string | null;
+  github_releases_url: string | null;
+  cn_mirror_url: string | null;
+  release_manifest_url: string | null;
+}
+
+export interface ControlPlaneStatusView {
+  source: string;
+  applied_revision: number;
+  last_checked_at: string | null;
+  last_updated_at: string | null;
+  source_host: string | null;
+  last_http_status: number | null;
+  last_error_code: string | null;
+  refresh_hint_seconds: number;
+  release_notice: ControlPlaneReleaseNoticeView | null;
+}
+
+export interface ControlPlaneRefreshResultView {
+  outcome: string;
+  previous_revision?: number;
+  upgraded?: boolean;
+  status: ControlPlaneStatusView;
+  error_code: string | null;
+}
+
+export async function getControlPlaneStatus(): Promise<ControlPlaneStatusView | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.getControlPlaneStatus === "function") {
+    return await bridge.application.getControlPlaneStatus();
+  }
+  return null;
+}
+
+export async function refreshControlPlane(): Promise<ControlPlaneRefreshResultView | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.refreshControlPlane === "function") {
+    return await bridge.application.refreshControlPlane();
+  }
+  return null;
+}
+
 export async function checkAppUpdate() {
   const bridge = getDesktopShellBridge();
   if (bridge?.application && typeof bridge.application.checkAppUpdate === "function") {
