@@ -186,6 +186,9 @@ export function GeeLayerStackHud({
   );
 
   const openRestyleFor = (layer: GeeMapLayerItem) => {
+    if (layer.operation === "before" || layer.operation === "after") {
+      return;
+    }
     if (restyleOpenId === layer.id) {
       setRestyleOpenId(null);
       setRestyleError(null);
@@ -203,7 +206,7 @@ export function GeeLayerStackHud({
   };
 
   const applyRestyle = async (layer: GeeMapLayerItem, paletteOverride?: string[]) => {
-    if (!layer.artifactId) return;
+    if (!layer.artifactId || layer.operation === "before" || layer.operation === "after") return;
     const nextMin = Number.parseFloat(restyleMin.trim());
     const nextMax = Number.parseFloat(restyleMax.trim());
     if (!Number.isFinite(nextMin) || !Number.isFinite(nextMax) || nextMin >= nextMax) {
@@ -549,6 +552,7 @@ export function GeeLayerStackHud({
 
             <div className="flex flex-col gap-2">
               {layers.map((layer) => {
+                const isPeriodLayer = layer.operation === "before" || layer.operation === "after";
                 const isLeft = swipe.enabled && swipe.leftLayerId === layer.id;
                 const isRight = swipe.enabled && swipe.rightLayerId === layer.id;
                 const gradientCss =
@@ -587,7 +591,7 @@ export function GeeLayerStackHud({
                       >
                         {formatCleanSwipeLayerTitle(layer.title)}
                       </span>
-                      {layer.artifactId && layer.tileUrlTemplate && (
+                      {layer.artifactId && layer.tileUrlTemplate && !isPeriodLayer && (
                         <button
                           type="button"
                           data-testid={`gee-restyle-toggle-${layer.id}`}
@@ -755,7 +759,7 @@ export function GeeLayerStackHud({
                     )}
 
                     {/* Dynamic Restyle Controls (reuses cached expression_dag on /maps) */}
-                    {restyleOpenId === layer.id && layer.artifactId && (
+                    {restyleOpenId === layer.id && layer.artifactId && !isPeriodLayer && (
                       <div
                         data-testid={`gee-restyle-panel-${layer.id}`}
                         className="mt-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2 flex flex-col gap-2 text-xs"

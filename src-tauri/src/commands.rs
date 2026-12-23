@@ -7142,14 +7142,37 @@ pub async fn application_open_geodata_query(
         let origin_truncate_epoch = card_host
             .as_ref()
             .and_then(|(host, sid)| host.session_truncate_epoch(sid).ok());
-        let mut result = crate::geodata_tools::execute_open_geodata_query_with_progress(
-            &app_data,
-            &request,
-            &move |progress_ev| {
-                let _ = app_for_emit.emit("geodata:xyz-tiles-progress", progress_ev);
-            },
-        )
-        .map_err(|err| {
+        let query_res = if request
+            .dataset
+            .trim()
+            .eq_ignore_ascii_case("gee_restyle_layer")
+        {
+            let restyle_guard = || {
+                if session_scope.is_none() {
+                    return true;
+                }
+                match (card_host.as_ref(), origin_truncate_epoch) {
+                    (Some((host, host_sid)), Some(before)) => {
+                        host.session_truncate_epoch(host_sid).ok() == Some(before)
+                    }
+                    _ => false,
+                }
+            };
+            crate::geodata_tools::execute_gee_restyle_query_with_guard(
+                &app_data,
+                &request,
+                &restyle_guard,
+            )
+        } else {
+            crate::geodata_tools::execute_open_geodata_query_with_progress(
+                &app_data,
+                &request,
+                &move |progress_ev| {
+                    let _ = app_for_emit.emit("geodata:xyz-tiles-progress", progress_ev);
+                },
+            )
+        };
+        let mut result = query_res.map_err(|err| {
             ShellError::application_service_with_context("V3_OPEN_GEODATA_QUERY_FAILED", err)
         })?;
         crate::geodata_tools::maybe_record_geodata_download_task(

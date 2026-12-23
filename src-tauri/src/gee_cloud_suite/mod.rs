@@ -144,6 +144,11 @@ impl BoundedArtifactCache {
 static ARTIFACT_CACHE: LazyLock<Mutex<BoundedArtifactCache>> =
     LazyLock::new(|| Mutex::new(BoundedArtifactCache::default()));
 
+/// Serializes restyle in-place updates against concurrent session delete / turn
+/// truncation cleanup so an in-flight `/maps` response can never resurrect a
+/// removed artifact or recreate a deleted session directory.
+static SESSION_ARTIFACT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -164,6 +169,49 @@ pub(super) fn gee_rest_api_base(_app_data_dir: &Path) -> String {
                 {
                     return base.trim_end_matches('/').to_owned();
                 }
+            }
+        }
+    }
+    "https://earthengine.googleapis.com".to_owned()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_GEE_API_BASE_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct TestGeeApiBaseGuard(Option<String>);
+
+#[cfg(test)]
+impl Drop for TestGeeApiBaseGuard {
+    fn drop(&mut self) {
+        TEST_GEE_API_BASE_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn enter_test_gee_api_base(app_data_dir: &Path) -> TestGeeApiBaseGuard {
+    let base = gee_rest_api_base(app_data_dir);
+    let override_val = if base.starts_with("http://127.0.0.1:") {
+        Some(base)
+    } else {
+        None
+    };
+    let prev = TEST_GEE_API_BASE_OVERRIDE
+        .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), override_val));
+    TestGeeApiBaseGuard(prev)
+}
+
+fn active_gee_rest_api_base() -> String {
+    #[cfg(test)]
+    {
+        if let Some(base) = TEST_GEE_API_BASE_OVERRIDE.with(|slot| slot.borrow().clone()) {
+            if !base.is_empty() {
+                return base;
             }
         }
     }
@@ -1744,7 +1792,10 @@ fn compute_value(
     expression: Value,
     tracker: &mut GeeCallTracker,
 ) -> Result<Value, String> {
-    let url = format!("https://earthengine.googleapis.com/v1/projects/{project_id}/value:compute");
+    let url = format!(
+        "{}/v1/projects/{project_id}/value:compute",
+        active_gee_rest_api_base()
+    );
     let res = gee_post_json(
         client,
         project_id,
@@ -1767,7 +1818,10 @@ fn try_create_map_tile_url(
     palette: &[String],
     tracker: &mut GeeCallTracker,
 ) -> Result<String, String> {
-    let url = format!("https://earthengine.googleapis.com/v1/projects/{project_id}/maps");
+    let url = format!(
+        "{}/v1/projects/{project_id}/maps",
+        active_gee_rest_api_base()
+    );
     let mut vis = json!({
         "ranges": [{ "min": vis_min, "max": vis_max }],
     });
@@ -1892,8 +1946,10 @@ fn try_render_png_preview_data_url(
     palette: &[String],
     tracker: &mut GeeCallTracker,
 ) -> Result<String, String> {
-    let url =
-        format!("https://earthengine.googleapis.com/v1/projects/{project_id}/image:computePixels");
+    let url = format!(
+        "{}/v1/projects/{project_id}/image:computePixels",
+        active_gee_rest_api_base()
+    );
     let body = build_compute_pixels_png_body(expression, bbox, vis_min, vis_max, palette);
     let png_bytes = gee_post_bytes(client, project_id, access_token, &url, &body, tracker)?;
     if png_bytes.len() < 8 || &png_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
@@ -2670,6 +2726,9 @@ pub fn load_session_gee_artifact(
 /// Called by the desktop host after session delete / turn truncation so the
 /// in-memory cache cannot outlive the session artifacts removed on disk.
 pub fn clear_session_artifact_cache(session_id: &str) {
+    let _lifecycle = SESSION_ARTIFACT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
         let prefix = format!("{session_id}::");
         guard.retain_not_prefixed(&prefix);
@@ -2686,6 +2745,9 @@ pub fn remove_session_gee_artifact(
     if !is_safe_artifact_segment(session_id) || !is_safe_artifact_segment(artifact_id) {
         return false;
     }
+    let _lifecycle = SESSION_ARTIFACT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
         guard.remove(&format!("{session_id}::{artifact_id}"));
     }
@@ -2699,6 +2761,90 @@ pub fn remove_session_gee_artifact(
         }
         _ => false,
     }
+}
+
+/// Updates an existing artifact file in place without ever creating missing
+/// session/artifact directories or resurrecting a deleted/rolled-back artifact.
+fn update_existing_artifact_for_scope(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    record: GeeArtifactRecord,
+    can_persist: Option<&dyn Fn() -> bool>,
+) -> Result<(), String> {
+    let _lifecycle = SESSION_ARTIFACT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(guard) = can_persist {
+        if !guard() {
+            return Err(
+                "GEE_RESTYLE_SESSION_CHANGED: 会话已回滚或删除，已取消写回样式更新".to_owned(),
+            );
+        }
+    }
+    let id = record.artifact_id.clone();
+    if !is_safe_artifact_segment(&id) {
+        return Err("GEE_ARTIFACT_INVALID_ID".to_owned());
+    }
+    if let Some(session_id) = session_scope {
+        if !is_safe_artifact_segment(session_id) {
+            return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+        }
+        let sessions_dir = ensure_safe_artifact_subdir(app_data_dir, "sessions", false)?
+            .ok_or_else(|| format!("GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"))?;
+        let session_dir = ensure_safe_artifact_subdir(&sessions_dir, session_id, false)?
+            .ok_or_else(|| format!("GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"))?;
+        let artifacts_dir = ensure_safe_artifact_subdir(&session_dir, "artifacts", false)?
+            .ok_or_else(|| format!("GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"))?;
+        let path = artifacts_dir.join(format!("{id}.json"));
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"
+                ));
+            }
+            Err(err) => return Err(format!("GEE_ARTIFACT_STAT_ERR: {err}")),
+        }
+        let bytes = serde_json::to_vec_pretty(&record)
+            .map_err(|e| format!("GEE_ARTIFACT_SERIALIZE_ERR: {e}"))?;
+        let tmp_path = artifacts_dir.join(format!("{id}.json.tmp.{}", std::process::id()));
+        if let Ok(meta) = fs::symlink_metadata(&tmp_path) {
+            if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+                return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
+        fs::write(&tmp_path, &bytes).map_err(|e| format!("GEE_SESSION_ARTIFACT_WRITE_ERR: {e}"))?;
+        fs::rename(&tmp_path, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("GEE_SESSION_ARTIFACT_RENAME_ERR: {e}")
+        })?;
+        return Ok(());
+    }
+
+    let artifacts_dir = app_data_dir.join("gee_artifacts");
+    let path = artifacts_dir.join(format!("{id}.json"));
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Err("GEE_ARTIFACT_UNSAFE_PATH".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
+                guard.remove(&id);
+            }
+            return Err(format!(
+                "GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"
+            ));
+        }
+        Err(err) => return Err(format!("GEE_ARTIFACT_STAT_ERR: {err}")),
+    }
+    let bytes = serde_json::to_vec_pretty(&record)
+        .map_err(|e| format!("GEE_ARTIFACT_SERIALIZE_ERR: {e}"))?;
+    crate::geodata_tools::atomic_write_bytes_exclusive(&path, &bytes, "GEE_ARTIFACT")?;
+    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
+        guard.insert(id, record);
+    }
+    Ok(())
 }
 
 /// Stores an artifact under the active agent session directory when `session_id`
@@ -4074,6 +4220,8 @@ pub fn execute_gee_cloud_analyze(
     app_data_dir: &Path,
     params: &GeeCloudAnalyzeParams,
 ) -> Result<Value, String> {
+    #[cfg(test)]
+    let _api_base_guard = enter_test_gee_api_base(app_data_dir);
     let asset_id = params
         .asset_id
         .as_deref()
@@ -4456,14 +4604,14 @@ pub fn execute_gee_cloud_analyze(
             let art_id = new_artifact_id(&format!("chg-{asset_id}-{}", spec.index_name));
             let title = format!(
                 "{} 前后两期变化 ({} -> {})",
-                spec.index_name, b_start, a_end
+                spec.index_name, eff_b_start, eff_a_end
             );
             let data_layer_record = build_data_layer_record(
                 asset_id,
                 profile.as_ref(),
                 Some(&spec.index_name),
-                Some(b_start),
-                Some(a_end),
+                Some(eff_b_start.as_str()),
+                Some(eff_a_end.as_str()),
                 Some(reducer_mode),
                 Some(bbox),
                 "working_or_request_bbox",
@@ -4483,8 +4631,8 @@ pub fn execute_gee_cloud_analyze(
                     dataset_id: asset_id.to_owned(),
                     operation: "change_detect".to_owned(),
                     bbox,
-                    start_date: Some(b_start.to_owned()),
-                    end_date: Some(a_end.to_owned()),
+                    start_date: Some(eff_b_start.clone()),
+                    end_date: Some(eff_a_end.clone()),
                     preview_data_url: diff_png.clone(),
                     before_preview_data_url: before_png.clone(),
                     after_preview_data_url: after_png.clone(),
@@ -5022,8 +5170,8 @@ pub fn execute_gee_cloud_analyze(
                 dataset_id: asset_id.to_owned(),
                 operation: op.clone(),
                 bbox,
-                start_date: Some(start_d.to_owned()),
-                end_date: Some(end_d.to_owned()),
+                start_date: eff_start.map(str::to_owned),
+                end_date: eff_end.map(str::to_owned),
                 preview_data_url: preview_png.clone(),
                 before_preview_data_url: None,
                 after_preview_data_url: None,
@@ -5212,6 +5360,28 @@ pub fn execute_gee_restyle_layer(
     vis_max_opt: Option<f64>,
     palette_opt: Option<&[String]>,
 ) -> Result<Value, String> {
+    execute_gee_restyle_layer_guarded(
+        app_data_dir,
+        session_scope,
+        artifact_id,
+        vis_min_opt,
+        vis_max_opt,
+        palette_opt,
+        None,
+    )
+}
+
+pub fn execute_gee_restyle_layer_guarded(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    artifact_id: &str,
+    vis_min_opt: Option<f64>,
+    vis_max_opt: Option<f64>,
+    palette_opt: Option<&[String]>,
+    can_persist: Option<&dyn Fn() -> bool>,
+) -> Result<Value, String> {
+    #[cfg(test)]
+    let _api_base_guard = enter_test_gee_api_base(app_data_dir);
     let mut record = load_artifact_for_scope(app_data_dir, session_scope, artifact_id)?;
     let (vis_min, vis_max) = validate_restyle_range(
         vis_min_opt.unwrap_or(record.vis_min),
@@ -5258,7 +5428,7 @@ pub fn execute_gee_restyle_layer(
     record.vis_max = vis_max;
     record.palette = palette.clone();
     record.tile_url_template = Some(tile_url.clone());
-    store_artifact_for_scope(app_data_dir, session_scope, record.clone());
+    update_existing_artifact_for_scope(app_data_dir, session_scope, record.clone(), can_persist)?;
 
     let legend_label = if record.unit.is_empty() {
         format!("{vis_min:.2} – {vis_max:.2}")
@@ -9332,5 +9502,338 @@ mod tests {
             ndvi_val,
             restyled["legend_label"]
         );
+    }
+
+    #[test]
+    fn unit_empty_collection_healing_persists_effective_dates_on_artifact() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-gee-heal-dates-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TempDirGuard(tmp.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        fs::write(
+            tmp.join("network-settings.json"),
+            r#"{"mode":"direct","source_overrides":{"gee":"direct"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("gee_credentials.json"),
+            json!({
+                "project_id": "mock-unit-proj-heal",
+                "api_base_url": format!("http://{addr}"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cred_env = json!({
+            "project_id": "mock-unit-proj-heal",
+            "auth_mode": "oauth_token",
+            "secret": "mock-token-heal",
+        })
+        .to_string();
+        fs::write(
+            tmp.join("credentials-vault.v1.json"),
+            json!({
+                "eostage:earthengine": {
+                    "project_id": "mock-unit-proj-heal",
+                    "secret": cred_env,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                let content_len = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let lower = l.to_ascii_lowercase();
+                                        lower
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() >= pos + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                let resp_json = if first_line.contains("value:compute") {
+                    if body.contains("\"Collection.size\"") {
+                        // Empty for the original narrow window (2024-06-10..2024-06-13);
+                        // non-empty after symmetric +/-7d expansion (2024-06-03..2024-06-20).
+                        if body.contains("2024-06-03") && body.contains("2024-06-20") {
+                            json!({ "result": 4 })
+                        } else {
+                            json!({ "result": 0 })
+                        }
+                    } else if body.contains("\"Image.reduceRegion\"") {
+                        json!({
+                            "result": {
+                                "NDVI_mean": 0.42,
+                                "NDVI_min": 0.12,
+                                "NDVI_max": 0.78,
+                                "NDVI_stdDev": 0.15,
+                                "NDVI_count": 100
+                            }
+                        })
+                    } else {
+                        json!({ "result": 0 })
+                    }
+                } else if first_line.contains("/maps") {
+                    json!({ "name": "projects/mock-unit-proj-heal/maps/healed-map-1" })
+                } else if first_line.contains("computePixels") {
+                    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n";
+                    let resp_hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_bytes.len()
+                    );
+                    let _ = stream.write_all(resp_hdr.as_bytes());
+                    let _ = stream.write_all(png_bytes);
+                    let _ = stream.flush();
+                    continue;
+                } else {
+                    json!({ "result": {} })
+                };
+
+                let resp_body = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let res = execute_gee_cloud_analyze(
+            &tmp,
+            &GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".to_owned()),
+                operation: Some("index".to_owned()),
+                index_name: Some("NDVI".to_owned()),
+                bbox: Some([117.20, 31.78, 117.30, 31.86]),
+                start_date: Some("2024-06-10".to_owned()),
+                end_date: Some("2024-06-13".to_owned()),
+                max_cloud: Some(20.0),
+                scale_m: Some(30.0),
+                cloud_mask_mode: Some("auto".to_owned()),
+                session_scope: Some("sess-heal-dates".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("healed cloud analyze must succeed");
+
+        assert_eq!(res["start_date"], "2024-06-03");
+        assert_eq!(res["end_date"], "2024-06-20");
+        let art_id = res["artifact_id"].as_str().expect("artifact_id");
+        let persisted = load_session_gee_artifact(&tmp, "sess-heal-dates", art_id)
+            .expect("persisted healed artifact");
+        assert_eq!(persisted.start_date.as_deref(), Some("2024-06-03"));
+        assert_eq!(persisted.end_date.as_deref(), Some("2024-06-20"));
+        assert_eq!(
+            persisted
+                .data_layer_record
+                .as_ref()
+                .and_then(|d| d.get("time_range"))
+                .and_then(|t| t.get("start_date"))
+                .and_then(Value::as_str),
+            Some("2024-06-03")
+        );
+        assert_eq!(
+            persisted
+                .data_layer_record
+                .as_ref()
+                .and_then(|d| d.get("time_range"))
+                .and_then(|t| t.get("end_date"))
+                .and_then(Value::as_str),
+            Some("2024-06-20")
+        );
+        drop(srv);
+    }
+
+    #[test]
+    fn unit_restyle_update_never_resurrects_deleted_or_rolled_back_artifact() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-gee-restyle-guard-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TempDirGuard(tmp.clone());
+
+        let mut rec = sample_artifact("art-race-1", "NDVI");
+        rec.expression_dag = Some(json!({
+            "result": "0",
+            "values": { "0": { "constantValue": 0.5 } }
+        }));
+        rec.vis_min = 0.0;
+        rec.vis_max = 1.0;
+        rec.palette = vec!["#000000".to_owned(), "#ffffff".to_owned()];
+
+        // 1. Direct helper: guard rejecting stale session epoch leaves file untouched.
+        store_session_gee_artifact(&tmp, "sess-guard", rec.clone()).unwrap();
+        let mut updated = rec.clone();
+        updated.vis_max = 0.8;
+        let epoch_err = update_existing_artifact_for_scope(
+            &tmp,
+            Some("sess-guard"),
+            updated.clone(),
+            Some(&|| false),
+        )
+        .expect_err("stale session epoch must abort restyle persistence");
+        assert!(epoch_err.contains("GEE_RESTYLE_SESSION_CHANGED"));
+        let still_old = load_session_gee_artifact(&tmp, "sess-guard", "art-race-1").unwrap();
+        assert_eq!(still_old.vis_max, 1.0);
+
+        // 2. Direct helper: deleted artifact file inside existing session dir is never recreated.
+        assert!(remove_session_gee_artifact(
+            &tmp,
+            "sess-guard",
+            "art-race-1"
+        ));
+        let missing_err =
+            update_existing_artifact_for_scope(&tmp, Some("sess-guard"), updated.clone(), None)
+                .expect_err("deleted session artifact must not be recreated");
+        assert!(missing_err.contains("GEE_ARTIFACT_NOT_FOUND"));
+        assert!(load_session_gee_artifact(&tmp, "sess-guard", "art-race-1").is_err());
+
+        // 3. Direct helper: deleted global artifact is never recreated or re-cached.
+        let global_id = store_gee_artifact(&tmp, rec.clone());
+        let global_path = tmp.join("gee_artifacts").join(format!("{global_id}.json"));
+        fs::remove_file(&global_path).unwrap();
+        let global_err = update_existing_artifact_for_scope(&tmp, None, updated.clone(), None)
+            .expect_err("deleted global artifact must not be recreated");
+        assert!(global_err.contains("GEE_ARTIFACT_NOT_FOUND"));
+        assert!(!global_path.exists());
+        assert!(load_gee_artifact(&tmp, &global_id).is_err());
+
+        // 4. End-to-end in-flight restyle: deleting session directory during `/maps` must not resurrect it.
+        let sid_race = "sess-restyle-race";
+        store_session_gee_artifact(&tmp, sid_race, rec).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        fs::write(
+            tmp.join("network-settings.json"),
+            r#"{"mode":"direct","source_overrides":{"gee":"direct"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("gee_credentials.json"),
+            json!({
+                "project_id": "mock-unit-proj-race",
+                "api_base_url": format!("http://{addr}"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cred_env = json!({
+            "project_id": "mock-unit-proj-race",
+            "auth_mode": "oauth_token",
+            "secret": "mock-token-race",
+        })
+        .to_string();
+        fs::write(
+            tmp.join("credentials-vault.v1.json"),
+            json!({
+                "eostage:earthengine": {
+                    "project_id": "mock-unit-proj-race",
+                    "secret": cred_env,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let session_dir = tmp.join("sessions").join(sid_race);
+        let session_dir_srv = session_dir.clone();
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        // Simulate concurrent session deletion / rollback while `/maps` is in flight.
+                        let _ = fs::remove_dir_all(&session_dir_srv);
+                        clear_session_artifact_cache(sid_race);
+                        let resp_body =
+                            r#"{"name":"projects/mock-unit-proj-race/maps/late-map-1"}"#.to_owned();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        return true;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return false;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        });
+
+        let race_err = execute_gee_restyle_layer_guarded(
+            &tmp,
+            Some(sid_race),
+            "art-race-1",
+            Some(0.1),
+            Some(0.9),
+            Some(&["#111111".to_owned(), "#eeeeee".to_owned()]),
+            Some(&|| true),
+        )
+        .expect_err("in-flight restyle after session delete must fail instead of resurrecting");
+        assert!(
+            srv.join().unwrap(),
+            "mock /maps server must have received request"
+        );
+        assert!(race_err.contains("GEE_ARTIFACT_NOT_FOUND"));
+        assert!(
+            !session_dir.exists(),
+            "deleted session directory must not be recreated by in-flight restyle"
+        );
+        assert!(load_session_gee_artifact(&tmp, sid_race, "art-race-1").is_err());
     }
 }

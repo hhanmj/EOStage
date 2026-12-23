@@ -2797,3 +2797,35 @@ test("P1-1/P2-2: RGB composite restyle omits paletteColors and stale restyle com
     "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-late/tiles/{z}/{x}/{y}"
   );
 });
+
+test("GeeLayerStackHud excludes change-detection before/after period layers from artifact-level restyling", async () => {
+  const ws = "agent:sess-swipe-restyle";
+  const diffRecord = {
+    artifact_id: "chg-art-1",
+    title: "NDVI 前后两期变化",
+    dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+    operation: "change_detect",
+    bbox: [117.2, 31.78, 117.34, 31.89],
+    start_date: "2024-06-01",
+    end_date: "2025-06-30",
+    tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/diff/tiles/{z}/{x}/{y}",
+    before_tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/before/tiles/{z}/{x}/{y}",
+    after_tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/after/tiles/{z}/{x}/{y}",
+    vis_min: -0.5,
+    vis_max: 0.5,
+    palette: ["#b2182b", "#f7f7f7", "#2166ac"],
+    unit: "ΔNDVI",
+    stats: {},
+    created_at: 1,
+  };
+  pushGeeArtifactToMap(diffRecord, "swipe", ws, { autoZoom: false });
+  pushGeeArtifactToMap(diffRecord, "single", ws, { autoZoom: false });
+
+  const view = render(<GeeLayerStackHud workspaceId={ws} />);
+  await settle(20);
+  // Period layers share the diff artifact ID and must not expose artifact-level restyling.
+  assert.equal(view.queryByTestId("gee-restyle-toggle-chg-art-1-before"), null);
+  assert.equal(view.queryByTestId("gee-restyle-toggle-chg-art-1-after"), null);
+  // Primary diff/composite layer retains artifact-level restyling.
+  assert.ok(view.getByTestId("gee-restyle-toggle-chg-art-1"));
+});
