@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod quota;
 pub mod raster_mosaic;
+pub mod resilience;
 pub mod script_runner;
 
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
@@ -12,8 +13,8 @@ use catalog::{
     CatalogSearchOptions, GeeDatasetProfile,
 };
 use quota::{
-    finalize_gee_tracker, flush_pending_profiles, get_gee_quota_status, invalidate_quota_cache,
-    GeeCallTracker, GeeLedgerOpKind,
+    estimate_job_eecu_seconds, finalize_gee_tracker, flush_pending_profiles, get_gee_quota_status,
+    invalidate_quota_cache, GeeCallTracker, GeeLedgerOpKind,
 };
 use raster_mosaic::{
     decode_npy_tile, plan_chunk_grid, summarize_raster_stats, write_geotiff_f32_epsg4326,
@@ -82,6 +83,10 @@ pub struct GeeArtifactRecord {
     pub stats: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_layer_record: Option<Value>,
+    #[serde(default)]
+    pub healing_log: Vec<resilience::HealingEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_eecu_seconds: Option<f64>,
     pub created_at: u64,
 }
 
@@ -3254,37 +3259,49 @@ pub(crate) fn resolve_time_series_steps(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_non_empty_collection(
+fn verify_non_empty_collection_with_healing(
     client: &reqwest::blocking::Client,
     project_id: &str,
     access_token: &str,
     asset_id: &str,
+    is_static_asset: bool,
     bbox: [f64; 4],
     start_date: Option<&str>,
     end_date: Option<&str>,
     cloud_prop: Option<&str>,
     max_cloud: Option<f64>,
     tracker: &mut GeeCallTracker,
-) -> Result<u64, String> {
-    let mut eb = ExprBuilder::new();
-    let geom = eb.rectangle(bbox);
-    let col = eb.filtered_collection(asset_id, &geom, start_date, end_date, cloud_prop, max_cloud);
-    let sz = eb.call("Collection.size", &[("collection", &col)]);
-    let val = compute_value(client, project_id, access_token, eb.build(&sz), tracker)?;
-    let count = val.as_u64().ok_or_else(|| {
-        format!("GEE_INVALID_COLLECTION_SIZE: Earth Engine 未返回有效景数 ({val})")
-    })?;
-    if count == 0 {
-        return Err(
-            "GEE_EMPTY_COLLECTION: 当前研究区与时间窗内未检索到可用影像（0 景），请放宽日期或云量阈值。"
-                .to_owned(),
-        );
+) -> Result<resilience::EmptyCollectionResolution, String> {
+    let resolution = resilience::resolve_empty_collection_with_healing(
+        asset_id,
+        is_static_asset,
+        cloud_prop.is_some(),
+        max_cloud,
+        start_date,
+        end_date,
+        |s, e, mc| {
+            let mut eb = ExprBuilder::new();
+            let geom = eb.rectangle(bbox);
+            let col = eb.filtered_collection(asset_id, &geom, s, e, cloud_prop, mc);
+            let sz = eb.call("Collection.size", &[("collection", &col)]);
+            let val = compute_value(client, project_id, access_token, eb.build(&sz), tracker)?;
+            val.as_u64().ok_or_else(|| {
+                format!("GEE_INVALID_COLLECTION_SIZE: Earth Engine 未返回有效景数 ({val})")
+            })
+        },
+    )?;
+    if !resolution.found {
+        let msg = resolution
+            .message_zh
+            .clone()
+            .unwrap_or_else(|| "当前研究区与时间窗内未检索到可用影像（0 景）。".to_owned());
+        return Err(format!("GEE_EMPTY_COLLECTION: {msg}"));
     }
-    Ok(count)
+    Ok(resolution)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_single_band_stats_and_area(
+fn compute_single_band_stats_once(
     client: &reqwest::blocking::Client,
     project_id: &str,
     access_token: &str,
@@ -3293,24 +3310,34 @@ fn compute_single_band_stats_and_area(
     band_name: &str,
     geom_node: &str,
     scale_m: f64,
-    threshold: Option<(f64, &str)>,
+    tile_scale: i64,
     tracker: &mut GeeCallTracker,
-) -> Result<Value, String> {
+) -> Result<resilience::QuadrantReduceResult, String> {
     let mut eb = eb_base.clone();
     let r_mean = eb.call("Reducer.mean", &[]);
     let r_mm = eb.call("Reducer.minMax", &[]);
+    let r_cnt = eb.call("Reducer.count", &[]);
     let shared_true = eb.constant(json!(true));
+    let r_mm_cnt = eb.call(
+        "Reducer.combine",
+        &[
+            ("reducer1", &r_mm),
+            ("reducer2", &r_cnt),
+            ("sharedInputs", &shared_true),
+        ],
+    );
     let r_comb = eb.call(
         "Reducer.combine",
         &[
             ("reducer1", &r_mean),
-            ("reducer2", &r_mm),
+            ("reducer2", &r_mm_cnt),
             ("sharedInputs", &shared_true),
         ],
     );
     let sc_node = eb.constant(json!(scale_m));
-    let best_effort = eb.constant(json!(true));
+    let best_effort = eb.constant(json!(false));
     let max_px = eb.constant(json!(50_000_000_i64));
+    let ts_node = eb.constant(json!(tile_scale));
     let stats_node = eb.call(
         "Image.reduceRegion",
         &[
@@ -3320,6 +3347,7 @@ fn compute_single_band_stats_and_area(
             ("scale", &sc_node),
             ("bestEffort", &best_effort),
             ("maxPixels", &max_px),
+            ("tileScale", &ts_node),
         ],
     );
     let raw_stats = compute_value(
@@ -3333,57 +3361,145 @@ fn compute_single_band_stats_and_area(
     let mean_key = format!("{band_name}_mean");
     let min_key = format!("{band_name}_min");
     let max_key = format!("{band_name}_max");
+    let count_key = format!("{band_name}_count");
     let mean_v = raw_stats.get(&mean_key).and_then(Value::as_f64);
     let min_v = raw_stats.get(&min_key).and_then(Value::as_f64);
     let max_v = raw_stats.get(&max_key).and_then(Value::as_f64);
+    let count_v = raw_stats
+        .get(&count_key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().map(|f| f.max(0.0).round() as u64))
+        })
+        .unwrap_or(0);
+
+    Ok(resilience::QuadrantReduceResult {
+        mean: mean_v,
+        min: min_v,
+        max: max_v,
+        count: count_v,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_single_band_stats_and_area(
+    client: &reqwest::blocking::Client,
+    project_id: &str,
+    access_token: &str,
+    eb_base: &ExprBuilder,
+    img_node: &str,
+    band_name: &str,
+    geom_node: &str,
+    bbox: [f64; 4],
+    scale_m: f64,
+    threshold: Option<(f64, &str)>,
+    tracker: &mut GeeCallTracker,
+) -> Result<(Value, Vec<resilience::HealingEvent>), String> {
+    let (merged, mut healing_log) =
+        resilience::run_reduce_with_tile_scale_and_quadtree(bbox, |sub_bbox, ts| {
+            if let Some(q_bbox) = sub_bbox {
+                let mut eb_q = eb_base.clone();
+                let sub_geom = eb_q.rectangle(q_bbox);
+                compute_single_band_stats_once(
+                    client,
+                    project_id,
+                    access_token,
+                    &eb_q,
+                    img_node,
+                    band_name,
+                    &sub_geom,
+                    scale_m,
+                    ts,
+                    tracker,
+                )
+            } else {
+                compute_single_band_stats_once(
+                    client,
+                    project_id,
+                    access_token,
+                    eb_base,
+                    img_node,
+                    band_name,
+                    geom_node,
+                    scale_m,
+                    ts,
+                    tracker,
+                )
+            }
+        })?;
 
     let mut area_km2_val: Option<f64> = None;
     if let Some((thresh, op)) = threshold {
-        let mut eb_a = eb_base.clone();
-        let th_const = eb_a.constant(json!(thresh));
-        let th_img = eb_a.call("Image.constant", &[("value", &th_const)]);
-        let cmp_fn = if op.eq_ignore_ascii_case("lt") {
-            "Image.lt"
-        } else {
-            "Image.gt"
-        };
-        let mask = eb_a.call(cmp_fn, &[("image1", img_node), ("image2", &th_img)]);
-        let px_area = eb_a.call("Image.pixelArea", &[]);
-        let masked_area = eb_a.call("Image.updateMask", &[("image", &px_area), ("mask", &mask)]);
-        let r_sum = eb_a.call("Reducer.sum", &[]);
-        let sc_a = eb_a.constant(json!(scale_m));
-        let be_a = eb_a.constant(json!(true));
-        let mp_a = eb_a.constant(json!(50_000_000_i64));
-        let sum_node = eb_a.call(
-            "Image.reduceRegion",
-            &[
-                ("image", &masked_area),
-                ("reducer", &r_sum),
-                ("geometry", geom_node),
-                ("scale", &sc_a),
-                ("bestEffort", &be_a),
-                ("maxPixels", &mp_a),
-            ],
-        );
-        let area_res = compute_value(
-            client,
-            project_id,
-            access_token,
-            eb_a.build(&sum_node),
-            tracker,
-        )?;
-        if let Some(area_m2) = area_res.get("area").and_then(Value::as_f64) {
-            area_km2_val = Some((area_m2 / 1_000_000.0 * 1000.0).round() / 1000.0);
+        let (area_res, area_log) =
+            resilience::run_reduce_with_tile_scale_and_quadtree(bbox, |sub_bbox, ts| {
+                let mut eb_a = eb_base.clone();
+                let target_geom = if let Some(q_bbox) = sub_bbox {
+                    eb_a.rectangle(q_bbox)
+                } else {
+                    geom_node.to_owned()
+                };
+                let th_const = eb_a.constant(json!(thresh));
+                let th_img = eb_a.call("Image.constant", &[("value", &th_const)]);
+                let cmp_fn = if op.eq_ignore_ascii_case("lt") {
+                    "Image.lt"
+                } else {
+                    "Image.gt"
+                };
+                let mask = eb_a.call(cmp_fn, &[("image1", img_node), ("image2", &th_img)]);
+                let px_area = eb_a.call("Image.pixelArea", &[]);
+                let masked_area =
+                    eb_a.call("Image.updateMask", &[("image", &px_area), ("mask", &mask)]);
+                let r_sum = eb_a.call("Reducer.sum", &[]);
+                let sc_a = eb_a.constant(json!(scale_m));
+                let be_a = eb_a.constant(json!(false));
+                let mp_a = eb_a.constant(json!(50_000_000_i64));
+                let ts_a = eb_a.constant(json!(ts));
+                let sum_node = eb_a.call(
+                    "Image.reduceRegion",
+                    &[
+                        ("image", &masked_area),
+                        ("reducer", &r_sum),
+                        ("geometry", &target_geom),
+                        ("scale", &sc_a),
+                        ("bestEffort", &be_a),
+                        ("maxPixels", &mp_a),
+                        ("tileScale", &ts_a),
+                    ],
+                );
+                let out = compute_value(
+                    client,
+                    project_id,
+                    access_token,
+                    eb_a.build(&sum_node),
+                    tracker,
+                )?;
+                let area_m2 = out.get("area").and_then(Value::as_f64).unwrap_or(0.0);
+                Ok(resilience::QuadrantReduceResult {
+                    mean: Some(area_m2),
+                    min: None,
+                    max: None,
+                    count: 1,
+                })
+            })?;
+        healing_log.extend(area_log);
+        // For quadtree area sum: `mean` * `count` reconstructs exact total sum across the 4 quadrants!
+        if let Some(avg_q_area) = area_res.mean {
+            let total_area_m2 = avg_q_area * (area_res.count.max(1) as f64);
+            area_km2_val = Some((total_area_m2 / 1_000_000.0 * 1000.0).round() / 1000.0);
         }
     }
 
-    Ok(json!({
-        "band": band_name,
-        "mean": mean_v.map(|v| (v * 10000.0).round() / 10000.0),
-        "min": min_v.map(|v| (v * 10000.0).round() / 10000.0),
-        "max": max_v.map(|v| (v * 10000.0).round() / 10000.0),
-        "threshold_area_km2": area_km2_val,
-    }))
+    Ok((
+        json!({
+            "band": band_name,
+            "mean": merged.mean.map(|v| (v * 10000.0).round() / 10000.0),
+            "min": merged.min.map(|v| (v * 10000.0).round() / 10000.0),
+            "max": merged.max.map(|v| (v * 10000.0).round() / 10000.0),
+            "valid_pixel_count": merged.count,
+            "threshold_area_km2": area_km2_val,
+        }),
+        healing_log,
+    ))
 }
 
 fn default_single_band_palette() -> Vec<String> {
@@ -3844,6 +3960,23 @@ pub fn plan_gee_export_preflight(_app_data_dir: &Path, params: &GeeExportPreflig
         params.index_name.as_deref(),
     );
 
+    let eecu_estimate = valid_bbox.map(|b| {
+        estimate_job_eecu_seconds(
+            _app_data_dir,
+            b,
+            eff_scale,
+            bands_est,
+            10,
+            alg_kind,
+            Some(540_000.0),
+        )
+    });
+    if let Some(ref est) = eecu_estimate {
+        if let Some(ref w) = est.warning_zh {
+            warnings.push(w.clone());
+        }
+    }
+
     json!({
         "ok": true,
         "dataset": "gee_export_preflight",
@@ -3863,6 +3996,8 @@ pub fn plan_gee_export_preflight(_app_data_dir: &Path, params: &GeeExportPreflig
         "chunks_y": chunks_y,
         "raw_total_chunks": raw_total_chunks,
         "estimated_mb": estimated_mb,
+        "estimated_eecu_seconds": eecu_estimate.as_ref().map(|e| e.estimated_eecu_seconds),
+        "eecu_estimate": eecu_estimate,
         "grid_plan": grid_plan_val,
         "missing_parameters": missing_parameters,
         "warnings": warnings,
@@ -3985,12 +4120,22 @@ pub fn execute_gee_cloud_analyze(
                 format!("{b_qa_method}+{a_qa_method}")
             };
 
+            let mut healing_log: Vec<resilience::HealingEvent> = Vec::new();
+            let mut eff_b_start = b_start.to_owned();
+            let mut eff_b_end = b_end.to_owned();
+            let mut eff_b_cloud = max_cloud;
+            let mut eff_a_start = a_start.to_owned();
+            let mut eff_a_end = a_end.to_owned();
+            let mut eff_a_cloud = max_cloud;
+            let mut scene_est = 6usize;
+
             if is_collection {
-                verify_non_empty_collection(
+                let b_res = verify_non_empty_collection_with_healing(
                     &client,
                     &project_id,
                     &access_token,
                     asset_id,
+                    is_timeless,
                     bbox,
                     Some(b_start),
                     Some(b_end),
@@ -3998,11 +4143,21 @@ pub fn execute_gee_cloud_analyze(
                     max_cloud,
                     &mut tracker,
                 )?;
-                verify_non_empty_collection(
+                healing_log.extend(b_res.healing_log);
+                if let Some(s) = b_res.effective_start_date {
+                    eff_b_start = s;
+                }
+                if let Some(e) = b_res.effective_end_date {
+                    eff_b_end = e;
+                }
+                eff_b_cloud = b_res.effective_max_cloud;
+
+                let a_res = verify_non_empty_collection_with_healing(
                     &client,
                     &project_id,
                     &access_token,
                     asset_id,
+                    is_timeless,
                     bbox,
                     Some(a_start),
                     Some(a_end),
@@ -4010,7 +4165,25 @@ pub fn execute_gee_cloud_analyze(
                     max_cloud,
                     &mut tracker,
                 )?;
+                healing_log.extend(a_res.healing_log);
+                if let Some(s) = a_res.effective_start_date {
+                    eff_a_start = s;
+                }
+                if let Some(e) = a_res.effective_end_date {
+                    eff_a_end = e;
+                }
+                eff_a_cloud = a_res.effective_max_cloud;
+                scene_est = (b_res.scene_count.saturating_add(a_res.scene_count) as usize).max(2);
             }
+            let eecu_estimate = estimate_job_eecu_seconds(
+                app_data_dir,
+                bbox,
+                scale_m,
+                spec.required_bands.len(),
+                scene_est,
+                "change_detect",
+                Some(540_000.0),
+            );
 
             let mut eb = ExprBuilder::new();
             let geom = eb.rectangle(bbox);
@@ -4019,9 +4192,9 @@ pub fn execute_gee_cloud_analyze(
                 profile.as_ref(),
                 asset_id,
                 &geom,
-                Some(b_start),
-                Some(b_end),
-                max_cloud,
+                Some(eff_b_start.as_str()),
+                Some(eff_b_end.as_str()),
+                eff_b_cloud,
                 reducer_mode,
                 &spec.required_bands,
                 b_mask_strategy,
@@ -4032,9 +4205,9 @@ pub fn execute_gee_cloud_analyze(
                 profile.as_ref(),
                 asset_id,
                 &geom,
-                Some(a_start),
-                Some(a_end),
-                max_cloud,
+                Some(eff_a_start.as_str()),
+                Some(eff_a_end.as_str()),
+                eff_a_cloud,
                 reducer_mode,
                 &spec.required_bands,
                 a_mask_strategy,
@@ -4064,7 +4237,7 @@ pub fn execute_gee_cloud_analyze(
             let thresh = params
                 .threshold
                 .map(|t| (t, params.threshold_op.as_deref().unwrap_or("gt")));
-            let stats_before = compute_single_band_stats_and_area(
+            let (stats_before, b_heal) = compute_single_band_stats_and_area(
                 &client,
                 &project_id,
                 &access_token,
@@ -4072,11 +4245,13 @@ pub fn execute_gee_cloud_analyze(
                 &chg.before_node,
                 &chg.period_band_name,
                 &geom,
+                bbox,
                 scale_m,
                 None,
                 &mut tracker,
             )?;
-            let stats_after = compute_single_band_stats_and_area(
+            healing_log.extend(b_heal);
+            let (stats_after, a_heal) = compute_single_band_stats_and_area(
                 &client,
                 &project_id,
                 &access_token,
@@ -4084,11 +4259,13 @@ pub fn execute_gee_cloud_analyze(
                 &chg.after_node,
                 &chg.period_band_name,
                 &geom,
+                bbox,
                 scale_m,
                 None,
                 &mut tracker,
             )?;
-            let stats_diff = compute_single_band_stats_and_area(
+            healing_log.extend(a_heal);
+            let (stats_diff, d_heal) = compute_single_band_stats_and_area(
                 &client,
                 &project_id,
                 &access_token,
@@ -4096,10 +4273,12 @@ pub fn execute_gee_cloud_analyze(
                 &chg.diff_node,
                 &chg.diff_band_name,
                 &geom,
+                bbox,
                 scale_m,
                 thresh.or(Some(chg.default_threshold)),
                 &mut tracker,
             )?;
+            healing_log.extend(d_heal);
 
             let expr_before = eb.clone().build(&clipped_before);
             let expr_after = eb.clone().build(&clipped_after);
@@ -4237,6 +4416,8 @@ pub fn execute_gee_cloud_analyze(
                     unit: unit_str.clone(),
                     stats: combined_stats.clone(),
                     data_layer_record: Some(data_layer_record.clone()),
+                    healing_log: healing_log.clone(),
+                    estimated_eecu_seconds: Some(eecu_estimate.estimated_eecu_seconds),
                     created_at: now_epoch_secs(),
                 },
             );
@@ -4252,6 +4433,9 @@ pub fn execute_gee_cloud_analyze(
                 "bbox": bbox,
                 "scale_m": scale_m,
                 "qa_mask_method": qa_mask_method,
+                "healing_log": healing_log,
+                "estimated_eecu_seconds": eecu_estimate.estimated_eecu_seconds,
+                "eecu_estimate": eecu_estimate,
                 "unit": unit_str,
                 "stats": combined_stats,
                 "preview_data_url": diff_png,
@@ -4298,6 +4482,16 @@ pub fn execute_gee_cloud_analyze(
 
             let mut points = Vec::with_capacity(steps);
             let mut ts_qa_methods: Vec<&'static str> = Vec::new();
+            let mut ts_healing_log: Vec<resilience::HealingEvent> = Vec::new();
+            let ts_eecu_estimate = estimate_job_eecu_seconds(
+                app_data_dir,
+                bbox,
+                scale_m.max(30.0),
+                spec.required_bands.len(),
+                steps.saturating_mul(3),
+                "time_series",
+                Some(540_000.0),
+            );
             for i in 0..steps {
                 let ws = s_dt + chrono::Duration::days((i as i64) * stride_days);
                 let we = if i + 1 == steps {
@@ -4366,7 +4560,7 @@ pub fn execute_gee_cloud_analyze(
                     eb.composite_and_select_bands(&masked_col, reducer_mode, &spec.required_bands)
                 };
                 let idx_node = build_index_node(&mut eb, asset_id, &comp, &spec);
-                let st = compute_single_band_stats_and_area(
+                let (st, step_heal) = compute_single_band_stats_and_area(
                     &client,
                     &project_id,
                     &access_token,
@@ -4374,10 +4568,12 @@ pub fn execute_gee_cloud_analyze(
                     &idx_node,
                     &spec.index_name,
                     &geom,
+                    bbox,
                     scale_m.max(30.0),
                     None,
                     &mut tracker,
                 )?;
+                ts_healing_log.extend(step_heal);
                 points.push(json!({
                     "window_start": ws_s,
                     "window_end": we_s,
@@ -4444,6 +4640,8 @@ pub fn execute_gee_cloud_analyze(
                     unit: spec.unit.clone(),
                     stats: ts_stats.clone(),
                     data_layer_record: Some(data_layer_record.clone()),
+                    healing_log: ts_healing_log.clone(),
+                    estimated_eecu_seconds: Some(ts_eecu_estimate.estimated_eecu_seconds),
                     created_at: now_epoch_secs(),
                 },
             );
@@ -4461,6 +4659,9 @@ pub fn execute_gee_cloud_analyze(
                 "end_date": e_raw,
                 "step_count": steps,
                 "qa_mask_method": qa_mask_method,
+                "healing_log": ts_healing_log,
+                "estimated_eecu_seconds": ts_eecu_estimate.estimated_eecu_seconds,
+                "eecu_estimate": ts_eecu_estimate,
                 "stats": ts_stats,
                 "series": points,
                 "data_layer_record": data_layer_record,
@@ -4479,12 +4680,18 @@ pub fn execute_gee_cloud_analyze(
         let eff_cloud = if is_timeless { None } else { max_cloud };
         let (mask_strategy, qa_mask_method) =
             resolve_cloud_mask_strategy(asset_id, params.cloud_mask_mode.as_deref(), eff_start)?;
+        let mut healing_log: Vec<resilience::HealingEvent> = Vec::new();
+        let mut eff_start_owned = eff_start.map(str::to_owned);
+        let mut eff_end_owned = eff_end.map(str::to_owned);
+        let mut eff_cloud_adj = eff_cloud;
+        let mut scene_est = 6usize;
         if is_collection {
-            verify_non_empty_collection(
+            let res = verify_non_empty_collection_with_healing(
                 &client,
                 &project_id,
                 &access_token,
                 asset_id,
+                is_timeless,
                 bbox,
                 eff_start,
                 eff_end,
@@ -4492,7 +4699,28 @@ pub fn execute_gee_cloud_analyze(
                 eff_cloud,
                 &mut tracker,
             )?;
+            healing_log.extend(res.healing_log);
+            if res.effective_start_date.is_some() {
+                eff_start_owned = res.effective_start_date;
+            }
+            if res.effective_end_date.is_some() {
+                eff_end_owned = res.effective_end_date;
+            }
+            eff_cloud_adj = res.effective_max_cloud;
+            scene_est = (res.scene_count as usize).max(1);
         }
+        let eff_start = eff_start_owned.as_deref();
+        let eff_end = eff_end_owned.as_deref();
+        let eff_cloud = eff_cloud_adj;
+        let eecu_estimate = estimate_job_eecu_seconds(
+            app_data_dir,
+            bbox,
+            scale_m,
+            params.bands.as_ref().map(Vec::len).unwrap_or(2),
+            scene_est,
+            &op,
+            Some(540_000.0),
+        );
         let mut eb = ExprBuilder::new();
         let geom = eb.rectangle(bbox);
 
@@ -4606,7 +4834,7 @@ pub fn execute_gee_cloud_analyze(
             let thresh = params
                 .threshold
                 .map(|t| (t, params.threshold_op.as_deref().unwrap_or("gt")));
-            compute_single_band_stats_and_area(
+            let (s_val, s_heal) = compute_single_band_stats_and_area(
                 &client,
                 &project_id,
                 &access_token,
@@ -4614,10 +4842,13 @@ pub fn execute_gee_cloud_analyze(
                 &single,
                 sb,
                 &geom,
+                bbox,
                 scale_m,
                 thresh,
                 &mut tracker,
-            )?
+            )?;
+            healing_log.extend(s_heal);
+            s_val
         } else {
             json!({})
         };
@@ -4707,6 +4938,8 @@ pub fn execute_gee_cloud_analyze(
                 unit: unit.clone(),
                 stats: stats.clone(),
                 data_layer_record: Some(data_layer_record.clone()),
+                healing_log: healing_log.clone(),
+                estimated_eecu_seconds: Some(eecu_estimate.estimated_eecu_seconds),
                 created_at: now_epoch_secs(),
             },
         );
@@ -4719,10 +4952,13 @@ pub fn execute_gee_cloud_analyze(
             "title": label_title,
             "asset_id": asset_id,
             "bbox": bbox,
-            "start_date": start_d,
-            "end_date": end_d,
+            "start_date": eff_start.unwrap_or(start_d),
+            "end_date": eff_end.unwrap_or(end_d),
             "scale_m": scale_m,
             "qa_mask_method": qa_mask_method,
+            "healing_log": healing_log,
+            "estimated_eecu_seconds": eecu_estimate.estimated_eecu_seconds,
+            "eecu_estimate": eecu_estimate,
             "stats": stats,
             "preview_data_url": preview_png,
             "tile_url_template": tile_url,
@@ -5166,6 +5402,8 @@ pub fn execute_gee_chunked_download(
                 unit: index_opt.unwrap_or("Float32").to_owned(),
                 stats: stats_json.clone(),
                 data_layer_record: Some(data_layer_record.clone()),
+                healing_log: Vec::new(),
+                estimated_eecu_seconds: None,
                 created_at: now_epoch_secs(),
             },
         );
@@ -5271,15 +5509,32 @@ fn fetch_and_stitch_gee_chunks(
     let decoded_tiles: Mutex<Vec<Option<DecodedNpyTile>>> =
         Mutex::new((0..jobs.len()).map(|_| None).collect());
     let shared_tracker = Mutex::new(tracker);
+    let throttle_state = Mutex::new(resilience::AdaptiveThrottleState::new(
+        worker_count,
+        resilience::MAX_429_RETRIES,
+    ));
+    let active_workers = AtomicUsize::new(0);
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| {
                 while !abort.load(Ordering::Acquire) {
+                    // Honor adaptive concurrency drop when any worker encountered HTTP 429.
+                    let allowed_cap = throttle_state
+                        .lock()
+                        .map(|s| s.current_concurrency)
+                        .unwrap_or(worker_count);
+                    if active_workers.load(Ordering::Acquire) >= allowed_cap
+                        && allowed_cap < worker_count
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some(&job) = jobs.get(idx) else {
                         break;
                     };
+                    active_workers.fetch_add(1, Ordering::AcqRel);
                     let req_body = json!({
                         "expression": expr,
                         "fileFormat": "NPY",
@@ -5296,18 +5551,51 @@ fn fetch_and_stitch_gee_chunks(
                             "crsCode": "EPSG:4326",
                         }
                     });
-                    let mut local_tracker = GeeCallTracker::new();
-                    let bytes_res = gee_post_bytes(
-                        client,
-                        project_id,
-                        access_token,
-                        compute_url,
-                        &req_body,
-                        &mut local_tracker,
-                    );
-                    if let Ok(mut guard) = shared_tracker.lock() {
-                        guard.merge_from(local_tracker);
-                    }
+                    let mut attempt = 0u32;
+                    let mut last_429_err: Option<String> = None;
+                    let bytes_res = loop {
+                        let mut local_tracker = GeeCallTracker::new();
+                        let res = gee_post_bytes(
+                            client,
+                            project_id,
+                            access_token,
+                            compute_url,
+                            &req_body,
+                            &mut local_tracker,
+                        );
+                        if let Ok(mut guard) = shared_tracker.lock() {
+                            guard.merge_from(local_tracker);
+                        }
+                        match res {
+                            Ok(b) => break Ok(b),
+                            Err(err)
+                                if resilience::classify_gee_error(&err)
+                                    == resilience::GeeErrorClass::RateLimited429 =>
+                            {
+                                let next_wait = throttle_state
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut s| s.on_rate_limit(attempt, idx as u64));
+                                last_429_err = Some(err.clone());
+                                if let Some((delay_ms, _ev)) = next_wait {
+                                    attempt += 1;
+                                    std::thread::sleep(Duration::from_millis(delay_ms));
+                                    if abort.load(Ordering::Acquire) {
+                                        break Err(err);
+                                    }
+                                    continue;
+                                }
+                                break Err(err);
+                            }
+                            Err(err) => {
+                                if let Some(prev_429) = last_429_err.take() {
+                                    break Err(prev_429);
+                                }
+                                break Err(err);
+                            }
+                        }
+                    };
+                    active_workers.fetch_sub(1, Ordering::AcqRel);
                     let bytes = match bytes_res {
                         Ok(b) => b,
                         Err(err) => {
@@ -5767,6 +6055,9 @@ pub fn dispatch_gee_geodata_query_scoped(
                             unit: "".to_owned(),
                             stats: out["result"].clone(),
                             data_layer_record: None,
+                            healing_log: serde_json::from_value(out["healing_log"].clone())
+                                .unwrap_or_default(),
+                            estimated_eecu_seconds: None,
                             created_at: now_epoch_secs(),
                         },
                     );
@@ -7129,6 +7420,8 @@ mod tests {
         let loaded_legacy = load_gee_artifact(&tmp, "gee-art-legacy001")
             .expect("legacy artifact without data_layer_record must deserialize");
         assert!(loaded_legacy.data_layer_record.is_none());
+        assert!(loaded_legacy.healing_log.is_empty());
+        assert!(loaded_legacy.estimated_eecu_seconds.is_none());
 
         // 7. Sanitization blocks gs://, cookie, docs, query strings & passes safe_value
         let dirty = json!({
@@ -7213,6 +7506,8 @@ mod tests {
             unit: "NDVI".to_owned(),
             stats: json!({"mean": 0.42}),
             data_layer_record: None,
+            healing_log: Vec::new(),
+            estimated_eecu_seconds: None,
             created_at: 1_750_000_000,
         }
     }
@@ -8301,5 +8596,90 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    #[test]
+    #[ignore = "requires EOSTAGE_GEE_LIVE_APP_DATA_DIR"]
+    fn live_p2_s2_empty_collection_self_healing() {
+        let raw_vault_dir = std::env::var("EOSTAGE_GEE_LIVE_APP_DATA_DIR")
+            .expect("EOSTAGE_GEE_LIVE_APP_DATA_DIR must be set");
+        let src_app_dir = PathBuf::from(raw_vault_dir.trim());
+        let src_vault = src_app_dir.join("credentials-vault.v1.json");
+        assert!(src_vault.is_file(), "credentials-vault.v1.json not found");
+
+        let tmp_out = std::env::temp_dir().join(format!(
+            "eostage-gee-p2s2-live-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_out);
+        fs::create_dir_all(&tmp_out).unwrap();
+        let _cleanup_guard = TempDirGuard(tmp_out.clone());
+
+        let decrypted_vault = insar_download::read_local_vault_map_readonly(&src_vault)
+            .expect("read source vault")
+            .expect("source vault non-empty");
+        let dst_vault = tmp_out.join("credentials-vault.v1.json");
+        let serialized_vault = serde_json::to_vec_pretty(&decrypted_vault).unwrap();
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&dst_vault)
+                .unwrap();
+            file.write_all(&serialized_vault).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&dst_vault, &serialized_vault).unwrap();
+        }
+        let src_meta = src_app_dir.join("gee_credentials.json");
+        if src_meta.is_file() {
+            let _ = fs::copy(&src_meta, tmp_out.join("gee_credentials.json"));
+        }
+
+        // Intentionally narrow 3-day window with <5% cloud over Hangzhou during rainy season (June 2024)
+        let hangzhou_bbox = [120.10, 30.20, 120.22, 30.30];
+        let t0 = std::time::Instant::now();
+        let res = execute_gee_cloud_analyze(
+            &tmp_out,
+            &GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hangzhou_bbox),
+                start_date: Some("2024-06-20".into()),
+                end_date: Some("2024-06-23".into()),
+                max_cloud: Some(5.0),
+                scale_m: Some(60.0),
+                cloud_mask_mode: Some("auto".into()),
+                ..Default::default()
+            },
+        )
+        .expect("narrow cloudy S2 window should self-heal cleanly");
+        let elapsed_ms = t0.elapsed().as_millis();
+        let healing_log = res["healing_log"].as_array().expect("healing_log array");
+        println!(
+            "[PASS] live_p2_s2_empty_collection_self_healing ({elapsed_ms} ms) qa={} eecu_est={} stats={} healing_log={}",
+            res["qa_mask_method"],
+            res["estimated_eecu_seconds"],
+            res["stats"],
+            serde_json::to_string(healing_log).unwrap_or_default()
+        );
+        assert!(
+            !healing_log.is_empty(),
+            "expected non-empty healing_log on narrow 3-day <5% cloud window"
+        );
+        assert!(res["estimated_eecu_seconds"]
+            .as_f64()
+            .is_some_and(|v| v > 0.0));
+        assert!(res["stats"]["mean"].as_f64().is_some_and(f64::is_finite));
+        insar_agent::run::safe_value(&sanitize_for_agent_trace(&res))
+            .expect("self-healed live response must pass safe_value");
     }
 }

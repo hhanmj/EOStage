@@ -1047,6 +1047,37 @@ pub fn ensure_gee_python_env(
     Ok(py)
 }
 
+/// Executes an already-validated canonical script with at most 1 silent retry strictly limited
+/// to whitelisted computational parameters (`tileScale`), re-verified through the static safety gate.
+fn execute_script_with_single_whitelist_retry<F>(
+    app_data_dir: &Path,
+    canonical_script: &str,
+    mut run_once: F,
+) -> Result<(Value, Vec<super::resilience::HealingEvent>), String>
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    match run_once(canonical_script) {
+        Ok(res) => Ok((res, Vec::new())),
+        Err(first_err) => {
+            let Some((patched_script, ev)) =
+                super::resilience::build_whitelisted_script_retry(canonical_script, &first_err)
+            else {
+                return Err(first_err);
+            };
+            // Always re-verify the patched script through the full static safety gate before retry.
+            let recheck = validate_gee_python_script_static(app_data_dir, &patched_script);
+            if recheck.blocked {
+                return Err(first_err);
+            }
+            match run_once(&patched_script) {
+                Ok(res) => Ok((res, vec![ev])),
+                Err(retry_err) => Err(format!("{retry_err} (after 1 whitelisted retry)")),
+            }
+        }
+    }
+}
+
 /// Execute an approved GEE Python script in an isolated subprocess with `env_clear()`,
 /// passing ONLY the short-lived OAuth2 access token (never the RSA private key).
 pub fn execute_approved_gee_script(
@@ -1078,8 +1109,44 @@ pub fn execute_approved_gee_script(
     // 2. Ensure venv is bootstrapped
     let py = ensure_gee_python_env(app_data_dir, proxy_url)?;
 
-    // 3. Prepare isolated working directory
-    let run_nonce = format!("run-{}-{}", now_epoch_secs(), &sha256_hex(approval_id)[..8]);
+    // 3. Execute with at most 1 whitelisted computational retry (`tileScale`), recording healing_log[]
+    let (mut out, healing_log) =
+        execute_script_with_single_whitelist_retry(app_data_dir, &canonical_script, |src| {
+            run_approved_gee_script_once(
+                app_data_dir,
+                approval_id,
+                src,
+                project_id,
+                access_token,
+                aoi_bbox,
+                proxy_url,
+                &py,
+                &report,
+            )
+        })?;
+    out["healing_log"] = serde_json::to_value(&healing_log).unwrap_or_else(|_| json!([]));
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_approved_gee_script_once(
+    app_data_dir: &Path,
+    approval_id: &str,
+    canonical_script: &str,
+    project_id: &str,
+    access_token: &str,
+    aoi_bbox: [f64; 4],
+    proxy_url: Option<&str>,
+    py: &Path,
+    report: &ScriptInspectionReport,
+) -> Result<Value, String> {
+    // Prepare isolated working directory
+    let attempt_seq = APPROVAL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let run_nonce = format!(
+        "run-{}-{}-{attempt_seq}",
+        now_epoch_secs(),
+        &sha256_hex(approval_id)[..8]
+    );
     let work_dir = app_data_dir.join("gee_script_runs").join(&run_nonce);
     fs::create_dir_all(&work_dir).map_err(|e| format!("GEE_SCRIPT_WORKDIR_FAILED: {e}"))?;
 
@@ -1184,7 +1251,7 @@ if __name__ == "__main__":
         .map_err(|e| format!("GEE_WRITE_RUNNER_FAILED: {e}"))?;
 
     // 4. Spawn isolated child process with env_clear()
-    let mut cmd = Command::new(&py);
+    let mut cmd = Command::new(py);
     insar_gis::apply_no_window(&mut cmd);
     cmd.env_clear();
     cmd.current_dir(&work_dir);
@@ -1584,6 +1651,54 @@ Export.image.toDrive(image=avg_cls, description='out')
         let report_json = serde_json::to_value(&rep).unwrap();
         insar_agent::run::safe_value(&report_json)
             .expect("ScriptInspectionReport with findings must pass safe_value");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unit_script_single_whitelist_retry_cap_and_static_recheck() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-gee-script-retry-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+
+        let base_script = "res = img.reduceRegion(reducer=ee.Reducer.mean(), geometry=AOI, scale=10, tileScale=2)\nRESULT = res.getInfo()";
+
+        // 1. Memory error retries ONCE with tileScale=4 and records healing_log
+        let mut attempts = Vec::new();
+        let (ok_val, log) = execute_script_with_single_whitelist_retry(&tmp, base_script, |src| {
+            attempts.push(src.to_owned());
+            if attempts.len() == 1 {
+                Err("GEE_SCRIPT_RUNTIME_ERROR: User memory limit exceeded".into())
+            } else {
+                Ok(json!({"ok": true}))
+            }
+        })
+        .expect("single whitelisted retry should succeed");
+        assert_eq!(ok_val["ok"], true);
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[1].contains("tileScale=4"));
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].action, "script_whitelist_retry");
+
+        // 2. Persistent memory error caps strictly at 2 total executions (1 retry)
+        let mut total_calls = 0usize;
+        let cap_err = execute_script_with_single_whitelist_retry(&tmp, base_script, |_src| {
+            total_calls += 1;
+            Err("GEE_SCRIPT_RUNTIME_ERROR: User memory limit exceeded".into())
+        })
+        .expect_err("must stop after 1 whitelisted retry");
+        assert_eq!(total_calls, 2);
+        assert!(cap_err.contains("after 1 whitelisted retry"), "{cap_err}");
+
+        // 3. Non-retryable error performs ZERO retries
+        let mut nr_calls = 0usize;
+        let nr_err = execute_script_with_single_whitelist_retry(&tmp, base_script, |_src| {
+            nr_calls += 1;
+            Err("GEE_SCRIPT_RUNTIME_ERROR: HTTP 403 Permission denied".into())
+        })
+        .expect_err("403 must not retry");
+        assert_eq!(nr_calls, 1);
+        assert!(nr_err.contains("403"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
