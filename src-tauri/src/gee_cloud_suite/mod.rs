@@ -1039,21 +1039,24 @@ impl ExprBuilder {
                 let cs_col = self.call("ImageCollection.load", &[("id", &cs_id)]);
                 let linked_bands = self.constant(json!(["cs_cdf"]));
                 let match_prop = self.constant(json!("system:index"));
-                let linked = self.call(
-                    "ImageCollection.linkCollection",
-                    &[
-                        ("collection", col_node),
-                        ("imageCollection", &cs_col),
-                        ("linkedBands", &linked_bands),
-                        ("matchPropertyName", &match_prop),
-                    ],
-                );
-                self.map_collection(&linked, |eb, img| {
-                    let cs_band = eb.select_single_band(img, "cs_cdf");
+                self.map_collection(col_node, |eb, img| {
+                    let linked_img = eb.call(
+                        "Image.linkCollection",
+                        &[
+                            ("input", img),
+                            ("imageCollection", &cs_col),
+                            ("linkedBands", &linked_bands),
+                            ("matchPropertyName", &match_prop),
+                        ],
+                    );
+                    let cs_band = eb.select_single_band(&linked_img, "cs_cdf");
                     let thr_v = eb.constant(json!(CLOUD_SCORE_PLUS_MIN_CDF));
                     let thr_img = eb.call("Image.constant", &[("value", &thr_v)]);
                     let mask = eb.call("Image.gte", &[("image1", &cs_band), ("image2", &thr_img)]);
-                    eb.call("Image.updateMask", &[("image", img), ("mask", &mask)])
+                    eb.call(
+                        "Image.updateMask",
+                        &[("image", &linked_img), ("mask", &mask)],
+                    )
                 })
             }
             CloudMaskStrategy::S2Scl => self.map_collection(col_node, |eb, img| {
@@ -7409,10 +7412,27 @@ mod tests {
         );
         let dag = eb.build(&comp);
         let dag_str = dag.to_string();
-        assert!(dag_str.contains("ImageCollection.linkCollection"));
+        assert!(dag_str.contains("Image.linkCollection"));
         assert!(dag_str.contains("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED"));
         assert!(dag_str.contains("cs_cdf"));
         assert!(has_constant_f64(&dag, 0.60));
+        assert_eq!(find_fn_nodes(&dag, "Image.linkCollection").len(), 1);
+        let link_node = find_fn_nodes(&dag, "Image.linkCollection")[0];
+        let link_args = link_node["functionInvocationValue"]["arguments"]
+            .as_object()
+            .expect("Image.linkCollection arguments");
+        for req_arg in [
+            "input",
+            "imageCollection",
+            "linkedBands",
+            "matchPropertyName",
+        ] {
+            assert!(
+                link_args.contains_key(req_arg),
+                "Image.linkCollection missing verified REST v1 arg {req_arg}"
+            );
+        }
+        assert!(!link_args.contains_key("image"));
         assert_eq!(find_fn_nodes(&dag, "Collection.map").len(), 1);
         assert_eq!(find_fn_nodes(&dag, "Image.gte").len(), 1);
         assert_eq!(find_fn_nodes(&dag, "Image.updateMask").len(), 1);
@@ -7484,7 +7504,7 @@ mod tests {
             false,
         );
         let dag_none = eb_none.build(&comp_none);
-        assert!(find_fn_nodes(&dag_none, "ImageCollection.linkCollection").is_empty());
+        assert!(find_fn_nodes(&dag_none, "Image.linkCollection").is_empty());
         assert!(find_fn_nodes(&dag_none, "Collection.map").is_empty());
         assert!(find_fn_nodes(&dag_none, "Image.updateMask").is_empty());
 
@@ -7878,6 +7898,408 @@ mod tests {
                 .unwrap()
                 .index_name,
             "SAR_DIFF"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires EOSTAGE_GEE_LIVE_APP_DATA_DIR"]
+    fn live_p2_s1_verify_all_six_pipelines() {
+        let raw_vault_dir = std::env::var("EOSTAGE_GEE_LIVE_APP_DATA_DIR")
+            .expect("EOSTAGE_GEE_LIVE_APP_DATA_DIR must be set");
+        let src_app_dir = PathBuf::from(raw_vault_dir.trim());
+        let src_vault = src_app_dir.join("credentials-vault.v1.json");
+        assert!(src_vault.is_file(), "credentials-vault.v1.json not found");
+
+        let tmp_out = std::env::temp_dir().join(format!(
+            "eostage-gee-p2s1-live-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_out);
+        fs::create_dir_all(&tmp_out).unwrap();
+        let _cleanup_guard = TempDirGuard(tmp_out.clone());
+
+        let decrypted_vault = insar_download::read_local_vault_map_readonly(&src_vault)
+            .expect("read source vault")
+            .expect("source vault non-empty");
+        let dst_vault = tmp_out.join("credentials-vault.v1.json");
+        let serialized_vault = serde_json::to_vec_pretty(&decrypted_vault).unwrap();
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&dst_vault)
+                .unwrap();
+            file.write_all(&serialized_vault).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&dst_vault, &serialized_vault).unwrap();
+        }
+        let src_meta = src_app_dir.join("gee_credentials.json");
+        if src_meta.is_file() {
+            let _ = fs::copy(&src_meta, tmp_out.join("gee_credentials.json"));
+        }
+
+        let mat = load_saved_gee_credentials(&tmp_out)
+            .expect("parse live GEE credentials")
+            .expect("live GEE credentials present");
+        assert!(!mat.project_id.trim().is_empty());
+
+        let hefei_bbox = [117.26, 31.81, 117.31, 31.85];
+        let beijing_bbox = [116.32, 39.88, 116.46, 39.98];
+        let park_fire_bbox = [-121.82, 39.88, -121.70, 39.98];
+        let poyang_bbox = [116.05, 29.00, 116.20, 29.15];
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut run_case =
+            |label: &str,
+             params: GeeCloudAnalyzeParams,
+             check_fn: &dyn Fn(&Value) -> Result<(), String>| {
+                let t0 = std::time::Instant::now();
+                match execute_gee_cloud_analyze(&tmp_out, &params) {
+                    Ok(res) => {
+                        let ms = t0.elapsed().as_millis();
+                        let qa = res["qa_mask_method"].as_str().unwrap_or("<missing>");
+                        let has_tile = res["tile_url_template"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("/tiles/{z}/{x}/{y}"));
+                        let stats_view = if res["operation"] == "change_detect" {
+                            json!({
+                                "before": res["stats"]["before"],
+                                "after": res["stats"]["after"],
+                                "diff": res["stats"]["diff"],
+                            })
+                        } else {
+                            res["stats"].clone()
+                        };
+                        let safe_res = sanitize_for_agent_trace(&res);
+                        if let Err(e) = insar_agent::run::safe_value(&safe_res) {
+                            failures.push(format!("{label}: safe_value failed: {e}"));
+                            println!("[FAIL] {label} ({ms} ms) qa={qa} safe_value={e}");
+                            return;
+                        }
+                        match check_fn(&res) {
+                            Ok(()) => {
+                                println!(
+                                "[PASS] {label} ({ms} ms) qa={qa} tile={has_tile} stats={stats_view}"
+                            );
+                            }
+                            Err(e) => {
+                                failures.push(format!("{label}: check failed: {e}"));
+                                println!(
+                                "[FAIL] {label} ({ms} ms) qa={qa} tile={has_tile} err={e} stats={stats_view}"
+                            );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let ms = t0.elapsed().as_millis();
+                        failures.push(format!("{label}: {err}"));
+                        println!("[FAIL] {label} ({ms} ms) err={err}");
+                    }
+                }
+            };
+
+        // 1a. S2 Cloud Score+ (auto on 2024) + NDVI
+        run_case(
+            "1a_s2_cs_plus_ndvi",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hefei_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                max_cloud: Some(50.0),
+                scale_m: Some(30.0),
+                cloud_mask_mode: Some("cs_plus".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-1.0..=1.0).contains(&m) {
+                    return Err(format!("invalid NDVI mean {m}"));
+                }
+                if r["qa_mask_method"] != "cs_plus_cdf>=0.60" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                if r["tile_url_template"].as_str().is_none() {
+                    return Err("missing tile_url_template".into());
+                }
+                Ok(())
+            },
+        );
+
+        // 1b. S2 auto (2024 -> CS+) + FVC (clamp)
+        run_case(
+            "1b_s2_auto_cs_plus_fvc",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("FVC".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hefei_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                max_cloud: Some(50.0),
+                scale_m: Some(30.0),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                let mn = r["stats"]["min"].as_f64().ok_or("missing min")?;
+                let mx = r["stats"]["max"].as_f64().ok_or("missing max")?;
+                if !m.is_finite() || !(0.0..=1.0).contains(&m) || mn < -1e-6 || mx > 1.0 + 1e-6 {
+                    return Err(format!("FVC out of [0,1]: mean={m} min={mn} max={mx}"));
+                }
+                if r["qa_mask_method"] != "cs_plus_cdf>=0.60" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                Ok(())
+            },
+        );
+
+        // 2a. S2 explicit SCL (2024)
+        run_case(
+            "2a_s2_explicit_scl_ndvi",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hefei_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                max_cloud: Some(50.0),
+                scale_m: Some(30.0),
+                cloud_mask_mode: Some("scl".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-1.0..=1.0).contains(&m) {
+                    return Err(format!("invalid NDVI mean {m}"));
+                }
+                if r["qa_mask_method"] != "s2_scl" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                Ok(())
+            },
+        );
+
+        // 2b. S2 auto pre-2018 -> SCL fallback
+        run_case(
+            "2b_s2_auto_pre2018_scl_fallback",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(beijing_bbox),
+                start_date: Some("2017-07-01".into()),
+                end_date: Some("2017-09-01".into()),
+                max_cloud: Some(60.0),
+                scale_m: Some(60.0),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-1.0..=1.0).contains(&m) {
+                    return Err(format!("invalid NDVI mean {m}"));
+                }
+                if r["qa_mask_method"] != "s2_scl" {
+                    return Err(format!(
+                        "expected s2_scl fallback, got {}",
+                        r["qa_mask_method"]
+                    ));
+                }
+                Ok(())
+            },
+        );
+
+        // 3. Landsat 8 C2 L2 QA_PIXEL + LST_C
+        run_case(
+            "3_landsat8_qa_pixel_lst_c",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("LANDSAT/LC08/C02/T1_L2".into()),
+                operation: Some("index".into()),
+                index_name: Some("LST_C".into()),
+                reducer: Some("median".into()),
+                bbox: Some(beijing_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-31".into()),
+                max_cloud: Some(50.0),
+                scale_m: Some(60.0),
+                cloud_mask_mode: Some("qa_pixel".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-20.0..=65.0).contains(&m) {
+                    return Err(format!("unrealistic LST_C mean {m} C"));
+                }
+                if r["qa_mask_method"] != "landsat_qa_pixel" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                Ok(())
+            },
+        );
+
+        // 4a. Burn severity dNBR (California Park Fire, July 2024)
+        run_case(
+            "4a_s2_dnbr_park_fire",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("change_detect".into()),
+                index_name: Some("dNBR".into()),
+                reducer: Some("median".into()),
+                bbox: Some(park_fire_bbox),
+                before_start_date: Some("2024-06-15".into()),
+                before_end_date: Some("2024-07-15".into()),
+                after_start_date: Some("2024-08-15".into()),
+                after_end_date: Some("2024-09-15".into()),
+                max_cloud: Some(30.0),
+                scale_m: Some(60.0),
+                cloud_mask_mode: Some("cs_plus".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["diff"]["mean"]
+                    .as_f64()
+                    .ok_or("missing diff mean")?;
+                if !m.is_finite() || !(-2.0..=2.0).contains(&m) {
+                    return Err(format!("invalid dNBR mean {m}"));
+                }
+                if r["qa_mask_method"] != "cs_plus_cdf>=0.60" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                Ok(())
+            },
+        );
+
+        // 4b. Burn severity RdNBR (California Park Fire, July 2024)
+        run_case(
+            "4b_s2_rdnbr_park_fire",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("change_detect".into()),
+                index_name: Some("RdNBR".into()),
+                reducer: Some("median".into()),
+                bbox: Some(park_fire_bbox),
+                before_start_date: Some("2024-06-15".into()),
+                before_end_date: Some("2024-07-15".into()),
+                after_start_date: Some("2024-08-15".into()),
+                after_end_date: Some("2024-09-15".into()),
+                max_cloud: Some(30.0),
+                scale_m: Some(60.0),
+                cloud_mask_mode: Some("cs_plus".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["diff"]["mean"]
+                    .as_f64()
+                    .ok_or("missing diff mean")?;
+                if !m.is_finite() {
+                    return Err(format!("invalid RdNBR mean {m}"));
+                }
+                Ok(())
+            },
+        );
+
+        // 5. Sentinel-1 GRD linear-power + S1_FLOOD (Poyang Lake)
+        run_case(
+            "5_s1_linear_power_flood",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S1_GRD".into()),
+                operation: Some("change_detect".into()),
+                index_name: Some("S1_FLOOD".into()),
+                reducer: Some("median".into()),
+                bbox: Some(poyang_bbox),
+                before_start_date: Some("2024-05-01".into()),
+                before_end_date: Some("2024-06-01".into()),
+                after_start_date: Some("2024-07-01".into()),
+                after_end_date: Some("2024-08-01".into()),
+                scale_m: Some(60.0),
+                sar_linear_power: Some(true),
+                ..Default::default()
+            },
+            &|r| {
+                let pre_m = r["stats"]["before"]["mean"]
+                    .as_f64()
+                    .ok_or("missing pre VV mean")?;
+                let diff_m = r["stats"]["diff"]["mean"]
+                    .as_f64()
+                    .ok_or("missing S1_FLOOD mean")?;
+                if !pre_m.is_finite() || !(-40.0..=10.0).contains(&pre_m) {
+                    return Err(format!("unrealistic S1 VV dB mean {pre_m}"));
+                }
+                if !diff_m.is_finite() || !(-30.0..=30.0).contains(&diff_m) {
+                    return Err(format!("unrealistic S1_FLOOD dB diff {diff_m}"));
+                }
+                if r["sar_linear_power"] != true {
+                    return Err("expected sar_linear_power=true".into());
+                }
+                Ok(())
+            },
+        );
+
+        // 6. MODIS MOD11A1 LST_C
+        run_case(
+            "6_modis_mod11a1_lst_c",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("MODIS/061/MOD11A1".into()),
+                operation: Some("index".into()),
+                index_name: Some("LST_C".into()),
+                reducer: Some("median".into()),
+                bbox: Some(beijing_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                scale_m: Some(1000.0),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-20.0..=65.0).contains(&m) {
+                    return Err(format!("unrealistic MODIS LST_C mean {m} C"));
+                }
+                Ok(())
+            },
+        );
+
+        // 6b. MODIS MYD11A1 LST_C
+        run_case(
+            "6b_modis_myd11a1_lst_c",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("MODIS/061/MYD11A1".into()),
+                operation: Some("index".into()),
+                index_name: Some("LST_C".into()),
+                reducer: Some("median".into()),
+                bbox: Some(beijing_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                scale_m: Some(1000.0),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-20.0..=65.0).contains(&m) {
+                    return Err(format!("unrealistic MODIS MYD11A1 LST_C mean {m} C"));
+                }
+                Ok(())
+            },
+        );
+
+        assert!(
+            failures.is_empty(),
+            "P2-S1 live GEE verification failures ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
         );
     }
 }
