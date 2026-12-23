@@ -157,11 +157,14 @@ test("2026-11-19 8项 /grill-me 全面回归套件", async (suite) => {
         </I18nProvider>
       );
 
-      // 混合数据源模式下显示「数据源」排序，且「同幅归组」开关与折叠头真实生效
+      // 混合数据源模式下显示「数据源」排序，且统一三态分组坞（平铺 / 同幅 / 同轨）与折叠头真实生效
       assert.ok(view.getByText("数据源"));
-      const stackBtn = view.getByTestId("btn-agent-dock-stack-toggle");
-      fireEvent.click(stackBtn);
-      const groupCards = view.getAllByTestId("agent-dock-stack-group");
+      const dock = view.getByTestId("result-grouping-dock");
+      assert.ok(dock);
+      const frameBtn = view.getByTestId("grouping-mode-frame");
+      fireEvent.click(frameBtn);
+      assert.equal(frameBtn.getAttribute("aria-pressed"), "true");
+      const groupCards = view.container.querySelectorAll('[data-testid^="sar-stack-group-"]');
       assert.ok(groupCards.length >= 1);
       const groupToggle = groupCards[0].querySelector("button[aria-expanded]") as HTMLButtonElement;
       assert.ok(groupToggle);
@@ -263,21 +266,21 @@ test("2026-11-19 8项 /grill-me 全面回归套件", async (suite) => {
       }
 
       const view = render(<DeckHarness />);
-      // Enable stack grouping & Path sort on SAR pill
-      fireEvent.click(view.getByTestId("btn-agent-dock-stack-toggle"));
+      // Enable frame grouping & Path sort on SAR pill
+      fireEvent.click(view.getByTestId("grouping-mode-frame"));
       fireEvent.click(view.getByRole("button", { name: "Path" }));
 
-      // Switch to ECOSTRESS pill while stackGrouped was true: must NOT flash empty and must hide stack toggle & source sort
+      // Switch to ECOSTRESS pill while frame grouping was active: must NOT flash empty and must hide grouping dock & source sort
       fireEvent.click(view.getByTestId("agent-batch-pill-b-eco"));
       assert.ok(view.container.querySelector('[data-scene-id="ECOv002_L2T_LSTE_35601_003_50SNA_20261102T120000_0713_01"]') !== null);
-      assert.ok(view.queryByTestId("btn-agent-dock-stack-toggle") === null, "ECOSTRESS pill must hide 同幅归组");
+      assert.ok(view.queryByTestId("result-grouping-dock") === null, "ECOSTRESS pill must hide grouping dock");
       assert.ok(view.queryByRole("button", { name: "数据源" }) === null, "single-batch pill hides 数据源 sort");
       assert.ok(view.queryByRole("button", { name: /Path/ }) === null);
 
-      // Switch to KeyHole pill: unsized hides 大小, defaults to ascending date, and hides 同幅归组
+      // Switch to KeyHole pill: unsized hides 大小, defaults to ascending date, and hides grouping dock
       fireEvent.click(view.getByTestId("agent-batch-pill-b-kh"));
       assert.ok(view.container.querySelector('[data-scene-id="DZB1211-500060L003001"]') !== null);
-      assert.ok(view.queryByTestId("btn-agent-dock-stack-toggle") === null);
+      assert.ok(view.queryByTestId("result-grouping-dock") === null);
       assert.ok(view.queryByRole("button", { name: "大小" }) === null);
       assert.ok(view.getByRole("button", { name: /日期/ }));
     }

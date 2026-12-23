@@ -1,0 +1,239 @@
+/**
+ * Shared SSOT result grouping hook for both `ManualWorkbench` and `DesktopAgentWorkbench` /
+ * `AgentUnifiedResultsDeck`.
+ *
+ * Owns grouping mode (`flat` / `frame` / `track`), collapsed group keys, group-level map
+ * visibility (`Eye` / `Solo`), auto-clamping on capability changes, visibility reset on scope
+ * changes or new searches, and auto-expansion when a scene is selected/located.
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useI18n } from "@/i18n";
+import type { SceneRow } from "@/lib/bridge";
+import {
+  EMPTY_GROUP_MAP_VISIBILITY,
+  countHiddenGroupsOnMap,
+  filterStackScenesByVisibleMap,
+  filterVisibleScenesForMap,
+  groupScenesByMode,
+  resolveSceneMapIdentity,
+  sceneGroupKeyForMode,
+  toggleGroupMapSolo,
+  toggleGroupMapVisibility,
+  type GroupMapVisibilityState,
+  type ResultGroupingMode,
+  type SceneStackGroup,
+} from "@/shell/api/resultGrouping";
+
+export interface UseSceneResultGroupingOptions {
+  /** Sorted scenes used to build collapsible groups in the result list. */
+  scenes: readonly SceneRow[];
+  /** Base scenes rendered on the map before group-level Eye/Solo filtering. Defaults to `scenes`. */
+  mapBaseScenes?: readonly SceneRow[];
+  supportsStackGrouping: boolean;
+  supportsTrackGrouping: boolean;
+  /** Key whose change resets group-level Eye/Solo map visibility (e.g. source/batch/filter/session). */
+  visibilityResetKey?: string;
+  /** When transitioning from false to true, resets group-level Eye/Solo map visibility. */
+  isSearching?: boolean;
+  /** Scene ID whose enclosing group should automatically expand when selected/located. */
+  autoExpandSceneId?: string | null;
+  /** Optional sequence counter so re-locating the same scene also re-expands its group. */
+  autoExpandSeq?: number;
+}
+
+export interface SceneResultGroupingState {
+  groupingMode: ResultGroupingMode;
+  setGroupingMode: (mode: ResultGroupingMode) => void;
+  effectiveGroupingMode: ResultGroupingMode;
+  supportsStackGrouping: boolean;
+  supportsTrackGrouping: boolean;
+  groups: SceneStackGroup[] | null;
+  activeGroupKeys: string[];
+  collapsedKeys: Set<string>;
+  toggleGroupCollapse: (groupKey: string) => void;
+  canToggleAllGroups: boolean;
+  allGroupsCollapsed: boolean;
+  handleToggleAllGroups: (overrideGroupKeys?: readonly string[]) => void;
+  toggleAllGroupsTitle: string;
+  groupMapVisibility: GroupMapVisibilityState;
+  hiddenMapGroupCount: number;
+  soloGroup: SceneStackGroup | null;
+  mapVisibleScenes: SceneRow[];
+  visibleMapSceneIdSet: Set<string>;
+  filterVisibleStackScenes: (stack: readonly SceneRow[]) => SceneRow[];
+  handleToggleGroupMapVisibility: (groupKey: string, overrideGroupKeys?: readonly string[]) => void;
+  handleToggleGroupMapSolo: (groupKey: string) => void;
+  handleRestoreAllMapGroups: () => void;
+}
+
+export function useSceneResultGrouping({
+  scenes,
+  mapBaseScenes,
+  supportsStackGrouping,
+  supportsTrackGrouping,
+  visibilityResetKey = "",
+  isSearching = false,
+  autoExpandSceneId = null,
+  autoExpandSeq = 0,
+}: UseSceneResultGroupingOptions): SceneResultGroupingState {
+  const { t, locale } = useI18n();
+  const [groupingMode, setGroupingMode] = useState<ResultGroupingMode>("flat");
+  const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
+  const [groupMapVisibility, setGroupMapVisibility] = useState<GroupMapVisibilityState>(
+    EMPTY_GROUP_MAP_VISIBILITY
+  );
+
+  const effectiveGroupingMode: ResultGroupingMode = !supportsStackGrouping
+    ? "flat"
+    : groupingMode === "track" && !supportsTrackGrouping
+      ? "frame"
+      : groupingMode;
+
+  const groups = useMemo(
+    () => groupScenesByMode(scenes, effectiveGroupingMode, { sortByStackSize: true }),
+    [effectiveGroupingMode, scenes, locale]
+  );
+
+  const activeGroupKeys = useMemo(
+    () => (groups ? groups.map((g) => g.key) : []),
+    [groups]
+  );
+
+  const hiddenMapGroupCount = useMemo(
+    () => (groups ? countHiddenGroupsOnMap(groupMapVisibility, activeGroupKeys) : 0),
+    [groups, groupMapVisibility, activeGroupKeys]
+  );
+
+  const soloGroup = useMemo(
+    () =>
+      groupMapVisibility.soloGroupKey && groups
+        ? groups.find((g) => g.key === groupMapVisibility.soloGroupKey) ?? null
+        : null,
+    [groupMapVisibility.soloGroupKey, groups]
+  );
+
+  const baseForMap = mapBaseScenes ?? scenes;
+  const mapVisibleScenes = useMemo(
+    () => filterVisibleScenesForMap(baseForMap, effectiveGroupingMode, groupMapVisibility),
+    [baseForMap, effectiveGroupingMode, groupMapVisibility]
+  );
+
+  const visibleMapSceneIdSet = useMemo(
+    () => new Set(mapVisibleScenes.map((s) => resolveSceneMapIdentity(s))),
+    [mapVisibleScenes]
+  );
+
+  const filterVisibleStackScenes = useCallback(
+    (stack: readonly SceneRow[]) => filterStackScenesByVisibleMap(stack, visibleMapSceneIdSet),
+    [visibleMapSceneIdSet]
+  );
+
+  const toggleGroupCollapse = useCallback((groupKey: string) => {
+    setCollapsedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  }, []);
+
+  const canToggleAllGroups = Boolean(groups && groups.length > 1);
+  const allGroupsCollapsed = Boolean(
+    groups && groups.length > 1 && groups.every((g) => collapsedKeys.has(g.key))
+  );
+
+  const handleToggleAllGroups = useCallback(
+    (overrideGroupKeys?: readonly string[]) => {
+      const keys = overrideGroupKeys ?? activeGroupKeys;
+      if (keys.length <= 1) return;
+      setCollapsedKeys((prev) => {
+        const allCollapsed = keys.every((k) => prev.has(k));
+        if (allCollapsed) return new Set();
+        return new Set(keys);
+      });
+    },
+    [activeGroupKeys]
+  );
+
+  const toggleAllGroupsTitle = !canToggleAllGroups
+    ? t("mapWorkbench.results.collapseAllDisabledTitle")
+    : allGroupsCollapsed
+      ? t("mapWorkbench.results.expandAllGroups")
+      : t("mapWorkbench.results.collapseAllGroups");
+
+  const handleToggleGroupMapVisibility = useCallback(
+    (groupKey: string, overrideGroupKeys?: readonly string[]) => {
+      const keys = overrideGroupKeys ?? activeGroupKeys;
+      setGroupMapVisibility((prev) => toggleGroupMapVisibility(prev, groupKey, keys));
+    },
+    [activeGroupKeys]
+  );
+
+  const handleToggleGroupMapSolo = useCallback((groupKey: string) => {
+    setGroupMapVisibility((prev) => toggleGroupMapSolo(prev, groupKey));
+  }, []);
+
+  const handleRestoreAllMapGroups = useCallback(() => {
+    setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+  }, []);
+
+  useEffect(() => {
+    if (!supportsStackGrouping && groupingMode !== "flat") {
+      setGroupingMode("flat");
+    } else if (!supportsTrackGrouping && groupingMode === "track") {
+      setGroupingMode("frame");
+    }
+  }, [supportsStackGrouping, supportsTrackGrouping, groupingMode]);
+
+  useEffect(() => {
+    setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+  }, [visibilityResetKey, effectiveGroupingMode]);
+
+  const prevSearchingRef = useRef(Boolean(isSearching));
+  useEffect(() => {
+    const nowSearching = Boolean(isSearching);
+    if (!prevSearchingRef.current && nowSearching) {
+      setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+    }
+    prevSearchingRef.current = nowSearching;
+  }, [isSearching]);
+
+  useEffect(() => {
+    if (!autoExpandSceneId || effectiveGroupingMode === "flat") return;
+    const match = scenes.find((s) => s.scene_id === autoExpandSceneId);
+    if (!match) return;
+    const targetKey = sceneGroupKeyForMode(match, effectiveGroupingMode);
+    setCollapsedKeys((prev) => {
+      if (!prev.has(targetKey)) return prev;
+      const next = new Set(prev);
+      next.delete(targetKey);
+      return next;
+    });
+  }, [autoExpandSceneId, autoExpandSeq, effectiveGroupingMode, scenes]);
+
+  return {
+    groupingMode,
+    setGroupingMode,
+    effectiveGroupingMode,
+    supportsStackGrouping,
+    supportsTrackGrouping,
+    groups,
+    activeGroupKeys,
+    collapsedKeys,
+    toggleGroupCollapse,
+    canToggleAllGroups,
+    allGroupsCollapsed,
+    handleToggleAllGroups,
+    toggleAllGroupsTitle,
+    groupMapVisibility,
+    hiddenMapGroupCount,
+    soloGroup,
+    mapVisibleScenes,
+    visibleMapSceneIdSet,
+    filterVisibleStackScenes,
+    handleToggleGroupMapVisibility,
+    handleToggleGroupMapSolo,
+    handleRestoreAllMapGroups,
+  };
+}

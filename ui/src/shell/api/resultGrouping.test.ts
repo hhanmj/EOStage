@@ -491,3 +491,100 @@ test("resolveResultListCapabilities enables track grouping for SAR, Landsat, Sen
   assert.equal(swathCaps.supportsStackGrouping, false);
   assert.equal(swathCaps.supportsTrackGrouping, false);
 });
+
+test("filterStackScenesByVisibleMap and resolveMixedGroupingCapabilities preserve SSOT invariants", async () => {
+  const { filterStackScenesByVisibleMap } = await import("./resultGrouping.ts");
+  const { mapIdentityOf } = await import("./mapLinkLogic.ts");
+  const { resolveMixedGroupingCapabilities } = await import("./resultListContract.ts");
+
+  const s1a = makeScene({
+    scene_id: "s1-a",
+    platform: "Sentinel-1A",
+    product_type: "SLC",
+    beam_mode: "IW",
+    polarization: "VV+VH",
+    orbit_direction: "ASCENDING",
+    absolute_orbit: 1,
+    relative_orbit: 113,
+    path: 113,
+    frame: 19,
+  });
+  const s1b = makeScene({
+    scene_id: "s1-b",
+    platform: "Sentinel-1A",
+    product_type: "SLC",
+    beam_mode: "IW",
+    polarization: "VV+VH",
+    orbit_direction: "ASCENDING",
+    absolute_orbit: 2,
+    relative_orbit: 113,
+    path: 113,
+    frame: 19,
+  });
+  const s1c = makeScene({
+    scene_id: "s1-c",
+    platform: "Sentinel-1A",
+    product_type: "SLC",
+    beam_mode: "IW",
+    polarization: "VV+VH",
+    orbit_direction: "ASCENDING",
+    absolute_orbit: 3,
+    relative_orbit: 113,
+    path: 113,
+    frame: 20,
+  });
+  assert.deepEqual(filterStackScenesByVisibleMap([s1a], new Set([mapIdentityOf(s1a)])), []);
+  assert.deepEqual(filterStackScenesByVisibleMap([s1a, s1b, s1c], new Set([mapIdentityOf(s1a)])), []);
+  assert.deepEqual(
+    filterStackScenesByVisibleMap(
+      [s1a, s1b, s1c],
+      new Set([mapIdentityOf(s1a), mapIdentityOf(s1c)])
+    ).map((s) => s.scene_id),
+    ["s1-a", "s1-c"]
+  );
+
+  // Mixed empty -> enabled
+  assert.deepEqual(resolveMixedGroupingCapabilities([]), {
+    supportsStackGrouping: true,
+    supportsTrackGrouping: true,
+  });
+
+  // Mixed S1 GRD (no spatial stack key) -> disabled
+  const grd = makeScene({
+    scene_id: "S1A_IW_GRDH_1SDV_20261201T100000",
+    relative_orbit: null,
+    path: null,
+    frame: null,
+  });
+  assert.deepEqual(
+    resolveMixedGroupingCapabilities([grd], () => "science.aws.sentinel-1-grd.v1"),
+    { supportsStackGrouping: false, supportsTrackGrouping: false }
+  );
+
+  // Mixed HLS without track metadata -> flat | frame only
+  const hls = makeScene({
+    scene_id: "HLS.L30.T50SNA.2026306T030000.v2.0",
+    file_name: "HLS.L30.T50SNA.2026306T030000.v2.0",
+    relative_orbit: null,
+    path: null,
+    frame: null,
+  });
+  assert.deepEqual(
+    resolveMixedGroupingCapabilities([hls], () => "science.hls.v1"),
+    { supportsStackGrouping: true, supportsTrackGrouping: false }
+  );
+
+  // Mixed SAR + ECOSTRESS -> both enabled
+  const eco = makeScene({
+    scene_id: "ECOv002_L2T_LSTE_35601_003_50SNA",
+    relative_orbit: null,
+    path: null,
+    frame: null,
+  });
+  assert.deepEqual(
+    resolveMixedGroupingCapabilities([eco, s1a], (sc) =>
+      sc.scene_id.startsWith("ECO") ? "science.nasa.ecostress.l2t.v1" : "sar.sentinel1.slc.v1"
+    ),
+    { supportsStackGrouping: true, supportsTrackGrouping: true }
+  );
+});

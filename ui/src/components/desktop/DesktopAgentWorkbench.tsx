@@ -170,7 +170,12 @@ import type {
 } from "@/components/WorkbenchMap";
 import { isEnabledMapProvider, type MapProviderKey } from "@/lib/mapProviders";
 import { useWorkbenchMapPreview } from "../../hooks/useWorkbenchMapPreview";
+import { useSceneResultGrouping } from "../../hooks/useSceneResultGrouping";
 import { useSceneSwipeComparison } from "../../hooks/useSceneSwipeComparison";
+import {
+  resolveMixedGroupingCapabilities,
+  resolveResultListCapabilities,
+} from "@/shell/api/resultListContract";
 import {
   canonicalAgentDatasetShortName,
   extractSessionBatchesFromEvents,
@@ -1368,6 +1373,59 @@ export function DesktopAgentWorkbench({
   }, [agentTasks]);
 
   const [locateRequest, setLocateRequest] = useState<{ sceneId: string; seq: number } | null>(null);
+
+  const agentBatchResourceById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of effectiveBatchCollection.batches) {
+      if (b.batchId && b.resourceId) {
+        map.set(b.batchId, b.resourceId);
+      }
+    }
+    return map;
+  }, [effectiveBatchCollection.batches]);
+  const agentSingleBatchResourceId = useMemo(() => {
+    if (effectiveBatchCollection.activeFilter !== "all") {
+      return (
+        effectiveBatchCollection.batches.find(
+          (b) => b.batchId === effectiveBatchCollection.activeFilter
+        )?.resourceId ?? null
+      );
+    }
+    return effectiveBatchCollection.batches.length === 1
+      ? (effectiveBatchCollection.batches[0].resourceId ?? null)
+      : null;
+  }, [effectiveBatchCollection.activeFilter, effectiveBatchCollection.batches]);
+  const agentGroupingCapabilities = useMemo(() => {
+    if (agentSingleBatchResourceId) {
+      const caps = resolveResultListCapabilities({
+        resourceId: agentSingleBatchResourceId,
+        scenes: effectiveScenes,
+      });
+      return {
+        supportsStackGrouping: caps.supportsStackGrouping,
+        supportsTrackGrouping: caps.supportsTrackGrouping,
+      };
+    }
+    return resolveMixedGroupingCapabilities(effectiveScenes, (sc) => {
+      const scBatchId = resolveBatchIdForScene(sc);
+      return (
+        (scBatchId ? agentBatchResourceById.get(scBatchId) : null) ??
+        inferResourceIdFromSceneId(sc.scene_id)
+      );
+    });
+  }, [agentSingleBatchResourceId, effectiveScenes, resolveBatchIdForScene, agentBatchResourceById]);
+  const agentGrouping = useSceneResultGrouping({
+    scenes: effectiveScenes,
+    supportsStackGrouping: agentGroupingCapabilities.supportsStackGrouping,
+    supportsTrackGrouping: agentGroupingCapabilities.supportsTrackGrouping,
+    visibilityResetKey: `${openSessionId ?? "draft"}:${newChatNonce ?? 0}::${effectiveBatchCollection.activeFilter}::${effectiveActiveBatchId ?? ""}`,
+    autoExpandSceneId: locateRequest?.sceneId ?? selectedSceneId ?? null,
+    autoExpandSeq: locateRequest?.seq ?? 0,
+  });
+  const visibleAgentStackScenesFor = useCallback(
+    (sceneId: string) => agentGrouping.filterVisibleStackScenes(stackScenesFor(sceneId)),
+    [agentGrouping.filterVisibleStackScenes, stackScenesFor]
+  );
 
   const [localFocusBoundsRequest, setLocalFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const focusNonceRef = useRef(0);
@@ -6116,7 +6174,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   geodataRasterOverlay={geodataRasterOverlay}
                   strictWorkspaceAoi={true}
                   orbitLabels={{ ...ORBIT_LEGEND_LABELS_EN, heading: "Orbit direction" }}
-                  scenes={effectiveScenes}
+                  scenes={agentGrouping.mapVisibleScenes}
                   focusBoundsRequest={localFocusBoundsRequest}
                   selectedSceneId={
                     (selectedSceneObj?.scene_id ?? selectedSceneId)
@@ -6142,7 +6200,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       ? ((selectedSceneObj?.footprint_geojson as any) ?? null)
                       : null
                   }
-                  stackScenesFor={stackScenesFor}
+                  stackScenesFor={visibleAgentStackScenesFor}
                   onSceneSelect={(s: any) => {
                     const nextId = typeof s === "string" ? s : s?.scene_id || null;
                     handleSceneSelectFromMap(nextId);
@@ -6508,6 +6566,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         setDockMode((prev) => (prev === "full" ? "split" : "full"))
                       }
                       onCollapseSplit={() => setDockMode("collapsed")}
+                      grouping={agentGrouping}
                     />
                   )}
                 </div>
@@ -6579,6 +6638,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           )
                       : undefined
                   }
+                  grouping={agentGrouping}
                 />
               )}
             </div>

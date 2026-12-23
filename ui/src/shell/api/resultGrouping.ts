@@ -3,6 +3,7 @@ import {
   describeSceneStack,
   describeSceneTrack,
   extractSceneFrameTag,
+  mapIdentityOf,
   stackKey,
   trackKey,
 } from "./mapLinkLogic.ts";
@@ -265,4 +266,36 @@ export function filterVisibleScenesForMap(
     const key = sceneGroupKeyForMode(scene, mode);
     return !isGroupHiddenOnMap(state, key);
   });
+}
+
+/**
+ * 计算用于地图范围显隐与分堆过滤的稳定标识。
+ * 完整行（或携带 `sar_product` 的行）直接委托 `mapIdentityOf`；
+ * 缺少历史字符串字段的轻量行安全回退至 `product_key` 或 `scene_id`。
+ */
+export function resolveSceneMapIdentity(scene: SceneRow): string {
+  if (
+    scene.sar_product ||
+    (typeof scene.product_type === "string" &&
+      typeof scene.platform === "string" &&
+      typeof scene.beam_mode === "string" &&
+      typeof scene.polarization === "string" &&
+      typeof scene.orbit_direction === "string")
+  ) {
+    return mapIdentityOf(scene);
+  }
+  return scene.product_key?.trim() || scene.scene_id;
+}
+
+/**
+ * 从同幅/同轨堆叠列表中剔除已被地图组级显隐（Eye / Solo）隐藏的影像。
+ * 当可见成员少于 2 景时返回空数组，避免地图上弹出单景分堆气泡。
+ */
+export function filterStackScenesByVisibleMap(
+  stack: readonly SceneRow[],
+  visibleMapSceneIds: ReadonlySet<string>,
+): SceneRow[] {
+  if (stack.length < 2) return [];
+  const visible = stack.filter((scene) => visibleMapSceneIds.has(resolveSceneMapIdentity(scene)));
+  return visible.length >= 2 ? visible : [];
 }

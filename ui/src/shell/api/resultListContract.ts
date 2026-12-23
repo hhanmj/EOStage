@@ -360,6 +360,41 @@ export function isSceneStackable(
 }
 
 /**
+ * 推导多源混合结果列表（如 Agent 「全部」视图）的同幅 / 同轨分组能力。
+ * 与单源 `resolveResultListCapabilities` 保持一致的领域与空间键边界：
+ * - 无空间键数据集（如 S1 GRD / RTC / ARIA GUNW）在缺少真实 `stackKey` 时不开启分组；
+ * - SAR 支持同幅与同轨；光学瓦片仅在存在真实 `trackKey` 时开启同轨。
+ */
+export function resolveMixedGroupingCapabilities(
+  scenes: readonly SceneRow[],
+  resolveResourceIdForScene?: (scene: SceneRow) => string | null | undefined,
+): { supportsStackGrouping: boolean; supportsTrackGrouping: boolean } {
+  if (scenes.length === 0) {
+    return { supportsStackGrouping: true, supportsTrackGrouping: true };
+  }
+  let supportsStackGrouping = false;
+  let supportsTrackGrouping = false;
+  for (const scene of scenes) {
+    const rid = resolveResourceIdForScene?.(scene) ?? null;
+    const normalizedRid = (rid ?? "").trim().toLowerCase();
+    const hasSpatialKey = stackKey(scene) !== null;
+    if (NO_SPATIAL_STACK_KEY_RESOURCE_IDS.has(normalizedRid) && !hasSpatialKey) {
+      continue;
+    }
+    if (!isSceneStackable(scene, rid)) continue;
+    supportsStackGrouping = true;
+    const knownDomain =
+      (rid ? tryResolveKnownResultListDomain(rid) : null) ??
+      (scene.dataset ? tryResolveKnownResultListDomain(scene.dataset) : null);
+    if (knownDomain === "sar_orbital" || trackKey(scene) !== null) {
+      supportsTrackGrouping = true;
+    }
+    if (supportsStackGrouping && supportsTrackGrouping) break;
+  }
+  return { supportsStackGrouping, supportsTrackGrouping };
+}
+
+/**
  * 若当前 sortState.key 已被数据源或当前结果集裁剪掉，立即归一为当前可用列及默认方向，
  * 避免保留旧键的 asc/desc 状态造成界面箭头错位及首次点击“日期”死点。
  */
