@@ -88,7 +88,8 @@ fn embedded_registry_is_valid_and_has_all_closed_descriptor_branches() {
     // 4 open Earth & environmental science datasets added to the catalog
     //   (WHU CLCD v1.0.4, TUM EOT20, GEBCO 2026, NOAA ETOPO 2022; sar_search=null).
     // 2026-11-18: Open EO public datasets suite added (NASA Black Marble, NASA EMIT, DLR EnMAP, NASA ECOSTRESS -> +4 science).
-    assert_eq!(science_count, 44);
+    // 2026-12-23: SWOT L2 HR terrestrial hydrology (science.swot.l2-hr.hydrology.v1) added (+1 science).
+    assert_eq!(science_count, 45);
     assert_eq!(orbit_count, 1);
     // 2026-11-01: NISAR DEM added; 2026-11-09: ASTER GDEM v3 added; 2026-11-10: GEE GLO30 & NASADEM added;
     // 2026-11-14: FABDEM V1-2 (dem.fabdem.v1) added;
@@ -130,6 +131,7 @@ fn required_foundation_resources_are_migrated() {
         "dem.gem15-dsm.v1",
         "dem.user-local.v1",
         "science.gee.gem-15.v1",
+        "science.swot.l2-hr.hydrology.v1",
         "atmospheric.gacos.ztd.v1",
     ] {
         assert!(

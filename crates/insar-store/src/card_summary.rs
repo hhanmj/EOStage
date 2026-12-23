@@ -2733,6 +2733,65 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
                     }
                 }
             }
+        } else if ds_lower.contains("swot")
+            || sp_lower.contains("swot")
+            || selected_items.iter().any(|it| {
+                it.display_name
+                    .to_ascii_uppercase()
+                    .starts_with("SWOT_L2_HR_")
+                    || item_metadata(it)
+                        .and_then(|m| json_str(m.get("dataset")))
+                        .is_some_and(|d| d.to_ascii_lowercase().contains("swot"))
+            })
+        {
+            for item in &selected_items {
+                let meta = item_metadata(item);
+                let dest = item_effective_destination(item, ctx.destinations_by_item);
+                let mut badge: Option<&'static str> = None;
+                let explicit = meta.and_then(|m| {
+                    json_str(m.get("product_type"))
+                        .or_else(|| json_str(m.get("product_family")))
+                        .or_else(|| json_str(m.get("swot_subproduct")))
+                });
+                let explicit_res = meta.and_then(|m| json_str(m.get("resolution")));
+                for cand in explicit.into_iter().chain(item_text_candidates(item, dest)) {
+                    let up = cand.to_ascii_uppercase();
+                    if up.contains("RASTER_100M")
+                        || up == "RASTER 100M"
+                        || (up.contains("RASTER") && explicit_res == Some("100m"))
+                    {
+                        badge = Some("Raster 100m");
+                        break;
+                    }
+                    if up.contains("RASTER_250M")
+                        || up == "RASTER 250M"
+                        || (up.contains("RASTER") && explicit_res == Some("250m"))
+                    {
+                        badge = Some("Raster 250m");
+                        break;
+                    }
+                    if up.contains("LAKESP") {
+                        badge = Some("LakeSP");
+                        break;
+                    }
+                    if up.contains("RIVERSP") {
+                        badge = Some("RiverSP");
+                        break;
+                    }
+                    if up.contains("RASTER") {
+                        badge = Some("Raster");
+                    }
+                }
+                if let Some(b) = badge {
+                    sar_mode_b.push(b);
+                }
+                if let Some(pass) = meta
+                    .and_then(|m| json_pos_int_str(m.get("pass")))
+                    .or_else(|| meta.and_then(|m| json_pos_int_str(m.get("relative_orbit"))))
+                {
+                    rel_orbit_b.push(&pass);
+                }
+            }
         } else if is_other_sar_task(
             ctx.dataset_id,
             ctx.provider_id,

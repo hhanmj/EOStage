@@ -69,8 +69,15 @@ pub use runtime_roots::{
     validate_vertical_grid_model, RuntimeRootInputs, LEGACY_APPDATA_RUNTIME_BRANDS,
     LEGACY_HOME_RUNTIME_BRANDS,
 };
-pub use vector::{import_vector, normalize_geojson_polygon_rings};
+pub use vector::{
+    import_map_vector_layer, import_vector, normalize_geojson_polygon_rings,
+    MAX_MAP_VECTOR_FEATURES,
+};
 pub use vertical::{VerticalGridManifest, VerticalGridReadiness, VerticalGridRegistry};
+
+pub fn transform_geojson_with_wkt_standalone(value: &mut Value, wkt: &str) -> Result<bool, String> {
+    vector_projection::try_transform_geojson_with_wkt(value, wkt)
+}
 
 /// Open a regular local file read-only without following a final-component
 /// symlink or Windows reparse point.
@@ -500,6 +507,20 @@ impl NativeGisEngine {
         bundle: &[(String, Vec<u8>)],
     ) -> Result<Value, NativeGisError> {
         vector::import_vector_with_runtime(self.runtime.as_deref(), file_name, bytes, bundle)
+    }
+
+    pub fn import_map_vector_layer(
+        &self,
+        file_name: &str,
+        bytes: &[u8],
+        bundle: &[(String, Vec<u8>)],
+    ) -> Result<Value, NativeGisError> {
+        vector::import_map_vector_layer_with_runtime(
+            self.runtime.as_deref(),
+            file_name,
+            bytes,
+            bundle,
+        )
     }
 
     pub fn inspect_raster_source(&self, source: &str) -> Result<Value, NativeGisError> {
@@ -1551,6 +1572,19 @@ impl LazyNativeGisEngine {
         bundle: &[(String, Vec<u8>)],
     ) -> Result<Value, NativeGisError> {
         self.engine()?.import_vector(file_name, bytes, bundle)
+    }
+
+    pub fn import_map_vector_layer(
+        &self,
+        file_name: &str,
+        bytes: &[u8],
+        bundle: &[(String, Vec<u8>)],
+    ) -> Result<Value, NativeGisError> {
+        if let Ok(eng) = self.engine() {
+            eng.import_map_vector_layer(file_name, bytes, bundle)
+        } else {
+            vector::import_map_vector_layer(file_name, bytes, bundle)
+        }
     }
 
     pub fn preflight_geo_vector_prepare(

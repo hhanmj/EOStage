@@ -199,3 +199,16 @@ test("Every catalog resource ID is explicitly registered and unknown IDs fail cl
   assert.equal(gemSpec.aoiMode, "required");
   assert.equal(gemSpec.timeMode, "none");
 });
+
+test("SWOT L2 HR hydrology declares its domain-specific subproduct, cycle/pass and continent filters", () => {
+  const spec = getDataSourceFilterSpec("science.swot.l2-hr.hydrology.v1");
+  assert.equal(spec.aoiMode, "required");
+  assert.equal(spec.timeMode, "range");
+  assert.equal(spec.supportsTrack, false);
+  assert.equal(spec.supportsSwotSubproduct, true);
+  assert.equal(spec.supportsSwotCyclePass, true);
+  assert.equal(spec.supportsSwotContinent, true);
+  assert.equal(spec.unregistered, undefined);
+  const alias = getDataSourceFilterSpec("swot_l2_hydrology");
+  assert.deepEqual(alias, spec);
+});
