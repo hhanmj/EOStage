@@ -7,11 +7,11 @@ release key management.
 Offline key generation (run on an air-gapped or maintainer workstation, NEVER
 commit private keys to the repository):
 
-    python3 scripts/sign_release_manifest.py keygen --key-id eostage-release-2026-v1
+    python3 scripts/sign_release_manifest.py keygen --key-id eostage-release-2026-primary
 
 Store the printed private key ONLY in GitHub Actions Secrets:
   - EOSTAGE_UPDATE_ED25519_PRIVATE_KEY (32-byte raw seed base64 or PKCS#8 PEM)
-  - EOSTAGE_UPDATE_ED25519_KEY_ID      (e.g. eostage-release-2026-v1)
+  - EOSTAGE_UPDATE_ED25519_KEY_ID      (e.g. eostage-release-2026-primary or eostage-release-2026-standby)
 
 Embed the printed 32-byte public key hex/array into:
   - src-tauri/src/app_update_trust.rs (TRUSTED_ED25519_KEYS)
@@ -28,7 +28,7 @@ import os
 import secrets
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Pure-Python RFC 8032 Ed25519 implementation (stdlib only)
@@ -301,26 +301,49 @@ def sha256_file(path: Path) -> Tuple[str, int]:
     return hasher.hexdigest(), size
 
 
+DEFAULT_KEY_ID = "eostage-release-2026-primary"
+STANDBY_KEY_ID = "eostage-release-2026-standby"
+
+PLATFORM_WINDOWS_X86_64_NSIS = "windows-x86_64-nsis"
+PLATFORM_DARWIN_AARCH64_APP_TAR = "darwin-aarch64-app-tar"
+PLATFORM_DARWIN_AARCH64_DMG = "darwin-aarch64-dmg"
+
+INSTALL_KIND_WINDOWS_NSIS = "windows_nsis"
+INSTALL_KIND_MACOS_APP_TAR_GZ = "macos_app_tar_gz"
+INSTALL_KIND_MACOS_DMG = "macos_dmg"
+
+
+def _normalize_version(value: str) -> str:
+    return value.strip().lstrip("vV")
+
+
 def build_manifest_v1(
     *,
     version: str,
-    tag_name: str,
+    tag: str,
     published_at: str,
-    channel: str,
-    min_supported_version: str,
     key_id: str,
     artifacts: Dict[str, Dict[str, Any]],
+    min_supported_version: Optional[str] = None,
+    notes_summary_zh: Optional[str] = None,
 ) -> Dict[str, Any]:
-    return {
+    if not version.strip() or not tag.strip():
+        raise ValueError("Manifest version and tag must be non-empty")
+    if _normalize_version(version) != _normalize_version(tag):
+        raise ValueError(f"Manifest tag '{tag}' does not match version '{version}'")
+    manifest: Dict[str, Any] = {
         "schema_version": 1,
-        "version": version,
-        "tag_name": tag_name,
-        "published_at": published_at,
-        "channel": channel,
-        "min_supported_version": min_supported_version,
         "key_id": key_id,
-        "artifacts": artifacts,
+        "version": version,
+        "tag": tag,
+        "published_at": published_at,
     }
+    if min_supported_version is not None and min_supported_version.strip():
+        manifest["min_supported_version"] = min_supported_version.strip()
+    if notes_summary_zh is not None and notes_summary_zh.strip():
+        manifest["notes_summary_zh"] = notes_summary_zh.strip()
+    manifest["artifacts"] = artifacts
+    return manifest
 
 
 def serialize_manifest_bytes(manifest: Dict[str, Any]) -> bytes:
@@ -332,22 +355,16 @@ def serialize_manifest_bytes(manifest: Dict[str, Any]) -> bytes:
 def _build_artifact_entry(
     file_path: Path,
     *,
-    kind: str,
+    install_kind: str,
     filename: Optional[str] = None,
-    urls: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     digest, size = sha256_file(file_path)
     return {
         "filename": filename or file_path.name,
-        "kind": kind,
-        "size": size,
         "sha256": digest,
-        "urls": list(urls or []),
+        "size": size,
+        "install_kind": install_kind,
     }
-
-
-def _default_release_urls(tag_name: str, filename: str, github_repo: str) -> List[str]:
-    return [f"https://github.com/{github_repo}/releases/download/{tag_name}/{filename}"]
 
 
 # ---------------------------------------------------------------------------
@@ -383,24 +400,21 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     if args.win_exe:
         p = Path(args.win_exe)
-        artifacts["windows-x64"] = _build_artifact_entry(
+        artifacts[PLATFORM_WINDOWS_X86_64_NSIS] = _build_artifact_entry(
             p,
-            kind="nsis_exe",
-            urls=_default_release_urls(args.tag_name, p.name, args.github_repo),
+            install_kind=INSTALL_KIND_WINDOWS_NSIS,
         )
     if args.macos_app_tar_gz:
         p = Path(args.macos_app_tar_gz)
-        artifacts["macos-aarch64"] = _build_artifact_entry(
+        artifacts[PLATFORM_DARWIN_AARCH64_APP_TAR] = _build_artifact_entry(
             p,
-            kind="macos_app_tar_gz",
-            urls=_default_release_urls(args.tag_name, p.name, args.github_repo),
+            install_kind=INSTALL_KIND_MACOS_APP_TAR_GZ,
         )
     if args.macos_dmg:
         p = Path(args.macos_dmg)
-        artifacts["macos-aarch64-dmg"] = _build_artifact_entry(
+        artifacts[PLATFORM_DARWIN_AARCH64_DMG] = _build_artifact_entry(
             p,
-            kind="macos_dmg",
-            urls=_default_release_urls(args.tag_name, p.name, args.github_repo),
+            install_kind=INSTALL_KIND_MACOS_DMG,
         )
 
     if not artifacts:
@@ -408,12 +422,12 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     manifest = build_manifest_v1(
         version=args.version,
-        tag_name=args.tag_name,
+        tag=args.tag,
         published_at=published_at,
-        channel=args.channel,
-        min_supported_version=args.min_supported_version,
         key_id=args.key_id,
         artifacts=artifacts,
+        min_supported_version=args.min_supported_version,
+        notes_summary_zh=args.notes_summary_zh,
     )
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -474,7 +488,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print("Signature verification FAILED", file=sys.stderr)
         return 1
 
-    # Also sanity-check JSON schema and key_id presence
+    # Also sanity-check canonical JSON schema and field integrity
     parsed = json.loads(manifest_bytes.decode("utf-8"))
     if parsed.get("schema_version") != 1:
         print(f"Unsupported schema_version: {parsed.get('schema_version')}", file=sys.stderr)
@@ -482,10 +496,39 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if not str(parsed.get("key_id", "")).strip():
         print("Manifest missing key_id", file=sys.stderr)
         return 1
+    version = str(parsed.get("version", "")).strip()
+    tag = str(parsed.get("tag", "")).strip()
+    if not version or not tag or _normalize_version(version) != _normalize_version(tag):
+        print(f"Manifest version/tag mismatch: version={version!r}, tag={tag!r}", file=sys.stderr)
+        return 1
+    artifacts = parsed.get("artifacts")
+    if not isinstance(artifacts, dict) or not artifacts:
+        print("Manifest missing non-empty artifacts map", file=sys.stderr)
+        return 1
+    for platform_key, entry in artifacts.items():
+        if not isinstance(entry, dict):
+            print(f"Artifact entry for '{platform_key}' must be an object", file=sys.stderr)
+            return 1
+        fname = str(entry.get("filename", ""))
+        sha = str(entry.get("sha256", ""))
+        size = entry.get("size")
+        install_kind = str(entry.get("install_kind", "")).strip()
+        if not fname or "/" in fname or "\\" in fname or ".." in fname:
+            print(f"Invalid filename for '{platform_key}': {fname!r}", file=sys.stderr)
+            return 1
+        if len(sha) != 64 or not all(c in "0123456789abcdefABCDEF" for c in sha):
+            print(f"Invalid sha256 for '{platform_key}'", file=sys.stderr)
+            return 1
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            print(f"Invalid size for '{platform_key}': {size!r}", file=sys.stderr)
+            return 1
+        if not install_kind:
+            print(f"Missing install_kind for '{platform_key}'", file=sys.stderr)
+            return 1
 
     print(
         f"Signature verification PASSED for {manifest_path} "
-        f"(version={parsed.get('version')}, key_id={parsed.get('key_id')})"
+        f"(version={version}, tag={tag}, key_id={parsed.get('key_id')})"
     )
     return 0
 
@@ -499,19 +542,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_keygen = sub.add_parser("keygen", help="Generate an offline Ed25519 release keypair")
     p_keygen.add_argument(
         "--key-id",
-        default="eostage-release-2026-v1",
-        help="Logical key identifier (e.g. eostage-release-2026-v1)",
+        default=DEFAULT_KEY_ID,
+        help=f"Logical key identifier (e.g. {DEFAULT_KEY_ID} or {STANDBY_KEY_ID})",
     )
     p_keygen.set_defaults(func=_cmd_keygen)
 
     p_build = sub.add_parser("build", help="Build release-manifest.v1.json from release artifacts")
     p_build.add_argument("--version", required=True)
-    p_build.add_argument("--tag-name", required=True)
+    p_build.add_argument("--tag", required=True, help="Release tag matching version (e.g. v0.1.4)")
     p_build.add_argument("--published-at", default="")
-    p_build.add_argument("--channel", default="stable")
     p_build.add_argument("--min-supported-version", default="0.1.0")
-    p_build.add_argument("--key-id", default="eostage-release-2026-v1")
-    p_build.add_argument("--github-repo", default="eostage/EOStage")
+    p_build.add_argument("--notes-summary-zh", default="")
+    p_build.add_argument("--key-id", default=DEFAULT_KEY_ID)
     p_build.add_argument("--win-exe", default="")
     p_build.add_argument("--macos-app-tar-gz", default="")
     p_build.add_argument("--macos-dmg", default="")

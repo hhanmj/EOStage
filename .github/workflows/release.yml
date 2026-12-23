@@ -605,17 +605,16 @@ jobs:
           EOSTAGE_UPDATE_ED25519_KEY_ID: ${{ secrets.EOSTAGE_UPDATE_ED25519_KEY_ID }}
         run: |
           set -euo pipefail
-          KEY_ID="${EOSTAGE_UPDATE_ED25519_KEY_ID:-eostage-release-2026-v1}"
+          KEY_ID="${EOSTAGE_UPDATE_ED25519_KEY_ID:-eostage-release-2026-primary}"
           TAG_FOR_MANIFEST="${EOSTAGE_TARGET_TAG:-v${EOSTAGE_VERSION}}"
           V1_MANIFEST="release-bundle/release-manifest.v1.json"
           V1_SIG="release-bundle/release-manifest.v1.json.sig"
 
           python3 scripts/sign_release_manifest.py build \
             --version "$EOSTAGE_VERSION" \
-            --tag-name "$TAG_FOR_MANIFEST" \
+            --tag "$TAG_FOR_MANIFEST" \
             --published-at "$EOSTAGE_PUBLISHED_AT" \
             --key-id "$KEY_ID" \
-            --github-repo "${GITHUB_REPOSITORY}" \
             --win-exe "$EOSTAGE_WIN_EXE" \
             --macos-app-tar-gz "$EOSTAGE_MAC_APP_TAR_GZ" \
             --macos-dmg "$EOSTAGE_MAC_DMG" \

@@ -98,12 +98,14 @@ class TestManifestBuildSignVerify(unittest.TestCase):
                     "build",
                     "--version",
                     "0.1.4",
-                    "--tag-name",
+                    "--tag",
                     "v0.1.4",
                     "--published-at",
                     "2026-04-20T00:00:00Z",
+                    "--notes-summary-zh",
+                    "测试签名清单",
                     "--key-id",
-                    "eostage-release-2026-v1",
+                    "eostage-release-2026-primary",
                     "--win-exe",
                     str(win_exe),
                     "--macos-app-tar-gz",
@@ -119,11 +121,29 @@ class TestManifestBuildSignVerify(unittest.TestCase):
             parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(parsed["schema_version"], 1)
             self.assertEqual(parsed["version"], "0.1.4")
-            self.assertEqual(parsed["key_id"], "eostage-release-2026-v1")
-            self.assertIn("windows-x64", parsed["artifacts"])
-            self.assertIn("macos-aarch64", parsed["artifacts"])
-            self.assertIn("macos-aarch64-dmg", parsed["artifacts"])
-            self.assertEqual(parsed["artifacts"]["macos-aarch64"]["kind"], "macos_app_tar_gz")
+            self.assertEqual(parsed["tag"], "v0.1.4")
+            self.assertNotIn("tag_name", parsed)
+            self.assertEqual(parsed["key_id"], "eostage-release-2026-primary")
+            self.assertEqual(parsed["notes_summary_zh"], "测试签名清单")
+            self.assertIn("windows-x86_64-nsis", parsed["artifacts"])
+            self.assertIn("darwin-aarch64-app-tar", parsed["artifacts"])
+            self.assertIn("darwin-aarch64-dmg", parsed["artifacts"])
+            self.assertEqual(
+                parsed["artifacts"]["windows-x86_64-nsis"]["install_kind"],
+                "windows_nsis",
+            )
+            self.assertEqual(
+                parsed["artifacts"]["darwin-aarch64-app-tar"]["install_kind"],
+                "macos_app_tar_gz",
+            )
+            self.assertEqual(
+                parsed["artifacts"]["darwin-aarch64-dmg"]["install_kind"],
+                "macos_dmg",
+            )
+            for entry in parsed["artifacts"].values():
+                self.assertEqual(
+                    set(entry.keys()), {"filename", "sha256", "size", "install_kind"}
+                )
 
             rc = srm.main(
                 [
@@ -212,7 +232,7 @@ class TestManifestBuildSignVerify(unittest.TestCase):
                             "build",
                             "--version",
                             "0.1.5",
-                            "--tag-name",
+                            "--tag",
                             "v0.1.5",
                             "--macos-app-tar-gz",
                             str(tar_file),
@@ -255,6 +275,16 @@ class TestManifestBuildSignVerify(unittest.TestCase):
                 os.environ.pop(env_key, None)
             else:
                 os.environ[env_key] = prev
+
+    def test_mismatched_tag_and_version_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            srm.build_manifest_v1(
+                version="0.1.4",
+                tag="v0.1.5",
+                published_at="2026-04-20T00:00:00Z",
+                key_id=srm.DEFAULT_KEY_ID,
+                artifacts={},
+            )
 
 
 if __name__ == "__main__":

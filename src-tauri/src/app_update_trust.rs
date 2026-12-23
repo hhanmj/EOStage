@@ -26,10 +26,23 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 pub const RELEASE_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const RELEASE_MANIFEST_FILENAME: &str = "release-manifest.v1.json";
+pub const RELEASE_MANIFEST_SIG_FILENAME: &str = "release-manifest.v1.json.sig";
 pub const MAX_RELEASE_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_RELEASE_SIGNATURE_BYTES: usize = 4 * 1024;
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 pub const ED25519_SIGNATURE_LEN: usize = 64;
+
+pub const KEY_ID_PRIMARY: &str = "eostage-release-2026-primary";
+pub const KEY_ID_STANDBY: &str = "eostage-release-2026-standby";
+
+pub const PLATFORM_WINDOWS_X86_64_NSIS: &str = "windows-x86_64-nsis";
+pub const PLATFORM_DARWIN_AARCH64_APP_TAR: &str = "darwin-aarch64-app-tar";
+pub const PLATFORM_DARWIN_AARCH64_DMG: &str = "darwin-aarch64-dmg";
+
+pub const INSTALL_KIND_WINDOWS_NSIS: &str = "windows_nsis";
+pub const INSTALL_KIND_MACOS_APP_TAR_GZ: &str = "macos_app_tar_gz";
+pub const INSTALL_KIND_MACOS_DMG: &str = "macos_dmg";
 
 pub const ERR_UPDATE_SIGNATURE_INVALID: &str = "UPDATE_SIGNATURE_INVALID";
 pub const ERR_UPDATE_DOWNGRADE_BLOCKED: &str = "UPDATE_DOWNGRADE_BLOCKED";
@@ -59,12 +72,12 @@ pub struct TrustedUpdateKey {
 /// verification fails closed with `UPDATE_SIGNATURE_INVALID`.
 pub const TRUSTED_ED25519_KEYS: &[TrustedUpdateKey] = &[
     TrustedUpdateKey {
-        key_id: "eostage-release-2026-primary",
+        key_id: KEY_ID_PRIMARY,
         public_key_bytes: [0u8; ED25519_PUBLIC_KEY_LEN],
         active: false,
     },
     TrustedUpdateKey {
-        key_id: "eostage-release-2026-standby",
+        key_id: KEY_ID_STANDBY,
         public_key_bytes: [0u8; ED25519_PUBLIC_KEY_LEN],
         active: false,
     },
@@ -282,6 +295,8 @@ pub fn verify_release_manifest_with_keys(
         ));
     }
 
+    verify_manifest_matches_tag(&manifest, &manifest.version)?;
+
     if !crate::app_update::is_newer_version(current_version, &manifest.version) {
         return Err(UpdateTrustError::new(
             ERR_UPDATE_DOWNGRADE_BLOCKED,
@@ -304,6 +319,43 @@ pub fn verify_release_manifest_with_keys(
     }
 
     Ok(manifest)
+}
+
+/// Verifies that a signed manifest's `tag` matches the expected release tag
+/// after stripping an optional leading `v`/`V` prefix.
+pub fn verify_manifest_matches_tag(
+    manifest: &ReleaseManifestV1,
+    expected_tag: &str,
+) -> Result<(), UpdateTrustError> {
+    let norm_manifest_tag = manifest
+        .tag
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V');
+    let norm_expected = expected_tag
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V');
+    if norm_manifest_tag.is_empty()
+        || norm_expected.is_empty()
+        || norm_manifest_tag != norm_expected
+    {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            format!(
+                "Release manifest tag '{}' does not match expected tag '{}'.",
+                manifest.tag, expected_tag
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns true if an error message starts with a fail-closed trust-chain error code.
+pub fn is_trust_chain_terminal_error(message: &str) -> bool {
+    message.starts_with(ERR_UPDATE_SIGNATURE_INVALID)
+        || message.starts_with(ERR_UPDATE_DOWNGRADE_BLOCKED)
+        || message.starts_with(ERR_UPDATE_MANIFEST_INVALID)
 }
 
 fn validate_artifact_metadata(
@@ -680,5 +732,203 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn cross_language_python_signed_manifest_verifies_in_rust() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri parent is repo root");
+        let script_path = repo_root.join("scripts").join("sign_release_manifest.py");
+        assert!(
+            script_path.is_file(),
+            "missing signing script at {}",
+            script_path.display()
+        );
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "eostage-cross-lang-ed25519-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let _guard = TempDirGuard(tmp_dir.clone());
+
+        let win_exe = tmp_dir.join("EOStage_0.1.4_x64-setup.exe");
+        let mac_tar = tmp_dir.join("EOStage_0.1.4_aarch64.app.tar.gz");
+        let mac_dmg = tmp_dir.join("EOStage_0.1.4_aarch64.dmg");
+        std::fs::write(&win_exe, b"MZ-cross-lang-win-fixture").expect("write win exe fixture");
+        std::fs::write(&mac_tar, b"\x1f\x8b-cross-lang-tar-fixture").expect("write tar fixture");
+        std::fs::write(&mac_dmg, b"cross-lang-dmg-fixture-koly").expect("write dmg fixture");
+
+        let (kp_primary, pub_primary) = test_keypair(0x42);
+        let (kp_standby, pub_standby) = test_keypair(0x77);
+        let _ = (&kp_primary, &kp_standby);
+        let keys = [
+            TrustedUpdateKey {
+                key_id: KEY_ID_PRIMARY,
+                public_key_bytes: pub_primary,
+                active: true,
+            },
+            TrustedUpdateKey {
+                key_id: KEY_ID_STANDBY,
+                public_key_bytes: pub_standby,
+                active: true,
+            },
+        ];
+
+        let run_build_and_sign = |prefix: &str, key_id: &str, seed_byte: u8| {
+            let manifest_path = tmp_dir.join(format!("{prefix}-manifest.v1.json"));
+            let sig_path = tmp_dir.join(format!("{prefix}-manifest.v1.json.sig"));
+            let seed_b64 = BASE64_STANDARD.encode([seed_byte; 32]);
+
+            let build_status = std::process::Command::new("python3")
+                .arg(&script_path)
+                .args([
+                    "build",
+                    "--version",
+                    "0.1.4",
+                    "--tag",
+                    "v0.1.4",
+                    "--published-at",
+                    "2026-12-25T10:00:00Z",
+                    "--min-supported-version",
+                    "0.1.0",
+                    "--notes-summary-zh",
+                    "Cross-language verification fixture",
+                    "--key-id",
+                    key_id,
+                    "--win-exe",
+                ])
+                .arg(&win_exe)
+                .arg("--macos-app-tar-gz")
+                .arg(&mac_tar)
+                .arg("--macos-dmg")
+                .arg(&mac_dmg)
+                .arg("--output")
+                .arg(&manifest_path)
+                .output()
+                .expect("run sign_release_manifest.py build");
+            assert!(
+                build_status.status.success(),
+                "python build failed: {}",
+                String::from_utf8_lossy(&build_status.stderr)
+            );
+
+            let sign_status = std::process::Command::new("python3")
+                .arg(&script_path)
+                .args(["sign", "--manifest"])
+                .arg(&manifest_path)
+                .arg("--output")
+                .arg(&sig_path)
+                .args(["--private-key-env", "EOSTAGE_TEST_ED25519_SEED"])
+                .env("EOSTAGE_TEST_ED25519_SEED", seed_b64)
+                .output()
+                .expect("run sign_release_manifest.py sign");
+            assert!(
+                sign_status.status.success(),
+                "python sign failed: {}",
+                String::from_utf8_lossy(&sign_status.stderr)
+            );
+
+            let manifest_bytes = std::fs::read(&manifest_path).expect("read manifest bytes");
+            let sig_text = std::fs::read_to_string(&sig_path).expect("read signature text");
+            (manifest_bytes, sig_text)
+        };
+
+        // 1. Primary slot signed by Python verifies in Rust + artifacts match SHA-256 & size.
+        let (primary_bytes, primary_sig) = run_build_and_sign("primary", KEY_ID_PRIMARY, 0x42);
+        let verified =
+            verify_release_manifest_with_keys(&primary_bytes, &primary_sig, "0.1.3", &keys)
+                .expect("python primary-signed manifest must verify in rust");
+        assert_eq!(verified.key_id, KEY_ID_PRIMARY);
+        assert_eq!(verified.version, "0.1.4");
+        assert_eq!(verified.tag, "v0.1.4");
+        verify_manifest_matches_tag(&verified, "v0.1.4").expect("matching tag must pass");
+
+        let win_art = select_manifest_artifact(&verified, PLATFORM_WINDOWS_X86_64_NSIS)
+            .expect("windows artifact present");
+        assert_eq!(win_art.install_kind, INSTALL_KIND_WINDOWS_NSIS);
+        verify_downloaded_artifact(&win_exe, win_art).expect("win exe digest must match");
+
+        let tar_art = select_manifest_artifact(&verified, PLATFORM_DARWIN_AARCH64_APP_TAR)
+            .expect("macos app tar artifact present");
+        assert_eq!(tar_art.install_kind, INSTALL_KIND_MACOS_APP_TAR_GZ);
+        verify_downloaded_artifact(&mac_tar, tar_art).expect("mac tar digest must match");
+
+        let dmg_art = select_manifest_artifact(&verified, PLATFORM_DARWIN_AARCH64_DMG)
+            .expect("macos dmg artifact present");
+        assert_eq!(dmg_art.install_kind, INSTALL_KIND_MACOS_DMG);
+        verify_downloaded_artifact(&mac_dmg, dmg_art).expect("mac dmg digest must match");
+
+        // 2. Standby slot signed by Python verifies in Rust.
+        let (standby_bytes, standby_sig) = run_build_and_sign("standby", KEY_ID_STANDBY, 0x77);
+        let verified_standby =
+            verify_release_manifest_with_keys(&standby_bytes, &standby_sig, "0.1.3", &keys)
+                .expect("python standby-signed manifest must verify in rust");
+        assert_eq!(verified_standby.key_id, KEY_ID_STANDBY);
+
+        // 3. Single-byte tampered manifest bytes fail closed.
+        let mut tampered = primary_bytes.clone();
+        let idx = tampered
+            .windows(7)
+            .position(|w| w == b"fixture")
+            .expect("find fixture substring");
+        tampered[idx] = b'F';
+        assert_eq!(
+            verify_release_manifest_with_keys(&tampered, &primary_sig, "0.1.3", &keys)
+                .expect_err("tampered python manifest must fail closed")
+                .code,
+            ERR_UPDATE_SIGNATURE_INVALID
+        );
+
+        // 4. Wrong key_id fails closed.
+        let (wrong_id_bytes, wrong_id_sig) =
+            run_build_and_sign("wrong-id", "eostage-release-unknown", 0x42);
+        assert_eq!(
+            verify_release_manifest_with_keys(&wrong_id_bytes, &wrong_id_sig, "0.1.3", &keys)
+                .expect_err("unknown key_id must fail closed")
+                .code,
+            ERR_UPDATE_SIGNATURE_INVALID
+        );
+
+        // 5. Downgrade blocked & tag mismatch rejected.
+        assert_eq!(
+            verify_release_manifest_with_keys(&primary_bytes, &primary_sig, "0.1.5", &keys)
+                .expect_err("downgrade must be blocked")
+                .code,
+            ERR_UPDATE_DOWNGRADE_BLOCKED
+        );
+        assert_eq!(
+            verify_manifest_matches_tag(&verified, "v9.9.9")
+                .expect_err("tag mismatch must fail closed")
+                .code,
+            ERR_UPDATE_MANIFEST_INVALID
+        );
+
+        // Signed manifest whose internal tag disagrees with version must fail closed.
+        let mut mismatched_manifest: ReleaseManifestV1 =
+            serde_json::from_slice(&primary_bytes).expect("parse primary manifest");
+        mismatched_manifest.tag = "v9.9.9".to_string();
+        let mismatched_bytes =
+            serde_json::to_vec(&mismatched_manifest).expect("serialize mismatched manifest");
+        let mismatched_sig = sign_bytes(&kp_primary, &mismatched_bytes);
+        assert_eq!(
+            verify_release_manifest_with_keys(&mismatched_bytes, &mismatched_sig, "0.1.3", &keys)
+                .expect_err("mismatched internal tag vs version must fail closed")
+                .code,
+            ERR_UPDATE_MANIFEST_INVALID
+        );
     }
 }
