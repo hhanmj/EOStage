@@ -12175,6 +12175,53 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
   return null;
 }
 
+export interface OpenGeodataDownloadBatchItemRequest {
+  item_id: string;
+  display_name: string;
+  estimated_bytes?: number;
+  acquisition_datetime?: string | null;
+  request: OpenGeodataQueryRequest;
+}
+
+export interface SubmitOpenGeodataDownloadBatchRequest {
+  dataset: string;
+  provider_label?: string | null;
+  output_root: string;
+  bbox?: [number, number, number, number] | null;
+  items: OpenGeodataDownloadBatchItemRequest[];
+}
+
+/**
+ * Non-blocking background submission for open_geodata / external direct-download
+ * datasets (AWS Sentinel-1 GRD, MPC Sentinel-1 RTC COG, etc.). Creates 1 managed
+ * multi-scene task in SQLite immediately and streams live progress/speed/pause/cancel.
+ */
+export async function submitOpenGeodataDownloadBatch(
+  request: SubmitOpenGeodataDownloadBatchRequest,
+): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (
+      bridge?.application &&
+      typeof (bridge.application as any).openGeodataSubmitDownloadBatch === "function"
+    ) {
+      try {
+        return await (bridge.application as any).openGeodataSubmitDownloadBatch(request);
+      } catch (error) {
+        const record = error && typeof error === "object"
+          ? error as Record<string, unknown>
+          : null;
+        return {
+          ok: false,
+          code: typeof record?.code === "string" ? record.code : "V3_OPEN_GEODATA_BATCH_SUBMIT_FAILED",
+          error: formatBridgeErrorValue(error),
+        };
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Non-blocking NISAR AOI subset download submission. Returns immediately
  * ({queued: true}) after the background job is armed; all remote HDF5 HTTP

@@ -3806,6 +3806,7 @@ fn application_error_base(error: insar_application_service::ApplicationServiceEr
                 message_key: "application_service.dem_native_gis_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                update_error: None,
                 diagnostic_context: None,
             };
         }
@@ -3815,6 +3816,7 @@ fn application_error_base(error: insar_application_service::ApplicationServiceEr
                 message_key: "application_service.dem_credential_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                update_error: None,
                 diagnostic_context: None,
             };
         }
@@ -6272,7 +6274,8 @@ pub async fn shell_download_and_apply_app_update(
             Some(on_progress),
         )
         .map_err(|msg| {
-            ShellError::application_service_with_context("APP_UPDATE_INSTALL_FAILED", msg)
+            let structured = crate::app_update::build_structured_update_error(&application, &msg);
+            ShellError::app_update_error(structured)
         })
     })
     .await
@@ -7234,6 +7237,24 @@ pub async fn application_open_geodata_query(
             }
         }
         Ok(result)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_open_geodata_submit_download_batch(
+    window: tauri::WebviewWindow,
+    request: crate::geodata_tools::SubmitExternalDownloadBatchRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let service = app.state::<ApplicationServiceState>().agent_application().0;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::submit_external_download_batch_background(&app, &service, &request)
+            .map_err(|err| {
+                ShellError::application_service_with_context("V3_OPEN_GEODATA_QUERY_FAILED", err)
+            })
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -11628,6 +11649,21 @@ pub fn dispatch_macos_cdp_command(
             let arg_request: crate::geodata_tools::OpenGeodataQueryRequest =
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(application_open_geodata_query(
+                window.clone(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_open_geodata_submit_download_batch" => {
+            let arg_request: crate::geodata_tools::SubmitExternalDownloadBatchRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_open_geodata_submit_download_batch(
                 window.clone(),
                 arg_request,
             )) {

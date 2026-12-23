@@ -1711,18 +1711,65 @@ function MarkdownTableContent({
   );
 }
 
+function containsDisplayMathDelimiter(raw: string): boolean {
+  return raw.includes("$$") || raw.includes("\\[");
+}
+
+function hasDisallowedTitlePunctuation(raw: string): boolean {
+  if (/[。！？!?]/.test(raw)) return true;
+  // Ignore a single leading numeric section marker (e.g. "2. " or "**2. ")
+  // so titles like "**2. 平台数据源检索能力**" or "**1. Sentinel-1A v2.0 参数**" stay valid.
+  const withoutLeadingNumber = raw.replace(/^(?:\*\*)?\d+\.\s+/, "");
+  if (/[.!?]\s+/.test(withoutLeadingNumber)) return true;
+  if (/\.(?:[\u201d"']?\*\*[：:]?|[\u201d"'])?$/.test(raw)) return true;
+  return false;
+}
+
+const CHINESE_SECTION_HEADING_RE = /^[一二三四五六七八九十百]+[、．.]\s*[^：:\n]+$/;
+
+function isTableTitleBlock(block: BlockNode): boolean {
+  if (block.type === "heading") {
+    return !containsDisplayMathDelimiter(block.text);
+  }
+  if (block.type === "paragraph" && block.lines.length === 1) {
+    const raw = block.lines[0].trim();
+    if (raw.length === 0 || containsDisplayMathDelimiter(raw)) return false;
+    if (/^\*\*[^*\n]+\*\*[：:]?$/.test(raw)) {
+      return raw.length <= 80 && !hasDisallowedTitlePunctuation(raw);
+    }
+    if (CHINESE_SECTION_HEADING_RE.test(raw)) {
+      return raw.length <= 60 && !hasDisallowedTitlePunctuation(raw);
+    }
+    return false;
+  }
+  if (block.type === "ol" && block.items.length === 1) {
+    const raw = block.items[0].trim();
+    return (
+      raw.length > 0 &&
+      raw.length <= 60 &&
+      !containsDisplayMathDelimiter(raw) &&
+      !hasDisallowedTitlePunctuation(raw)
+    );
+  }
+  return false;
+}
+
 function MarkdownTableView({
   headers,
   alignments,
   rows,
   keyPrefix,
   sourceMap,
+  titleNode,
+  titleRowClassName,
 }: {
   headers: string[];
   alignments: TableAlignment[];
   rows: string[][];
   keyPrefix: string;
   sourceMap?: ReadonlyMap<string, AgentVerifiedWebSource>;
+  titleNode?: React.ReactNode;
+  titleRowClassName?: string;
 }) {
   const [copiedMd, setCopiedMd] = useState(false);
   const [downloadedCsv, setDownloadedCsv] = useState(false);
@@ -1822,21 +1869,56 @@ function MarkdownTableView({
 
   return (
     <div data-testid="agent-markdown-table" className="my-1.5">
-      <div className="mb-1 flex items-center justify-end">
-        {toolbarButtons(false)}
-      </div>
-      <div
-        data-testid="md-table-scroll-box"
-        className="relative overflow-x-auto max-w-full rounded-lg border border-sp-line"
-      >
-        <MarkdownTableContent
-          headers={headers}
-          alignments={alignments}
-          rows={rows}
-          keyPrefix={keyPrefix}
-          sourceMap={sourceMap}
-        />
-      </div>
+      {titleNode ? (
+        <>
+          <div
+            data-testid="md-table-header-row"
+            className={cn(
+              "mb-1.5 flex items-start justify-between gap-2 min-w-0",
+              titleRowClassName
+            )}
+          >
+            <div className="min-w-0 flex-1 leading-6">{titleNode}</div>
+            <div className="shrink-0 flex h-6 items-center">{toolbarButtons(false)}</div>
+          </div>
+          <div
+            data-testid="md-table-scroll-box"
+            className="relative overflow-x-auto max-w-full rounded-lg border border-sp-line"
+          >
+            <MarkdownTableContent
+              headers={headers}
+              alignments={alignments}
+              rows={rows}
+              keyPrefix={keyPrefix}
+              sourceMap={sourceMap}
+            />
+          </div>
+        </>
+      ) : (
+        <div className="overflow-hidden rounded-lg border border-sp-line bg-sp-card">
+          <div
+            data-testid="md-table-standalone-bar"
+            className="flex items-center justify-between gap-2 border-b border-sp-line bg-sp-surface px-3 py-1 select-none"
+          >
+            <span className="min-w-0 truncate text-xs text-sp-text-muted tabular-nums">
+              {rows.length} 行 × {headers.length} 列
+            </span>
+            <div className="shrink-0 flex h-6 items-center">{toolbarButtons(false)}</div>
+          </div>
+          <div
+            data-testid="md-table-scroll-box"
+            className="relative overflow-x-auto max-w-full"
+          >
+            <MarkdownTableContent
+              headers={headers}
+              alignments={alignments}
+              rows={rows}
+              keyPrefix={keyPrefix}
+              sourceMap={sourceMap}
+            />
+          </div>
+        </div>
+      )}
       {expanded && (
         <ModalOverlay
           closeOnBackdropClick={false}
@@ -2024,6 +2106,8 @@ interface AgentMarkdownBlockItemProps {
   blockKey: string;
   sourceMap?: ReadonlyMap<string, AgentVerifiedWebSource>;
   showTrailingCaret: boolean;
+  titleBlock?: BlockNode;
+  titleBlockKey?: string;
 }
 
 const AgentMarkdownBlockItem = React.memo(function AgentMarkdownBlockItem({
@@ -2031,6 +2115,8 @@ const AgentMarkdownBlockItem = React.memo(function AgentMarkdownBlockItem({
   blockKey,
   sourceMap,
   showTrailingCaret,
+  titleBlock,
+  titleBlockKey,
 }: AgentMarkdownBlockItemProps) {
   switch (block.type) {
     case "heading": {
@@ -2095,7 +2181,51 @@ const AgentMarkdownBlockItem = React.memo(function AgentMarkdownBlockItem({
         </ol>
       );
 
-    case "table":
+    case "table": {
+      let titleNode: React.ReactNode = null;
+      let titleRowClassName: string | undefined;
+      if (titleBlock) {
+        const tKey = titleBlockKey ?? `${blockKey}-title`;
+        if (titleBlock.type === "heading") {
+          const children = renderInlineNodes(parseInlineNodes(titleBlock.text), tKey, sourceMap);
+          if (titleBlock.level === 1) {
+            titleRowClassName = "pt-1";
+            titleNode = (
+              <h2 className="m-0 text-base font-semibold text-sp-text tracking-tight leading-6 break-words">
+                {children}
+              </h2>
+            );
+          } else if (titleBlock.level === 2) {
+            titleRowClassName = "pt-1";
+            titleNode = (
+              <h3 className="m-0 text-sm font-semibold text-sp-text tracking-tight leading-6 break-words">
+                {children}
+              </h3>
+            );
+          } else {
+            titleRowClassName = "pt-0.5";
+            titleNode = (
+              <h4 className="m-0 text-xs font-semibold text-sp-text tracking-tight leading-6 break-words">
+                {children}
+              </h4>
+            );
+          }
+        } else if (titleBlock.type === "paragraph") {
+          titleNode = (
+            <p className="m-0 leading-6 break-words">
+              {renderInlineNodes(parseInlineNodes(titleBlock.lines[0]), `${tKey}-p-0`, sourceMap)}
+            </p>
+          );
+        } else if (titleBlock.type === "ol") {
+          titleNode = (
+            <ol start={titleBlock.start} className="list-decimal pl-5 m-0 leading-6 break-words">
+              <li className="text-sp-text">
+                {renderInlineNodes(parseInlineNodes(titleBlock.items[0]), `${tKey}-oli-0`, sourceMap)}
+              </li>
+            </ol>
+          );
+        }
+      }
       return (
         <MarkdownTableView
           headers={block.headers}
@@ -2103,8 +2233,11 @@ const AgentMarkdownBlockItem = React.memo(function AgentMarkdownBlockItem({
           rows={block.rows}
           keyPrefix={blockKey}
           sourceMap={sourceMap}
+          titleNode={titleNode}
+          titleRowClassName={titleRowClassName}
         />
       );
+    }
 
     case "hr":
       return <hr className="border-0 border-t border-sp-line my-2" />;
@@ -2187,6 +2320,40 @@ export const AgentMarkdownRenderer = React.memo(function AgentMarkdownRenderer({
   const lastBlock = blocks[blocks.length - 1];
   const trailingCaretInParagraph = streaming && lastBlock?.type === "paragraph";
 
+  const renderedBlocks: React.ReactNode[] = [];
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const block = blocks[bIdx];
+    const nextBlock = blocks[bIdx + 1];
+    const key = `md-b-${bIdx}`;
+
+    if (nextBlock?.type === "table" && isTableTitleBlock(block)) {
+      const tableKey = `md-b-${bIdx + 1}`;
+      renderedBlocks.push(
+        <AgentMarkdownBlockItem
+          key={tableKey}
+          block={nextBlock}
+          blockKey={tableKey}
+          titleBlock={block}
+          titleBlockKey={key}
+          sourceMap={sourceMap}
+          showTrailingCaret={false}
+        />
+      );
+      bIdx++;
+      continue;
+    }
+
+    renderedBlocks.push(
+      <AgentMarkdownBlockItem
+        key={key}
+        block={block}
+        blockKey={key}
+        sourceMap={sourceMap}
+        showTrailingCaret={trailingCaretInParagraph && bIdx === blocks.length - 1}
+      />
+    );
+  }
+
   return (
     <div
       data-testid="agent-markdown-renderer"
@@ -2196,18 +2363,7 @@ export const AgentMarkdownRenderer = React.memo(function AgentMarkdownRenderer({
         className
       )}
     >
-      {blocks.map((block, bIdx) => {
-        const key = `md-b-${bIdx}`;
-        return (
-          <AgentMarkdownBlockItem
-            key={key}
-            block={block}
-            blockKey={key}
-            sourceMap={sourceMap}
-            showTrailingCaret={trailingCaretInParagraph && bIdx === blocks.length - 1}
-          />
-        );
-      })}
+      {renderedBlocks}
       {streaming && !trailingCaretInParagraph && (
         <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
       )}
