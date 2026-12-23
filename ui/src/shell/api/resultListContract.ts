@@ -134,10 +134,14 @@ const SAR_ORBITAL_IDS = new Set<string>([
   "science.isro.eos04.mrs-l2b.v1",
   "science.opera.rtc-s1.v1",
   "science.mpc.sentinel-1-rtc.v1",
+  // SWOT KaRIn hydrology products carry projected pass numbers and are
+  // sorted by orbit pass like the SAR orbital domain.
+  "science.swot.l2-hr.hydrology.v1",
   // Legacy / projected aliases
   "bhoonidhi_eos04_mrs_l2b",
   "opera_rtc_s1",
   "mpc_s1_rtc",
+  "swot_l2_hydrology",
   "science.nisar.l.rslc.validated.v1",
   "science.nisar.s.rslc.provisional.v1",
   "science.nisar.l.v1",
@@ -168,6 +172,8 @@ const NO_SPATIAL_STACK_KEY_RESOURCE_IDS = new Set<string>([
   "mpc_s1_rtc",
   "science.isro.eos04.mrs-l2b.v1",
   "bhoonidhi_eos04_mrs_l2b",
+  "science.swot.l2-hr.hydrology.v1",
+  "swot_l2_hydrology",
 ]);
 
 /**
@@ -360,6 +366,41 @@ export function isSceneStackable(
 }
 
 /**
+ * 推导多源混合结果列表（如 Agent 「全部」视图）的同幅 / 同轨分组能力。
+ * 与单源 `resolveResultListCapabilities` 保持一致的领域与空间键边界：
+ * - 无空间键数据集（如 S1 GRD / RTC / ARIA GUNW）在缺少真实 `stackKey` 时不开启分组；
+ * - SAR 支持同幅与同轨；光学瓦片仅在存在真实 `trackKey` 时开启同轨。
+ */
+export function resolveMixedGroupingCapabilities(
+  scenes: readonly SceneRow[],
+  resolveResourceIdForScene?: (scene: SceneRow) => string | null | undefined,
+): { supportsStackGrouping: boolean; supportsTrackGrouping: boolean } {
+  if (scenes.length === 0) {
+    return { supportsStackGrouping: true, supportsTrackGrouping: true };
+  }
+  let supportsStackGrouping = false;
+  let supportsTrackGrouping = false;
+  for (const scene of scenes) {
+    const rid = resolveResourceIdForScene?.(scene) ?? null;
+    const normalizedRid = (rid ?? "").trim().toLowerCase();
+    const hasSpatialKey = stackKey(scene) !== null;
+    if (NO_SPATIAL_STACK_KEY_RESOURCE_IDS.has(normalizedRid) && !hasSpatialKey) {
+      continue;
+    }
+    if (!isSceneStackable(scene, rid)) continue;
+    supportsStackGrouping = true;
+    const knownDomain =
+      (rid ? tryResolveKnownResultListDomain(rid) : null) ??
+      (scene.dataset ? tryResolveKnownResultListDomain(scene.dataset) : null);
+    if (knownDomain === "sar_orbital" || trackKey(scene) !== null) {
+      supportsTrackGrouping = true;
+    }
+    if (supportsStackGrouping && supportsTrackGrouping) break;
+  }
+  return { supportsStackGrouping, supportsTrackGrouping };
+}
+
+/**
  * 若当前 sortState.key 已被数据源或当前结果集裁剪掉，立即归一为当前可用列及默认方向，
  * 避免保留旧键的 asc/desc 状态造成界面箭头错位及首次点击“日期”死点。
  */
@@ -446,10 +487,14 @@ export function resolveResultListCapabilities({
     sortKeys.push({ key, label });
   };
 
+  const normalizedResourceId = (resourceId ?? "").trim().toLowerCase();
+  const isSwot =
+    normalizedResourceId === "science.swot.l2-hr.hydrology.v1" ||
+    normalizedResourceId === "swot_l2_hydrology";
   switch (domain) {
     case "sar_orbital":
       if (!hasScenes || hasDate) pushSort("date", t("mapWorkbench.results.date"));
-      if (!hasScenes || hasPath) pushSort("relativeOrbit", "Path");
+      if (!hasScenes || hasPath) pushSort("relativeOrbit", isSwot ? "Pass" : "Path");
       if (!hasScenes || hasFrame) pushSort("frame", "Frame");
       if (!hasScenes || hasSize) pushSort("size", t("mapWorkbench.results.size"));
       break;

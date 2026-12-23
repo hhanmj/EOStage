@@ -1,4 +1,5 @@
 import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
+import { emitTopToast } from "../ui/TopCenterToast.tsx";
 import React, { useState, useEffect, useId, useMemo, useRef } from "react";
 import {
   ChevronRight,
@@ -15,8 +16,10 @@ import {
   ArrowUpToLine,
   Trash2,
   Loader2,
+  Layers,
 } from "lucide-react";
 import { getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
+import { loadLocalGisPathToMapLayer } from "../../lib/localGisDrop.ts";
 import { useI18n, type MessageKey } from "../../i18n/index.ts";
 import { cn } from "../../lib/utils.ts";
 import { MiddleTruncateText } from "../ui/MiddleTruncateText.tsx";
@@ -435,6 +438,7 @@ export function DownloadTaskRow({
   onOrbitAnnouncement,
   onConfigureAccount,
   onInstallRuntimeComponents,
+  mapWorkspaceId = "manual",
 }: TaskCardProps) {
   const { t } = useI18n();
   const initialEffectiveTotalBytes = resolveTaskEffectiveTotalBytes(
@@ -450,6 +454,7 @@ export function DownloadTaskRow({
   const panelId = useId();
   const [actionError, setActionError] = useState<string | null>(null);
   const [itemBusyKey, setItemBusyKey] = useState<string | null>(null);
+  const [loadingMapItemKey, setLoadingMapItemKey] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<boolean>(false);
   const [scenePage, setScenePage] = useState<{
     taskId: string;
@@ -1204,7 +1209,7 @@ export function DownloadTaskRow({
         : inlineItems;
   const isBurstTask = isSentinel1BurstTask(task, currentNisarItems);
   const displayTitle = normalizeTaskDisplayName(task, currentNisarItems);
-  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const providerLabel = normalizeTaskProviderLabel(task.provider, task);
   const dataChannelLabel = taskDataChannelLabel(task.data_channel);
   const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
   const showDataChannel =
@@ -2396,6 +2401,59 @@ export function DownloadTaskRow({
                             ? t("downloads.row.planningStatus")
                             : t(sceneStatusWord(item.status, isFinalizingItem))}
                         </span>
+                        {!compact &&
+                          !isGacosWebform &&
+                          !isIndependentOrbit &&
+                          item.status === "completed" &&
+                          typeof item.destination === "string" &&
+                          item.destination.trim().length > 0 &&
+                          /\.(?:nc|shp|geojson|json|kml|kmz|tif|tiff|img|jp2|zip)$/i.test(item.destination.trim()) &&
+                          !/\.SAFE\.zip$/i.test(item.destination.trim()) &&
+                          !/^S1[ABCD]_IW_/i.test(item.destination.trim().split(/[\\/]/).pop() || "") && (() => {
+                            const loadKey = item.item_id || item.scene_id;
+                            const isLoadingToMap = loadingMapItemKey === loadKey;
+                            const destPath = item.destination!.trim();
+                            return (
+                              <button
+                                type="button"
+                                data-testid="scene-load-to-map-btn"
+                                disabled={loadingMapItemKey !== null}
+                                onClick={() => {
+                                  setActionError(null);
+                                  setLoadingMapItemKey(loadKey);
+                                  void loadLocalGisPathToMapLayer(destPath, { workspaceId: mapWorkspaceId })
+                                    .then((res) => {
+                                      if (!res.ok) {
+                                        setActionError(res.error);
+                                        return;
+                                      }
+                                      const loadedName =
+                                        res.layer?.title ||
+                                        destPath.split(/[\\/]/).pop() ||
+                                        destPath;
+                                      const notice = t("downloads.row.loadedToMapNotice", { name: loadedName });
+                                      emitTopToast({ text: notice, tone: "success" });
+                                    })
+                                    .catch((err) => {
+                                      setActionError(err instanceof Error ? err.message : String(err));
+                                    })
+                                    .finally(() => {
+                                      setLoadingMapItemKey((cur) => (cur === loadKey ? null : cur));
+                                    });
+                                }}
+                                aria-label={t("downloads.row.loadToMapAria", { scene: item.scene_id })}
+                                title={t("downloads.row.loadToMapTooltip")}
+                                className="flex h-6 items-center gap-1 rounded-sp-sm px-1.5 text-xs text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer shrink-0"
+                              >
+                                {isLoadingToMap ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Layers className="h-3 w-3" />
+                                )}
+                                <span className="hidden sm:inline">{t("downloads.row.loadToMap")}</span>
+                              </button>
+                            );
+                          })()}
                         {!compact &&
                           !isGacosWebform &&
                           !independentOrbit &&

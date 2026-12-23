@@ -1088,3 +1088,92 @@ test("AppUpdateDialog renders mirror badge, failover notice, monotonic sequence 
   fireEvent.click(view.getByTestId("update-dialog-manual-download-btn"));
   await waitFor(() => assert.deepEqual(openedUrls, [gitcode, github]));
 });
+
+test("AppUpdateDialog displays structured error message, collapsible diagnostics, and one-click copy", async () => {
+  const copiedPayloads: string[] = [];
+  const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copiedPayloads.push(text);
+      },
+    },
+  });
+
+  try {
+    const base = createWorkbenchTestDesktopShellBridge();
+    registerTestDesktopShellBridge({
+      ...base,
+      application: {
+        ...base.application,
+        downloadAndApplyAppUpdate: async () => {
+          throw {
+            code: "UPDATE_INSTALLER_LOCKED_BY_AV",
+            message_key: "application_service.invalid_request",
+            update_error: {
+              code: "UPDATE_INSTALLER_LOCKED_BY_AV",
+              stage: "install",
+              userHint: "安装程序被系统安全软件暂时占用",
+              technicalDetail: "UPDATE_INSTALLER_LOCKED_BY_AV: os_error=Some(32)",
+              mirror: "gitcode",
+              proxyMode: "auto",
+            },
+          };
+        },
+      },
+    });
+
+    const view = render(
+      <I18nProvider>
+        <AppUpdateDialog
+          open
+          update={sampleUpdate({ latest_version: "0.2.9" })}
+          onClose={() => {}}
+          onSkipVersion={() => {}}
+        />
+      </I18nProvider>
+    );
+
+    fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+
+    const status = await waitFor(() => view.getByTestId("update-dialog-status"));
+    assert.match(status.textContent ?? "", /安全软件暂时占用/);
+    assert.ok(!(status.textContent ?? "").includes("下载或启动安装程序失败"));
+
+    // Diagnostics panel is collapsed initially
+    assert.equal(view.queryByTestId("update-dialog-diagnostics-panel"), null);
+
+    // Toggle open
+    const toggleBtn = view.getByTestId("update-dialog-diagnostics-toggle");
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+    fireEvent.click(toggleBtn);
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
+
+    const panel = view.getByTestId("update-dialog-diagnostics-panel");
+    assert.match(panel.textContent ?? "", /UPDATE_INSTALLER_LOCKED_BY_AV/);
+    assert.match(panel.textContent ?? "", /install/);
+    assert.match(panel.textContent ?? "", /gitcode/);
+    assert.match(panel.textContent ?? "", /auto/);
+    assert.match(
+      view.getByTestId("update-dialog-diagnostics-detail").textContent ?? "",
+      /os_error=Some\(32\)/
+    );
+
+    // One-click copy
+    const copyBtn = view.getByTestId("update-dialog-diagnostics-copy");
+    fireEvent.click(copyBtn);
+    await waitFor(() => assert.equal(copiedPayloads.length, 1));
+    assert.match(copiedPayloads[0], /Code: UPDATE_INSTALLER_LOCKED_BY_AV/);
+    assert.match(copiedPayloads[0], /Stage: install/);
+    assert.match(copiedPayloads[0], /Mirror: gitcode/);
+    assert.match(copiedPayloads[0], /ProxyMode: auto/);
+    assert.match(copyBtn.textContent ?? "", /已复制/);
+  } finally {
+    if (prevClipboard) {
+      Object.defineProperty(navigator, "clipboard", prevClipboard);
+    } else {
+      delete (navigator as unknown as Record<string, unknown>).clipboard;
+    }
+  }
+});

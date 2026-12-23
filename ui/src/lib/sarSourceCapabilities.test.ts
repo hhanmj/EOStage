@@ -57,7 +57,7 @@ test("ALOS PALSAR remains ALOS-1 legacy while ALOS-2 is a distinct typed source"
 
 test("NISAR exposes the reviewed collection/profile identity and fixed product values", () => {
   const nisar = source("NISAR");
-  assert.equal(nisar.display_name, "NISAR L-band RSLC (Provisional)");
+  assert.equal(nisar.display_name, "NISAR L-band RSLC (Validated + Provisional)");
   assert.equal(nisar.search_kind, "typed_catalog_profile");
   assert.equal(nisar.logical_dataset, "sar.nisar.l.rslc.provisional.v1");
   assert.equal(nisar.provider_id, "asf.nasa.earthdata");

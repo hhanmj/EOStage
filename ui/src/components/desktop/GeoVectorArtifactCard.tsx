@@ -20,6 +20,10 @@ import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 export interface GeoVectorArtifactCardProps {
   toolId: string;
   summary: Record<string, any>;
+  sessionId?: string | null;
+  /** Originating stream event seq used for turn-truncation rollback of pushed layers. */
+  eventSeq?: number | null;
+  runId?: string | null;
   mapWorkspaceId?: MapWorkspaceId;
   onViewOnMap?: () => void;
 }
@@ -42,6 +46,7 @@ function readFeatureCounts(
 export function GeoVectorArtifactCard({
   toolId,
   summary,
+  eventSeq = null,
   mapWorkspaceId = "manual",
   onViewOnMap,
 }: GeoVectorArtifactCardProps) {
@@ -181,7 +186,9 @@ export function GeoVectorArtifactCard({
       profile: artifact.target_profile || "generic",
       id: artifact.job_id,
     });
-    const ok = pushGeoVectorLayerToMap(artifact, title, mapWorkspaceId);
+    const ok = pushGeoVectorLayerToMap(artifact, title, mapWorkspaceId, {
+      createdAtEventSeq: eventSeq,
+    });
     if (ok) {
       setPushedToMap(true);
       onViewOnMap?.();

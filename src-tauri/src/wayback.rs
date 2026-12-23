@@ -1775,6 +1775,9 @@ mod tests {
                 output_crs: None,
                 overlay_source: None,
                 custom_headers: None,
+                session_id: None,
+                origin_event_seq: None,
+                origin_run_id: None,
             };
             let err = crate::geodata_tools::execute_open_geodata_query_with_progress(
                 &tmp_dir,

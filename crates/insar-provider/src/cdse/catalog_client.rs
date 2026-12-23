@@ -49,7 +49,10 @@ impl CdseODataCatalogClient {
                 timeout,
                 network_policy,
                 RouteUse::Production,
-            )?,
+            )?
+            .with_upstream_status_probe(
+                crate::diagnostics::UpstreamStatusProbe::for_provider("cdse", network_policy),
+            ),
         })
     }
 

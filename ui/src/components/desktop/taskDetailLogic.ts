@@ -12,6 +12,7 @@ import {
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
   taskDataChannelLabel,
+  taskDataTypeKey,
 } from "./downloadFilterLogic.ts";
 
 export interface DemDeliverableEntry {
@@ -522,7 +523,11 @@ export function resolveTaskDetailProviderLabel(
     }
   }
 
-  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  if (taskDataTypeKey(task) === "SWOT") {
+    return "NASA PO.DAAC";
+  }
+
+  const providerLabel = normalizeTaskProviderLabel(task.provider, task);
   if (isNonEmptyKnownProvider(providerLabel, unknownChannelLabel)) {
     return providerLabel;
   }

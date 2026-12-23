@@ -70,6 +70,14 @@ pub struct ShellError {
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<Box<SarSearchFailureDiagnostic>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_error: Option<Box<crate::app_update::AppUpdateStructuredError>>,
+    /// Additive provider-outage diagnostic context. Present only when a
+    /// confirmed upstream outage report was cached for the failing provider;
+    /// absent (and omitted from JSON) otherwise, so existing error payloads
+    /// stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_context: Option<Box<insar_core::ErrorDiagnosticContext>>,
 }
 
 impl ShellError {
@@ -79,6 +87,8 @@ impl ShellError {
             message_key: message_key.to_owned(),
             context: None,
             diagnostic: None,
+            update_error: None,
+            diagnostic_context: None,
         }
     }
 
@@ -88,6 +98,8 @@ impl ShellError {
             message_key: message_key.to_owned(),
             context: None,
             diagnostic: None,
+            update_error: None,
+            diagnostic_context: None,
         }
     }
 
@@ -113,6 +125,8 @@ impl ShellError {
             message_key: "application_service.invalid_request".to_owned(),
             context: Some(context),
             diagnostic: None,
+            update_error: None,
+            diagnostic_context: None,
         }
     }
 
@@ -125,6 +139,8 @@ impl ShellError {
             message_key: "application_service.unavailable".to_owned(),
             context: Some(context),
             diagnostic: None,
+            update_error: None,
+            diagnostic_context: None,
         }
     }
 
@@ -138,7 +154,29 @@ impl ShellError {
             message_key: "application_service.unavailable".to_owned(),
             context,
             diagnostic: Some(Box::new(diagnostic)),
+            update_error: None,
+            diagnostic_context: None,
         }
+    }
+
+    pub fn app_update_error(structured: crate::app_update::AppUpdateStructuredError) -> Self {
+        let code = structured.code.clone();
+        let context = serde_json::to_string(&structured)
+            .unwrap_or_else(|_| structured.technical_detail.clone());
+        Self {
+            code,
+            message_key: "application_service.invalid_request".to_owned(),
+            context: Some(context),
+            diagnostic: None,
+            update_error: Some(Box::new(structured)),
+            diagnostic_context: None,
+        }
+    }
+
+    /// Attaches the additive upstream outage diagnostic context.
+    pub fn with_diagnostic_context(mut self, context: insar_core::ErrorDiagnosticContext) -> Self {
+        self.diagnostic_context = Some(Box::new(context));
+        self
     }
 }
 

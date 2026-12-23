@@ -20,5 +20,8 @@ pub mod sparse_grid;
 mod umm;
 
 pub use alos2::{classify_alos2_assets, map_alos2_umm_granule, Alos2AssetGraph};
-pub use nisar::{classify_nisar_assets, map_nisar_rslc_umm_granule, NisarAssetGraph};
+pub use nisar::{
+    classify_nisar_assets, map_nisar_rslc_umm_granule, map_nisar_rslc_umm_granule_any_tier,
+    NisarAssetGraph,
+};
 pub use umm::CmrGranuleEnvelope;
