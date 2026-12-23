@@ -817,6 +817,7 @@ fn local_file_export<S: UnifiedApplication>(
 /// Only tools registered by the catalog are executable. Approval is enforced by
 /// `Executor` before `submit` is reached; this port checks catalog tier and
 /// bounded arguments again so it is never a generic command passthrough.
+#[derive(Clone)]
 pub struct HostPort<S> {
     service: S,
     isolate_working_aoi: bool,

@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { AgentLiveDeltaPayload } from "@/shell/api/agentBridgeTypes";
 
 export interface LiveDeltaState {
+  sessionId?: string | null;
   runId: string;
   stepIndex: number;
   thinkingStatus: "idle" | "thinking" | "done";
@@ -62,13 +63,16 @@ export function reduceLiveDelta(
   payload: AgentLiveDeltaPayload,
   ensureStartedAt: (runId: string, candidate: number | null) => number
 ): LiveDeltaState {
+  const payloadSessionId = payload.session_id ?? null;
   const sameStep =
     prev !== null &&
+    (prev.sessionId ?? null) === payloadSessionId &&
     prev.runId === payload.run_id &&
     prev.stepIndex === payload.step_index;
   const base: LiveDeltaState = sameStep
     ? prev
     : {
+        sessionId: payloadSessionId,
         runId: payload.run_id,
         stepIndex: payload.step_index,
         thinkingStatus: "idle",
@@ -207,12 +211,14 @@ export function useLiveDelta(store: LiveDeltaStore): LiveDeltaState | null {
 
 export function hasLiveDeltaContent(
   delta: LiveDeltaState | null,
-  activeRunId: string | null
+  activeRunId: string | null,
+  activeSessionId?: string | null
 ): boolean {
   return Boolean(
     activeRunId &&
       delta &&
       delta.runId === activeRunId &&
+      (!activeSessionId || !delta.sessionId || delta.sessionId === activeSessionId) &&
       (delta.thinkingStatus === "thinking" ||
         delta.thinkingText.trim().length > 0 ||
         delta.assistantText.trim().length > 0)
@@ -220,9 +226,21 @@ export function hasLiveDeltaContent(
 }
 
 export function extractLiveSummaryPreview(
-  delta: LiveDeltaState | null
+  delta: LiveDeltaState | null,
+  expectedRunId?: string | null,
+  expectedSessionId?: string | null
 ): string | null {
   if (!delta || delta.thinkingText.trim().length === 0) return null;
+  if (expectedRunId !== undefined && (!expectedRunId || delta.runId !== expectedRunId)) {
+    return null;
+  }
+  if (
+    expectedSessionId !== undefined &&
+    delta.sessionId != null &&
+    (!expectedSessionId || delta.sessionId !== expectedSessionId)
+  ) {
+    return null;
+  }
   return (
     delta.thinkingText
       .trim()

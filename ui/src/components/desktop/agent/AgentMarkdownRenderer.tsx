@@ -1881,13 +1881,57 @@ function MarkdownTableView({
  * still receiving tokens. Guarantees O(T) incremental block parsing during
  * streaming instead of O(T^2) full-document re-parsing on every chunk.
  */
-export function splitStreamingMarkdownPrefix(markdown: string): {
+function updateThinkTagState(line: string, currentlyInThink: boolean): boolean {
+  let inThink = currentlyInThink;
+  let i = 0;
+  const len = line.length;
+  while (i < len) {
+    if (!inThink && line[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < len && line[tickEnd] === "`") tickEnd++;
+      const ticks = line.slice(i, tickEnd);
+      const closeIdx = line.indexOf(ticks, tickEnd);
+      if (closeIdx !== -1) {
+        i = closeIdx + ticks.length;
+        continue;
+      }
+      i = tickEnd;
+      continue;
+    }
+    if (line[i] === "<") {
+      const rest = line.slice(i);
+      if (!inThink) {
+        const openMatch = /^<(?:think|thinking)(?:\s[^>]*)?>/i.exec(rest);
+        if (openMatch) {
+          inThink = true;
+          i += openMatch[0].length;
+          continue;
+        }
+      } else {
+        const closeMatch = /^<\/(?:think|thinking)\s*>/i.exec(rest);
+        if (closeMatch) {
+          inThink = false;
+          i += closeMatch[0].length;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  return inThink;
+}
+
+export function splitStreamingMarkdownPrefix(
+  markdown: string,
+  options?: { trackThinkTags?: boolean }
+): {
   stablePrefix: string;
   activeTail: string;
 } {
   if (!markdown) {
     return { stablePrefix: "", activeTail: "" };
   }
+  const trackThinkTags = options?.trackThinkTags ?? true;
   const normalized = markdown.replace(/\r\n/g, "\n");
   let offset = 0;
   let lastSafeSplit = 0;
@@ -1904,49 +1948,48 @@ export function splitStreamingMarkdownPrefix(markdown: string): {
     const trimmed = line.trim();
     const nextOffset = nlIdx === -1 ? normalized.length : nlIdx + 1;
 
-    // Track inline <think>/<thinking> boundaries defensively
-    if (!openFenceChar) {
-      const lower = trimmed.toLowerCase();
-      if (lower.includes("<think>") || lower.includes("<thinking>")) {
-        inThinkTag = true;
-      }
-      if (lower.includes("</think>") || lower.includes("</thinking>")) {
-        inThinkTag = false;
-      }
-    }
-
-    // Track fenced code blocks (``` or ~~~)
+    // 1. Inside an open fenced code block: only a matching closing fence exits.
     if (openFenceChar) {
-      const closeRe =
-        openFenceChar === "`"
-          ? new RegExp(`^\`{${openFenceLen},}\\s*$`)
-          : new RegExp(`^~{${openFenceLen},}\\s*$`);
-      if (closeRe.test(trimmed)) {
+      const closeRe = new RegExp(`^[ \\t]*${openFenceChar}{${openFenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
         openFenceChar = null;
         openFenceLen = 0;
       }
+    } else if (inDollarMath) {
+      // 2a. Inside an open $$ display math block: match parseMarkdownBlocks (indexOf("$$")).
+      if (line.indexOf("$$") !== -1) {
+        inDollarMath = false;
+      }
+    } else if (inBracketMath) {
+      // 2b. Inside an open \[ display math block: match parseMarkdownBlocks (indexOf("\\]")).
+      if (line.indexOf("\\]") !== -1) {
+        inBracketMath = false;
+      }
     } else {
-      const openMatch = trimmed.match(/^(`{3,}|~{3,})/);
-      if (openMatch) {
-        openFenceChar = openMatch[1][0] as "`" | "~";
-        openFenceLen = openMatch[1].length;
-      } else {
-        // Track display math blocks ($$...$$ and \[...\])
-        if (trimmed === "$$") {
-          inDollarMath = !inDollarMath;
-        } else if (
-          trimmed.startsWith("$$") &&
-          (!trimmed.endsWith("$$") || trimmed.length === 2)
-        ) {
-          inDollarMath = !inDollarMath;
-        } else if (trimmed.endsWith("$$") && inDollarMath) {
-          inDollarMath = false;
-        }
+      // 3. Track inline <think>/<thinking> boundaries outside fences/math (skipping inline code).
+      if (trackThinkTags) {
+        inThinkTag = updateThinkTagState(line, inThinkTag);
+      }
 
-        if (trimmed.startsWith("\\[") && !trimmed.includes("\\]")) {
-          inBracketMath = true;
-        } else if (inBracketMath && trimmed.includes("\\]")) {
-          inBracketMath = false;
+      if (!inThinkTag) {
+        // 4. Match parseMarkdownBlocks fence rule verbatim (CommonMark: no backticks in backtick info string).
+        const fenceMatch = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+        if (fenceMatch && (!fenceMatch[1].startsWith("`") || !fenceMatch[2].includes("`"))) {
+          openFenceChar = fenceMatch[1][0] as "`" | "~";
+          openFenceLen = fenceMatch[1].length;
+        } else if (trimmed.startsWith("\\[") || trimmed.startsWith("$$")) {
+          // 5. Match parseMarkdownBlocks display math rule verbatim.
+          const isDollar = trimmed.startsWith("$$");
+          const openMarker = isDollar ? "$$" : "\\[";
+          const closeMarker = isDollar ? "$$" : "\\]";
+          const afterOpen = trimmed.slice(openMarker.length);
+          if (afterOpen.indexOf(closeMarker) === -1) {
+            if (isDollar) {
+              inDollarMath = true;
+            } else {
+              inBracketMath = true;
+            }
+          }
         }
       }
     }
@@ -2116,7 +2159,11 @@ export const AgentMarkdownRenderer = React.memo(function AgentMarkdownRenderer({
       incrementalCacheRef.current = { prefix: "", blocks: [] };
       return parseMarkdownBlocks(answerMarkdown);
     }
-    const { stablePrefix, activeTail } = splitStreamingMarkdownPrefix(answerMarkdown);
+    // splitInlineThink has already stripped real <think>/<thinking> blocks and
+    // unclosed tails from answerMarkdown, so residual literals cannot poison O(T) splitting.
+    const { stablePrefix, activeTail } = splitStreamingMarkdownPrefix(answerMarkdown, {
+      trackThinkTags: false,
+    });
     const cache = incrementalCacheRef.current;
     let stableBlocks = cache.blocks;
     if (stablePrefix !== cache.prefix) {

@@ -29,7 +29,11 @@ import {
   AgentMarkdownRenderer,
   splitStreamingMarkdownPrefix,
 } from "./AgentMarkdownRenderer";
-import { createLiveDeltaStore } from "./liveDeltaStore";
+import {
+  createLiveDeltaStore,
+  extractLiveSummaryPreview,
+  hasLiveDeltaContent,
+} from "./liveDeltaStore";
 
 const rafQueue: Array<() => void> = [];
 if (typeof window !== "undefined") {
@@ -472,4 +476,305 @@ test("Historical turns wrapped in React.memo incur strictly 0 re-renders during 
 
   view.unmount();
   store.dispose();
+});
+
+test("splitStreamingMarkdownPrefix matches parseMarkdownBlocks on inline backticks, $$ math, and literal <think>", () => {
+  // 1. Inline triple-backtick span must NOT open a fenced code block.
+  const inlineTripleBacktick = [
+    "Format ```json``` is supported.",
+    "",
+    "```",
+    "line 1",
+    "",
+    "line 2",
+    "```",
+    "",
+    "Trailing paragraph.",
+  ].join("\n");
+  const openMidCode = [
+    "Format ```json``` is supported.",
+    "",
+    "```",
+    "line 1",
+    "",
+    "line 2",
+  ].join("\n");
+  const splitMidCode = splitStreamingMarkdownPrefix(openMidCode);
+  assert.equal(splitMidCode.stablePrefix, "Format ```json``` is supported.\n\n");
+  assert.equal(splitMidCode.activeTail, "```\nline 1\n\nline 2");
+  const splitAfterCode = splitStreamingMarkdownPrefix(inlineTripleBacktick);
+  assert.equal(splitAfterCode.activeTail, "Trailing paragraph.");
+
+  // 2. Inline $$...$$ sentence stays closed; subsequent multi-line $$ block
+  // with internal blank line must NOT split mid-math, and trailing text after $$ closes.
+  const mathMidStream = [
+    "$$E = mc^2$$ is famous.",
+    "",
+    "$$",
+    "a = 1",
+    "",
+    "b = 2",
+  ].join("\n");
+  const splitMidMath = splitStreamingMarkdownPrefix(mathMidStream);
+  assert.equal(splitMidMath.stablePrefix, "$$E = mc^2$$ is famous.\n\n");
+  assert.equal(splitMidMath.activeTail, "$$\na = 1\n\nb = 2");
+
+  const mathClosedWithSuffix = [
+    mathMidStream,
+    "a + b $$, or $$.",
+    "",
+    "Done.",
+  ].join("\n");
+  const splitAfterMath = splitStreamingMarkdownPrefix(mathClosedWithSuffix);
+  assert.equal(splitAfterMath.activeTail, "Done.");
+
+  // 3. Literal <think> in inline code must NOT poison inThinkTag; <think attr>
+  // and </think > and </think>...<think> must track accurately.
+  const literalInlineThink = "Raw `<think>` tags are literal.\n\nNext paragraph.\n\nTail.";
+  const splitLiteralThink = splitStreamingMarkdownPrefix(literalInlineThink);
+  assert.equal(
+    splitLiteralThink.stablePrefix,
+    "Raw `<think>` tags are literal.\n\nNext paragraph.\n\n"
+  );
+  assert.equal(splitLiteralThink.activeTail, "Tail.");
+
+  const attrThinkOpen = "Before.\n\n<think lang=\"en\">\nLine 1\n\nLine 2";
+  assert.equal(splitStreamingMarkdownPrefix(attrThinkOpen).stablePrefix, "Before.\n\n");
+
+  const attrThinkClosed = "Before.\n\n<think lang=\"en\">done</think >\n\nAfter.\n\nTail.";
+  assert.equal(splitStreamingMarkdownPrefix(attrThinkClosed).activeTail, "Tail.");
+
+  const reopenSameLine = "Before.\n\n<think>a</think> mid <think>b\n\nstill thinking";
+  assert.equal(splitStreamingMarkdownPrefix(reopenSameLine).stablePrefix, "Before.\n\n");
+
+  // Incremental AgentMarkdownRenderer output must match static render verbatim.
+  const fullMarkdown = [
+    "Format ```json``` is supported.",
+    "",
+    "```",
+    "x = 1",
+    "",
+    "y = 2",
+    "```",
+    "",
+    "$$E = mc^2$$ is famous.",
+    "",
+    "$$",
+    "a = 1",
+    "",
+    "b = 2",
+    "a + b $$, or $$.",
+    "",
+    "Raw `<think>` tags stay visible.",
+  ].join("\n");
+
+  const staticView = render(<AgentMarkdownRenderer content={fullMarkdown} streaming={false} />);
+  const expectedText = staticView.container.textContent;
+  staticView.unmount();
+
+  const incView = render(<AgentMarkdownRenderer content="" streaming={true} />);
+  for (let end = 1; end <= fullMarkdown.length; end += 7) {
+    incView.rerender(
+      <AgentMarkdownRenderer content={fullMarkdown.slice(0, end)} streaming={true} />
+    );
+  }
+  incView.rerender(<AgentMarkdownRenderer content={fullMarkdown} streaming={true} />);
+  const streamedText = incView.container.textContent;
+  incView.unmount();
+
+  assert.equal(streamedText, expectedText);
+});
+
+test("switching between two concurrently running sessions never leaks liveDeltaStore across sessions", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  const eventsBySession: Record<string, AgentStreamEvent[]> = {
+    "sess-a": [
+      {
+        seq: 1,
+        ts: "2026-12-23T00:00:00Z",
+        kind: "message",
+        payload: { role: "user", text: "Question in A", run_id: "run-a" },
+      },
+      {
+        seq: 2,
+        ts: "2026-12-23T00:00:01Z",
+        kind: "tool_round",
+        payload: {
+          run_id: "run-a",
+          step_index: 0,
+          call_id: "tc-a",
+          tool_id: "gee_catalog_search",
+          status: "running",
+          summary: "Searching A",
+          summary_zh: "Searching A",
+        },
+      },
+    ],
+    "sess-b": [
+      {
+        seq: 1,
+        ts: "2026-12-23T00:00:02Z",
+        kind: "message",
+        payload: { role: "user", text: "Question in B", run_id: "run-b" },
+      },
+      {
+        seq: 2,
+        ts: "2026-12-23T00:00:03Z",
+        kind: "tool_round",
+        payload: {
+          run_id: "run-b",
+          step_index: 0,
+          call_id: "tc-b",
+          tool_id: "admin_boundary_search",
+          status: "running",
+          summary: "Searching B",
+          summary_zh: "Searching B",
+        },
+      },
+    ],
+  };
+
+  const agent = {
+    channelsGet: async () => [defaultChannel],
+    channelsModels: async () => ["deepseek-reasoner"],
+    channelsProbeDraft: async () => ({
+      result: { ok: true, code: null, status: null, model_count: 1 },
+      models: ["deepseek-reasoner"],
+    }),
+    channelsSave: async () => [defaultChannel],
+    sessionsList: async () => [
+      {
+        session_id: "sess-a",
+        title: "Session A",
+        created_at: "2026-12-23T00:00:00Z",
+        updated_at: "2026-12-23T00:00:01Z",
+        run_count: 1,
+        pinned: false,
+        archived: false,
+        workspace_id: null,
+        last_message_preview: "Question in A",
+      },
+      {
+        session_id: "sess-b",
+        title: "Session B",
+        created_at: "2026-12-23T00:00:02Z",
+        updated_at: "2026-12-23T00:00:03Z",
+        run_count: 1,
+        pinned: false,
+        archived: false,
+        workspace_id: null,
+        last_message_preview: "Question in B",
+      },
+    ],
+    workspacesList: async () => [],
+    runsList: async (sessionId: string) => [
+      {
+        run_id: sessionId === "sess-a" ? "run-a" : "run-b",
+        session_id: sessionId,
+        status: "running",
+        started_at: "2026-12-23T00:00:00Z",
+        ended_at: null,
+        model_route: "deepseek-reasoner",
+      },
+    ],
+    streamPoll: async (sessionId: string, cursor: number) => {
+      const list = eventsBySession[sessionId] ?? [];
+      return { events: cursor === 0 ? list : [], cursor: list.length };
+    },
+    sessionWork: async () => [],
+    sessionWorkspaceState: async () => null,
+    activityStatus: async () => ({ active_runs: 2, active_tasks: 0 }),
+    permissionModeGet: async () => ({
+      global: "confirm_changes",
+      effective: "confirm_changes",
+      session_override: null,
+    }),
+    permissionModeSet: async () => ({
+      global: "confirm_changes",
+      effective: "confirm_changes",
+      session_override: null,
+    }),
+    extensionStatus: async () => ({ skills: [], plugins: [], connectors: [] }),
+  } as unknown as DesktopAgentBridge;
+
+  registerTestDesktopShellBridge({ ...base, agent });
+  try {
+    // Store-level guards: non-matching runId/sessionId snapshots must return null/false.
+    const foreignSnap = {
+      sessionId: "sess-a",
+      runId: "run-a",
+      stepIndex: 0,
+      thinkingStatus: "thinking" as const,
+      thinkingText: "SECRET_SESSION_A_THINKING",
+      startedAtMs: 1000,
+      durationMs: null,
+      assistantText: "SECRET_SESSION_A_ANSWER",
+    };
+    assert.equal(extractLiveSummaryPreview(foreignSnap, "run-b", "sess-b"), null);
+    assert.equal(hasLiveDeltaContent(foreignSnap, "run-b", "sess-b"), false);
+    assert.equal(hasLiveDeltaContent(foreignSnap, "run-a", "sess-b"), false);
+    assert.equal(
+      extractLiveSummaryPreview(foreignSnap, "run-a", "sess-a"),
+      "SECRET_SESSION_A_THINKING"
+    );
+
+    const view = render(<DesktopAgentWorkbench openSessionId="sess-a" />);
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("Question in A"));
+    });
+
+    await act(async () => {
+      emitLocalDesktopHostEvent("agent:live-delta", {
+        session_id: "sess-a",
+        run_id: "run-a",
+        step_index: 0,
+        kind: "thinking",
+        delta: "SECRET_SESSION_A_THINKING",
+      });
+      flushAnimationFrames();
+    });
+
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("SECRET_SESSION_A_THINKING"));
+    });
+
+    await act(async () => {
+      emitLocalDesktopHostEvent("agent:live-delta", {
+        session_id: "sess-a",
+        run_id: "run-a",
+        step_index: 0,
+        kind: "text",
+        delta: "SECRET_SESSION_A_ANSWER",
+      });
+      flushAnimationFrames();
+    });
+
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("SECRET_SESSION_A_ANSWER"));
+    });
+
+    // Switch directly via Alt+ArrowDown (bypasses onOpenSession callback!).
+    act(() => {
+      window.dispatchEvent(
+        new window.KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true })
+      );
+    });
+
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("Question in B"));
+    });
+    assert.ok(
+      !view.container.textContent?.includes("SECRET_SESSION_A_THINKING"),
+      "Session A thinking text must NOT leak into Session B"
+    );
+    assert.ok(
+      !view.container.textContent?.includes("SECRET_SESSION_A_ANSWER"),
+      "Session A streamed answer must NOT leak into Session B"
+    );
+
+    view.unmount();
+  } finally {
+    cleanup();
+    clearTestDesktopShellBridge();
+  }
 });

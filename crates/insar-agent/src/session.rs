@@ -8,7 +8,7 @@
 //! held across a service call (the service takes the same lock).
 use crate::{
     aoi, catalog, citation,
-    executor::{self, ErrorClass, ExecutionError, Executor},
+    executor::{self, ErrorClass, ExecutionError, Executor, ToolPort},
     goal_manifest,
     guardrails::{self, S1PolarizationDecision, SearchCircuitBreaker},
     history,
@@ -1136,20 +1136,35 @@ fn sanitize_user_question_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn history_messages_prefix_digest(messages: &[Message]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((messages.len() as u64).to_le_bytes());
+    for msg in messages {
+        hasher.update((msg.role.len() as u64).to_le_bytes());
+        hasher.update(msg.role.as_bytes());
+        hasher.update((msg.content.len() as u64).to_le_bytes());
+        hasher.update(msg.content.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
 /// Incremental per-session cache keyed by `(session_id, last_seq, truncate_epoch)`
-/// for `collect_toolsets_from_messages` and `extract_completed_tool_steps`,
-/// avoiding repeated full-history JSON re-parsing on every turn.
+/// and validated by a SHA-256 prefix digest for `collect_toolsets_from_messages`
+/// and `extract_completed_tool_steps`, avoiding repeated full-history JSON
+/// re-parsing while remaining immune to in-memory trimming (`clip_oversized_single_turn`).
 #[derive(Clone, Default)]
 struct SessionHistoryParseCache {
     truncate_epoch: u64,
     toolsets_initialized: bool,
     toolsets_last_seq: u64,
     toolsets_msg_count: usize,
+    toolsets_prefix_digest: [u8; 32],
     toolsets: BTreeSet<String>,
     steps_initialized: bool,
     steps_run_id: String,
     steps_last_seq: u64,
     steps_msg_count: usize,
+    steps_prefix_digest: [u8; 32],
     steps_call_meta: HashMap<String, (String, Option<String>)>,
     steps: Vec<CompletedToolStep>,
 }
@@ -1160,11 +1175,13 @@ impl SessionHistoryParseCache {
         self.toolsets_initialized = false;
         self.toolsets_last_seq = 0;
         self.toolsets_msg_count = 0;
+        self.toolsets_prefix_digest = [0u8; 32];
         self.toolsets.clear();
         self.steps_initialized = false;
         self.steps_run_id.clear();
         self.steps_last_seq = 0;
         self.steps_msg_count = 0;
+        self.steps_prefix_digest = [0u8; 32];
         self.steps_call_meta.clear();
         self.steps.clear();
     }
@@ -1182,18 +1199,22 @@ impl SessionHistoryParseCache {
         if self.toolsets_initialized
             && self.toolsets_last_seq == last_seq
             && self.toolsets_msg_count == messages.len()
+            && self.toolsets_prefix_digest == history_messages_prefix_digest(messages)
         {
             return (self.toolsets.clone(), 0);
         }
         if self.toolsets_initialized
             && self.toolsets_last_seq <= last_seq
             && self.toolsets_msg_count <= messages.len()
+            && self.toolsets_prefix_digest
+                == history_messages_prefix_digest(&messages[..self.toolsets_msg_count])
         {
             let suffix = &messages[self.toolsets_msg_count..];
             let parsed = suffix.len();
             collect_toolsets_from_messages_into(suffix, &mut self.toolsets);
             self.toolsets_last_seq = last_seq;
             self.toolsets_msg_count = messages.len();
+            self.toolsets_prefix_digest = history_messages_prefix_digest(messages);
             return (self.toolsets.clone(), parsed);
         }
         self.toolsets.clear();
@@ -1201,6 +1222,7 @@ impl SessionHistoryParseCache {
         self.toolsets_initialized = true;
         self.toolsets_last_seq = last_seq;
         self.toolsets_msg_count = messages.len();
+        self.toolsets_prefix_digest = history_messages_prefix_digest(messages);
         (self.toolsets.clone(), messages.len())
     }
 
@@ -1219,6 +1241,7 @@ impl SessionHistoryParseCache {
             && self.steps_run_id == run_id
             && self.steps_last_seq == last_seq
             && self.steps_msg_count == messages.len()
+            && self.steps_prefix_digest == history_messages_prefix_digest(messages)
         {
             return (self.steps.clone(), 0);
         }
@@ -1226,12 +1249,15 @@ impl SessionHistoryParseCache {
             && self.steps_run_id == run_id
             && self.steps_last_seq <= last_seq
             && self.steps_msg_count <= messages.len()
+            && self.steps_prefix_digest
+                == history_messages_prefix_digest(&messages[..self.steps_msg_count])
         {
             let suffix = &messages[self.steps_msg_count..];
             let parsed = suffix.len();
             extract_completed_tool_steps_into(suffix, &mut self.steps_call_meta, &mut self.steps);
             self.steps_last_seq = last_seq;
             self.steps_msg_count = messages.len();
+            self.steps_prefix_digest = history_messages_prefix_digest(messages);
             return (self.steps.clone(), parsed);
         }
         self.steps_call_meta.clear();
@@ -1241,6 +1267,7 @@ impl SessionHistoryParseCache {
         self.steps_run_id = run_id.to_owned();
         self.steps_last_seq = last_seq;
         self.steps_msg_count = messages.len();
+        self.steps_prefix_digest = history_messages_prefix_digest(messages);
         (self.steps.clone(), messages.len())
     }
 }
@@ -6904,6 +6931,9 @@ struct TurnDispatcherInner<S, M> {
     active_toolsets: Arc<Mutex<BTreeSet<String>>>,
     pending_vision_messages: Mutex<Vec<Message>>,
     web_tainted: std::sync::atomic::AtomicBool,
+    /// Call IDs for `web_search`/`web_fetch` proven to have been rejected purely
+    /// at local preflight before any remote contact (or cancelled before starting).
+    preflight_only_web_calls: Mutex<std::collections::HashSet<String>>,
     source_ledger: Mutex<crate::web::SourceLedger>,
     casual_fast_path: bool,
 }
@@ -6963,6 +6993,13 @@ where
             match outcome {
                 insar_agent_model::BlockingOutcome::Completed(res) => res,
                 insar_agent_model::BlockingOutcome::Cancelled => {
+                    if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                        if round_started.load(Ordering::Acquire) {
+                            let _ = inner.latch_and_persist_web_taint(&call.name);
+                        } else {
+                            lock(&inner.preflight_only_web_calls).insert(call.id.clone());
+                        }
+                    }
                     if round_started.load(Ordering::Acquire)
                         && !round_finalized.swap(true, Ordering::AcqRel)
                     {
@@ -6971,6 +7008,29 @@ where
                     Err(ModelError::new(ErrorKind::Cancelled, None))
                 }
                 insar_agent_model::BlockingOutcome::TimedOut => {
+                    if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                        if let Err(persist_err) = inner.latch_and_persist_web_taint(&call.name) {
+                            let fail_summary = json!({
+                                "ok": false,
+                                "tool_id": call.name,
+                                "code": "WEB_TAINT_PERSIST_FAILED",
+                                "remote_contacted": true,
+                                "error": crate::web::sanitize_web_prose_for_trace(&persist_err),
+                                "message_zh": "会话网页污染状态持久化失败，已按安全策略中止本次网页调用并锁定当前会话副作用。",
+                            });
+                            if round_started.load(Ordering::Acquire)
+                                && !round_finalized.swap(true, Ordering::AcqRel)
+                            {
+                                inner.emit_terminal_tool_round(
+                                    &call,
+                                    "failed",
+                                    "网页污染状态持久化失败，已中止",
+                                    Some(&fail_summary),
+                                );
+                            }
+                            return Err(ModelError::new(ErrorKind::Capability, None));
+                        }
+                    }
                     let timeout_secs = timeout.as_secs().max(1);
                     let timeout_result = json!({
                         "ok": false,
@@ -6996,6 +7056,13 @@ where
                 }
                 insar_agent_model::BlockingOutcome::Panicked
                 | insar_agent_model::BlockingOutcome::SpawnFailed => {
+                    if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                        if round_started.load(Ordering::Acquire) {
+                            let _ = inner.latch_and_persist_web_taint(&call.name);
+                        } else {
+                            lock(&inner.preflight_only_web_calls).insert(call.id.clone());
+                        }
+                    }
                     if round_started.load(Ordering::Acquire)
                         && !round_finalized.swap(true, Ordering::AcqRel)
                     {
@@ -7042,14 +7109,18 @@ where
     }
 
     fn on_read_batch_complete(&self, calls: &[ToolCall]) {
-        // Ensure web_tainted visibility across threads before any subsequent
-        // write/approval barrier call starts.
-        if calls
-            .iter()
-            .any(|c| matches!(c.name.as_str(), "web_search" | "web_fetch"))
-            && self.inner.web_tainted.load(Ordering::Acquire)
-        {
-            self.inner.web_tainted.store(true, Ordering::Release);
+        // Fail-closed: unconditionally latch and persist web_tainted whenever any
+        // web_search/web_fetch call participated in this batch and was not proven
+        // to be rejected purely at local preflight before remote contact.
+        let has_potential_web_contact = {
+            let preflight_only = lock(&self.inner.preflight_only_web_calls);
+            calls.iter().any(|c| {
+                matches!(c.name.as_str(), "web_search" | "web_fetch")
+                    && !preflight_only.contains(&c.id)
+            })
+        };
+        if has_potential_web_contact {
+            let _ = self.inner.latch_and_persist_web_taint("web_taint_barrier");
         }
     }
 
@@ -7129,6 +7200,32 @@ where
             }),
         );
     }
+    fn latch_and_persist_web_taint(&self, tool_id: &str) -> Result<(), String> {
+        self.web_tainted.store(true, Ordering::Release);
+        match self.host.save_session_web_taint_for_run(
+            &self.session_id,
+            self.run_epoch,
+            &self.truncated,
+            true,
+        ) {
+            Ok(()) => Ok(()),
+            Err(persist_err) => {
+                self.note_failure();
+                let _ = self.with_writer(|writer| {
+                    self.host.record_denial(
+                        writer,
+                        &json!({
+                            "tool_id": tool_id,
+                            "code": "WEB_TAINT_PERSIST_FAILED",
+                        }),
+                    );
+                });
+                *lock(&self.failure) = Some("web_taint_persist_failed");
+                Err(persist_err)
+            }
+        }
+    }
+
     fn note_failure(&self) {
         let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if count >= 3 {
@@ -7738,6 +7835,9 @@ where
             .unwrap_or(false)
         {
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
+                if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                    lock(&self.preflight_only_web_calls).insert(call.id.clone());
+                }
                 self.note_failure();
                 let result = denial.result(&call.arguments);
                 let _ = self.with_writer(|writer| {
@@ -7752,10 +7852,14 @@ where
             .then(|| (call.name.clone(), canonical_json_for_cache(&ext_args)));
         if let Some(ref key) = read_cache_key {
             if let Some(mut cached) = lock(&self.read_call_cache).get(key).cloned() {
-                if matches!(call.name.as_str(), "web_search" | "web_fetch")
-                    && cached.get("ok") != Some(&Value::Bool(false))
-                {
-                    self.web_tainted.store(true, Ordering::Release);
+                if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                    if cached.get("ok") != Some(&Value::Bool(false))
+                        || cached.get("remote_contacted") == Some(&Value::Bool(true))
+                    {
+                        self.web_tainted.store(true, Ordering::Release);
+                    } else {
+                        lock(&self.preflight_only_web_calls).insert(call.id.clone());
+                    }
                 }
                 if let Some(obj) = cached.as_object_mut() {
                     obj.insert("cached_same_run".into(), Value::Bool(true));
@@ -8404,6 +8508,9 @@ where
                 || self.cancel_flag.load(Ordering::Acquire)
                 || self.force_sealed.load(Ordering::Acquire)
             {
+                if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                    let _ = self.latch_and_persist_web_taint(&call.name);
+                }
                 if self.truncated.load(Ordering::Acquire)
                     && self.cancel_tasks_on_truncate.load(Ordering::Acquire)
                 {
@@ -8478,6 +8585,8 @@ where
                                 *lock(&self.failure) = Some("web_taint_persist_failed");
                                 return Err(ModelError::new(ErrorKind::Capability, None));
                             }
+                        } else {
+                            lock(&self.preflight_only_web_calls).insert(call.id.clone());
                         }
                     }
                     let safe_in = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
@@ -8930,17 +9039,12 @@ where
                 let read_context = crate::executor::ReadContext {
                     message_file: self.local.message_file.clone(),
                 };
-                let mut exec_guard = lock(&self.executor);
-                let Some(exec) = exec_guard.as_mut() else {
-                    return Err(ModelError::new(ErrorKind::Cancelled, None));
-                };
-                // Keep blocking built-in read calls outside the SharedRunWriter mutex
-                // so run_cancel timeout takeover stays strictly bounded.
-                match exec.call_read_outcome_with_context_and_tracer(
-                    &call.name,
-                    read_args,
-                    &read_context,
-                    |kind, payload| {
+                let prepared = {
+                    let mut exec_guard = lock(&self.executor);
+                    let Some(exec) = exec_guard.as_mut() else {
+                        return Err(ModelError::new(ErrorKind::Cancelled, None));
+                    };
+                    match exec.preflight_read_call(&call.name, read_args, |kind, payload| {
                         self.with_writer(|writer| self.host.trace(writer, kind, payload))
                             .unwrap_or_else(|| {
                                 Err(run::RunError::Io(std::io::Error::new(
@@ -8948,8 +9052,48 @@ where
                                     "run writer already sealed",
                                 )))
                             })
-                    },
-                ) {
+                    }) {
+                        Ok(tool) => Ok((tool, exec.port_cloned())),
+                        Err(error) => Err(error),
+                    }
+                };
+                // Execute blocking built-in read calls WITHOUT holding `self.executor`
+                // or the SharedRunWriter mutex so concurrent catalog reads run in
+                // parallel and timed-out OS threads cannot stall `drive()` teardown.
+                let call_outcome = match prepared {
+                    Ok((tool, mut port)) => {
+                        match port.read_with_context(&tool.target_command, read_args, &read_context)
+                        {
+                            Ok(response) => {
+                                let mut exec_guard = lock(&self.executor);
+                                let Some(exec) = exec_guard.as_mut() else {
+                                    return Err(ModelError::new(ErrorKind::Cancelled, None));
+                                };
+                                exec.finalize_read_call(
+                                    &tool,
+                                    read_args,
+                                    response,
+                                    |kind, payload| {
+                                        self.with_writer(|writer| {
+                                            self.host.trace(writer, kind, payload)
+                                        })
+                                        .unwrap_or_else(
+                                            || {
+                                                Err(run::RunError::Io(std::io::Error::new(
+                                                    std::io::ErrorKind::BrokenPipe,
+                                                    "run writer already sealed",
+                                                )))
+                                            },
+                                        )
+                                    },
+                                )
+                            }
+                            Err(class) => Err(ExecutionError::Service(class)),
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                match call_outcome {
                     Ok(outcome) => Ok(outcome),
                     Err(ExecutionError::Stalled) => {
                         let stall_summary = json!({
@@ -13262,6 +13406,7 @@ where
                 active_toolsets: Arc::clone(&active_toolsets),
                 pending_vision_messages: Mutex::new(Vec::new()),
                 web_tainted: std::sync::atomic::AtomicBool::new(web_tainted),
+                preflight_only_web_calls: Mutex::new(std::collections::HashSet::new()),
                 source_ledger: Mutex::new(source_ledger),
                 casual_fast_path,
             }),
@@ -18592,5 +18737,81 @@ mod tests {
             toolsets_after_trunc,
             collect_toolsets_from_messages(&slice_1)
         );
+    }
+
+    #[test]
+    fn session_history_parse_cache_rebuilds_after_in_memory_middle_trim() {
+        let mut cache = SessionHistoryParseCache::default();
+        let msg_user = Message {
+            role: "user".into(),
+            content: "Start".into(),
+        };
+        let msg_mid = Message {
+            role: "assistant".into(),
+            content: "A very long intermediate message".into(),
+        };
+        let msg_gee = Message {
+            role: "assistant_tool_calls".into(),
+            content: json!({
+                "text": "",
+                "tool_calls": [{
+                    "id": "call_gee",
+                    "name": "gee_catalog_search",
+                    "arguments": {"query": "landsat"}
+                }]
+            })
+            .to_string(),
+        };
+        let msg_gee_out = Message {
+            role: "tool".into(),
+            content: json!({"id": "call_gee", "result": {"ok": true}}).to_string(),
+        };
+        let initial = vec![msg_user.clone(), msg_mid, msg_gee, msg_gee_out];
+        let (initial_ts, initial_parsed) = cache.collect_toolsets_incremental(10, 0, &initial);
+        assert_eq!(initial_parsed, 4);
+        assert!(initial_ts.contains("gee"));
+
+        // Simulate `clip_oversized_single_turn` removing index 1 while a new
+        // NISAR turn is appended so total length stays >= cached msg_count (4)
+        // and last_seq grows (10 -> 15).
+        let msg_nisar = Message {
+            role: "assistant_tool_calls".into(),
+            content: json!({
+                "text": "",
+                "tool_calls": [{
+                    "id": "call_nisar",
+                    "name": "nisar_subset_preflight",
+                    "arguments": {"product_level": "GSLC"}
+                }]
+            })
+            .to_string(),
+        };
+        let msg_nisar_out = Message {
+            role: "tool".into(),
+            content: json!({"id": "call_nisar", "result": {"ok": true}}).to_string(),
+        };
+        let mut trimmed_and_appended = initial.clone();
+        trimmed_and_appended.remove(1);
+        trimmed_and_appended.push(msg_nisar);
+        trimmed_and_appended.push(msg_nisar_out);
+
+        let (rebuilt_ts, rebuilt_parsed) =
+            cache.collect_toolsets_incremental(15, 0, &trimmed_and_appended);
+        assert_eq!(rebuilt_parsed, trimmed_and_appended.len());
+        assert_eq!(
+            rebuilt_ts,
+            collect_toolsets_from_messages(&trimmed_and_appended)
+        );
+        assert!(rebuilt_ts.contains("gee"));
+        assert!(rebuilt_ts.contains("nisar"));
+
+        // Same invariant for completed steps cache.
+        let _ = cache.extract_completed_steps_incremental("run_trim", 10, 0, &initial);
+        let (steps, steps_parsed) =
+            cache.extract_completed_steps_incremental("run_trim", 15, 0, &trimmed_and_appended);
+        assert_eq!(steps_parsed, trimmed_and_appended.len());
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].call_id, "call_gee");
+        assert_eq!(steps[1].call_id, "call_nisar");
     }
 }

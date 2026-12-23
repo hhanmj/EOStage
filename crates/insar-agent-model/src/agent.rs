@@ -1507,6 +1507,7 @@ impl AgentLoop {
                         outcomes.sort_by_key(|(idx, _)| *idx);
                         let batch_owned: Vec<ToolCall> =
                             read_batch.iter().map(|c| (*c).clone()).collect();
+                        let mut first_error: Option<(usize, ModelError)> = None;
                         for (idx, outcome) in outcomes {
                             let call = read_batch[idx];
                             match outcome {
@@ -1521,16 +1522,20 @@ impl AgentLoop {
                                     });
                                     checkpoint.tool_results.push(result);
                                 }
-                                Err(mut error) => {
-                                    dispatcher.on_read_batch_complete(&batch_owned);
-                                    checkpoint.pending_call = Some(call.clone());
-                                    error.checkpoint = Some(Box::new(checkpoint.clone()));
-                                    return Err(error);
+                                Err(error) => {
+                                    if first_error.is_none() {
+                                        first_error = Some((idx, error));
+                                    }
                                 }
                             }
                         }
-                        checkpoint.pending_call = None;
                         dispatcher.on_read_batch_complete(&batch_owned);
+                        if let Some((idx, mut error)) = first_error {
+                            checkpoint.pending_call = Some(read_batch[idx].clone());
+                            error.checkpoint = Some(Box::new(checkpoint.clone()));
+                            return Err(error);
+                        }
+                        checkpoint.pending_call = None;
                     }
                 }
             }
@@ -1902,5 +1907,107 @@ mod parallel_fanout_tests {
             .map(|r| r["seq"].as_u64().unwrap())
             .collect();
         assert_eq!(seqs, vec![0, 1, 2, 3, 4]);
+    }
+
+    struct FailingFirstReadDispatcher {
+        batch_complete_calls: AtomicUsize,
+    }
+
+    impl Dispatcher for FailingFirstReadDispatcher {
+        fn is_parallel_safe_read_tool(&self, call: &ToolCall) -> bool {
+            call.name == "read_tool" || call.name == "web_search"
+        }
+
+        fn on_read_batch_complete(&self, _calls: &[ToolCall]) {
+            self.batch_complete_calls.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
+            let seq = call.arguments["seq"].as_u64().unwrap_or(0);
+            let fail = call.arguments["fail"].as_bool().unwrap_or(false);
+            let delay_ms = call.arguments["delay_ms"].as_u64().unwrap_or(0);
+            Box::pin(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if fail {
+                    Err(ModelError::new(ErrorKind::Cancelled, None))
+                } else {
+                    Ok(serde_json::json!({"ok": true, "seq": seq}))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_batch_error_preserves_completed_sibling_results_in_checkpoint() {
+        let calls = vec![
+            ToolCall {
+                id: "c0".into(),
+                name: "read_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 40, "seq": 0, "fail": true}),
+            },
+            ToolCall {
+                id: "c1".into(),
+                name: "read_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 10, "seq": 1}),
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "web_search".into(),
+                arguments: serde_json::json!({"delay_ms": 15, "seq": 2}),
+            },
+        ];
+        let model = ScriptedModel::new(vec![Completion {
+            tool_calls: calls,
+            ..Completion::default()
+        }]);
+        let dispatcher = FailingFirstReadDispatcher {
+            batch_complete_calls: AtomicUsize::new(0),
+        };
+        let agent = AgentLoop { max_steps: 4 };
+        let cancel = CancellationToken::new();
+        let tools = vec![make_tool("read_tool"), make_tool("web_search")];
+
+        let err = agent
+            .run(
+                &model,
+                &dispatcher,
+                &tools,
+                initial_checkpoint("mid-batch cancel"),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .expect_err("first failing sibling must fail the run");
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert_eq!(dispatcher.batch_complete_calls.load(Ordering::Acquire), 1);
+
+        let cp = err.checkpoint.expect("checkpoint must be attached");
+        assert_eq!(
+            cp.pending_call.as_ref().map(|c| c.id.as_str()),
+            Some("c0"),
+            "pending_call should point to the first failing call"
+        );
+        let saved_seqs: Vec<u64> = cp
+            .tool_results
+            .iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(saved_seqs, vec![1, 2]);
+        let tool_msg_ids: Vec<String> = cp
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| {
+                let parsed: Value = serde_json::from_str(&m.content).unwrap();
+                parsed["id"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(tool_msg_ids, vec!["c1", "c2"]);
     }
 }
