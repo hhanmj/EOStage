@@ -622,11 +622,125 @@ impl Drop for SparseCacheState {
     }
 }
 
+#[derive(Debug)]
 struct RemoteRangeResponse {
     total_size: u64,
     etag: Option<String>,
     last_modified: Option<String>,
     bytes: Vec<u8>,
+}
+
+/// Tracks strictly monotonically increasing wire bytes received across
+/// concurrent HTTP Range prefetch workers and computes aggregate EWMA throughput.
+struct LiveProgressTracker {
+    total_bytes: AtomicU64,
+    state: Mutex<LiveProgressState>,
+}
+
+struct LiveProgressState {
+    last_emitted_bytes: u64,
+    last_emit_at: Instant,
+    rate_window_started: Instant,
+    rate_window_bytes: u64,
+    smoothed_bps: Option<f64>,
+    last_stalled_emit_at: Instant,
+}
+
+impl LiveProgressTracker {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            total_bytes: AtomicU64::new(0),
+            state: Mutex::new(LiveProgressState {
+                last_emitted_bytes: 0,
+                last_emit_at: now,
+                rate_window_started: now,
+                rate_window_bytes: 0,
+                smoothed_bps: None,
+                last_stalled_emit_at: now,
+            }),
+        }
+    }
+
+    fn record_chunk(
+        &self,
+        n: usize,
+        force_emit: bool,
+        on_progress: Option<&NisarMultilevelProgressCallback>,
+    ) {
+        if n > 0 {
+            self.total_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        let Some(cb) = on_progress else {
+            return;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        state.rate_window_bytes = state.rate_window_bytes.saturating_add(n as u64);
+        if n > 0 {
+            state.last_stalled_emit_at = now;
+        }
+        let current_total = self.total_bytes.load(Ordering::Relaxed);
+        let bytes_since_emit = current_total.saturating_sub(state.last_emitted_bytes);
+        let emit_elapsed = now.saturating_duration_since(state.last_emit_at);
+        if (!force_emit
+            && emit_elapsed < Duration::from_millis(350)
+            && bytes_since_emit < 256 * 1024)
+            || (force_emit && bytes_since_emit == 0)
+        {
+            return;
+        }
+        let rate_elapsed = now.saturating_duration_since(state.rate_window_started);
+        let (bps, reset_window) = crate::stream_health::sample_nisar_ewma_bps(
+            state.rate_window_bytes,
+            rate_elapsed,
+            state.smoothed_bps,
+        );
+        if reset_window {
+            state.smoothed_bps = Some(bps);
+            state.rate_window_started = now;
+            state.rate_window_bytes = 0;
+        }
+        state.last_emitted_bytes = current_total;
+        state.last_emit_at = now;
+        cb(NisarMultilevelProgressEvent {
+            bytes_fetched: current_total,
+            bytes_per_second: bps,
+            stalled: false,
+        });
+    }
+
+    fn record_stall_if_due(
+        &self,
+        timed_out_or_stalled: bool,
+        on_progress: Option<&NisarMultilevelProgressCallback>,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if timed_out_or_stalled
+            || now.saturating_duration_since(state.last_stalled_emit_at)
+                >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
+        {
+            let current_total = self.total_bytes.load(Ordering::Relaxed);
+            if let Some(cb) = on_progress {
+                cb(NisarMultilevelProgressEvent {
+                    bytes_fetched: current_total,
+                    bytes_per_second: 0.0,
+                    stalled: true,
+                });
+            }
+            state.last_stalled_emit_at = now;
+            state.last_emit_at = now;
+            state.last_emitted_bytes = current_total;
+            state.rate_window_started = now;
+            state.rate_window_bytes = 0;
+            state.smoothed_bps = None;
+        }
+    }
 }
 
 struct HttpRangeSession {
@@ -644,6 +758,7 @@ struct HttpRangeSession {
     cache: Mutex<SparseCacheState>,
     requests_count: AtomicU64,
     bytes_fetched: AtomicU64,
+    live_progress: LiveProgressTracker,
     last_error: Mutex<Option<String>>,
     saw_cancel: AtomicBool,
     cancel: Option<CancelCheck>,
@@ -1763,7 +1878,7 @@ impl HttpRangeSession {
 
         let builder = insar_provider::network_proxy::blocking_builder_with_proxy(
             Client::builder()
-                .cookie_store(true)
+                .cookie_store(is_earthdata)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(30))
                 .timeout(stall_timeout)
@@ -1832,6 +1947,7 @@ impl HttpRangeSession {
             cache: Mutex::new(cache_state),
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
+            live_progress: LiveProgressTracker::new(),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel,
@@ -2345,7 +2461,12 @@ impl HttpRangeSession {
                 missing.push((cursor, end));
             }
         }
-        missing
+        split_spans_to_max_len(
+            missing,
+            MAX_COALESCE_SPAN_BYTES
+                .min(RANGE_PREFETCH_MEMORY_CEILING_BYTES as u64)
+                .max(1),
+        )
     }
 
     fn prefetch_worker_limit(&self) -> usize {
@@ -2377,6 +2498,7 @@ impl HttpRangeSession {
         Ok(())
     }
 
+    #[cfg(test)]
     fn prefetch_spans_bounded(self: &Arc<Self>, spans: &[(u64, u64)]) -> Result<(), String> {
         let missing = self.collect_missing_subranges(spans);
         if missing.is_empty() {
@@ -2760,6 +2882,44 @@ impl HttpRangeSession {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_owned();
+                let parsed_cr = parse_content_range(&cr)?;
+                if parsed_cr.start != start {
+                    return Err(format!(
+                        "INVALID_CONTENT_RANGE_OFFSET: requested_start={start}, response_start={} ({cr})",
+                        parsed_cr.start
+                    ));
+                }
+                if parsed_cr.end_inclusive > end_inclusive {
+                    return Err(format!(
+                        "INVALID_CONTENT_RANGE_END: requested_end={end_inclusive}, response_end={} ({cr})",
+                        parsed_cr.end_inclusive
+                    ));
+                }
+                let expected_len = parsed_cr
+                    .end_inclusive
+                    .checked_sub(parsed_cr.start)
+                    .and_then(|d| d.checked_add(1))
+                    .ok_or_else(|| format!("INVALID_CONTENT_RANGE: length overflow ({cr})"))?;
+                if expected_len > RANGE_PREFETCH_MEMORY_CEILING_BYTES as u64 {
+                    return Err(format!(
+                        "RANGE_BODY_EXCEEDS_LIMIT: Content-Range length {expected_len} exceeds ceiling {}",
+                        RANGE_PREFETCH_MEMORY_CEILING_BYTES
+                    ));
+                }
+                if let Some(cl) = resp.content_length() {
+                    if cl != expected_len {
+                        return Err(format!(
+                            "CONTENT_RANGE_LENGTH_MISMATCH: content_length={cl}, expected={expected_len} ({cr})"
+                        ));
+                    }
+                }
+                let parsed_total = match parsed_cr.total_size {
+                    Some(tot) => tot,
+                    None if self.total_size > 0 => self.total_size,
+                    None => {
+                        return Err(format!("INVALID_CONTENT_RANGE: unknown total size ({cr})"));
+                    }
+                };
                 let etag = resp
                     .headers()
                     .get(ETAG)
@@ -2772,16 +2932,23 @@ impl HttpRangeSession {
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty());
+                self.check_mid_transfer_identity(parsed_total, &etag, &last_modified)?;
                 let bytes = match read_response_bytes_with_stall_watchdog(
                     resp,
                     self.stall_timeout,
                     self.cancel.as_ref(),
                     &self.saw_cancel,
                     self.on_progress.as_ref(),
-                    self.bytes_fetched.load(Ordering::Relaxed),
+                    &self.live_progress,
+                    expected_len,
                 ) {
                     Ok(b) => b,
-                    Err(err) if err == "NISAR_SUBSET_CANCELLED" => return Err(err),
+                    Err(err)
+                        if err == "NISAR_SUBSET_CANCELLED"
+                            || err.starts_with("RANGE_BODY_EXCEEDS_LIMIT") =>
+                    {
+                        return Err(err);
+                    }
                     Err(err) => {
                         if attempt < 4 {
                             thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
@@ -2790,11 +2957,16 @@ impl HttpRangeSession {
                         return Err(err);
                     }
                 };
-                let parsed_total = cr
-                    .split_once('/')
-                    .and_then(|(_, tot)| tot.trim().parse::<u64>().ok())
-                    .unwrap_or_else(|| start.saturating_add(bytes.len() as u64));
-                self.check_mid_transfer_identity(parsed_total, &etag, &last_modified)?;
+                if bytes.len() as u64 != expected_len {
+                    if attempt < 4 {
+                        thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+                        continue;
+                    }
+                    return Err(format!(
+                        "SHORT_RANGE_RESPONSE: expected={expected_len}, got={} ({cr})",
+                        bytes.len()
+                    ));
+                }
                 self.requests_count.fetch_add(1, Ordering::Relaxed);
                 self.bytes_fetched
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -2807,6 +2979,25 @@ impl HttpRangeSession {
             }
 
             if status == StatusCode::OK {
+                if end_inclusive < start {
+                    return Err(format!(
+                        "INVALID_RANGE_REQUEST: start={start}, end_inclusive={end_inclusive}"
+                    ));
+                }
+                let ceiling = RANGE_PREFETCH_MEMORY_CEILING_BYTES as u64;
+                if self.total_size > ceiling {
+                    return Err(format!(
+                        "REMOTE_HDF5_RANGE_IGNORED_TOO_LARGE: HTTP 200 OK for {}-byte file exceeds memory ceiling {ceiling}",
+                        self.total_size
+                    ));
+                }
+                if let Some(cl) = resp.content_length() {
+                    if cl > ceiling {
+                        return Err(format!(
+                            "REMOTE_HDF5_HTTP_200_TOO_LARGE: content_length={cl} exceeds memory ceiling {ceiling}"
+                        ));
+                    }
+                }
                 let etag = resp
                     .headers()
                     .get(ETAG)
@@ -2825,10 +3016,16 @@ impl HttpRangeSession {
                     self.cancel.as_ref(),
                     &self.saw_cancel,
                     self.on_progress.as_ref(),
-                    self.bytes_fetched.load(Ordering::Relaxed),
+                    &self.live_progress,
+                    ceiling,
                 ) {
                     Ok(b) => b,
-                    Err(err) if err == "NISAR_SUBSET_CANCELLED" => return Err(err),
+                    Err(err)
+                        if err == "NISAR_SUBSET_CANCELLED"
+                            || err.starts_with("RANGE_BODY_EXCEEDS_LIMIT") =>
+                    {
+                        return Err(err);
+                    }
                     Err(err) => {
                         if attempt < 4 {
                             thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
@@ -2842,17 +3039,13 @@ impl HttpRangeSession {
                 self.requests_count.fetch_add(1, Ordering::Relaxed);
                 self.bytes_fetched
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                if start == 0 {
-                    let take = (end_inclusive + 1).min(total) as usize;
-                    return Ok(RemoteRangeResponse {
-                        total_size: total,
-                        etag,
-                        last_modified,
-                        bytes: bytes[..take].to_vec(),
-                    });
+                if start >= total {
+                    return Err(format!(
+                        "RANGE_200_OFFSET_PAST_EOF: start={start}, total={total}"
+                    ));
                 }
-                let s = (start as usize).min(bytes.len());
-                let e = (end_inclusive as usize + 1).min(bytes.len());
+                let s = start as usize;
+                let e = (end_inclusive.saturating_add(1)).min(total) as usize;
                 return Ok(RemoteRangeResponse {
                     total_size: total,
                     etag,
@@ -2871,13 +3064,85 @@ impl HttpRangeSession {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedContentRange {
+    start: u64,
+    end_inclusive: u64,
+    total_size: Option<u64>,
+}
+
+fn parse_content_range(header_value: &str) -> Result<ParsedContentRange, String> {
+    let trimmed = header_value.trim();
+    let Some(rest) = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bytes "))
+        .map(|_| &trimmed[6..])
+    else {
+        return Err(format!(
+            "INVALID_CONTENT_RANGE: missing bytes unit ({trimmed})"
+        ));
+    };
+    let Some((range_part, total_part)) = rest.trim().split_once('/') else {
+        return Err(format!("INVALID_CONTENT_RANGE: missing total ({trimmed})"));
+    };
+    let Some((start_str, end_str)) = range_part.trim().split_once('-') else {
+        return Err(format!("INVALID_CONTENT_RANGE: missing dash ({trimmed})"));
+    };
+    let start = start_str
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("INVALID_CONTENT_RANGE: invalid start ({trimmed})"))?;
+    let end_inclusive = end_str
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("INVALID_CONTENT_RANGE: invalid end ({trimmed})"))?;
+    if end_inclusive < start {
+        return Err(format!("INVALID_CONTENT_RANGE: end < start ({trimmed})"));
+    }
+    let total_trimmed = total_part.trim();
+    let total_size = if total_trimmed == "*" {
+        None
+    } else {
+        Some(
+            total_trimmed
+                .parse::<u64>()
+                .map_err(|_| format!("INVALID_CONTENT_RANGE: invalid total ({trimmed})"))?,
+        )
+    };
+    if let Some(tot) = total_size {
+        if end_inclusive >= tot {
+            return Err(format!("INVALID_CONTENT_RANGE: end >= total ({trimmed})"));
+        }
+    }
+    Ok(ParsedContentRange {
+        start,
+        end_inclusive,
+        total_size,
+    })
+}
+
+fn split_spans_to_max_len(spans: Vec<(u64, u64)>, max_span_len: u64) -> Vec<(u64, u64)> {
+    let cap = max_span_len.max(1);
+    let mut out = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        let mut cur = s;
+        while cur < e {
+            let next = cur.saturating_add(cap).min(e);
+            out.push((cur, next));
+            cur = next;
+        }
+    }
+    out
+}
+
 fn read_response_bytes_with_stall_watchdog(
     response: reqwest::blocking::Response,
     stall_timeout: Duration,
     cancel: Option<&CancelCheck>,
     saw_cancel: &AtomicBool,
     on_progress: Option<&NisarMultilevelProgressCallback>,
-    base_bytes_fetched: u64,
+    live_progress: &LiveProgressTracker,
+    max_body_bytes: u64,
 ) -> Result<Vec<u8>, String> {
     let mut watchdog = crate::stream_health::NoByteStallWatchdog::new(true, stall_timeout);
     let mut reader = crate::stream_health::WatchdogStreamReader::new(
@@ -2888,12 +3153,6 @@ fn read_response_bytes_with_stall_watchdog(
     );
     let mut body = Vec::new();
     let mut buf = [0_u8; 64 * 1024];
-    let mut last_stalled_emit_at = Instant::now();
-    let mut last_emit_at = Instant::now();
-    let mut emit_window_bytes: u64 = 0;
-    let mut rate_window_started = Instant::now();
-    let mut rate_window_bytes: u64 = 0;
-    let mut smoothed_bps: Option<f64> = None;
     loop {
         if cancel.is_some_and(|check| check()) {
             saw_cancel.store(true, Ordering::Relaxed);
@@ -2901,77 +3160,26 @@ fn read_response_bytes_with_stall_watchdog(
         }
         match reader.read(&mut buf) {
             Ok(0) => {
-                if emit_window_bytes > 0 {
-                    if let Some(cb) = on_progress {
-                        let elapsed = Instant::now().saturating_duration_since(rate_window_started);
-                        let (bps, _) = crate::stream_health::sample_nisar_ewma_bps(
-                            rate_window_bytes,
-                            elapsed,
-                            smoothed_bps,
-                        );
-                        cb(NisarMultilevelProgressEvent {
-                            bytes_fetched: base_bytes_fetched.saturating_add(body.len() as u64),
-                            bytes_per_second: bps,
-                            stalled: false,
-                        });
-                    }
-                }
+                live_progress.record_chunk(0, true, on_progress);
                 break;
             }
             Ok(n) => {
+                let next_len = (body.len() as u64).saturating_add(n as u64);
+                if next_len > max_body_bytes {
+                    return Err(format!(
+                        "RANGE_BODY_EXCEEDS_LIMIT: received {next_len} bytes, limit={max_body_bytes}"
+                    ));
+                }
                 let now = Instant::now();
-                last_stalled_emit_at = now;
                 watchdog.record_bytes(n, now);
                 body.extend_from_slice(&buf[..n]);
-                emit_window_bytes = emit_window_bytes.saturating_add(n as u64);
-                rate_window_bytes = rate_window_bytes.saturating_add(n as u64);
-                let emit_elapsed = now.saturating_duration_since(last_emit_at);
-                if emit_elapsed >= Duration::from_millis(350) || emit_window_bytes >= 256 * 1024 {
-                    let rate_elapsed = now.saturating_duration_since(rate_window_started);
-                    let (bps, reset_window) = crate::stream_health::sample_nisar_ewma_bps(
-                        rate_window_bytes,
-                        rate_elapsed,
-                        smoothed_bps,
-                    );
-                    if reset_window {
-                        smoothed_bps = Some(bps);
-                        rate_window_started = now;
-                        rate_window_bytes = 0;
-                    }
-                    if let Some(cb) = on_progress {
-                        cb(NisarMultilevelProgressEvent {
-                            bytes_fetched: base_bytes_fetched.saturating_add(body.len() as u64),
-                            bytes_per_second: bps,
-                            stalled: false,
-                        });
-                    }
-                    last_emit_at = now;
-                    emit_window_bytes = 0;
-                }
+                live_progress.record_chunk(n, false, on_progress);
             }
             Err(ref err) if watchdog.is_enabled() && crate::stream_health::is_io_timeout(err) => {
                 let now = Instant::now();
-                let current_bytes = base_bytes_fetched.saturating_add(body.len() as u64);
                 let timed_out_or_stalled = !crate::stream_health::is_watchdog_poll_timeout(err)
                     || watchdog.is_stalled(now);
-                if timed_out_or_stalled
-                    || last_stalled_emit_at.elapsed()
-                        >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
-                {
-                    if let Some(cb) = on_progress {
-                        cb(NisarMultilevelProgressEvent {
-                            bytes_fetched: current_bytes,
-                            bytes_per_second: 0.0,
-                            stalled: true,
-                        });
-                    }
-                    last_stalled_emit_at = now;
-                    last_emit_at = now;
-                    emit_window_bytes = 0;
-                    rate_window_started = now;
-                    rate_window_bytes = 0;
-                    smoothed_bps = None;
-                }
+                live_progress.record_stall_if_due(timed_out_or_stalled, on_progress);
                 if timed_out_or_stalled {
                     return Err(format!(
                         "RANGE_BODY_STALLED: 数据流长时间无响应 ({}ms) transport_cause=stream_stalled",
@@ -3939,11 +4147,11 @@ impl ByteBudgetSemaphore {
 
     fn acquire(&self, bytes: usize) -> Option<usize> {
         let requested = bytes.max(1);
+        if requested > self.limit {
+            return None;
+        }
         let mut guard = self.state.lock().ok()?;
-        while !guard.aborted
-            && guard.in_flight > 0
-            && guard.in_flight.saturating_add(requested) > self.limit
-        {
+        while !guard.aborted && guard.in_flight.saturating_add(requested) > self.limit {
             guard = self.condvar.wait(guard).ok()?;
         }
         if guard.aborted {
@@ -3976,15 +4184,55 @@ impl ByteBudgetSemaphore {
     }
 }
 
+struct PermitGuard<'a> {
+    budget: &'a ByteBudgetSemaphore,
+    remaining: usize,
+}
+
+impl<'a> PermitGuard<'a> {
+    fn new(budget: &'a ByteBudgetSemaphore, amount: usize) -> Self {
+        Self {
+            budget,
+            remaining: amount,
+        }
+    }
+
+    fn take(&mut self, amount: usize) -> usize {
+        let taken = amount.min(self.remaining);
+        self.remaining -= taken;
+        taken
+    }
+
+    fn take_all(&mut self) -> usize {
+        let taken = self.remaining;
+        self.remaining = 0;
+        taken
+    }
+}
+
+impl Drop for PermitGuard<'_> {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            self.budget.release(self.remaining);
+            self.remaining = 0;
+        }
+    }
+}
+
 /// Execute bounded concurrent HTTP Range fetches decoupled from sequential cache
 /// writes via a bounded `sync_channel` and `ByteBudgetSemaphore`.
+///
+/// Separates `external_abort` (caller/drop cancellation) from internal worker
+/// early-stop so a genuine HTTP/auth/integrity error is never masked as
+/// `NISAR_SUBSET_CANCELLED`, and loops within a span whenever a server
+/// legitimately clamps a `206 Partial Content` response below the requested end.
 ///
 /// Returns the peak in-flight byte count observed by the budget semaphore.
 fn run_bounded_range_prefetch<F, W>(
     spans: Vec<(u64, u64)>,
     max_workers: usize,
     memory_ceiling: usize,
-    abort: Arc<AtomicBool>,
+    external_abort: Arc<AtomicBool>,
     is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     fetch_fn: Arc<F>,
     mut write_fn: W,
@@ -3993,11 +4241,14 @@ where
     F: Fn(u64, u64) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     W: FnMut(u64, &[u8]) -> Result<(), String>,
 {
+    let effective_ceiling = memory_ceiling.max(1);
+    let spans = split_spans_to_max_len(spans, effective_ceiling as u64);
     if spans.is_empty() {
         return Ok(0);
     }
     let worker_count = max_workers.max(1).min(spans.len());
-    let budget = Arc::new(ByteBudgetSemaphore::new(memory_ceiling));
+    let budget = Arc::new(ByteBudgetSemaphore::new(effective_ceiling));
+    let stop_workers = Arc::new(AtomicBool::new(false));
     let next_index = Arc::new(AtomicUsize::new(0));
     let spans_arc = Arc::new(spans);
     let (tx, rx) = mpsc::sync_channel::<Result<(u64, Vec<u8>, usize), String>>(
@@ -4010,12 +4261,16 @@ where
         let spans = Arc::clone(&spans_arc);
         let next_index = Arc::clone(&next_index);
         let budget = Arc::clone(&budget);
-        let abort = Arc::clone(&abort);
+        let external_abort = Arc::clone(&external_abort);
+        let stop_workers = Arc::clone(&stop_workers);
         let is_cancelled = Arc::clone(&is_cancelled);
         let fetch_fn = Arc::clone(&fetch_fn);
         workers.push(thread::spawn(move || loop {
-            if abort.load(Ordering::Acquire) || is_cancelled() {
-                abort.store(true, Ordering::Release);
+            if stop_workers.load(Ordering::Acquire)
+                || external_abort.load(Ordering::Acquire)
+                || is_cancelled()
+            {
+                stop_workers.store(true, Ordering::Release);
                 budget.abort();
                 break;
             }
@@ -4027,29 +4282,66 @@ where
                 continue;
             }
             let span_len = usize::try_from(span_end - span_start).unwrap_or(usize::MAX);
-            let Some(permit) = budget.acquire(span_len) else {
+            let Some(acquired) = budget.acquire(span_len) else {
                 break;
             };
-            if abort.load(Ordering::Acquire) || is_cancelled() {
-                budget.release(permit);
-                abort.store(true, Ordering::Release);
-                budget.abort();
-                break;
-            }
-            let fetch_end_incl = span_end.saturating_sub(1);
-            match fetch_fn(span_start, fetch_end_incl) {
-                Ok(bytes) => {
-                    if tx.send(Ok((span_start, bytes, permit))).is_err() {
-                        budget.release(permit);
-                        break;
-                    }
-                }
-                Err(err) => {
-                    budget.release(permit);
-                    abort.store(true, Ordering::Release);
+            let mut permit = PermitGuard::new(&budget, acquired);
+            let mut cur = span_start;
+            let mut sub_iter = 0usize;
+            while cur < span_end {
+                if stop_workers.load(Ordering::Acquire)
+                    || external_abort.load(Ordering::Acquire)
+                    || is_cancelled()
+                {
+                    stop_workers.store(true, Ordering::Release);
                     budget.abort();
-                    let _ = tx.send(Err(err));
-                    break;
+                    return;
+                }
+                sub_iter += 1;
+                if sub_iter > 64 {
+                    stop_workers.store(true, Ordering::Release);
+                    budget.abort();
+                    let _ = tx.send(Err("VFD_PREFETCH_LOOP_LIMIT".to_owned()));
+                    return;
+                }
+                let fetch_end_incl = span_end.saturating_sub(1);
+                match fetch_fn(cur, fetch_end_incl) {
+                    Ok(bytes) => {
+                        let expected_max = span_end - cur;
+                        if bytes.is_empty() {
+                            stop_workers.store(true, Ordering::Release);
+                            budget.abort();
+                            let _ = tx.send(Err("VFD_EMPTY_RANGE_RESPONSE".to_owned()));
+                            return;
+                        }
+                        if bytes.len() as u64 > expected_max {
+                            stop_workers.store(true, Ordering::Release);
+                            budget.abort();
+                            let _ = tx.send(Err(format!(
+                                "INVALID_RANGE_RESPONSE_LENGTH: got={}, max={expected_max}",
+                                bytes.len()
+                            )));
+                            return;
+                        }
+                        let got = bytes.len() as u64;
+                        let next_cur = cur.saturating_add(got);
+                        let chunk_permit = if next_cur >= span_end {
+                            permit.take_all()
+                        } else {
+                            permit.take(bytes.len())
+                        };
+                        if tx.send(Ok((cur, bytes, chunk_permit))).is_err() {
+                            budget.release(chunk_permit);
+                            return;
+                        }
+                        cur = next_cur;
+                    }
+                    Err(err) => {
+                        stop_workers.store(true, Ordering::Release);
+                        budget.abort();
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
                 }
             }
         }));
@@ -4057,17 +4349,21 @@ where
     drop(tx);
 
     let mut first_err: Option<String> = None;
+    let mut saw_cancel = false;
     for item in rx {
         match item {
             Ok((offset, bytes, permit)) => {
                 if first_err.is_none() {
-                    if abort.load(Ordering::Acquire) || is_cancelled() {
-                        first_err = Some("NISAR_SUBSET_CANCELLED".to_owned());
-                        abort.store(true, Ordering::Release);
+                    if external_abort.load(Ordering::Acquire) || is_cancelled() {
+                        saw_cancel = true;
+                        stop_workers.store(true, Ordering::Release);
                         budget.abort();
+                    } else if stop_workers.load(Ordering::Acquire) {
+                        // Another worker stopped early (possibly with an Err still queued
+                        // behind this Ok item). Do not synthesize NISAR_SUBSET_CANCELLED.
                     } else if let Err(err) = write_fn(offset, &bytes) {
                         first_err = Some(err);
-                        abort.store(true, Ordering::Release);
+                        stop_workers.store(true, Ordering::Release);
                         budget.abort();
                     }
                 }
@@ -4075,10 +4371,11 @@ where
                 budget.release(permit);
             }
             Err(err) => {
+                // Worker error always takes precedence over internal stop or later cancel.
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
-                abort.store(true, Ordering::Release);
+                stop_workers.store(true, Ordering::Release);
                 budget.abort();
             }
         }
@@ -4091,7 +4388,7 @@ where
     if let Some(err) = first_err {
         return Err(err);
     }
-    if abort.load(Ordering::Acquire) || is_cancelled() {
+    if saw_cancel || external_abort.load(Ordering::Acquire) || is_cancelled() {
         return Err("NISAR_SUBSET_CANCELLED".to_owned());
     }
     #[cfg(test)]
@@ -4193,10 +4490,11 @@ fn collect_coalesced_2d_chunk_spans(
                             base_addr.saturating_add((row_start as u64).saturating_mul(row_bytes));
                         let span_e =
                             base_addr.saturating_add((row_end as u64).saturating_mul(row_bytes));
-                        if span_e > span_s
-                            && span_e.saturating_sub(span_s) <= MAX_COALESCE_SPAN_BYTES
-                        {
-                            return vec![(span_s, span_e)];
+                        if span_e > span_s {
+                            return split_spans_to_max_len(
+                                vec![(span_s, span_e)],
+                                MAX_COALESCE_SPAN_BYTES,
+                            );
                         }
                     }
                 }
@@ -4236,21 +4534,6 @@ fn collect_coalesced_2d_chunk_spans(
         merged.push((s, e));
     }
     merged
-}
-
-/// Coalesce stored chunks intersecting `[row_start..row_end, col_start..col_end]` and
-/// prefetch contiguous HTTP Range spans up to `MAX_COALESCE_SPAN_BYTES`.
-#[allow(dead_code)]
-fn coalesce_and_prefetch_2d_chunks(
-    session: &Arc<HttpRangeSession>,
-    ds: &hdf5::Dataset,
-    row_start: usize,
-    row_end: usize,
-    col_start: usize,
-    col_end: usize,
-) -> Result<(), String> {
-    let merged = collect_coalesced_2d_chunk_spans(ds, row_start, row_end, col_start, col_end);
-    session.prefetch_spans_bounded(&merged)
 }
 
 // ============================================================================
@@ -7139,8 +7422,7 @@ fn run_subset_with_guard(
                         None
                     };
 
-                for (idx, (rel, abs_ds_path, mask_c0, mask_c1)) in
-                    pending_masks.iter().enumerate()
+                for (idx, (rel, abs_ds_path, mask_c0, mask_c1)) in pending_masks.iter().enumerate()
                 {
                     if cancel.as_ref().is_some_and(|check| check()) {
                         return Err("NISAR_SUBSET_CANCELLED".to_owned());
@@ -8019,6 +8301,7 @@ mod tests {
             }),
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
+            live_progress: LiveProgressTracker::new(),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -15051,6 +15334,7 @@ mod tests {
             cache: Mutex::new(state),
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
+            live_progress: LiveProgressTracker::new(),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -15116,6 +15400,7 @@ mod tests {
             cache: Mutex::new(reopened_state),
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
+            live_progress: LiveProgressTracker::new(),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -15199,6 +15484,7 @@ mod tests {
             }),
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
+            live_progress: LiveProgressTracker::new(),
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
@@ -15474,5 +15760,407 @@ mod tests {
         .expect_err("cancellation must abort prefetch");
         assert_eq!(err, "NISAR_SUBSET_CANCELLED");
         assert!(fetched.load(Ordering::SeqCst) < 16);
+    }
+
+    #[test]
+    fn parse_content_range_validates_strictly() {
+        let ok = parse_content_range("bytes 10-19/100").expect("valid range");
+        assert_eq!(
+            ok,
+            ParsedContentRange {
+                start: 10,
+                end_inclusive: 19,
+                total_size: Some(100),
+            }
+        );
+        assert!(parse_content_range("BYTES 0-0/1").is_ok());
+        assert!(parse_content_range("bytes 0-3/*").is_ok());
+        assert!(parse_content_range("").is_err());
+        assert!(parse_content_range("items 0-3/10").is_err());
+        assert!(parse_content_range("bytes 5-4/10").is_err());
+        assert!(parse_content_range("bytes 0-10/10").is_err());
+        assert!(parse_content_range("bytes 0-3").is_err());
+    }
+
+    #[test]
+    fn collect_missing_subranges_caps_adjacent_spans_to_prevent_oom() {
+        let total = 200 * 1024 * 1024u64;
+        let session = HttpRangeSession {
+            url: "http://127.0.0.1:1/test.h5".to_owned(),
+            total_size: total,
+            etag: None,
+            last_modified: None,
+            client: Client::builder().no_proxy().build().unwrap(),
+            auth: RangeAuthMode::None,
+            _bhoonidhi_permit: None,
+            is_bhoonidhi: false,
+            cache: Mutex::new(SparseCacheState {
+                file: None,
+                segments: Vec::new(),
+                blocks_len: 0,
+                ephemeral_path: None,
+                persistent: None,
+                disposition: CacheDisposition::Remove,
+                total_size: total,
+                etag: None,
+                last_modified: None,
+            }),
+            requests_count: AtomicU64::new(0),
+            bytes_fetched: AtomicU64::new(0),
+            live_progress: LiveProgressTracker::new(),
+            last_error: Mutex::new(None),
+            saw_cancel: AtomicBool::new(false),
+            cancel: None,
+            shutting_down: None,
+            stall_timeout: Duration::from_secs(1),
+            on_progress: None,
+        };
+        let s = MAX_COALESCE_SPAN_BYTES;
+        let adjacent = vec![(0, s), (s, 2 * s), (2 * s, 3 * s), (3 * s, 4 * s)];
+        let missing = session.collect_missing_subranges(&adjacent);
+        assert_eq!(missing.len(), 4, "adjacent 24 MiB spans must not collapse");
+        for (a, b) in missing {
+            assert!(
+                b - a <= MAX_COALESCE_SPAN_BYTES,
+                "span length {} exceeded MAX_COALESCE_SPAN_BYTES",
+                b - a
+            );
+        }
+        // Also confirm ByteBudgetSemaphore rejects single requests above ceiling.
+        let sem = ByteBudgetSemaphore::new(4096);
+        assert_eq!(sem.acquire(4097), None);
+        assert_eq!(sem.acquire(4096), Some(4096));
+    }
+
+    #[test]
+    fn bounded_range_prefetch_preserves_worker_error_over_queued_ok_chunks() {
+        let spans: Vec<(u64, u64)> = (0..8).map(|i| (i * 1024, (i + 1) * 1024)).collect();
+        let fetch_fn = Arc::new(move |start: u64, end_incl: u64| {
+            if start == 1024 {
+                return Err("REMOTE_HDF5_HTTP_ERROR: HTTP 503".to_owned());
+            }
+            Ok(vec![0xABu8; (end_incl - start + 1) as usize])
+        });
+        let err = run_bounded_range_prefetch(
+            spans,
+            4,
+            8192,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|| false),
+            fetch_fn,
+            |_offset, _bytes| Ok(()),
+        )
+        .expect_err("worker HTTP error must surface");
+        assert_eq!(err, "REMOTE_HDF5_HTTP_ERROR: HTTP 503");
+    }
+
+    #[test]
+    fn bounded_range_prefetch_loops_when_server_clamps_partial_range() {
+        let spans = vec![(0, 1000u64), (1000, 2000u64)];
+        let fetch_fn = Arc::new(move |start: u64, end_incl: u64| {
+            let len = (end_incl - start + 1).min(300) as usize;
+            let payload: Vec<u8> = (start..start + len as u64)
+                .map(|off| (off % 251) as u8)
+                .collect();
+            Ok(payload)
+        });
+        let written = Arc::new(Mutex::new(vec![0u8; 2000]));
+        let written_ref = Arc::clone(&written);
+        let peak = run_bounded_range_prefetch(
+            spans,
+            2,
+            2000,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|| false),
+            fetch_fn,
+            |offset, bytes| {
+                let mut dst = written_ref.lock().unwrap();
+                dst[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .expect("clamped responses must loop until full span fetched");
+        assert!(peak <= 2000);
+        let actual = written.lock().unwrap();
+        for (i, &b) in actual.iter().enumerate() {
+            assert_eq!(b, (i % 251) as u8, "byte mismatch at {i}");
+        }
+    }
+
+    fn make_loopback_test_session(
+        url: String,
+        total_size: u64,
+        on_progress: Option<NisarMultilevelProgressCallback>,
+    ) -> Arc<HttpRangeSession> {
+        let cache_path = std::env::temp_dir().join(format!(
+            "eostage_loopback_test_{}_{}.bin",
+            std::process::id(),
+            VFD_SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&cache_path)
+            .unwrap();
+        Arc::new(HttpRangeSession {
+            url,
+            total_size,
+            etag: None,
+            last_modified: None,
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            auth: RangeAuthMode::None,
+            _bhoonidhi_permit: None,
+            is_bhoonidhi: false,
+            cache: Mutex::new(SparseCacheState {
+                file: Some(file),
+                segments: Vec::new(),
+                blocks_len: 0,
+                ephemeral_path: Some(cache_path),
+                persistent: None,
+                disposition: CacheDisposition::Remove,
+                total_size,
+                etag: None,
+                last_modified: None,
+            }),
+            requests_count: AtomicU64::new(0),
+            bytes_fetched: AtomicU64::new(0),
+            live_progress: LiveProgressTracker::new(),
+            last_error: Mutex::new(None),
+            saw_cancel: AtomicBool::new(false),
+            cancel: None,
+            shutting_down: None,
+            stall_timeout: Duration::from_secs(2),
+            on_progress,
+        })
+    }
+
+    fn parse_http_range_header(req: &str) -> Option<(u64, u64)> {
+        for line in req.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("range") {
+                    let spec = v.trim().strip_prefix("bytes=")?;
+                    let (s, e) = spec.split_once('-')?;
+                    return Some((s.parse().ok()?, e.parse().ok()?));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn loopback_fetch_range_rejects_short_206_mis_offset_and_oversized_200() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let spawn_one = |response_bytes: Vec<u8>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_srv.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.read(&mut buf);
+                            let _ = stream.write_all(&response_bytes);
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (format!("http://{addr}/data.h5"), stop, handle)
+        };
+
+        // 1) Mis-offset Content-Range must be rejected immediately.
+        let (url_bad_off, stop_off, srv_off) = spawn_one(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-4/100\r\nContent-Length: 4\r\nConnection: close\r\n\r\nABCD".to_vec(),
+        );
+        let sess_off = make_loopback_test_session(url_bad_off, 100, None);
+        let err_off = sess_off
+            .fetch_range_raw(0, 3)
+            .expect_err("mis-offset 206 must fail");
+        assert!(
+            err_off.contains("INVALID_CONTENT_RANGE_OFFSET"),
+            "unexpected error: {err_off}"
+        );
+        stop_off.store(true, Ordering::Relaxed);
+        let _ = srv_off.join();
+
+        // 2) Short chunked 206 response (claims 10 bytes, sends 4) must be rejected.
+        let (url_short, stop_short, srv_short) = spawn_one(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/100\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nABCD\r\n0\r\n\r\n".to_vec(),
+        );
+        let sess_short = make_loopback_test_session(url_short, 100, None);
+        let err_short = sess_short
+            .fetch_range_raw(0, 9)
+            .expect_err("short chunked 206 must fail");
+        assert!(
+            err_short.contains("SHORT_RANGE_RESPONSE"),
+            "unexpected error: {err_short}"
+        );
+        stop_short.store(true, Ordering::Relaxed);
+        let _ = srv_short.join();
+
+        // 3) Oversized HTTP 200 OK when Range was expected must be rejected before buffering body.
+        let huge_cl = (RANGE_PREFETCH_MEMORY_CEILING_BYTES as u64) + 1024;
+        let resp_200 =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {huge_cl}\r\nConnection: close\r\n\r\n");
+        let (url_200, stop_200, srv_200) = spawn_one(resp_200.into_bytes());
+        let sess_200 = make_loopback_test_session(url_200, huge_cl, None);
+        let err_200 = sess_200
+            .fetch_range_raw(0, 15)
+            .expect_err("oversized 200 OK must be rejected");
+        assert!(
+            err_200.contains("REMOTE_HDF5_RANGE_IGNORED_TOO_LARGE")
+                || err_200.contains("REMOTE_HDF5_HTTP_200_TOO_LARGE"),
+            "unexpected error: {err_200}"
+        );
+        stop_200.store(true, Ordering::Relaxed);
+        let _ = srv_200.join();
+    }
+
+    #[test]
+    fn loopback_prefetch_spans_bounded_clamped_206_monotonic_and_preserves_http_503() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let total_size = 4096u64;
+        let backing: Arc<Vec<u8>> = Arc::new((0..total_size).map(|i| (i % 251) as u8).collect());
+        let fail_at_offset = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let backing_srv = Arc::clone(&backing);
+        let fail_srv = Arc::clone(&fail_at_offset);
+        let stop_flag = Arc::clone(&stop_srv);
+        let srv = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let backing_c = Arc::clone(&backing_srv);
+                        let fail_c = fail_srv.load(Ordering::Relaxed);
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut req_bytes = Vec::with_capacity(512);
+                            let mut tmp = [0u8; 1024];
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        req_bytes.extend_from_slice(&tmp[..n]);
+                                        if req_bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                                            || req_bytes.len() >= 8192
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
+                            let req = String::from_utf8_lossy(&req_bytes);
+                            let Some((req_s, req_e)) = parse_http_range_header(&req) else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                                return;
+                            };
+                            if fail_c && req_s == 1024 {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                                return;
+                            }
+                            // Legitimately clamp each 206 response to at most 512 bytes.
+                            let resp_e = req_e.min(req_s + 511).min(total_size - 1);
+                            let slice = &backing_c[req_s as usize..=resp_e as usize];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {req_s}-{resp_e}/{total_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(slice);
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let events: Arc<Mutex<Vec<NisarMultilevelProgressEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let session = make_loopback_test_session(
+            format!("http://{addr}/granule.h5"),
+            total_size,
+            Some(Arc::new(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            })),
+        );
+        let spans = vec![(0, 1024), (1024, 2048), (2048, 3072), (3072, 4096)];
+        session
+            .prefetch_spans_bounded(&spans)
+            .expect("4-worker clamped 206 prefetch must succeed");
+        let mut got = vec![0u8; total_size as usize];
+        session.read_cached_slice(0, &mut got).unwrap();
+        assert_eq!(&got, backing.as_slice());
+
+        // Confirm strictly monotonic live progress across all 4 workers.
+        let recorded = events.lock().unwrap();
+        assert!(!recorded.is_empty());
+        for pair in recorded.windows(2) {
+            assert!(
+                pair[1].bytes_fetched >= pair[0].bytes_fetched,
+                "progress moved backward: {} -> {}",
+                pair[0].bytes_fetched,
+                pair[1].bytes_fetched
+            );
+        }
+
+        // Now confirm HTTP 503 under 4-worker prefetch is NEVER masked as NISAR_SUBSET_CANCELLED.
+        fail_at_offset.store(true, Ordering::Relaxed);
+        let err_session =
+            make_loopback_test_session(format!("http://{addr}/granule.h5"), total_size, None);
+        let err = err_session
+            .prefetch_spans_bounded(&spans)
+            .expect_err("HTTP 503 must propagate");
+        assert!(
+            err.contains("HTTP 503") && err != "NISAR_SUBSET_CANCELLED",
+            "expected HTTP 503 error, got: {err}"
+        );
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv.join();
     }
 }

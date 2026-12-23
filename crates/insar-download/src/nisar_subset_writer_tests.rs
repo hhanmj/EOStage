@@ -7229,24 +7229,36 @@ fn real_f015_write_and_validate_v2_on_output_dir() {
 
 #[test]
 fn bounded_band_pipeline_preserves_order_and_propagates_cancellation() {
+    let in_flight = std::sync::atomic::AtomicUsize::new(0);
+    let peak_in_flight = std::sync::atomic::AtomicUsize::new(0);
     let mut written: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     let writer_thread_id = std::thread::current().id();
     super::run_bounded_band_pipeline(
         10,
         3,
         &|| false,
-        |start, end| Ok((start..end).collect::<Vec<usize>>()),
+        |start, end| {
+            let current = in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            peak_in_flight.fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+            Ok((start..end).collect::<Vec<usize>>())
+        },
         |start, end, band| {
             assert_eq!(
                 std::thread::current().id(),
                 writer_thread_id,
                 "HDF5 write callback must stay on the single writer thread"
             );
+            std::thread::sleep(std::time::Duration::from_millis(2));
             written.push((start, end, band));
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         },
     )
     .expect("bounded band pipeline should succeed");
+    assert!(
+        peak_in_flight.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+        "rendezvous pipeline must never buffer more than 2 bands in flight"
+    );
 
     assert_eq!(
         written,

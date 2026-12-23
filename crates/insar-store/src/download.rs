@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use insar_core::{
     DownloadEngineSnapshot, DownloadItemProgress, DownloadItemResult, DownloadItemStatus,
@@ -90,9 +90,13 @@ impl TaskStore {
     ///
     /// Persists multiple `DownloadItemProgress` samples inside a single
     /// `BEGIN IMMEDIATE ... COMMIT` transaction while caching per-task
-    /// selected-item validation and download revision lookups across items of
-    /// the same task. Individual items whose task is no longer present or
-    /// valid are skipped so one stale task never blocks healthy siblings.
+    /// eligibility and download revision lookups across items of the same
+    /// task. Archived (`task_history`), deleted (`task_tombstones`), terminal,
+    /// and paused active items are skipped, existing `download_results` rows
+    /// are never deleted, and each task is isolated in its own savepoint so
+    /// one failing task never rolls back healthy siblings. Transient
+    /// `SQLITE_BUSY` / `SQLITE_LOCKED` errors are returned to the caller so
+    /// pending samples can be retained and retried.
     pub fn save_scheduler_download_progress_batch(
         &mut self,
         batch: &[DownloadItemProgress],
@@ -100,39 +104,84 @@ impl TaskStore {
         if batch.is_empty() {
             return Ok(0);
         }
-        let transaction = self
+        let mut transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut selected_items_by_task: HashMap<&str, Option<HashSet<String>>> = HashMap::new();
-        let mut revision_by_task: HashMap<&str, u64> = HashMap::new();
-        let mut persisted = 0usize;
-
+        let mut by_task: std::collections::BTreeMap<&str, Vec<&DownloadItemProgress>> =
+            std::collections::BTreeMap::new();
         for progress in batch {
             if progress.validate().is_err() || progress.updated_at.trim().is_empty() {
                 continue;
             }
-            let task_id = progress.task_id.as_str();
-            let selected_items = match selected_items_by_task.entry(task_id) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let loaded = load_scheduler_selected_items(&transaction, task_id)?;
-                    entry.insert(loaded)
+            by_task
+                .entry(progress.task_id.as_str())
+                .or_default()
+                .push(progress);
+        }
+        let mut persisted = 0usize;
+
+        for (task_id, items) in by_task {
+            let Some(eligibility) = load_scheduler_mutable_progress_items(&transaction, task_id)?
+            else {
+                continue;
+            };
+            let savepoint = transaction.savepoint()?;
+            let mut task_persisted = 0usize;
+            let mut expected_revision = match current_download_revision(&savepoint, task_id) {
+                Ok(rev) => rev,
+                Err(err) if err.is_database_busy() => return Err(err),
+                Err(_) => {
+                    drop(savepoint);
+                    continue;
                 }
             };
-            let Some(selected) = selected_items.as_ref() else {
-                continue;
-            };
-            if !selected.contains(&progress.item_id) {
+            let mut task_failed = false;
+            for progress in items {
+                if !eligibility.allows_progress(progress) {
+                    continue;
+                }
+                let is_active_in_runtime = eligibility.is_active_item(&progress.item_id);
+                let has_terminal_result: bool = savepoint
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM download_results WHERE task_id = ?1 AND item_id = ?2)",
+                        params![task_id, progress.item_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+                if has_terminal_result && !is_active_in_runtime {
+                    continue;
+                }
+                match persist_download_progress_inner(
+                    &savepoint,
+                    progress,
+                    expected_revision,
+                    false,
+                    is_active_in_runtime,
+                ) {
+                    Ok(next_revision) => {
+                        expected_revision = next_revision;
+                        task_persisted += 1;
+                    }
+                    Err(err) if err.is_database_busy() => return Err(err),
+                    Err(_) => {
+                        task_failed = true;
+                        break;
+                    }
+                }
+            }
+            if task_failed {
+                drop(savepoint);
                 continue;
             }
-            let expected_revision = match revision_by_task.get(task_id).copied() {
-                Some(rev) => rev,
-                None => current_download_revision(&transaction, task_id)?,
-            };
-            let next_revision =
-                persist_download_progress(&transaction, progress, expected_revision, false)?;
-            revision_by_task.insert(task_id, next_revision);
-            persisted += 1;
+            match savepoint.commit() {
+                Ok(()) => persisted += task_persisted,
+                Err(err) => {
+                    let store_err = StoreError::Database(err);
+                    if store_err.is_database_busy() {
+                        return Err(store_err);
+                    }
+                }
+            }
         }
 
         transaction.commit()?;
@@ -269,6 +318,22 @@ pub(crate) fn persist_download_progress(
     expected_revision: u64,
     full_item_validation: bool,
 ) -> Result<u64, StoreError> {
+    persist_download_progress_inner(
+        connection,
+        progress,
+        expected_revision,
+        full_item_validation,
+        true,
+    )
+}
+
+fn persist_download_progress_inner(
+    connection: &Connection,
+    progress: &DownloadItemProgress,
+    expected_revision: u64,
+    full_item_validation: bool,
+    delete_existing_result: bool,
+) -> Result<u64, StoreError> {
     progress.validate().map_err(StoreError::invalid)?;
     if progress.updated_at.trim().is_empty() {
         return Err(StoreError::invalid(
@@ -344,10 +409,12 @@ pub(crate) fn persist_download_progress(
             persisted_progress.bytes_per_second,
         ],
     )?;
-    connection.execute(
-        "DELETE FROM download_results WHERE task_id = ?1 AND item_id = ?2",
-        params![progress.task_id, progress.item_id],
-    )?;
+    if delete_existing_result {
+        connection.execute(
+            "DELETE FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+            params![progress.task_id, progress.item_id],
+        )?;
+    }
     Ok(next_revision)
 }
 
@@ -427,16 +494,50 @@ fn validate_scheduler_item(
     }
 }
 
-fn load_scheduler_selected_items(
+struct SchedulerProgressEligibility {
+    selected_item_ids: HashSet<String>,
+    active_item_ids: HashSet<String>,
+    terminal_item_ids: HashSet<String>,
+    paused_item_ids: HashSet<String>,
+    task_paused: bool,
+}
+
+impl SchedulerProgressEligibility {
+    fn is_active_item(&self, item_id: &str) -> bool {
+        self.active_item_ids.contains(item_id)
+            && !self.terminal_item_ids.contains(item_id)
+            && !self.task_paused
+            && !self.paused_item_ids.contains(item_id)
+    }
+
+    fn allows_progress(&self, progress: &DownloadItemProgress) -> bool {
+        if !self.selected_item_ids.contains(&progress.item_id) {
+            return false;
+        }
+        if self.terminal_item_ids.contains(&progress.item_id) {
+            return false;
+        }
+        if progress.status == DownloadItemStatus::Active
+            && (self.task_paused || self.paused_item_ids.contains(&progress.item_id))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn load_scheduler_mutable_progress_items(
     connection: &Connection,
     task_id: &str,
-) -> Result<Option<HashSet<String>>, StoreError> {
+) -> Result<Option<SchedulerProgressEligibility>, StoreError> {
     let Some(runtime_json) = connection
         .query_row(
             "SELECT r.state_json
              FROM task_runtime r
              JOIN task_snapshots s ON s.task_id = r.task_id
-             WHERE r.task_id = ?1",
+             LEFT JOIN task_history h ON h.task_id = r.task_id
+             LEFT JOIN task_tombstones t ON t.task_id = r.task_id
+             WHERE r.task_id = ?1 AND h.task_id IS NULL AND t.task_id IS NULL",
             [task_id],
             |row| row.get::<_, String>(0),
         )
@@ -450,7 +551,31 @@ fn load_scheduler_selected_items(
     if runtime.task_id != task_id || runtime.validate().is_err() {
         return Ok(None);
     }
-    Ok(Some(runtime.selected_item_ids.into_iter().collect()))
+    if matches!(
+        runtime.status,
+        insar_core::TaskLifecycleStatus::Completed
+            | insar_core::TaskLifecycleStatus::Failed
+            | insar_core::TaskLifecycleStatus::Cancelled
+    ) {
+        return Ok(None);
+    }
+    let mut terminal_item_ids = HashSet::with_capacity(
+        runtime.completed_item_ids.len()
+            + runtime.failed_item_ids.len()
+            + runtime.skipped_item_ids.len()
+            + runtime.cancelled_item_ids.len(),
+    );
+    terminal_item_ids.extend(runtime.completed_item_ids);
+    terminal_item_ids.extend(runtime.failed_item_ids);
+    terminal_item_ids.extend(runtime.skipped_item_ids);
+    terminal_item_ids.extend(runtime.cancelled_item_ids);
+    Ok(Some(SchedulerProgressEligibility {
+        selected_item_ids: runtime.selected_item_ids.into_iter().collect(),
+        active_item_ids: runtime.active_item_ids.into_iter().collect(),
+        terminal_item_ids,
+        paused_item_ids: runtime.paused_item_ids.into_iter().collect(),
+        task_paused: runtime.task_paused,
+    }))
 }
 
 fn advance_revision(

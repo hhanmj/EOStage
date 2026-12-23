@@ -332,10 +332,57 @@ impl CoalescedProgressBuffer {
         }
     }
 
+    /// Drops any buffered `Active` progress for a task that has been archived,
+    /// deleted, or moved into a terminal lifecycle state.
+    fn prune_task_active(&mut self, task_id: &str) {
+        self.pending.retain(|(tid, _), p| {
+            tid != task_id || p.status != insar_core::DownloadItemStatus::Active
+        });
+        if self.pending.is_empty() {
+            self.first_buffered_at = None;
+        }
+    }
+
+    /// Drops buffered `Active` progress for items that are paused, cancelled,
+    /// or already terminal so delayed coalesced flushes never overwrite newer
+    /// runtime state.
+    fn prune_task_non_active_items(&mut self, runtime: &TaskRuntimeSnapshot) {
+        let terminal_task = matches!(
+            runtime.status,
+            TaskLifecycleStatus::Completed
+                | TaskLifecycleStatus::Failed
+                | TaskLifecycleStatus::Cancelled
+        );
+        if terminal_task {
+            self.prune_task_active(&runtime.task_id);
+            return;
+        }
+        self.pending.retain(|(tid, iid), p| {
+            if tid != &runtime.task_id || p.status != insar_core::DownloadItemStatus::Active {
+                return true;
+            }
+            if runtime.task_paused {
+                return false;
+            }
+            !(runtime.paused_item_ids.iter().any(|id| id == iid)
+                || runtime.cancelled_item_ids.iter().any(|id| id == iid)
+                || runtime.completed_item_ids.iter().any(|id| id == iid)
+                || runtime.failed_item_ids.iter().any(|id| id == iid)
+                || runtime.skipped_item_ids.iter().any(|id| id == iid))
+        });
+        if self.pending.is_empty() {
+            self.first_buffered_at = None;
+        }
+    }
+
     fn drain_batch(&mut self) -> Vec<DownloadItemProgress> {
         self.first_buffered_at = None;
         let mut batch: Vec<DownloadItemProgress> = self.pending.drain().map(|(_, p)| p).collect();
-        batch.sort_by(|a, b| a.task_id.cmp(&b.task_id).then_with(|| a.item_id.cmp(&b.item_id)));
+        batch.sort_by(|a, b| {
+            a.task_id
+                .cmp(&b.task_id)
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
         batch
     }
 
@@ -345,7 +392,25 @@ impl CoalescedProgressBuffer {
             return 0;
         }
         let batch = self.drain_batch();
-        persist_progress_batch(store, &batch)
+        match persist_progress_batch(store, &batch) {
+            Ok(persisted) => persisted,
+            Err(err) if err.is_database_busy() => {
+                // Retain undrained items for retry on transient SQLite lock contention.
+                let now = Instant::now();
+                for progress in batch {
+                    let key = (progress.task_id.clone(), progress.item_id.clone());
+                    self.pending.entry(key).or_insert(progress);
+                }
+                if !self.pending.is_empty() {
+                    self.first_buffered_at.get_or_insert(now);
+                }
+                0
+            }
+            Err(err) => {
+                log_scheduler_error("save_scheduler_download_progress_batch", None, err.code());
+                0
+            }
+        }
     }
 }
 
@@ -2665,6 +2730,11 @@ fn coordinate(
             Ok(Message::Shutdown) => {
                 if !progress_batch.is_empty() {
                     if let Ok(mut store) = store.lock() {
+                        let _ = reconcile_live_controls_and_prune(
+                            &store,
+                            &mut running,
+                            Some(&mut progress_batch),
+                        );
                         progress_batch.flush(&mut store);
                     }
                 }
@@ -2717,14 +2787,19 @@ fn coordinate(
                 let low = disk_reason_while_writing(&mut disk, &running, &progress);
                 let now = Instant::now();
                 let task_id = progress.task_id.clone();
-                let flush_now =
-                    progress_batch.push(progress, now) || low.is_some() || progress_batch.is_due(now);
+                let flush_now = progress_batch.push(progress, now)
+                    || low.is_some()
+                    || progress_batch.is_due(now);
                 if flush_now {
                     if let Ok(mut store) = store.lock() {
                         progress_batch.flush(&mut store);
                         if let Some(reason) = low {
                             if pause_unless_paused(&mut store, &task_id, &reason) {
-                                let _ = reconcile_live_controls(&store, &mut running);
+                                let _ = reconcile_live_controls_and_prune(
+                                    &store,
+                                    &mut running,
+                                    Some(&mut progress_batch),
+                                );
                             }
                         }
                     }
@@ -2746,28 +2821,34 @@ fn coordinate(
                         .ok()
                         .flatten()
                     {
-                        Some(rt)
+                        Some(rt) => {
+                            progress_batch.prune_task_non_active_items(&rt);
                             if matches!(
                                 rt.status,
                                 TaskLifecycleStatus::Completed
                                     | TaskLifecycleStatus::Failed
                                     | TaskLifecycleStatus::Cancelled
-                            ) =>
-                        {
-                            worker.cancel_task_lookahead(&report.task_id);
-                            active_lookahead_tasks.remove(&report.task_id);
-                            if rt.status == TaskLifecycleStatus::Completed {
-                                try_prepare_s1_safe_for_task(
-                                    &store_guard,
-                                    &report.task_id,
-                                    &control.stopping,
-                                    &s1_safe_in_flight,
-                                )
+                            ) {
+                                worker.cancel_task_lookahead(&report.task_id);
+                                active_lookahead_tasks.remove(&report.task_id);
+                                if rt.status == TaskLifecycleStatus::Completed {
+                                    try_prepare_s1_safe_for_task(
+                                        &store_guard,
+                                        &report.task_id,
+                                        &control.stopping,
+                                        &s1_safe_in_flight,
+                                    )
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
                         }
-                        _ => None,
+                        None => {
+                            progress_batch.prune_task_active(&report.task_id);
+                            None
+                        }
                     }
                 } else {
                     None
@@ -3306,7 +3387,13 @@ fn coordinate(
             run_schedule = true;
         }
         if let Ok(mut store) = store.lock() {
-            if !progress_batch.is_empty() && (run_schedule || progress_batch.is_due(Instant::now())) {
+            if !progress_batch.is_empty() && (run_schedule || progress_batch.is_due(Instant::now()))
+            {
+                let _ = reconcile_live_controls_and_prune(
+                    &store,
+                    &mut running,
+                    Some(&mut progress_batch),
+                );
                 progress_batch.flush(&mut store);
             }
             if disk_refreshed && !running.is_empty() {
@@ -3330,7 +3417,11 @@ fn coordinate(
                     paused_any |= pause_unless_paused(&mut store, &task_id, &reason);
                 }
                 if paused_any {
-                    let _ = reconcile_live_controls(&store, &mut running);
+                    let _ = reconcile_live_controls_and_prune(
+                        &store,
+                        &mut running,
+                        Some(&mut progress_batch),
+                    );
                 }
             }
             let now = Instant::now();
@@ -5060,7 +5151,21 @@ fn reconcile_live_controls(
     store: &TaskStore,
     running: &mut HashMap<(String, String), RunningWorker>,
 ) -> Result<(), StoreError> {
-    let task_ids: BTreeSet<String> = running.keys().map(|(task_id, _)| task_id.clone()).collect();
+    reconcile_live_controls_and_prune(store, running, None)
+}
+
+fn reconcile_live_controls_and_prune(
+    store: &TaskStore,
+    running: &mut HashMap<(String, String), RunningWorker>,
+    mut progress_batch: Option<&mut CoalescedProgressBuffer>,
+) -> Result<(), StoreError> {
+    let mut task_ids: BTreeSet<String> =
+        running.keys().map(|(task_id, _)| task_id.clone()).collect();
+    if let Some(batch) = progress_batch.as_deref() {
+        for (task_id, _) in batch.pending.keys() {
+            task_ids.insert(task_id.clone());
+        }
+    }
     let mut runtimes = Vec::with_capacity(task_ids.len());
     for task_id in task_ids {
         runtimes.push((
@@ -5071,8 +5176,18 @@ fn reconcile_live_controls(
 
     for (task_id, runtime) in runtimes {
         match runtime {
-            Some(runtime) => update_controls(&runtime, running),
-            None => cancel_controls_for_task(&task_id, running),
+            Some(runtime) => {
+                update_controls(&runtime, running);
+                if let Some(batch) = progress_batch.as_deref_mut() {
+                    batch.prune_task_non_active_items(&runtime);
+                }
+            }
+            None => {
+                cancel_controls_for_task(&task_id, running);
+                if let Some(batch) = progress_batch.as_deref_mut() {
+                    batch.prune_task_active(&task_id);
+                }
+            }
         }
     }
     Ok(())
@@ -5186,15 +5301,11 @@ fn spawn_if_missing(
     );
 }
 
-#[allow(dead_code)]
-fn persist_progress(store: &mut TaskStore, progress: &DownloadItemProgress) {
-    let _ = store.save_scheduler_download_progress(progress);
-}
-
-fn persist_progress_batch(store: &mut TaskStore, batch: &[DownloadItemProgress]) -> usize {
-    store
-        .save_scheduler_download_progress_batch(batch)
-        .unwrap_or(0)
+fn persist_progress_batch(
+    store: &mut TaskStore,
+    batch: &[DownloadItemProgress],
+) -> Result<usize, StoreError> {
+    store.save_scheduler_download_progress_batch(batch)
 }
 
 fn persist_result(store: &mut TaskStore, result: &DownloadItemResult) {
@@ -6760,7 +6871,14 @@ mod tests {
 
         // Terminal bytes (bytes_completed >= total_bytes) flush immediately.
         assert!(buffer.push(
-            make("t1", "i1", DownloadItemStatus::Active, 100, Some(100), 100.0),
+            make(
+                "t1",
+                "i1",
+                DownloadItemStatus::Active,
+                100,
+                Some(100),
+                100.0
+            ),
             t0 + Duration::from_millis(300)
         ));
         let _ = buffer.drain_batch();
@@ -6791,7 +6909,10 @@ mod tests {
         ));
         buffer.remove_item("t1", "i2");
         assert!(buffer.is_empty());
-        assert_eq!(buffer.next_flush_delay(t0 + Duration::from_millis(350)), None);
+        assert_eq!(
+            buffer.next_flush_delay(t0 + Duration::from_millis(350)),
+            None
+        );
     }
 
     #[test]
@@ -6904,6 +7025,183 @@ mod tests {
         assert_eq!(snapshot.progress[0].bytes_completed, 1024);
         assert_eq!(snapshot.progress[7].item_id, "item-8");
         assert_eq!(snapshot.progress[7].bytes_completed, 8192);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesced_progress_batch_never_overwrites_paused_cancelled_archived_or_results() {
+        use insar_core::{
+            DownloadLayout, DownloadOutcome, FrozenSearchBatch, SnapshotItem,
+            StoreCreateTaskRequest, StoreSearchBatchRequest,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "insar-progress-race-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+        let mut store = TaskStore::open(&db_path).unwrap();
+        let make_cand = |item_id: &str| SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: item_id.to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        let create_task = |store: &mut TaskStore, task_id: &str, items: &[&str]| {
+            let batch_id = format!("batch-{task_id}");
+            store
+                .save_search_batch(&StoreSearchBatchRequest {
+                    batch: FrozenSearchBatch {
+                        schema_version: 1,
+                        batch_id: batch_id.clone(),
+                        provider_id: "asf.catalog".to_owned(),
+                        created_at: "2026-12-23T00:00:00Z".to_owned(),
+                        aoi_name: "fixture".to_owned(),
+                        aoi_geojson: None,
+                        query: serde_json::Map::new(),
+                        search_stats: None,
+                        candidates: items.iter().map(|id| make_cand(id)).collect(),
+                    },
+                    workbench: insar_core::SearchWorkbenchState {
+                        batch_id: batch_id.clone(),
+                        checked_item_ids: vec![],
+                        page_index: 0,
+                        page_size: 25,
+                        revision: 0,
+                    },
+                    activate_workbench: false,
+                })
+                .unwrap();
+            store
+                .create_task(&StoreCreateTaskRequest {
+                    task_id: task_id.to_owned(),
+                    batch_id,
+                    selected_item_ids: items.iter().map(|s| (*s).to_owned()).collect(),
+                    checked_item_ids: vec![],
+                    page_index: 0,
+                    page_size: 25,
+                    output_root: dir.join(task_id),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    created_at: "2026-12-23T00:00:00Z".to_owned(),
+                })
+                .unwrap();
+        };
+
+        // task-healthy stays active; task-paused is paused; task-completed has a terminal result.
+        create_task(&mut store, "task-healthy", &["i1"]);
+        create_task(&mut store, "task-paused", &["i1"]);
+        create_task(&mut store, "task-done", &["i1"]);
+        let paused_snap = store.load_task("task-paused").unwrap().unwrap();
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "task-paused".to_owned(),
+                expected_revision: paused_snap.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::PauseTask,
+                    item_ids: vec![],
+                },
+                event_id: "race-pause-task".to_owned(),
+                occurred_at: "2026-12-23T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+        store
+            .save_scheduler_download_result(&DownloadItemResult {
+                task_id: "task-done".to_owned(),
+                item_id: "i1".to_owned(),
+                outcome: DownloadOutcome::Completed,
+                destination: dir.join("task-done/i1.zip"),
+                bytes_written: 4096,
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-12-23T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+
+        let make_prog = |task: &str, item: &str, bytes: u64| DownloadItemProgress {
+            task_id: task.to_owned(),
+            item_id: item.to_owned(),
+            status: DownloadItemStatus::Active,
+            bytes_completed: bytes,
+            total_bytes: Some(4096),
+            bytes_per_second: 1024.0,
+            attempt: 1,
+            updated_at: "2026-12-23T00:00:02Z".to_owned(),
+        };
+        let batch = vec![
+            make_prog("task-done", "i1", 100),
+            make_prog("task-healthy", "i1", 2048),
+            make_prog("task-paused", "i1", 512),
+        ];
+        let persisted = store
+            .save_scheduler_download_progress_batch(&batch)
+            .unwrap();
+        assert_eq!(persisted, 1, "only healthy active task should persist");
+
+        let done_snap = store.load_download_snapshot("task-done").unwrap();
+        assert_eq!(
+            done_snap.results.len(),
+            1,
+            "terminal result must not be deleted"
+        );
+        assert!(done_snap.progress.is_empty());
+
+        let paused_dl = store.load_download_snapshot("task-paused").unwrap();
+        assert!(
+            paused_dl.progress.is_empty(),
+            "paused task must not accept stale active progress"
+        );
+
+        let healthy_dl = store.load_download_snapshot("task-healthy").unwrap();
+        assert_eq!(healthy_dl.progress.len(), 1);
+        assert_eq!(healthy_dl.progress[0].bytes_completed, 2048);
+
+        // Cancel + archive task-healthy via Store API and confirm batch skips it cleanly.
+        let healthy_snap = store.load_task("task-healthy").unwrap().unwrap();
+        let cancelled = store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "task-healthy".to_owned(),
+                expected_revision: healthy_snap.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelItems,
+                    item_ids: vec!["i1".to_owned()],
+                },
+                event_id: "race-cancel-task".to_owned(),
+                occurred_at: "2026-12-23T00:00:03Z".to_owned(),
+            })
+            .unwrap();
+        store
+            .archive_task(&insar_core::StoreArchiveTaskRequest {
+                task_id: "task-healthy".to_owned(),
+                expected_revision: cancelled.runtime.revision,
+                archived_at: "2026-12-23T00:00:04Z".to_owned(),
+            })
+            .unwrap();
+        let persisted_after_archive = store
+            .save_scheduler_download_progress_batch(&[make_prog("task-healthy", "i1", 3000)])
+            .unwrap();
+        assert_eq!(persisted_after_archive, 0);
+        // Deleting history (tombstone) must also keep batch skipping cleanly.
+        store
+            .delete_history(&insar_core::StoreDeleteHistoryRequest {
+                task_id: "task-healthy".to_owned(),
+                deleted_at: "2026-12-23T00:00:05Z".to_owned(),
+            })
+            .unwrap();
+        let persisted_after_delete = store
+            .save_scheduler_download_progress_batch(&[make_prog("task-healthy", "i1", 3500)])
+            .unwrap();
+        assert_eq!(persisted_after_delete, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -9046,10 +9046,10 @@ fn write_candidate(
     Ok(())
 }
 
-/// Bounded single-slot producer/consumer pipeline that overlaps CPU band
+/// Bounded rendezvous producer/consumer pipeline that overlaps CPU band
 /// reconstruction with single-threaded HDF5 `write_slice` calls while keeping
-/// all libhdf5 calls strictly on the caller thread and bounding memory to at
-/// most one queued band plus one active band.
+/// all libhdf5 calls strictly on the caller thread and bounding peak memory
+/// strictly to two bands (one active producer plus one active consumer).
 fn run_bounded_band_pipeline<T, P, W>(
     rows: usize,
     band_rows: usize,
@@ -9074,7 +9074,7 @@ where
     }
 
     let (tx, rx) =
-        std::sync::mpsc::sync_channel::<Result<(usize, usize, T), NisarSubsetWriteError>>(1);
+        std::sync::mpsc::sync_channel::<Result<(usize, usize, T), NisarSubsetWriteError>>(0);
     std::thread::scope(|scope| {
         let producer = scope.spawn(move || {
             for output_start in (0..rows).step_by(band_rows) {
