@@ -4841,6 +4841,13 @@ impl TaskStore {
             return Ok(false);
         }
         if runtime
+            .paused_item_ids
+            .iter()
+            .any(|id| id == &result.item_id)
+        {
+            return Ok(false);
+        }
+        if runtime
             .completed_item_ids
             .iter()
             .any(|id| id == &result.item_id)
@@ -5022,6 +5029,10 @@ impl TaskStore {
                     .any(|id| id == &result.item_id)
                 || runtime
                     .skipped_item_ids
+                    .iter()
+                    .any(|id| id == &result.item_id)
+                || runtime
+                    .paused_item_ids
                     .iter()
                     .any(|id| id == &result.item_id);
             if already_settled {

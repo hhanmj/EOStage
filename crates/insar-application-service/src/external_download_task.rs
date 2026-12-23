@@ -978,9 +978,64 @@ impl ApplicationService {
                 .map(|task| match task.runtime.status {
                     TaskLifecycleStatus::Cancelled => ExternalDownloadTaskControlState::Cancelled,
                     TaskLifecycleStatus::Paused => ExternalDownloadTaskControlState::Paused,
+                    _ if task.runtime.task_paused => ExternalDownloadTaskControlState::Paused,
                     _ => ExternalDownloadTaskControlState::Active,
                 })
                 .unwrap_or(ExternalDownloadTaskControlState::Active))
+        }) {
+            Ok(state) => state,
+            Err(ApplicationServiceError::ShuttingDown) => {
+                ExternalDownloadTaskControlState::Cancelled
+            }
+            Err(_) => ExternalDownloadTaskControlState::Active,
+        }
+    }
+
+    /// Item-scoped control state polled by background external direct-download
+    /// workers so item-level `CancelItems` / `PauseItems` abort or skip only the
+    /// affected item while letting active siblings continue cleanly.
+    pub fn pending_external_download_item_control_state(
+        &self,
+        task_id: &str,
+        item_id: &str,
+    ) -> ExternalDownloadTaskControlState {
+        if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return ExternalDownloadTaskControlState::Cancelled;
+        }
+        match self.with_business_runtime(|runtime| {
+            let store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            if store.is_task_tombstoned(task_id).unwrap_or(false) {
+                return Ok(ExternalDownloadTaskControlState::Cancelled);
+            }
+            let Some(task) = store.load_task_record(task_id).ok().flatten() else {
+                return Ok(ExternalDownloadTaskControlState::Cancelled);
+            };
+            if task.runtime.status == TaskLifecycleStatus::Cancelled
+                || task
+                    .runtime
+                    .cancelled_item_ids
+                    .iter()
+                    .any(|id| id == item_id)
+                || task
+                    .runtime
+                    .completed_item_ids
+                    .iter()
+                    .any(|id| id == item_id)
+                || task.runtime.failed_item_ids.iter().any(|id| id == item_id)
+                || task.runtime.skipped_item_ids.iter().any(|id| id == item_id)
+            {
+                return Ok(ExternalDownloadTaskControlState::Cancelled);
+            }
+            if task.runtime.status == TaskLifecycleStatus::Paused
+                || task.runtime.task_paused
+                || task.runtime.paused_item_ids.iter().any(|id| id == item_id)
+            {
+                return Ok(ExternalDownloadTaskControlState::Paused);
+            }
+            Ok(ExternalDownloadTaskControlState::Active)
         }) {
             Ok(state) => state,
             Err(ApplicationServiceError::ShuttingDown) => {

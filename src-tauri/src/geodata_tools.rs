@@ -12105,7 +12105,7 @@ pub(crate) fn active_external_transfer_control_state(
     ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
         slot.borrow().as_ref().map(|ctx| {
             ctx.service
-                .pending_external_download_task_control_state(&ctx.task_id)
+                .pending_external_download_item_control_state(&ctx.task_id, &ctx.item_id)
         })
     })
 }
@@ -32353,17 +32353,62 @@ pub(crate) fn spawn_external_download_batch_worker(
     });
 }
 
+fn cleanup_external_item_part_safely(output_root: &Path, task_id: &str, item_id: &str) {
+    let Some(meta_path) =
+        insar_application_service::external_part_meta_path(output_root, task_id, item_id)
+    else {
+        return;
+    };
+    if let Some(meta) = load_external_part_metadata(&meta_path) {
+        let part_path = PathBuf::from(meta.part_path.trim());
+        let name_ok = part_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.') && n.ends_with(".eostage.part"));
+        let under_root = part_path.is_absolute()
+            && !part_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            && part_path.parent().is_some_and(|parent| {
+                parent.starts_with(output_root)
+                    || match (fs::canonicalize(output_root), fs::canonicalize(parent)) {
+                        (Ok(cr), Ok(cp)) => cp.starts_with(cr),
+                        _ => false,
+                    }
+            });
+        if name_ok && under_root {
+            remove_external_part_and_meta(&part_path, Some(&meta_path));
+            return;
+        }
+    }
+    remove_external_part_meta(Some(&meta_path));
+}
+
 /// Pure testable worker loop for external background direct-download tasks.
 /// Runs remaining queued/active items sequentially, reporting live byte/speed
-/// progress into SQLite and respecting Pause (preserves `.part`), Cancel
-/// (removes partial files), and Retry (replays failed items).
+/// progress into SQLite and respecting both task-level and item-level Pause
+/// (preserves `.part`), Cancel (removes partial/concurrent files), and Retry.
 pub(crate) fn run_external_download_batch_worker<F>(
     app_data_dir: &Path,
     service: &std::sync::Arc<insar_application_service::ApplicationService>,
     task_id: &str,
-    mut on_event: F,
+    on_event: F,
 ) where
     F: FnMut(serde_json::Value),
+{
+    run_external_download_batch_worker_with_exec(service, task_id, on_event, |item_req| {
+        execute_open_geodata_query_with_progress(app_data_dir, item_req, &|_| {})
+    });
+}
+
+fn run_external_download_batch_worker_with_exec<F, E>(
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: &str,
+    mut on_event: F,
+    mut exec_item: E,
+) where
+    F: FnMut(serde_json::Value),
+    E: FnMut(&OpenGeodataQueryRequest) -> Result<serde_json::Value, String>,
 {
     let Ok(Some(plan)) = service.load_external_background_resume_plan(task_id) else {
         return;
@@ -32373,10 +32418,24 @@ pub(crate) fn run_external_download_batch_worker<F>(
     let mut stopped_by_control = false;
 
     for item in &plan.items {
-        let ctrl = service.pending_external_download_task_control_state(task_id);
-        if ctrl != insar_application_service::ExternalDownloadTaskControlState::Active {
+        let task_ctrl = service.pending_external_download_task_control_state(task_id);
+        if task_ctrl != insar_application_service::ExternalDownloadTaskControlState::Active {
             stopped_by_control = true;
             break;
+        }
+        let item_ctrl =
+            service.pending_external_download_item_control_state(task_id, &item.item_id);
+        match item_ctrl {
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
+                // Skip cancelled or already-terminal item without starting transfer.
+                cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
+                continue;
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Paused => {
+                // Preserve .part + validator sidecar for paused item and proceed to active siblings.
+                continue;
+            }
+            insar_application_service::ExternalDownloadTaskControlState::Active => {}
         }
         let Some(req_val) = item.payload.get("open_geodata_request") else {
             let fail_res = insar_core::DownloadItemResult {
@@ -32450,10 +32509,12 @@ pub(crate) fn run_external_download_batch_worker<F>(
             item.item_id.clone(),
             plan.output_root.clone(),
         );
-        let exec_res = execute_open_geodata_query_with_progress(app_data_dir, &item_req, &|_| {});
+        let exec_res = exec_item(&item_req);
         drop(transfer_guard);
 
-        let post_ctrl = service.pending_external_download_task_control_state(task_id);
+        let post_task_ctrl = service.pending_external_download_task_control_state(task_id);
+        let post_item_ctrl =
+            service.pending_external_download_item_control_state(task_id, &item.item_id);
         match exec_res {
             Ok(result_json) => {
                 let saved_path = extract_external_saved_file_path(&result_json);
@@ -32461,7 +32522,7 @@ pub(crate) fn run_external_download_batch_worker<F>(
                     .get("already_exists")
                     .and_then(serde_json::Value::as_bool)
                     == Some(true);
-                if post_ctrl
+                if post_task_ctrl
                     == insar_application_service::ExternalDownloadTaskControlState::Cancelled
                 {
                     if !already_exists {
@@ -32469,13 +32530,41 @@ pub(crate) fn run_external_download_batch_worker<F>(
                             let _ = fs::remove_file(path);
                         }
                     }
+                    cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
                     stopped_by_control = true;
                     break;
                 }
-                if post_ctrl == insar_application_service::ExternalDownloadTaskControlState::Paused
+                if post_task_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Paused
                 {
                     stopped_by_control = true;
                     break;
+                }
+                if post_item_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                {
+                    if !already_exists {
+                        if let Some(path) = saved_path.as_ref() {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                    cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
+                    on_event(serde_json::json!({
+                        "task_id": task_id,
+                        "dataset": plan.dataset,
+                        "item_id": item.item_id,
+                    }));
+                    continue;
+                }
+                if post_item_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Paused
+                {
+                    on_event(serde_json::json!({
+                        "task_id": task_id,
+                        "dataset": plan.dataset,
+                        "item_id": item.item_id,
+                    }));
+                    continue;
                 }
                 if let Some(path) = saved_path {
                     let bytes_written = result_json
@@ -32529,19 +32618,41 @@ pub(crate) fn run_external_download_batch_worker<F>(
                 }
             }
             Err(err) => {
-                if err.contains("EXTERNAL_DOWNLOAD_PAUSED")
-                    || post_ctrl
-                        == insar_application_service::ExternalDownloadTaskControlState::Paused
+                if post_task_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Paused
                 {
                     stopped_by_control = true;
                     break;
                 }
-                if err.contains("EXTERNAL_DOWNLOAD_CANCELLED")
-                    || post_ctrl
-                        == insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                if post_task_ctrl
+                    == insar_application_service::ExternalDownloadTaskControlState::Cancelled
                 {
+                    cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
                     stopped_by_control = true;
                     break;
+                }
+                if err.contains("EXTERNAL_DOWNLOAD_PAUSED")
+                    || post_item_ctrl
+                        == insar_application_service::ExternalDownloadTaskControlState::Paused
+                {
+                    on_event(serde_json::json!({
+                        "task_id": task_id,
+                        "dataset": plan.dataset,
+                        "item_id": item.item_id,
+                    }));
+                    continue;
+                }
+                if err.contains("EXTERNAL_DOWNLOAD_CANCELLED")
+                    || post_item_ctrl
+                        == insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                {
+                    cleanup_external_item_part_safely(&plan.output_root, task_id, &item.item_id);
+                    on_event(serde_json::json!({
+                        "task_id": task_id,
+                        "dataset": plan.dataset,
+                        "item_id": item.item_id,
+                    }));
+                    continue;
                 }
                 let fail_res = insar_core::DownloadItemResult {
                     task_id: task_id.to_owned(),
@@ -52109,6 +52220,285 @@ mod raster_probe_source_tests {
             Some(valid)
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_item_worker_honors_item_level_cancel_and_pause_while_completing_sibling() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-item-ctrl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let db_path = root.join("tasks.sqlite3");
+
+        let service = Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&db_path),
+        ));
+
+        let make_req =
+            |item_id: &str| insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: item_id.to_owned(),
+                display_name: format!("{item_id}.tiff"),
+                acquisition_datetime: None,
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: root.clone(),
+                estimated_bytes: 512,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            };
+        let make_payload = |item_id: &str, keyword: &str| {
+            serde_json::json!({
+                "delivery_mode": "download",
+                "open_geodata_request": {
+                    "dataset": "aws_sentinel1_grd",
+                    "code": item_id,
+                    "keyword": keyword,
+                    "output_path": root.to_string_lossy(),
+                }
+            })
+            .as_object()
+            .cloned()
+            .expect("payload object")
+        };
+
+        // Scenario A: item-level CancelItems concurrent with completion deletes final + .part
+        // and still completes the remaining queued sibling.
+        let cancel_reqs = vec![make_req("S1A_ITEM_CANCEL"), make_req("S1A_ITEM_KEEP")];
+        let cancel_payloads = vec![
+            make_payload("S1A_ITEM_CANCEL", "pol:VV"),
+            make_payload("S1A_ITEM_KEEP", "pol:VV"),
+        ];
+        let cancel_task_id = service
+            .record_pending_external_download_batch_with_payloads(
+                &cancel_reqs,
+                Some(&cancel_payloads),
+            )
+            .expect("record cancel test task")
+            .task_id;
+        let cancel_part = root.join(".S1A_ITEM_CANCEL.tiff.eostage.part");
+        let cancel_final = root.join("S1A_ITEM_CANCEL.tiff");
+        let keep_final = root.join("S1A_ITEM_KEEP.tiff");
+        fs::write(&cancel_part, b"partial-cancel").expect("write cancel part");
+        let cancel_meta = insar_application_service::external_part_meta_path(
+            &root,
+            &cancel_task_id,
+            "S1A_ITEM_CANCEL",
+        )
+        .expect("cancel meta path");
+        save_external_part_metadata(
+            &cancel_meta,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: cancel_part.to_string_lossy().into_owned(),
+                etag: Some("\"c-etag\"".to_owned()),
+                last_modified: None,
+            },
+        );
+
+        let mut cancel_executed = Vec::new();
+        run_external_download_batch_worker_with_exec(
+            &service,
+            &cancel_task_id,
+            |_| {},
+            |req| {
+                let code = req.code.clone().unwrap_or_default();
+                cancel_executed.push(code.clone());
+                if code == "S1A_ITEM_CANCEL" {
+                    assert_eq!(
+                        active_external_transfer_control_state(),
+                        Some(insar_application_service::ExternalDownloadTaskControlState::Active)
+                    );
+                    let rev = service
+                        .task_overview()
+                        .expect("overview")
+                        .queue
+                        .iter()
+                        .find(|t| t.task_id == cancel_task_id)
+                        .expect("task row")
+                        .revision;
+                    service
+                        .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                            task_id: cancel_task_id.clone(),
+                            expected_revision: rev,
+                            command: insar_core::StoreTaskCommand {
+                                kind: insar_core::TaskStateCommandKind::CancelItems,
+                                item_ids: vec!["S1A_ITEM_CANCEL".to_owned()],
+                            },
+                            event_id: "evt-item-cancel-live-1".to_owned(),
+                            occurred_at: "2026-12-23T03:00:00Z".to_owned(),
+                        })
+                        .expect("cancel single item");
+                    assert_eq!(
+                        active_external_transfer_control_state(),
+                        Some(
+                            insar_application_service::ExternalDownloadTaskControlState::Cancelled
+                        )
+                    );
+                    // Simulate concurrent completion landing right as CancelItems committed.
+                    fs::write(&cancel_final, vec![0x11u8; 512]).expect("write cancelled final");
+                    Ok(serde_json::json!({
+                        "downloaded_file": cancel_final.to_string_lossy(),
+                        "downloaded_bytes": 512,
+                        "already_exists": false,
+                    }))
+                } else {
+                    fs::write(&keep_final, vec![0x22u8; 512]).expect("write keep final");
+                    Ok(serde_json::json!({
+                        "downloaded_file": keep_final.to_string_lossy(),
+                        "downloaded_bytes": 512,
+                        "already_exists": false,
+                    }))
+                }
+            },
+        );
+        assert_eq!(cancel_executed, vec!["S1A_ITEM_CANCEL", "S1A_ITEM_KEEP"]);
+        assert!(
+            !cancel_final.exists(),
+            "cancelled item final file must be removed"
+        );
+        assert!(
+            !cancel_part.exists(),
+            "cancelled item .part must be removed"
+        );
+        assert!(!cancel_meta.exists(), "cancelled item meta must be removed");
+        assert!(keep_final.exists(), "sibling item must still complete");
+        assert_eq!(
+            service
+                .pending_external_download_item_control_state(&cancel_task_id, "S1A_ITEM_CANCEL"),
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled
+        );
+        assert_eq!(
+            service.pending_external_download_item_control_state(&cancel_task_id, "S1A_ITEM_KEEP"),
+            insar_application_service::ExternalDownloadTaskControlState::Cancelled,
+            "completed item reports terminal Cancelled control state"
+        );
+
+        // Scenario B: item-level PauseItems preserves .part + sidecar, resists finalize overwrite,
+        // and still completes the remaining queued sibling.
+        let pause_reqs = vec![make_req("S1A_ITEM_PAUSE"), make_req("S1A_ITEM_RUN")];
+        let pause_payloads = vec![
+            make_payload("S1A_ITEM_PAUSE", "pol:VH"),
+            make_payload("S1A_ITEM_RUN", "pol:VH"),
+        ];
+        let pause_task_id = service
+            .record_pending_external_download_batch_with_payloads(
+                &pause_reqs,
+                Some(&pause_payloads),
+            )
+            .expect("record pause test task")
+            .task_id;
+        let pause_part = root.join(".S1A_ITEM_PAUSE.tiff.eostage.part");
+        let run_final = root.join("S1A_ITEM_RUN.tiff");
+        fs::write(&pause_part, b"partial-pause").expect("write pause part");
+        let pause_meta = insar_application_service::external_part_meta_path(
+            &root,
+            &pause_task_id,
+            "S1A_ITEM_PAUSE",
+        )
+        .expect("pause meta path");
+        save_external_part_metadata(
+            &pause_meta,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: pause_part.to_string_lossy().into_owned(),
+                etag: Some("\"p-etag\"".to_owned()),
+                last_modified: None,
+            },
+        );
+
+        let mut pause_executed = Vec::new();
+        run_external_download_batch_worker_with_exec(
+            &service,
+            &pause_task_id,
+            |_| {},
+            |req| {
+                let code = req.code.clone().unwrap_or_default();
+                pause_executed.push(code.clone());
+                if code == "S1A_ITEM_PAUSE" {
+                    let rev = service
+                        .task_overview()
+                        .expect("overview")
+                        .queue
+                        .iter()
+                        .find(|t| t.task_id == pause_task_id)
+                        .expect("task row")
+                        .revision;
+                    service
+                        .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                            task_id: pause_task_id.clone(),
+                            expected_revision: rev,
+                            command: insar_core::StoreTaskCommand {
+                                kind: insar_core::TaskStateCommandKind::PauseItems,
+                                item_ids: vec!["S1A_ITEM_PAUSE".to_owned()],
+                            },
+                            event_id: "evt-item-pause-live-1".to_owned(),
+                            occurred_at: "2026-12-23T03:01:00Z".to_owned(),
+                        })
+                        .expect("pause single item");
+                    assert_eq!(
+                        active_external_transfer_control_state(),
+                        Some(insar_application_service::ExternalDownloadTaskControlState::Paused)
+                    );
+                    Err("AWS_S1_GRD: EXTERNAL_DOWNLOAD_PAUSED".to_owned())
+                } else {
+                    fs::write(&run_final, vec![0x33u8; 512]).expect("write run final");
+                    Ok(serde_json::json!({
+                        "downloaded_file": run_final.to_string_lossy(),
+                        "downloaded_bytes": 512,
+                        "already_exists": false,
+                    }))
+                }
+            },
+        );
+        assert_eq!(pause_executed, vec!["S1A_ITEM_PAUSE", "S1A_ITEM_RUN"]);
+        assert!(pause_part.exists(), "paused item .part must be preserved");
+        assert!(pause_meta.exists(), "paused item sidecar must be preserved");
+        assert!(
+            run_final.exists(),
+            "sibling item must complete while item 1 is paused"
+        );
+        assert_eq!(
+            service.pending_external_download_item_control_state(&pause_task_id, "S1A_ITEM_PAUSE"),
+            insar_application_service::ExternalDownloadTaskControlState::Paused
+        );
+
+        // Guard check: finalizing a paused item must return Ok(false) and preserve Paused state.
+        let overwritten = service
+            .finalize_pending_external_download_batch_item(
+                "aws_sentinel1_grd",
+                &pause_task_id,
+                &insar_core::DownloadItemResult {
+                    task_id: pause_task_id.clone(),
+                    item_id: "S1A_ITEM_PAUSE".to_owned(),
+                    outcome: insar_core::DownloadOutcome::Completed,
+                    destination: pause_part.clone(),
+                    bytes_written: 13,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-12-23T03:02:00Z".to_owned(),
+                },
+            )
+            .expect("finalize paused item returns cleanly");
+        assert!(
+            !overwritten,
+            "paused item must never be overwritten by MarkCompleted"
+        );
+        assert_eq!(
+            service.pending_external_download_item_control_state(&pause_task_id, "S1A_ITEM_PAUSE"),
+            insar_application_service::ExternalDownloadTaskControlState::Paused
+        );
+
+        let _ = service.shutdown();
         let _ = fs::remove_dir_all(&root);
     }
 }
