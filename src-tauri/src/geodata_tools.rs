@@ -23999,9 +23999,23 @@ pub fn execute_open_geodata_query_with_progress(
                 insar_core::NetworkSourceChannel::Earthdata,
                 30,
             )?;
+            let req_orbit = parse_orbit_filter_token(req.keyword.as_deref());
             let has_track_or_frame_filter = req_track.is_some() || req_frame.is_some();
-            let page_size = if has_track_or_frame_filter { 100 } else { 25 };
-            let max_pages = if has_track_or_frame_filter { 5 } else { 1 };
+            let has_nisar_orbit_filter = nisar_resolved.is_some() && req_orbit.is_some();
+            let page_size = if has_track_or_frame_filter || has_nisar_orbit_filter {
+                100
+            } else if nisar_resolved.is_some() {
+                50
+            } else {
+                25
+            };
+            let max_pages = if has_track_or_frame_filter || has_nisar_orbit_filter {
+                5
+            } else if nisar_resolved.is_some() {
+                2
+            } else {
+                1
+            };
             let use_opera_umm_json = has_track_or_frame_filter && short_name.starts_with("OPERA_");
             let use_umm_json =
                 short_name == "ARIA_S1_GUNW" || nisar_resolved.is_some() || use_opera_umm_json;
@@ -24014,10 +24028,15 @@ pub fn execute_open_geodata_query_with_progress(
                     (Some(s), Some(e)) => Some((s, e)),
                     _ => None,
                 };
-                insar_provider::asf::nisar_catalog::build_cmr_umm_search_url(
+                insar_provider::asf::nisar_catalog::build_cmr_umm_search_url_with_orbit(
                     &query_short_names,
                     bbox,
                     temporal,
+                    if nisar_resolved.is_some() {
+                        req_orbit
+                    } else {
+                        None
+                    },
                     page_size,
                 )
             } else {
@@ -24045,7 +24064,6 @@ pub fn execute_open_geodata_query_with_progress(
                     )
                 })
                 .transpose()?;
-            let req_orbit = parse_orbit_filter_token(req.keyword.as_deref());
             let mut items: Vec<Value> = Vec::new();
             for page_num in 1..=max_pages {
                 let page_url = if page_num == 1 {
@@ -24282,9 +24300,15 @@ pub fn execute_open_geodata_query_with_progress(
                     page_items.retain(|it| item_matches_track_frame(it, req_track, req_frame.as_deref()));
                 }
                 items.extend(page_items);
-                if raw_page_count < page_size || (has_track_or_frame_filter && items.len() >= 25) {
+                if raw_page_count < page_size
+                    || (has_track_or_frame_filter && items.len() >= 25)
+                    || (has_nisar_orbit_filter && items.len() >= 50)
+                {
                     break;
                 }
+            }
+            if nisar_resolved.is_some() {
+                items = insar_provider::asf::nisar_catalog::deduplicate_nisar_items(items);
             }
 
             let mut downloaded_file: Option<String> = None;
@@ -24382,6 +24406,8 @@ pub fn execute_open_geodata_query_with_progress(
                     Some(insar_provider::asf::nisar_catalog::ARIA_S1_GUNW_EMPTY_REASON_ZH.to_owned())
                 } else if nisar_resolved.is_some() && include_validated && !include_provisional {
                     Some("当前研究区与时间窗口内暂无 NASA ASF Validated 正式版 NISAR 产品，可勾选 Provisional 后重试。".to_owned())
+                } else if nisar_resolved.is_some() && !include_validated && include_provisional {
+                    Some("当前研究区与时间窗口内暂无 NASA ASF Provisional 过渡版 NISAR 产品（多数 L 波段产品于 2026-10-21 后已切换至 Validated 正式版），请勾选 Validated 后重试。".to_owned())
                 } else {
                     Some(format!("当前研究区与时间窗口内暂无 NASA CMR {short_name} 公开科学产品。"))
                 }
@@ -35976,7 +36002,20 @@ files = [\n\
         for code in ["RSLC", "GSLC", "GCOV", "GUNW", "SME2"] {
             assert!(selectable.iter().any(|v| v.as_str() == Some(code)));
         }
-        assert!(out["catalog"].as_array().is_some_and(|arr| arr.len() >= 18));
+        let catalog = out["catalog"].as_array().expect("catalog array");
+        assert!(catalog.len() >= 18);
+        for code in [
+            "RSLC", "GSLC", "GCOV", "GUNW", "GOFF", "RIFG", "RUNW", "ROFF",
+        ] {
+            let entry = catalog
+                .iter()
+                .find(|e| e["band"] == "L" && e["tier"] == "Validated" && e["product_type"] == code)
+                .unwrap_or_else(|| panic!("missing Validated {code} entry"));
+            assert_eq!(
+                entry["availability"], "live_asf_cmr",
+                "Validated {code} should be live_asf_cmr"
+            );
+        }
         assert!(out["s_band_bhoonidhi"]
             .as_array()
             .is_some_and(|arr| arr.len() >= 4));
