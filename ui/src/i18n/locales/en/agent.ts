@@ -451,6 +451,8 @@ export const agent: Messages["agent"] = {
     submitProgressButton: "Submit ({answered}/{total})",
     skipButton: "Skip",
     submitting: "Submitting…",
+    keyboardHint: "↑↓ / 1-9 to select",
+    sendCustom: "Send",
   },
   toolSteps: {
     badge: "Tool execution steps",

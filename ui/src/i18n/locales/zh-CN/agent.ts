@@ -448,6 +448,8 @@ export const agent = {
     submitProgressButton: "提交回答（{answered}/{total}）",
     skipButton: "暂不补充 / 跳过",
     submitting: "提交中…",
+    keyboardHint: "↑↓ / 1-9 选择",
+    sendCustom: "发送",
   },
   toolSteps: {
     badge: "工具执行步骤",

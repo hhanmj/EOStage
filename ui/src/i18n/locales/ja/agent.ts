@@ -450,6 +450,8 @@ export const agent: Messages["agent"] = {
     submitProgressButton: "回答を送信（{answered}/{total}）",
     skipButton: "スキップ",
     submitting: "送信中…",
+    keyboardHint: "↑↓ / 1-9 で選択",
+    sendCustom: "送信",
   },
   toolSteps: {
     badge: "ツール実行ステップ",

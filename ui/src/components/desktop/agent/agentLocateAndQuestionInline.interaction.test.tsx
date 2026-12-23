@@ -1,0 +1,549 @@
+import "../../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React, { act } from "react";
+import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
+import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { transformSync } from "esbuild";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "@/lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
+import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
+import type {
+  AgentChannelView,
+  AgentQuestionAnswer,
+} from "@/lib/generated/v3-contracts";
+import { AgentQuestionCard } from "./AgentQuestionCard";
+
+if (typeof window !== "undefined") {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  if (typeof window.requestAnimationFrame === "undefined") {
+    window.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 16) as any;
+  }
+  if (typeof window.cancelAnimationFrame === "undefined") {
+    window.cancelAnimationFrame = (id) => clearTimeout(id as any);
+  }
+}
+
+const scopedSource = (url: string) =>
+  `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (
+      url.endsWith("/DesktopAgentWorkbench.tsx") ||
+      url.endsWith("/WorkbenchMap.tsx")
+    ) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: transformSync(scopedSource(url), {
+          loader: url.endsWith(".ts") ? "ts" : "tsx",
+          format: "esm",
+          jsx: "automatic",
+        }).code,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { DesktopAgentWorkbench } = await import("../DesktopAgentWorkbench");
+hooks.deregister();
+
+const defaultChannel: AgentChannelView = {
+  id: "main",
+  protocol: "chat_completions",
+  base_url: "https://example.invalid/v1",
+  model: "deepseek-reasoner",
+  reasoning_mode: "default",
+  models: [
+    {
+      id: "deepseek-reasoner",
+      name: "DeepSeek R1",
+      context_window: 65536,
+      input_types: ["text"],
+      reasoning_levels: [],
+    },
+  ],
+  key_ready: true,
+  is_default: true,
+};
+
+const REAL_SENI_POLYGON = {
+  type: "Polygon",
+  coordinates: [
+    [
+      [91.45, 31.25],
+      [91.78, 31.82],
+      [92.34, 31.92],
+      [92.68, 31.42],
+      [92.22, 30.86],
+      [91.62, 30.78],
+      [91.45, 31.25],
+    ],
+  ],
+};
+
+const SENI_BBOX = {
+  west: 91.45,
+  south: 30.78,
+  east: 92.68,
+  north: 31.92,
+  crs: "EPSG:4326",
+};
+
+function installBridge(overrides: Partial<DesktopAgentBridge>) {
+  const base = createWorkbenchTestDesktopShellBridge();
+  const agent = {
+    channelsGet: async () => [defaultChannel],
+    channelsModels: async () => ["deepseek-reasoner"],
+    channelsProbeDraft: async () => ({
+      result: { ok: true, code: null, status: null, model_count: 1 },
+      models: ["deepseek-reasoner"],
+    }),
+    channelsSave: async () => [defaultChannel],
+    sessionsList: async () => [
+      {
+        session_id: "sess-ux-inline",
+        title: "色尼区定位与内联问答测试",
+        created_at: "2026-12-23T00:00:00Z",
+        updated_at: "2026-12-23T00:00:10Z",
+        run_ids: ["run-ux-1"],
+      },
+    ],
+    sessionCreate: async () => ({
+      session_id: "sess-ux-inline",
+      title: "新对话",
+      created_at: "2026-12-23T00:00:00Z",
+      updated_at: "2026-12-23T00:00:00Z",
+      run_ids: [],
+    }),
+    sessionDelete: async () => {},
+    sessionRename: async () => ({
+      session_id: "sess-ux-inline",
+      title: "色尼区定位与内联问答测试",
+      created_at: "2026-12-23T00:00:00Z",
+      updated_at: "2026-12-23T00:00:10Z",
+      run_ids: [],
+    }),
+    runsList: async () => [],
+    streamPoll: async () => ({ events: [], cursor: 0 }),
+    send: async () => "run-next",
+    cancel: async () => {},
+    skillsList: async () => [],
+    toolsList: async () => [],
+    questionAnswer: async (questionId: string) => ({
+      question_id: questionId,
+      status: "answered",
+    }),
+    ...overrides,
+  };
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: {
+      ...base.agent,
+      ...agent,
+    },
+  } as any);
+}
+
+function isStrictlyAfter(a: Element, b: Element): boolean {
+  const pos = a.compareDocumentPosition(b);
+  return Boolean(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+}
+
+test("Agent locate-map & inline ask_user_question UX regressions", async (suite) => {
+  suite.afterEach(() => {
+    cleanup();
+    clearTestDesktopShellBridge();
+  });
+
+  await suite.test(
+    "1. Repeated locate-map clicks on admin_boundary_search with active real polygon AOI never emit duplicate or stuck bbox preview",
+    async () => {
+      const originalTauri = (
+        window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }
+      ).__TAURI_INTERNALS__;
+      let resolveBoundaryCalls = 0;
+      (
+        window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }
+      ).__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string) => {
+          if (cmd === "application_admin_boundary_resolve") {
+            resolveBoundaryCalls += 1;
+          }
+          return null;
+        },
+      };
+
+      try {
+        installBridge({
+          runsList: async () => [
+            {
+              run_id: "run-loc-1",
+              session_id: "sess-ux-inline",
+              status: "completed",
+              started_at: "2026-12-23T00:00:01Z",
+              ended_at: "2026-12-23T00:00:08Z",
+            },
+          ],
+          streamPoll: async (_sid, cursor) =>
+            cursor === 0
+              ? {
+                  events: [
+                    {
+                      seq: 1,
+                      ts: "2026-12-23T00:00:01Z",
+                      kind: "message",
+                      payload: {
+                        run_id: "run-loc-1",
+                        role: "user",
+                        text: "定位到那曲市色尼区",
+                        context: null,
+                      },
+                    },
+                    {
+                      seq: 2,
+                      ts: "2026-12-23T00:00:03Z",
+                      kind: "tool_round",
+                      payload: {
+                        run_id: "run-loc-1",
+                        call_id: "call-seni-boundary",
+                        tool_id: "admin_boundary_search",
+                        status: "done",
+                        duration_ms: 400,
+                        summary_zh: "找到 1 个行政区：那曲市色尼区 (540602)",
+                        target_label: "那曲市色尼区",
+                        preview_bbox: [91.45, 30.78, 92.68, 31.92],
+                        preview_admin_code: "540602",
+                        preview_provider: "datav",
+                        preview_display_name: "西藏自治区那曲市色尼区",
+                      },
+                    },
+                    {
+                      seq: 3,
+                      ts: "2026-12-23T00:00:05Z",
+                      kind: "tool_round",
+                      payload: {
+                        run_id: "run-loc-1",
+                        call_id: "call-seni-set",
+                        tool_id: "working_aoi_set",
+                        status: "done",
+                        duration_ms: 250,
+                        summary_zh: "已设置工作区研究区为那曲市色尼区",
+                        target_label: "那曲市色尼区",
+                      },
+                    },
+                    {
+                      seq: 4,
+                      ts: "2026-12-23T00:00:08Z",
+                      kind: "conclusion",
+                      payload: {
+                        run_id: "run-loc-1",
+                        text: "已为你定位并绑定那曲市色尼区真实多边形边界。",
+                        claims: [],
+                      },
+                    },
+                  ],
+                  cursor: 4,
+                }
+              : { events: [], cursor: 4 },
+        });
+
+        const view = render(
+          <DesktopAgentWorkbench
+            openSessionId="sess-ux-inline"
+            workbenchAoi={SENI_BBOX}
+            workingGeometry={REAL_SENI_POLYGON}
+            aoiLabel="那曲市色尼区"
+          />
+        );
+
+        const turnToggle = await waitFor(() =>
+          view.getByTestId("agent-turn-process-toggle")
+        );
+        fireEvent.click(turnToggle);
+
+        const locateBtns = await waitFor(() =>
+          view.getAllByTestId("btn-tool-locate-map")
+        );
+        assert.ok(locateBtns.length >= 1, "expected locate-map button on admin_boundary_search step");
+
+        // Repeatedly click locate-map 3 times on the admin_boundary_search step
+        for (let i = 0; i < 3; i++) {
+          await act(async () => {
+            fireEvent.click(locateBtns[0]);
+          });
+        }
+
+        // Active real polygon AOI matches the candidate bbox: must focus directly without
+        // fetching or overlaying a duplicate/stuck admin-boundary-preview bbox layer.
+        assert.strictEqual(
+          resolveBoundaryCalls,
+          0,
+          "must not re-fetch or overlay a preview bbox when active real polygon AOI matches"
+        );
+      } finally {
+        (
+          window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }
+        ).__TAURI_INTERNALS__ = originalTauri;
+      }
+    }
+  );
+
+  await suite.test(
+    "2. ask_user_question renders inline in conversation stream (not above composer) and subsequent thinking/tools/reply render STRICTLY BELOW settled card",
+    async () => {
+      const answeredCalls: Array<{
+        questionId: string;
+        answers: AgentQuestionAnswer[];
+        dismissed: boolean;
+      }> = [];
+      let phase: "waiting" | "resumed" = "waiting";
+
+      const baseEvents = [
+        {
+          seq: 1,
+          ts: "2026-12-23T01:00:01Z",
+          kind: "message",
+          payload: {
+            run_id: "run-q-flow",
+            role: "user",
+            text: "帮我检索色尼区的 Sentinel-1 数据",
+            context: null,
+          },
+        },
+        {
+          seq: 2,
+          ts: "2026-12-23T01:00:02Z",
+          kind: "thinking",
+          payload: {
+            run_id: "run-q-flow",
+            step_index: 1,
+            status: "done",
+            text: "先确认用户偏好的轨道方向",
+            thinking_ms: 800,
+          },
+        },
+        {
+          seq: 3,
+          ts: "2026-12-23T01:00:03Z",
+          kind: "tool_round",
+          payload: {
+            run_id: "run-q-flow",
+            call_id: "call-pre-q",
+            tool_id: "admin_boundary_search",
+            status: "done",
+            duration_ms: 300,
+            summary_zh: "已找到那曲市色尼区",
+          },
+        },
+        {
+          seq: 4,
+          ts: "2026-12-23T01:00:04Z",
+          kind: "question_card",
+          payload: {
+            run_id: "run-q-flow",
+            question_id: "q-inline-1",
+            title_zh: "确认轨道方向",
+            question_zh: "请选择优先检索的轨道方向：",
+            status: "waiting",
+            options: [
+              { label_zh: "升轨 (Track 142)", value: "ASCENDING", recommended: true },
+              { label_zh: "降轨 (Track 47)", value: "DESCENDING" },
+            ],
+          },
+        },
+      ];
+
+      const resumedEvents = [
+        {
+          seq: 5,
+          ts: "2026-12-23T01:00:10Z",
+          kind: "thinking",
+          payload: {
+            run_id: "run-q-flow",
+            step_index: 2,
+            status: "done",
+            text: "用户已选择升轨，继续检索",
+            thinking_ms: 600,
+          },
+        },
+        {
+          seq: 6,
+          ts: "2026-12-23T01:00:11Z",
+          kind: "tool_round",
+          payload: {
+            run_id: "run-q-flow",
+            call_id: "call-post-q",
+            tool_id: "search_start",
+            status: "done",
+            duration_ms: 500,
+            summary_zh: "升轨检索完成，共 12 景",
+          },
+        },
+        {
+          seq: 7,
+          ts: "2026-12-23T01:00:12Z",
+          kind: "conclusion",
+          payload: {
+            run_id: "run-q-flow",
+            text: "已按升轨条件为你检索到 12 景数据。",
+            claims: [],
+          },
+        },
+      ];
+
+      installBridge({
+        runsList: async () => [
+          {
+            run_id: "run-q-flow",
+            session_id: "sess-ux-inline",
+            status: phase === "waiting" ? "running" : "completed",
+            started_at: "2026-12-23T01:00:01Z",
+            ended_at: phase === "waiting" ? null : "2026-12-23T01:00:12Z",
+          },
+        ],
+        streamPoll: async (_sid, cursor) => {
+          if (cursor === 0) {
+            return { events: baseEvents, cursor: 4 };
+          }
+          if (phase === "resumed" && cursor === 4) {
+            return { events: resumedEvents, cursor: 7 };
+          }
+          return { events: [], cursor };
+        },
+        questionAnswer: async (questionId, answers, dismissed) => {
+          answeredCalls.push({
+            questionId,
+            answers,
+            dismissed: Boolean(dismissed),
+          });
+          phase = "resumed";
+          return { question_id: questionId, status: "answered" };
+        },
+      });
+
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-ux-inline" />);
+
+      // Active question card MUST render inline in the conversation stream, NOT inside composer shell
+      const qCard = await waitFor(() => view.getByTestId("agent-question-card"));
+      assert.strictEqual(qCard.getAttribute("data-variant"), "inline");
+      assert.strictEqual(qCard.getAttribute("data-status"), "waiting");
+
+      const composerShell = view.getByTestId("agent-active-composer-shell");
+      assert.strictEqual(
+        composerShell.contains(qCard),
+        false,
+        "question card must NEVER render detached/floating inside the composer shell"
+      );
+
+      // Select option 1 (recommended)
+      const opt0 = view.getByTestId("agent-question-option-0");
+      await act(async () => {
+        fireEvent.click(opt0);
+      });
+
+      assert.strictEqual(answeredCalls.length, 1);
+      assert.strictEqual(answeredCalls[0].questionId, "q-inline-1");
+      assert.strictEqual(answeredCalls[0].dismissed, false);
+
+      // Same card transitions in place to compact settled state
+      await waitFor(() => {
+        assert.strictEqual(qCard.getAttribute("data-status"), "answered");
+        assert.strictEqual(qCard.getAttribute("data-readonly"), "true");
+      });
+      assert.ok(
+        view.getByTestId("agent-question-answer-summary").textContent?.includes("升轨")
+      );
+
+      // Wait for post-answer events (seq 5, 6, 7) to arrive and render (polling interval is 1s)
+      const conclusionText = await waitFor(
+        () => view.getByText("已按升轨条件为你检索到 12 景数据。"),
+        { timeout: 3500 }
+      );
+      const turnToggles = view.getAllByTestId("agent-turn-process-toggle");
+      assert.strictEqual(
+        turnToggles.length,
+        2,
+        "turn process timeline must split into pre-question and post-question segments"
+      );
+
+      // Assert strict chronological DOM order:
+      // pre-question segment < inline settled question card < post-question segment < final conclusion
+      assert.ok(
+        isStrictlyAfter(turnToggles[0], qCard),
+        "pre-question work segment must render strictly ABOVE the question card"
+      );
+      assert.ok(
+        isStrictlyAfter(qCard, turnToggles[1]),
+        "post-question work segment must render strictly BELOW the answered question card"
+      );
+      assert.ok(
+        isStrictlyAfter(turnToggles[1], conclusionText),
+        "final conclusion must render strictly BELOW the post-question work segment"
+      );
+    }
+  );
+
+  await suite.test(
+    "3. Inline custom answer ('其他 / 补充说明'), skip button, and keyboard selection (1-9 / ArrowDown)",
+    async () => {
+      const submitted: Array<{ answers: AgentQuestionAnswer[]; summary: string }> = [];
+      let dismissedCount = 0;
+
+      const customView = render(
+        <AgentQuestionCard
+          questionId="q-custom"
+          titleZh="补充参数"
+          questionZh="需要按什么时间范围筛选？"
+          options={[
+            { label_zh: "最近半年", value: "6m", recommended: true },
+            { label_zh: "最近一年", value: "1y" },
+          ]}
+          onSubmitAnswers={(ans, summary) => {
+            submitted.push({ answers: ans, summary });
+          }}
+          onDismiss={() => {
+            dismissedCount += 1;
+          }}
+        />
+      );
+
+      // Keyboard digit '2' selects option 2 directly
+      const card = customView.getByTestId("agent-question-card");
+      fireEvent.keyDown(card, { key: "2" });
+      assert.strictEqual(submitted.length, 1);
+      assert.deepStrictEqual(submitted[0].answers[0].values, ["1y"]);
+
+      // Open inline custom note row, type text, press Enter -> submits custom text
+      fireEvent.click(customView.getByTestId("agent-question-0-other-toggle"));
+      const input = customView.getByTestId(
+        "agent-question-0-custom-input"
+      ) as HTMLInputElement;
+      fireEvent.change(input, { target: { value: "2024 年 6 月至 2025 年 1 月" } });
+      // Digit key inside input must NOT trigger option hotkey!
+      fireEvent.keyDown(input, { key: "1" });
+      assert.strictEqual(submitted.length, 1);
+      fireEvent.keyDown(input, { key: "Enter" });
+      assert.strictEqual(submitted.length, 2);
+      assert.strictEqual(
+        submitted[1].answers[0].custom_text,
+        "2024 年 6 月至 2025 年 1 月"
+      );
+
+      // Skip button invokes onDismiss cleanly
+      fireEvent.click(customView.getByTestId("agent-question-skip-btn"));
+      assert.strictEqual(dismissedCount, 1);
+    }
+  );
+});
