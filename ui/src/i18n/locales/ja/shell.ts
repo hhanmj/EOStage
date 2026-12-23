@@ -899,6 +899,13 @@ export const shell: Messages["shell"] = {
   appUpdate: {
     pillLabel: "更新",
     pillAria: "新バージョン {version} が利用可能です。更新履歴とダウンロードを確認",
+    pillAriaConnecting: "更新サーバーに接続中、{version} のダウンロードを準備しています",
+    pillAriaDownloading: "アップデート {version} をダウンロード中",
+    pillAriaDownloadingPct: "アップデート {version} をダウンロード中、進捗 {percent}%",
+    pillAriaDownloadingSpeed: "アップデート {version} をダウンロード中、速度 {speed}",
+    pillAriaDownloadingPctSpeed: "アップデート {version} をダウンロード中、進捗 {percent}%、速度 {speed}",
+    pillAriaVerifying: "アップデート {version} のパッケージを検証中",
+    pillAriaReady: "アップデート {version} の準備が完了しました。インストーラーを起動中",
     changelogTitle: "{version} 更新履歴",
     defaultSectionTitle: "更新内容",
     defaultChangelogItem: "機能改善と不具合修正が含まれます。クリックして詳細確認またはダウンロードできます。",

@@ -4380,17 +4380,61 @@ fn external_subset_request_identity(
         .get("mosaic_adjacent_frames")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let identity = serde_json::json!({
+    let delivery_mode = item
+        .metadata
+        .get("external_delivery_mode")
+        .and_then(serde_json::Value::as_str);
+    let mut identity = serde_json::json!({
         "bbox": [min_lon, min_lat, max_lon, max_lat],
         "frequencies": frequencies,
         "datasets": datasets,
         "output_root": normalize_external_dedup_path(output_root).to_string_lossy(),
         "mosaic_adjacent_frames": mosaic_adjacent_frames,
     });
+    if let Some(mode) = delivery_mode {
+        identity["external_delivery_mode"] = serde_json::json!(mode);
+    }
+    if !item.payload.is_empty() {
+        let mut canonical_payload = serde_json::Value::Object(item.payload.clone());
+        if let Some(req_obj) = canonical_payload
+            .as_object_mut()
+            .and_then(|map| map.get_mut("open_geodata_request"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if let Some(raw_out) = req_obj
+                .get("output_path")
+                .and_then(serde_json::Value::as_str)
+            {
+                let norm = normalize_external_dedup_path(std::path::Path::new(raw_out))
+                    .to_string_lossy()
+                    .into_owned();
+                req_obj.insert("output_path".to_owned(), serde_json::Value::String(norm));
+            }
+        }
+        identity["payload"] = canonicalize_json_for_hash(&canonical_payload);
+    }
     Some(format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&identity).ok()?)
     ))
+}
+
+fn canonicalize_json_for_hash(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries = map.iter().collect::<Vec<_>>();
+            entries.sort_by_key(|(k, _)| *k);
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.insert(k.clone(), canonicalize_json_for_hash(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_for_hash).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 impl TaskStore {
@@ -4797,6 +4841,13 @@ impl TaskStore {
             return Ok(false);
         }
         if runtime
+            .paused_item_ids
+            .iter()
+            .any(|id| id == &result.item_id)
+        {
+            return Ok(false);
+        }
+        if runtime
             .completed_item_ids
             .iter()
             .any(|id| id == &result.item_id)
@@ -4845,11 +4896,14 @@ impl TaskStore {
             },
             event_id: if result.attempt_count > 1 {
                 format!(
-                    "geodata:{task_id}:{}:item:attempt={}",
-                    result.item_id, result.attempt_count
+                    "geodata:{task_id}:{}:item:attempt={}:r{}",
+                    result.item_id, result.attempt_count, runtime.revision
                 )
             } else {
-                format!("geodata:{task_id}:{}:item", result.item_id)
+                format!(
+                    "geodata:{task_id}:{}:item:r{}",
+                    result.item_id, runtime.revision
+                )
             },
             occurred_at: now_sec.to_owned(),
         };
@@ -4976,6 +5030,10 @@ impl TaskStore {
                 || runtime
                     .skipped_item_ids
                     .iter()
+                    .any(|id| id == &result.item_id)
+                || runtime
+                    .paused_item_ids
+                    .iter()
                     .any(|id| id == &result.item_id);
             if already_settled {
                 continue;
@@ -5014,11 +5072,14 @@ impl TaskStore {
                 },
                 event_id: if result.attempt_count > 1 {
                     format!(
-                        "geodata:{task_id}:{}:item:attempt={}",
-                        result.item_id, result.attempt_count
+                        "geodata:{task_id}:{}:item:attempt={}:r{}",
+                        result.item_id, result.attempt_count, runtime.revision
                     )
                 } else {
-                    format!("geodata:{task_id}:{}:item", result.item_id)
+                    format!(
+                        "geodata:{task_id}:{}:item:r{}",
+                        result.item_id, runtime.revision
+                    )
                 },
                 occurred_at: now_sec.to_owned(),
             };
@@ -5092,7 +5153,7 @@ impl TaskStore {
                     kind: insar_core::TaskStateCommandKind::ActivateItems,
                     item_ids: vec![item_id.to_owned()],
                 },
-                event_id: format!("geodata:{task_id}:{item_id}:activate"),
+                event_id: format!("geodata:{task_id}:{item_id}:activate:r{}", runtime.revision),
                 occurred_at: updated_at.to_owned(),
             };
             crate::runtime::update_scheduler_runtime_in_transaction(
@@ -5144,51 +5205,80 @@ impl TaskStore {
         )?;
         let runtime = crate::runtime::load_runtime_snapshot_connection(&transaction, task_id)?
             .ok_or(StoreError::NotFound)?;
-        let item_ids = runtime
+        let unsettled_set: std::collections::HashSet<&str> = runtime
+            .queued_item_ids
+            .iter()
+            .chain(runtime.active_item_ids.iter())
+            .chain(runtime.paused_item_ids.iter())
+            .map(String::as_str)
+            .collect();
+        let mut target_item_ids: Vec<String> = runtime
             .selected_item_ids
             .iter()
-            .take_while(|id| !id.is_empty())
+            .filter(|id| !id.is_empty() && unsettled_set.contains(id.as_str()))
             .cloned()
-            .collect::<Vec<_>>();
-        let item_ids = if item_ids.is_empty() {
-            vec![item_id.to_owned()]
-        } else {
-            item_ids
-        };
-        let result_item_id = item_ids
-            .first()
-            .cloned()
-            .unwrap_or_else(|| item_id.to_owned());
-        crate::download::persist_download_result(
-            &transaction,
-            &insar_core::DownloadItemResult {
+            .collect();
+        if target_item_ids.is_empty() {
+            for id in &unsettled_set {
+                if !id.is_empty() {
+                    target_item_ids.push((*id).to_owned());
+                }
+            }
+            target_item_ids.sort();
+        }
+        if target_item_ids.is_empty() {
+            let is_terminal = runtime.completed_item_ids.iter().any(|id| id == item_id)
+                || runtime.cancelled_item_ids.iter().any(|id| id == item_id)
+                || runtime.skipped_item_ids.iter().any(|id| id == item_id)
+                || runtime.failed_item_ids.iter().any(|id| id == item_id);
+            if is_terminal || item_id.is_empty() {
+                transaction.commit()?;
+                return Ok(());
+            }
+            target_item_ids.push(item_id.to_owned());
+        }
+        let mut next_download_rev =
+            crate::download::current_download_revision(&transaction, task_id)?;
+        let mut next_runtime_rev = runtime.revision;
+        let output_root_path = std::path::PathBuf::from(output_root);
+        let retryable = code == "EXTERNAL_DOWNLOAD_BACKGROUND_INTERRUPTED";
+        for target_id in &target_item_ids {
+            next_download_rev = crate::download::persist_download_result(
+                &transaction,
+                &insar_core::DownloadItemResult {
+                    task_id: task_id.to_owned(),
+                    item_id: target_id.clone(),
+                    outcome: insar_core::DownloadOutcome::Failed,
+                    destination: output_root_path.clone(),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: Some(insar_core::DownloadFailure {
+                        code: code.to_owned(),
+                        reason_zh: reason_zh.to_owned(),
+                        retryable,
+                    }),
+                    finished_at: occurred_at.to_owned(),
+                },
+                next_download_rev,
+                false,
+            )?;
+            let mut fail_req = insar_core::StoreUpdateTaskRequest {
                 task_id: task_id.to_owned(),
-                item_id: result_item_id.clone(),
-                outcome: insar_core::DownloadOutcome::Failed,
-                destination: std::path::PathBuf::from(output_root),
-                bytes_written: 0,
-                attempt_count: 1,
-                failure: Some(insar_core::DownloadFailure {
-                    code: code.to_owned(),
-                    reason_zh: reason_zh.to_owned(),
-                    retryable: false,
-                }),
-                finished_at: occurred_at.to_owned(),
-            },
-            0,
-            false,
-        )?;
-        let mut fail_req = insar_core::StoreUpdateTaskRequest {
-            task_id: task_id.to_owned(),
-            expected_revision: runtime.revision,
-            command: insar_core::StoreTaskCommand {
-                kind: insar_core::TaskStateCommandKind::MarkFailed,
-                item_ids,
-            },
-            event_id: format!("geodata:{task_id}:failed"),
-            occurred_at: occurred_at.to_owned(),
-        };
-        crate::runtime::update_scheduler_runtime_in_transaction(&transaction, &mut fail_req, None)?;
+                expected_revision: next_runtime_rev,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::MarkFailed,
+                    item_ids: vec![target_id.clone()],
+                },
+                event_id: format!("geodata:{task_id}:{target_id}:failed:r{next_runtime_rev}"),
+                occurred_at: occurred_at.to_owned(),
+            };
+            let updated_runtime = crate::runtime::update_scheduler_runtime_in_transaction(
+                &transaction,
+                &mut fail_req,
+                None,
+            )?;
+            next_runtime_rev = updated_runtime.revision;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -5202,7 +5292,7 @@ impl TaskStore {
         &mut self,
         now_sec: &str,
     ) -> Result<u64, StoreError> {
-        let stale_rows: Vec<(String, String)> = {
+        let stale_rows: Vec<(String, String, bool)> = {
             let mut statement = self.connection.prepare(
                 "SELECT r.task_id, i.task_item_id, c.item_json
                  FROM task_runtime r
@@ -5218,6 +5308,7 @@ impl TaskStore {
                     row.get::<_, String>(2)?,
                 ))
             })?;
+            let mut seen_tasks = std::collections::HashSet::new();
             rows.filter_map(|row| {
                 let (task_id, item_id, item_json) = row.ok()?;
                 let item: SnapshotItem = serde_json::from_str(&item_json).ok()?;
@@ -5231,19 +5322,42 @@ impl TaskStore {
                     .get("subset_execution_mode")
                     .and_then(serde_json::Value::as_str)
                     == Some("http_range");
-                (is_external_subset && is_http_range).then_some((task_id, item_id))
+                let is_external_bg = item
+                    .metadata
+                    .get("external_background_download")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if (is_external_subset && is_http_range) || is_external_bg {
+                    if seen_tasks.insert(task_id.clone()) {
+                        Some((task_id, item_id, is_external_subset))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             })
             .collect::<Vec<_>>()
         };
         let mut marked = 0u64;
-        for (task_id, item_id) in stale_rows {
-            self.mark_external_download_task_failed(
-                &task_id,
-                &item_id,
-                "NISAR_SUBSET_BACKGROUND_INTERRUPTED",
-                "应用重启导致后台 NISAR AOI 裁剪下载中断；任务已标记失败，可重新提交。",
-                now_sec,
-            )?;
+        for (task_id, item_id, is_nisar_subset) in stale_rows {
+            if is_nisar_subset {
+                self.mark_external_download_task_failed(
+                    &task_id,
+                    &item_id,
+                    "NISAR_SUBSET_BACKGROUND_INTERRUPTED",
+                    "应用重启导致后台 NISAR AOI 裁剪下载中断；任务已标记失败，可重新提交。",
+                    now_sec,
+                )?;
+            } else {
+                self.mark_external_download_task_failed(
+                    &task_id,
+                    &item_id,
+                    "EXTERNAL_DOWNLOAD_BACKGROUND_INTERRUPTED",
+                    "应用重启导致后台直下任务中断；可点击「重试」继续下载。",
+                    now_sec,
+                )?;
+            }
             marked += 1;
         }
         Ok(marked)

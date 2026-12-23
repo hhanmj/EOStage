@@ -132,8 +132,11 @@ use external_download_task::{
     cleanup_cancelled_task_temporary_workspaces, cleanup_deleted_task_temporary_workspaces,
 };
 pub use external_download_task::{
-    NisarRslcConcatRearmHook, NisarRslcConcatTaskTarget, PendingExternalDownloadTaskRequest,
-    RecordExternalDownloadTaskRequest, RecordedExternalDownloadTask,
+    cleanup_external_part_meta_dirs, external_part_meta_path, ExternalBackgroundResumeItem,
+    ExternalBackgroundResumePlan, ExternalDownloadRearmHook, ExternalDownloadTaskControlState,
+    ExternalPartMetadata, NisarRslcConcatRearmHook, NisarRslcConcatTaskTarget,
+    PendingExternalDownloadTaskRequest, RecordExternalDownloadTaskRequest,
+    RecordedExternalDownloadTask, EXTERNAL_PARTS_META_DIR,
 };
 pub use gacos_import_service::GacosCreateImportTaskRequest;
 pub use gacos_result_service::{GacosCreateResultTaskRequest, GacosSupplyResultLinkRequest};
@@ -4200,6 +4203,7 @@ pub struct ApplicationService {
     catalogue_before_publication: Option<CataloguePublicationHook>,
     catalogue_after_publication: Option<CataloguePublicationHook>,
     nisar_rslc_concat_rearm_hook: Mutex<Option<NisarRslcConcatRearmHook>>,
+    external_download_rearm_hook: Mutex<Option<ExternalDownloadRearmHook>>,
     runtime: RwLock<Option<ServiceRuntime>>,
     cdse_session: Mutex<Option<CdseSessionRuntime>>,
     bhoonidhi_session: Mutex<Option<BhoonidhiSessionRuntime>>,
@@ -4306,6 +4310,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            external_download_rearm_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
@@ -4633,6 +4638,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            external_download_rearm_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
@@ -4690,6 +4696,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            external_download_rearm_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
@@ -4825,6 +4832,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            external_download_rearm_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
@@ -4881,6 +4889,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            external_download_rearm_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
@@ -4937,6 +4946,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            external_download_rearm_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
@@ -4993,6 +5003,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            external_download_rearm_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
@@ -5049,6 +5060,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            external_download_rearm_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
@@ -5129,6 +5141,7 @@ impl ApplicationService {
             catalogue_before_publication,
             catalogue_after_publication,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
+            external_download_rearm_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
@@ -13156,6 +13169,17 @@ impl ApplicationService {
         }
         if outcome.is_ok() && retry_command {
             self.maybe_rearm_nisar_rslc_concat(&request.task_id);
+        }
+        if outcome.is_ok()
+            && matches!(
+                request.command.kind,
+                TaskStateCommandKind::ResumeTask
+                    | TaskStateCommandKind::ResumeItems
+                    | TaskStateCommandKind::RetryTask
+                    | TaskStateCommandKind::RetryItems
+            )
+        {
+            self.maybe_rearm_external_download(&request.task_id);
         }
         outcome
     }

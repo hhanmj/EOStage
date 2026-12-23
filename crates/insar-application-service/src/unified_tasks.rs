@@ -1615,10 +1615,14 @@ impl ApplicationService {
             };
 
             let outcome = if action == UnifiedTaskItemAction::Resume && runtime.task_paused {
-                self.mutate_business_store_with_wake(|store| {
+                let res = self.mutate_business_store_with_wake(|store| {
                     let updated = store.resume_paused_task_items(&request)?;
                     Ok(Some((updated.runtime.revision, updated.runtime.status)))
-                })
+                });
+                if res.is_ok() {
+                    self.maybe_rearm_external_download(&task_id);
+                }
+                res
             } else if action == UnifiedTaskItemAction::Retry && is_archived {
                 let res = self.mutate_business_store_with_wake(|store| {
                     let updated = store.retry_archived_task_items(&request)?;
@@ -1626,6 +1630,7 @@ impl ApplicationService {
                 });
                 if res.is_ok() {
                     self.maybe_rearm_nisar_rslc_concat(&task_id);
+                    self.maybe_rearm_external_download(&task_id);
                 }
                 res
             } else {

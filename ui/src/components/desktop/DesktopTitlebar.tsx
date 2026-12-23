@@ -53,6 +53,7 @@ import {
   type AppUpdateCheckResultView,
   type AppUpdateDownloadProgress,
   formatReleaseDate,
+  formatUpdatePillAriaLabel,
   formatUpdatePillLabel,
   formatUpdateProgressTooltip,
   formatVersionDisplay,
@@ -609,6 +610,12 @@ export function DesktopTitlebar({
               ? updateDownloadProgress
               : null;
           const pillLabel = formatUpdatePillLabel(updateInstallBusy, matchingProgress, t);
+          const pillAriaLabel = formatUpdatePillAriaLabel(
+            updateDisplayVersion,
+            updateInstallBusy,
+            matchingProgress,
+            t,
+          );
           const pillTooltip = updateInstallBusy
             ? formatUpdateProgressTooltip(matchingProgress, t)
             : matchingInstallStatus?.kind === "error"
@@ -626,7 +633,7 @@ export function DesktopTitlebar({
               type="button"
               data-testid="titlebar-update-pill"
               aria-busy={updateInstallBusy}
-              aria-label={t("shell.appUpdate.pillAria", { version: updateDisplayVersion })}
+              aria-label={pillAriaLabel}
               title={pillTooltip}
               onClick={() => {
                 setUpdateHoverOpen(false);

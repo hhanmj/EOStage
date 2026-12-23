@@ -8,7 +8,7 @@ import {
   registerTestDesktopShellBridge,
 } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
-import { I18nProvider } from "@/i18n";
+import { I18nProvider, LOCALE_STORAGE_KEY } from "@/i18n";
 import { DesktopTitlebar } from "./DesktopTitlebar";
 import { AppUpdateDialog } from "./AppUpdateDialog";
 import type {
@@ -169,5 +169,122 @@ test("Non-downloading update phases keep their phase label and drop the stale tr
   assert.equal(view.queryByTestId("update-dialog-progress-speed"), null);
   const pillTooltip = pill.getAttribute("title") ?? "";
   assert.equal(pillTooltip, "正在校验 SHA-256… · GitCode 国内镜像");
+  assert.equal(
+    pill.getAttribute("aria-label"),
+    "正在校验更新 v0.1.4 安装包",
+  );
   view.unmount();
+});
+
+test("Titlebar update pill aria-label announces live progress and speed across zh-CN, en, and ja", () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge(base);
+
+  const update = sampleUpdate();
+  const cases: Array<{
+    locale: "zh-CN" | "en" | "ja";
+    expectedAvailable: string;
+    expectedConnecting: string;
+    expectedDownloadingPctSpeed: string;
+    expectedDownloadingPctOnly: string;
+    expectedDownloadingSpeedOnly: string;
+    expectedVerifying: string;
+    expectedReady: string;
+  }> = [
+    {
+      locale: "zh-CN",
+      expectedAvailable: "发现新版本 v0.1.4，查看更新日志并更新",
+      expectedConnecting: "正在连接更新服务器，准备下载 v0.1.4",
+      expectedDownloadingPctSpeed: "正在下载更新 v0.1.4，进度 29%，速率 3.0 MB/s",
+      expectedDownloadingPctOnly: "正在下载更新 v0.1.4，进度 29%",
+      expectedDownloadingSpeedOnly: "正在下载更新 v0.1.4，速率 3.0 MB/s",
+      expectedVerifying: "正在校验更新 v0.1.4 安装包",
+      expectedReady: "更新 v0.1.4 已就绪，正在启动安装程序",
+    },
+    {
+      locale: "en",
+      expectedAvailable: "New version v0.1.4 available, view changelog and update",
+      expectedConnecting: "Connecting to release server to download v0.1.4",
+      expectedDownloadingPctSpeed: "Downloading update v0.1.4, 29%, at 3.0 MB/s",
+      expectedDownloadingPctOnly: "Downloading update v0.1.4, 29%",
+      expectedDownloadingSpeedOnly: "Downloading update v0.1.4 at 3.0 MB/s",
+      expectedVerifying: "Verifying update v0.1.4 package",
+      expectedReady: "Update v0.1.4 ready, launching installer",
+    },
+    {
+      locale: "ja",
+      expectedAvailable: "新バージョン v0.1.4 が利用可能です。更新履歴とダウンロードを確認",
+      expectedConnecting: "更新サーバーに接続中、v0.1.4 のダウンロードを準備しています",
+      expectedDownloadingPctSpeed: "アップデート v0.1.4 をダウンロード中、進捗 29%、速度 3.0 MB/s",
+      expectedDownloadingPctOnly: "アップデート v0.1.4 をダウンロード中、進捗 29%",
+      expectedDownloadingSpeedOnly: "アップデート v0.1.4 をダウンロード中、速度 3.0 MB/s",
+      expectedVerifying: "アップデート v0.1.4 のパッケージを検証中",
+      expectedReady: "アップデート v0.1.4 の準備が完了しました。インストーラーを起動中",
+    },
+  ];
+
+  for (const c of cases) {
+    const scenarios: Array<{
+      busy: boolean;
+      progress: AppUpdateDownloadProgress | null;
+      expected: string;
+    }> = [
+      { busy: false, progress: null, expected: c.expectedAvailable },
+      {
+        busy: true,
+        progress: {
+          version: "0.1.4",
+          phase: "connecting",
+          downloaded_bytes: 0,
+        },
+        expected: c.expectedConnecting,
+      },
+      {
+        busy: true,
+        progress: downloadingProgress(),
+        expected: c.expectedDownloadingPctSpeed,
+      },
+      {
+        busy: true,
+        progress: downloadingProgress({ speed_bytes_per_sec: 0 }),
+        expected: c.expectedDownloadingPctOnly,
+      },
+      {
+        busy: true,
+        progress: downloadingProgress({ total_bytes: 0 }),
+        expected: c.expectedDownloadingSpeedOnly,
+      },
+      {
+        busy: true,
+        progress: downloadingProgress({ phase: "verifying" }),
+        expected: c.expectedVerifying,
+      },
+      {
+        busy: true,
+        progress: downloadingProgress({ phase: "installing" }),
+        expected: c.expectedReady,
+      },
+    ];
+
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, c.locale);
+    for (const s of scenarios) {
+      const view = render(
+        <I18nProvider>
+          <DesktopTitlebar
+            availableUpdate={update}
+            updateInstallBusy={s.busy}
+            updateDownloadProgress={s.progress}
+            onOpenUpdateDialog={() => {}}
+          />
+        </I18nProvider>
+      );
+      const pill = view.getByTestId("titlebar-update-pill");
+      assert.equal(
+        pill.getAttribute("aria-label"),
+        s.expected,
+        `locale=${c.locale} phase=${s.progress?.phase ?? "available"}`,
+      );
+      view.unmount();
+    }
+  }
 });

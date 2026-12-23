@@ -899,6 +899,13 @@ export const shell: Messages["shell"] = {
   appUpdate: {
     pillLabel: "Update",
     pillAria: "New version {version} available, view changelog and update",
+    pillAriaConnecting: "Connecting to release server to download {version}",
+    pillAriaDownloading: "Downloading update {version}",
+    pillAriaDownloadingPct: "Downloading update {version}, {percent}%",
+    pillAriaDownloadingSpeed: "Downloading update {version} at {speed}",
+    pillAriaDownloadingPctSpeed: "Downloading update {version}, {percent}%, at {speed}",
+    pillAriaVerifying: "Verifying update {version} package",
+    pillAriaReady: "Update {version} ready, launching installer",
     changelogTitle: "{version} Changelog",
     defaultSectionTitle: "Highlights",
     defaultChangelogItem: "Includes feature updates and stability fixes. Click to view details or download.",

@@ -2186,6 +2186,10 @@ fn run_desktop_with_application_service(
                 app.handle().clone(),
                 startup_service_state.agent_application().0,
             );
+            crate::geodata_tools::install_external_download_rearm_hook(
+                app.handle().clone(),
+                startup_service_state.agent_application().0,
+            );
             let startup_data_dir = application::resolve_app_data_dir(&startup_service_state);
             crate::diagnostics::install_panic_hook(
                 startup_data_dir.clone(),
@@ -2488,6 +2492,7 @@ fn run_desktop_with_application_service(
             commands::application_mapgis_inspect,
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,
+            commands::application_open_geodata_submit_download_batch,
             commands::application_nisar_subset_submit_background,
             commands::application_nisar_subset_submit_background_batch,
             commands::application_nisar_write_multiframe_manifest,

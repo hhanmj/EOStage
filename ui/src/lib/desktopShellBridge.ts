@@ -2018,6 +2018,7 @@ export type DesktopApplicationBridge = {
   mapgisInspect?(request: any): Promise<any>;
   mapgisConvert?(request: any): Promise<any>;
   openGeodataQuery?(request: any): Promise<any>;
+  openGeodataSubmitDownloadBatch?(request: any): Promise<any>;
   nisarSubsetSubmitBackground?(request: any): Promise<any>;
   nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
   nisarWriteMultiframeManifest?(request: any): Promise<any>;
