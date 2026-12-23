@@ -13225,6 +13225,8 @@ where
             step: Option<u64>,
             text: String,
             thinking: String,
+            text_scrubber: history::StreamingDeltaScrubber,
+            thinking_scrubber: history::StreamingDeltaScrubber,
             started_at_ms: Option<u64>,
             thinking_ms: Option<u64>,
             thinking_started: bool,
@@ -13412,6 +13414,23 @@ where
             }),
         };
         let close_open_thinking = |buf: &mut StepStreamBuf, step_idx: u64| {
+            let tail = buf.thinking_scrubber.flush(&buf.thinking);
+            if !tail.is_empty() {
+                self.notify_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    AgentHostNotification::LiveDelta {
+                        session_id: session_id.clone(),
+                        run_id: run_id.clone(),
+                        step_index: step_idx,
+                        kind: "thinking".into(),
+                        delta: tail,
+                        started_at_ms: buf.started_at_ms,
+                        duration_ms: None,
+                    },
+                );
+            }
             if buf.thinking_started && !buf.thinking_ended {
                 let clean = history::outbound_text(&buf.thinking);
                 let thinking_ms = buf
@@ -13439,6 +13458,26 @@ where
             }
         };
         let emit_step_text = |buf: &mut StepStreamBuf| {
+            let text_tail = buf.text_scrubber.flush(&buf.text);
+            if !text_tail.is_empty() {
+                let step_idx = buf
+                    .step
+                    .unwrap_or_else(|| current_step.load(Ordering::Relaxed));
+                self.notify_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    AgentHostNotification::LiveDelta {
+                        session_id: session_id.clone(),
+                        run_id: run_id.clone(),
+                        step_index: step_idx,
+                        kind: "text".into(),
+                        delta: text_tail,
+                        started_at_ms: None,
+                        duration_ms: None,
+                    },
+                );
+            }
             let clean_text = without_think(&buf.text);
             if !clean_text.trim().is_empty() {
                 let mut payload = json!({
@@ -13558,49 +13597,75 @@ where
                         );
                     }
                     ModelEvent::ThinkingDelta(delta) => {
-                        let started_at_ms = {
+                        let (safe_delta, started_at_ms) = {
                             let mut buf = lock(&buffer);
                             if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
                                 close_open_thinking(&mut buf, prev_step);
                                 buf.text.clear();
                                 buf.thinking.clear();
+                                buf.text_scrubber.reset();
+                                buf.thinking_scrubber.reset();
                                 buf.started_at_ms = None;
                                 buf.thinking_ms = None;
                                 buf.thinking_started = false;
                                 buf.thinking_ended = false;
                             }
+                            let buf = &mut *buf;
                             buf.step = Some(step_idx);
                             buf.thinking.push_str(&delta);
-                            buf.started_at_ms
+                            let safe_delta =
+                                buf.thinking_scrubber.push_and_take_delta(&buf.thinking);
+                            (safe_delta, buf.started_at_ms)
                         };
-                        self.notify_for_run(
-                            &session_id,
-                            session_epoch,
-                            &truncated,
-                            AgentHostNotification::LiveDelta {
-                                session_id: session_id.clone(),
-                                run_id: run_id.clone(),
-                                step_index: step_idx,
-                                kind: "thinking".into(),
-                                delta: history::outbound_text(&delta),
-                                started_at_ms,
-                                duration_ms: None,
-                            },
-                        );
+                        if !safe_delta.is_empty() {
+                            self.notify_for_run(
+                                &session_id,
+                                session_epoch,
+                                &truncated,
+                                AgentHostNotification::LiveDelta {
+                                    session_id: session_id.clone(),
+                                    run_id: run_id.clone(),
+                                    step_index: step_idx,
+                                    kind: "thinking".into(),
+                                    delta: safe_delta,
+                                    started_at_ms,
+                                    duration_ms: None,
+                                },
+                            );
+                        }
                     }
                     ModelEvent::ThinkingEnd { duration_ms } => {
-                        let (clean, started_at_ms, pinned_step) = {
+                        let (clean, tail_delta, started_at_ms, pinned_step) = {
                             let mut buf = lock(&buffer);
+                            let buf = &mut *buf;
                             let pinned = buf.step.unwrap_or(step_idx);
                             buf.step = Some(pinned);
                             buf.thinking_ms = Some(duration_ms);
                             buf.thinking_ended = true;
+                            let tail = buf.thinking_scrubber.flush(&buf.thinking);
                             (
                                 history::outbound_text(&buf.thinking),
+                                tail,
                                 buf.started_at_ms,
                                 pinned,
                             )
                         };
+                        if !tail_delta.is_empty() {
+                            self.notify_for_run(
+                                &session_id,
+                                session_epoch,
+                                &truncated,
+                                AgentHostNotification::LiveDelta {
+                                    session_id: session_id.clone(),
+                                    run_id: run_id.clone(),
+                                    step_index: pinned_step,
+                                    kind: "thinking".into(),
+                                    delta: tail_delta,
+                                    started_at_ms,
+                                    duration_ms: None,
+                                },
+                            );
+                        }
                         let _ = self.append_event_for_run(
                             &session_id,
                             session_epoch,
@@ -13631,34 +13696,40 @@ where
                         );
                     }
                     ModelEvent::Text(delta) => {
-                        {
+                        let safe_delta = {
                             let mut buf = lock(&buffer);
                             if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
                                 close_open_thinking(&mut buf, prev_step);
                                 buf.text.clear();
                                 buf.thinking.clear();
+                                buf.text_scrubber.reset();
+                                buf.thinking_scrubber.reset();
                                 buf.started_at_ms = None;
                                 buf.thinking_ms = None;
                                 buf.thinking_started = false;
                                 buf.thinking_ended = false;
                             }
+                            let buf = &mut *buf;
                             buf.step = Some(step_idx);
                             buf.text.push_str(&delta);
+                            buf.text_scrubber.push_and_take_delta(&buf.text)
+                        };
+                        if !safe_delta.is_empty() {
+                            self.notify_for_run(
+                                &session_id,
+                                session_epoch,
+                                &truncated,
+                                AgentHostNotification::LiveDelta {
+                                    session_id: session_id.clone(),
+                                    run_id: run_id.clone(),
+                                    step_index: step_idx,
+                                    kind: "text".into(),
+                                    delta: safe_delta,
+                                    started_at_ms: None,
+                                    duration_ms: None,
+                                },
+                            );
                         }
-                        self.notify_for_run(
-                            &session_id,
-                            session_epoch,
-                            &truncated,
-                            AgentHostNotification::LiveDelta {
-                                session_id: session_id.clone(),
-                                run_id: run_id.clone(),
-                                step_index: step_idx,
-                                kind: "text".into(),
-                                delta: history::outbound_text(&delta),
-                                started_at_ms: None,
-                                duration_ms: None,
-                            },
-                        );
                     }
                     ModelEvent::ToolCall(_) => flush(&buffer),
                 }

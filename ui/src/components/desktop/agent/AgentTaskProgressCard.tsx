@@ -328,6 +328,7 @@ export function AgentTaskProgressCard({
   const clearSpringStyles = useCallback(() => {
     const outer = outerRef.current;
     const cardBody = cardBodyRef.current;
+    const pillBody = pillBodyRef.current;
     const pillOverlay = pillOverlayRef.current;
     if (outer) {
       outer.style.width = "";
@@ -336,8 +337,11 @@ export function AgentTaskProgressCard({
       outer.style.overflow = "";
       outer.style.transform = "";
     }
+    if (pillBody) {
+      pillBody.style.opacity = "";
+    }
     if (pillOverlay) {
-      pillOverlay.style.opacity = "0";
+      pillOverlay.style.opacity = "";
     }
     if (cardBody) {
       cardBody.style.opacity = "";
@@ -616,7 +620,12 @@ export function AgentTaskProgressCard({
     }
   }, [clearSpringStyles, isExpanded, isVisible, stopRaf]);
 
-  if (!progress || !isVisible) {
+  if (
+    !progress ||
+    !isVisible ||
+    progress.steps.length === 0 ||
+    progress.totalCount <= 0
+  ) {
     return null;
   }
 
@@ -691,7 +700,7 @@ export function AgentTaskProgressCard({
       data-spring-card="true"
       aria-label="本轮任务进度清单"
       className={cn(
-        "relative border border-sp-line bg-sp-surface/95 text-xs text-sp-text backdrop-blur-xs dark:bg-sp-card/95",
+        "relative border border-sp-line bg-sp-surface text-xs text-sp-text dark:bg-sp-card",
         renderCardView
           ? "w-[268px] rounded-[14px] sp-solid-glass-popover"
           : "inline-flex items-center rounded-full sp-solid-glass-card",
@@ -700,8 +709,9 @@ export function AgentTaskProgressCard({
     >
       {!renderCardView ? (
         <div
+          key="collapsed-pill"
           ref={pillBodyRef}
-          className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap"
+          className="relative z-10 inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap"
         >
           <button
             type="button"
@@ -723,9 +733,10 @@ export function AgentTaskProgressCard({
           </button>
         </div>
       ) : (
-        <>
+        <React.Fragment key="expanded-card">
           {/* 幽灵胶囊叠化层：既提供精准无误差的胶囊目标宽高，也在展开/收拢时平滑交叉叠化，杜绝收起回弹与跳变 */}
           <div
+            key="pill-overlay"
             ref={pillOverlayRef}
             aria-hidden="true"
             className="pointer-events-none absolute top-0 right-0 inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap opacity-0"
@@ -740,7 +751,7 @@ export function AgentTaskProgressCard({
             </span>
           </div>
 
-          <div ref={cardBodyRef} className="ml-auto w-[266px] p-2.5">
+          <div key="card-body" ref={cardBodyRef} className="relative z-10 ml-auto w-[266px] p-2.5">
             {/* Header */}
             <div className="flex items-center justify-between gap-2 pb-1.5">
               <button
@@ -875,7 +886,7 @@ export function AgentTaskProgressCard({
             })}
           </div>
           </div>
-        </>
+        </React.Fragment>
       )}
     </aside>
   );

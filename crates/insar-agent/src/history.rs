@@ -117,6 +117,127 @@ pub fn outbound_text(text: &str) -> String {
     crate::outbound::redact_words(&text)
 }
 
+fn is_streaming_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '/' | '\\'
+                | ':'
+                | '.'
+                | '_'
+                | '-'
+                | '='
+                | '@'
+                | '?'
+                | '&'
+                | '%'
+                | '+'
+                | '~'
+                | '#'
+                | '$'
+        )
+}
+
+fn is_credential_header_word(word: &str) -> bool {
+    let trimmed = word.trim_end_matches([':', '=']);
+    trimmed.eq_ignore_ascii_case("bearer")
+        || trimmed.eq_ignore_ascii_case("authorization")
+        || trimmed.eq_ignore_ascii_case("cookie")
+        || trimmed.eq_ignore_ascii_case("set-cookie")
+        || trimmed.eq_ignore_ascii_case("token")
+        || trimmed.eq_ignore_ascii_case("apikey")
+        || trimmed.eq_ignore_ascii_case("api_key")
+        || trimmed.eq_ignore_ascii_case("password")
+        || trimmed.eq_ignore_ascii_case("passwd")
+        || trimmed.eq_ignore_ascii_case("secret")
+}
+
+/// Returns the byte offset up to which `raw` has only complete ASCII tokens
+/// (and no unclosed PEM private key block or trailing credential keyword).
+/// CJK prose, punctuation, and whitespace flush immediately with zero holdback,
+/// while slash-separated SAR acronyms (`IW/EW/SM/WV`, `SLC/GRD/RAW/OCN`,
+/// `SLC/Burst`) and local absolute POSIX/Windows paths are evaluated as full
+/// tokens before scrubbing.
+fn safe_streaming_prefix_end(raw: &str) -> usize {
+    let mut limit = raw.len();
+    if let Some(pem_start) = raw.find("-----BEGIN ") {
+        if !raw[pem_start..].contains("-----END ") {
+            limit = pem_start;
+        }
+    }
+    let slice = &raw[..limit];
+    let mut end = slice.len();
+    while let Some(c) = slice[..end].chars().next_back() {
+        if is_streaming_token_char(c) {
+            end -= c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    // If the safe prefix ends with whitespace right after a credential header
+    // keyword (e.g. `"Bearer "`), hold back that keyword so a split token in
+    // the next chunk is scrubbed together with its header.
+    let ws_trimmed = slice[..end].trim_end();
+    if ws_trimmed.len() < end {
+        let mut word_start = ws_trimmed.len();
+        while let Some(c) = ws_trimmed[..word_start].chars().next_back() {
+            if is_streaming_token_char(c) {
+                word_start -= c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if is_credential_header_word(&ws_trimmed[word_start..]) {
+            end = word_start;
+        }
+    }
+    end
+}
+
+/// Incremental outbound scrubber for live streaming deltas. Scrubs against the
+/// full accumulated step text (holding back only incomplete trailing ASCII
+/// tokens/PEM/credential headers) so chunk-initial `/E`, `/OCN`, `/B` are never
+/// misclassified as Unix absolute paths, while split local paths and secrets
+/// remain strictly redacted before any bytes leave the host.
+#[derive(Default)]
+pub struct StreamingDeltaScrubber {
+    emitted_scrubbed: String,
+}
+
+impl StreamingDeltaScrubber {
+    pub fn push_and_take_delta(&mut self, accumulated_raw: &str) -> String {
+        let safe_end = safe_streaming_prefix_end(accumulated_raw);
+        if safe_end == 0 {
+            return String::new();
+        }
+        self.take_from_scrubbed(outbound_text(&accumulated_raw[..safe_end]))
+    }
+
+    pub fn flush(&mut self, accumulated_raw: &str) -> String {
+        if accumulated_raw.is_empty() {
+            return String::new();
+        }
+        self.take_from_scrubbed(outbound_text(accumulated_raw))
+    }
+
+    pub fn reset(&mut self) {
+        self.emitted_scrubbed.clear();
+    }
+
+    fn take_from_scrubbed(&mut self, scrubbed: String) -> String {
+        if let Some(delta) = scrubbed.strip_prefix(&self.emitted_scrubbed) {
+            if delta.is_empty() {
+                return String::new();
+            }
+            let out = delta.to_owned();
+            self.emitted_scrubbed = scrubbed;
+            out
+        } else {
+            String::new()
+        }
+    }
+}
+
 fn clip(text: &str, max: usize) -> String {
     let text = text.trim();
     if text.chars().count() <= max {
@@ -694,5 +815,74 @@ mod tests {
         assert!(content.contains("仅作只读历史参考"), "{content}");
         assert!(content.contains("dataset=S2_SR"), "{content}");
         assert!(content.contains("count=4"), "{content}");
+    }
+
+    #[test]
+    fn streaming_delta_scrubber_preserves_sar_acronyms_and_redacts_split_paths() {
+        let stream = |chunks: &[&str]| -> String {
+            let mut scrubber = StreamingDeltaScrubber::default();
+            let mut raw = String::new();
+            let mut emitted = String::new();
+            for chunk in chunks {
+                raw.push_str(chunk);
+                emitted.push_str(&scrubber.push_and_take_delta(&raw));
+            }
+            emitted.push_str(&scrubber.flush(&raw));
+            emitted
+        };
+
+        // 1. Exact E2E chunking that previously produced IW[local-reference]W/SM,
+        //    SLC/GRD/RAW[local-reference], and SLC[local-reference]urst.
+        let sar_chunks = [
+            "Sentinel-1 支持 IW",
+            "/EW/SM/WV",
+            ", SLC/GRD/RAW",
+            "/OCN, SLC",
+            "/Burst",
+        ];
+        let sar_out = stream(&sar_chunks);
+        assert_eq!(
+            sar_out,
+            "Sentinel-1 支持 IW/EW/SM/WV, SLC/GRD/RAW/OCN, SLC/Burst"
+        );
+        assert!(!sar_out.contains("[local-reference]"), "{sar_out}");
+
+        // 2. Genuine POSIX absolute path split across chunks MUST stay redacted
+        //    and NEVER leak any path segment mid-stream.
+        let mut posix_scrubber = StreamingDeltaScrubber::default();
+        let mut posix_raw = String::new();
+        let mut posix_emitted = String::new();
+        for chunk in ["读取文件 /Us", "ers/ali", "ce/sec", "ret.txt 完成"] {
+            posix_raw.push_str(chunk);
+            let d = posix_scrubber.push_and_take_delta(&posix_raw);
+            assert!(
+                !d.contains("Users") && !d.contains("alice") && !d.contains("secret"),
+                "{d}"
+            );
+            posix_emitted.push_str(&d);
+        }
+        posix_emitted.push_str(&posix_scrubber.flush(&posix_raw));
+        assert_eq!(posix_emitted, "读取文件 [local-reference] 完成");
+
+        // 3. Genuine Windows absolute path split across chunks MUST stay redacted.
+        let mut win_scrubber = StreamingDeltaScrubber::default();
+        let mut win_raw = String::new();
+        let mut win_emitted = String::new();
+        for chunk in ["保存在 C:", "\\Users\\", "alice\\", "secret.txt。"] {
+            win_raw.push_str(chunk);
+            let d = win_scrubber.push_and_take_delta(&win_raw);
+            assert!(
+                !d.contains("Users") && !d.contains("alice") && !d.contains("secret"),
+                "{d}"
+            );
+            win_emitted.push_str(&d);
+        }
+        win_emitted.push_str(&win_scrubber.flush(&win_raw));
+        assert_eq!(win_emitted, "保存在 [local-reference]。");
+
+        // 4. Split Bearer header + token MUST stay redacted.
+        let bearer_out = stream(&["header: Bearer ", "secret_", "token_value done"]);
+        assert!(!bearer_out.contains("secret_token_value"), "{bearer_out}");
+        assert!(bearer_out.contains("[local-reference]"), "{bearer_out}");
     }
 }
