@@ -19059,3 +19059,54 @@ fn cancelled_web_search_latches_and_persists_web_taint() {
 
     let _ = release_tx.send(());
 }
+
+#[test]
+fn parallel_read_fanout_cached_extension_and_builtin_never_deadlocks() {
+    use insar_agent_model::ToolDescription;
+
+    let f = fixture("parallel-read-lock-order", vec![]);
+    f.host.set_max_steps(24);
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "gee_catalog_search".into(),
+        description: "catalog search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+
+    // Turn 1 primes `read_call_cache` for `source_list`.
+    let mut turns = vec![tool_turn("prime-source", "source_list", json!({}))];
+    // Following rounds run cached `source_list` + uncached extension
+    // `gee_catalog_search` + uncached built-in `service_readiness` in parallel
+    // (previously deadlocked via read_call_cache -> executor -> writer -> read_call_cache).
+    for i in 0..16 {
+        let calls = json!([
+            {
+                "index": 0,
+                "id": format!("src-{i}"),
+                "function": {"name": "source_list", "arguments": "{}"}
+            },
+            {
+                "index": 1,
+                "id": format!("gee-{i}"),
+                "function": {"name": "gee_catalog_search", "arguments": json!({"query": format!("dataset-{i}")}).to_string()}
+            },
+            {
+                "index": 2,
+                "id": format!("ready-{i}"),
+                "function": {"name": "service_readiness", "arguments": json!({"source": format!("s-{i}")}).to_string()}
+            },
+        ]);
+        turns.push(frame(json!({"tool_calls": calls})));
+    }
+    turns.push(raw_turn("all parallel read batches completed"));
+    f.replay.turns.lock().unwrap().extend(turns);
+
+    f.host
+        .send(
+            &f.session,
+            "Run parallel read batches",
+            SendContext::default(),
+        )
+        .unwrap();
+    let concluded = f.wait_for("conclusion").payload;
+    assert_eq!(concluded["text"], "all parallel read batches completed");
+}

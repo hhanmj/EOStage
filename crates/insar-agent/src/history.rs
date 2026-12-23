@@ -138,26 +138,12 @@ fn is_streaming_token_char(c: char) -> bool {
         )
 }
 
-fn is_credential_header_word(word: &str) -> bool {
-    let trimmed = word.trim_end_matches([':', '=']);
-    trimmed.eq_ignore_ascii_case("bearer")
-        || trimmed.eq_ignore_ascii_case("authorization")
-        || trimmed.eq_ignore_ascii_case("cookie")
-        || trimmed.eq_ignore_ascii_case("set-cookie")
-        || trimmed.eq_ignore_ascii_case("token")
-        || trimmed.eq_ignore_ascii_case("apikey")
-        || trimmed.eq_ignore_ascii_case("api_key")
-        || trimmed.eq_ignore_ascii_case("password")
-        || trimmed.eq_ignore_ascii_case("passwd")
-        || trimmed.eq_ignore_ascii_case("secret")
-}
-
 /// Returns the byte offset up to which `raw` has only complete ASCII tokens
-/// (and no unclosed PEM private key block or trailing credential keyword).
-/// CJK prose, punctuation, and whitespace flush immediately with zero holdback,
-/// while slash-separated SAR acronyms (`IW/EW/SM/WV`, `SLC/GRD/RAW/OCN`,
-/// `SLC/Burst`) and local absolute POSIX/Windows paths are evaluated as full
-/// tokens before scrubbing.
+/// (and no unclosed PEM private key block or trailing multi-token redactor
+/// prefix). CJK prose, punctuation, and whitespace flush immediately with zero
+/// holdback, while slash-separated SAR acronyms (`IW/EW/SM/WV`,
+/// `SLC/GRD/RAW/OCN`, `SLC/Burst`) and local absolute POSIX/Windows paths are
+/// evaluated as full tokens before scrubbing.
 fn safe_streaming_prefix_end(raw: &str) -> usize {
     let mut limit = raw.len();
     if let Some(pem_start) = raw.find("-----BEGIN ") {
@@ -174,21 +160,24 @@ fn safe_streaming_prefix_end(raw: &str) -> usize {
             break;
         }
     }
-    // If the safe prefix ends with whitespace right after a credential header
-    // keyword (e.g. `"Bearer "`), hold back that keyword so a split token in
-    // the next chunk is scrubbed together with its header.
-    let ws_trimmed = slice[..end].trim_end();
-    if ws_trimmed.len() < end {
-        let mut word_start = ws_trimmed.len();
-        while let Some(c) = ws_trimmed[..word_start].chars().next_back() {
-            if is_streaming_token_char(c) {
-                word_start -= c.len_utf8();
-            } else {
-                break;
-            }
+    // If the safe prefix ends with whitespace right after one or more
+    // multi-token redactor prefix words (e.g. `"Authorization: Bearer "`,
+    // `"Basic "`, `"X-Api-Key: "`, `"login "`, dangling CJK secret keys),
+    // hold back the entire prefix chain so a split credential in the next
+    // chunk is scrubbed together with its header.
+    loop {
+        let ws_trimmed = slice[..end].trim_end();
+        if ws_trimmed.len() >= end {
+            break;
         }
-        if is_credential_header_word(&ws_trimmed[word_start..]) {
+        let word_start = ws_trimmed
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
+        if crate::outbound::is_streaming_holdback_word(&ws_trimmed[word_start..]) {
             end = word_start;
+        } else {
+            break;
         }
     }
     end
@@ -233,6 +222,11 @@ impl StreamingDeltaScrubber {
             self.emitted_scrubbed = scrubbed;
             out
         } else {
+            // A retroactive multi-token redaction altered an already-emitted
+            // prefix (e.g. a late netrc password or cross-space path/JSON).
+            // Re-sync to the current scrubbed prefix so subsequent deltas and
+            // flush() never stall permanently.
+            self.emitted_scrubbed = scrubbed;
             String::new()
         }
     }
@@ -884,5 +878,47 @@ mod tests {
         let bearer_out = stream(&["header: Bearer ", "secret_", "token_value done"]);
         assert!(!bearer_out.contains("secret_token_value"), "{bearer_out}");
         assert!(bearer_out.contains("[local-reference]"), "{bearer_out}");
+
+        // 5. Split Basic auth header + token + trailing text MUST redact cleanly
+        //    AND still emit the trailing text without stalling.
+        let basic_out = stream(&["Basic ", "abc12345 ", " trailing text"]);
+        assert_eq!(basic_out, "[local-reference]  trailing text");
+        assert!(!basic_out.contains("abc12345"), "{basic_out}");
+        assert!(basic_out.contains("trailing text"), "{basic_out}");
+
+        // 6. Chained Authorization + Bearer header split across chunks MUST hold
+        //    back both words and redact without stalling trailing text.
+        let chained_out = stream(&["Authorization: ", "Bearer ", "tok12345 ", "ok done"]);
+        assert_eq!(chained_out, "[local-reference] ok done");
+        assert!(!chained_out.contains("Authorization"), "{chained_out}");
+        assert!(!chained_out.contains("tok12345"), "{chained_out}");
+
+        // 7. Even if a prior emitted prefix diverges unexpectedly (simulated
+        //    retroactive rewrite like a late netrc password), subsequent deltas
+        //    and flush MUST continue emitting instead of stalling permanently.
+        let mut diverged = StreamingDeltaScrubber::default();
+        let mut div_raw = String::new();
+        let mut div_out = String::new();
+        div_raw.push_str("login ");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_raw.push_str("alice ");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_raw.push_str("password ");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_raw.push_str("s3cr3t ");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_raw.push_str(" trailing text");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_out.push_str(&diverged.flush(&div_raw));
+        assert!(
+            div_out.ends_with(" trailing text"),
+            "trailing text must still emit after retroactive rewrite: {div_out:?}"
+        );
+        assert!(!div_out.contains("s3cr3t"), "{div_out:?}");
+
+        // 8. Non-secret prose using holdback words ("Basic concepts", "token budget")
+        //    still flushes cleanly without permanent holdback.
+        let prose_out = stream(&["Basic ", "concepts ", "and max_tokens ", "guide"]);
+        assert_eq!(prose_out, "Basic concepts and max_tokens guide");
     }
 }

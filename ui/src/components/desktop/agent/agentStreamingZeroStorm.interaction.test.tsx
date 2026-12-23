@@ -342,6 +342,12 @@ test("DesktopAgentWorkbench performs 0 top-level and historical turn re-renders 
 
     await waitFor(() => {
       assert.ok(view.getByText(/Historical completed answer/));
+      assert.ok(view.getByTestId("agent-live-pending-thinking"));
+    });
+    // Flush passive effects so the agent:live-delta listener for activeRunId
+    // is registered before emitting synchronous streaming chunks.
+    await act(async () => {
+      await Promise.resolve();
     });
 
     const historicalMsgNode = view.getByTestId("agent-assistant-message");
@@ -721,6 +727,10 @@ test("switching between two concurrently running sessions never leaks liveDeltaS
     const view = render(<DesktopAgentWorkbench openSessionId="sess-a" />);
     await waitFor(() => {
       assert.ok(view.container.textContent?.includes("Question in A"));
+      assert.ok(view.getByTestId("agent-turn-process-block"));
+    });
+    await act(async () => {
+      await Promise.resolve();
     });
 
     await act(async () => {

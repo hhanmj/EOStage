@@ -7997,28 +7997,32 @@ where
         }
         let read_cache_key = is_cacheable_read_tool(&call.name)
             .then(|| (call.name.clone(), canonical_json_for_cache(&ext_args)));
-        if let Some(ref key) = read_cache_key {
-            if let Some(mut cached) = lock(&self.read_call_cache).get(key).cloned() {
-                if matches!(call.name.as_str(), "web_search" | "web_fetch") {
-                    if cached.get("ok") != Some(&Value::Bool(false))
-                        || cached.get("remote_contacted") == Some(&Value::Bool(true))
-                    {
-                        self.web_tainted.store(true, Ordering::Release);
-                    } else {
-                        lock(&self.preflight_only_web_calls).insert(call.id.clone());
-                    }
+        // Clone and drop the `read_call_cache` guard BEFORE acquiring `executor`,
+        // `writer`, or `preflight_only_web_calls` so parallel read fan-out can
+        // never form a lock-order cycle.
+        let cached_read_hit = read_cache_key
+            .as_ref()
+            .and_then(|key| lock(&self.read_call_cache).get(key).cloned());
+        if let Some(mut cached) = cached_read_hit {
+            if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                if cached.get("ok") != Some(&Value::Bool(false))
+                    || cached.get("remote_contacted") == Some(&Value::Bool(true))
+                {
+                    self.web_tainted.store(true, Ordering::Release);
+                } else {
+                    lock(&self.preflight_only_web_calls).insert(call.id.clone());
                 }
-                if let Some(obj) = cached.as_object_mut() {
-                    obj.insert("cached_same_run".into(), Value::Bool(true));
-                }
-                self.record_verified_admin_codes(&call.name, &cached);
-                if let Some(exec) = lock(&self.executor).as_mut() {
-                    exec.note_cached_tool(&call.name);
-                }
-                self.reset_failures();
-                round("done", true, Some(&cached));
-                return Ok(cached);
             }
+            if let Some(obj) = cached.as_object_mut() {
+                obj.insert("cached_same_run".into(), Value::Bool(true));
+            }
+            self.record_verified_admin_codes(&call.name, &cached);
+            if let Some(exec) = lock(&self.executor).as_mut() {
+                exec.note_cached_tool(&call.name);
+            }
+            self.reset_failures();
+            round("done", true, Some(&cached));
+            return Ok(cached);
         }
         if call.name == "toolset_activate" {
             let mut requested = Vec::new();
@@ -8795,9 +8799,6 @@ where
                                 }
                             }
                             self.reset_failures();
-                            if let Some(key) = read_cache_key {
-                                lock(&self.read_call_cache).insert(key, safe_out.clone());
-                            }
                             self.record_verified_admin_codes(&call.name, &safe_out);
                         } else {
                             self.note_failure();
@@ -8883,6 +8884,14 @@ where
                                     }
                                 }
                                 return Ok(safe_out);
+                            }
+                            // Insert into `read_call_cache` ONLY after `writer` lock is
+                            // released (strict acyclic lock order: `executor` -> `writer`,
+                            // `read_call_cache` is always a leaf lock).
+                            if is_ok {
+                                if let Some(key) = read_cache_key {
+                                    lock(&self.read_call_cache).insert(key, safe_out.clone());
+                                }
                             }
                             if let Some(sync_payload) = sync_opt {
                                 self.host.notify_for_run(
