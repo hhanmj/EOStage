@@ -3705,6 +3705,17 @@ fn provider_error_diagnostic_context(
         insar_application_service::ApplicationServiceError::Provider(source) => {
             insar_provider::diagnostics::diagnostic_contract_error(source.clone()).diagnostic
         }
+        insar_application_service::ApplicationServiceError::UsgsM2m(_)
+        | insar_application_service::ApplicationServiceError::Cdse(_)
+        | insar_application_service::ApplicationServiceError::CdseQuicklook(_)
+        | insar_application_service::ApplicationServiceError::PlanetaryComputer(_) => {
+            insar_provider::diagnostics::provider_id_for_error_code(error.code())
+                .and_then(insar_provider::diagnostics::upstream_outage_report_for)
+                .map(|report| insar_core::ErrorDiagnosticContext {
+                    upstream_outage: Some(report),
+                    credential_presence: None,
+                })
+        }
         _ => None,
     }
 }
@@ -4222,8 +4233,13 @@ mod tests {
     use insar_core::{ContractError, ServiceHealth, UpstreamOutageReport};
     use serde_json::{json, Map, Value};
 
+    static UPSTREAM_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn provider_outage_diagnostic_context_is_attached_additively() {
+        let _guard = UPSTREAM_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let provider_failure = || {
             ApplicationServiceError::Provider(
                 ContractError::new("ASF_SERVER_ERROR", "upstream unavailable", Map::new())
@@ -4271,6 +4287,66 @@ mod tests {
         // and clearing the cache restores the byte-identical legacy shape.
         insar_provider::diagnostics::global_upstream_status_cache().clear();
         let cleared = application_error(provider_failure());
+        assert!(cleared.diagnostic_context.is_none());
+        assert_eq!(
+            serde_json::to_value(&cleared).expect("error serializes"),
+            legacy_json
+        );
+    }
+
+    #[test]
+    fn usgs_m2m_error_diagnostic_context_is_attached_additively() {
+        use insar_provider::usgs_m2m::{UsgsM2mEndpointClass, UsgsM2mError, UsgsM2mErrorCode};
+
+        let _guard = UPSTREAM_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let usgs_failure = || {
+            ApplicationServiceError::UsgsM2m(UsgsM2mError::new(
+                UsgsM2mErrorCode::Timeout,
+                UsgsM2mEndpointClass::LoginToken,
+            ))
+        };
+
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let plain = application_error(usgs_failure());
+        assert!(plain.diagnostic_context.is_none());
+        let legacy_json = serde_json::to_value(&plain).expect("error serializes");
+        assert!(legacy_json.get("diagnostic_context").is_none());
+
+        insar_provider::diagnostics::global_upstream_status_cache().insert(UpstreamOutageReport {
+            provider_id: "usgs_m2m".to_owned(),
+            status: ServiceHealth::Outage,
+            banner_summary: Some("USGS M2M maintenance".to_owned()),
+            status_page_url: "https://earthexplorer.usgs.gov/".to_owned(),
+            checked_at_utc: "2026-12-23T00:00:00Z".to_owned(),
+            probe_error: Some("HTTP 503".to_owned()),
+        });
+        let with_diagnostic = application_error(usgs_failure());
+        let context = with_diagnostic
+            .diagnostic_context
+            .as_ref()
+            .expect("confirmed usgs_m2m outage attaches diagnostic context");
+        assert_eq!(
+            context
+                .upstream_outage
+                .as_ref()
+                .and_then(|report| report.banner_summary.as_deref()),
+            Some("USGS M2M maintenance")
+        );
+        let serialized = serde_json::to_value(&with_diagnostic).expect("error serializes");
+        assert_eq!(serialized["code"], legacy_json["code"]);
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["provider_id"],
+            "usgs_m2m"
+        );
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["status"],
+            "outage"
+        );
+
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let cleared = application_error(usgs_failure());
         assert!(cleared.diagnostic_context.is_none());
         assert_eq!(
             serde_json::to_value(&cleared).expect("error serializes"),

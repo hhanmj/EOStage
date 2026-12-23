@@ -187,7 +187,7 @@ pub(crate) struct ReqwestUsgsM2mEndpoint {
     /// On-failure upstream status probe seat. Production endpoints carry the
     /// reviewed USGS M2M adapter; loopback endpoints stay disabled unless a
     /// test injects a loopback adapter explicitly.
-    upstream_status: crate::diagnostics::UpstreamStatusProbe,
+    upstream_status: std::sync::RwLock<crate::diagnostics::UpstreamStatusProbe>,
 }
 
 #[derive(Clone, Copy)]
@@ -236,9 +236,8 @@ impl ReqwestUsgsM2mEndpoint {
             network_policy: std::sync::RwLock::new(network_policy),
             origin_policy: OriginPolicy::Production,
             timeout,
-            upstream_status: crate::diagnostics::UpstreamStatusProbe::for_provider(
-                "usgs_m2m",
-                network_policy,
+            upstream_status: std::sync::RwLock::new(
+                crate::diagnostics::UpstreamStatusProbe::for_provider("usgs_m2m", network_policy),
             ),
         })
     }
@@ -250,7 +249,7 @@ impl ReqwestUsgsM2mEndpoint {
         mut self,
         probe: crate::diagnostics::UpstreamStatusProbe,
     ) -> Self {
-        self.upstream_status = probe;
+        self.upstream_status = std::sync::RwLock::new(probe);
         self
     }
 
@@ -284,7 +283,9 @@ impl ReqwestUsgsM2mEndpoint {
             network_policy: std::sync::RwLock::new(ProviderNetworkPolicy::direct()),
             origin_policy: OriginPolicy::Loopback,
             timeout,
-            upstream_status: crate::diagnostics::UpstreamStatusProbe::disabled(),
+            upstream_status: std::sync::RwLock::new(
+                crate::diagnostics::UpstreamStatusProbe::disabled(),
+            ),
         })
     }
 
@@ -375,9 +376,12 @@ impl ReqwestUsgsM2mEndpoint {
         if let Some(api_key) = api_key {
             all_secrets.push(api_key.expose());
         }
-        let _ = self
+        let probe = self
             .upstream_status
-            .record_with_secrets(failure, &all_secrets);
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _ = probe.record_with_secrets(failure, &all_secrets);
     }
 
     fn parse_response(
@@ -455,6 +459,12 @@ impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
         let replacement = ReqwestUsgsM2mEndpoint::new(policy, self.timeout)?;
         *self.client.write().unwrap_or_else(|e| e.into_inner()) =
             std::sync::RwLock::into_inner(replacement.client).unwrap_or_else(|e| e.into_inner());
+        *self
+            .upstream_status
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
+            std::sync::RwLock::into_inner(replacement.upstream_status)
+                .unwrap_or_else(|e| e.into_inner());
         *self
             .network_policy
             .write()
@@ -2100,5 +2110,37 @@ mod upstream_status_tests {
         handle.join().expect("server thread");
         assert_eq!(error.code(), UsgsM2mErrorCode::Timeout);
         assert_eq!(probe.hits(), 2, "body timeout must record the probe");
+    }
+
+    #[test]
+    fn refresh_network_policy_updates_upstream_status_probe_policy() {
+        let initial = ProviderNetworkPolicy::direct();
+        let endpoint =
+            ReqwestUsgsM2mEndpoint::new(initial, Duration::from_secs(5)).expect("endpoint");
+        let probe_policy = || {
+            endpoint
+                .upstream_status
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .adapter()
+                .expect("production usgs_m2m probe adapter")
+                .network_policy
+        };
+        assert_eq!(probe_policy(), initial);
+
+        let manual = ProviderNetworkPolicy::manual(
+            insar_core::ManualProxy::new("127.0.0.1", 18080).expect("manual proxy"),
+        );
+        endpoint
+            .refresh_network_policy(manual)
+            .expect("refresh network policy");
+        assert_eq!(endpoint.network_policy(), manual);
+        assert_eq!(probe_policy(), manual);
+
+        endpoint
+            .refresh_network_policy(initial)
+            .expect("restore direct policy");
+        assert_eq!(endpoint.network_policy(), initial);
+        assert_eq!(probe_policy(), initial);
     }
 }

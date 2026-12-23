@@ -1118,10 +1118,15 @@ pub fn upstream_outage_report_for(provider_id: &str) -> Option<UpstreamOutageRep
 pub fn provider_id_for_error_code(code: &str) -> Option<&'static str> {
     if code.starts_with("ASF") || code.starts_with("CMR") || code == "V3_PROVIDER_TIMEOUT" {
         Some("asf_earthdata")
-    } else if code.starts_with("CDSE_ODATA_") {
+    } else if code.starts_with("CDSE_ODATA_")
+        || code.starts_with("CDSE_OAUTH_")
+        || code.starts_with("CDSE_QUICKLOOK_")
+    {
         Some("cdse")
     } else if code.starts_with("USGS_M2M_") {
         Some("usgs_m2m")
+    } else if code.starts_with("PLANETARY_COMPUTER_") {
+        Some("planetary_computer")
     } else {
         None
     }
@@ -1894,7 +1899,7 @@ mod tests {
 
     #[test]
     fn provider_error_diagnostic_attaches_cached_report_and_keeps_base_serialization() {
-        global_upstream_status_cache().clear();
+        let _guard = test_support::lock_upstream_status_cache_for_test();
         let error =
             ContractError::new("ASF_TIMEOUT", "timeout", serde_json::Map::new()).expect("bounded");
         let plain = provider_error_diagnostic(error.clone(), "asf");
@@ -2565,5 +2570,27 @@ mod tests {
         let first = reports[0].clone().expect("coalesced report");
         assert_eq!(first.banner_summary.as_deref(), Some("coalesced outage"));
         assert!(reports.iter().all(|report| report.as_ref() == Some(&first)));
+    }
+
+    #[test]
+    fn provider_id_for_error_code_maps_all_upstream_prefixes() {
+        for (code, expected) in [
+            ("ASF_SERVER_ERROR", Some("asf_earthdata")),
+            ("CMR_TIMEOUT", Some("asf_earthdata")),
+            ("V3_PROVIDER_TIMEOUT", Some("asf_earthdata")),
+            ("CDSE_ODATA_HTTP_SERVER", Some("cdse")),
+            ("CDSE_OAUTH_TOKEN_FAILED", Some("cdse")),
+            ("CDSE_QUICKLOOK_HTTP_ERROR", Some("cdse")),
+            ("USGS_M2M_TIMEOUT", Some("usgs_m2m")),
+            (
+                "PLANETARY_COMPUTER_HTTP_REJECTED",
+                Some("planetary_computer"),
+            ),
+            ("BHOONIDHI_HTTP_ERROR", None),
+            ("STAC_TIMEOUT", None),
+            ("UNKNOWN_ERROR", None),
+        ] {
+            assert_eq!(provider_id_for_error_code(code), expected, "{code}");
+        }
     }
 }
