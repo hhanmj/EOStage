@@ -236,7 +236,7 @@ jobs:
         shell: powershell
         run: |
           . .\scripts\initialize_windows_native_build.ps1
-          cargo nextest run --locked --workspace --no-fail-fast
+          cargo nextest run --profile ci --locked --workspace --no-fail-fast
 
       - name: Run Rust documentation tests
         shell: powershell
