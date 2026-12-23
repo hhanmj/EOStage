@@ -91,6 +91,53 @@ test("resolveAppUpdateErrorDisplay maps every Slice 1 error code to localized ac
   }
 });
 
+test("resolveAppUpdateErrorDisplay uses localized fallback for APP_UPDATE_INSTALL_FAILED and preserves diagnostics", () => {
+  const enFallback = "Download or installer launch failed. Please retry or download manually from the release page.";
+  const jaFallback = "ダウンローダーまたはインストーラーの起動に失敗しました。再試行するかリリースページから手動でダウンロードしてください。";
+  const err = {
+    code: "APP_UPDATE_INSTALL_FAILED",
+    update_error: {
+      code: "APP_UPDATE_INSTALL_FAILED",
+      stage: "download",
+      userHint: "下载或启动安装程序失败，请重试或前往发布页手动下载。",
+      technicalDetail: "UPDATE_TRUNCATED_DOWNLOAD: unexpected EOF",
+      mirror: "github",
+      proxyMode: "auto",
+    },
+  };
+
+  const enResolved = resolveAppUpdateErrorDisplay(err, (key) =>
+    key === "shell.appUpdate.downloadFailed" ? enFallback : MESSAGES[key]
+  );
+  assert.equal(enResolved.text, enFallback);
+  assert.equal(enResolved.diagnostic?.code, "APP_UPDATE_INSTALL_FAILED");
+  assert.equal(enResolved.diagnostic?.technicalDetail, "UPDATE_TRUNCATED_DOWNLOAD: unexpected EOF");
+  assert.equal(enResolved.diagnostic?.mirror, "github");
+  assert.equal(enResolved.diagnostic?.proxyMode, "auto");
+
+  const jaResolved = resolveAppUpdateErrorDisplay(err, (key) =>
+    key === "shell.appUpdate.downloadFailed" ? jaFallback : MESSAGES[key]
+  );
+  assert.equal(jaResolved.text, jaFallback);
+  assert.equal(jaResolved.diagnostic?.code, "APP_UPDATE_INSTALL_FAILED");
+  assert.equal(jaResolved.diagnostic?.technicalDetail, "UPDATE_TRUNCATED_DOWNLOAD: unexpected EOF");
+
+  // Unknown future error codes must also stay localized instead of surfacing backend Chinese userHint.
+  const unknownResolved = resolveAppUpdateErrorDisplay(
+    {
+      update_error: {
+        code: "UPDATE_FUTURE_UNMAPPED_CODE",
+        stage: "download",
+        userHint: "未本地化的后端中文提示",
+        technicalDetail: "UPDATE_FUTURE_UNMAPPED_CODE: detail",
+      },
+    },
+    (key) => (key === "shell.appUpdate.downloadFailed" ? enFallback : MESSAGES[key])
+  );
+  assert.equal(unknownResolved.text, enFallback);
+  assert.equal(unknownResolved.diagnostic?.code, "UPDATE_FUTURE_UNMAPPED_CODE");
+});
+
 test("formatAppUpdateDiagnosticText formats structured fields for one-click copy", () => {
   const text = formatAppUpdateDiagnosticText({
     code: "UPDATE_PROXY_UNREACHABLE",

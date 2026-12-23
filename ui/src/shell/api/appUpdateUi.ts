@@ -454,6 +454,7 @@ export function parseAppUpdateError(err: unknown): AppUpdateStructuredError | nu
 }
 
 const UPDATE_ERROR_CODE_TO_I18N_KEY: Record<string, AppUpdateErrorMessageKey> = {
+  APP_UPDATE_INSTALL_FAILED: "shell.appUpdate.downloadFailed",
   UPDATE_DOWNLOAD_CANCELLED: "shell.appUpdate.downloadCancelled",
   UPDATE_DOWNLOAD_STALLED: "shell.appUpdate.downloadStalled",
   UPDATE_DNS_POISONED_OR_LOOPBACK: "shell.appUpdate.errorDnsPoisoned",
@@ -479,7 +480,7 @@ export function resolveAppUpdateErrorDisplay(
   const mappedKey = UPDATE_ERROR_CODE_TO_I18N_KEY[parsed.code];
   const text = mappedKey
     ? translateFn(mappedKey)
-    : parsed.userHint || translateFn("shell.appUpdate.downloadFailed");
+    : translateFn("shell.appUpdate.downloadFailed");
   return {
     text,
     diagnostic: parsed,
