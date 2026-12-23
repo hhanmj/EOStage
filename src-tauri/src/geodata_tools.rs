@@ -18486,6 +18486,9 @@ pub fn execute_open_geodata_query_with_progress(
             | "gee_chunked_download"
             | "gee_download"
             | "gee_artifact_get"
+            | "gee_recipe_plan"
+            | "gee_recipe_execute"
+            | "gee_reproduce_script"
             | "gee_script_env_status"
             | "gee_script_inspect"
             | "gee_script_preview"
@@ -18526,6 +18529,8 @@ pub fn execute_open_geodata_query_with_progress(
             "gee_script_execute" => &["execute", "download"],
             "gee_quota_status" | "gee_script_env_status" => &["search", "status"],
             "gee_export_preflight" => &["search", "preview", "preflight"],
+            "gee_recipe_plan" | "gee_reproduce_script" => &["search", "preview", "plan"],
+            "gee_recipe_execute" => &["analyze", "execute", "preview"],
             "gee_script_inspect" => &["search", "preview", "inspect"],
             "gee_cloud_analyze" => &["search", "preview", "analyze"],
             "gee_verify_dataset" => &["search", "preview", "verify"],

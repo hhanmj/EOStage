@@ -84,6 +84,10 @@ pub struct GeeArtifactRecord {
     pub stats: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_layer_record: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducible_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducible_script_sha256: Option<String>,
     pub created_at: u64,
 }
 
@@ -2979,6 +2983,10 @@ pub fn execute_gee_cloud_analyze(
     let cloud_prop = profile.as_ref().and_then(|p| p.cloud_property.as_deref());
 
     let mut tracker = GeeCallTracker::new();
+    let analyze_repro = reproduce_script::render_reproducible_script_for_analyze(params).ok();
+    let repro_script_opt = analyze_repro.as_ref().map(|r| r.script.clone());
+    let repro_sha_opt = analyze_repro.as_ref().map(|r| r.script_sha256.clone());
+    let repro_filename_opt = analyze_repro.as_ref().map(|r| r.suggested_filename.clone());
     let outcome: Result<Value, String> = (|| {
         // 1. Two-Period Change Detection (with Before + After + Diff Swipe Layers!)
         if op == "change_detect" || op == "change" {
@@ -3240,6 +3248,8 @@ pub fn execute_gee_cloud_analyze(
                     unit: format!("Δ{}", spec.unit),
                     stats: combined_stats.clone(),
                     data_layer_record: Some(data_layer_record.clone()),
+                    reproducible_script: repro_script_opt.clone(),
+                    reproducible_script_sha256: repro_sha_opt.clone(),
                     created_at: now_epoch_secs(),
                 },
             );
@@ -3255,6 +3265,9 @@ pub fn execute_gee_cloud_analyze(
                 "bbox": bbox,
                 "scale_m": scale_m,
                 "stats": combined_stats,
+                "reproducible_script": repro_script_opt,
+                "reproducible_script_sha256": repro_sha_opt,
+                "reproducible_script_filename": repro_filename_opt,
                 "preview_data_url": diff_png,
                 "before_preview_data_url": before_png,
                 "after_preview_data_url": after_png,
@@ -3275,10 +3288,21 @@ pub fn execute_gee_cloud_analyze(
             let idx_name = params.index_name.as_deref().unwrap_or("NDVI");
             let spec = resolve_index_spec(asset_id, idx_name)?;
 
-            let s_dt = chrono::NaiveDate::parse_from_str(&s_raw[..10.min(s_raw.len())], "%Y-%m-%d")
-                .map_err(|e| format!("INVALID_START_DATE: {e}"))?;
-            let e_dt = chrono::NaiveDate::parse_from_str(&e_raw[..10.min(e_raw.len())], "%Y-%m-%d")
-                .map_err(|e| format!("INVALID_END_DATE: {e}"))?;
+            let parse_ts_date = |raw: &str, code: &str| -> Result<chrono::NaiveDate, String> {
+                let t = raw.trim();
+                if !t.is_ascii() {
+                    return Err(format!("{code}: date must be ASCII YYYY-MM-DD"));
+                }
+                let slice = if t.len() >= 10 && t.is_char_boundary(10) {
+                    &t[..10]
+                } else {
+                    t
+                };
+                chrono::NaiveDate::parse_from_str(slice, "%Y-%m-%d")
+                    .map_err(|e| format!("{code}: {e}"))
+            };
+            let s_dt = parse_ts_date(s_raw, "INVALID_START_DATE")?;
+            let e_dt = parse_ts_date(e_raw, "INVALID_END_DATE")?;
             let steps = resolve_time_series_steps(s_dt, e_dt, params.step_days, params.step_count);
             let raw_span_days = (e_dt - s_dt).num_days();
             let use_exact_step_days = params
@@ -3421,6 +3445,8 @@ pub fn execute_gee_cloud_analyze(
                     unit: spec.unit.clone(),
                     stats: ts_stats.clone(),
                     data_layer_record: Some(data_layer_record.clone()),
+                    reproducible_script: repro_script_opt.clone(),
+                    reproducible_script_sha256: repro_sha_opt.clone(),
                     created_at: now_epoch_secs(),
                 },
             );
@@ -3439,6 +3465,9 @@ pub fn execute_gee_cloud_analyze(
                 "step_count": steps,
                 "stats": ts_stats,
                 "series": points,
+                "reproducible_script": repro_script_opt,
+                "reproducible_script_sha256": repro_sha_opt,
+                "reproducible_script_filename": repro_filename_opt,
                 "data_layer_record": data_layer_record,
             }));
         }
@@ -3663,6 +3692,8 @@ pub fn execute_gee_cloud_analyze(
                 unit: unit.clone(),
                 stats: stats.clone(),
                 data_layer_record: Some(data_layer_record.clone()),
+                reproducible_script: repro_script_opt,
+                reproducible_script_sha256: repro_sha_opt.clone(),
                 created_at: now_epoch_secs(),
             },
         );
@@ -3679,6 +3710,9 @@ pub fn execute_gee_cloud_analyze(
             "end_date": end_d,
             "scale_m": scale_m,
             "stats": stats,
+            "reproducible_script": analyze_repro.as_ref().map(|r| r.script.as_str()),
+            "reproducible_script_sha256": repro_sha_opt,
+            "reproducible_script_filename": repro_filename_opt,
             "preview_data_url": preview_png,
             "tile_url_template": tile_url,
             "vis_min": vis_min,
@@ -4086,6 +4120,8 @@ pub fn execute_gee_chunked_download(
                 unit: index_opt.unwrap_or("Float32").to_owned(),
                 stats: stats_json.clone(),
                 data_layer_record: Some(data_layer_record.clone()),
+                reproducible_script: None,
+                reproducible_script_sha256: None,
                 created_at: now_epoch_secs(),
             },
         );
@@ -4310,6 +4346,194 @@ fn fetch_and_stitch_gee_chunks(
 // ============================================================================
 // Unified Tauri Geodata Dispatcher (`gee_*` commands) + Agent Safe Projection
 // ============================================================================
+
+fn build_analyze_params_for_recipe(
+    plan: &recipes::RecipeExecutionPlan,
+    req: &recipes::RecipeRequest,
+) -> GeeCloudAnalyzeParams {
+    let w0 = plan.date_windows.first();
+    let w1 = plan.date_windows.get(1);
+    let w_last = plan.date_windows.last();
+    match plan.recipe_kind {
+        recipes::RecipeKind::FloodMapping => GeeCloudAnalyzeParams {
+            asset_id: Some(plan.primary_asset_id.clone()),
+            operation: Some("change_detect".to_owned()),
+            index_name: Some("SAR_DIFF".to_owned()),
+            reducer: Some("median".to_owned()),
+            bbox: Some(plan.bbox),
+            before_start_date: w0.map(|w| w.start_date.clone()),
+            before_end_date: w0.map(|w| w.end_date.clone()),
+            after_start_date: w1.map(|w| w.start_date.clone()),
+            after_end_date: w1.map(|w| w.end_date.clone()),
+            scale_m: Some(plan.scale_m),
+            threshold: req.flood_ratio_threshold_db.or(Some(-3.0)),
+            threshold_op: Some("lt".to_owned()),
+            ..Default::default()
+        },
+        recipes::RecipeKind::WildfireSeverity => GeeCloudAnalyzeParams {
+            asset_id: Some(plan.primary_asset_id.clone()),
+            operation: Some("change_detect".to_owned()),
+            index_name: Some("NBR".to_owned()),
+            reducer: Some("median".to_owned()),
+            bbox: Some(plan.bbox),
+            before_start_date: w0.map(|w| w.start_date.clone()),
+            before_end_date: w0.map(|w| w.end_date.clone()),
+            after_start_date: w1.map(|w| w.start_date.clone()),
+            after_end_date: w1.map(|w| w.end_date.clone()),
+            max_cloud: plan.max_cloud_pct,
+            scale_m: Some(plan.scale_m),
+            ..Default::default()
+        },
+        recipes::RecipeKind::UrbanExpansion => GeeCloudAnalyzeParams {
+            asset_id: Some(plan.primary_asset_id.clone()),
+            operation: Some("change_detect".to_owned()),
+            index_name: Some("NDBI".to_owned()),
+            reducer: Some("median".to_owned()),
+            bbox: Some(plan.bbox),
+            before_start_date: w0.map(|w| w.start_date.clone()),
+            before_end_date: w0.map(|w| w.end_date.clone()),
+            after_start_date: w1.map(|w| w.start_date.clone()),
+            after_end_date: w1.map(|w| w.end_date.clone()),
+            max_cloud: plan.max_cloud_pct,
+            scale_m: Some(plan.scale_m),
+            threshold: req.ndbi_delta_threshold.or(Some(0.10)),
+            threshold_op: Some("gt".to_owned()),
+            ..Default::default()
+        },
+        recipes::RecipeKind::DroughtNdviAnomaly => GeeCloudAnalyzeParams {
+            asset_id: Some(plan.primary_asset_id.clone()),
+            operation: Some("change_detect".to_owned()),
+            index_name: Some("NDVI".to_owned()),
+            reducer: Some("median".to_owned()),
+            bbox: Some(plan.bbox),
+            before_start_date: w0.map(|w| w.start_date.clone()),
+            before_end_date: w0.map(|w| w.end_date.clone()),
+            after_start_date: w1.map(|w| w.start_date.clone()),
+            after_end_date: w1.map(|w| w.end_date.clone()),
+            max_cloud: plan.max_cloud_pct,
+            scale_m: Some(plan.scale_m),
+            ..Default::default()
+        },
+        recipes::RecipeKind::CropPhenologyComposite => {
+            let idx = plan
+                .steps
+                .first()
+                .and_then(|s| s.parameters.get("index"))
+                .and_then(Value::as_str)
+                .unwrap_or("NDVI")
+                .to_owned();
+            GeeCloudAnalyzeParams {
+                asset_id: Some(plan.primary_asset_id.clone()),
+                operation: Some("time_series".to_owned()),
+                index_name: Some(idx),
+                reducer: Some("median".to_owned()),
+                bbox: Some(plan.bbox),
+                start_date: w0.map(|w| w.start_date.clone()),
+                end_date: w_last.map(|w| w.end_date.clone()),
+                max_cloud: plan.max_cloud_pct,
+                scale_m: Some(plan.scale_m),
+                step_count: Some(plan.date_windows.len().clamp(2, 24)),
+                ..Default::default()
+            }
+        }
+        recipes::RecipeKind::SurfaceWaterChange => {
+            let idx = plan
+                .steps
+                .first()
+                .and_then(|s| s.parameters.get("index"))
+                .and_then(Value::as_str)
+                .unwrap_or("MNDWI")
+                .to_owned();
+            GeeCloudAnalyzeParams {
+                asset_id: Some(plan.primary_asset_id.clone()),
+                operation: Some("change_detect".to_owned()),
+                index_name: Some(idx),
+                reducer: Some("median".to_owned()),
+                bbox: Some(plan.bbox),
+                before_start_date: w0.map(|w| w.start_date.clone()),
+                before_end_date: w0.map(|w| w.end_date.clone()),
+                after_start_date: w1.map(|w| w.start_date.clone()),
+                after_end_date: w1.map(|w| w.end_date.clone()),
+                max_cloud: plan.max_cloud_pct,
+                scale_m: Some(plan.scale_m),
+                threshold: req.water_threshold.or(Some(0.0)),
+                threshold_op: Some("gt".to_owned()),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+pub fn execute_scientific_recipe(
+    app_data_dir: &Path,
+    req: &recipes::RecipeRequest,
+) -> Result<Value, String> {
+    // Fail-closed validation and deterministic script generation before any network/credential access.
+    let plan = recipes::plan_scientific_recipe(req)?;
+    let repro = reproduce_script::render_reproducible_script_for_recipe(&plan)?;
+    let analyze_params = build_analyze_params_for_recipe(&plan, req);
+    let mut result = execute_gee_cloud_analyze(app_data_dir, &analyze_params)?;
+
+    if let Some(art_id) = result["artifact_id"].as_str() {
+        if let Ok(mut rec) = load_gee_artifact(app_data_dir, art_id) {
+            rec.reproducible_script = Some(repro.script.clone());
+            rec.reproducible_script_sha256 = Some(repro.script_sha256.clone());
+            store_gee_artifact(app_data_dir, rec);
+        }
+    }
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("dataset".to_owned(), json!("gee_recipe_execute"));
+        obj.insert("recipe_id".to_owned(), json!(plan.recipe_id));
+        obj.insert("recipe_plan".to_owned(), json!(plan));
+        obj.insert("reproducible_script".to_owned(), json!(repro.script));
+        obj.insert(
+            "reproducible_script_sha256".to_owned(),
+            json!(repro.script_sha256),
+        );
+        obj.insert(
+            "reproducible_script_filename".to_owned(),
+            json!(repro.suggested_filename),
+        );
+    }
+    Ok(result)
+}
+
+fn parse_recipe_request_from_dispatch(
+    keyword: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    p: &Value,
+) -> Result<recipes::RecipeRequest, String> {
+    let mut val = if let Some(inner) = p.get("recipe_request") {
+        inner.clone()
+    } else {
+        p.clone()
+    };
+    if let Some(obj) = val.as_object_mut() {
+        if !obj.contains_key("recipe") {
+            if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("recipe".to_owned(), json!(kw));
+            }
+        }
+        if !obj.contains_key("bbox") {
+            if let Some(b) = bbox {
+                obj.insert("bbox".to_owned(), json!(b));
+            }
+        }
+        if !obj.contains_key("start_date") {
+            if let Some(sd) = start_date {
+                obj.insert("start_date".to_owned(), json!(sd));
+            }
+        }
+        if !obj.contains_key("end_date") {
+            if let Some(ed) = end_date {
+                obj.insert("end_date".to_owned(), json!(ed));
+            }
+        }
+    }
+    serde_json::from_value(val).map_err(|e| format!("RECIPE_INVALID_REQUEST: {e}"))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_gee_geodata_query(
@@ -4574,6 +4798,63 @@ pub fn dispatch_gee_geodata_query(
             let rec = load_gee_artifact(app_data_dir, art_id)?;
             serde_json::to_value(rec).map_err(|e| format!("GEE_ARTIFACT_JSON_ERR: {e}"))
         }
+        "gee_recipe_plan" => {
+            let req = parse_recipe_request_from_dispatch(keyword, bbox, start_date, end_date, &p)?;
+            let plan = recipes::plan_scientific_recipe(&req)?;
+            let repro = reproduce_script::render_reproducible_script_for_recipe(&plan)?;
+            Ok(json!({
+                "ok": true,
+                "dataset": "gee_recipe_plan",
+                "plan": plan,
+                "reproducible_script": repro.script,
+                "reproducible_script_sha256": repro.script_sha256,
+                "reproducible_script_filename": repro.suggested_filename,
+                "zero_secret_verified": repro.zero_secret_verified,
+            }))
+        }
+        "gee_recipe_execute" => {
+            let req = parse_recipe_request_from_dispatch(keyword, bbox, start_date, end_date, &p)?;
+            execute_scientific_recipe(app_data_dir, &req)
+        }
+        "gee_reproduce_script" => {
+            let repro = if let Some(plan_val) = p.get("recipe_plan") {
+                let plan: recipes::RecipeExecutionPlan =
+                    serde_json::from_value(plan_val.clone())
+                        .map_err(|e| format!("REPRODUCE_SCRIPT_INVALID_PLAN: {e}"))?;
+                reproduce_script::render_reproducible_script_for_recipe(&plan)?
+            } else if p.get("recipe_request").is_some() || p.get("recipe").is_some() {
+                let req =
+                    parse_recipe_request_from_dispatch(keyword, bbox, start_date, end_date, &p)?;
+                let plan = recipes::plan_scientific_recipe(&req)?;
+                reproduce_script::render_reproducible_script_for_recipe(&plan)?
+            } else {
+                let mut parsed: GeeCloudAnalyzeParams = serde_json::from_value(p.clone())
+                    .map_err(|e| format!("REPRODUCE_SCRIPT_INVALID_PARAMS: {e}"))?;
+                if parsed.asset_id.is_none() {
+                    parsed.asset_id = keyword.map(str::to_owned);
+                }
+                if parsed.bbox.is_none() {
+                    parsed.bbox = bbox;
+                }
+                if parsed.start_date.is_none() {
+                    parsed.start_date = start_date.map(str::to_owned);
+                }
+                if parsed.end_date.is_none() {
+                    parsed.end_date = end_date.map(str::to_owned);
+                }
+                reproduce_script::render_reproducible_script_for_analyze(&parsed)?
+            };
+            Ok(json!({
+                "ok": true,
+                "dataset": "gee_reproduce_script",
+                "reproducible_script": repro.script,
+                "reproducible_script_sha256": repro.script_sha256,
+                "reproducible_script_filename": repro.suggested_filename,
+                "line_count": repro.line_count,
+                "summary": repro.summary,
+                "zero_secret_verified": repro.zero_secret_verified,
+            }))
+        }
         "gee_script_env_status" => Ok(get_script_env_status(app_data_dir)),
         "gee_script_inspect" => {
             let script = p["script"]
@@ -4648,6 +4929,8 @@ pub fn dispatch_gee_geodata_query(
                             unit: "".to_owned(),
                             stats: out["result"].clone(),
                             data_layer_record: None,
+                            reproducible_script: None,
+                            reproducible_script_sha256: None,
                             created_at: now_epoch_secs(),
                         },
                     );
@@ -4678,6 +4961,7 @@ pub fn sanitize_for_agent_trace(raw: &Value) -> Value {
                     "preview_data_url"
                         | "before_preview_data_url"
                         | "after_preview_data_url"
+                        | "reproducible_script"
                         | "tile_url_template"
                         | "before_tile_url_template"
                         | "after_tile_url_template"
@@ -6066,6 +6350,96 @@ mod tests {
         )
         .expect("advisor verify");
         assert_eq!(adv_ver["catalog_found"], true);
+
+        // 9. Dispatch routes `gee_recipe_plan`, `gee_reproduce_script`, and fail-closed `gee_recipe_execute`
+        let recipe_req = json!({
+            "recipe": "flood_mapping",
+            "bbox": [117.15, 31.70, 117.45, 31.95],
+            "pre_start_date": "2025-05-01",
+            "pre_end_date": "2025-06-15",
+            "post_start_date": "2025-07-01",
+            "post_end_date": "2025-07-15"
+        });
+        let planned = dispatch_gee_geodata_query(
+            &tmp,
+            "gee_recipe_plan",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&recipe_req),
+        )
+        .expect("gee_recipe_plan dispatches");
+        assert_eq!(planned["ok"], true);
+        assert_eq!(planned["zero_secret_verified"], true);
+        assert!(planned["reproducible_script"]
+            .as_str()
+            .unwrap()
+            .contains("COPERNICUS/S1_GRD"));
+
+        let repro_from_plan = dispatch_gee_geodata_query(
+            &tmp,
+            "gee_reproduce_script",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({ "recipe_plan": planned["plan"] })),
+        )
+        .expect("gee_reproduce_script from recipe_plan");
+        assert_eq!(
+            repro_from_plan["reproducible_script_sha256"],
+            planned["reproducible_script_sha256"]
+        );
+
+        let repro_from_analyze = dispatch_gee_geodata_query(
+            &tmp,
+            "gee_reproduce_script",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({
+                "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                "operation": "index",
+                "index_name": "NDVI",
+                "bbox": [117.15, 31.70, 117.45, 31.95],
+                "start_date": "2025-05-01",
+                "end_date": "2025-09-30"
+            })),
+        )
+        .expect("gee_reproduce_script from analyze params");
+        assert_eq!(repro_from_analyze["zero_secret_verified"], true);
+
+        // `gee_recipe_execute` validates recipe fail-closed before touching credentials/network
+        let bad_exec = dispatch_gee_geodata_query(
+            &tmp,
+            "gee_recipe_execute",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({
+                "recipe": "flood_mapping",
+                "bbox": [117.15, 31.70, 117.45, 31.95],
+                "pre_start_date": "2010-05-01",
+                "pre_end_date": "2010-06-01",
+                "post_start_date": "2010-07-01",
+                "post_end_date": "2010-07-15"
+            })),
+        );
+        assert!(bad_exec
+            .unwrap_err()
+            .contains("RECIPE_DATE_BEFORE_SENSOR_LAUNCH"));
+
+        let safe_planned = sanitize_for_agent_trace(&planned);
+        assert!(safe_planned.get("reproducible_script").is_none());
+        insar_agent::run::safe_value(&safe_planned)
+            .expect("sanitized recipe plan must pass safe_value");
 
         let _ = fs::remove_dir_all(&tmp);
     }

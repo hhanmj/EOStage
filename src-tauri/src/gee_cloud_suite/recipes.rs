@@ -307,6 +307,41 @@ impl OpticalSensor {
         }
     }
 
+    fn min_launch_date(self) -> NaiveDate {
+        match self {
+            OpticalSensor::Sentinel2SrHarmonized => NaiveDate::from_ymd_opt(2017, 3, 28).unwrap(),
+            OpticalSensor::Landsat8C2L2 => NaiveDate::from_ymd_opt(2013, 3, 18).unwrap(),
+            OpticalSensor::Landsat9C2L2 => NaiveDate::from_ymd_opt(2021, 10, 31).unwrap(),
+        }
+    }
+
+    fn validate_date_after_launch(
+        self,
+        dt: NaiveDate,
+        raw: &str,
+        field_name: &str,
+        policy: &CloudMaskPolicy,
+    ) -> Result<(), String> {
+        let launch = self.min_launch_date();
+        if dt < launch {
+            return Err(format!(
+                "RECIPE_DATE_BEFORE_SENSOR_LAUNCH: `{field_name}` ({raw}) precedes {} archive start ({})",
+                self.asset_id(),
+                launch.format("%Y-%m-%d")
+            ));
+        }
+        if *policy == CloudMaskPolicy::Sentinel2CloudScorePlus {
+            let cs_plus_launch = NaiveDate::from_ymd_opt(2015, 6, 27).unwrap();
+            if dt < cs_plus_launch {
+                return Err(format!(
+                    "RECIPE_DATE_BEFORE_SENSOR_LAUNCH: `{field_name}` ({raw}) precedes Cloud Score+ coverage start ({})",
+                    cs_plus_launch.format("%Y-%m-%d")
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_cloud_mask_policy(
         self,
         override_mode: Option<&str>,
@@ -327,7 +362,7 @@ impl OpticalSensor {
                             .to_owned(),
                         bands: vec!["cs_cdf".to_owned()],
                     }],
-                    vec!["SCL".to_owned()],
+                    Vec::new(),
                 )),
                 "scl" => Ok((CloudMaskPolicy::Sentinel2Scl, Vec::new(), vec!["SCL".to_owned()])),
                 _ => Err(format!(
@@ -577,7 +612,7 @@ fn plan_flood_mapping(
         ));
     }
 
-    let (pre_win, _pre_s, pre_e) = validate_window(
+    let (pre_win, pre_s, pre_e) = validate_window(
         "pre_event",
         req.pre_start_date.as_deref(),
         req.pre_end_date.as_deref(),
@@ -591,6 +626,21 @@ fn plan_flood_mapping(
         "post_start_date",
         "post_end_date",
     )?;
+    let s1_launch = NaiveDate::from_ymd_opt(2014, 10, 3).unwrap();
+    if pre_s < s1_launch {
+        return Err(format!(
+            "RECIPE_DATE_BEFORE_SENSOR_LAUNCH: `pre_start_date` ({}) precedes COPERNICUS/S1_GRD archive start ({})",
+            pre_win.start_date,
+            s1_launch.format("%Y-%m-%d")
+        ));
+    }
+    if post_s < s1_launch {
+        return Err(format!(
+            "RECIPE_DATE_BEFORE_SENSOR_LAUNCH: `post_start_date` ({}) precedes COPERNICUS/S1_GRD archive start ({})",
+            post_win.start_date,
+            s1_launch.format("%Y-%m-%d")
+        ));
+    }
     if pre_e > post_s {
         return Err(format!(
             "RECIPE_OVERLAPPING_PRE_POST_WINDOWS: pre_end_date ({}) must be on or before post_start_date ({})",
@@ -783,7 +833,7 @@ fn plan_wildfire_severity(
     crs: String,
 ) -> Result<RecipeExecutionPlan, String> {
     let sensor = OpticalSensor::from_asset_id(req.asset_id.as_deref())?;
-    let (pre_win, _pre_s, pre_e) = validate_window(
+    let (pre_win, pre_s, pre_e) = validate_window(
         "pre_fire",
         req.pre_start_date.as_deref(),
         req.pre_end_date.as_deref(),
@@ -813,6 +863,18 @@ fn plan_wildfire_severity(
     let use_rdnbr = req.use_rdnbr.unwrap_or(false);
     let (cloud_policy, aux_assets, qa_bands) =
         sensor.resolve_cloud_mask_policy(req.cloud_mask_mode.as_deref())?;
+    sensor.validate_date_after_launch(
+        pre_s,
+        &pre_win.start_date,
+        "pre_start_date",
+        &cloud_policy,
+    )?;
+    sensor.validate_date_after_launch(
+        post_s,
+        &post_win.start_date,
+        "post_start_date",
+        &cloud_policy,
+    )?;
 
     let (_, _, _, nir, _, swir2) = sensor.bands();
     let mut required_bands = vec![nir.to_owned(), swir2.to_owned()];
@@ -823,44 +885,128 @@ fn plan_wildfire_severity(
     let guardrails = compute_guardrails(bbox, scale_m, &crs);
     let primary_band = if use_rdnbr { "RdNBR" } else { "dNBR" };
 
-    // USGS Key & Benson (2006) dNBR severity thresholds
-    let thresholds = vec![
-        SeverityThresholdClass {
-            class_id: 0,
-            label: "Unburned".to_owned(),
-            min_inclusive: Some(-2.0),
-            max_exclusive: Some(0.10),
-            color_hex: "#1a9850".to_owned(),
-        },
-        SeverityThresholdClass {
-            class_id: 1,
-            label: "Low".to_owned(),
-            min_inclusive: Some(0.10),
-            max_exclusive: Some(0.27),
-            color_hex: "#d9ef8b".to_owned(),
-        },
-        SeverityThresholdClass {
-            class_id: 2,
-            label: "Moderate-Low".to_owned(),
-            min_inclusive: Some(0.27),
-            max_exclusive: Some(0.44),
-            color_hex: "#fee08b".to_owned(),
-        },
-        SeverityThresholdClass {
-            class_id: 3,
-            label: "Moderate-High".to_owned(),
-            min_inclusive: Some(0.44),
-            max_exclusive: Some(0.66),
-            color_hex: "#f46d43".to_owned(),
-        },
-        SeverityThresholdClass {
-            class_id: 4,
-            label: "High".to_owned(),
-            min_inclusive: Some(0.66),
-            max_exclusive: Some(2.0),
-            color_hex: "#a50026".to_owned(),
-        },
-    ];
+    // Use Miller & Thode (2007) thresholds for RdNBR; USGS Key & Benson (2006) for dNBR.
+    let (
+        thresholds,
+        threshold_list,
+        class_labels,
+        vis_min,
+        vis_max,
+        palette,
+        area_metrics_km2,
+        step4_desc,
+    ) = if use_rdnbr {
+        (
+                vec![
+                    SeverityThresholdClass {
+                        class_id: 0,
+                        label: "Unburned".to_owned(),
+                        min_inclusive: Some(-5.0),
+                        max_exclusive: Some(0.069),
+                        color_hex: "#1a9850".to_owned(),
+                    },
+                    SeverityThresholdClass {
+                        class_id: 1,
+                        label: "Low".to_owned(),
+                        min_inclusive: Some(0.069),
+                        max_exclusive: Some(0.316),
+                        color_hex: "#d9ef8b".to_owned(),
+                    },
+                    SeverityThresholdClass {
+                        class_id: 2,
+                        label: "Moderate".to_owned(),
+                        min_inclusive: Some(0.316),
+                        max_exclusive: Some(0.641),
+                        color_hex: "#f46d43".to_owned(),
+                    },
+                    SeverityThresholdClass {
+                        class_id: 3,
+                        label: "High".to_owned(),
+                        min_inclusive: Some(0.641),
+                        max_exclusive: Some(5.0),
+                        color_hex: "#a50026".to_owned(),
+                    },
+                ],
+                serde_json::json!([0.069, 0.316, 0.641]),
+                serde_json::json!(["Unburned", "Low", "Moderate", "High"]),
+                -0.2,
+                1.2,
+                vec![
+                    "#1a9850".to_owned(),
+                    "#d9ef8b".to_owned(),
+                    "#f46d43".to_owned(),
+                    "#a50026".to_owned(),
+                ],
+                vec![
+                    "unburned_km2".to_owned(),
+                    "low_severity_km2".to_owned(),
+                    "moderate_severity_km2".to_owned(),
+                    "high_severity_km2".to_owned(),
+                    "total_burned_km2".to_owned(),
+                ],
+                "Classify RdNBR into Miller & Thode (2007) 4-level burn severity classes (masking invalid pixels) and compute per-class area in km2 using pixelArea().".to_owned(),
+            )
+    } else {
+        (
+                vec![
+                    SeverityThresholdClass {
+                        class_id: 0,
+                        label: "Unburned".to_owned(),
+                        min_inclusive: Some(-2.0),
+                        max_exclusive: Some(0.10),
+                        color_hex: "#1a9850".to_owned(),
+                    },
+                    SeverityThresholdClass {
+                        class_id: 1,
+                        label: "Low".to_owned(),
+                        min_inclusive: Some(0.10),
+                        max_exclusive: Some(0.27),
+                        color_hex: "#d9ef8b".to_owned(),
+                    },
+                    SeverityThresholdClass {
+                        class_id: 2,
+                        label: "Moderate-Low".to_owned(),
+                        min_inclusive: Some(0.27),
+                        max_exclusive: Some(0.44),
+                        color_hex: "#fee08b".to_owned(),
+                    },
+                    SeverityThresholdClass {
+                        class_id: 3,
+                        label: "Moderate-High".to_owned(),
+                        min_inclusive: Some(0.44),
+                        max_exclusive: Some(0.66),
+                        color_hex: "#f46d43".to_owned(),
+                    },
+                    SeverityThresholdClass {
+                        class_id: 4,
+                        label: "High".to_owned(),
+                        min_inclusive: Some(0.66),
+                        max_exclusive: Some(2.0),
+                        color_hex: "#a50026".to_owned(),
+                    },
+                ],
+                serde_json::json!([0.10, 0.27, 0.44, 0.66]),
+                serde_json::json!(["Unburned", "Low", "Moderate-Low", "Moderate-High", "High"]),
+                -0.1,
+                0.9,
+                vec![
+                    "#1a9850".to_owned(),
+                    "#d9ef8b".to_owned(),
+                    "#fee08b".to_owned(),
+                    "#f46d43".to_owned(),
+                    "#a50026".to_owned(),
+                ],
+                vec![
+                    "unburned_km2".to_owned(),
+                    "low_severity_km2".to_owned(),
+                    "moderate_low_severity_km2".to_owned(),
+                    "moderate_high_severity_km2".to_owned(),
+                    "high_severity_km2".to_owned(),
+                    "total_burned_km2".to_owned(),
+                ],
+                "Classify dNBR into USGS Key & Benson (2006) 5-level burn severity classes (masking invalid pixels) and compute per-class area in km2 using pixelArea().".to_owned(),
+            )
+    };
 
     let steps = vec![
         RecipeStepSpec {
@@ -905,16 +1051,28 @@ fn plan_wildfire_severity(
         },
         RecipeStepSpec {
             step_index: 4,
-            op: "usgs_burn_severity_classify_and_area".to_owned(),
-            inputs: vec!["dNBR".to_owned()],
+            op: if use_rdnbr {
+                "rdnbr_burn_severity_classify_and_area".to_owned()
+            } else {
+                "usgs_burn_severity_classify_and_area".to_owned()
+            },
+            inputs: vec![primary_band.to_owned()],
             output: "severity_class".to_owned(),
             parameters: serde_json::json!({
-                "thresholds": [0.10, 0.27, 0.44, 0.66],
-                "classes": ["Unburned", "Low", "Moderate-Low", "Moderate-High", "High"]
+                "metric": primary_band,
+                "use_rdnbr": use_rdnbr,
+                "thresholds": threshold_list,
+                "classes": class_labels
             }),
-            description: "Classify dNBR into USGS 5-level burn severity classes and compute per-class area in km2 using pixelArea().".to_owned(),
+            description: step4_desc,
         },
     ];
+
+    let title = if use_rdnbr {
+        "Wildfire Burn Severity (RdNBR, Miller & Thode 4-Class)".to_owned()
+    } else {
+        "Wildfire Burn Severity (dNBR, USGS 5-Class)".to_owned()
+    };
 
     Ok(RecipeExecutionPlan {
         recipe_id: format!(
@@ -922,7 +1080,7 @@ fn plan_wildfire_severity(
             primary_band.to_ascii_lowercase()
         ),
         recipe_kind: RecipeKind::WildfireSeverity,
-        title: format!("Wildfire Burn Severity ({primary_band}, USGS 5-Class)"),
+        title,
         primary_asset_id: sensor.asset_id().to_owned(),
         auxiliary_assets: aux_assets,
         bbox,
@@ -939,29 +1097,20 @@ fn plan_wildfire_severity(
         outputs: RecipeOutputSpec {
             primary_band: primary_band.to_owned(),
             unit: primary_band.to_owned(),
-            vis_min: -0.1,
-            vis_max: 0.9,
-            palette: vec![
-                "#1a9850".to_owned(),
-                "#d9ef8b".to_owned(),
-                "#fee08b".to_owned(),
-                "#f46d43".to_owned(),
-                "#a50026".to_owned(),
-            ],
-            area_metrics_km2: vec![
-                "unburned_km2".to_owned(),
-                "low_severity_km2".to_owned(),
-                "moderate_low_severity_km2".to_owned(),
-                "moderate_high_severity_km2".to_owned(),
-                "high_severity_km2".to_owned(),
-                "total_burned_km2".to_owned(),
-            ],
+            vis_min,
+            vis_max,
+            palette,
+            area_metrics_km2,
             swipe_layers: Some(("pre_nbr".to_owned(), "post_nbr".to_owned())),
         },
         guardrails,
         provenance: ScientificProvenance {
-            methodology: "Pre/post differenced Normalized Burn Ratio (dNBR) and Relative dNBR (RdNBR) classified with USGS Key & Benson burn severity thresholds.".to_owned(),
-            cloud_mask_note: "Per-pixel optical cloud/shadow masking applied before temporal median compositing.".to_owned(),
+            methodology: if use_rdnbr {
+                "Pre/post Relative differenced Normalized Burn Ratio (RdNBR) classified with Miller & Thode (2007) thresholds (0.069, 0.316, 0.641) on valid unmasked pixels.".to_owned()
+            } else {
+                "Pre/post differenced Normalized Burn Ratio (dNBR) classified with USGS Key & Benson (2006) burn severity thresholds (0.10, 0.27, 0.44, 0.66) on valid unmasked pixels.".to_owned()
+            },
+            cloud_mask_note: "Per-pixel optical cloud/shadow masking applied before temporal median compositing; invalid pixels remain masked out of class area totals.".to_owned(),
             calibration_note: sensor.calibration().formula,
             references: vec![
                 "Key & Benson (2006) Landscape Assessment (LA) — USGS FIREMON".to_owned(),
@@ -978,7 +1127,7 @@ fn plan_urban_expansion(
     crs: String,
 ) -> Result<RecipeExecutionPlan, String> {
     let sensor = OpticalSensor::from_asset_id(req.asset_id.as_deref())?;
-    let (pre_win, _pre_s, pre_e) = validate_window(
+    let (pre_win, pre_s, pre_e) = validate_window(
         "pre_period",
         req.pre_start_date.as_deref(),
         req.pre_end_date.as_deref(),
@@ -1015,6 +1164,18 @@ fn plan_urban_expansion(
     )?;
     let (cloud_policy, aux_assets, qa_bands) =
         sensor.resolve_cloud_mask_policy(req.cloud_mask_mode.as_deref())?;
+    sensor.validate_date_after_launch(
+        pre_s,
+        &pre_win.start_date,
+        "pre_start_date",
+        &cloud_policy,
+    )?;
+    sensor.validate_date_after_launch(
+        post_s,
+        &post_win.start_date,
+        "post_start_date",
+        &cloud_policy,
+    )?;
 
     let (_, _, red, nir, swir1, _) = sensor.bands();
     let mut required_bands = vec![swir1.to_owned(), nir.to_owned(), red.to_owned()];
@@ -1145,7 +1306,7 @@ fn plan_drought_ndvi_anomaly(
         "baseline_start_date",
         "baseline_end_date",
     )?;
-    let (target_win, target_s, _target_e) = validate_window(
+    let (target_win, target_s, target_e) = validate_window(
         "target",
         req.start_date.as_deref().or(req.post_start_date.as_deref()),
         req.end_date.as_deref().or(req.post_end_date.as_deref()),
@@ -1186,6 +1347,22 @@ fn plan_drought_ndvi_anomaly(
 
     let (cloud_policy, aux_assets, qa_bands) =
         sensor.resolve_cloud_mask_policy(req.cloud_mask_mode.as_deref())?;
+    sensor.validate_date_after_launch(
+        base_s,
+        &base_win.start_date,
+        "baseline_start_date",
+        &cloud_policy,
+    )?;
+    sensor.validate_date_after_launch(
+        target_s,
+        &target_win.start_date,
+        "start_date",
+        &cloud_policy,
+    )?;
+    let target_start_doy = chrono::Datelike::ordinal(&target_s);
+    let target_end_doy = chrono::Datelike::ordinal(&target_e);
+    let base_start_year = chrono::Datelike::year(&base_s);
+    let base_end_year = chrono::Datelike::year(&base_e);
     let (_, _, red, nir, _, _) = sensor.bands();
     let mut required_bands = vec![nir.to_owned(), red.to_owned()];
     for b in &qa_bands {
@@ -1274,9 +1451,14 @@ fn plan_drought_ndvi_anomaly(
             parameters: serde_json::json!({
                 "nir": nir,
                 "red": red,
-                "reducers": ["mean", "stdDev"]
+                "reducers": ["mean", "stdDev"],
+                "seasonal_doy_range": [target_start_doy, target_end_doy],
+                "baseline_years": [base_start_year, base_end_year],
+                "per_year_seasonal_composite": true
             }),
-            description: "Compute multi-year cloud-masked NDVI baseline mean and standard deviation over the reference period.".to_owned(),
+            description: format!(
+                "Compute multi-year same-season (DOY {target_start_doy}..={target_end_doy}) cloud-masked annual NDVI composites and inter-annual mean/stdDev across {base_start_year}..={base_end_year}."
+            ),
         },
         RecipeStepSpec {
             step_index: 2,
@@ -1297,9 +1479,12 @@ fn plan_drought_ndvi_anomaly(
             output: primary_band.to_owned(),
             parameters: serde_json::json!({
                 "mode": anomaly_mode,
-                "formula": formula_desc
+                "formula": formula_desc,
+                "severe_lt": if anomaly_mode == "zscore" { -1.5 } else { -0.15 },
+                "moderate_lt": if anomaly_mode == "zscore" { -1.0 } else { -0.05 },
+                "mild_lt": if anomaly_mode == "zscore" { serde_json::json!(-0.5) } else { serde_json::Value::Null }
             }),
-            description: format!("Compute drought vegetation anomaly via `{formula_desc}` and summarize drought-affected area in km2."),
+            description: format!("Compute drought vegetation anomaly via `{formula_desc}` and summarize severe, moderate, and total drought-affected area in km2."),
         },
     ];
 
@@ -1422,6 +1607,12 @@ fn plan_crop_phenology_composite(
 
     let (cloud_policy, aux_assets, qa_bands) =
         sensor.resolve_cloud_mask_policy(req.cloud_mask_mode.as_deref())?;
+    sensor.validate_date_after_launch(
+        s_dt,
+        &s_dt.format("%Y-%m-%d").to_string(),
+        "start_date",
+        &cloud_policy,
+    )?;
     let (blue, _, red, nir, _, _) = sensor.bands();
     let mut required_bands = if index_name == "EVI" {
         vec![nir.to_owned(), red.to_owned(), blue.to_owned()]
@@ -1547,7 +1738,7 @@ fn plan_surface_water_change(
     crs: String,
 ) -> Result<RecipeExecutionPlan, String> {
     let sensor = OpticalSensor::from_asset_id(req.asset_id.as_deref())?;
-    let (pre_win, _pre_s, pre_e) = validate_window(
+    let (pre_win, pre_s, pre_e) = validate_window(
         "pre_period",
         req.pre_start_date.as_deref(),
         req.pre_end_date.as_deref(),
@@ -1593,6 +1784,18 @@ fn plan_surface_water_change(
 
     let (cloud_policy, mut aux_assets, qa_bands) =
         sensor.resolve_cloud_mask_policy(req.cloud_mask_mode.as_deref())?;
+    sensor.validate_date_after_launch(
+        pre_s,
+        &pre_win.start_date,
+        "pre_start_date",
+        &cloud_policy,
+    )?;
+    sensor.validate_date_after_launch(
+        post_s,
+        &post_win.start_date,
+        "post_start_date",
+        &cloud_policy,
+    )?;
     aux_assets.push(AuxiliaryAssetSpec {
         alias: "dem".to_owned(),
         asset_id: "COPERNICUS/DEM/GLO30".to_owned(),
@@ -1822,10 +2025,31 @@ mod tests {
         let fire = plan_scientific_recipe(&requests[1]).unwrap();
         assert_eq!(fire.primary_asset_id, "LANDSAT/LC09/C02/T1_L2");
         assert_eq!(fire.cloud_mask_policy, CloudMaskPolicy::LandsatQaPixel);
-        assert_eq!(fire.thresholds.len(), 5);
+        assert_eq!(fire.thresholds.len(), 4);
         assert_eq!(fire.outputs.primary_band, "RdNBR");
+        assert!((fire.thresholds[1].min_inclusive.unwrap() - 0.069).abs() < 1e-6);
+        assert!((fire.thresholds[2].min_inclusive.unwrap() - 0.316).abs() < 1e-6);
+        assert!((fire.thresholds[3].min_inclusive.unwrap() - 0.641).abs() < 1e-6);
         assert!((fire.calibration.scale_factor - 0.0000275).abs() < 1e-12);
         assert!((fire.calibration.offset - (-0.2)).abs() < 1e-12);
+
+        // Verify CS+ does not claim SCL in primary required_bands (P2-1)
+        let urban = plan_scientific_recipe(&requests[2]).unwrap();
+        assert_eq!(
+            urban.cloud_mask_policy,
+            CloudMaskPolicy::Sentinel2CloudScorePlus
+        );
+        assert!(!urban.required_bands.contains(&"SCL".to_owned()));
+
+        // Verify drought baseline records seasonal DOY matching (P1-4)
+        let drought = plan_scientific_recipe(&requests[3]).unwrap();
+        assert_eq!(
+            drought.steps[0].parameters["per_year_seasonal_composite"],
+            serde_json::json!(true)
+        );
+        assert!(drought.steps[0].parameters["seasonal_doy_range"]
+            .as_array()
+            .is_some_and(|a| a.len() == 2));
 
         let pheno = plan_scientific_recipe(&requests[4]).unwrap();
         assert!(pheno.date_windows.len() >= 6);
@@ -1949,5 +2173,57 @@ mod tests {
         assert!(plan_scientific_recipe(&bad_pol)
             .unwrap_err()
             .contains("RECIPE_INVALID_SAR_POLARIZATION"));
+
+        // 8. Pre-launch mission dates rejected per sensor (P2-2)
+        for (recipe, asset, ps, pe, qs, qe) in [
+            (
+                "flood_mapping",
+                "COPERNICUS/S1_GRD",
+                "2010-05-01",
+                "2010-06-01",
+                "2010-07-01",
+                "2010-07-15",
+            ),
+            (
+                "urban_expansion",
+                "COPERNICUS/S2_SR_HARMONIZED",
+                "2015-01-01",
+                "2015-06-01",
+                "2018-01-01",
+                "2018-06-01",
+            ),
+            (
+                "wildfire_severity",
+                "LANDSAT/LC08/C02/T1_L2",
+                "2012-05-01",
+                "2012-06-01",
+                "2012-07-01",
+                "2012-08-01",
+            ),
+            (
+                "wildfire_severity",
+                "LANDSAT/LC09/C02/T1_L2",
+                "2020-05-01",
+                "2020-06-01",
+                "2020-07-01",
+                "2020-08-01",
+            ),
+        ] {
+            let pre_launch = RecipeRequest {
+                recipe: recipe.into(),
+                bbox: TEST_AOI,
+                asset_id: Some(asset.into()),
+                pre_start_date: Some(ps.into()),
+                pre_end_date: Some(pe.into()),
+                post_start_date: Some(qs.into()),
+                post_end_date: Some(qe.into()),
+                ..Default::default()
+            };
+            let err = plan_scientific_recipe(&pre_launch).unwrap_err();
+            assert!(
+                err.contains("RECIPE_DATE_BEFORE_SENSOR_LAUNCH"),
+                "expected pre-launch error for {asset}, got: {err}"
+            );
+        }
     }
 }
