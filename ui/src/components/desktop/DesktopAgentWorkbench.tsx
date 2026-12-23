@@ -176,6 +176,7 @@ import {
   resolveMixedGroupingCapabilities,
   resolveResultListCapabilities,
 } from "@/shell/api/resultListContract";
+import { DEFAULT_SORT_STATE, type SortState } from "@/shell/api/resultListLogic";
 import {
   canonicalAgentDatasetShortName,
   extractSessionBatchesFromEvents,
@@ -1374,59 +1375,6 @@ export function DesktopAgentWorkbench({
 
   const [locateRequest, setLocateRequest] = useState<{ sceneId: string; seq: number } | null>(null);
 
-  const agentBatchResourceById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const b of effectiveBatchCollection.batches) {
-      if (b.batchId && b.resourceId) {
-        map.set(b.batchId, b.resourceId);
-      }
-    }
-    return map;
-  }, [effectiveBatchCollection.batches]);
-  const agentSingleBatchResourceId = useMemo(() => {
-    if (effectiveBatchCollection.activeFilter !== "all") {
-      return (
-        effectiveBatchCollection.batches.find(
-          (b) => b.batchId === effectiveBatchCollection.activeFilter
-        )?.resourceId ?? null
-      );
-    }
-    return effectiveBatchCollection.batches.length === 1
-      ? (effectiveBatchCollection.batches[0].resourceId ?? null)
-      : null;
-  }, [effectiveBatchCollection.activeFilter, effectiveBatchCollection.batches]);
-  const agentGroupingCapabilities = useMemo(() => {
-    if (agentSingleBatchResourceId) {
-      const caps = resolveResultListCapabilities({
-        resourceId: agentSingleBatchResourceId,
-        scenes: effectiveScenes,
-      });
-      return {
-        supportsStackGrouping: caps.supportsStackGrouping,
-        supportsTrackGrouping: caps.supportsTrackGrouping,
-      };
-    }
-    return resolveMixedGroupingCapabilities(effectiveScenes, (sc) => {
-      const scBatchId = resolveBatchIdForScene(sc);
-      return (
-        (scBatchId ? agentBatchResourceById.get(scBatchId) : null) ??
-        inferResourceIdFromSceneId(sc.scene_id)
-      );
-    });
-  }, [agentSingleBatchResourceId, effectiveScenes, resolveBatchIdForScene, agentBatchResourceById]);
-  const agentGrouping = useSceneResultGrouping({
-    scenes: effectiveScenes,
-    supportsStackGrouping: agentGroupingCapabilities.supportsStackGrouping,
-    supportsTrackGrouping: agentGroupingCapabilities.supportsTrackGrouping,
-    visibilityResetKey: `${openSessionId ?? "draft"}:${newChatNonce ?? 0}::${effectiveBatchCollection.activeFilter}::${effectiveActiveBatchId ?? ""}`,
-    autoExpandSceneId: locateRequest?.sceneId ?? selectedSceneId ?? null,
-    autoExpandSeq: locateRequest?.seq ?? 0,
-  });
-  const visibleAgentStackScenesFor = useCallback(
-    (sceneId: string) => agentGrouping.filterVisibleStackScenes(stackScenesFor(sceneId)),
-    [agentGrouping.filterVisibleStackScenes, stackScenesFor]
-  );
-
   const [localFocusBoundsRequest, setLocalFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const focusNonceRef = useRef(0);
   const triggerFocusBounds = useCallback((bbox: Bbox | null | undefined) => {
@@ -1588,6 +1536,59 @@ function saveStoredSessionDraft(key: string, value: string): void {
   });
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const [agentResultsSortState, setAgentResultsSortState] = useState<SortState>(DEFAULT_SORT_STATE);
+  const agentBatchResourceById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of effectiveBatchCollection.batches) {
+      if (b.batchId && b.resourceId) {
+        map.set(b.batchId, b.resourceId);
+      }
+    }
+    return map;
+  }, [effectiveBatchCollection.batches]);
+  const agentSingleBatchResourceId = useMemo(() => {
+    if (effectiveBatchCollection.activeFilter !== "all") {
+      return (
+        effectiveBatchCollection.batches.find(
+          (b) => b.batchId === effectiveBatchCollection.activeFilter
+        )?.resourceId ?? null
+      );
+    }
+    return effectiveBatchCollection.batches.length === 1
+      ? (effectiveBatchCollection.batches[0].resourceId ?? null)
+      : null;
+  }, [effectiveBatchCollection.activeFilter, effectiveBatchCollection.batches]);
+  const agentGroupingCapabilities = useMemo(() => {
+    if (agentSingleBatchResourceId) {
+      const caps = resolveResultListCapabilities({
+        resourceId: agentSingleBatchResourceId,
+        scenes: effectiveScenes,
+      });
+      return {
+        supportsStackGrouping: caps.supportsStackGrouping,
+        supportsTrackGrouping: caps.supportsTrackGrouping,
+      };
+    }
+    return resolveMixedGroupingCapabilities(effectiveScenes, (sc) => {
+      const scBatchId = resolveBatchIdForScene(sc);
+      return (
+        (scBatchId ? agentBatchResourceById.get(scBatchId) : null) ??
+        inferResourceIdFromSceneId(sc.scene_id)
+      );
+    });
+  }, [agentSingleBatchResourceId, effectiveScenes, resolveBatchIdForScene, agentBatchResourceById]);
+  const agentGrouping = useSceneResultGrouping({
+    scenes: effectiveScenes,
+    supportsStackGrouping: agentGroupingCapabilities.supportsStackGrouping,
+    supportsTrackGrouping: agentGroupingCapabilities.supportsTrackGrouping,
+    visibilityResetKey: `${activeSessionId || "draft"}:${newChatNonce ?? 0}::${effectiveBatchCollection.activeFilter}::${effectiveActiveBatchId ?? ""}`,
+    autoExpandSceneId: locateRequest?.sceneId ?? selectedSceneId ?? null,
+    autoExpandSeq: locateRequest?.seq ?? 0,
+  });
+  const visibleAgentStackScenesFor = useCallback(
+    (sceneId: string) => agentGrouping.filterVisibleStackScenes(stackScenesFor(sceneId)),
+    [agentGrouping.filterVisibleStackScenes, stackScenesFor]
+  );
   const prevOpenSessionIdRef = useRef<string | null>(openSessionId);
   useEffect(() => {
     if (openSessionId === prevOpenSessionIdRef.current) return;
@@ -6272,7 +6273,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         <button
                           type="button"
                           data-testid="btn-agent-fit-bounds"
-                          onClick={() => fitScenesOrAoiBounds(effectiveScenes)}
+                          onClick={() =>
+                            fitScenesOrAoiBounds(
+                              agentGrouping.mapVisibleScenes.length > 0
+                                ? agentGrouping.mapVisibleScenes
+                                : effectiveScenes
+                            )
+                          }
                           title={t("agent.multiBatch.fitMapExtent")}
                           className="h-7 px-2.5 rounded-full bg-sp-surface/90 text-xs font-medium text-sp-text-secondary hover:text-sp-text inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer"
                         >
@@ -6567,6 +6574,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       }
                       onCollapseSplit={() => setDockMode("collapsed")}
                       grouping={agentGrouping}
+                      sortState={agentResultsSortState}
+                      onSortStateChange={setAgentResultsSortState}
                     />
                   )}
                 </div>
@@ -6639,6 +6648,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       : undefined
                   }
                   grouping={agentGrouping}
+                  sortState={agentResultsSortState}
+                  onSortStateChange={setAgentResultsSortState}
                 />
               )}
             </div>

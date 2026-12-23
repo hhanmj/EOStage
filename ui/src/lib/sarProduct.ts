@@ -118,7 +118,8 @@ export function burstAssetItemIds(
 }
 
 export function normalizeLegacyScene(scene: LegacySceneRow): SarProduct {
-  const family = scene.product_type.trim().toUpperCase() || "OTHER";
+  const productType = typeof scene.product_type === "string" ? scene.product_type : "";
+  const family = productType.trim().toUpperCase() || "OTHER";
   const bbox = scene.footprint_bbox
     ? { ...scene.footprint_bbox, crs: scene.footprint_bbox.crs ?? "EPSG:4326" }
     : null;
@@ -130,14 +131,14 @@ export function normalizeLegacyScene(scene: LegacySceneRow): SarProduct {
     scene_id: scene.scene_id,
     provider: "ASF",
     dataset: "SENTINEL-1",
-    platform: scene.platform.trim() || null,
+    platform: (typeof scene.platform === "string" ? scene.platform : "").trim() || null,
     instrument: "C-SAR",
     processing_level: family === "GRD" ? null : family,
     product_family: family,
-    beam_mode: scene.beam_mode.trim() || null,
+    beam_mode: (typeof scene.beam_mode === "string" ? scene.beam_mode : "").trim() || null,
     beam_swath: null,
-    polarization: scene.polarization.trim() || null,
-    flight_direction: scene.orbit_direction.trim() || null,
+    polarization: (typeof scene.polarization === "string" ? scene.polarization : "").trim() || null,
+    flight_direction: (typeof scene.orbit_direction === "string" ? scene.orbit_direction : "").trim() || null,
     look_direction: null,
     relative_orbit: scene.relative_orbit,
     absolute_orbit: scene.absolute_orbit,
@@ -155,7 +156,7 @@ export function normalizeLegacyScene(scene: LegacySceneRow): SarProduct {
     local_path: null,
     native_metadata: {
       legacy_scene_id: scene.scene_id,
-      legacy_product_type: scene.product_type,
+      legacy_product_type: productType,
     },
     burst: null,
   };

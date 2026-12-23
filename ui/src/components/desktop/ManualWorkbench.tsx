@@ -2588,16 +2588,17 @@ export function ManualWorkbench({
                 groupingMode={effectiveGroupingMode}
                 collapsedKeys={collapsedStackKeys}
                 groupMapVisibility={groupMapVisibility}
-                getGroupCheckState={(stackIds) =>
-                  checkStateInScope(stackIds, checkedSceneIds, allMatchState)
+                rowStates={rowStates}
+                getGroupCheckState={(selectableGroupIds) =>
+                  checkStateInScope(selectableGroupIds, checkedSceneIds, allMatchState)
                 }
                 onToggleCollapse={toggleStackCollapse}
-                onToggleGroupCheck={(stackIds, stackCheckState) => {
+                onToggleGroupCheck={(selectableGroupIds, stackCheckState) => {
                   const allStackChecked = stackCheckState === "all";
                   if (onToggleSelectCurrentPage) {
-                    onToggleSelectCurrentPage(stackIds);
+                    onToggleSelectCurrentPage(selectableGroupIds);
                   } else {
-                    for (const id of stackIds) {
+                    for (const id of selectableGroupIds) {
                       const checked = isRowCheckedInScope(
                         id,
                         rowStates?.get(id),

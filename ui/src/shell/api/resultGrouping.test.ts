@@ -587,4 +587,20 @@ test("filterStackScenesByVisibleMap and resolveMixedGroupingCapabilities preserv
     ),
     { supportsStackGrouping: true, supportsTrackGrouping: true }
   );
+
+  // Partial SceneRow without legacy string fields must not throw and must match canonical mapIdentityOf
+  const partialRow = {
+    scene_id: "S1A_PARTIAL_001",
+    acquisition_datetime: "2026-12-01T00:00:00Z",
+    relative_orbit: 113,
+    path: 113,
+    frame: 19,
+  } as SceneRow;
+  assert.equal(mapIdentityOf(partialRow), "ASF::SENTINEL-1::S1A_PARTIAL_001");
+  assert.deepEqual(
+    filterStackScenesByVisibleMap([partialRow, s1a], new Set([mapIdentityOf(partialRow), mapIdentityOf(s1a)])).map(
+      (s) => s.scene_id
+    ),
+    ["S1A_PARTIAL_001", "s1-a"]
+  );
 });

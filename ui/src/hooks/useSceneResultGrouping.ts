@@ -100,23 +100,38 @@ export function useSceneResultGrouping({
     [groups]
   );
 
+  const hasOrphanedSoloKey = Boolean(
+    groups !== null &&
+      groups.length > 0 &&
+      groupMapVisibility.soloGroupKey !== null &&
+      !groups.some((g) => g.key === groupMapVisibility.soloGroupKey)
+  );
+
+  const effectiveGroupMapVisibility = useMemo<GroupMapVisibilityState>(
+    () =>
+      hasOrphanedSoloKey
+        ? { hiddenGroupKeys: groupMapVisibility.hiddenGroupKeys, soloGroupKey: null }
+        : groupMapVisibility,
+    [hasOrphanedSoloKey, groupMapVisibility]
+  );
+
   const hiddenMapGroupCount = useMemo(
-    () => (groups ? countHiddenGroupsOnMap(groupMapVisibility, activeGroupKeys) : 0),
-    [groups, groupMapVisibility, activeGroupKeys]
+    () => (groups ? countHiddenGroupsOnMap(effectiveGroupMapVisibility, activeGroupKeys) : 0),
+    [groups, effectiveGroupMapVisibility, activeGroupKeys]
   );
 
   const soloGroup = useMemo(
     () =>
-      groupMapVisibility.soloGroupKey && groups
-        ? groups.find((g) => g.key === groupMapVisibility.soloGroupKey) ?? null
+      effectiveGroupMapVisibility.soloGroupKey && groups
+        ? groups.find((g) => g.key === effectiveGroupMapVisibility.soloGroupKey) ?? null
         : null,
-    [groupMapVisibility.soloGroupKey, groups]
+    [effectiveGroupMapVisibility.soloGroupKey, groups]
   );
 
   const baseForMap = mapBaseScenes ?? scenes;
   const mapVisibleScenes = useMemo(
-    () => filterVisibleScenesForMap(baseForMap, effectiveGroupingMode, groupMapVisibility),
-    [baseForMap, effectiveGroupingMode, groupMapVisibility]
+    () => filterVisibleScenesForMap(baseForMap, effectiveGroupingMode, effectiveGroupMapVisibility),
+    [baseForMap, effectiveGroupingMode, effectiveGroupMapVisibility]
   );
 
   const visibleMapSceneIdSet = useMemo(
@@ -187,8 +202,19 @@ export function useSceneResultGrouping({
   }, [supportsStackGrouping, supportsTrackGrouping, groupingMode]);
 
   useEffect(() => {
+    if (hasOrphanedSoloKey) {
+      setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+    }
+  }, [hasOrphanedSoloKey]);
+
+  useEffect(() => {
     setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
-  }, [visibilityResetKey, effectiveGroupingMode]);
+    setCollapsedKeys(new Set());
+  }, [visibilityResetKey]);
+
+  useEffect(() => {
+    setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+  }, [effectiveGroupingMode]);
 
   const prevSearchingRef = useRef(Boolean(isSearching));
   useEffect(() => {
@@ -226,7 +252,7 @@ export function useSceneResultGrouping({
     allGroupsCollapsed,
     handleToggleAllGroups,
     toggleAllGroupsTitle,
-    groupMapVisibility,
+    groupMapVisibility: effectiveGroupMapVisibility,
     hiddenMapGroupCount,
     soloGroup,
     mapVisibleScenes,

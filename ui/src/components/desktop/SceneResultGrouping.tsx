@@ -37,7 +37,13 @@ import {
   type ResultGroupingMode,
   type SceneStackGroup,
 } from "@/shell/api/resultGrouping";
-import { nextSort, type SortKey, type SortState } from "@/shell/api/resultListLogic";
+import {
+  nextSort,
+  selectableIds,
+  type SortKey,
+  type SortState,
+} from "@/shell/api/resultListLogic";
+import type { RowTaskState } from "@/shell/api/types";
 
 export interface SceneSortKeyOption {
   key: SortKey;
@@ -283,6 +289,7 @@ export interface SceneResultGroupHeaderProps {
   isSoloOnMap: boolean;
   checkState: GroupCheckState;
   showCheckbox?: boolean;
+  checkboxDisabled?: boolean;
   onToggleCollapse: () => void;
   onToggleCheck?: () => void;
   onToggleMapVisibility?: () => void;
@@ -298,6 +305,7 @@ export function SceneResultGroupHeader({
   isSoloOnMap,
   checkState,
   showCheckbox = true,
+  checkboxDisabled = false,
   onToggleCollapse,
   onToggleCheck,
   onToggleMapVisibility,
@@ -331,11 +339,13 @@ export function SceneResultGroupHeader({
         className
       )}
     >
-      {showCheckbox && onToggleCheck && (
+      {showCheckbox && (onToggleCheck || checkboxDisabled) && (
         <button
           type="button"
           role="checkbox"
           data-testid={`group-select-checkbox-${group.key}`}
+          disabled={checkboxDisabled}
+          aria-disabled={checkboxDisabled ? "true" : undefined}
           aria-checked={
             checkState === "some" ? "mixed" : checkState === "all" ? "true" : "false"
           }
@@ -351,13 +361,17 @@ export function SceneResultGroupHeader({
           }
           onClick={(e) => {
             e.stopPropagation();
-            onToggleCheck();
+            if (!checkboxDisabled) {
+              onToggleCheck?.();
+            }
           }}
           className={cn(
-            "w-4 h-4 rounded-[3px] flex items-center justify-center transition-colors duration-fast ease-sp shrink-0 cursor-pointer",
-            checkState !== "none"
-              ? "bg-sp-accent-strong text-sp-accent-ink"
-              : "bg-sp-surface text-transparent ring-1 ring-sp-line hover:ring-sp-accent"
+            "w-4 h-4 rounded-[3px] flex items-center justify-center transition-colors duration-fast ease-sp shrink-0",
+            checkboxDisabled
+              ? "bg-sp-surface-muted text-transparent ring-1 ring-sp-line opacity-45 cursor-not-allowed"
+              : checkState !== "none"
+                ? "bg-sp-accent-strong text-sp-accent-ink cursor-pointer"
+                : "bg-sp-surface text-transparent ring-1 ring-sp-line hover:ring-sp-accent cursor-pointer"
           )}
         >
           {checkState === "all" && <Check className="w-3 h-3 stroke-[2.5]" />}
@@ -467,9 +481,10 @@ export interface SceneGroupedResultsListProps {
   groupingMode: ResultGroupingMode;
   collapsedKeys: ReadonlySet<string>;
   groupMapVisibility: GroupMapVisibilityState;
-  getGroupCheckState: (sceneIds: string[]) => GroupCheckState;
+  rowStates?: ReadonlyMap<string, RowTaskState>;
+  getGroupCheckState: (selectableSceneIds: string[]) => GroupCheckState;
   onToggleCollapse: (groupKey: string) => void;
-  onToggleGroupCheck?: (sceneIds: string[], currentCheckState: GroupCheckState) => void;
+  onToggleGroupCheck?: (selectableSceneIds: string[], currentCheckState: GroupCheckState) => void;
   onToggleMapVisibility?: (groupKey: string) => void;
   onToggleMapSolo?: (groupKey: string) => void;
   renderRow: (scene: SceneRow, index: number) => React.ReactNode;
@@ -482,6 +497,7 @@ export function SceneGroupedResultsList({
   groupingMode,
   collapsedKeys,
   groupMapVisibility,
+  rowStates,
   getGroupCheckState,
   onToggleCollapse,
   onToggleGroupCheck,
@@ -497,11 +513,15 @@ export function SceneGroupedResultsList({
   return (
     <>
       {groups.map((group) => {
-        const groupIds = group.items.map((s) => s.scene_id);
+        const selectableGroupIds = selectableIds(
+          group.items,
+          (rowStates ?? new Map()) as Map<string, RowTaskState>
+        );
         const groupCollapsed = collapsedKeys.has(group.key);
         const groupHiddenOnMap = isGroupHiddenOnMap(groupMapVisibility, group.key);
         const groupIsSolo = groupMapVisibility.soloGroupKey === group.key;
-        const checkState = getGroupCheckState(groupIds);
+        const checkboxDisabled = selectableGroupIds.length === 0;
+        const checkState = getGroupCheckState(selectableGroupIds);
         return (
           <div
             key={group.key}
@@ -521,10 +541,11 @@ export function SceneGroupedResultsList({
               isSoloOnMap={groupIsSolo}
               checkState={checkState}
               showCheckbox={Boolean(onToggleGroupCheck)}
+              checkboxDisabled={checkboxDisabled}
               onToggleCollapse={() => onToggleCollapse(group.key)}
               onToggleCheck={
-                onToggleGroupCheck
-                  ? () => onToggleGroupCheck(groupIds, checkState)
+                onToggleGroupCheck && !checkboxDisabled
+                  ? () => onToggleGroupCheck(selectableGroupIds, checkState)
                   : undefined
               }
               onToggleMapVisibility={

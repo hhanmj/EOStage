@@ -100,14 +100,39 @@ function LocaleSwitcher() {
   );
 }
 
+import type { ApplicationTask, RowTaskState } from "@/shell/api/types";
+
+test.afterEach(() => {
+  cleanup();
+});
+
+function assertZeroCjkInDom(root: HTMLElement, contextLabel: string) {
+  const cjk = /[\u4e00-\u9fff]/;
+  const text = root.textContent ?? "";
+  assert.equal(cjk.test(text), false, `${contextLabel}: leaked CJK in textContent: ${text}`);
+  const elements = [root, ...Array.from(root.querySelectorAll("*"))];
+  for (const el of elements) {
+    for (const attr of ["title", "aria-label", "placeholder"]) {
+      const val = el.getAttribute(attr);
+      if (val) {
+        assert.equal(cjk.test(val), false, `${contextLabel}: leaked CJK in ${attr}="${val}"`);
+      }
+    }
+  }
+}
+
 test("SSOT structural anti-drift: Map Workbench and Agent Result List share grouping components", () => {
   const manualPath = path.resolve("src/components/desktop/ManualWorkbench.tsx");
   const agentDeckPath = path.resolve("src/components/desktop/agent/AgentMultiBatchResultsView.tsx");
   const agentWbPath = path.resolve("src/components/desktop/DesktopAgentWorkbench.tsx");
+  const desktopWbPath = path.resolve("src/components/desktop/DesktopWorkbench.tsx");
+  const mapLinkPath = path.resolve("src/shell/api/mapLinkLogic.ts");
 
   const manualSrc = fs.readFileSync(manualPath, "utf8");
   const agentDeckSrc = fs.readFileSync(agentDeckPath, "utf8");
   const agentWbSrc = fs.readFileSync(agentWbPath, "utf8");
+  const desktopWbSrc = fs.readFileSync(desktopWbPath, "utf8");
+  const mapLinkSrc = fs.readFileSync(mapLinkPath, "utf8");
 
   for (const symbol of [
     "SceneGroupingDock",
@@ -127,6 +152,31 @@ test("SSOT structural anti-drift: Map Workbench and Agent Result List share grou
   assert.ok(
     agentWbSrc.includes("grouping={agentGrouping}"),
     "DesktopAgentWorkbench must pass controlled grouping state to AgentUnifiedResultsDeck"
+  );
+  assert.ok(
+    agentWbSrc.includes("activeSessionId || \"draft\""),
+    "DesktopAgentWorkbench visibilityResetKey must bind to activeSessionId, not stale openSessionId"
+  );
+  assert.ok(
+    agentWbSrc.includes("agentGrouping.mapVisibleScenes.length > 0"),
+    "btn-agent-fit-bounds must fit agentGrouping.mapVisibleScenes when non-empty"
+  );
+  assert.ok(
+    desktopWbSrc.includes("if (!isRowSelectable(ws?.rowStates?.get(sceneId), owner.scene)) return;"),
+    "DesktopWorkbench Agent single-row toggle must guard with isRowSelectable"
+  );
+  const opticalStackStart = mapLinkSrc.indexOf("function describeOpticalStack(");
+  assert.ok(opticalStackStart > 0, "mapLinkLogic.ts must define describeOpticalStack");
+  const opticalStackSlice = mapLinkSrc.slice(opticalStackStart, opticalStackStart + 600);
+  assert.equal(
+    opticalStackSlice.includes("MGRS 图幅"),
+    false,
+    "describeOpticalStack must use i18n instead of hardcoded MGRS 图幅"
+  );
+  assert.equal(
+    opticalStackSlice.includes("WRS-2 条带"),
+    false,
+    "describeOpticalStack must use i18n instead of hardcoded WRS-2 条带"
   );
 
   for (const legacyToken of [
@@ -322,5 +372,303 @@ test("AgentUnifiedResultsDeck switches cleanly across 平铺 / 同幅 / 同轨 m
   assert.equal(collapseAllBtn.disabled, true);
   assert.equal(view.container.querySelectorAll('[data-testid^="sar-stack-group-"]').length, 0);
   assert.equal(view.getByTestId("probe-map-visible-count").textContent, "4");
+  cleanup();
+});
+
+test("Optical Frame mode headers and Agent toolbar emit zero CJK in en locale", () => {
+  const s2Scene: SceneRow = {
+    scene_id: "S2A_MSIL2A_20261201T030000_N0511_R032_T50SNA_20261201T050000",
+    file_name: "S2A_MSIL2A_20261201T030000_N0511_R032_T50SNA_20261201T050000.SAFE",
+    platform: "Sentinel-2A",
+    product_type: "L2A",
+    beam_mode: "",
+    polarization: "",
+    orbit_direction: "",
+    relative_orbit: 32,
+    path: null,
+    frame: null,
+    acquisition_datetime: "2026-12-01T03:00:00Z",
+    absolute_orbit: null,
+    has_url: true,
+    file_size_remote: 800_000_000,
+    native_metadata: { properties: { "eo:cloud_cover": 5.2, "sat:relative_orbit": 32 } },
+  };
+  const landsatScene: SceneRow = {
+    scene_id: "LC08_L2SP_121034_20261202_20261205_02_T1",
+    file_name: "LC08_L2SP_121034_20261202_20261205_02_T1",
+    platform: "Landsat-8",
+    product_type: "L2SP",
+    beam_mode: "",
+    polarization: "",
+    orbit_direction: "",
+    relative_orbit: null,
+    path: null,
+    frame: null,
+    acquisition_datetime: "2026-12-02T02:30:00Z",
+    absolute_orbit: null,
+    has_url: true,
+    file_size_remote: 950_000_000,
+    native_metadata: { wrs_path: 121, wrs_row: 34, "eo:cloud_cover": 3.1 },
+  };
+  const batches: AgentSessionBatchEntry[] = [
+    {
+      batchId: "b-s2",
+      resourceId: "science.sentinel-2.l2a.v1",
+      revision: 1,
+      totalCount: 1,
+      scenes: [s2Scene],
+      rowStates: new Map(),
+      updatedAtMs: 1,
+    },
+    {
+      batchId: "b-ls",
+      resourceId: "science.landsat.c2-l2.v1",
+      revision: 1,
+      totalCount: 1,
+      scenes: [landsatScene],
+      rowStates: new Map(),
+      updatedAtMs: 2,
+    },
+  ];
+  const sampleTask: ApplicationTask = {
+    task_id: "tk-en-1",
+    name: "Optical Batch",
+    dataset: "Sentinel-2 L2A",
+    status: "running",
+    revision: 1,
+    total_items: 1,
+    completed_items: 0,
+    failed_items: 0,
+    progress_percent: 45,
+    output_dir: "",
+  } as unknown as ApplicationTask;
+
+  const view = render(
+    <I18nProvider>
+      <LocaleSwitcher />
+      <AgentUnifiedResultsDeck
+        scenes={[s2Scene, landsatScene]}
+        totalCount={2}
+        batches={batches}
+        activeFilter="all"
+        combinedCount={2}
+        sessionTasks={[sampleTask]}
+        onTaskAction={async () => {}}
+        onOpenDownloadCenter={() => {}}
+        onSelectFilter={() => {}}
+        onOpenInMapWorkbench={() => {}}
+        onToggleFullscreenDock={() => {}}
+        onCollapseSplit={() => {}}
+        checkedSceneIds={new Set()}
+        creatingItemIds={new Set()}
+      />
+    </I18nProvider>
+  );
+
+  fireEvent.click(view.getByTestId("switch-locale-en"));
+  fireEvent.click(view.getByTestId("grouping-mode-frame"));
+
+  const deck = view.getByTestId("agent-unified-results-deck");
+  assert.ok(/MGRS Tile T?50SNA/.test(deck.textContent ?? ""), `Expected MGRS Tile in: ${deck.textContent}`);
+  assert.ok((deck.textContent ?? "").includes("WRS-2 Path/Row 121 / 034"), `Expected WRS-2 Path/Row in: ${deck.textContent}`);
+  assertZeroCjkInDom(deck, "AgentUnifiedResultsDeck optical Frame mode (en)");
+  // Also verify ja locale renders Japanese optical Frame headers
+  fireEvent.click(view.getByTestId("switch-locale-ja"));
+  assert.ok(/MGRS タイル T?50SNA/.test(deck.textContent ?? ""), `Expected Japanese MGRS Tile in: ${deck.textContent}`);
+  assert.ok((deck.textContent ?? "").includes("WRS-2 パス/ロウ 121 / 034"), `Expected Japanese WRS-2 Path/Row in: ${deck.textContent}`);
+  // Switch back to zh-CN so subsequent tests start at default locale
+  fireEvent.click(view.getByTestId("switch-locale-zh-CN"));
+  cleanup();
+});
+
+test("Group checkbox filters out completed/non-downloadable rows, toggles tri-state cleanly, and disables when 0 selectable", () => {
+  const nonDownloadableScene: SceneRow = {
+    ...SAR_SCENES[1],
+    scene_id: "s1-t113-f19-locked",
+    native_metadata: { downloadable: false },
+  };
+  const allScenes: SceneRow[] = [
+    SAR_SCENES[0], // selectable
+    SAR_SCENES[2], // selectable
+    nonDownloadableScene, // disabled via downloadable: false
+    SAR_SCENES[3], // completed in Track 40 (only row in group -> 0 selectable)
+  ];
+  const rowStates = new Map<string, RowTaskState>([
+    [
+      SAR_SCENES[3].scene_id,
+      {
+        item_id: SAR_SCENES[3].scene_id,
+        task_status: "completed",
+        task_id: "tk-done",
+        progress_percent: 100,
+      } as RowTaskState,
+    ],
+  ]);
+  const batches: AgentSessionBatchEntry[] = [
+    {
+      batchId: "b-s1",
+      resourceId: "sar.sentinel1.slc.v1",
+      revision: 1,
+      totalCount: allScenes.length,
+      scenes: allScenes,
+      rowStates,
+      updatedAtMs: 1,
+    },
+  ];
+
+  function MixedHarness() {
+    const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+    const toggleCheck = (id: string) => {
+      setCheckedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    };
+    return (
+      <>
+        <div data-testid="probe-checked-ids">{Array.from(checkedIds).sort().join(",")}</div>
+        <AgentUnifiedResultsDeck
+          scenes={allScenes}
+          totalCount={allScenes.length}
+          batches={batches}
+          activeFilter="b-s1"
+          combinedCount={allScenes.length}
+          rowStates={rowStates}
+          onSelectFilter={() => {}}
+          checkedSceneIds={checkedIds}
+          onToggleCheckScene={toggleCheck}
+          creatingItemIds={new Set()}
+        />
+      </>
+    );
+  }
+
+  const view = render(
+    <I18nProvider>
+      <MixedHarness />
+    </I18nProvider>
+  );
+
+  fireEvent.click(view.getByTestId("grouping-mode-track"));
+  const trackGroups = groupScenesByMode(allScenes, "track", { sortByStackSize: true })!;
+  const t113Key = trackGroups[0].key;
+  const t40Key = trackGroups[1].key;
+
+  const t113Checkbox = view.getByTestId(`group-select-checkbox-${t113Key}`) as HTMLButtonElement;
+  const t40Checkbox = view.getByTestId(`group-select-checkbox-${t40Key}`) as HTMLButtonElement;
+
+  assert.equal(t113Checkbox.disabled, false);
+  assert.equal(t40Checkbox.disabled, true, "Track 40 has 0 selectable rows so checkbox must be disabled");
+
+  // Click Track 113 checkbox -> selects only the 2 selectable rows (skips downloadable: false)
+  fireEvent.click(t113Checkbox);
+  assert.equal(
+    view.getByTestId("probe-checked-ids").textContent,
+    "s1-t113-f19-a,s1-t113-f20"
+  );
+  assert.equal(
+    t113Checkbox.getAttribute("aria-checked"),
+    "true",
+    "tri-state reaches 'all' over selectable IDs"
+  );
+
+  // Click again -> cleanly unchecks the 2 selectable rows
+  fireEvent.click(t113Checkbox);
+  assert.equal(view.getByTestId("probe-checked-ids").textContent, "");
+  assert.equal(t113Checkbox.getAttribute("aria-checked"), "false");
+  cleanup();
+});
+
+test("visibilityResetKey resets active Solo and Collapse, and orphaned soloGroupKey cannot blank map footprints", () => {
+  const otherTrackScenes: SceneRow[] = [
+    {
+      ...SAR_SCENES[3],
+      scene_id: "s1-t99-f5",
+      relative_orbit: 99,
+      path: 99,
+      frame: 5,
+    },
+  ];
+  const batchesA: AgentSessionBatchEntry[] = [
+    {
+      batchId: "b-a",
+      resourceId: "sar.sentinel1.slc.v1",
+      revision: 1,
+      totalCount: SAR_SCENES.length,
+      scenes: SAR_SCENES,
+      rowStates: new Map(),
+      updatedAtMs: 1,
+    },
+  ];
+
+  function ResetHarness() {
+    const [resetKey, setResetKey] = useState("sess-a");
+    const [activeScenes, setActiveScenes] = useState<SceneRow[]>(SAR_SCENES);
+    const grouping = useSceneResultGrouping({
+      scenes: activeScenes,
+      supportsStackGrouping: true,
+      supportsTrackGrouping: true,
+      visibilityResetKey: resetKey,
+    });
+    return (
+      <>
+        <button type="button" data-testid="btn-switch-session" onClick={() => setResetKey("sess-b")}>
+          switch
+        </button>
+        <button
+          type="button"
+          data-testid="btn-swap-scenes-same-key"
+          onClick={() => setActiveScenes(otherTrackScenes)}
+        >
+          swap
+        </button>
+        <div data-testid="probe-map-visible-count">{grouping.mapVisibleScenes.length}</div>
+        <div data-testid="probe-collapsed-count">{grouping.collapsedKeys.size}</div>
+        <AgentUnifiedResultsDeck
+          scenes={activeScenes}
+          totalCount={activeScenes.length}
+          batches={batchesA}
+          activeFilter="b-a"
+          combinedCount={activeScenes.length}
+          onSelectFilter={() => {}}
+          checkedSceneIds={new Set()}
+          creatingItemIds={new Set()}
+          grouping={grouping}
+        />
+      </>
+    );
+  }
+
+  const view = render(
+    <I18nProvider>
+      <ResetHarness />
+    </I18nProvider>
+  );
+
+  fireEvent.click(view.getByTestId("grouping-mode-track"));
+  const trackGroups = groupScenesByMode(SAR_SCENES, "track", { sortByStackSize: true })!;
+  const t113Key = trackGroups[0].key;
+
+  // Activate Solo + Collapse
+  fireEvent.click(view.getByTestId(`group-map-solo-${t113Key}`));
+  fireEvent.click(view.getByTestId("toggle-all-stack-groups-btn"));
+  assert.equal(view.getByTestId("probe-map-visible-count").textContent, "3");
+  assert.equal(view.getByTestId("probe-collapsed-count").textContent, "2");
+
+  // Changing visibilityResetKey clears BOTH Solo and Collapse
+  fireEvent.click(view.getByTestId("btn-switch-session"));
+  assert.equal(view.getByTestId("probe-map-visible-count").textContent, "4");
+  assert.equal(view.getByTestId("probe-collapsed-count").textContent, "0");
+  assert.equal(view.queryByTestId("map-hidden-groups-banner"), null);
+
+  // Re-activate Solo on Track 113, then swap scenes under the SAME visibilityResetKey:
+  // orphaned soloGroupKey must auto-clear and NEVER blank the map to 0 footprints
+  fireEvent.click(view.getByTestId(`group-map-solo-${t113Key}`));
+  assert.equal(view.getByTestId("probe-map-visible-count").textContent, "3");
+  fireEvent.click(view.getByTestId("btn-swap-scenes-same-key"));
+  assert.equal(view.getByTestId("probe-map-visible-count").textContent, "1");
+  assert.equal(view.queryByTestId("map-hidden-groups-banner"), null);
   cleanup();
 });

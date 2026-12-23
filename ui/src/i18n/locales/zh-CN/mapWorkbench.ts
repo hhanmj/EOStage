@@ -205,6 +205,8 @@ export const mapWorkbench = {
     unselectGroup: "取消此组",
     frameGroupCount: "{count} 景同幅",
     trackGroupCount: "{count} 景",
+    mgrsTileGroup: "MGRS 图幅 {tile}",
+    wrsPathRowGroup: "WRS-2 条带 {path} / {row}",
     unconfirmedStack: "未确认同幅",
     unconfirmedTrack: "未确认同轨",
     hideGroupOnMap: "在地图上隐藏该组范围",

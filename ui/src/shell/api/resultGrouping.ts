@@ -269,22 +269,10 @@ export function filterVisibleScenesForMap(
 }
 
 /**
- * 计算用于地图范围显隐与分堆过滤的稳定标识。
- * 完整行（或携带 `sar_product` 的行）直接委托 `mapIdentityOf`；
- * 缺少历史字符串字段的轻量行安全回退至 `product_key` 或 `scene_id`。
+ * 计算用于地图范围显隐与分堆过滤的稳定标识（统一委托 `mapIdentityOf` 单一真源）。
  */
 export function resolveSceneMapIdentity(scene: SceneRow): string {
-  if (
-    scene.sar_product ||
-    (typeof scene.product_type === "string" &&
-      typeof scene.platform === "string" &&
-      typeof scene.beam_mode === "string" &&
-      typeof scene.polarization === "string" &&
-      typeof scene.orbit_direction === "string")
-  ) {
-    return mapIdentityOf(scene);
-  }
-  return scene.product_key?.trim() || scene.scene_id;
+  return mapIdentityOf(scene);
 }
 
 /**

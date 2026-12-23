@@ -810,7 +810,7 @@ function describeOpticalStack(
   const mgrs = extractMgrsTile(row, meta);
   if (mgrs) {
     return {
-      groupLabel: `MGRS 图幅 ${mgrs}`,
+      groupLabel: t("mapWorkbench.results.mgrsTileGroup", { tile: mgrs }),
       shortTag: mgrs,
     };
   }
@@ -818,7 +818,7 @@ function describeOpticalStack(
   const wrs = extractWrsPathRow(row, meta);
   if (wrs) {
     return {
-      groupLabel: `WRS-2 条带 ${wrs.path} / ${wrs.row}`,
+      groupLabel: t("mapWorkbench.results.wrsPathRowGroup", { path: wrs.path, row: wrs.row }),
       shortTag: `${wrs.path}/${wrs.row}`,
     };
   }

@@ -67,6 +67,7 @@ import {
   demStartResultLine,
 } from "@/shell/api/manualConditionsLogic";
 import {
+  isRowSelectable,
   selectableIds,
   createTaskErrorText,
   createTaskOutcomeNotice,
@@ -12151,6 +12152,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const ws = peekAgentSessionWorkspaceState(sid);
       const owner = findAgentSceneBatchOwner(ws, sceneId);
       if (!owner) return;
+      if (!isRowSelectable(ws?.rowStates?.get(sceneId), owner.scene)) return;
       agentCheckedScenesRef.current.set(sceneId, owner.scene);
       setAgentCheckedSceneIds((prev) => {
         const next = new Set(prev);
@@ -12195,7 +12197,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     for (const scene of scenes) {
       if (
         pageSet.has(scene.scene_id) &&
-        (scene.native_metadata as Record<string, unknown> | undefined)?.downloadable !== false
+        isRowSelectable(rowStates.get(scene.scene_id), scene)
       ) {
         checkedScenesRef.current.set(scene.scene_id, scene);
         selectablePageIds.push(scene.scene_id);
@@ -12207,7 +12209,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       syncWaybackPeriodsFromChecked(next, scenes);
       return next;
     });
-  }, [batchFor, allMatchingSelected, scenes, syncWaybackPeriodsFromChecked]);
+  }, [batchFor, allMatchingSelected, scenes, rowStates, syncWaybackPeriodsFromChecked]);
 
   const handleToggleSelectAllMatching = useCallback(() => {
     const batch = batchFor(activeResourceIdRef.current);

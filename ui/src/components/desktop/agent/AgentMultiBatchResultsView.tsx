@@ -103,7 +103,7 @@ export function AgentMultiBatchPillBar({
     <div
       data-testid="agent-multi-batch-bar"
       role="tablist"
-      aria-label="多数据源结果切换"
+      aria-label={t("agent.multiBatch.datasetTabsAria")}
       className={cn(
         "flex shrink-0 items-center gap-1 overflow-x-auto no-scrollbar select-none",
         compact ? "py-0.5" : "px-3 py-1.5 border-b border-sp-divider bg-sp-surface",
@@ -193,6 +193,9 @@ export interface AgentUnifiedResultsDeckProps {
   onCollapseSplit?: () => void;
   /** Optional controlled SSOT grouping state owned by `DesktopAgentWorkbench` so map Eye/Solo stays live. */
   grouping?: SceneResultGroupingState;
+  /** Optional controlled sort state so sort order survives split-dock collapse/tab switches. */
+  sortState?: SortState;
+  onSortStateChange?: (next: SortState) => void;
   className?: string;
 }
 
@@ -231,6 +234,8 @@ export function AgentUnifiedResultsDeck({
   onToggleFullscreenDock,
   onCollapseSplit,
   grouping: controlledGrouping,
+  sortState: controlledSortState,
+  onSortStateChange,
   className,
 }: AgentUnifiedResultsDeckProps) {
   const { t, locale } = useI18n();
@@ -248,14 +253,16 @@ export function AgentUnifiedResultsDeck({
     () => (activeDomain ? defaultSortForDomain(activeDomain) : DEFAULT_SORT_STATE),
     [activeDomain]
   );
-  const [sortState, setSortState] = useState<SortState>(() => domainDefaultSort);
+  const [internalSortState, setInternalSortState] = useState<SortState>(() => domainDefaultSort);
+  const sortState = controlledSortState ?? internalSortState;
+  const setSortState = onSortStateChange ?? setInternalSortState;
   const prevActiveDomainRef = useRef(activeDomain);
   useEffect(() => {
     if (prevActiveDomainRef.current !== activeDomain) {
       prevActiveDomainRef.current = activeDomain;
       setSortState(domainDefaultSort);
     }
-  }, [activeDomain, domainDefaultSort]);
+  }, [activeDomain, domainDefaultSort, setSortState]);
   const [expandedFailureIds, setExpandedFailureIds] = useState<Set<string>>(new Set());
   const [highlightedLocateId, setHighlightedLocateId] = useState<string | null>(null);
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);
@@ -320,7 +327,7 @@ export function AgentUnifiedResultsDeck({
         hasSizeKey: scenes.length === 0 || hasSize,
         hasMagnitudeKey: hasMagnitude,
       }),
-    [activeFilter, batches.length, hasOpticalCloud, hasSarOrbitOrFrame, hasSize, hasMagnitude, scenes.length]
+    [activeFilter, batches.length, hasOpticalCloud, hasSarOrbitOrFrame, hasSize, hasMagnitude, scenes.length, locale]
   );
   const effectiveSort = useMemo<SortState>(
     () => resolveEffectiveSortState(sortState, availableSortKeys, domainDefaultSort),
@@ -505,8 +512,8 @@ export function AgentUnifiedResultsDeck({
               type="button"
               data-testid="btn-open-in-map-workbench"
               onClick={onOpenInMapWorkbench}
-              title="同步至手动检索台"
-              aria-label="同步至手动检索台"
+              title={t("agent.multiBatch.syncToManualWorkbench")}
+              aria-label={t("agent.multiBatch.syncToManualWorkbench")}
               className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >
               <ExternalLink className={cn("h-3.5 w-3.5 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
@@ -518,8 +525,16 @@ export function AgentUnifiedResultsDeck({
               type="button"
               data-testid="btn-toggle-dock-fullscreen"
               onClick={onToggleFullscreenDock}
-              title={isFullscreenDock ? "还原分屏高度" : "全屏展开数据坞"}
-              aria-label={isFullscreenDock ? "还原分屏高度" : "全屏展开数据坞"}
+              title={
+                isFullscreenDock
+                  ? t("agent.multiBatch.restoreDockSplit")
+                  : t("agent.multiBatch.expandDockFullscreen")
+              }
+              aria-label={
+                isFullscreenDock
+                  ? t("agent.multiBatch.restoreDockSplit")
+                  : t("agent.multiBatch.expandDockFullscreen")
+              }
               className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >
               {isFullscreenDock ? (
@@ -589,15 +604,16 @@ export function AgentUnifiedResultsDeck({
                 </span>
                 <span className="text-sp-text-muted tabular-nums">
                   {tk.status === "completed"
-                    ? "已完成"
+                    ? t("mapWorkbench.row.completed")
                     : tk.status === "paused"
-                      ? "已暂停"
-                      : "下载中"}
+                      ? t("mapWorkbench.row.paused")
+                      : t("agent.multiBatch.taskStatusDownloading")}
                 </span>
                 {onTaskAction && tk.status === "running" && (
                   <button
                     type="button"
-                    title="暂停"
+                    title={t("mapWorkbench.row.pause")}
+                    aria-label={t("mapWorkbench.row.pause")}
                     onClick={() => void onTaskAction(tk.task_id, tk.revision, "pause")}
                     className="text-sp-text-secondary hover:text-sp-text cursor-pointer"
                   >
@@ -607,7 +623,8 @@ export function AgentUnifiedResultsDeck({
                 {onTaskAction && tk.status === "paused" && (
                   <button
                     type="button"
-                    title="继续"
+                    title={t("mapWorkbench.row.resume")}
+                    aria-label={t("mapWorkbench.row.resume")}
                     onClick={() => void onTaskAction(tk.task_id, tk.revision, "resume")}
                     className="text-sp-text-secondary hover:text-sp-text cursor-pointer"
                   >
@@ -617,7 +634,8 @@ export function AgentUnifiedResultsDeck({
                 {onOpenDownloadCenter && (
                   <button
                     type="button"
-                    title="查看任务详情"
+                    title={t("agent.multiBatch.viewTaskDetail")}
+                    aria-label={t("agent.multiBatch.viewTaskDetail")}
                     onClick={() => onOpenDownloadCenter(tk.task_id)}
                     className="text-sp-text-secondary hover:text-sp-text cursor-pointer"
                   >
@@ -642,13 +660,14 @@ export function AgentUnifiedResultsDeck({
           groupingMode={grouping.effectiveGroupingMode}
           collapsedKeys={grouping.collapsedKeys}
           groupMapVisibility={grouping.groupMapVisibility}
+          rowStates={rowStates}
           getGroupCheckState={getGroupCheckState}
           onToggleCollapse={grouping.toggleGroupCollapse}
           onToggleGroupCheck={
             onToggleCheckScene
-              ? (groupIds, checkState) => {
+              ? (selectableGroupIds, checkState) => {
                   const allChecked = checkState === "all";
-                  for (const id of groupIds) {
+                  for (const id of selectableGroupIds) {
                     const checked = checkedSceneIds.has(id);
                     if (allChecked ? checked : !checked) {
                       onToggleCheckScene(id);
