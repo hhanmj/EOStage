@@ -20,10 +20,12 @@ import {
   clearUnpinnedGeeMapLayers,
   formatLocalizedGeeTierLabel,
   getGeeLayerStoreSnapshot,
+  pushGeeArtifactToMap,
   pushGeeMapLayer,
   resetGeeLayerStoreForTest,
   setGeeQueryInvokerForTest,
   setGeeSwipeState,
+  truncateWorkspaceGeeLayersFromSeq,
 } from "../../lib/geeCloudSuiteClient";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeeLayerStackHud } from "./GeeLayerStackAndSwipe";
@@ -95,7 +97,7 @@ test("2. GeeScriptConfirmCard approves custom Python ee script and renders execu
     if (req.dataset === "gee_artifact_get") {
       return {
         artifact_id: "gee-art-script1",
-        title: "GEE 自定义脚本计算结果",
+        title: "GEE 云端分析计算结果",
         dataset_id: "CUSTOM_EE_SCRIPT",
         operation: "script_execute",
         bbox: [117.2, 31.8, 117.3, 31.9],
@@ -1078,9 +1080,13 @@ test("14. [P1-2] GeeScriptConfirmCard hydrates uncorrupted script via gee_script
     />
   );
 
-  // Synchronous frame-0 check (BEFORE passive effects settle): `[local-reference]` is NEVER flashed and button is disabled
-  assert.ok(!view.getByTestId("gee-script-code-preview").textContent?.includes("[local-reference]"));
+  // Provenance drawer starts collapsed by default; expand it to verify no `[local-reference]` flash
+  assert.equal(view.queryByTestId("gee-script-code-preview"), null);
   assert.equal((view.getByTestId("gee-approve-run-script-btn") as HTMLButtonElement).disabled, true);
+  await act(async () => {
+    fireEvent.click(view.getByTestId("cloud-analysis-provenance-toggle"));
+  });
+  assert.ok(!view.getByTestId("gee-script-code-preview").textContent?.includes("[local-reference]"));
 
   await settle(20);
   // While gee_script_preview is still pending, `[local-reference]` remains hidden and button remains disabled
@@ -1120,6 +1126,9 @@ test("14. [P1-2] GeeScriptConfirmCard hydrates uncorrupted script via gee_script
     />
   );
   await settle(40);
+  await act(async () => {
+    fireEvent.click(view.getByTestId("cloud-analysis-provenance-toggle"));
+  });
   assert.ok(view.getByTestId("gee-script-code-preview").textContent?.includes("ndwi = (b3 - b8)/(b3 + b8)"));
 
   const approveBtn = view.getByTestId("gee-approve-run-script-btn");
@@ -1289,7 +1298,7 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
 
   assert.equal(resolveAgentToolDisplayName("gee_cloud_analyze"), "GEE Live Cloud Analysis");
   assert.ok(liveView.getByText("GEE Catalog Search (Official + Community)"));
-  assert.ok(liveView.getByText("Approve & Run Script"));
+  assert.ok(liveView.getByText("Approve & Run Cloud Analysis"));
   assert.ok(liveView.getByText("GEE Cloud Layer Stack (1)"));
   assert.ok(liveView.getByText(/Partner Research \(Partner\) · 150h \/ month/));
   assert.ok(liveView.getByText(/Cardless free research mode active/));
@@ -1318,7 +1327,7 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
   });
   await settle(40);
   const pushedEn = getGeeLayerStoreSnapshot().layers.find((l) => l.id === "art-live-locale");
-  assert.equal(pushedEn?.title, "Harmonized Sentinel-2 Surface Reflectance");
+  assert.equal(pushedEn?.title, "Harmonized Sentinel-2 Surface Reflectance (2025-05~06)");
 
   // Switch live to Japanese (`ja`)
   await act(async () => {
@@ -1328,7 +1337,7 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
 
   assert.equal(resolveAgentToolDisplayName("gee_cloud_analyze"), "GEE クラウドリアルタイム解析");
   assert.ok(liveView.getByText("GEE 全カタログ検索（公式＋コミュニティ）"));
-  assert.ok(liveView.getByText("承認してスクリプトを実行"));
+  assert.ok(liveView.getByText("承認してクラウド解析を実行"));
   assert.ok(liveView.getByText("GEE クラウド解析レイヤースタック (2)"));
   assert.ok(liveView.getByText(/パートナー研究枠 \(Partner\) · 月間 150 時間/));
   assert.ok(liveView.getByText(/現在はカード登録不要の無料研究モード/));
@@ -1409,12 +1418,15 @@ test("16. [P2-NEW-1] GeeScriptConfirmCard resets post-execution scriptDoneResult
       scriptPreview="# [local-reference]"
     />
   );
-  // Synchronously resets `scriptDoneResult` -> renders confirmation card (NOT Session A's artifact card) without flashing `[local-reference]`
+  // Synchronously resets `scriptDoneResult` -> renders confirmation card (NOT Session A's artifact card) with provenance drawer collapsed
   assert.ok(view.getByTestId("gee-script-confirm-card"));
   assert.equal(view.queryByTestId("gee-artifact-card"), null);
-  assert.ok(!view.getByTestId("gee-script-code-preview").textContent?.includes("[local-reference]"));
+  assert.equal(view.queryByTestId("gee-script-code-preview"), null);
   assert.equal((view.getByTestId("gee-approve-run-script-btn") as HTMLButtonElement).disabled, true);
   await settle(30);
+  await act(async () => {
+    fireEvent.click(view.getByTestId("cloud-analysis-provenance-toggle"));
+  });
   assert.ok(view.getByTestId("gee-script-code-preview").textContent?.includes("img_b = ee.Image(2)"));
 
   // Part B: Cross-session `gee_cloud_analyze` artifact_id switch (`art-hefei` -> `art-xinjiang`) never leaks Hefei data or map layer
@@ -2310,4 +2322,243 @@ test("25. GeeScriptConfirmCard updates provenance strip from resolved download a
   assert.ok(within(strip).getByText(/preview_resolved/));
   assert.equal(within(strip).queryByText("10m"), null);
   assert.equal(within(strip).queryByText(/confirm_pending/), null);
+});
+
+test("De-editorized Cloud Analysis Plan card & non-manual Agent workspace swipe enablement", async () => {
+  resetGeeLayerStoreForTest();
+  const cardView = render(
+    <GeeScriptConfirmCard
+      toolId="gee_script_inspect"
+      mapWorkspaceId="agent:sess-plan-1"
+      toolArgs={{
+        asset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        scale_m: 10,
+        crs: "EPSG:32650",
+        summary: "Compute pre/post flood NDWI difference over Poyang Lake",
+      }}
+      summary={{
+        ok: true,
+        approval_id: "gee-appr-plan-deeditor",
+        estimated_eecu_seconds: 12.4,
+        env_ready: true,
+        blocked_reasons: [],
+        scientific_warnings: [],
+      }}
+      scriptPreview={"img = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').median()"}
+    />
+  );
+
+  const planSummary = cardView.getByTestId("cloud-analysis-plan-summary");
+  assert.ok(planSummary.textContent?.includes("COPERNICUS/S2_SR_HARMONIZED"));
+  assert.ok(planSummary.textContent?.includes("10 m"));
+  assert.ok(planSummary.textContent?.includes("EPSG:32650"));
+  assert.ok(planSummary.textContent?.includes("12.4 EECU-s"));
+  assert.ok(planSummary.textContent?.includes("Compute pre/post flood NDWI difference"));
+
+  // Read-only provenance drawer is collapsed by default and contains ZERO editable code editors
+  assert.equal(cardView.queryByTestId("gee-script-code-preview"), null);
+  assert.equal(cardView.container.querySelector("textarea"), null);
+  assert.ok(cardView.getByText("批准并执行云端分析"));
+  let scrollIntoViewCalled = 0;
+  const origScrollIntoView = window.HTMLElement.prototype.scrollIntoView;
+  window.HTMLElement.prototype.scrollIntoView = () => {
+    scrollIntoViewCalled += 1;
+  };
+  try {
+    await act(async () => {
+      fireEvent.click(cardView.getByTestId("cloud-analysis-provenance-toggle"));
+    });
+    assert.ok(cardView.getByTestId("gee-script-code-preview").textContent?.includes("COPERNICUS/S2_SR_HARMONIZED"));
+    assert.equal(cardView.container.querySelector("textarea"), null);
+    assert.ok(scrollIntoViewCalled >= 1, "expanding provenance drawer should smoothly scroll into view");
+  } finally {
+    window.HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+  }
+  cardView.unmount();
+
+  // Non-manual Agent workspace enables cloud layers & swipe controls without leaking to manual
+  pushGeeArtifactToMap(
+    {
+      artifact_id: "gee-art-agent-swipe",
+      title: "Flood Change NDWI",
+      dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "change_detect",
+      bbox: [115.8, 28.8, 116.4, 29.4],
+      before_tile_url_template: "/tiles/before/{z}/{x}/{y}.png",
+      after_tile_url_template: "/tiles/after/{z}/{x}/{y}.png",
+      vis_min: -1,
+      vis_max: 1,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDWI",
+      created_at: Date.now(),
+    },
+    "swipe",
+    "agent:sess-swipe",
+    { createdAtEventSeq: 9 }
+  );
+
+  const hudView = render(<GeeLayerStackHud workspaceId="agent:sess-swipe" />);
+  assert.ok(hudView.getByTestId("gee-swipe-divider"));
+  assert.equal(getGeeLayerStoreSnapshot("agent:sess-swipe").swipe.enabled, true);
+  assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 0);
+  assert.equal(getGeeLayerStoreSnapshot("manual").swipe.enabled, false);
+  hudView.unmount();
+});
+
+
+test("P1-1: GeeScriptConfirmCard binds approval + dual-swipe push to originating seq/session and rolls back on truncate", async () => {
+  resetGeeLayerStoreForTest();
+  const calls: Array<Record<string, any>> = [];
+  setGeeQueryInvokerForTest(async (req) => {
+    calls.push(req);
+    if (req.dataset === "gee_script_preview") {
+      return {
+        ok: true,
+        approval_id: "gee-appr-rollback",
+        script: "img = ee.Image('COPERNICUS/S2_SR_HARMONIZED')",
+        script_sha256: "mock-sha",
+      };
+    }
+    if (req.dataset === "gee_script_execute") {
+      return { ok: true, artifact_id: "gee-art-rollback", result: { mean: 0.33 } };
+    }
+    if (req.dataset === "gee_artifact_get") {
+      return {
+        artifact_id: "gee-art-rollback",
+        title: "Flood NDWI Change",
+        dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "change_detect",
+        bbox: [117.2, 31.8, 117.3, 31.9],
+        before_tile_url_template: "/tiles/before/{z}/{x}/{y}.png",
+        after_tile_url_template: "/tiles/after/{z}/{x}/{y}.png",
+        tile_url_template: "/tiles/diff/{z}/{x}/{y}.png",
+        before_preview_data_url: null,
+        after_preview_data_url: null,
+        preview_data_url: null,
+        vis_min: -1,
+        vis_max: 1,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDWI",
+        stats: { mean: 0.33 },
+        created_at: 1700000000,
+      };
+    }
+    return { ok: true };
+  });
+
+  const view = render(
+    <GeeScriptConfirmCard
+      toolId="gee_script_inspect"
+      sessionId="sess-rollback"
+      eventSeq={12}
+      runId="run-rollback"
+      mapWorkspaceId="agent:sess-rollback"
+      toolArgs={{ bbox: [117.2, 31.8, 117.3, 31.9] }}
+      summary={{
+        ok: true,
+        approval_id: "gee-appr-rollback",
+        blocked_reasons: [],
+        scientific_warnings: [],
+        env_ready: true,
+      }}
+      scriptPreview={"img = ee.Image('COPERNICUS/S2_SR_HARMONIZED')"}
+    />
+  );
+  await settle(20);
+
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-approve-run-script-btn"));
+  });
+  await settle(70);
+
+  const execCall = calls.find((call) => call.dataset === "gee_script_execute");
+  assert.ok(execCall, "gee_script_execute must be called");
+  assert.equal(execCall.session_id, "sess-rollback");
+  assert.equal(execCall.origin_event_seq, 12);
+  assert.equal(execCall.origin_run_id, "run-rollback");
+
+  assert.ok(view.getByTestId("gee-artifact-card"));
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-push-swipe-btn"));
+  });
+  const snapshot = getGeeLayerStoreSnapshot("agent:sess-rollback");
+  assert.equal(snapshot.layers.length, 2);
+  assert.ok(snapshot.layers.every((layer) => layer.createdAtEventSeq === 12));
+  assert.equal(snapshot.swipe.enabled, true);
+
+  const removed = truncateWorkspaceGeeLayersFromSeq("agent:sess-rollback", 12);
+  assert.equal(removed.length, 2);
+  const after = getGeeLayerStoreSnapshot("agent:sess-rollback");
+  assert.equal(after.layers.length, 0);
+  assert.equal(after.swipe.enabled, false);
+});
+
+test("P1-1: quota confirmation download posts session id and originating event seq", async () => {
+  resetGeeLayerStoreForTest();
+  const calls: Array<Record<string, any>> = [];
+  setGeeQueryInvokerForTest(async (req) => {
+    calls.push(req);
+    if (req.dataset === "gee_chunked_download") {
+      return {
+        ok: true,
+        artifact_id: "gee-art-quota-dl",
+        file_name: "ndvi_preview.tif",
+        stats: { mean: 0.41 },
+      };
+    }
+    if (req.dataset === "gee_artifact_get") {
+      return {
+        artifact_id: "gee-art-quota-dl",
+        title: "Preview Resolution Export",
+        dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "chunked_download",
+        bbox: [117.2, 31.8, 117.3, 31.9],
+        tile_url_template: null,
+        preview_data_url: null,
+        vis_min: -1,
+        vis_max: 1,
+        palette: [],
+        unit: "",
+        stats: { mean: 0.41 },
+        created_at: 1700000000,
+      };
+    }
+    return { ok: true };
+  });
+
+  const view = render(
+    <GeeScriptConfirmCard
+      toolId="gee_chunked_download"
+      sessionId="sess-quota"
+      eventSeq={15}
+      runId="run-quota"
+      mapWorkspaceId="agent:sess-quota"
+      toolArgs={{
+        asset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        bbox: [117.2, 31.8, 117.3, 31.9],
+      }}
+      summary={{
+        ok: true,
+        quota_confirm_required: true,
+        asset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        grid_plan: {
+          requested_scale_m: 10,
+          suggested_preview_scale_m: 30,
+          total_chunks: 16,
+          full_width: 2048,
+          full_height: 2048,
+          estimated_mb: 32.0,
+        },
+      }}
+    />
+  );
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-confirm-preview-res-btn"));
+  });
+  await settle(70);
+  const dlCall = calls.find((call) => call.dataset === "gee_chunked_download");
+  assert.ok(dlCall, "gee_chunked_download must be called");
+  assert.equal(dlCall.session_id, "sess-quota");
+  assert.equal(dlCall.origin_event_seq, 15);
+  assert.equal(dlCall.origin_run_id, "run-quota");
 });

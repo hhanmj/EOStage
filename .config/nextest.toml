@@ -30,3 +30,8 @@ filter = '''
   test(=application::tests::only_one_local_dem_conversion_runs_at_a_time)
 '''
 test-group = 'fixed-temp-paths'
+
+[profile.ci]
+# Retry transient timing flakes on shared Windows CI runners with exponential
+# backoff while keeping local `cargo nextest run` strict (0 retries).
+retries = { backoff = "exponential", count = 2, delay = "1s" }

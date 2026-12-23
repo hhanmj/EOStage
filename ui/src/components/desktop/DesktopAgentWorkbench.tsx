@@ -112,11 +112,19 @@ import {
   type WorkbenchHandoffSnapshot,
 } from "@/shell/api/workbenchAgentHandoff";
 import {
+  geeArtifactGet,
   getGeeLayerStoreSnapshot,
+  pushGeeArtifactToMap,
   subscribeGeeLayerStore,
+  truncateWorkspaceGeeLayersFromSeq,
+  type GeeArtifactRecord,
   type GeeLayerStoreSnapshot,
 } from "@/lib/geeCloudSuiteClient";
 import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+import {
+  hasHydratedSessionArtifact,
+  hydrateSessionArtifactsOnLoad,
+} from "@/lib/sessionArtifactHydration";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
@@ -203,6 +211,12 @@ import {
   AgentQuestionCard,
   isPassiveDismissQuestionOption,
 } from "./agent/AgentQuestionCard";
+import {
+  bboxesMatchClosely,
+  buildBboxPolygonGeometry,
+  isRealNonRectangularPolygon,
+  isValidFiniteBbox,
+} from "./agent/boundaryLocate";
 import { notifyEOStageAccountChanged } from "@/shell/api/eostageAccount";
 import { invalidateSubscriptionQuotaCache } from "@/shell/components/settings/ModelChannelsSettingsTab";
 import {
@@ -387,6 +401,7 @@ export interface DesktopAgentWorkbenchProps {
   onSessionCreatedSnapshot?: (sessionId: string) => void | Promise<void>;
   onAgentSessionTruncated?: (info: {
     sessionId: string;
+    beforeSeq?: number;
     keptBatchIds: string[];
     restoreWorkspace: boolean;
     aoiRestored: boolean;
@@ -663,6 +678,7 @@ interface TurnWorkProcessTreeProps {
   runningToolHint: string | null;
   liveSummaryPreview?: string | null;
   liveDeltaStore?: LiveDeltaStore;
+  isContinuation?: boolean;
   children: React.ReactNode;
 }
 
@@ -683,6 +699,7 @@ interface ActiveTurnLiveHeaderProps {
   toolStepCount: number;
   runningToolHint: string | null;
   liveDeltaStore: LiveDeltaStore;
+  isContinuation?: boolean;
 }
 
 const NOOP_LIVE_DELTA_SUBSCRIBE = () => () => {};
@@ -742,6 +759,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
   runningToolHint,
   liveSummaryPreview = null,
   liveDeltaStore,
+  isContinuation = false,
   children,
 }: TurnWorkProcessTreeProps) {
   const handleToggle = useCallback(() => {
@@ -755,6 +773,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
   return (
     <div
       data-testid="agent-turn-process-block"
+      data-turn-continuation={isContinuation ? "true" : "false"}
       className="flex flex-col gap-1 w-full"
     >
       {/* liveDeltaStore 存在时统一使用 ActiveTurnLiveHeader（叶子订阅 liveDeltaStore）；
@@ -778,6 +797,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
           toolStepCount={toolStepCount}
           runningToolHint={runningToolHint}
           liveDeltaStore={liveDeltaStore}
+          isContinuation={isContinuation}
         />
       ) : (
         <UnifiedTurnProcessHeader
@@ -796,6 +816,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
           toolStepCount={toolStepCount}
           runningToolHint={runningToolHint}
           liveSummaryPreview={liveSummaryPreview}
+          isContinuation={isContinuation}
         />
       )}
       {isExpanded && (
@@ -925,6 +946,7 @@ interface ActiveStandaloneLiveDeltaLeafProps {
   activeSessionId: string | null;
   activeRunStartedAtMs: number | null;
   activeRunParked: boolean;
+  activeRunParkedForQuestion?: boolean;
   activeRunCancelling: boolean;
   classifiedItems: StreamItem[];
   byRunId: ReadonlyMap<
@@ -951,6 +973,7 @@ const ActiveStandaloneLiveDeltaLeaf = React.memo(function ActiveStandaloneLiveDe
   activeSessionId,
   activeRunStartedAtMs,
   activeRunParked,
+  activeRunParkedForQuestion = false,
   activeRunCancelling,
   classifiedItems,
   byRunId,
@@ -990,7 +1013,7 @@ const ActiveStandaloneLiveDeltaLeaf = React.memo(function ActiveStandaloneLiveDe
     return () => ro.disconnect();
   }, [liveThinkingExpanded, showContent]);
 
-  if (showContent && liveDelta) {
+  if (!activeRunParkedForQuestion && showContent && liveDelta) {
     const liveRunMeta = byRunId.get(liveDelta.runId);
     const liveOuterActive = liveRunMeta
       ? liveRunMeta.isActive
@@ -1805,12 +1828,7 @@ export function DesktopAgentWorkbench({
   const [localFocusBoundsRequest, setLocalFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const focusNonceRef = useRef(0);
   const triggerFocusBounds = useCallback((bbox: Bbox | null | undefined) => {
-    if (
-      !bbox ||
-      ![bbox.west, bbox.south, bbox.east, bbox.north].every(Number.isFinite) ||
-      bbox.west >= bbox.east ||
-      bbox.south >= bbox.north
-    ) {
+    if (!isValidFiniteBbox(bbox)) {
       return;
     }
     focusNonceRef.current += 1;
@@ -1909,6 +1927,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const lastProcessedWorkspaceSeqRef = useRef<number>(0);
   const liveDeltaStore = useMemo(() => createLiveDeltaStore(), []);
   useEffect(() => () => liveDeltaStore.dispose(), [liveDeltaStore]);
+  // Active session whose history has finished loading; while it does not match
+  // `activeSessionId`, events from a previous session must not replay as live.
+  const loadedHistorySessionRef = useRef<string>("");
   const sessionDraftsRef = useRef<Record<string, string>>({});
   const [inputText, setInputTextState] = useState<string>(() =>
     loadStoredSessionDraft(openSessionId || "__new__")
@@ -1925,11 +1946,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
     onOpenSession: () => {
       setPendingSessionMode(null);
       liveDeltaStore.setImmediate(null);
+      // A different session has its own seq space: reset both cursors and drop
+      // the previous session's events before loadSessionHistory loads the new
+      // history, so switching from a high-seq session never drops a low-seq
+      // session's artifacts/live events, stale events from the previous session
+      // never replay under the new activeSessionId, and switching into a
+      // running multi-turn session never replays old turns as live events.
+      cursorRef.current = 0;
+      lastProcessedWorkspaceSeqRef.current = 0;
+      loadedHistorySessionRef.current = "";
+      setEvents([]);
+      setRuns([]);
+      setActiveRunId(null);
     },
     onNewChat: () => {
       createdSessionPendingSendRef.current = null;
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
+      loadedHistorySessionRef.current = "";
       sessionDraftsRef.current["__new__"] = "";
       saveStoredSessionDraft("__new__", "");
       setInputTextState("");
@@ -2013,6 +2047,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   useEffect(() => {
     if (events.length === 0) return;
+    if (activeSessionId && loadedHistorySessionRef.current !== activeSessionId) return;
     let maxSeq = lastProcessedWorkspaceSeqRef.current;
     for (const ev of events) {
       if (typeof ev.seq !== "number" || ev.seq <= lastProcessedWorkspaceSeqRef.current) {
@@ -2140,6 +2175,60 @@ function saveStoredSessionDraft(key: string, value: string): void {
               onMapLayerChange?.(validKey);
             }
           }
+        } else if (action === "artifact_registered") {
+          const artId =
+            typeof payload.artifact_id === "string" ? payload.artifact_id.trim() : "";
+          const targetSid =
+            (typeof payload.session_id === "string" && payload.session_id.trim()) ||
+            activeSessionId ||
+            "";
+          const autoFocus = payload.auto_focus !== false;
+          const rawTab = String(payload.default_panel_tab || "map");
+          const nextTab: PanelTab =
+            rawTab === "results" ? "results" : rawTab === "task" || rawTab === "tasks" ? "task" : "map";
+          if (autoFocus) {
+            openSplitPanel(nextTab);
+          }
+          if (artId) {
+            const targetWsId: MapWorkspaceId = targetSid ? `agent:${targetSid}` : "agent:draft";
+            const payloadEventSeq =
+              typeof payload.created_at_event_seq === "number" &&
+              Number.isFinite(payload.created_at_event_seq) &&
+              payload.created_at_event_seq > 0
+                ? payload.created_at_event_seq
+                : null;
+            const eventSeq = payloadEventSeq ?? ev.seq;
+            if (hasHydratedSessionArtifact(targetWsId, artId, eventSeq)) {
+              continue;
+            }
+            const hydrateToken = sessionGuard.capture();
+            const hydrateStreamEpoch = streamEpochRef.current;
+            const reader = bridge?.agent?.readSessionArtifact;
+            const fetchPromise: Promise<GeeArtifactRecord | null> =
+              typeof reader === "function" && targetSid
+                ? reader(targetSid, artId).then((res) => (res as unknown as GeeArtifactRecord) ?? null)
+                : geeArtifactGet(artId).catch(() => null);
+            void fetchPromise
+              .then((artifact) => {
+                if (!artifact || !artifact.artifact_id) return;
+                if (streamEpochRef.current !== hydrateStreamEpoch) return;
+                if (!sessionGuard.stillCurrent(hydrateToken)) return;
+                if (hasHydratedSessionArtifact(targetWsId, artId, eventSeq)) return;
+                const hasSwipePair = Boolean(
+                  (artifact.before_tile_url_template || artifact.before_preview_data_url) &&
+                    (artifact.after_tile_url_template || artifact.after_preview_data_url)
+                );
+                pushGeeArtifactToMap(
+                  artifact,
+                  hasSwipePair ? "swipe" : "single",
+                  targetWsId,
+                  { createdAtEventSeq: eventSeq, autoZoom: autoFocus }
+                );
+              })
+              .catch(() => {
+                // Non-fatal in fixture/offline replay without stored artifact JSON
+              });
+          }
         }
       }
     }
@@ -2181,6 +2270,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   useEffect(() => {
     if (!layersClearNonce) return;
+    boundaryPreviewSeqRef.current += 1;
+    setAdminBoundaryPreview(null);
     setHydratedBatchScenes([]);
     setHydratedBatchTotalCount(null);
     setLocalHydratedBatches([]);
@@ -2337,6 +2428,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
     key: string;
   } | null>(null);
   const boundaryPreviewSeqRef = useRef(0);
+  const workingGeometryRef = useRef(workingGeometry);
+  workingGeometryRef.current = workingGeometry;
+  const workbenchAoiRef = useRef(workbenchAoi);
+  workbenchAoiRef.current = workbenchAoi;
 
   useEffect(() => {
     boundaryPreviewSeqRef.current += 1;
@@ -2523,28 +2618,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
         round.preview_bbox.length === 4
       ) {
         const [west, south, east, north] = round.preview_bbox.map(Number);
-        if ([west, south, east, north].every(Number.isFinite) && west < east && south < north) {
+        const previewBbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
+        if (isValidFiniteBbox(previewBbox)) {
           openSplitPanel("map");
-          const previewBbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
+          // 若当前工作区已绑定同区域的真实多边形 AOI，直接聚焦真实黄色 AOI 并清除任何过期预览，
+          // 绝不叠加粗糙矩形框或重复边界图层。
+          if (
+            isRealNonRectangularPolygon(workingGeometryRef.current) &&
+            bboxesMatchClosely(previewBbox, workbenchAoiRef.current)
+          ) {
+            boundaryPreviewSeqRef.current += 1;
+            setAdminBoundaryPreview(null);
+            triggerFocusBounds(workbenchAoiRef.current);
+            return;
+          }
           triggerFocusBounds(previewBbox);
-          const fallbackPoly: Record<string, unknown> = {
-            type: "Polygon",
-            coordinates: [
-              [
-                [west, south],
-                [east, south],
-                [east, north],
-                [west, north],
-                [west, south],
-              ],
-            ],
-          };
           const previewKey = `${round.call_id}:${round.preview_admin_code ?? ""}`;
-          setAdminBoundaryPreview({
-            geometry: fallbackPoly,
-            bbox: previewBbox,
-            key: previewKey,
-          });
           const reqSeq = ++boundaryPreviewSeqRef.current;
           const rawCode = round.preview_admin_code?.trim();
           if (rawCode && !isFixtureMode) {
@@ -2562,19 +2651,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 display_name: round.preview_display_name ?? undefined,
                 bbox: previewBbox,
               });
+              if (reqSeq !== boundaryPreviewSeqRef.current) return;
               const resolvedGeom =
                 resolved && !("code" in resolved)
                   ? (resolved.geometry ?? resolved.geojson)
                   : null;
               if (
-                reqSeq === boundaryPreviewSeqRef.current &&
                 resolved &&
                 !("code" in resolved) &&
                 resolvedGeom &&
                 typeof resolvedGeom === "object"
               ) {
                 const rb = resolved.bbox;
-                const resolvedBbox: Bbox =
+                const candidateResolvedBbox: Bbox | null =
                   rb && [rb.west, rb.south, rb.east, rb.north].every(Number.isFinite)
                     ? {
                         west: rb.west,
@@ -2583,24 +2672,65 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         north: rb.north,
                         crs: rb.crs ?? "EPSG:4326",
                       }
-                    : previewBbox;
+                    : null;
+                const resolvedBbox: Bbox = isValidFiniteBbox(candidateResolvedBbox)
+                  ? candidateResolvedBbox
+                  : previewBbox;
+                // 异步返回后再次核对最新真实 AOI，防止粗检索框与精确包络容差未命中入口短路时叠加重复边界层
+                if (
+                  isRealNonRectangularPolygon(workingGeometryRef.current) &&
+                  bboxesMatchClosely(resolvedBbox, workbenchAoiRef.current)
+                ) {
+                  setAdminBoundaryPreview(null);
+                  triggerFocusBounds(workbenchAoiRef.current);
+                  return;
+                }
                 setAdminBoundaryPreview({
                   geometry: resolvedGeom as Record<string, unknown>,
                   bbox: resolvedBbox,
                   key: previewKey,
                 });
                 triggerFocusBounds(resolvedBbox);
+                return;
               }
             } catch {
-              // Keep the immediate bbox polygon preview on lookup failure
+              // Fall through to subtle dashed bbox preview below when lookup fails
+            }
+          }
+          if (reqSeq === boundaryPreviewSeqRef.current) {
+            if (
+              !(
+                isRealNonRectangularPolygon(workingGeometryRef.current) &&
+                bboxesMatchClosely(previewBbox, workbenchAoiRef.current)
+              ) &&
+              !bboxesMatchClosely(previewBbox, workbenchAoiRef.current)
+            ) {
+              setAdminBoundaryPreview({
+                geometry: buildBboxPolygonGeometry(previewBbox),
+                bbox: previewBbox,
+                key: previewKey,
+              });
+            } else {
+              setAdminBoundaryPreview(null);
             }
           }
           return;
         }
       }
+      if (round.tool_id === "working_aoi_set") {
+        boundaryPreviewSeqRef.current += 1;
+        setAdminBoundaryPreview(null);
+      }
       await handleFocusScenesOnMap(fallbackFocus);
     },
-    [handleFocusScenesOnMap, isFixtureMode, openSplitPanel, triggerFocusBounds]
+    [
+      handleFocusScenesOnMap,
+      isFixtureMode,
+      openSplitPanel,
+      triggerFocusBounds,
+      workbenchAoi,
+      workingGeometry,
+    ]
   );
 
   // 5. 运行记录列表（Runs）与活动 Run
@@ -3717,6 +3847,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
         0
       );
+      loadedHistorySessionRef.current = sessionId;
       setEvents(fixtureEvents);
       cursorRef.current = fixtureEvents.length;
       setRuns(fixtureRunsFactory(sessionId));
@@ -3729,6 +3860,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setRuns([]);
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
+      loadedHistorySessionRef.current = "";
       return;
     }
 
@@ -3747,15 +3879,58 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const runList = await bridge.agent.runsList(sessionId);
       if (!sessionGuard.stillCurrent(token)) return;
       const runningRun = runList.find((r) => r.status === "running");
-      if (!runningRun) {
-        lastProcessedWorkspaceSeqRef.current = page.events.reduce(
-          (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
-          0
-        );
+      const runningRunId =
+        typeof runningRun?.run_id === "string" ? runningRun.run_id.trim() : "";
+      const maxLoadedSeq = page.events.reduce(
+        (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
+        0
+      );
+      const eventRunId = (event: AgentStreamEvent): string => {
+        const payload = (event.payload || {}) as Record<string, unknown>;
+        return typeof payload.run_id === "string" ? payload.run_id.trim() : "";
+      };
+      // Switching into a running multi-turn session must still treat prior
+      // completed turns as history, while events already emitted by the active
+      // running run keep their previous live behaviour (plan_card /
+      // progress_card(working_aoi_set) / workspace_sync(aoi_changed) auto-expand
+      // the split map and sync AOI). Align the stream cursor to the loaded
+      // history tail so only newer streaming events arrive from streamPoll.
+      let firstRunningRunSeq: number | null = null;
+      if (runningRunId) {
+        for (const event of page.events) {
+          if (typeof event.seq !== "number" || eventRunId(event) !== runningRunId) continue;
+          firstRunningRunSeq =
+            firstRunningRunSeq === null ? event.seq : Math.min(firstRunningRunSeq, event.seq);
+        }
       }
+      lastProcessedWorkspaceSeqRef.current =
+        firstRunningRunSeq !== null ? Math.max(0, firstRunningRunSeq - 1) : maxLoadedSeq;
+      cursorRef.current = maxLoadedSeq;
+      loadedHistorySessionRef.current = sessionId;
       setEvents(page.events);
-      cursorRef.current = page.cursor;
       setRuns(runList);
+
+      // Replay persisted artifacts from prior turns silently into `agent:<sid>`
+      // (idempotent, autoZoom off, no forced panel open / chat re-emission).
+      // The active running run's events are excluded here and processed live so
+      // their existing auto-focus behaviour stays intact without duplicating them.
+      const historyEvents = runningRunId
+        ? page.events.filter((event) => eventRunId(event) !== runningRunId)
+        : page.events;
+      const readSessionArtifact = bridge?.agent?.readSessionArtifact;
+      const historyStreamEpoch = streamEpochRef.current;
+      if (typeof readSessionArtifact === "function") {
+        void hydrateSessionArtifactsOnLoad({
+          sessionId,
+          events: historyEvents,
+          readArtifact: (sid, artifactId) => readSessionArtifact(sid, artifactId),
+          autoZoom: false,
+          isStillCurrent: () =>
+            streamEpochRef.current === historyStreamEpoch &&
+            token.sessionId === sessionId &&
+            sessionGuard.stillCurrent(token),
+        });
+      }
 
       if (runningRun) {
         const parsed = runningRun.started_at ? Date.parse(runningRun.started_at) : NaN;
@@ -4413,6 +4588,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         trailingInlineThinking: { text: string; durationMs: number | null } | null;
         ownsActiveLiveDelta: boolean;
         activeTurnRunId: string | null;
+        isContinuation: boolean;
       }
     >();
     const nonFirstCollapsibleSet = new Set<number>();
@@ -4431,6 +4607,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     >();
     const suppressedConclusionIndices = new Set<number>();
+    const keepInlineThinkingIndices = new Set<number>();
     const suppressedDuplicateTerminalIndices = new Set<number>();
     const finalReplyIdxByItemIdx = new Map<number, number>();
     const renderItemIndices: number[] = [];
@@ -4444,6 +4621,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         turnHasProcessBlockByItemIdx,
         byRunId,
         suppressedConclusionIndices,
+        keepInlineThinkingIndices,
         suppressedDuplicateTerminalIndices,
         finalReplyIdxByItemIdx,
         renderItemIndices: classifiedItems.map((_, idx) => idx),
@@ -4482,8 +4660,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
             (r.status === "failed" || r.status === "cancelled")
         );
 
+      const questionIndices: number[] = [];
+      for (let i = range.start; i <= range.end; i++) {
+        if (classifiedItems[i].kind === "question_card") {
+          questionIndices.push(i);
+        }
+      }
+      const hasQuestionInTurn = questionIndices.length > 0;
+      const lastQuestionIdx = hasQuestionInTurn ? questionIndices[questionIndices.length - 1] : -1;
+
       // 完成态按事件顺序选择最后一条终态：混合 message/conclusion 终态可能分别到达。
       // 同文终态保留结论表示以保留 claims 与引用核验元数据；运行中只把已到达的 conclusion 视作终态。
+      // 若本轮存在 question_card，任何 idx <= lastQuestionIdx 的提问前口播/结论均不得被选为整轮 finalReplyIdx。
       const terminalReplyIndices: number[] = [];
       let activeConclusionIdx = -1;
       for (let i = range.start; i <= range.end; i++) {
@@ -4496,14 +4684,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
           if (it.kind === "conclusion") activeConclusionIdx = i;
         }
       }
+      const postQuestionTerminalIndices =
+        lastQuestionIdx >= 0
+          ? terminalReplyIndices.filter((i) => i > lastQuestionIdx)
+          : terminalReplyIndices;
+      const activePostQuestionConclusionIdx =
+        lastQuestionIdx >= 0
+          ? activeConclusionIdx > lastQuestionIdx
+            ? activeConclusionIdx
+            : -1
+          : activeConclusionIdx;
       let finalReplyIdx = isTurnActive
-        ? activeConclusionIdx
-        : (terminalReplyIndices.at(-1) ?? -1);
+        ? activePostQuestionConclusionIdx
+        : (postQuestionTerminalIndices.at(-1) ?? -1);
       if (!isTurnActive && finalReplyIdx >= 0) {
         const selectedFinalText = terminalReplyText(classifiedItems[finalReplyIdx]);
         if (selectedFinalText !== null) {
-          for (let i = terminalReplyIndices.length - 1; i >= 0; i--) {
-            const candidateIdx = terminalReplyIndices[i];
+          for (let i = postQuestionTerminalIndices.length - 1; i >= 0; i--) {
+            const candidateIdx = postQuestionTerminalIndices[i];
             const candidate = classifiedItems[candidateIdx];
             if (
               candidate.kind === "conclusion" &&
@@ -4516,7 +4714,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         }
       }
-      // 异常/取消回合保护：若候选终稿是在工具调用或后续思考之前发出的中间口播 message，
+      // 异常/取消回合保护：若候选终稿是在工具调用、后续思考或提问卡之前发出的中间口播 message，
       // 严禁将其误判为最终回答脱离工作过程树，必须一并收纳进 <TurnWorkProcessTree>。
       if (
         !isTurnActive &&
@@ -4530,7 +4728,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
           if (
             afterIt.kind === "thinking" ||
             afterIt.kind === "tool_group" ||
-            afterIt.kind === "plan_card"
+            afterIt.kind === "plan_card" ||
+            afterIt.kind === "question_card"
           ) {
             hasSubsequentProcessAfterCandidate = true;
             break;
@@ -4803,24 +5002,66 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
 
+      const hasSubsequentUserInput = range.end < classifiedItems.length - 1;
+
+      // 按 question_card 边界切分工作过程时间线，保证用户回答后的所有思考、工具步骤与回复
+      // 严格按时间顺序渲染在已回答提问卡的下方，绝不折叠回提问卡上方。
+      const segments: number[][] = [];
+      if (!hasQuestionInTurn) {
+        segments.push([...collapsibleIndices]);
+      } else {
+        let curSeg: number[] = [];
+        let qCursor = 0;
+        for (const cIdx of collapsibleIndices) {
+          while (qCursor < questionIndices.length && questionIndices[qCursor] < cIdx) {
+            if (curSeg.length > 0) {
+              segments.push(curSeg);
+              curSeg = [];
+            }
+            qCursor += 1;
+          }
+          curSeg.push(cIdx);
+        }
+        if (curSeg.length > 0) {
+          segments.push(curSeg);
+        }
+      }
+
+      const lastSeg = segments[segments.length - 1] ?? [];
+      const lastSegAfterAllQuestions = !hasQuestionInTurn || (lastSeg.length > 0 && lastSeg[0] > lastQuestionIdx);
+
       let leadingInlineThinking: { text: string; durationMs: number | null } | null = null;
       let trailingInlineThinking: { text: string; durationMs: number | null } | null = null;
+      let finalReplyKeepsOwnThinking = false;
       if (finalReplyIdx >= 0) {
         const finalIt = classifiedItems[finalReplyIdx];
-        if (finalIt.kind === "conclusion") {
-          suppressedConclusionIndices.add(finalReplyIdx);
-        }
-        if (finalIt.kind === "conclusion" || finalIt.kind === "message") {
-          const rawFinalThinking =
-            typeof finalIt.thinking_text === "string" ? finalIt.thinking_text.trim() : "";
-          const isDuplicateStandalone =
+        const rawFinalThinking =
+          (finalIt.kind === "conclusion" || finalIt.kind === "message") &&
+          typeof finalIt.thinking_text === "string"
+            ? finalIt.thinking_text.trim()
+            : "";
+        const isDuplicateStandalone =
+          (finalIt.kind === "conclusion" || finalIt.kind === "message") &&
+          rawFinalThinking.length > 0 &&
+          Boolean(
+            standaloneThinkingTextsByRunId
+              .get(finalIt.run_id)
+              ?.has(normalizeInlineReasoning(rawFinalThinking))
+          );
+        if (!lastSegAfterAllQuestions && rawFinalThinking.length > 0 && !isDuplicateStandalone) {
+          // 提问卡下方没有新的 TurnWorkProcessTree 分段承载该终稿内联思考时，
+          // 保留终稿自身的 <AgentThinkingCard>（不压制、不塞回提问卡上方）。
+          finalReplyKeepsOwnThinking = true;
+          keepInlineThinkingIndices.add(finalReplyIdx);
+        } else {
+          if (finalIt.kind === "conclusion") {
+            suppressedConclusionIndices.add(finalReplyIdx);
+          }
+          if (
+            (finalIt.kind === "conclusion" || finalIt.kind === "message") &&
             rawFinalThinking.length > 0 &&
-            Boolean(
-              standaloneThinkingTextsByRunId
-                .get(finalIt.run_id)
-                ?.has(normalizeInlineReasoning(rawFinalThinking))
-            );
-          if (rawFinalThinking.length > 0 && !isDuplicateStandalone) {
+            !isDuplicateStandalone
+          ) {
             const node = {
               text: finalIt.thinking_text as string,
               durationMs: typeof finalIt.thinking_ms === "number" ? finalIt.thinking_ms : null,
@@ -4835,54 +5076,167 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
 
       for (let i = range.start; i <= range.end; i++) {
+        if (i === finalReplyIdx && finalReplyKeepsOwnThinking) continue;
         turnHasProcessBlockByItemIdx.add(i);
       }
 
-      const hasSubsequentUserInput = range.end < classifiedItems.length - 1;
-      const turnKey = `turn-${range.start}`;
-      const isExpanded =
-        expandedTurns[turnKey] !== undefined
-          ? expandedTurns[turnKey]
-          : stepDetailMode === "detailed"
-            ? true
-            : isTurnActive
-              ? true
-              : collapseTiming === "next-input" && !hasSubsequentUserInput
-                ? true
-                : false;
-      const firstIdx = collapsibleIndices[0];
-      const ownsActiveLiveDelta = Boolean(
-        isTurnActive && activeRunId !== null && turnRunIds.has(activeRunId)
-      );
+      const effectiveLeadingInlineThinking = lastSegAfterAllQuestions ? leadingInlineThinking : null;
+      const effectiveTrailingInlineThinking = lastSegAfterAllQuestions ? trailingInlineThinking : null;
 
-      if (isTurnActive) {
-        for (const rid of turnRunIds) {
-          activeRunIdsWithHeader.add(rid);
-          if (!isExpanded) {
-            collapsedActiveRunIds.add(rid);
+      segments.forEach((segIndices, segIdx) => {
+        if (segIndices.length === 0) return;
+        const isLastSegment = segIdx === segments.length - 1;
+        const segFirstIdx = segIndices[0];
+        const segIsAfterLastQuestion = !hasQuestionInTurn || segFirstIdx > lastQuestionIdx;
+        const segKey = segIdx === 0 ? `turn-${range.start}` : `turn-${range.start}-seg-${segIdx}`;
+
+        let segToolStepCount = 0;
+        let segSumThinkingMs = 0;
+        let segSumToolMs = 0;
+        let segStartedAtMs: number | null = null;
+        let segRunningToolHint: string | null = null;
+        if (!hasQuestionInTurn) {
+          segToolStepCount = toolStepCount;
+          segStartedAtMs = startedAtMs;
+          segRunningToolHint = runningToolHint;
+        } else {
+          for (const sIdx of segIndices) {
+            const sit = classifiedItems[sIdx];
+            if (sit.kind === "thinking") {
+              if (typeof sit.started_at_ms === "number" && sit.started_at_ms > 0) {
+                segStartedAtMs =
+                  segStartedAtMs === null ? sit.started_at_ms : Math.min(segStartedAtMs, sit.started_at_ms);
+              }
+              if (typeof sit.thinking_ms === "number" && sit.thinking_ms > 0) {
+                segSumThinkingMs += sit.thinking_ms;
+              }
+            } else if (sit.kind === "tool_group") {
+              for (const round of sit.rounds) {
+                const rec = round as unknown as { calls?: unknown[] };
+                segToolStepCount += Array.isArray(rec.calls) ? Math.max(1, rec.calls.length) : 1;
+                if (typeof round.duration_ms === "number" && round.duration_ms > 0) {
+                  segSumToolMs += round.duration_ms;
+                }
+                if (round.status === "running") {
+                  segRunningToolHint = resolveAgentToolDisplayName(round.tool_id);
+                }
+              }
+            } else if (sit.kind === "plan_card") {
+              if (!segRunningToolHint) {
+                const activePlanStep = sit.steps.find((st) => st.status === "running");
+                if (activePlanStep) {
+                  segRunningToolHint =
+                    activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id);
+                }
+              }
+            }
+          }
+          if (segStartedAtMs === null && isLastSegment && segIsAfterLastQuestion) {
+            segStartedAtMs = startedAtMs;
           }
         }
-      }
 
-      processGroupByFirstIdx.set(firstIdx, {
-        turnKey,
-        isActive: effectiveTurnActive,
-        isPaused: isTurnParked,
-        isCancelling: isTurnCancelling,
-        pausedAccumMs,
-        pauseStartedAtMs,
-        frozenAtMs,
-        isExpanded,
-        startedAtMs,
-        durationMs,
-        toolStepCount,
-        runningToolHint,
-        itemIndices: [...collapsibleIndices],
-        leadingInlineThinking,
-        trailingInlineThinking,
-        ownsActiveLiveDelta,
-        activeTurnRunId: ownsActiveLiveDelta ? activeRunId : null,
+        const segIsContinuation = hasQuestionInTurn && segIdx > 0 && segIsAfterLastQuestion;
+        const segIsInlineOnlyContinuation =
+          hasQuestionInTurn &&
+          segIdx > 0 &&
+          segIsAfterLastQuestion &&
+          segToolStepCount === 0 &&
+          segIndices.every((sIdx) => classifiedItems[sIdx].kind === "thinking");
+
+        const segIsActive = hasQuestionInTurn
+          ? segIsAfterLastQuestion && effectiveTurnActive
+          : effectiveTurnActive;
+        const segIsPaused = hasQuestionInTurn
+          ? segIsAfterLastQuestion && isTurnParked
+          : isTurnParked;
+        const segIsCancelling = hasQuestionInTurn
+          ? segIsAfterLastQuestion && isTurnCancelling
+          : isTurnCancelling;
+        const segDurationMs = !hasQuestionInTurn
+          ? durationMs
+          : segments.length === 1 && segIsAfterLastQuestion
+            ? durationMs
+            : segIsContinuation
+              ? segSumThinkingMs + segSumToolMs
+              : Math.max(segSumThinkingMs + segSumToolMs, segIsActive ? durationMs : 0);
+
+        // 提问后若无新工具调用（仅有简短思考），不渲染独立的「已工作 X.X 秒」新计时条；
+        // 直接把思考块以轻量单行「思考 · 持续了 X.X 秒」内联在回答后的卡片下方，保持同一轮连贯感。
+        if (segIsInlineOnlyContinuation) {
+          return;
+        }
+
+        const isExpanded =
+          expandedTurns[segKey] !== undefined
+            ? expandedTurns[segKey]
+            : stepDetailMode === "detailed"
+              ? true
+              : (hasQuestionInTurn ? segIsAfterLastQuestion && isTurnActive : isTurnActive)
+                ? true
+                : collapseTiming === "next-input" && !hasSubsequentUserInput && isLastSegment
+                  ? true
+                  : false;
+        const ownsActiveLiveDelta = Boolean(
+          isTurnActive &&
+            segIsAfterLastQuestion &&
+            isLastSegment &&
+            activeRunId !== null &&
+            turnRunIds.has(activeRunId)
+        );
+
+        if (isTurnActive && segIsAfterLastQuestion && isLastSegment) {
+          for (const rid of turnRunIds) {
+            activeRunIdsWithHeader.add(rid);
+            if (!isExpanded) {
+              collapsedActiveRunIds.add(rid);
+            }
+          }
+        }
+
+        processGroupByFirstIdx.set(segFirstIdx, {
+          turnKey: segKey,
+          isActive: segIsActive,
+          isPaused: segIsPaused,
+          isCancelling: segIsCancelling,
+          pausedAccumMs: segIsAfterLastQuestion ? pausedAccumMs : 0,
+          pauseStartedAtMs: segIsAfterLastQuestion ? pauseStartedAtMs : null,
+          frozenAtMs: segIsAfterLastQuestion ? frozenAtMs : null,
+          isExpanded,
+          startedAtMs: segStartedAtMs,
+          durationMs: segDurationMs,
+          toolStepCount: segToolStepCount,
+          runningToolHint: segIsActive ? segRunningToolHint : null,
+          itemIndices: [...segIndices],
+          leadingInlineThinking: isLastSegment ? effectiveLeadingInlineThinking : null,
+          trailingInlineThinking: isLastSegment ? effectiveTrailingInlineThinking : null,
+          ownsActiveLiveDelta,
+          activeTurnRunId: ownsActiveLiveDelta ? activeRunId : null,
+          isContinuation: segIsContinuation,
+        });
+
+        for (const cIdx of segIndices) {
+          if (cIdx !== segFirstIdx) {
+            nonFirstCollapsibleSet.add(cIdx);
+          }
+          byItemIdx.set(cIdx, {
+            turnKey: segKey,
+            isActive: segIsActive,
+            isPaused: segIsPaused,
+            isCancelling: segIsCancelling,
+            pausedAccumMs: segIsAfterLastQuestion ? pausedAccumMs : 0,
+            pauseStartedAtMs: segIsAfterLastQuestion ? pauseStartedAtMs : null,
+            frozenAtMs: segIsAfterLastQuestion ? frozenAtMs : null,
+            isExpanded,
+            isFirst: cIdx === segFirstIdx,
+            startedAtMs: segStartedAtMs,
+            durationMs: segDurationMs,
+            toolStepCount: segToolStepCount,
+            runningToolHint: segIsActive ? segRunningToolHint : null,
+          });
+        }
       });
+
       for (const rid of turnRunIds) {
         byRunId.set(rid, {
           isActive: effectiveTurnActive,
@@ -4895,27 +5249,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
           durationMs,
         });
       }
-
-      for (const cIdx of collapsibleIndices) {
-        if (cIdx !== firstIdx) {
-          nonFirstCollapsibleSet.add(cIdx);
-        }
-        byItemIdx.set(cIdx, {
-          turnKey,
-          isActive: effectiveTurnActive,
-          isPaused: isTurnParked,
-          isCancelling: isTurnCancelling,
-          pausedAccumMs,
-          pauseStartedAtMs,
-          frozenAtMs,
-          isExpanded,
-          isFirst: cIdx === firstIdx,
-          startedAtMs,
-          durationMs,
-          toolStepCount,
-          runningToolHint,
-        });
-      }
     }
 
     return {
@@ -4925,6 +5258,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       turnHasProcessBlockByItemIdx,
       byRunId,
       suppressedConclusionIndices,
+      keepInlineThinkingIndices,
       suppressedDuplicateTerminalIndices,
       finalReplyIdxByItemIdx,
       renderItemIndices,
@@ -5505,6 +5839,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
+      truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
       await handleSendText(trimmed, {
         attachments: fromWireAttachments(originalAttachments),
       });
@@ -5535,8 +5870,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
+      truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       await onAgentSessionTruncated?.({
         sessionId: turnToken.sessionId!,
+        beforeSeq,
         keptBatchIds,
         restoreWorkspace: true,
         aoiRestored: Boolean(res?.aoi_restored),
@@ -5587,9 +5924,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
+        truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
       }
       await onAgentSessionTruncated?.({
         sessionId: activeSessionId || "demo-session",
+        beforeSeq,
         keptBatchIds,
         restoreWorkspace,
         aoiRestored: restoreWorkspace,
@@ -5627,12 +5966,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
+        truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       }
       if (res?.aoi_restored) {
         void onSyncWorkingAoi?.();
       }
       await onAgentSessionTruncated?.({
         sessionId: turnToken.sessionId!,
+        beforeSeq,
         keptBatchIds,
         restoreWorkspace,
         aoiRestored: Boolean(res?.aoi_restored),
@@ -5689,6 +6030,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (submittingQuestionId) return;
       setSubmittingQuestionId(qId);
       setActionError(null);
+      liveDeltaStore.setImmediate(null);
       try {
         await bridge.agent.questionAnswer(qId, answers, false);
         setAnsweredQuestionByKey((prev) => ({
@@ -5747,6 +6089,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (submittingQuestionId) return;
       setSubmittingQuestionId(qId);
       setActionError(null);
+      liveDeltaStore.setImmediate(null);
       try {
         await bridge.agent.questionAnswer(qId, [], true);
         setAnsweredQuestionByKey((prev) => ({
@@ -5763,7 +6106,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     ...(ev.payload as Record<string, unknown>),
                     status: "dismissed",
                     answers: [],
-                    answer_summary_zh: t("agent.question.dismissedBadge"),
+                    answer_summary_zh: null,
                   },
                 }
               : ev
@@ -7597,9 +7940,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 onStopRun={() => handleCancelRun()}
                                 fallbackDurationMs={turnDurationMsByRun.get(item.run_id) ?? null}
                                 suppressThinkingHeader={
-                                  runsWithStandaloneThinkingCard.has(item.run_id) ||
-                                  turnProcessMeta.suppressedConclusionIndices.has(idx) ||
-                                  (!foldMeta && turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx))
+                                  turnProcessMeta.keepInlineThinkingIndices.has(idx)
+                                    ? false
+                                    : runsWithStandaloneThinkingCard.has(item.run_id) ||
+                                      turnProcessMeta.suppressedConclusionIndices.has(idx) ||
+                                      (!foldMeta && turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx))
                                 }
                                 embeddedInTurn={Boolean(foldMeta)}
                                 usageTotal={
@@ -7699,7 +8044,57 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
                         case "question_card": {
                           if (pendingQuestionInfo && pendingQuestionInfo.idx === idx) {
-                            return null;
+                            return (
+                              <div key={idx} id={`eo-stream-item-${idx}`} className="w-full select-text">
+                                <AgentQuestionCard
+                                  variant="inline"
+                                  questionId={pendingQuestionInfo.item.question_id ?? null}
+                                  titleZh={pendingQuestionInfo.item.title_zh ?? null}
+                                  questionZh={pendingQuestionInfo.item.question_zh}
+                                  options={pendingQuestionInfo.item.options}
+                                  runId={pendingQuestionInfo.item.run_id}
+                                  multiSelect={Boolean(pendingQuestionInfo.item.multi_select)}
+                                  allowCustom={pendingQuestionInfo.item.allow_custom ?? true}
+                                  status={pendingQuestionInfo.item.status ?? "waiting"}
+                                  questions={pendingQuestionInfo.item.questions ?? null}
+                                  answers={pendingQuestionInfo.item.answers ?? null}
+                                  answerSummaryZh={pendingQuestionInfo.item.answer_summary_zh ?? null}
+                                  submitting={
+                                    Boolean(submittingQuestionId) &&
+                                    submittingQuestionId === pendingQuestionInfo.item.question_id
+                                  }
+                                  disabled={composerActivelyBusy}
+                                  onSubmitAnswers={(answers, summaryZh) =>
+                                    handleQuestionSubmitAnswers(pendingQuestionInfo, answers, summaryZh)
+                                  }
+                                  onDismiss={() => handleQuestionDismiss(pendingQuestionInfo)}
+                                  onSelectOption={(val, opt) => {
+                                    const label = opt.label_zh || val;
+                                    const passive = isPassiveDismissQuestionOption(val, opt.label_zh);
+                                    if (passive) {
+                                      void handleQuestionDismiss(pendingQuestionInfo);
+                                    } else {
+                                      const qid = pendingQuestionInfo.item.questions?.[0]?.id ?? "q1";
+                                      void handleQuestionSubmitAnswers(
+                                        pendingQuestionInfo,
+                                        [{ question_id: qid, values: [val], labels_zh: [label] }],
+                                        label
+                                      );
+                                    }
+                                  }}
+                                  onSubmitMulti={(vals, opts) => {
+                                    const labels = opts.map((o) => o.label_zh || o.value);
+                                    const summary = labels.join("、") || vals.join("、");
+                                    const qid = pendingQuestionInfo.item.questions?.[0]?.id ?? "q1";
+                                    void handleQuestionSubmitAnswers(
+                                      pendingQuestionInfo,
+                                      [{ question_id: qid, values: vals, labels_zh: labels }],
+                                      summary
+                                    );
+                                  }}
+                                />
+                              </div>
+                            );
                           }
                           const qKey = questionStateKey(item, idx);
                           let settled = answeredQuestionByKey[qKey] ?? null;
@@ -7769,7 +8164,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 status={effectiveStatus}
                                 questions={item.questions ?? null}
                                 answers={item.answers ?? null}
-                                answerSummaryZh={item.answer_summary_zh ?? settled?.label ?? null}
+                                answerSummaryZh={
+                                  effectiveStatus === "dismissed"
+                                    ? null
+                                    : (item.answer_summary_zh ?? settled?.label ?? null)
+                                }
                                 selectedValue={settled?.value ?? null}
                                 selectedValues={settled?.values}
                                 dismissed={effectiveStatus === "dismissed"}
@@ -7788,6 +8187,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   key={`${activeSessionId || "local"}:${item.run_id}:${item.call_id}:${item.seq}`}
                                   toolId={item.tool_id}
                                   summary={item.summary}
+                                  sessionId={activeSessionId}
+                                  eventSeq={item.seq}
+                                  runId={item.run_id}
                                   mapWorkspaceId={agentMapWorkspaceId}
                                   onViewOnMap={() =>
                                     void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
@@ -7804,6 +8206,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 toolArgs={item.tool_args}
                                 summary={item.summary}
                                 scriptPreview={item.script_preview}
+                                sessionId={activeSessionId}
+                                eventSeq={item.seq}
+                                runId={item.run_id}
                                 mapWorkspaceId={agentMapWorkspaceId}
                                 onViewOnMap={() =>
                                   void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
@@ -7866,6 +8271,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               toolStepCount={processGroup.toolStepCount}
                               runningToolHint={processGroup.runningToolHint}
                               liveDeltaStore={liveDeltaStore}
+                              isContinuation={processGroup.isContinuation}
                             >
                               {processGroup.leadingInlineThinking && (
                                 <AgentThinkingCard
@@ -7966,6 +8372,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         activeSessionId={activeSessionId}
                         activeRunStartedAtMs={activeRunStartedAtMs}
                         activeRunParked={activeRunParked}
+                        activeRunParkedForQuestion={activeRunParkedForQuestion}
                         activeRunCancelling={activeRunCancelling}
                         classifiedItems={classifiedItems}
                         byRunId={turnProcessMeta.byRunId}
@@ -8053,61 +8460,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
               )}
             </div>
 
-            {/* 底部输入框区（停靠待答 ask_user_question 卡 + EOStage 同心圆 InputShell） */}
+            {/* 底部输入框区（EOStage 同心圆 InputShell；ask_user_question 已按时间顺序内联渲染在对话流中） */}
               <div className="px-3 pb-3 pt-1 bg-sp-surface shrink-0">
                 <div
                   className="max-w-[712px] mx-auto flex flex-col gap-2"
                   data-testid="agent-active-composer-shell"
                 >
-                  {pendingQuestionInfo && (
-                    <AgentQuestionCard
-                      variant="docked"
-                      questionId={pendingQuestionInfo.item.question_id ?? null}
-                      titleZh={pendingQuestionInfo.item.title_zh ?? null}
-                      questionZh={pendingQuestionInfo.item.question_zh}
-                      options={pendingQuestionInfo.item.options}
-                      runId={pendingQuestionInfo.item.run_id}
-                      multiSelect={Boolean(pendingQuestionInfo.item.multi_select)}
-                      allowCustom={pendingQuestionInfo.item.allow_custom ?? true}
-                      status={pendingQuestionInfo.item.status ?? "waiting"}
-                      questions={pendingQuestionInfo.item.questions ?? null}
-                      answers={pendingQuestionInfo.item.answers ?? null}
-                      answerSummaryZh={pendingQuestionInfo.item.answer_summary_zh ?? null}
-                      submitting={
-                        Boolean(submittingQuestionId) &&
-                        submittingQuestionId === pendingQuestionInfo.item.question_id
-                      }
-                      disabled={composerActivelyBusy}
-                      onSubmitAnswers={(answers, summaryZh) =>
-                        handleQuestionSubmitAnswers(pendingQuestionInfo, answers, summaryZh)
-                      }
-                      onDismiss={() => handleQuestionDismiss(pendingQuestionInfo)}
-                      onSelectOption={(val, opt) => {
-                        const label = opt.label_zh || val;
-                        const passive = isPassiveDismissQuestionOption(val, opt.label_zh);
-                        if (passive) {
-                          void handleQuestionDismiss(pendingQuestionInfo);
-                        } else {
-                          const qid = pendingQuestionInfo.item.questions?.[0]?.id ?? "q1";
-                          void handleQuestionSubmitAnswers(
-                            pendingQuestionInfo,
-                            [{ question_id: qid, values: [val], labels_zh: [label] }],
-                            label
-                          );
-                        }
-                      }}
-                      onSubmitMulti={(vals, opts) => {
-                        const labels = opts.map((o) => o.label_zh || o.value);
-                        const summary = labels.join("、") || vals.join("、");
-                        const qid = pendingQuestionInfo.item.questions?.[0]?.id ?? "q1";
-                        void handleQuestionSubmitAnswers(
-                          pendingQuestionInfo,
-                          [{ question_id: qid, values: vals, labels_zh: labels }],
-                          summary
-                        );
-                      }}
-                    />
-                  )}
                   <AgentComposer
                     compact
                     focusNonce={composerFocusNonce}

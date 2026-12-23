@@ -996,6 +996,10 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
         },
       });
       const oldView = render(<DesktopAgentWorkbench openSessionId="sess-slice-d" />);
+      const oldExpand = await waitFor(() =>
+        oldView.getByTestId("agent-question-expand-details")
+      );
+      fireEvent.click(oldExpand);
       const oldOpt0 = (await waitFor(() =>
         oldView.getByTestId("agent-question-option-0")
       )) as HTMLButtonElement;
