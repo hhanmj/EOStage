@@ -18511,6 +18511,8 @@ pub fn execute_open_geodata_query_with_progress(
             | "gee_chunked_download"
             | "gee_download"
             | "gee_artifact_get"
+            | "gee_restyle_layer"
+            | "gee_probe_pixel"
             | "gee_script_env_status"
             | "gee_script_preview"
             | "gee_script_execute"
@@ -18552,6 +18554,8 @@ pub fn execute_open_geodata_query_with_progress(
             "gee_export_preflight" => &["search", "preview", "preflight"],
             "gee_cloud_analyze" => &["search", "preview", "analyze"],
             "gee_verify_dataset" => &["search", "preview", "verify"],
+            "gee_restyle_layer" => &["search", "preview", "restyle"],
+            "gee_probe_pixel" => &["search", "preview", "probe"],
             _ => &["search", "preview"],
         };
         validate_supported_tool_name(req, allowed_tools, &dataset)?;

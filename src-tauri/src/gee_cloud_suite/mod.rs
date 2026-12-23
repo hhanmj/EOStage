@@ -29,7 +29,7 @@ use script_runner::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -87,6 +87,14 @@ pub struct GeeArtifactRecord {
     pub healing_log: Vec<resilience::HealingEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_eecu_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression_dag: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_mask_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_geojson: Option<Value>,
     pub created_at: u64,
 }
 
@@ -4418,6 +4426,10 @@ pub fn execute_gee_cloud_analyze(
                     data_layer_record: Some(data_layer_record.clone()),
                     healing_log: healing_log.clone(),
                     estimated_eecu_seconds: Some(eecu_estimate.estimated_eecu_seconds),
+                    expression_dag: Some(expr_diff.clone()),
+                    qa_mask_method: Some(qa_mask_method.clone()),
+                    scale_m: Some(scale_m),
+                    vector_geojson: None,
                     created_at: now_epoch_secs(),
                 },
             );
@@ -4642,6 +4654,10 @@ pub fn execute_gee_cloud_analyze(
                     data_layer_record: Some(data_layer_record.clone()),
                     healing_log: ts_healing_log.clone(),
                     estimated_eecu_seconds: Some(ts_eecu_estimate.estimated_eecu_seconds),
+                    expression_dag: None,
+                    qa_mask_method: Some(qa_mask_method.clone()),
+                    scale_m: Some(scale_m.max(30.0)),
+                    vector_geojson: None,
                     created_at: now_epoch_secs(),
                 },
             );
@@ -4940,6 +4956,10 @@ pub fn execute_gee_cloud_analyze(
                 data_layer_record: Some(data_layer_record.clone()),
                 healing_log: healing_log.clone(),
                 estimated_eecu_seconds: Some(eecu_estimate.estimated_eecu_seconds),
+                expression_dag: Some(expr.clone()),
+                qa_mask_method: Some(qa_mask_method.to_owned()),
+                scale_m: Some(scale_m),
+                vector_geojson: None,
                 created_at: now_epoch_secs(),
             },
         );
@@ -4982,6 +5002,268 @@ pub fn execute_gee_cloud_analyze(
         tracker,
     );
     outcome
+}
+
+fn load_artifact_for_scope(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    artifact_id: &str,
+) -> Result<GeeArtifactRecord, String> {
+    match session_scope {
+        Some(sid) => load_session_gee_artifact(app_data_dir, sid, artifact_id),
+        None => load_gee_artifact(app_data_dir, artifact_id),
+    }
+}
+
+pub fn validate_hex_palette(palette: &[String]) -> Result<Vec<String>, String> {
+    if palette.len() < 2 {
+        return Err("GEE_INVALID_PALETTE: 色带至少需要 2 个有效的十六进制颜色".to_owned());
+    }
+    if palette.len() > 16 {
+        return Err("GEE_INVALID_PALETTE: 色带颜色数量不得超过 16 个".to_owned());
+    }
+    let mut normalized = Vec::with_capacity(palette.len());
+    for raw in palette {
+        let trimmed = raw.trim();
+        let hex = trimmed
+            .strip_prefix('#')
+            .ok_or_else(|| format!("GEE_INVALID_PALETTE: 颜色 `{trimmed}` 必须以 # 开头"))?;
+        let valid_len = hex.len() == 3 || hex.len() == 6;
+        if !valid_len || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "GEE_INVALID_PALETTE: 非法十六进制颜色 `{trimmed}`（仅支持 #RGB 或 #RRGGBB）"
+            ));
+        }
+        normalized.push(format!("#{}", hex.to_ascii_lowercase()));
+    }
+    Ok(normalized)
+}
+
+pub fn validate_restyle_range(vis_min: f64, vis_max: f64) -> Result<(f64, f64), String> {
+    if !vis_min.is_finite() || !vis_max.is_finite() || vis_min >= vis_max {
+        return Err(
+            "GEE_INVALID_VIS_RANGE: 可视化拉伸范围必须为有限数值且满足 vis_min < vis_max"
+                .to_owned(),
+        );
+    }
+    Ok((vis_min, vis_max))
+}
+
+pub fn validate_probe_coords(lon: f64, lat: f64) -> Result<(f64, f64), String> {
+    if !lon.is_finite()
+        || !lat.is_finite()
+        || !(-180.0..=180.0).contains(&lon)
+        || !(-90.0..=90.0).contains(&lat)
+    {
+        return Err(
+            "GEE_INVALID_COORDS: 坐标必须是有效的 WGS84 经纬度（经度 -180..180，纬度 -90..90）"
+                .to_owned(),
+        );
+    }
+    Ok((lon, lat))
+}
+
+/// Builds a lightweight 1-pixel `Image.reduceRegion(Reducer.first())` expression DAG
+/// around a cached `expression_dag` without mutating or re-computing statistics over the full AOI.
+/// Copies `cached_dag["values"]` verbatim and starts new node IDs strictly above the max numeric
+/// key so nested `functionDefinitionValue.body` references (e.g. `Collection.map`) stay intact.
+pub fn build_point_probe_expression(
+    cached_dag: &Value,
+    lon: f64,
+    lat: f64,
+    scale_m: f64,
+) -> Result<Value, String> {
+    let (lon, lat) = validate_probe_coords(lon, lat)?;
+    let root_id = cached_dag
+        .get("result")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GEE_ARTIFACT_INVALID_DAG: 缓存的计算图缺少 result 根节点".to_owned())?;
+    let values_obj = cached_dag
+        .get("values")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "GEE_ARTIFACT_INVALID_DAG: 缓存的计算图缺少 values 节点表".to_owned())?;
+    if !values_obj.contains_key(root_id) {
+        return Err("GEE_ARTIFACT_INVALID_DAG: 缓存的计算图 result 引用不存在".to_owned());
+    }
+
+    let mut eb = ExprBuilder::new();
+    let mut next_id: usize = 0;
+    for (k, v) in values_obj {
+        if let Ok(parsed) = k.parse::<usize>() {
+            next_id = next_id.max(parsed.saturating_add(1));
+        }
+        eb.values.insert(k.clone(), v.clone());
+    }
+    eb.next_id = next_id;
+
+    let coords = eb.constant(json!([lon, lat]));
+    let point_geom = eb.call("GeometryConstructors.Point", &[("coordinates", &coords)]);
+    let reducer = eb.call("Reducer.first", &[]);
+    let scale_node = eb.constant(json!(scale_m.max(10.0)));
+    let best_effort = eb.constant(json!(false));
+    let max_pixels = eb.constant(json!(1000_i64));
+    let reduce_node = eb.call(
+        "Image.reduceRegion",
+        &[
+            ("image", root_id),
+            ("reducer", &reducer),
+            ("geometry", &point_geom),
+            ("scale", &scale_node),
+            ("bestEffort", &best_effort),
+            ("maxPixels", &max_pixels),
+        ],
+    );
+    Ok(eb.build(&reduce_node))
+}
+
+/// Restyles an existing cloud artifact directly via GEE `/maps` reusing its cached `expression_dag`.
+/// Does NOT re-run `reduceRegion`. Also supports silent `/maps` token re-signing when optional
+/// parameters are omitted.
+pub fn execute_gee_restyle_layer(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    artifact_id: &str,
+    vis_min_opt: Option<f64>,
+    vis_max_opt: Option<f64>,
+    palette_opt: Option<&[String]>,
+) -> Result<Value, String> {
+    let mut record = load_artifact_for_scope(app_data_dir, session_scope, artifact_id)?;
+    let (vis_min, vis_max) = validate_restyle_range(
+        vis_min_opt.unwrap_or(record.vis_min),
+        vis_max_opt.unwrap_or(record.vis_max),
+    )?;
+    let palette = match palette_opt {
+        Some(p) => validate_hex_palette(p)?,
+        None => {
+            if record.palette.len() >= 2 {
+                validate_hex_palette(&record.palette)?
+            } else {
+                record.palette.clone()
+            }
+        }
+    };
+    let dag = record.expression_dag.clone().ok_or_else(|| {
+        "GEE_ARTIFACT_MISSING_DAG: 该历史图层未缓存 expression_dag，请重新执行一次分析后再动态调色"
+            .to_owned()
+    })?;
+
+    let client = build_gee_http_client(app_data_dir, 30)?;
+    let (project_id, access_token) = resolve_gee_access_token(app_data_dir, &client, None)?;
+    let mut tracker = GeeCallTracker::default();
+    let tile_url_res = try_create_map_tile_url(
+        &client,
+        &project_id,
+        &access_token,
+        &dag,
+        vis_min,
+        vis_max,
+        &palette,
+        &mut tracker,
+    );
+    finalize_gee_tracker(
+        app_data_dir,
+        Some((&client, &project_id, &access_token)),
+        GeeLedgerOpKind::AnalysisRun,
+        tile_url_res.is_ok(),
+        tracker,
+    );
+    let tile_url = tile_url_res?;
+
+    record.vis_min = vis_min;
+    record.vis_max = vis_max;
+    record.palette = palette.clone();
+    record.tile_url_template = Some(tile_url.clone());
+    store_artifact_for_scope(app_data_dir, session_scope, record.clone());
+
+    let legend_label = if record.unit.is_empty() {
+        format!("{vis_min:.2} – {vis_max:.2}")
+    } else {
+        format!("{vis_min:.2} – {vis_max:.2} {}", record.unit)
+    };
+    Ok(json!({
+        "ok": true,
+        "dataset": "gee_restyle_layer",
+        "artifact_id": record.artifact_id,
+        "tile_url_template": tile_url,
+        "vis_min": vis_min,
+        "vis_max": vis_max,
+        "palette": palette,
+        "legend_label": legend_label,
+    }))
+}
+
+/// Probes a single WGS84 pixel on a cached cloud artifact `expression_dag` using lightweight
+/// 1-pixel `Image.reduceRegion(Reducer.first())`.
+pub fn execute_gee_probe_pixel(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    artifact_id: &str,
+    lon: f64,
+    lat: f64,
+) -> Result<Value, String> {
+    let (lon, lat) = validate_probe_coords(lon, lat)?;
+    let record = load_artifact_for_scope(app_data_dir, session_scope, artifact_id)?;
+    let dag = record.expression_dag.as_ref().ok_or_else(|| {
+        "GEE_ARTIFACT_MISSING_DAG: 该历史图层未缓存 expression_dag，请重新执行一次分析后再探针查询"
+            .to_owned()
+    })?;
+    let scale_m = record.scale_m.unwrap_or(30.0).max(10.0);
+    let probe_expr = build_point_probe_expression(dag, lon, lat, scale_m)?;
+
+    let client = build_gee_http_client(app_data_dir, 30)?;
+    let (project_id, access_token) = resolve_gee_access_token(app_data_dir, &client, None)?;
+    let mut tracker = GeeCallTracker::default();
+    let val_res = compute_value(
+        &client,
+        &project_id,
+        &access_token,
+        probe_expr,
+        &mut tracker,
+    );
+    finalize_gee_tracker(
+        app_data_dir,
+        Some((&client, &project_id, &access_token)),
+        GeeLedgerOpKind::AnalysisRun,
+        val_res.is_ok(),
+        tracker,
+    );
+    let raw = val_res?;
+
+    let mut values: BTreeMap<String, f64> = BTreeMap::new();
+    if let Some(obj) = raw.as_object() {
+        for (band, v) in obj {
+            if let Some(num) = v.as_f64().filter(|n| n.is_finite()) {
+                values.insert(band.clone(), (num * 10000.0).round() / 10000.0);
+            }
+        }
+    }
+
+    let qa_mask_method = record
+        .qa_mask_method
+        .clone()
+        .or_else(|| {
+            record
+                .data_layer_record
+                .as_ref()
+                .and_then(|d| d.get("qa_mask_method"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    Ok(json!({
+        "ok": true,
+        "dataset": "gee_probe_pixel",
+        "artifact_id": record.artifact_id,
+        "lon": lon,
+        "lat": lat,
+        "values": values,
+        "unit": record.unit,
+        "qa_mask_method": qa_mask_method,
+        "dataset_id": record.dataset_id,
+        "scale_m": scale_m,
+    }))
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -5404,6 +5686,10 @@ pub fn execute_gee_chunked_download(
                 data_layer_record: Some(data_layer_record.clone()),
                 healing_log: Vec::new(),
                 estimated_eecu_seconds: None,
+                expression_dag: None,
+                qa_mask_method: Some(qa_mask_method.to_owned()),
+                scale_m: Some(plan.effective_scale_m),
+                vector_geojson: None,
                 created_at: now_epoch_secs(),
             },
         );
@@ -5980,6 +6266,45 @@ pub fn dispatch_gee_geodata_query_scoped(
             };
             serde_json::to_value(rec).map_err(|e| format!("GEE_ARTIFACT_JSON_ERR: {e}"))
         }
+        "gee_restyle_layer" => {
+            let art_id = p["artifact_id"]
+                .as_str()
+                .or(keyword)
+                .ok_or_else(|| "GEE_ARTIFACT_ID_REQUIRED".to_owned())?;
+            let vis_min = p.get("vis_min").and_then(Value::as_f64);
+            let vis_max = p.get("vis_max").and_then(Value::as_f64);
+            let palette: Option<Vec<String>> = p.get("palette").and_then(|v| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+            });
+            execute_gee_restyle_layer(
+                app_data_dir,
+                session_scope,
+                art_id,
+                vis_min,
+                vis_max,
+                palette.as_deref(),
+            )
+        }
+        "gee_probe_pixel" => {
+            let art_id = p["artifact_id"]
+                .as_str()
+                .or(keyword)
+                .ok_or_else(|| "GEE_ARTIFACT_ID_REQUIRED".to_owned())?;
+            let lon = p
+                .get("lon")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "GEE_INVALID_COORDS: 缺少有效的经度 lon".to_owned())?;
+            let lat = p
+                .get("lat")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "GEE_INVALID_COORDS: 缺少有效的纬度 lat".to_owned())?;
+            execute_gee_probe_pixel(app_data_dir, session_scope, art_id, lon, lat)
+        }
         "gee_script_env_status" => Ok(get_script_env_status(app_data_dir)),
         "gee_script_inspect" => {
             let script = p["script"]
@@ -6024,44 +6349,59 @@ pub fn dispatch_gee_geodata_query_scoped(
             )?;
             flush_pending_profiles(app_data_dir, &client, &project_id, &access_token);
 
-            // If preview.png was produced, encode data URL & register artifact
+            // Register artifact when preview PNG, direct XYZ tile template, or bounded vector GeoJSON is produced.
             let mut out = raw_res;
-            if let Some(png_path_str) = out["preview_png_path"].as_str() {
-                if let Ok(bytes) = fs::read(png_path_str) {
-                    let data_url = format!("data:image/png;base64,{}", B64_STD.encode(&bytes));
-                    let art_id = new_artifact_id("script");
-                    store_artifact_for_scope(
-                        app_data_dir,
-                        session_scope,
-                        GeeArtifactRecord {
-                            artifact_id: art_id.clone(),
-                            title: "GEE 结果图层".to_owned(),
-                            dataset_id: "CUSTOM_EE_SCRIPT".to_owned(),
-                            operation: "script_execute".to_owned(),
-                            bbox: eff_bbox,
-                            start_date: None,
-                            end_date: None,
-                            preview_data_url: Some(data_url.clone()),
-                            before_preview_data_url: None,
-                            after_preview_data_url: None,
-                            tile_url_template: None,
-                            before_tile_url_template: None,
-                            after_tile_url_template: None,
-                            output_path: None,
-                            size_bytes: None,
-                            vis_min: 0.0,
-                            vis_max: 1.0,
-                            palette: Vec::new(),
-                            unit: "".to_owned(),
-                            stats: out["result"].clone(),
-                            data_layer_record: None,
-                            healing_log: serde_json::from_value(out["healing_log"].clone())
-                                .unwrap_or_default(),
-                            estimated_eecu_seconds: None,
-                            created_at: now_epoch_secs(),
-                        },
-                    );
-                    out["artifact_id"] = json!(art_id);
+            let script_tile_url = out
+                .get("tile_url_template")
+                .and_then(Value::as_str)
+                .and_then(script_runner::validate_gee_tile_url_template);
+            let script_vector_gj = out
+                .get("vector_geojson")
+                .and_then(script_runner::validate_bounded_vector_geojson);
+            let preview_data_url = out["preview_png_path"]
+                .as_str()
+                .and_then(|png_path_str| fs::read(png_path_str).ok())
+                .map(|bytes| format!("data:image/png;base64,{}", B64_STD.encode(&bytes)));
+            if preview_data_url.is_some() || script_tile_url.is_some() || script_vector_gj.is_some()
+            {
+                let art_id = new_artifact_id("script");
+                store_artifact_for_scope(
+                    app_data_dir,
+                    session_scope,
+                    GeeArtifactRecord {
+                        artifact_id: art_id.clone(),
+                        title: "GEE 结果图层".to_owned(),
+                        dataset_id: "CUSTOM_EE_SCRIPT".to_owned(),
+                        operation: "script_execute".to_owned(),
+                        bbox: eff_bbox,
+                        start_date: None,
+                        end_date: None,
+                        preview_data_url: preview_data_url.clone(),
+                        before_preview_data_url: None,
+                        after_preview_data_url: None,
+                        tile_url_template: script_tile_url.clone(),
+                        before_tile_url_template: None,
+                        after_tile_url_template: None,
+                        output_path: None,
+                        size_bytes: None,
+                        vis_min: 0.0,
+                        vis_max: 1.0,
+                        palette: Vec::new(),
+                        unit: "".to_owned(),
+                        stats: out["result"].clone(),
+                        data_layer_record: None,
+                        healing_log: serde_json::from_value(out["healing_log"].clone())
+                            .unwrap_or_default(),
+                        estimated_eecu_seconds: None,
+                        expression_dag: None,
+                        qa_mask_method: None,
+                        scale_m: None,
+                        vector_geojson: script_vector_gj.clone(),
+                        created_at: now_epoch_secs(),
+                    },
+                );
+                out["artifact_id"] = json!(art_id);
+                if let Some(ref data_url) = preview_data_url {
                     out["preview_data_url"] = json!(data_url);
                 }
             }
@@ -6091,6 +6431,7 @@ pub fn sanitize_for_agent_trace(raw: &Value) -> Value {
                         | "tile_url_template"
                         | "before_tile_url_template"
                         | "after_tile_url_template"
+                        | "expression_dag"
                         | "output_path"
                         | "output_root"
                         | "preview_png_path"
@@ -7508,6 +7849,10 @@ mod tests {
             data_layer_record: None,
             healing_log: Vec::new(),
             estimated_eecu_seconds: None,
+            expression_dag: None,
+            qa_mask_method: None,
+            scale_m: None,
+            vector_geojson: None,
             created_at: 1_750_000_000,
         }
     }
@@ -8681,5 +9026,168 @@ mod tests {
         assert!(res["stats"]["mean"].as_f64().is_some_and(f64::is_finite));
         insar_agent::run::safe_value(&sanitize_for_agent_trace(&res))
             .expect("self-healed live response must pass safe_value");
+    }
+
+    #[test]
+    fn p2_s4_restyle_validation_probe_dag_and_trace_sanitization() {
+        // 1. Hex palette validation
+        let norm = validate_hex_palette(&["#F00".to_owned(), "#00FF88".to_owned()])
+            .expect("valid #RGB/#RRGGBB accepted");
+        assert_eq!(norm, vec!["#f00", "#00ff88"]);
+        assert!(validate_hex_palette(&["#fff".to_owned()]).is_err());
+        assert!(validate_hex_palette(&["red".to_owned(), "#00ff00".to_owned()]).is_err());
+        assert!(validate_hex_palette(&["#12345".to_owned(), "#00ff00".to_owned()]).is_err());
+
+        // 2. Stretch range validation
+        assert!(validate_restyle_range(-0.2, 0.8).is_ok());
+        assert!(validate_restyle_range(0.8, 0.8).is_err());
+        assert!(validate_restyle_range(1.0, 0.2).is_err());
+        assert!(validate_restyle_range(f64::NAN, 1.0).is_err());
+
+        // 3. Probe coordinate bounds validation
+        assert!(validate_probe_coords(117.25, 31.85).is_ok());
+        assert!(validate_probe_coords(181.0, 31.85).is_err());
+        assert!(validate_probe_coords(117.25, -91.0).is_err());
+        assert!(validate_probe_coords(f64::INFINITY, 31.85).is_err());
+
+        // 4. Point probe DAG embeds cached expression_dag verbatim without breaking `functionDefinitionValue.body`
+        let cached = json!({
+            "result": "34",
+            "values": {
+                "33": { "constantValue": 0.42 },
+                "34": {
+                    "functionDefinitionValue": {
+                        "argumentNames": ["_img"],
+                        "body": "33"
+                    }
+                }
+            }
+        });
+        let probe = build_point_probe_expression(&cached, 117.25, 31.85, 10.0)
+            .expect("build point probe DAG");
+        let probe_str = probe.to_string();
+        assert!(probe_str.contains("GeometryConstructors.Point"));
+        assert!(probe_str.contains("Reducer.first"));
+        assert!(probe_str.contains("Image.reduceRegion"));
+        assert_eq!(
+            probe["values"]["34"]["functionDefinitionValue"]["body"],
+            "33"
+        );
+        assert!(probe["result"].as_str().unwrap().parse::<usize>().unwrap() > 34);
+        assert!(probe_str.contains("117.25"));
+        assert!(probe_str.contains("31.85"));
+
+        // 5. sanitize_for_agent_trace strips cached expression_dag
+        let sanitized = sanitize_for_agent_trace(&json!({
+            "ok": true,
+            "artifact_id": "gee-1",
+            "expression_dag": cached,
+        }));
+        assert!(sanitized.get("expression_dag").is_none());
+        assert_eq!(sanitized["artifact_id"], "gee-1");
+
+        // 6. Restyle / probe reject artifacts missing expression_dag
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_p2s4_test_{}_{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let legacy = sample_artifact("p2s4-legacy", "Legacy");
+        store_gee_artifact(&tmp, legacy);
+        let restyle_err = execute_gee_restyle_layer(
+            &tmp,
+            None,
+            "p2s4-legacy",
+            Some(0.0),
+            Some(1.0),
+            Some(&["#000000".to_owned(), "#ffffff".to_owned()]),
+        )
+        .expect_err("missing DAG must return explicit error");
+        assert!(restyle_err.contains("GEE_ARTIFACT_MISSING_DAG"));
+        let probe_err = execute_gee_probe_pixel(&tmp, None, "p2s4-legacy", 117.2, 31.8)
+            .expect_err("missing DAG must fail probe loudly");
+        assert!(probe_err.contains("GEE_ARTIFACT_MISSING_DAG"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires EOSTAGE_GEE_LIVE_APP_DATA_DIR"]
+    fn live_p2_s4_restyle_and_probe_pixel() {
+        let Some(live_dir) = std::env::var_os("EOSTAGE_GEE_LIVE_APP_DATA_DIR") else {
+            return;
+        };
+        let app_dir = PathBuf::from(live_dir);
+        let hefei_bbox = [117.18, 31.78, 117.32, 31.90];
+        let t0 = std::time::Instant::now();
+        let analyzed = execute_gee_cloud_analyze(
+            &app_dir,
+            &GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hefei_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-31".into()),
+                max_cloud: Some(30.0),
+                scale_m: Some(30.0),
+                cloud_mask_mode: Some("auto".into()),
+                ..Default::default()
+            },
+        )
+        .expect("live analyze for P2-S4");
+        let art_id = analyzed["artifact_id"].as_str().expect("artifact_id");
+        let orig_tile = analyzed["tile_url_template"].as_str().unwrap_or("");
+
+        let t_restyle = std::time::Instant::now();
+        let viridis = vec![
+            "#440154".to_owned(),
+            "#31688e".to_owned(),
+            "#35b779".to_owned(),
+            "#fde725".to_owned(),
+        ];
+        let restyled = execute_gee_restyle_layer(
+            &app_dir,
+            None,
+            art_id,
+            Some(0.0),
+            Some(0.85),
+            Some(&viridis),
+        )
+        .expect("live gee_restyle_layer");
+        let restyle_ms = t_restyle.elapsed().as_millis();
+        let new_tile = restyled["tile_url_template"]
+            .as_str()
+            .expect("new tile URL");
+        assert!(new_tile.starts_with("https://earthengine.googleapis.com/v1/"));
+        assert!(new_tile.contains("/tiles/{z}/{x}/{y}"));
+        assert_ne!(new_tile, orig_tile);
+
+        let t_probe = std::time::Instant::now();
+        let probed = execute_gee_probe_pixel(&app_dir, None, art_id, 117.25, 31.84)
+            .expect("live gee_probe_pixel");
+        let probe_ms = t_probe.elapsed().as_millis();
+        let values = probed["values"].as_object().expect("values map");
+        assert!(
+            !values.is_empty(),
+            "expected finite pixel value at Hefei center"
+        );
+        let ndvi_val = values
+            .get("NDVI")
+            .and_then(Value::as_f64)
+            .expect("NDVI value");
+        assert!((-1.0..=1.0).contains(&ndvi_val));
+
+        println!(
+            "[PASS] live_p2_s4_restyle_and_probe_pixel total={}ms restyle={}ms probe={}ms qa={} ndvi={} legend={}",
+            t0.elapsed().as_millis(),
+            restyle_ms,
+            probe_ms,
+            probed["qa_mask_method"],
+            ndvi_val,
+            restyled["legend_label"]
+        );
     }
 }

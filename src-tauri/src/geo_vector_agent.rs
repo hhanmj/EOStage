@@ -1797,6 +1797,10 @@ mod tests {
             data_layer_record: None,
             healing_log: Vec::new(),
             estimated_eecu_seconds: None,
+            expression_dag: None,
+            qa_mask_method: None,
+            scale_m: None,
+            vector_geojson: None,
             created_at: 1_750_000_000,
         };
 

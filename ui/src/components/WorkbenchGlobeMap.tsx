@@ -730,6 +730,8 @@ export function WorkbenchGlobeMap({
   onPolygonDraw,
   onPointDraw,
   onDrawActiveChange,
+  probeModeActive = false,
+  onMapProbeClick,
   loadRuntime = loadMapLibreRuntime,
   loadImage = loadMapLibreImage,
   isVisible = true,
@@ -766,6 +768,8 @@ export function WorkbenchGlobeMap({
   onPolygonDraw?: (ring: [number, number][]) => void;
   onPointDraw?: (lat: number, lng: number) => void;
   onDrawActiveChange?: (active: boolean) => void;
+  probeModeActive?: boolean;
+  onMapProbeClick?: (coord: { lon: number; lat: number; point: { x: number; y: number } }) => void;
   loadRuntime?: () => Promise<GlobeRuntime>;
   loadImage?: (url: string) => Promise<HTMLImageElement>;
   isVisible?: boolean;
@@ -796,6 +800,8 @@ export function WorkbenchGlobeMap({
   const onPolygonDrawRef = useRef(onPolygonDraw);
   const onPointDrawRef = useRef(onPointDraw);
   const onDrawActiveChangeRef = useRef(onDrawActiveChange);
+  const probeModeActiveRef = useRef(probeModeActive);
+  const onMapProbeClickRef = useRef(onMapProbeClick);
   const onZoomControlsChangeRef = useRef(onZoomControlsChange);
 
   const machineRef = useRef<AoiDrawStateMachine>(new AoiDrawStateMachine());
@@ -837,6 +843,8 @@ export function WorkbenchGlobeMap({
   onPolygonDrawRef.current = onPolygonDraw;
   onPointDrawRef.current = onPointDraw;
   onDrawActiveChangeRef.current = onDrawActiveChange;
+  probeModeActiveRef.current = probeModeActive;
+  onMapProbeClickRef.current = onMapProbeClick;
   onZoomControlsChangeRef.current = onZoomControlsChange;
 
   const wrappedLoadRuntime = useCallback(async () => {
@@ -1317,6 +1325,10 @@ export function WorkbenchGlobeMap({
           point: event.point,
         });
         if (!coord) return;
+        if (probeModeActiveRef.current && onMapProbeClickRef.current) {
+          onMapProbeClickRef.current({ lon: coord[0], lat: coord[1], point: event.point });
+          return;
+        }
         if (!styleReadyRef.current || !map.getLayer("globe-scene-fill")) return;
         const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
         const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;

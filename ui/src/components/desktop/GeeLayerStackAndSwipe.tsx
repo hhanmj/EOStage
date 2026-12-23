@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   Columns2,
+  Crosshair,
   Eye,
   EyeOff,
   Layers,
+  Loader2,
   LocateFixed,
   MapPinned,
+  Palette,
   Pin,
   PinOff,
   Trash2,
@@ -16,8 +19,11 @@ import { getCurrentLocale, translate, useI18n } from "@/i18n";
 import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import { cn } from "@/lib/utils";
 import {
+  GEE_PALETTE_PRESETS,
+  geeRestyleLayer,
   getGeeLayerStoreSnapshot,
   removeGeeMapLayer,
+  resolveSessionIdFromWorkspaceId,
   setGeeSwipeState,
   subscribeGeeLayerStore,
   updateGeeMapLayer,
@@ -138,6 +144,8 @@ export function GeeLayerStackHud({
   onSwipePositionChange,
   onClearSwipe,
   onSetLayerAsAoi,
+  probeModeActive = false,
+  onToggleProbeMode,
 }: {
   workspaceId?: MapWorkspaceId;
   swipeLeftLayer?: MapSwipeLayerSpec | null;
@@ -146,13 +154,79 @@ export function GeeLayerStackHud({
   onSwipePositionChange?: (position: number) => void;
   onClearSwipe?: () => void;
   onSetLayerAsAoi?: (layer: GeeMapLayerItem) => void;
+  probeModeActive?: boolean;
+  onToggleProbeMode?: () => void;
 } = {}) {
   const { t } = useI18n();
   const { layers, swipe } = useGeeLayerStore(workspaceId);
   const [panelOpen, setPanelOpen] = useState(true);
   const [hasTopSplitHeader, setHasTopSplitHeader] = useState(false);
+  const [restyleOpenId, setRestyleOpenId] = useState<string | null>(null);
+  const [restyleMin, setRestyleMin] = useState<string>("");
+  const [restyleMax, setRestyleMax] = useState<string>("");
+  const [restylePalette, setRestylePalette] = useState<string[]>([]);
+  const [restyleBusyId, setRestyleBusyId] = useState<string | null>(null);
+  const [restyleError, setRestyleError] = useState<string | null>(null);
   const overlayTrackRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
+  const sessionId = resolveSessionIdFromWorkspaceId(workspaceId);
+  const hasProbeableLayer = layers.some((l) => l.visible && Boolean(l.artifactId));
+
+  const openRestyleFor = (layer: GeeMapLayerItem) => {
+    if (restyleOpenId === layer.id) {
+      setRestyleOpenId(null);
+      setRestyleError(null);
+      return;
+    }
+    setRestyleOpenId(layer.id);
+    setRestyleMin(String(Number(layer.visMin ?? 0).toFixed(2)));
+    setRestyleMax(String(Number(layer.visMax ?? 1).toFixed(2)));
+    setRestylePalette(
+      Array.isArray(layer.palette) && layer.palette.length >= 2
+        ? layer.palette
+        : [...GEE_PALETTE_PRESETS[0].colors]
+    );
+    setRestyleError(null);
+  };
+
+  const applyRestyle = async (layer: GeeMapLayerItem, paletteOverride?: string[]) => {
+    if (!layer.artifactId) return;
+    const nextMin = Number.parseFloat(restyleMin.trim());
+    const nextMax = Number.parseFloat(restyleMax.trim());
+    if (!Number.isFinite(nextMin) || !Number.isFinite(nextMax) || nextMin >= nextMax) {
+      setRestyleError(t("mapWorkbench.gee.restyleInvalidRange"));
+      return;
+    }
+    const nextPalette = paletteOverride ?? restylePalette;
+    setRestyleBusyId(layer.id);
+    setRestyleError(null);
+    try {
+      const res = await geeRestyleLayer({
+        artifactId: layer.artifactId,
+        sessionId,
+        visMin: nextMin,
+        visMax: nextMax,
+        palette: nextPalette.length >= 2 ? nextPalette : undefined,
+      });
+      updateGeeMapLayer(
+        layer.id,
+        {
+          tileUrlTemplate: res.tile_url_template,
+          visMin: res.vis_min,
+          visMax: res.vis_max,
+          palette: res.palette,
+        },
+        workspaceId
+      );
+      setRestylePalette(res.palette);
+      setRestyleMin(String(res.vis_min));
+      setRestyleMax(String(res.vis_max));
+    } catch (err: any) {
+      setRestyleError(err?.message || t("mapWorkbench.gee.errorCallFailed"));
+    } finally {
+      setRestyleBusyId(null);
+    }
+  };
 
   const hasControlledPair = Boolean(
     swipeLeftLayer &&
@@ -378,18 +452,37 @@ export function GeeLayerStackHud({
         {panelOpen && (
           <div
             data-testid="gee-layer-stack-panel"
-            className="w-[300px] max-h-[300px] overflow-y-auto rounded-sp-modal border border-sp-line bg-sp-surface/95 p-3 shadow-overlay backdrop-blur-xl flex flex-col gap-2"
+            className="w-[328px] max-h-[360px] overflow-y-auto rounded-sp-modal border border-sp-line bg-sp-surface/95 p-3 shadow-overlay backdrop-blur-xl flex flex-col gap-2"
           >
             <div className="flex items-center justify-between gap-2 border-b border-sp-line pb-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-sp-text">
-                <Layers className="h-3.5 w-3.5 text-sp-accent" />
-                <span>
+              <div className="flex items-center gap-1 min-w-0 text-xs font-semibold text-sp-text">
+                <Layers className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+                <span className="truncate">
                   {hasLocalLayers
                     ? t("mapWorkbench.gee.unifiedLayerStackHeading", { count: layers.length })
                     : t("mapWorkbench.gee.layerStackHeading", { count: layers.length })}
                 </span>
               </div>
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 shrink-0">
+                {onToggleProbeMode && hasProbeableLayer && (
+                  <button
+                    type="button"
+                    data-testid="gee-toggle-probe-btn"
+                    aria-pressed={probeModeActive}
+                    aria-label={t("mapWorkbench.gee.probeToggleAria")}
+                    title={t("mapWorkbench.gee.probeToggleTitle")}
+                    onClick={onToggleProbeMode}
+                    className={cn(
+                      "h-6 px-2 rounded-full text-[13px] font-semibold border transition-colors cursor-pointer inline-flex items-center gap-1",
+                      probeModeActive
+                        ? "border-sp-accent bg-sp-accent/15 text-sp-accent"
+                        : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover"
+                    )}
+                  >
+                    <Crosshair className="h-3 w-3" />
+                    <span>{t("mapWorkbench.gee.probeToggleBtn")}</span>
+                  </button>
+                )}
                 {swipeableLayers.length >= 2 && (
                   <button
                     type="button"
@@ -441,7 +534,7 @@ export function GeeLayerStackHud({
                     data-testid={`gee-layer-item-${layer.id}`}
                     className="rounded-sp-card border border-sp-line bg-sp-surface p-2 flex flex-col gap-2"
                   >
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1 min-w-0">
                       <button
                         type="button"
                         aria-label={
@@ -461,11 +554,27 @@ export function GeeLayerStackHud({
                         )}
                       </button>
                       <span
-                        className="text-xs font-semibold text-sp-text truncate flex-1"
+                        className="text-xs font-semibold text-sp-text truncate flex-1 min-w-0"
                         title={formatCleanSwipeLayerTitle(layer.title)}
                       >
                         {formatCleanSwipeLayerTitle(layer.title)}
                       </span>
+                      {layer.artifactId && layer.tileUrlTemplate && (
+                        <button
+                          type="button"
+                          data-testid={`gee-restyle-toggle-${layer.id}`}
+                          title={t("mapWorkbench.gee.restyleToggleTitle")}
+                          aria-label={t("mapWorkbench.gee.restyleToggleAria", { title: layer.title })}
+                          aria-expanded={restyleOpenId === layer.id}
+                          onClick={() => openRestyleFor(layer)}
+                          className={cn(
+                            "h-5 w-5 rounded-sp-sm inline-flex items-center justify-center hover:bg-sp-hover cursor-pointer shrink-0",
+                            restyleOpenId === layer.id ? "text-sp-accent" : "text-sp-text-muted"
+                          )}
+                        >
+                          <Palette className="h-3 w-3" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         title={
@@ -614,6 +723,85 @@ export function GeeLayerStackHud({
                           {layer.unit && <span>{layer.unit}</span>}
                           <span>{Number(layer.visMax).toFixed(2)}</span>
                         </div>
+                      </div>
+                    )}
+
+                    {/* Dynamic Restyle Controls (reuses cached expression_dag on /maps) */}
+                    {restyleOpenId === layer.id && layer.artifactId && (
+                      <div
+                        data-testid={`gee-restyle-panel-${layer.id}`}
+                        className="mt-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2 flex flex-col gap-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-sp-text-secondary shrink-0">
+                            {t("mapWorkbench.gee.restylePaletteLabel")}
+                          </span>
+                          {GEE_PALETTE_PRESETS.map((preset) => (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              data-testid={`gee-restyle-palette-${preset.id}`}
+                              disabled={restyleBusyId === layer.id}
+                              onClick={() => {
+                                setRestylePalette([...preset.colors]);
+                                void applyRestyle(layer, [...preset.colors]);
+                              }}
+                              title={preset.label}
+                              className={cn(
+                                "h-5 rounded-sp-sm border px-2 inline-flex items-center gap-1 cursor-pointer hover:border-sp-accent disabled:opacity-50",
+                                restylePalette.join(",") === preset.colors.join(",")
+                                  ? "border-sp-accent bg-sp-accent/10 text-sp-accent"
+                                  : "border-sp-line bg-sp-surface text-sp-text-secondary"
+                              )}
+                            >
+                              <span
+                                className="h-2 w-5 rounded-full"
+                                style={{
+                                  background: `linear-gradient(to right, ${preset.colors.join(", ")})`,
+                                }}
+                              />
+                              <span className="text-xs">{preset.label}</span>
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            step="any"
+                            aria-label={t("mapWorkbench.gee.restyleMinLabel")}
+                            data-testid={`gee-restyle-min-${layer.id}`}
+                            value={restyleMin}
+                            onChange={(e) => setRestyleMin(e.currentTarget.value)}
+                            className="w-16 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono text-[13px] text-sp-text"
+                          />
+                          <span className="text-sp-text-muted">–</span>
+                          <input
+                            type="number"
+                            step="any"
+                            aria-label={t("mapWorkbench.gee.restyleMaxLabel")}
+                            data-testid={`gee-restyle-max-${layer.id}`}
+                            value={restyleMax}
+                            onChange={(e) => setRestyleMax(e.currentTarget.value)}
+                            className="w-16 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono text-[13px] text-sp-text"
+                          />
+                          <button
+                            type="button"
+                            data-testid={`gee-restyle-apply-${layer.id}`}
+                            disabled={restyleBusyId === layer.id}
+                            onClick={() => void applyRestyle(layer)}
+                            className="ml-auto h-6 rounded-sp-sm bg-sp-accent-fill px-2 text-[13px] font-semibold text-sp-accent-ink hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {restyleBusyId === layer.id && (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            )}
+                            <span>{t("mapWorkbench.gee.restyleApplyBtn")}</span>
+                          </button>
+                        </div>
+                        {restyleError && (
+                          <div role="alert" className="text-xs text-sp-danger-text">
+                            {restyleError}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

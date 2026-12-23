@@ -2551,3 +2551,135 @@ test("P1-1: quota confirmation download posts session id and originating event s
   assert.equal(dlCall.origin_event_seq, 15);
   assert.equal(dlCall.origin_run_id, "run-quota");
 });
+
+test("P2-S4: GeeLayerStackHud dynamic restyle updates store & validates range, probe button toggles", async () => {
+  const calls: Array<Record<string, any>> = [];
+  setGeeQueryInvokerForTest(async (req) => {
+    calls.push(req);
+    if (req.dataset === "gee_restyle_layer") {
+      return {
+        ok: true,
+        dataset: "gee_restyle_layer",
+        artifact_id: req.gee_params.artifact_id,
+        tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
+        vis_min: req.gee_params.vis_min,
+        vis_max: req.gee_params.vis_max,
+        palette: req.gee_params.palette,
+        legend_label: "0.00 – 0.85 NDVI",
+      };
+    }
+    return { ok: true };
+  });
+
+  pushGeeMapLayer(
+    {
+      id: "art-restyle-1",
+      artifactId: "art-restyle-1",
+      title: "Hefei NDVI 2024",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "index",
+      bbox: [117.18, 31.78, 117.32, 31.90],
+      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/orig/tiles/{z}/{x}/{y}",
+      visMin: -0.2,
+      visMax: 0.8,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+    },
+    false,
+    "agent:sess-p2s4"
+  );
+
+  let probeToggled = 0;
+  const view = render(
+    <GeeLayerStackHud
+      workspaceId="agent:sess-p2s4"
+      probeModeActive={false}
+      onToggleProbeMode={() => {
+        probeToggled += 1;
+      }}
+    />
+  );
+
+  fireEvent.click(view.getByTestId("gee-toggle-probe-btn"));
+  assert.equal(probeToggled, 1);
+
+  fireEvent.click(view.getByTestId("gee-restyle-toggle-art-restyle-1"));
+  assert.ok(view.getByTestId("gee-restyle-panel-art-restyle-1"));
+
+  // Invalid range must show alert and skip backend call
+  fireEvent.change(view.getByTestId("gee-restyle-min-art-restyle-1"), { target: { value: "0.9" } });
+  fireEvent.change(view.getByTestId("gee-restyle-max-art-restyle-1"), { target: { value: "0.5" } });
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-restyle-apply-art-restyle-1"));
+  });
+  assert.equal(calls.length, 0);
+  assert.ok(view.getByRole("alert"));
+
+  // Valid range + Viridis preset calls gee_restyle_layer with session_id and updates store
+  fireEvent.change(view.getByTestId("gee-restyle-min-art-restyle-1"), { target: { value: "0.0" } });
+  fireEvent.change(view.getByTestId("gee-restyle-max-art-restyle-1"), { target: { value: "0.85" } });
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-restyle-palette-viridis"));
+  });
+  await settle(40);
+  const restyleCall = calls.find((c) => c.dataset === "gee_restyle_layer");
+  assert.ok(restyleCall, "gee_restyle_layer must be called");
+  assert.equal(restyleCall.session_id, "sess-p2s4");
+  assert.equal(restyleCall.gee_params.artifact_id, "art-restyle-1");
+  assert.equal(restyleCall.gee_params.vis_min, 0);
+  assert.equal(restyleCall.gee_params.vis_max, 0.85);
+  const updated = getGeeLayerStoreSnapshot("agent:sess-p2s4").layers[0];
+  assert.equal(
+    updated.tileUrlTemplate,
+    "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}"
+  );
+  assert.equal(updated.visMin, 0);
+  assert.equal(updated.visMax, 0.85);
+  assert.deepEqual(updated.palette, ["#440154", "#31688e", "#35b779", "#fde725"]);
+});
+
+test("P2-S4: GeeScriptConfirmCard renders healing log and EECU badge", async () => {
+  setGeeQueryInvokerForTest(async (req) => {
+    if (req.dataset === "gee_artifact_get") {
+      return {
+        artifact_id: "art-heal-1",
+        title: "Hangzhou NDVI",
+        dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index",
+        bbox: [120.1, 30.2, 120.22, 30.3],
+        vis_min: -0.2,
+        vis_max: 0.9,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+        stats: { mean: 0.41 },
+        estimated_eecu_seconds: 12.34,
+        healing_log: [
+          { action: "relax_cloud_threshold", error_class: "EmptyCollection", detail: { to: 85 } },
+          { action: "expand_date_window", error_class: "EmptyCollection", detail: { delta_days: 7 } },
+          { action: "escalate_tile_scale", error_class: "MemoryLimitExceeded", detail: { to: 4 } },
+        ],
+        created_at: 1700000000,
+      };
+    }
+    return { ok: true };
+  });
+
+  const view = render(
+    <GeeScriptConfirmCard
+      toolId="gee_cloud_analyze"
+      summary={{
+        ok: true,
+        artifact_id: "art-heal-1",
+        title: "Hangzhou NDVI",
+        stats: { mean: 0.41 },
+      }}
+    />
+  );
+  await settle(60);
+  const strip = view.getByTestId("gee-healing-strip");
+  assert.ok(strip.textContent?.includes("85%"));
+  assert.ok(strip.textContent?.includes("±7"));
+  assert.ok(strip.textContent?.includes("tileScale -> 4"));
+  const badge = view.getByTestId("gee-eecu-badge");
+  assert.ok(badge.textContent?.includes("12.34"));
+});

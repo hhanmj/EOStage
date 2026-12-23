@@ -20,6 +20,7 @@ import {
   pushGeeArtifactToMap,
   type GeeArtifactRecord,
   type GeeDataLayerRecord,
+  type GeeHealingEvent,
   type GeeScriptReviewFinding,
   type GeeTimeSeriesWindow,
 } from "@/lib/geeCloudSuiteClient";
@@ -107,6 +108,78 @@ function renderProvenanceStrip(
           <span className="font-mono">· {record.verification_status}</span>
         )}
       </div>
+    </div>
+  );
+}
+
+function formatHealingEventLabel(ev: GeeHealingEvent, t: TranslateFn): string {
+  const d = ev.detail ?? {};
+  switch (ev.action) {
+    case "escalate_tile_scale":
+      return t("agent.gee.healingTileScale", { to: String(d.to ?? "?") });
+    case "relax_cloud_threshold":
+      return t("agent.gee.healingCloudRelax", { to: String(d.to ?? "?") });
+    case "expand_date_window":
+      return t("agent.gee.healingWindowExpand", { days: String(d.delta_days ?? "?") });
+    case "spatial_chunked_reduce":
+      return t("agent.gee.healingQuadtree");
+    case "throttle_concurrency":
+      return t("agent.gee.healingThrottle", { to: String(d.to ?? "?") });
+    case "script_whitelist_retry":
+      return t("agent.gee.healingScriptRetry", { to: String(d.to ?? "?") });
+    case "empty_exhausted_suggestion":
+      return t("agent.gee.healingEmptyExhausted");
+    default:
+      return ev.action;
+  }
+}
+
+function renderHealingAndEecuStrip(
+  healingLogRaw: unknown,
+  estimatedEecuRaw: unknown,
+  t: TranslateFn
+): React.ReactNode {
+  const healingLog: GeeHealingEvent[] = Array.isArray(healingLogRaw)
+    ? healingLogRaw.filter(
+        (ev): ev is GeeHealingEvent =>
+          Boolean(ev && typeof ev === "object" && typeof (ev as GeeHealingEvent).action === "string")
+      )
+    : [];
+  const eecu =
+    typeof estimatedEecuRaw === "number" && Number.isFinite(estimatedEecuRaw) && estimatedEecuRaw > 0
+      ? estimatedEecuRaw
+      : null;
+  if (healingLog.length === 0 && eecu === null) {
+    return null;
+  }
+  return (
+    <div
+      data-testid="gee-healing-strip"
+      className="rounded-sp-md border border-sp-line bg-sp-surface-muted px-3 py-2 flex flex-wrap items-center gap-2 text-xs text-sp-text-secondary"
+    >
+      {eecu !== null && (
+        <span
+          data-testid="gee-eecu-badge"
+          className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0 font-mono text-xs text-sp-text"
+        >
+          {t("agent.gee.eecuEstimateBadge", { seconds: eecu.toFixed(2) })}
+        </span>
+      )}
+      {healingLog.length > 0 && (
+        <>
+          <span className="font-semibold text-sp-text">
+            {t("agent.gee.healingHeading", { count: healingLog.length })}
+          </span>
+          {healingLog.map((ev, idx) => (
+            <span
+              key={`${ev.action}-${idx}`}
+              className="rounded-sp-sm bg-sp-warning-bg text-sp-warning-text px-2 py-0 text-xs"
+            >
+              {formatHealingEventLabel(ev, t)}
+            </span>
+          ))}
+        </>
+      )}
     </div>
   );
 }
@@ -984,7 +1057,17 @@ export function GeeScriptConfirmCard({
         t
       )}
 
-      {artifact && (artifact.tile_url_template || artifact.preview_data_url) && (
+      {renderHealingAndEecuStrip(
+        artifact?.healing_log?.length
+          ? artifact.healing_log
+          : effectiveSummary?.healing_log ?? summary?.healing_log,
+        artifact?.estimated_eecu_seconds ??
+          effectiveSummary?.estimated_eecu_seconds ??
+          summary?.estimated_eecu_seconds,
+        t
+      )}
+
+      {artifact && (artifact.tile_url_template || artifact.preview_data_url || artifact.vector_geojson) && (
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <button
             type="button"
