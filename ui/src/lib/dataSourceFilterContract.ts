@@ -16,6 +16,12 @@ export interface DataSourceFilterSpec {
   supportsFrame?: boolean;
   supportsTrackFrame?: boolean;
   supportsEarthquakeRange?: boolean;
+  /** SWOT L2 HR Hydrology domain-specific filters (subproduct/subtype). */
+  supportsSwotSubproduct?: boolean;
+  /** SWOT L2 HR Hydrology orbital filters (cycle 1-999, pass 1-584). */
+  supportsSwotCyclePass?: boolean;
+  /** SWOT L2 HR Hydrology continent pass-region filter. */
+  supportsSwotContinent?: boolean;
   unregistered?: boolean;
 }
 
@@ -74,6 +80,15 @@ const TEMPORAL_RANGE_AOI_SPEC: DataSourceFilterSpec = {
 const STATIC_AOI_SPEC: DataSourceFilterSpec = {
   aoiMode: "required",
   timeMode: "none",
+};
+
+const SWOT_L2_HR_SPEC: DataSourceFilterSpec = {
+  aoiMode: "required",
+  timeMode: "range",
+  supportsTrack: false,
+  supportsSwotSubproduct: true,
+  supportsSwotCyclePass: true,
+  supportsSwotContinent: true,
 };
 
 const GLOBAL_RANGE_SPEC: DataSourceFilterSpec = {
@@ -240,6 +255,8 @@ export const DATA_SOURCE_FILTER_REGISTRY: Readonly<Record<string, DataSourceFilt
   "science.sentinel-2.l1c.v1": TEMPORAL_RANGE_AOI_SPEC,
   "science.sentinel-2.l2a.v1": TEMPORAL_RANGE_AOI_SPEC,
   "science.sentinel-3.standard.v1": TEMPORAL_RANGE_AOI_SPEC,
+  "science.swot.l2-hr.hydrology.v1": SWOT_L2_HR_SPEC,
+  swot_l2_hydrology: SWOT_L2_HR_SPEC,
   "search.optical.hls.l30.v2": TEMPORAL_RANGE_AOI_SPEC,
   "search.optical.hls.s30.v2": TEMPORAL_RANGE_AOI_SPEC,
   "search.optical.landsat.c2-l2.v1": TEMPORAL_RANGE_AOI_SPEC,

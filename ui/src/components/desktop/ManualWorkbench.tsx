@@ -29,6 +29,7 @@ import {
   MessageSquarePlus,
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
+import { countHiddenContinentalPassSwotFootprints } from "@/lib/asfFullSceneTask";
 import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StableButtonLabel } from "@/components/ui/button";
@@ -2467,6 +2468,18 @@ export function ManualWorkbench({
                 </button>
               </div>
             )}
+          </div>
+        )}
+
+        {/* 大陆级 SWOT Pass 范围默认隐藏提示条 */}
+        {countHiddenContinentalPassSwotFootprints(scenes) > 0 && (
+          <div
+            data-testid="swot-continental-pass-hint"
+            role="note"
+            className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary"
+          >
+            <Info className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+            <span className="truncate">{t("mapWorkbench.results.swotContinentalPassHint")}</span>
           </div>
         )}
 

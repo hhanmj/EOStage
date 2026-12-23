@@ -1223,13 +1223,18 @@ pub(crate) fn filter_open_geodata_items_by_aoi(
         return;
     };
     items.retain(|item| {
-        if let Some(geom_obj) = item
-            .get("geometry")
-            .and_then(closed_geojson_geometry_for_aoi_check)
-        {
-            if insar_core::validated_polygonal_geojson(&geom_obj).is_some() {
-                return prepared.intersects_footprint(&geom_obj);
+        // Fail closed: an item whose own footprint is present but not a valid
+        // polygonal geometry is dropped instead of silently falling back to
+        // its bounding box, and an item with neither a valid footprint nor a
+        // usable bounding box is dropped instead of passing the AOI filter.
+        if let Some(raw_geom) = item.get("geometry").filter(|geom| !geom.is_null()) {
+            let Some(geom_obj) = closed_geojson_geometry_for_aoi_check(raw_geom) else {
+                return false;
+            };
+            if insar_core::validated_polygonal_geojson(&geom_obj).is_none() {
+                return false;
             }
+            return prepared.intersects_footprint(&geom_obj);
         }
         if let Some(arr) = item.get("bbox").and_then(Value::as_array) {
             if arr.len() >= 4 {
@@ -1251,7 +1256,7 @@ pub(crate) fn filter_open_geodata_items_by_aoi(
                 }
             }
         }
-        true
+        false
     });
 }
 
@@ -3391,6 +3396,8 @@ pub(crate) mod gem_active_faults_catalog;
 pub(crate) mod mpc_s1_rtc_catalog;
 #[path = "opera_rtc_catalog.rs"]
 pub(crate) mod opera_rtc_catalog;
+#[path = "swot_l2_catalog.rs"]
+pub(crate) mod swot_l2_catalog;
 
 pub(crate) fn xyz_source_max_zoom(source_key: &str) -> u32 {
     if wayback::parse_wayback_version_id(source_key).is_some() {
@@ -12200,6 +12207,25 @@ pub(crate) fn stream_http_to_validated_dest<F>(
 where
     F: FnOnce(&mut fs::File) -> Result<(), String>,
 {
+    stream_http_to_validated_dest_with_path(resp, dest, max_bytes, context_tag, |file, _| {
+        validator(file)
+    })
+}
+
+/// Same as [`stream_http_to_validated_dest`] but hands the validator the
+/// unique staging path beside `dest` too, so a caller can run path-based
+/// checks (checksum, structural probe) on the un-promoted bytes before the
+/// existing destination is replaced.
+pub(crate) fn stream_http_to_validated_dest_with_path<F>(
+    resp: reqwest::blocking::Response,
+    dest: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    validator: F,
+) -> Result<u64, String>
+where
+    F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
+{
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -12211,7 +12237,7 @@ where
     let staging_path = make_unique_tmp_path(parent, stem, "download.tmp");
     let (mut open_file, written) =
         stream_http_to_verified_open_file(resp, &staging_path, max_bytes, context_tag)?;
-    if let Err(err) = validator(&mut open_file) {
+    if let Err(err) = validator(&mut open_file, &staging_path) {
         drop(open_file);
         let _ = fs::remove_file(&staging_path);
         return Err(err);
@@ -16755,9 +16781,19 @@ const GEODATA_PREVIEW_ALLOWED_HOSTS: &[&str] = &[
     "sentinel-s1-l1c.s3.eu-central-1.amazonaws.com",
     "sentinel-s1-l1c.s3.amazonaws.com",
     "gws-access.jasmin.ac.uk",
+    "ims.cr.usgs.gov",
+    "earthexplorer.usgs.gov",
+    "archive.swot.podaac.earthdata.nasa.gov",
+    "archive.podaac.earthdata.nasa.gov",
+    "data.podaac.earthdatacloud.nasa.gov",
+    "data.lpdaac.earthdatacloud.nasa.gov",
+    "podaac-tools.jpl.nasa.gov",
 ];
 const GEODATA_PREVIEW_CACHE_MAX_ENTRIES: usize = 64;
 const GEODATA_PREVIEW_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Timeout for the proxied Earthdata quicklook fallback (never the 30-minute
+/// science-transfer timeout).
+const PREVIEW_EDL_TIMEOUT_SECS: u64 = 20;
 
 #[derive(Default)]
 struct GeodataPreviewCache {
@@ -16852,8 +16888,40 @@ pub fn fetch_allowlisted_preview_data_url(
         10,
         None,
     )?;
-    let data_url = fetch_preview_png_data_url(&hop.client, &key)
-        .ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
+    let maybe_data_url = fetch_preview_png_data_url(&hop.client, &key).or_else(|| {
+        let host = validated.host_str().unwrap_or("").to_ascii_lowercase();
+        let is_nasa_edl_host = host.ends_with(".earthdata.nasa.gov")
+            || host.ends_with(".earthdatacloud.nasa.gov")
+            || host.ends_with(".jpl.nasa.gov");
+        if !is_nasa_edl_host {
+            return None;
+        }
+        let auth = resolve_earthdata_auth_materials("PREVIEW_EDL_AUTH_UNAVAILABLE").ok()?;
+        // Previews are small quicklook images: bound the proxied Earthdata
+        // fallback to a preview timeout instead of the 30-minute transfer one.
+        let resp = execute_edl_manual_get_with_loopback_timeout(
+            app_data_dir,
+            &key,
+            &auth,
+            "PREVIEW_EDL_AUTH_REJECTED",
+            false,
+            PREVIEW_EDL_TIMEOUT_SECS,
+        )
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        if let Some(len) = resp.content_length() {
+            if !(16..=2_500_000).contains(&len) {
+                return None;
+            }
+        }
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(65_536);
+        resp.take(2_500_001).read_to_end(&mut bytes).ok()?;
+        preview_bytes_to_data_url(&bytes)
+    });
+    let data_url = maybe_data_url.ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
     if let Ok(mut guard) = geodata_preview_cache().lock() {
         guard.insert(key, data_url.clone());
     }
@@ -17760,6 +17828,24 @@ fn execute_edl_manual_get_with_loopback(
     auth_err_msg: &str,
     allow_debug_loopback: bool,
 ) -> Result<reqwest::blocking::Response, String> {
+    execute_edl_manual_get_with_loopback_timeout(
+        app_data_dir,
+        data_url,
+        auth,
+        auth_err_msg,
+        allow_debug_loopback,
+        1800,
+    )
+}
+
+fn execute_edl_manual_get_with_loopback_timeout(
+    app_data_dir: &Path,
+    data_url: &str,
+    auth: &EarthdataAuthMaterials,
+    auth_err_msg: &str,
+    allow_debug_loopback: bool,
+    timeout_secs: u64,
+) -> Result<reqwest::blocking::Response, String> {
     let mut current_url = data_url.to_owned();
     let cookie_jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
     for hop_idx in 0..10 {
@@ -17779,7 +17865,7 @@ fn execute_edl_manual_get_with_loopback(
             &parsed_url,
             Some(host_guard),
             allow_debug_loopback,
-            1800,
+            timeout_secs,
             Some(cookie_jar.clone()),
         )?;
         let host = hop.host.as_str();
@@ -18524,6 +18610,9 @@ pub(crate) fn preflight_validate_open_geodata_request(
         }
         "gem_active_faults" => {
             gem_active_faults_catalog::validate_gem_active_faults_request_stateless(req)?;
+        }
+        "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => {
+            swot_l2_catalog::validate_swot_l2_request_stateless(req)?;
         }
         _ => {}
     }
@@ -28698,8 +28787,11 @@ pub fn execute_open_geodata_query_with_progress(
         "gem_active_faults" => {
             gem_active_faults_catalog::execute_gem_active_faults_query(app_data_dir, req)
         }
+        "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => {
+            swot_l2_catalog::execute_swot_l2_query(app_data_dir, req)
+        }
         other => Err(format!(
-            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / opera_rtc_s1 / mpc_s1_rtc / gem_active_faults / usgs_declass / bhoonidhi_eos04_mrs_l2b / bhoonidhi_resourcesat_liss4 / bhoonidhi_irs1a_liss / bhoonidhi_eos04_sm)"
+            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / opera_rtc_s1 / mpc_s1_rtc / gem_active_faults / usgs_declass / swot_l2_hydrology / bhoonidhi_eos04_mrs_l2b / bhoonidhi_resourcesat_liss4 / bhoonidhi_irs1a_liss / bhoonidhi_eos04_sm)"
         )),
     }
 }
@@ -31832,6 +31924,9 @@ pub fn maybe_record_geodata_download_task_on_service(
                     | "modis_ndvi" | "sentinel_5p" | "mpc_s1_rtc" => "MPC_SCIENCE",
                     "asf_cmr_science" | "opera_disp_s1" | "opera_rtc_s1" | "aria_s1_gunw"
                     | "nisar_asf_cmr" | "nisar_products" => "ASF_CMR",
+                    "swot_l2_hydrology" | "swot_l2_hr" | "science.swot.l2-hr.hydrology.v1" => {
+                        "NASA_PODAAC_CMR"
+                    }
                     "nasa_black_marble" | "black_marble" | "viirs_black_marble" => "NASA_LAADS_CMR",
                     "nasa_emit" | "emit" | "emit_l2a" | "nasa_ecostress" | "ecostress"
                     | "ecostress_l2t" => "NASA_LPDAAC_CMR",
@@ -32143,21 +32238,30 @@ fn bind_aws_filename_identity(safe_fname: &str, id_tag: &str) -> String {
 }
 
 fn validate_required_bbox(raw_bbox: Option<[f64; 4]>, dataset: &str) -> Result<[f64; 4], String> {
+    validate_required_bbox_with_antimeridian(raw_bbox, dataset, false)
+}
+
+/// `allow_antimeridian` accepts `west > east` as a valid research area that
+/// crosses the 180° meridian (the CMR `bounding_box` convention).
+fn validate_required_bbox_with_antimeridian(
+    raw_bbox: Option<[f64; 4]>,
+    dataset: &str,
+    allow_antimeridian: bool,
+) -> Result<[f64; 4], String> {
     let bb = raw_bbox.ok_or_else(|| {
         format!("MISSING_BBOX: 数据集 {dataset} 需要明确的空间范围 bbox=[west, south, east, north]")
     })?;
     let [w, s, e, n] = bb;
-    if !w.is_finite()
-        || !s.is_finite()
-        || !e.is_finite()
-        || !n.is_finite()
-        || w < -180.0
-        || e > 180.0
-        || s < -90.0
-        || n > 90.0
-        || w >= e
-        || s >= n
-    {
+    let longitude_ok = w.is_finite()
+        && e.is_finite()
+        && w >= -180.0
+        && e <= 180.0
+        && if allow_antimeridian {
+            (w < e) || (w > e && (w - e) < 360.0)
+        } else {
+            w < e
+        };
+    if !longitude_ok || !s.is_finite() || !n.is_finite() || s < -90.0 || n > 90.0 || s >= n {
         return Err(format!(
             "INVALID_BBOX: 数据集 {dataset} 的空间范围 bbox={bb:?} 非法（需满足 -180<=west<east<=180, -90<=south<north<=90）"
         ));

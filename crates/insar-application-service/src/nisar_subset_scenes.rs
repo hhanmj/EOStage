@@ -472,6 +472,8 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
         release_tier: source.release_tier.clone(),
         short_name: short_name.to_owned(),
         collection_concept_id: Some(collection_concept_id.to_owned()),
+        checksum_algorithm: source.checksum_algorithm.clone(),
+        checksum_value: source.checksum_value.clone(),
     };
     let mut item = super::asf_full_scene_task::snapshot_item(&full_scene)
         .map_err(|error| invalid(error.message_zh))?;

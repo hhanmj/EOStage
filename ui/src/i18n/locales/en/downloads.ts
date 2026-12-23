@@ -267,6 +267,7 @@ export const downloads: Messages["downloads"] = {
     OPTICAL_SENTINEL_2_L2A: "Sentinel-2 L2A optical imagery",
     OPTICAL_SENTINEL_2_L1C: "Sentinel-2 L1C optical imagery",
     OPTICAL_SENTINEL_3_STANDARD: "Sentinel-3 standard optical products",
+    SWOT_L2_HYDROLOGY: "SWOT L2 Land Hydrology",
   },
   row: {
     failed: "Failed",
@@ -332,6 +333,7 @@ export const downloads: Messages["downloads"] = {
     scienceOrbitAsc: "Ascending",
     scienceOrbitDesc: "Descending",
     scienceTrack: "Track {value}",
+    sciencePass: "Pass {value}",
     scienceBands: "Bands {value}",
     scienceFullBands: "Full bands",
     sciencePlatform: "Platform {value}",
@@ -371,6 +373,10 @@ export const downloads: Messages["downloads"] = {
     retrySceneTooltip: "Retry this scene",
     cancelSceneAria: "Cancel {scene}",
     cancelSceneTooltip: "Cancel this scene",
+    loadToMap: "Load to Map",
+    loadToMapAria: "Load {scene} into map layers",
+    loadToMapTooltip: "Load delivered science file directly into the map layer stack",
+    loadedToMapNotice: "Loaded into map layers: {name}",
   },
   conflictCleanup: {
     summary: "{amount} old temporary files · {size}",

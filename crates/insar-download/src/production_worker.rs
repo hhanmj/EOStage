@@ -12,7 +12,8 @@ use insar_core::{
 };
 use insar_provider::asf::client::AsfHttpClient;
 use insar_provider::asf::download::{
-    resolve_asf_download, resolve_frozen_asf_asset, ResolvedDownloadSource,
+    resolve_asf_download, resolve_frozen_asf_asset, resolve_frozen_asf_asset_with_loopback,
+    ResolvedDownloadSource,
 };
 use insar_provider::orbit_download::OrbitHttpClient;
 use insar_provider::usgs_m2m::UsgsM2mSession;
@@ -980,6 +981,8 @@ pub struct ProductionDownloadWorker {
     nisar_writer_long_wait_after: Option<Duration>,
     #[cfg(test)]
     bypass_earthdata_auth_for_test: bool,
+    #[cfg(test)]
+    allow_loopback_frozen_url_for_test: bool,
     #[cfg(feature = "nisar-subset-production")]
     live_evidence: Option<Arc<NisarLiveAcceptanceEvidenceSink>>,
     #[cfg(feature = "nisar-subset-live-acceptance")]
@@ -1213,6 +1216,8 @@ impl ProductionDownloadWorker {
             nisar_writer_long_wait_after: None,
             #[cfg(test)]
             bypass_earthdata_auth_for_test: false,
+            #[cfg(test)]
+            allow_loopback_frozen_url_for_test: false,
             #[cfg(feature = "nisar-subset-production")]
             live_evidence: None,
             #[cfg(feature = "nisar-subset-live-acceptance")]
@@ -4540,8 +4545,19 @@ impl ProductionDownloadWorker {
                         .item
                         .payload
                         .get("file_size_remote")
-                        .and_then(serde_json::Value::as_u64);
-                    resolve_frozen_asf_asset(&work.item.item_id, url, &file_name, expected_size)
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&size| size > 0);
+                    #[cfg(test)]
+                    let allow_loopback = self.allow_loopback_frozen_url_for_test;
+                    #[cfg(not(test))]
+                    let allow_loopback = false;
+                    resolve_frozen_asf_asset_with_loopback(
+                        &work.item.item_id,
+                        url,
+                        &file_name,
+                        expected_size,
+                        allow_loopback,
+                    )
                 }
             }
         };
@@ -4763,14 +4779,28 @@ impl ProductionDownloadWorker {
             Ok(guard) => guard,
             Err(error) => return Self::destination_lease_failure(&work, &destination, error),
         };
+        let is_swot_hydrology = work
+            .task
+            .query
+            .get("resource_id")
+            .and_then(serde_json::Value::as_str)
+            == Some("science.swot.l2-hr.hydrology.v1")
+            || work
+                .item
+                .metadata
+                .get("dataset")
+                .and_then(serde_json::Value::as_str)
+                == Some("science.swot.l2-hr.hydrology.v1");
         // Downloader D3: an existing planned file is decided before
         // credentials, sessions and network admission.
+        let legacy_checksum = legacy_item_checksum(&work);
+        let strict_part_context = is_swot_hydrology || legacy_checksum.is_some();
         let gate_request = GateRequest {
             work: &work,
             destination: &destination,
             file_name: &resolved.file_name,
             authoritative_size: resolved.expected_size,
-            checksum: None,
+            checksum: legacy_checksum.as_ref(),
             reuse_needs_validation: false,
             store,
             control: &control,
@@ -4779,6 +4809,25 @@ impl ProductionDownloadWorker {
             Ok(passage) => passage,
             Err(result) => return *result,
         };
+        if passage.deferred_reuse.is_some() && destination.exists() {
+            // A reusable existing file the validated route may not finish on
+            // its evidence alone must never be overwritten by a fresh download:
+            // keep its bytes under a conflict name first.
+            if crate::local_reuse::quarantine_conflict(
+                &destination,
+                &crate::local_reuse::conflict_stamp(&timestamp_now()),
+            )
+            .is_err()
+            {
+                return failure_result(
+                    &work,
+                    destination,
+                    "LOCAL_REUSE_QUARANTINE_FAILED",
+                    "已有文件无法改名另存（可能被占用或无权限），未改动",
+                    true,
+                );
+            }
+        }
         let request = match TransferRequest::new(
             work.task.task_id.clone(),
             work.item.item_id.clone(),
@@ -4796,7 +4845,9 @@ impl ProductionDownloadWorker {
                     false,
                 );
             }
-        };
+        }
+        .with_checksum(legacy_checksum.clone())
+        .with_strict_part_context(strict_part_context);
         #[cfg(test)]
         let bypass_burst_auth_for_test = burst_asset && self.bypass_earthdata_auth_for_test;
         #[cfg(not(test))]
@@ -4888,12 +4939,29 @@ impl ProductionDownloadWorker {
             });
         }
         classify_asf_dataset_access_restriction(&work, &mut result.failure);
-        let outcome = if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled() {
-            DownloadOutcome::Cancelled
-        } else {
-            result.outcome
-        };
+        let mut outcome =
+            if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled() {
+                DownloadOutcome::Cancelled
+            } else {
+                result.outcome
+            };
         let landed_sha256 = self.transfer.take_landed_sha256(&destination);
+        if outcome == DownloadOutcome::Completed && is_swot_hydrology {
+            let intact = matches!(
+                crate::probe_existing_path(&destination),
+                Ok(crate::StructuralIntegrity::Intact)
+            );
+            if !intact {
+                let _ = std::fs::remove_file(&destination);
+                outcome = DownloadOutcome::Failed;
+                result.failure = Some(DownloadFailure {
+                    code: "DL002".to_string(),
+                    reason_zh: "SWOT 水文产品文件结构校验未通过（非合法 ZIP/NetCDF-4 归档或内容截断），已拦截损坏文件落盘。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+        }
         if outcome == DownloadOutcome::Completed {
             record_local_landing(&gate_request, passage, landed_sha256);
         }
@@ -4907,6 +4975,24 @@ impl ProductionDownloadWorker {
             failure: result.failure,
             finished_at: timestamp_now(),
         }
+    }
+}
+
+/// The Provider checksum a frozen legacy item carries in its metadata (for
+/// example the SWOT CMR UMM-G granule checksum captured at search time).
+fn legacy_item_checksum(work: &DownloadWork) -> Option<ExpectedChecksum> {
+    match (
+        work.item
+            .metadata
+            .get("checksum_algorithm")
+            .and_then(serde_json::Value::as_str),
+        work.item
+            .metadata
+            .get("checksum_value")
+            .and_then(serde_json::Value::as_str),
+    ) {
+        (Some(algorithm), Some(value)) => ExpectedChecksum::new(algorithm, value).ok(),
+        _ => None,
     }
 }
 

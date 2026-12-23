@@ -1194,6 +1194,8 @@ pub(crate) fn application_earthdata_route_ids() -> &'static [&'static str] {
         "route.laads.nasa.black-marble.download.v1",
         "route.lpdaac.nasa.emit.download.v1",
         "route.lpdaac.nasa.ecostress.download.v1",
+        // SWOT L2 HR terrestrial hydrology (PO.DAAC / Earthdata archive).
+        "route.podaac.swot-l2-hr.archive.v1",
     ]
 }
 

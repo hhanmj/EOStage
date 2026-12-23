@@ -61,7 +61,8 @@ fn account_for_provider(provider: &str) -> Option<AccountId> {
         "nisar-dem.asf.earthdata"
         | "opera.lpdaac.earthdata"
         | "nasa.laads.earthdata"
-        | "nasa.lpdaac.earthdata" => Some(AccountId::Earthdata),
+        | "nasa.lpdaac.earthdata"
+        | "nasa.podaac.earthdata" => Some(AccountId::Earthdata),
         "copernicus.dataspace.odata" => Some(AccountId::Cdse),
         "usgs.eros.m2m" => Some(AccountId::UsgsM2m),
         "microsoft.planetary-computer" => Some(AccountId::Mpc),

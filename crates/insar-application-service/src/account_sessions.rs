@@ -163,7 +163,9 @@ pub(crate) fn account_display_name(account: &AccountId) -> &'static str {
 
 fn provider_account(provider_id: &str) -> Option<AccountId> {
     match provider_id {
-        "asf.nasa.earthdata" | "asf.catalog" => Some(AccountId::Earthdata),
+        "asf.nasa.earthdata" | "asf.catalog" | "nasa.podaac.earthdata" => {
+            Some(AccountId::Earthdata)
+        }
         "copernicus.dataspace.odata" => Some(AccountId::Cdse),
         "usgs.eros.m2m" => Some(AccountId::UsgsM2m),
         "isro.nrsc.bhoonidhi" => Some(AccountId::Bhoonidhi),

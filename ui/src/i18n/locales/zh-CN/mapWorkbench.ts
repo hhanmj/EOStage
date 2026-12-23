@@ -214,6 +214,7 @@ export const mapWorkbench = {
     mapHiddenGroupsBanner: "地图已隐藏 {count} 组范围",
     mapSoloGroupBanner: "地图仅显示 1 组范围（已隐藏 {count} 组）",
     restoreAllMapGroups: "恢复全部显示",
+    swotContinentalPassHint: "大陆级 Pass 范围已默认隐藏（悬停或选中条目可查看）",
 
     checkedNone: "已勾选 0",
     checkedKnown: "已勾选 {checked}（{size}）",
@@ -500,7 +501,7 @@ export const mapWorkbench = {
     dedicatedDownloadSaved: "{source}：已加入下载中心并落盘至 {path}",
     taskRecordSaveFailed: "下载记录写入失败",
     downloadSavedButRecordFailed: "{base}（任务记录未能保存：{error}）",
-    authHintEarthdataScience: " · 点击行内下载可拉取原始科学影像（需 NASA Earthdata 账号）",
+    authHintEarthdataScience: " · 点击行内下载可拉取原始科学数据（需 NASA Earthdata 账号）",
     authHintDlrEnmap: " · 仅支持公开目录检索（原始影像受 DLR EOC CAS 保护，请前往 https://eoweb.dlr.de 下载）",
     authHintNisarOrbit: " · 点击行内下载可拉取 .xml 轨道历书（需 NASA Earthdata 账号）",
     authHintCdsePod: " · 点击行内下载可拉取精密定轨文件（需 CDSE 账号）",

@@ -94,6 +94,7 @@ mod safe_promotion_qualification_tests;
 mod scheduler;
 mod segment_planner;
 mod stream_health;
+pub mod swot_nc_preview;
 #[cfg(test)]
 mod test_suites;
 #[cfg(test)]
@@ -105,6 +106,10 @@ pub mod transfer_engine_prefs;
 pub mod transfer_tuning;
 // Downloader enhancement D1d: one bounded retry policy for transient requests.
 mod transient_retry;
+
+pub use swot_nc_preview::{
+    read_swot_netcdf4_raster_sample, NetcdfCoordGrid, SwotNetcdfRasterSample,
+};
 
 pub(crate) use artifact_validation::ArtifactValidatorRegistry;
 #[cfg(test)]
@@ -250,9 +255,10 @@ pub use execution_policy_registry::{
     USGS_LANDSAT_C2_L2_RESOLVER_ID_V2,
 };
 pub use file_core::{
-    finalize_part, inspect_destination, inspect_resolved_destination, open_part_for_transfer,
-    part_completed_bytes, part_path, plan_download_target, plan_sar_catalog_target, read_exact_at,
-    DownloadFileError, FilePreparation, ResolvedPartContext,
+    finalize_part, inspect_destination, inspect_destination_verified, inspect_resolved_destination,
+    open_part_for_transfer, part_completed_bytes, part_path, plan_download_target,
+    plan_sar_catalog_target, read_exact_at, DownloadFileError, FilePreparation,
+    PartVerificationContext, ResolvedPartContext,
 };
 // The canonical read-only structural probe (local-reuse D3), reused by the
 // application-service download precheck so integrity has one source of truth.
