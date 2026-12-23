@@ -15,6 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -278,37 +279,84 @@ fn a_partial_part_without_a_checksum_context_is_not_resumed() {
 
 struct LocalServer {
     base: String,
+    requests: Arc<Mutex<Vec<String>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl LocalServer {
     fn new(responses: Vec<Vec<u8>>) -> Self {
+        Self::raw(
+            responses
+                .into_iter()
+                .map(|bytes| (bytes, Duration::ZERO))
+                .collect(),
+        )
+    }
+
+    /// Serves each `(response bytes, linger)` pair: the bytes are written and
+    /// flushed, then the connection lingers for `linger` before closing (used
+    /// to model a stalled/partial stream).
+    fn raw(responses: Vec<(Vec<u8>, Duration)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
         let worker = thread::spawn(move || {
-            for response in responses {
+            for (response, linger) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     if line == "\r\n" || line.is_empty() {
                         break;
                     }
+                    head.push_str(&line);
                 }
+                captured.lock().unwrap().push(head);
                 stream.write_all(&response).unwrap();
                 stream.flush().unwrap();
+                if !linger.is_zero() {
+                    thread::sleep(linger);
+                }
             }
         });
         Self {
             base: format!("http://{address}"),
+            requests,
             worker: Some(worker),
         }
     }
 
-    fn finish(mut self) {
+    fn finish(mut self) -> Vec<String> {
         self.worker.take().unwrap().join().unwrap();
+        Arc::try_unwrap(self.requests)
+            .unwrap()
+            .into_inner()
+            .unwrap()
     }
+}
+
+fn header_present(request: &str, name: &str) -> bool {
+    request.lines().any(|line| {
+        line.to_ascii_lowercase()
+            .starts_with(&format!("{}:", name.to_ascii_lowercase()))
+    })
+}
+
+/// Response without a `Content-Length` header (chunked / close-delimited
+/// stream): the client can only learn the body ended when the connection
+/// closes.
+fn response_without_length(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut value = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+    for (name, content) in headers {
+        value.push_str(&format!("{name}: {content}\r\n"));
+    }
+    value.push_str("\r\n");
+    let mut bytes = value.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
 }
 
 fn response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
@@ -373,7 +421,7 @@ fn a_corrupt_complete_part_is_redownloaded_and_verified_before_landing() {
     .with_checksum(Some(checksum.clone()))
     .with_strict_part_context(true);
     let result = transfer(1).download(&request, &|| false, &|| false, &mut |_| {});
-    server.finish();
+    let _ = server.finish();
 
     assert_eq!(result.outcome, DownloadOutcome::Completed);
     assert_eq!(fs::read(&destination).unwrap(), body);
@@ -404,7 +452,7 @@ fn a_server_body_that_mismatches_the_checksum_never_lands() {
     .with_checksum(Some(checksum))
     .with_strict_part_context(true);
     let result = transfer(1).download(&request, &|| false, &|| false, &mut |_| {});
-    server.finish();
+    let _ = server.finish();
 
     assert_ne!(result.outcome, DownloadOutcome::Completed);
     assert!(
@@ -451,7 +499,7 @@ fn strict_resume_sends_if_range_and_restarts_when_the_remote_changed() {
     .with_checksum(Some(checksum.clone()))
     .with_strict_part_context(true);
     let result = transfer(2).download(&request, &|| false, &|| false, &mut |_| {});
-    server.finish();
+    let _ = server.finish();
 
     assert_eq!(result.outcome, DownloadOutcome::Completed);
     assert_eq!(fs::read(&destination).unwrap(), new_body);
@@ -538,4 +586,464 @@ fn md5_provider_checksums_are_supported_for_swot_granules() {
             bytes: body.len() as u64
         }
     );
+}
+
+fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|index| seed.wrapping_add((index % 251) as u8))
+        .collect()
+}
+
+#[test]
+fn strict_resume_without_a_strong_etag_discards_the_part_and_restarts_from_zero() {
+    let full = pattern_bytes(400, 7);
+    let prefix = &full[..40];
+    let checksum = checksum_of(&full);
+    for (label, etag) in [("missing-etag", None), ("weak-etag", Some("W/\"weak-1\""))] {
+        let temp = TempDirectory::new();
+        let destination = temp.0.join("SWOT_L2_HR_LakeSP_Obs_fixture.zip");
+        let server = LocalServer::new(vec![response(
+            "200 OK",
+            &[
+                ("Content-Length", &full.len().to_string()),
+                ("ETag", "\"fresh-1\""),
+            ],
+            &full,
+        )]);
+        let url = format!("{}/SWOT_L2_HR_LakeSP_Obs_fixture.zip", server.base);
+
+        write_part(&destination, prefix);
+        write_sidecar(
+            &destination,
+            &url,
+            etag,
+            Some(full.len() as u64),
+            Some(&checksum),
+            Some(&sha256_hex(prefix)),
+        );
+
+        // Without a strong validator the recorded prefix can never be
+        // appended to an unprotected Range: it is discarded and restarted.
+        let preparation = inspect_destination_verified(
+            &destination,
+            Some(full.len() as u64),
+            Some(&checksum),
+            &url_digest(&url),
+        )
+        .expect("inspection");
+        assert_eq!(preparation, FilePreparation::Restart, "{label}");
+        assert!(!part_path(&destination).exists(), "{label}");
+
+        write_part(&destination, prefix);
+        write_sidecar(
+            &destination,
+            &url,
+            etag,
+            Some(full.len() as u64),
+            Some(&checksum),
+            Some(&sha256_hex(prefix)),
+        );
+        let request = TransferRequest::new(
+            "task-swot",
+            "item-swot",
+            &url,
+            destination.clone(),
+            Some(full.len() as u64),
+        )
+        .unwrap()
+        .with_checksum(Some(checksum.clone()))
+        .with_strict_part_context(true);
+        let result = transfer(1).download(&request, &|| false, &|| false, &mut |_| {});
+        let requests = server.finish();
+
+        assert_eq!(result.outcome, DownloadOutcome::Completed, "{label}");
+        assert_eq!(requests.len(), 1, "{label}: single fresh request");
+        assert!(
+            !header_present(&requests[0], "range"),
+            "{label}: no bare Range append may be sent: {}",
+            requests[0]
+        );
+        assert_eq!(fs::read(&destination).unwrap(), full, "{label}");
+        verify_file_checksum(&destination, &checksum).expect("landed bytes verify");
+        assert_eq!(
+            fs::read_to_string(destination.with_extension("zip.sha256")).unwrap(),
+            format!("{}  SWOT_L2_HR_LakeSP_Obs_fixture.zip\n", sha256_hex(&full)),
+            "{label}: strict landing records the sha256 sidecar"
+        );
+    }
+}
+
+#[test]
+fn strict_resume_discards_a_206_whose_strong_etag_changed_or_is_missing() {
+    let full = pattern_bytes(400, 13);
+    let prefix = &full[..40];
+    let checksum = checksum_of(&full);
+    for (label, etag_header) in [("changed-etag", Some("\"e2\"")), ("missing-etag", None)] {
+        let temp = TempDirectory::new();
+        let destination = temp.0.join("SWOT_L2_HR_LakeSP_Obs_fixture.zip");
+        // First response: a 206 resume that answers with a different (or no)
+        // strong validator. Second response: the full 200 body after restart.
+        let mut resume_headers: Vec<(&str, &str)> = vec![
+            ("Content-Range", "bytes 40-399/400"),
+            ("Content-Length", "360"),
+        ];
+        if let Some(etag) = etag_header {
+            resume_headers.push(("ETag", etag));
+        }
+        let server = LocalServer::new(vec![
+            response("206 Partial Content", &resume_headers, &full[40..]),
+            response(
+                "200 OK",
+                &[("Content-Length", "400"), ("ETag", "\"e1\"")],
+                &full,
+            ),
+        ]);
+        let url = format!("{}/SWOT_L2_HR_LakeSP_Obs_fixture.zip", server.base);
+
+        write_part(&destination, prefix);
+        write_sidecar(
+            &destination,
+            &url,
+            Some("\"e1\""),
+            Some(full.len() as u64),
+            Some(&checksum),
+            Some(&sha256_hex(prefix)),
+        );
+        let request = TransferRequest::new(
+            "task-swot",
+            "item-swot",
+            &url,
+            destination.clone(),
+            Some(full.len() as u64),
+        )
+        .unwrap()
+        .with_checksum(Some(checksum.clone()))
+        .with_strict_part_context(true);
+        let result = transfer(1).download(&request, &|| false, &|| false, &mut |_| {});
+        let requests = server.finish();
+
+        assert_eq!(result.outcome, DownloadOutcome::Completed, "{label}");
+        assert_eq!(requests.len(), 2, "{label}: resume then restart");
+        assert!(
+            header_present(&requests[0], "range"),
+            "{label}: the first request resumes with a Range"
+        );
+        assert!(
+            !header_present(&requests[1], "range"),
+            "{label}: the restart must be a plain GET: {}",
+            requests[1]
+        );
+        assert_eq!(fs::read(&destination).unwrap(), full, "{label}");
+        verify_file_checksum(&destination, &checksum).expect("landed bytes verify");
+    }
+}
+
+#[test]
+fn a_checksum_mismatch_with_unknown_expected_size_removes_the_part_and_retries_cleanly() {
+    let good = pattern_bytes(400, 21);
+    let corrupt = pattern_bytes(400, 99);
+    let checksum = checksum_of(&good);
+    let temp = TempDirectory::new();
+    let destination = temp.0.join("SWOT_L2_HR_LakeSP_Obs_fixture.zip");
+    // Attempt 1: a full-length body that fails the Provider checksum.
+    // Attempt 2: the clean retry must not see a leftover `.part` (no 416).
+    let full_headers = [("Content-Length", "400"), ("ETag", "\"e1\"")];
+    let server = LocalServer::new(vec![
+        response("200 OK", &full_headers, &corrupt),
+        response("200 OK", &full_headers, &good),
+    ]);
+    let url = format!("{}/SWOT_L2_HR_LakeSP_Obs_fixture.zip", server.base);
+
+    let request = TransferRequest::new("task-swot", "item-swot", &url, destination.clone(), None)
+        .unwrap()
+        .with_checksum(Some(checksum.clone()))
+        .with_strict_part_context(true);
+    let result = transfer(2).download(&request, &|| false, &|| false, &mut |_| {});
+    let requests = server.finish();
+
+    assert_eq!(result.outcome, DownloadOutcome::Completed);
+    assert_eq!(
+        requests.len(),
+        2,
+        "one corrupt attempt then one clean retry"
+    );
+    for request_head in &requests {
+        assert!(
+            !header_present(request_head, "range"),
+            "no Range request may be issued for an unknown-size retry: {request_head}"
+        );
+    }
+    assert_eq!(fs::read(&destination).unwrap(), good);
+    verify_file_checksum(&destination, &checksum).expect("landed bytes verify");
+    assert_eq!(
+        fs::read_to_string(destination.with_extension("zip.sha256")).unwrap(),
+        format!("{}  SWOT_L2_HR_LakeSP_Obs_fixture.zip\n", sha256_hex(&good))
+    );
+}
+
+#[test]
+fn a_complete_part_uses_the_sidecar_length_when_the_request_size_is_unknown() {
+    let good = pattern_bytes(400, 31);
+    let corrupt = pattern_bytes(400, 77);
+    let checksum = checksum_of(&good);
+    let url = "https://archive.podaac.earthdata.nasa.gov/SWOT_L2_HR_LakeSP_Obs_fixture.zip";
+
+    let temp = TempDirectory::new();
+    let destination = temp.0.join("SWOT_L2_HR_LakeSP_Obs_fixture.zip");
+    write_part(&destination, &good);
+    write_sidecar(
+        &destination,
+        url,
+        Some("\"e1\""),
+        Some(good.len() as u64),
+        Some(&checksum),
+        Some(&sha256_hex(&good)),
+    );
+    let preparation =
+        inspect_destination_verified(&destination, None, Some(&checksum), &url_digest(url))
+            .expect("inspection");
+    assert_eq!(
+        preparation,
+        FilePreparation::FinalizePart {
+            bytes: good.len() as u64
+        },
+        "a full-length .part recorded by the sidecar must never be resumed at its own length"
+    );
+
+    // Same length, tampered bytes: the sidecar length still classifies it as
+    // complete and the checksum refuses the promotion (no Resume/416).
+    write_part(&destination, &corrupt);
+    write_sidecar(
+        &destination,
+        url,
+        Some("\"e1\""),
+        Some(corrupt.len() as u64),
+        Some(&checksum),
+        Some(&sha256_hex(&corrupt)),
+    );
+    let preparation =
+        inspect_destination_verified(&destination, None, Some(&checksum), &url_digest(url))
+            .expect("inspection");
+    assert_eq!(preparation, FilePreparation::Restart);
+    assert!(!part_path(&destination).exists());
+}
+
+#[test]
+fn strict_resume_preserves_the_streamed_sha256_sidecar_across_a_stalled_attempt() {
+    let full = pattern_bytes(400, 41);
+    let prefix = &full[..40];
+    let checksum = checksum_of(&full);
+    let temp = TempDirectory::new();
+    let destination = temp.0.join("SWOT_L2_HR_LakeSP_Obs_fixture.zip");
+
+    // Attempt 1: resume from 40 bytes, receive 20 more bytes, then stall.
+    let server = LocalServer::raw(vec![(
+        response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 40-399/400"),
+                ("Content-Length", "360"),
+                ("ETag", "\"e1\""),
+            ],
+            &full[40..60],
+        ),
+        Duration::from_millis(1500),
+    )]);
+    let url = format!("{}/SWOT_L2_HR_LakeSP_Obs_fixture.zip", server.base);
+    write_part(&destination, prefix);
+    write_sidecar(
+        &destination,
+        &url,
+        Some("\"e1\""),
+        Some(full.len() as u64),
+        Some(&checksum),
+        Some(&sha256_hex(prefix)),
+    );
+    let request = TransferRequest::new(
+        "task-swot",
+        "item-swot",
+        &url,
+        destination.clone(),
+        Some(full.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(checksum.clone()))
+    .with_strict_part_context(true);
+    let stalled_transfer = HttpTransfer::new(TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 16,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_stall_watchdog(true, 1, Duration::from_millis(100), 1)
+    .with_no_byte_stall_timeout_for_test(Duration::from_millis(200));
+    let first = stalled_transfer.download(&request, &|| false, &|| false, &mut |_| {});
+    let requests = server.finish();
+
+    assert_ne!(first.outcome, DownloadOutcome::Completed);
+    assert_eq!(first.bytes_written, 60, "40 resumed bytes + 20 streamed");
+    assert!(header_present(&requests[0], "range"));
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains("if-range: \"e1\""),
+        "strict resume must send If-Range with the strong validator: {}",
+        requests[0]
+    );
+    // The checkpoint written while resuming must keep a full-part streamed
+    // SHA-256 (never clobbered to null when the prefix hash is skipped).
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&fs::read(meta_path(&destination)).unwrap()).unwrap();
+    assert_eq!(sidecar["file_len"], serde_json::json!(60));
+    assert_eq!(
+        sidecar["part_sha256"],
+        serde_json::json!(sha256_hex(&full[..60])),
+        "resumed checkpoint must preserve the streamed SHA-256"
+    );
+
+    // Attempt 2: resume verified at 60 bytes and finish.
+    let server = LocalServer::new(vec![response(
+        "206 Partial Content",
+        &[
+            ("Content-Range", "bytes 60-399/400"),
+            ("Content-Length", "340"),
+            ("ETag", "\"e1\""),
+        ],
+        &full[60..],
+    )]);
+    let url = format!("{}/SWOT_L2_HR_LakeSP_Obs_fixture.zip", server.base);
+    write_sidecar(
+        &destination,
+        &url,
+        Some("\"e1\""),
+        Some(full.len() as u64),
+        Some(&checksum),
+        Some(&sha256_hex(&full[..60])),
+    );
+    let request = TransferRequest::new(
+        "task-swot",
+        "item-swot",
+        &url,
+        destination.clone(),
+        Some(full.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(checksum.clone()))
+    .with_strict_part_context(true);
+    let second = transfer(1).download(&request, &|| false, &|| false, &mut |_| {});
+    let requests = server.finish();
+
+    assert_eq!(second.outcome, DownloadOutcome::Completed);
+    assert!(header_present(&requests[0], "range"));
+    assert_eq!(fs::read(&destination).unwrap(), full);
+    verify_file_checksum(&destination, &checksum).expect("landed bytes verify");
+    assert_eq!(
+        fs::read_to_string(destination.with_extension("zip.sha256")).unwrap(),
+        format!("{}  SWOT_L2_HR_LakeSP_Obs_fixture.zip\n", sha256_hex(&full))
+    );
+}
+
+#[test]
+fn a_strict_transfer_without_a_provider_checksum_enforces_content_length_and_records_sha256() {
+    let body = pattern_bytes(300, 55);
+    let temp = TempDirectory::new();
+    let destination = temp.0.join("SWOT_L2_HR_LakeSP_Obs_fixture.zip");
+    let server = LocalServer::new(vec![response(
+        "200 OK",
+        &[("Content-Length", "300"), ("ETag", "\"e1\"")],
+        &body,
+    )]);
+    let url = format!("{}/SWOT_L2_HR_LakeSP_Obs_fixture.zip", server.base);
+    let request = TransferRequest::new("task-swot", "item-swot", &url, destination.clone(), None)
+        .unwrap()
+        .with_strict_part_context(true);
+    let result = transfer(1).download(&request, &|| false, &|| false, &mut |_| {});
+    let _ = server.finish();
+
+    assert_eq!(result.outcome, DownloadOutcome::Completed);
+    assert_eq!(fs::read(&destination).unwrap(), body);
+    assert_eq!(
+        fs::read_to_string(destination.with_extension("zip.sha256")).unwrap(),
+        format!("{}  SWOT_L2_HR_LakeSP_Obs_fixture.zip\n", sha256_hex(&body)),
+        "checksum-less strict landing must record the computed SHA-256"
+    );
+}
+
+#[test]
+fn a_strict_transfer_without_checksum_or_content_length_fails_closed() {
+    let body = pattern_bytes(300, 66);
+    let temp = TempDirectory::new();
+    let destination = temp.0.join("SWOT_L2_HR_LakeSP_Obs_fixture.zip");
+    let server = LocalServer::new(vec![response_without_length(
+        "200 OK",
+        &[("ETag", "\"e1\"")],
+        &body,
+    )]);
+    let url = format!("{}/SWOT_L2_HR_LakeSP_Obs_fixture.zip", server.base);
+    let request = TransferRequest::new("task-swot", "item-swot", &url, destination.clone(), None)
+        .unwrap()
+        .with_strict_part_context(true);
+    let result = transfer(1).download(&request, &|| false, &|| false, &mut |_| {});
+    let _ = server.finish();
+
+    assert_ne!(result.outcome, DownloadOutcome::Completed);
+    assert!(
+        !destination.exists(),
+        "an unverifiable response (no checksum, no Content-Length) must never land"
+    );
+    assert!(
+        result
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.reason_zh.contains("unverifiable_response")),
+        "expected the fail-closed integrity diagnostic, got {:?}",
+        result.failure
+    );
+}
+
+#[test]
+fn strict_transfers_never_enter_segmented_mode() {
+    let full = pattern_bytes(400, 71);
+    let checksum = checksum_of(&full);
+    let temp = TempDirectory::new();
+    let destination = temp.0.join("SWOT_L2_HR_LakeSP_Obs_fixture.zip");
+    let server = LocalServer::new(vec![response(
+        "200 OK",
+        &[("Content-Length", "400"), ("ETag", "\"e1\"")],
+        &full,
+    )]);
+    let url = format!("{}/SWOT_L2_HR_LakeSP_Obs_fixture.zip", server.base);
+    let request = TransferRequest::new(
+        "task-swot",
+        "item-swot",
+        &url,
+        destination.clone(),
+        Some(full.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(checksum.clone()))
+    .with_strict_part_context(true);
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 16,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(4)
+    .with_segment_threshold_bytes(64);
+    let result = engine.download(&request, &|| false, &|| false, &mut |_| {});
+    let requests = server.finish();
+
+    assert_eq!(result.outcome, DownloadOutcome::Completed);
+    assert_eq!(
+        requests.len(),
+        1,
+        "a strict transfer must be a single verified stream, not segmented: {requests:?}"
+    );
+    assert!(!header_present(&requests[0], "range"));
+    assert_eq!(fs::read(&destination).unwrap(), full);
 }

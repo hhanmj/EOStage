@@ -287,14 +287,20 @@ pub fn inspect_destination_verified(
         discard_unverified_part(destination)?;
         return Ok(FilePreparation::Restart);
     }
-    if expected_size.is_some_and(|expected| size > expected) {
-        discard_unverified_part(destination)?;
-        return Ok(FilePreparation::Restart);
-    }
     if meta.expected_size.is_some()
         && expected_size.is_some()
         && meta.expected_size != expected_size
     {
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+    // The remote size can come from the request or from the sidecar: a
+    // multi-asset granule carries no UI size, so the length learned from the
+    // HTTP `Content-Length` was recorded in the sidecar at download start. A
+    // full-length `.part` must be classified as complete either way, never as
+    // a `Resume { offset: len }` that would trigger a 416 Range response.
+    let effective_expected = expected_size.or(meta.expected_size);
+    if effective_expected.is_some_and(|expected| size > expected) {
         discard_unverified_part(destination)?;
         return Ok(FilePreparation::Restart);
     }
@@ -310,7 +316,7 @@ pub fn inspect_destination_verified(
     }
 
     let recorded_stream_digest = meta.part_sha256.as_deref();
-    if expected_size == Some(size) {
+    if effective_expected == Some(size) {
         // A complete-length `.part` is only promoted when its bytes verify.
         if let Some(checksum) = checksum {
             if verify_file_checksum(&part, checksum).is_ok() {
@@ -328,9 +334,22 @@ pub fn inspect_destination_verified(
         return Ok(FilePreparation::Restart);
     }
 
-    // Partial `.part`: resume only when the recorded stream digest matches the
-    // bytes actually on disk, or when a Provider checksum will verify the
-    // completed file before promotion.
+    // Partial `.part`: a strict resume sends `If-Range` with the recorded
+    // entity validator, so without a **strong** ETag the prefix can never be
+    // proven to belong to the remote bytes: discard and restart from zero
+    // instead of appending with an unprotected `Range` request.
+    let strong_validator = meta
+        .etag
+        .as_deref()
+        .is_some_and(crate::resolved_part_checkpoint::strong_etag);
+    if !strong_validator {
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+
+    // Resume only when the recorded stream digest matches the bytes actually
+    // on disk, or when a Provider checksum will verify the completed file
+    // before promotion.
     if let Some(recorded) = recorded_stream_digest {
         if sha256_of_prefix(&part, size).is_ok_and(|actual| actual == recorded) {
             return Ok(FilePreparation::Resume { offset: size });

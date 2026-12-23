@@ -524,6 +524,46 @@ fn validate_swot_l2_request_pre_side_effect(
     Ok(parsed)
 }
 
+/// Streams a file's bytes through SHA-256. Read in fixed-size chunks so a
+/// multi-gigabyte granule is never buffered in memory.
+fn swot_sha256_file_hex(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("SWOT_L2_SHA256_FAILED: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("SWOT_L2_SHA256_FAILED: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Writes `<file>.sha256` beside the landed science file in `sha256sum`
+/// format (`"<hex>  <file name>\n"`), replacing any previous sidecar
+/// atomically.
+fn swot_write_sha256_sidecar(dest: &Path, file_name: &str, sha256_hex: &str) -> Result<(), String> {
+    let mut sidecar_os = dest.as_os_str().to_os_string();
+    sidecar_os.push(".sha256");
+    let sidecar = std::path::PathBuf::from(sidecar_os);
+    let mut temp_os = sidecar.as_os_str().to_os_string();
+    temp_os.push(".tmp");
+    let temp = std::path::PathBuf::from(temp_os);
+    std::fs::write(&temp, format!("{sha256_hex}  {file_name}\n"))
+        .map_err(|e| format!("SWOT_L2_SHA256_SIDECAR_FAILED: {e}"))?;
+    std::fs::rename(&temp, &sidecar).map_err(|e| format!("SWOT_L2_SHA256_SIDECAR_FAILED: {e}"))
+}
+
 pub(crate) fn is_trusted_swot_data_url(raw_url: &str, allow_debug_loopback: bool) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
         return false;
@@ -1336,6 +1376,33 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
             .and_then(|(algorithm, value)| {
                 insar_download::ExpectedChecksum::new(algorithm, value).ok()
             });
+        // Without a PO.DAAC UMM checksum the landed bytes must still be
+        // verifiable: require the HTTP Content-Length (cross-checked against the
+        // CMR-reported size when present) instead of accepting an unbounded
+        // chunked stream.
+        let content_length = resp.content_length();
+        if expected_checksum.is_none() {
+            let Some(cl) = content_length else {
+                return Err(format!(
+                    "SWOT_L2_UNVERIFIED_RESPONSE: 远端响应既无 PO.DAAC 校验和也无 Content-Length，拒绝落盘未经验证的 {safe_name}"
+                ));
+            };
+            if cl == 0 {
+                return Err(format!(
+                    "SWOT_L2_UNVERIFIED_RESPONSE: 远端响应长度为 0 字节 ({safe_name})"
+                ));
+            }
+            if let Some(declared) = matched["file_size_bytes"].as_u64().filter(|size| *size > 0) {
+                if declared != cl {
+                    return Err(format!(
+                        "SWOT_L2_SIZE_MISMATCH: CMR 声明大小 {declared} 字节与响应 Content-Length {cl} 字节不一致 ({safe_name})"
+                    ));
+                }
+            }
+        }
+        // The SHA-256 of the staged bytes is always computed so a checksum-less
+        // granule still lands with a durable `<file>.sha256` integrity record.
+        let mut staged_sha256: Option<String> = None;
         let written = stream_http_to_validated_dest_with_path(
             resp,
             &dest,
@@ -1344,7 +1411,11 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
             |f, staging_path| {
                 validate_science_artifact_open_file(f, expected_ext)
                     .map_err(|e| format!("SWOT_L2_INVALID_ARCHIVE_STRUCTURE: {e}"))?;
-                match insar_download::probe_existing_path(staging_path) {
+                // Probe the staged bytes by the PLANNED file name: the unique
+                // staging path carries a `.download.tmp` suffix whose format is
+                // unknown to the structural probe.
+                let staged_len = f.metadata().map(|meta| meta.len()).unwrap_or(0);
+                match insar_download::probe_existing_file(&*f, staged_len, safe_name) {
                     Ok(insar_download::StructuralIntegrity::Intact) => {}
                     Ok(_) => {
                         return Err(format!(
@@ -1366,9 +1437,21 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
                         },
                     )?;
                 }
+                staged_sha256 = Some(swot_sha256_file_hex(staging_path)?);
                 Ok(())
             },
         )?;
+        if let Some(cl) = content_length {
+            if written != cl {
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!(
+                    "SWOT_L2_SIZE_MISMATCH: 写入 {written} 字节与响应 Content-Length {cl} 字节不一致 ({safe_name})"
+                ));
+            }
+        }
+        let landed_sha256 = staged_sha256
+            .ok_or_else(|| format!("SWOT_L2_SHA256_FAILED: 未计算到 {safe_name} 的 SHA-256"))?;
+        swot_write_sha256_sidecar(&dest, safe_name, &landed_sha256)?;
         let path_str = dest.to_string_lossy().to_string();
         return Ok(json!({
             "ok": true,
@@ -1380,6 +1463,8 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
             "downloaded_file": path_str,
             "downloaded_path": path_str,
             "downloaded_bytes": written,
+            "sha256": landed_sha256,
+            "checksum_verified": expected_checksum.is_some(),
             "count": 1,
             "items": [matched],
         }));
@@ -1982,5 +2067,247 @@ mod tests {
         })];
         crate::geodata_tools::filter_open_geodata_items_by_aoi(&mut items, Some(&aoi));
         assert_eq!(items.len(), 1);
+    }
+    fn swot_test_zip() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let cursor = std::io::Cursor::new(&mut bytes);
+            let mut writer = zip::ZipWriter::new(cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer
+                .start_file("LakeSP/lake_obs.bin", options)
+                .expect("start zip entry");
+            writer
+                .write_all(b"swot-lake-payload-0123456789")
+                .expect("write zip entry");
+            writer.finish().expect("finish zip");
+        }
+        bytes
+    }
+
+    fn swot_tests_sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hex = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    fn swot_lookup_body(base: &str, file_name: &str, declared_size: Option<u64>) -> Value {
+        let mut umm = json!({
+            "GranuleUR": file_name.trim_end_matches(".zip"),
+            "CollectionReference": { "ShortName": "SWOT_L2_HR_LakeSP_D" },
+            "TemporalExtent": {
+                "RangeDateTime": {
+                    "BeginningDateTime": "2024-03-15T04:12:00Z",
+                    "EndingDateTime": "2024-03-15T04:18:00Z"
+                }
+            },
+            "RelatedUrls": [
+                { "Type": "GET DATA", "URL": format!("{base}/{file_name}") }
+            ]
+        });
+        if let Some(size) = declared_size {
+            // A UMM-G granule that publishes a size but no Checksum.
+            umm["DataGranule"] = json!({
+                "ArchiveAndDistributionInformation": [
+                    { "Name": file_name, "SizeInBytes": size }
+                ]
+            });
+        }
+        json!({
+            "hits": 1,
+            "items": [{
+                "meta": {
+                    "concept-id": "G3-POCLOUD",
+                    "collection-concept-id": "C3267335197-POCLOUD",
+                    "native-id": file_name.trim_end_matches(".zip")
+                },
+                "umm": umm
+            }]
+        })
+    }
+
+    fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut value = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+        for (name, content) in headers {
+            value.push_str(&format!("{name}: {content}\r\n"));
+        }
+        value.push_str("\r\n");
+        let mut bytes = value.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// Serves the CMR granule lookup page and then the granule bytes on one
+    /// loopback listener.
+    fn spawn_swot_server(
+        listener: TcpListener,
+        lookup: Value,
+        data_response: Vec<u8>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let lookup_body = lookup.to_string();
+            let lookup_response = http_response(
+                "200 OK",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("CMR-Hits", "1"),
+                    ("Content-Length", &lookup_body.len().to_string()),
+                ],
+                lookup_body.as_bytes(),
+            );
+            for response in [lookup_response, data_response] {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(&response);
+                    let _ = stream.flush();
+                }
+            }
+        })
+    }
+
+    fn swot_test_app_data_dir(tag: &str, base: &str) -> std::path::PathBuf {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-swot-direct-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).expect("app data dir");
+        std::fs::write(
+            tmp.join("network-settings.json"),
+            serde_json::to_vec(&json!({ "mpc_test_base_url": base })).expect("fixture"),
+        )
+        .expect("write network settings");
+        tmp
+    }
+
+    const SWOT_DIRECT_TARGET: &str =
+        "SWOT_L2_HR_LakeSP_Obs_012_245_AS_20240315T041200_20240315T041800_PID0_01.zip";
+
+    fn swot_direct_download_request(file_name: &str) -> OpenGeodataQueryRequest {
+        sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "keyword": format!("download|item:{file_name}"),
+            "gee_params": { "subproduct": "ALL", "target_item_id": file_name }
+        }))
+    }
+
+    fn swot_direct_destination(tmp: &Path) -> std::path::PathBuf {
+        tmp.join("geodata_downloads")
+            .join(SWOT_L2_DATASET_KEY)
+            .join(SWOT_DIRECT_TARGET)
+    }
+
+    #[test]
+    fn swot_direct_download_without_umm_checksum_records_sha256_when_content_length_present() {
+        let zip_bytes = swot_test_zip();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let lookup = swot_lookup_body(&base, SWOT_DIRECT_TARGET, None);
+        let data_response = http_response(
+            "200 OK",
+            &[
+                ("Content-Type", "application/zip"),
+                ("Content-Length", &zip_bytes.len().to_string()),
+            ],
+            &zip_bytes,
+        );
+        let handle = spawn_swot_server(listener, lookup, data_response);
+        let tmp = swot_test_app_data_dir("dl", &base);
+
+        let cmr_url = format!("{base}/granules.umm_json");
+        let req = swot_direct_download_request(SWOT_DIRECT_TARGET);
+        let result =
+            execute_swot_l2_query_with_hooks(&tmp, &req, &cmr_url, true, Some("test-token"))
+                .expect("checksum-less direct download with Content-Length succeeds");
+        handle.join().expect("server thread");
+
+        let dest = swot_direct_destination(&tmp);
+        assert_eq!(std::fs::read(&dest).expect("landed file"), zip_bytes);
+        let expected_sha = swot_tests_sha256_hex(&zip_bytes);
+        assert_eq!(result["sha256"], json!(expected_sha));
+        assert_eq!(result["checksum_verified"], json!(false));
+        let mut sidecar_os = dest.as_os_str().to_os_string();
+        sidecar_os.push(".sha256");
+        assert_eq!(
+            std::fs::read_to_string(std::path::PathBuf::from(sidecar_os)).expect("sha256 sidecar"),
+            format!("{expected_sha}  {SWOT_DIRECT_TARGET}\n"),
+            "a checksum-less granule must still land with a durable sha256 sidecar"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn swot_direct_download_without_checksum_or_content_length_fails_closed() {
+        let zip_bytes = swot_test_zip();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let lookup = swot_lookup_body(&base, SWOT_DIRECT_TARGET, None);
+        // No Content-Length: a close-delimited stream with no checksum and no
+        // known size must be rejected.
+        let data_response =
+            http_response("200 OK", &[("Content-Type", "application/zip")], &zip_bytes);
+        let handle = spawn_swot_server(listener, lookup, data_response);
+        let tmp = swot_test_app_data_dir("nolen", &base);
+
+        let cmr_url = format!("{base}/granules.umm_json");
+        let req = swot_direct_download_request(SWOT_DIRECT_TARGET);
+        let error =
+            execute_swot_l2_query_with_hooks(&tmp, &req, &cmr_url, true, Some("test-token"))
+                .expect_err("no checksum and no Content-Length must fail closed");
+        drop(handle);
+        assert!(
+            error.contains("SWOT_L2_UNVERIFIED_RESPONSE"),
+            "unexpected error: {error}"
+        );
+        let dest = swot_direct_destination(&tmp);
+        assert!(!dest.exists(), "an unverifiable stream must never land");
+        let mut sidecar_os = dest.as_os_str().to_os_string();
+        sidecar_os.push(".sha256");
+        assert!(!std::path::PathBuf::from(sidecar_os).exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn swot_direct_download_rejects_a_content_length_that_disagrees_with_the_cmr_size() {
+        let zip_bytes = swot_test_zip();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let declared = zip_bytes.len() as u64 + 7;
+        let lookup = swot_lookup_body(&base, SWOT_DIRECT_TARGET, Some(declared));
+        let data_response = http_response(
+            "200 OK",
+            &[
+                ("Content-Type", "application/zip"),
+                ("Content-Length", &zip_bytes.len().to_string()),
+            ],
+            &zip_bytes,
+        );
+        let handle = spawn_swot_server(listener, lookup, data_response);
+        let tmp = swot_test_app_data_dir("size", &base);
+
+        let cmr_url = format!("{base}/granules.umm_json");
+        let req = swot_direct_download_request(SWOT_DIRECT_TARGET);
+        let error =
+            execute_swot_l2_query_with_hooks(&tmp, &req, &cmr_url, true, Some("test-token"))
+                .expect_err("a Content-Length disagreeing with the CMR size must fail closed");
+        drop(handle);
+        assert!(
+            error.contains("SWOT_L2_SIZE_MISMATCH"),
+            "unexpected error: {error}"
+        );
+        assert!(!swot_direct_destination(&tmp).exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -4240,6 +4240,7 @@ impl HttpTransfer {
                     &request.destination,
                     request.expected_size,
                     request.checksum.as_ref(),
+                    request.strict_part_context,
                     cancelled,
                 ) {
                     Ok(_) => success(DownloadOutcome::Completed, bytes, 0),
@@ -4395,6 +4396,7 @@ impl HttpTransfer {
                         request.expected_size,
                         cancelled,
                     )?;
+                    let landed_sha = sha.clone();
                     if request.destination != final_destination {
                         self.finalize_and_promote(
                             &request.destination,
@@ -4413,6 +4415,9 @@ impl HttpTransfer {
                         )
                         .map_err(AttemptError::file)?;
                     }
+                    if request.strict_part_context {
+                        write_sha256_sidecar(final_destination, &landed_sha);
+                    }
                     return Ok(success(DownloadOutcome::Completed, bytes, attempt - 1));
                 }
                 FilePreparation::Resume { offset } => offset,
@@ -4421,7 +4426,11 @@ impl HttpTransfer {
 
             let allow_resume_existing_meta = matches!(preparation, FilePreparation::Resume { .. });
             let mut prefetched_response: Option<Response> = None;
+            // Strict (checksum-verified) transfers stay single-stream: the
+            // sidecar keeps a full-file streamed SHA-256 and a segmented
+            // `.part` cannot be resumed/verified across restarts.
             if !is_stall_retry
+                && !request.strict_part_context
                 && self.should_attempt_segmented(
                     &request.destination,
                     &request.url,
@@ -4483,6 +4492,25 @@ impl HttpTransfer {
                 resume_from = 0;
             }
 
+            // A strict (checksum-verified) resume sends If-Range with the
+            // recorded entity validator so a changed remote returns a full 200
+            // response instead of splicing new bytes onto a stale prefix. A
+            // missing or weak ETag can never protect that append: discard the
+            // recorded prefix and restart from byte zero.
+            let resume_if_range = if resume_from > 0 && request.strict_part_context {
+                let strong = PartMetaCheckpoint::load(&request.destination)
+                    .and_then(|meta| meta.etag)
+                    .filter(|etag| crate::resolved_part_checkpoint::strong_etag(etag));
+                if strong.is_none() {
+                    let _ = std::fs::remove_file(part_path(&request.destination));
+                    PartMetaCheckpoint::clear(&request.destination);
+                    continue;
+                }
+                strong
+            } else {
+                None
+            };
+
             let (response, single_overlap) = if let Some(resp) = prefetched_response {
                 (resp, 0_u64)
             } else {
@@ -4492,15 +4520,6 @@ impl HttpTransfer {
                     0
                 };
                 let request_offset = resume_from.saturating_sub(single_overlap);
-                // A strict (checksum-verified) resume sends If-Range with the
-                // recorded entity validator so a changed remote returns a full
-                // 200 response instead of splicing new bytes onto a stale
-                // prefix.
-                let resume_if_range = if resume_from > 0 && request.strict_part_context {
-                    PartMetaCheckpoint::load(&request.destination).and_then(|meta| meta.etag)
-                } else {
-                    None
-                };
                 let response = self.send_with_controls(
                     &initial_url,
                     request_offset,
@@ -4537,6 +4556,25 @@ impl HttpTransfer {
                     let _ = std::fs::remove_file(&part);
                     PartMetaCheckpoint::clear(&request.destination);
                     continue;
+                }
+                if resume_from > 0
+                    && request.strict_part_context
+                    && response.status() == StatusCode::PARTIAL_CONTENT
+                {
+                    // A 206 may only be appended when its strong ETag still
+                    // matches the If-Range validator we sent; a missing or
+                    // changed validator means the prefix cannot be trusted.
+                    let response_strong = response
+                        .headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|value| value.to_str().ok())
+                        .filter(|etag| crate::resolved_part_checkpoint::strong_etag(etag));
+                    if response_strong.is_none() || response_strong != resume_if_range.as_deref() {
+                        let part = part_path(&request.destination);
+                        let _ = std::fs::remove_file(&part);
+                        PartMetaCheckpoint::clear(&request.destination);
+                        continue;
+                    }
                 }
                 (response, single_overlap)
             };
@@ -4754,22 +4792,23 @@ impl HttpTransfer {
             .map_err(AttemptError::file)?;
         on_open();
 
-        let can_skip_prefix_hash = if written > 0 && checkpoint.is_none() {
-            match (
-                file.metadata(),
-                PartMetaCheckpoint::load(&request.destination),
-            ) {
-                (Ok(metadata), Some(meta)) => meta.matches_single_stream_resume(
-                    &metadata,
-                    written,
-                    &url_digest,
-                    response_etag.as_deref(),
-                ),
-                _ => false,
-            }
-        } else {
-            false
-        };
+        let can_skip_prefix_hash = !request.strict_part_context
+            && if written > 0 && checkpoint.is_none() {
+                match (
+                    file.metadata(),
+                    PartMetaCheckpoint::load(&request.destination),
+                ) {
+                    (Ok(metadata), Some(meta)) => meta.matches_single_stream_resume(
+                        &metadata,
+                        written,
+                        &url_digest,
+                        response_etag.as_deref(),
+                    ),
+                    _ => false,
+                }
+            } else {
+                false
+            };
 
         let mut hashed_from_zero = !can_skip_prefix_hash;
         if can_skip_prefix_hash {
@@ -5392,7 +5431,7 @@ impl HttpTransfer {
                 .is_some_and(|(expected, actual)| actual.finalize_hex() != expected.value())
             {
                 return Err(AttemptError::integrity(
-                    false,
+                    true,
                     integrity_diagnostic(
                         IntegritySubtype::ChecksumMismatch,
                         IntegritySizeRelation::between(expected, Some(written)),
@@ -5411,6 +5450,7 @@ impl HttpTransfer {
                 cancelled,
             )?
         };
+        let landed_sha = promotion_sha256.clone();
         self.finalize_and_promote(
             &request.destination,
             final_destination,
@@ -5419,6 +5459,9 @@ impl HttpTransfer {
             promotion_sha256,
             cancelled,
         )?;
+        if request.strict_part_context {
+            write_sha256_sidecar(final_destination, &landed_sha);
+        }
         Ok(success(DownloadOutcome::Completed, written, attempt))
     }
 
@@ -5525,6 +5568,22 @@ impl HttpTransfer {
             ));
         }
         let expected = request.expected_size.or(remote_total);
+        // Fail closed: a strict verified transfer without a Provider checksum
+        // must be able to prove the landed bytes with the HTTP Content-Length.
+        // A chunked / unknown-length response is refused instead of being
+        // written unverified.
+        if request.strict_part_context && request.checksum.is_none() && expected.is_none() {
+            return Err(AttemptError::integrity(
+                false,
+                IntegrityDiagnostic::for_response(
+                    IntegritySubtype::UnverifiableResponse,
+                    status,
+                    resume_from,
+                    None,
+                    IntegritySizeRelation::Unknown,
+                ),
+            ));
+        }
         let result = self.stream_response_to_part(
             request,
             final_destination,
@@ -7307,24 +7366,43 @@ fn finalize_verified_part(
     destination: &Path,
     expected: Option<u64>,
     checksum: Option<&ExpectedChecksum>,
+    strict_part_context: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, AttemptError> {
-    match checksum {
-        Some(checksum) => {
-            let sha = verify_and_hash_part(
-                &part_path(destination),
-                Some(checksum),
-                expected,
-                IntegrityResponseStatusClass::Other,
-                IntegrityResumeState::Resume,
-                expected,
-                cancelled,
-            )?;
-            finalize_part_with_sha256_cancellable(destination, expected, &sha, Some(cancelled))
-                .map_err(AttemptError::file)
-        }
-        None => finalize_part_cancellable(destination, expected, Some(cancelled))
-            .map_err(AttemptError::file),
+    let sha = verify_and_hash_part(
+        &part_path(destination),
+        checksum,
+        expected,
+        IntegrityResponseStatusClass::Other,
+        IntegrityResumeState::Resume,
+        expected,
+        cancelled,
+    )?;
+    let bytes = finalize_part_with_sha256_cancellable(destination, expected, &sha, Some(cancelled))
+        .map_err(AttemptError::file)?;
+    if strict_part_context {
+        write_sha256_sidecar(destination, &sha);
+    }
+    Ok(bytes)
+}
+
+/// Records the verified SHA-256 of a landed science file beside it as
+/// `<file>.sha256` (`"<hex>  <file name>\n"`, the `sha256sum` format). Strict
+/// verified transfers write it so a checksum-less Provider response still has a
+/// durable integrity record on disk next to the file.
+pub(crate) fn write_sha256_sidecar(destination: &Path, sha256_hex: &str) {
+    let Some(file_name) = destination.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let mut sidecar_os = destination.as_os_str().to_os_string();
+    sidecar_os.push(".sha256");
+    let sidecar = PathBuf::from(sidecar_os);
+    let mut temp_os = sidecar.as_os_str().to_os_string();
+    temp_os.push(".tmp");
+    let temp = PathBuf::from(temp_os);
+    let payload = format!("{sha256_hex}  {file_name}\n");
+    if std::fs::write(&temp, payload).is_ok() {
+        let _ = std::fs::rename(&temp, &sidecar);
     }
 }
 
@@ -7379,7 +7457,7 @@ fn verify_and_hash_part(
         };
         if actual_hex != expected.value() {
             return Err(AttemptError::integrity(
-                false,
+                true,
                 IntegrityDiagnostic {
                     subtype: IntegritySubtype::ChecksumMismatch,
                     response_status,
@@ -7781,6 +7859,7 @@ enum IntegritySubtype {
     ChecksumMismatch,
     ResolvedIdentityMismatch,
     ResolvedChecksumInvalid,
+    UnverifiableResponse,
 }
 
 impl IntegritySubtype {
@@ -7794,6 +7873,7 @@ impl IntegritySubtype {
             Self::ChecksumMismatch => "checksum_mismatch",
             Self::ResolvedIdentityMismatch => "resolved_identity_mismatch",
             Self::ResolvedChecksumInvalid => "resolved_checksum_invalid",
+            Self::UnverifiableResponse => "unverifiable_response",
         }
     }
 }
