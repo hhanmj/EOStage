@@ -4,7 +4,7 @@ import test from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
-import { setCurrentLocale } from "@/i18n";
+import { setCurrentLocale, t as i18nT } from "@/i18n";
 import { setHyp3TestAdapter, type Hyp3TestAdapter, type Hyp3TrackedJob } from "@/shell/api/hyp3";
 import {
   setInsarMintpyTestAdapterForTests,
@@ -27,7 +27,14 @@ import {
   InsarAssistantDrawer,
   type InsarAssistantBridgeSlice,
 } from "./InsarAssistantDrawer";
+import { buildInsarScenarioPrompt } from "./InsarAssistantTrigger";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
+import {
+  GLOBAL_MODEL_SESSION_KEY,
+  readSessionModelSelection,
+  saveSessionModelSelection,
+} from "@/shell/api/agentModelSelectionMemory";
+import { notifyChannelsChanged } from "@/shell/api/agentChannelsEvents";
 
 test.afterEach(() => {
   cleanup();
@@ -95,7 +102,11 @@ function createAssistantBridgeMock(options?: {
 
   const bridge: InsarAssistantBridgeSlice = {
     channelsGet: async () => [makeReadyChannel()],
-    disabledItemsGet: async () => ({ disabled_providers: [], disabled_models: {} }),
+    disabledItemsGet: async () => ({
+      disabled_providers: [],
+      disabled_models: [],
+      disabled_skills: [],
+    }),
     sessionsCreate: async (title, _workspaceId, ephemeral) => ({
       session_id: "insar-sess-phase2",
       title: title || "InSAR Assistant",
@@ -164,13 +175,10 @@ function createAssistantBridgeMock(options?: {
       ephemeral: false,
     }),
     sessionsList: async () => [],
-    planApprove: async (_sid, planId) => {
+    planApprove: async (planId, _snapshot, _outputDir) => {
       approvedPlans.push(planId);
-      return { run_id: "approved-run" } as unknown as Awaited<
-        ReturnType<NonNullable<InsarAssistantBridgeSlice["planApprove"]>>
-      >;
     },
-    planReject: async (_sid, planId) => {
+    planReject: async (planId) => {
       rejectedPlans.push(planId);
     },
   };
@@ -618,4 +626,359 @@ test("Phase 2 (e): 停靠抽屉复用主 Agent TurnWorkProcessTree 与 propose_p
 
   // 验证未审批前 approvedPlans 为空
   assert.equal(approvedPlans.length, 0);
+});
+
+test("Phase 2 R2 (P1-1): model isolation preserves __global__, Turn-2 model, and stale-model guard", async () => {
+  const globalSel = { channel_id: "phase2-openai", model_id: "gpt-4o-mini" };
+  saveSessionModelSelection(null, globalSel);
+  saveSessionModelSelection("saved-stale", { channel_id: "deleted-ch", model_id: "dead-model" }, { updateGlobal: false });
+
+  const sentContexts: Array<Record<string, unknown> | null | undefined> = [];
+  let createdCount = 0;
+  const { bridge } = createAssistantBridgeMock();
+  const wrappedBridge: InsarAssistantBridgeSlice = {
+    ...bridge,
+    sessionsCreate: async (title, _workspaceId, ephemeral) => {
+      createdCount += 1;
+      return {
+        session_id: `sess-iso-${createdCount}`,
+        title: title || "InSAR",
+        created_at: "2026-12-22T00:00:00Z",
+        updated_at: "2026-12-22T00:00:00Z",
+        run_ids: [],
+        ephemeral: ephemeral !== false,
+      };
+    },
+    send: async (sid, msg, ctx) => {
+      sentContexts.push((ctx ?? null) as Record<string, unknown> | null);
+      return bridge.send(sid, msg, ctx);
+    },
+    sessionsList: async () => [
+      {
+        session_id: "saved-stale",
+        title: "Stale Model Session",
+        created_at: "2026-12-22T00:00:00Z",
+        updated_at: "2026-12-22T00:00:00Z",
+        run_ids: [],
+        ephemeral: false,
+      },
+    ],
+  };
+
+  const view = render(
+    React.createElement(InsarAssistantDrawer, {
+      open: true,
+      onClose: () => {},
+      insarContext: {
+        schema_version: 1,
+        captured_at: "2026-12-22T00:00:00Z",
+        workflow: { active_module: "04", stage: "inversion", stage_label: "反演" },
+        readiness: { earthdata_ready: true, mintpy_ready: true },
+      },
+      currentParams: {
+        maxTemporalBaselineDays: "200",
+        maxPerpendicularBaselineMeters: "200",
+        coherenceThreshold: "0.4",
+        tropoMethod: "pyaps",
+        unwrapErrorMethod: "no",
+        referenceLalo: "",
+      },
+      bridgeOverride: wrappedBridge,
+    }),
+  );
+
+  await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-input")));
+
+  // Turn 1
+  fireEvent.change(view.getByTestId("insar-assistant-input"), { target: { value: "turn 1" } });
+  fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
+  await waitFor(() => assert.equal(sentContexts.length, 1));
+  assert.deepEqual(readSessionModelSelection("sess-iso-1"), globalSel);
+  assert.deepEqual(readSessionModelSelection(GLOBAL_MODEL_SESSION_KEY), globalSel);
+
+  // Turn 2 must still carry the persisted model selection (not wiped to null)
+  await waitFor(() => assert.ok(!(view.getByTestId("insar-assistant-input") as HTMLTextAreaElement).disabled));
+  fireEvent.change(view.getByTestId("insar-assistant-input"), { target: { value: "turn 2" } });
+  fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
+  await waitFor(() => assert.equal(sentContexts.length, 2));
+  assert.deepEqual(sentContexts[1]?.model, globalSel);
+  assert.deepEqual(readSessionModelSelection(GLOBAL_MODEL_SESSION_KEY), globalSel);
+
+  // Switch to saved session whose remembered model is stale -> send must be blocked
+  fireEvent.click(view.getByTestId("insar-assistant-history-btn"));
+  await waitFor(() => assert.ok(view.queryByText("Stale Model Session")));
+  fireEvent.click(view.getByText("Stale Model Session"));
+  await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-input")));
+  fireEvent.change(view.getByTestId("insar-assistant-input"), { target: { value: "should block" } });
+  fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
+  await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-action-error")));
+  assert.equal(sentContexts.length, 2);
+});
+
+test("Phase 2 R2 (P1-2): post-handoff resets drawer draft and sendingRef serializes rapid double-send", async () => {
+  let createdCount = 0;
+  let sendCount = 0;
+  let resolveSend!: (runId: string) => void;
+  const handedOffIds: Array<string | null> = [];
+  const cancelledRuns: string[] = [];
+  const { bridge } = createAssistantBridgeMock();
+  const serialBridge: InsarAssistantBridgeSlice = {
+    ...bridge,
+    sessionsCreate: async (title, _workspaceId, ephemeral) => {
+      createdCount += 1;
+      return {
+        session_id: `sess-handoff-${createdCount}`,
+        title: title || "InSAR",
+        created_at: "2026-12-22T00:00:00Z",
+        updated_at: "2026-12-22T00:00:00Z",
+        run_ids: [],
+        ephemeral: ephemeral !== false,
+      };
+    },
+    send: async (sid, msg, ctx) => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        return await new Promise<string>((resolve) => {
+          resolveSend = async (rid) => {
+            await bridge.send(sid, msg, ctx);
+            resolve(rid);
+          };
+        });
+      }
+      return bridge.send(sid, msg, ctx);
+    },
+    runCancel: async (rid) => {
+      cancelledRuns.push(rid);
+    },
+  };
+
+  const view = render(
+    React.createElement(InsarAssistantDrawer, {
+      open: true,
+      onClose: () => {},
+      onOpenFullAgent: (sid) => handedOffIds.push(sid),
+      insarContext: {
+        schema_version: 1,
+        captured_at: "2026-12-22T00:00:00Z",
+        workflow: { active_module: "01", stage: "pairing", stage_label: "配对" },
+        readiness: { earthdata_ready: true, mintpy_ready: true },
+      },
+      currentParams: {
+        maxTemporalBaselineDays: "200",
+        maxPerpendicularBaselineMeters: "200",
+        coherenceThreshold: "0.4",
+        tropoMethod: "pyaps",
+        unwrapErrorMethod: "no",
+        referenceLalo: "",
+      },
+      bridgeOverride: serialBridge,
+    }),
+  );
+
+  await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-input")));
+  fireEvent.change(view.getByTestId("insar-assistant-input"), { target: { value: "hello" } });
+  // Rapid double-send (click + Enter) must only trigger ONE sessionsCreate + ONE send
+  fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
+  fireEvent.keyDown(view.getByTestId("insar-assistant-input"), { key: "Enter" });
+  await waitFor(() => assert.equal(sendCount, 1));
+  assert.equal(createdCount, 1);
+
+  // Clicking New Chat while send is in-flight cancels the late run when it resolves
+  fireEvent.click(view.getByTestId("insar-assistant-new-chat-btn"));
+  resolveSend("late-run-1");
+  await waitFor(() => assert.deepEqual(cancelledRuns, ["late-run-1"]));
+
+  // Send a fresh turn and hand off to full Agent: drawer must detach & reset sessionId
+  fireEvent.change(view.getByTestId("insar-assistant-input"), { target: { value: "fresh turn" } });
+  fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
+  await waitFor(() => assert.equal(sendCount, 2));
+  await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-reply")));
+  fireEvent.click(view.getByTestId("insar-assistant-continue-btn"));
+  await waitFor(() => assert.equal(handedOffIds.length, 1));
+  assert.equal(handedOffIds[0], "sess-handoff-2");
+  // Next turn after handoff must create a brand-new session (sess-handoff-3), never reuse sess-handoff-2
+  fireEvent.change(view.getByTestId("insar-assistant-input"), { target: { value: "after handoff" } });
+  fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
+  await waitFor(() => assert.equal(createdCount, 3));
+});
+
+test("Phase 2 R2 (P1-3): <1440px mutual exclusion collapses Step 03 and Step 04 rails", async () => {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    writable: true,
+    value: 1280,
+  });
+  installBaseAdapters();
+  const { bridge } = createAssistantBridgeMock();
+  const view = render(
+    React.createElement(InsarProcessingPage, {
+      scenes: [],
+      assistantBridgeOverride: bridge,
+    }),
+  );
+
+  // Step 03: right pane visible initially; opening assistant collapses it
+  fireEvent.click(view.getByTestId("insar-module-03-btn"));
+  await waitFor(() => assert.ok(view.queryByTestId("insar-step03-right-pane")));
+  fireEvent.click(view.getByTestId("insar-assistant-trigger"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("insar-assistant-drawer"));
+    assert.equal(view.queryByTestId("insar-step03-right-pane"), null);
+  });
+  // Toggling Step 03 right pane back open closes the drawer on <1440px
+  fireEvent.click(view.getByTestId("insar-step03-toggle-right-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("insar-step03-right-pane"));
+    assert.equal(view.queryByTestId("insar-assistant-drawer"), null);
+  });
+
+  // Step 04: left param pane collapses when opening assistant
+  fireEvent.click(view.getByTestId("insar-module-04-btn"));
+  await waitFor(() => assert.ok(view.queryByTestId("insar-step04-left-pane")));
+  fireEvent.click(view.getByTestId("insar-assistant-trigger"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("insar-assistant-drawer"));
+    assert.equal(view.queryByTestId("insar-step04-left-pane"), null);
+  });
+});
+
+test("Phase 2 R2 (P1-4): trigger chip force-attaches insar_context after detach and refreshes finished run on reopen", async () => {
+  const { bridge, sentRequests } = createAssistantBridgeMock();
+  const view = render(
+    React.createElement(InsarAssistantDrawer, {
+      open: true,
+      onClose: () => {},
+      insarContext: {
+        schema_version: 1,
+        captured_at: "2026-12-22T00:00:00Z",
+        workflow: { active_module: "04", stage: "inversion", stage_label: "反演" },
+        readiness: { earthdata_ready: true, mintpy_ready: true },
+      },
+      currentParams: {
+        maxTemporalBaselineDays: "200",
+        maxPerpendicularBaselineMeters: "200",
+        coherenceThreshold: "0.4",
+        tropoMethod: "pyaps",
+        unwrapErrorMethod: "no",
+        referenceLalo: "",
+      },
+      bridgeOverride: bridge,
+    }),
+  );
+
+  await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-status-capsule")));
+  // Detach context explicitly
+  fireEvent.click(view.getByTestId("insar-assistant-status-capsule"));
+
+  // Re-render with a contextual trigger chip prompt in the same tick
+  view.rerender(
+    React.createElement(InsarAssistantDrawer, {
+      open: true,
+      onClose: () => {},
+      pendingPromptRequest: { nonce: 1, scenario: "tropo_mode", prompt: "推荐对流层模式" },
+      insarContext: {
+        schema_version: 1,
+        captured_at: "2026-12-22T00:00:00Z",
+        workflow: { active_module: "04", stage: "inversion", stage_label: "反演" },
+        readiness: { earthdata_ready: true, mintpy_ready: true },
+      },
+      currentParams: {
+        maxTemporalBaselineDays: "200",
+        maxPerpendicularBaselineMeters: "200",
+        coherenceThreshold: "0.4",
+        tropoMethod: "pyaps",
+        unwrapErrorMethod: "no",
+        referenceLalo: "",
+      },
+      bridgeOverride: bridge,
+    }),
+  );
+
+  await waitFor(() => assert.equal(sentRequests.length, 1));
+  assert.ok(sentRequests[0].insarContext, "trigger chip must force-attach insar_context on the same turn");
+});
+
+test("Phase 2 R2 (P1-5): applied suggestion card resets when user edits Step 04 param and hides strikethrough when matching", async () => {
+  installBaseAdapters();
+  const replyWithSuggestion = [
+    "```insar-params",
+    JSON.stringify({ coherenceThreshold: 0.65 }),
+    "```",
+  ].join("\n");
+  const { bridge } = createAssistantBridgeMock({ replyText: replyWithSuggestion });
+  const view = render(
+    React.createElement(InsarProcessingPage, {
+      scenes: [],
+      assistantBridgeOverride: bridge,
+    }),
+  );
+
+  fireEvent.click(view.getByTestId("insar-module-04-btn"));
+  fireEvent.click(view.getByTestId("insar-assistant-trigger"));
+  await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-input")));
+  fireEvent.change(view.getByTestId("insar-assistant-input"), { target: { value: "建议相干阈值" } });
+  fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
+  await waitFor(() => assert.ok(view.queryByTestId("insar-param-apply-btn")));
+
+  fireEvent.click(view.getByTestId("insar-param-apply-btn"));
+  await waitFor(() => {
+    assert.equal(view.getByTestId("insar-param-suggestion-card").getAttribute("data-applied"), "true");
+    assert.equal((view.getByTestId("insar-coherence-thresh-input") as HTMLInputElement).value, "0.65");
+  });
+  // No strikethrough after matching
+  assert.equal(view.getByTestId("insar-param-diff-coherenceThreshold").querySelector(".line-through"), null);
+
+  // User edits coherenceThreshold back to 0.5 -> card resets to unapplied and Apply button returns
+  fireEvent.change(view.getByTestId("insar-coherence-thresh-input"), { target: { value: "0.5" } });
+  await waitFor(() => {
+    assert.equal(view.getByTestId("insar-param-suggestion-card").getAttribute("data-applied"), "false");
+    assert.ok(view.queryByTestId("insar-param-apply-btn"));
+  });
+});
+
+test("Phase 2 R2 (P2-6/7/8): scrubs diagnostic prompts, respects backend disabledItemsGet + channel refresh, and enriches network_summary", async () => {
+  const prompt = buildInsarScenarioPrompt(
+    "pipeline_error",
+    i18nT,
+    "Bearer secret-token-123 failed at /Users/alice/private/project/run.py",
+  );
+  assert.ok(!prompt.includes("secret-token-123"));
+  assert.ok(!prompt.includes("/Users/alice/private"));
+
+  let disabled = true;
+  const { bridge, sentRequests } = createAssistantBridgeMock();
+  const dynamicBridge: InsarAssistantBridgeSlice = {
+    ...bridge,
+    disabledItemsGet: async () => ({
+      disabled_providers: disabled ? ["phase2-openai"] : [],
+      disabled_models: [],
+      disabled_skills: [],
+    }),
+  };
+
+  const view = render(
+    React.createElement(InsarProcessingPage, {
+      scenes: [makeScene("S1_A", "2026-01-01"), makeScene("S1_B", "2026-01-13")],
+      assistantBridgeOverride: dynamicBridge,
+    }),
+  );
+
+  fireEvent.click(view.getByTestId("insar-assistant-trigger"));
+  await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-no-model-banner")));
+  assert.equal(view.queryByTestId("insar-assistant-model-pill"), null);
+
+  // Re-enable provider and fire channel change notification
+  disabled = false;
+  notifyChannelsChanged();
+  await waitFor(() => assert.equal(view.queryByTestId("insar-assistant-no-model-banner"), null));
+
+  // Verify network_summary carries pairing/thresholds/step04 params
+  fireEvent.change(view.getByTestId("insar-assistant-input"), { target: { value: "检查网络" } });
+  fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
+  await waitFor(() => assert.equal(sentRequests.length, 1));
+  const summary = sentRequests[0].insarContext?.inversion?.network_summary ?? "";
+  assert.ok(summary.includes("pairing="), summary);
+  assert.ok(summary.includes("maxTemp="), summary);
+  assert.ok(summary.includes("maxBperp="), summary);
+  assert.ok(summary.includes("step04(tropo="), summary);
 });

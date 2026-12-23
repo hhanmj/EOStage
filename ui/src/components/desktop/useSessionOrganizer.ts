@@ -44,6 +44,11 @@ function emitSessionsChanged(sourceId: number): void {
   for (const listener of [...listeners]) listener(sourceId);
 }
 
+/** 外部视图（如 InSAR 抽屉会话提升）改动持久化会话列表后主动触发刷新。 */
+export function notifySessionsChanged(): void {
+  emitSessionsChanged(0);
+}
+
 function subscribeInternal(listener: Listener): () => void {
   listeners.add(listener);
   return () => {

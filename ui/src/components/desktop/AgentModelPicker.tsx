@@ -95,6 +95,8 @@ export interface AgentModelPickerProps {
   onChange?: (selection: AgentModelSelection | null) => void;
   /** Keep the badge on the same vision-capable guest model Rust will send. */
   preferVision?: boolean;
+  /** When true, never overwrite GLOBAL_MODEL_SESSION_KEY (__global__) on selection changes. */
+  isolateGlobal?: boolean;
 }
 
 export function AgentModelPicker({
@@ -106,6 +108,7 @@ export function AgentModelPicker({
   onGoSettings,
   onChange,
   preferVision = false,
+  isolateGlobal = false,
 }: AgentModelPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -526,9 +529,14 @@ export function AgentModelPicker({
       const updated = { ...memoryRef.current, [sessionKey]: next };
       memoryRef.current = updated;
       setMemory(updated);
-      saveSessionModelSelection(sessionKey, next);
+      if (isolateGlobal && sessionKey === GLOBAL_SESSION) {
+        return;
+      }
+      saveSessionModelSelection(sessionKey, next, {
+        updateGlobal: !isolateGlobal,
+      });
     },
-    [sessionKey]
+    [isolateGlobal, sessionKey]
   );
 
   const choose = useCallback(
@@ -570,7 +578,10 @@ export function AgentModelPicker({
       prevSessionKeyRef.current = sessionKey;
       hoverArmedRef.current = false;
       cancelHoverOpen();
-      if (!Object.prototype.hasOwnProperty.call(memoryRef.current, sessionKey)) {
+      if (
+        !Object.prototype.hasOwnProperty.call(memoryRef.current, sessionKey) ||
+        (isolateGlobal && sessionKey === GLOBAL_SESSION)
+      ) {
         const stored = readSessionModelSelection(sessionKey);
         memoryRef.current = { ...memoryRef.current, [sessionKey]: stored };
         setMemory(memoryRef.current);
@@ -587,7 +598,7 @@ export function AgentModelPicker({
         onChange?.(hydratedHealth.selection);
       }
     }
-  }, [cancelHoverOpen, onChange, preferVision, sessionKey]);
+  }, [cancelHoverOpen, isolateGlobal, onChange, preferVision, sessionKey]);
 
   const previewChannel = useCallback(
     (channelId: string) => {

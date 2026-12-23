@@ -121,6 +121,21 @@ function sanitizeString(value: unknown, maxLen = 280): string | undefined {
   return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
 }
 
+const DECIMAL_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseStrictDecimal(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed || !DECIMAL_NUMBER_RE.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
 function validateReferenceLalo(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -128,11 +143,11 @@ function validateReferenceLalo(raw: unknown): string | null {
   if (trimmed.toLowerCase() === "auto") return "auto";
   const parts = trimmed.split(/[,\s]+/).filter(Boolean);
   if (parts.length !== 2) return null;
-  const lat = Number(parts[0]);
-  const lon = Number(parts[1]);
+  const lat = parseStrictDecimal(parts[0]);
+  const lon = parseStrictDecimal(parts[1]);
   if (
-    !Number.isFinite(lat) ||
-    !Number.isFinite(lon) ||
+    lat === null ||
+    lon === null ||
     lat < -90 ||
     lat > 90 ||
     lon < -180 ||
@@ -140,7 +155,7 @@ function validateReferenceLalo(raw: unknown): string | null {
   ) {
     return null;
   }
-  return `${parts[0]}, ${parts[1]}`;
+  return `${lat}, ${lon}`;
 }
 
 function validateParamValue(
@@ -149,18 +164,18 @@ function validateParamValue(
 ): string | number | null {
   switch (key) {
     case "maxTemporalBaselineDays": {
-      const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN;
-      if (!Number.isFinite(n) || n < 0 || n > 3650) return null;
+      const n = parseStrictDecimal(raw);
+      if (n === null || n < 0 || n > 3650) return null;
       return Math.round(n);
     }
     case "maxPerpendicularBaselineMeters": {
-      const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN;
-      if (!Number.isFinite(n) || n < 0 || n > 2000) return null;
+      const n = parseStrictDecimal(raw);
+      if (n === null || n < 0 || n > 2000) return null;
       return Math.round(n);
     }
     case "coherenceThreshold": {
-      const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN;
-      if (!Number.isFinite(n) || n < 0 || n > 1) return null;
+      const n = parseStrictDecimal(raw);
+      if (n === null || n <= 0 || n > 1) return null;
       return Number(n.toFixed(3));
     }
     case "tropoMethod": {
@@ -310,7 +325,7 @@ function normalizeDisplayCurrent(
     case "maxPerpendicularBaselineMeters":
       return current.maxPerpendicularBaselineMeters.trim() || "0";
     case "coherenceThreshold":
-      return current.coherenceThreshold.trim() || "0.7";
+      return current.coherenceThreshold.trim() || "0.4";
     case "tropoMethod":
       return current.tropoMethod;
     case "unwrapErrorMethod":
@@ -329,7 +344,10 @@ export function buildInsarParamDiffs(
     const suggestedValue = String(item.suggestedValue);
     const changed =
       typeof item.suggestedValue === "number"
-        ? Number(currentValue) !== item.suggestedValue
+        ? (() => {
+            const curNum = parseStrictDecimal(currentValue);
+            return curNum === null || curNum !== item.suggestedValue;
+          })()
         : currentValue.replace(/\s+/g, "") !== suggestedValue.replace(/\s+/g, "");
     return {
       key: item.key,

@@ -1,5 +1,6 @@
 import { Bot, Stethoscope } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
+import { sanitizeInsarLiveContextText } from "@/lib/insarLiveContext";
 import { cn } from "@/lib/utils";
 
 export type InsarAssistantScenario =
@@ -41,9 +42,11 @@ export function buildInsarScenarioPrompt(
   detail?: string | null,
 ): string {
   const base = t(SCENARIO_PROMPT_KEY[scenario]);
-  const clean = detail?.trim();
+  const raw = detail?.trim();
+  if (!raw) return base;
+  const clean = sanitizeInsarLiveContextText(raw, 240).trim();
   if (!clean) return base;
-  return `${base}\n\n${clean}`;
+  return `${base}\n\n[Diagnostic summary: ${clean}]`;
 }
 
 /**

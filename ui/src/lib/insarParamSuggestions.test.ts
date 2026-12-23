@@ -106,4 +106,63 @@ describe("insarParamSuggestions", () => {
     assert.equal(diffs[1].changed, false);
     assert.equal(diffs[2].changed, true);
   });
+
+  it("rejects empty/whitespace strings, coherenceThreshold <= 0, and non-decimal referenceLalo literals", () => {
+    const md = [
+      "```insar-params",
+      JSON.stringify({
+        maxTemporalBaselineDays: "",
+        maxPerpendicularBaselineMeters: "   ",
+        coherenceThreshold: 0,
+        referenceLalo: "0x13, -99.1",
+      }),
+      "```",
+      "```insar-params",
+      JSON.stringify({
+        referenceLalo: "0b10, 10",
+        coherenceThreshold: "0.0",
+      }),
+      "```",
+      "```insar-params",
+      JSON.stringify({
+        referenceLalo: "0o7, 10",
+      }),
+      "```",
+      "```insar-params",
+      JSON.stringify({
+        referenceLalo: "19.43260 -99.13320",
+        coherenceThreshold: "0.45",
+      }),
+      "```",
+    ].join("\n");
+
+    const blocks = parseInsarParamSuggestions(md);
+    assert.equal(blocks.length, 1);
+    assert.deepEqual(blocks[0].patch, {
+      referenceLalo: "19.4326, -99.1332",
+      coherenceThreshold: 0.45,
+    });
+  });
+
+  it("defaults empty coherenceThreshold display value to Step 04 default 0.4", () => {
+    const md = [
+      "```insar-params",
+      JSON.stringify({ coherenceThreshold: 0.65 }),
+      "```",
+    ].join("\n");
+    const blocks = parseInsarParamSuggestions(md);
+    const current: InsarCurrentParamsSnapshot = {
+      maxTemporalBaselineDays: "",
+      maxPerpendicularBaselineMeters: "",
+      coherenceThreshold: "",
+      tropoMethod: "pyaps",
+      unwrapErrorMethod: "no",
+      referenceLalo: "",
+    };
+    const diffs = buildInsarParamDiffs(blocks[0], current);
+    assert.equal(diffs.length, 1);
+    assert.equal(diffs[0].currentValue, "0.4");
+    assert.equal(diffs[0].suggestedValue, "0.65");
+    assert.equal(diffs[0].changed, true);
+  });
 });

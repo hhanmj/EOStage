@@ -26,6 +26,7 @@ import {
 } from "@/lib/bridge";
 import { formatBytes } from "@/shell/api/rowProjection";
 import { selectCanonicalInsarModeQuality } from "@/lib/insarModeQuality";
+import { sanitizeInsarLiveContextText } from "@/lib/insarLiveContext";
 import {
   extractHyp3ErrorMessage,
   extractInsarErrorCode,
@@ -156,6 +157,10 @@ export interface InsarInversionTabProps {
   }) => void;
   /** Explicit user-confirmed parameter patch applied from the InSAR Assistant card. */
   externalParamPatch?: { nonce: number; patch: InsarParamPatch } | null;
+  /** Controlled visibility for Step 03 right workspace rail (used for <1440px mutual exclusion). */
+  step03RightPaneOpen?: boolean;
+  /** Controlled visibility for Step 04 left parameter rail (used for <1440px mutual exclusion). */
+  step04LeftPaneOpen?: boolean;
 }
 
 interface WorkspaceSummaryView {
@@ -247,6 +252,8 @@ export function InsarInversionTab({
   onInterpretResults,
   onStep04ParamsChange,
   externalParamPatch,
+  step03RightPaneOpen = true,
+  step04LeftPaneOpen = true,
 }: InsarInversionTabProps) {
   const { t } = useI18n();
   const [internalSubStep, setInternalSubStep] = useState<InsarInversionSubStep>("03");
@@ -1825,7 +1832,11 @@ export function InsarInversionTab({
           </div>
 
           {/* Right Panel: Workspace Directory + Collapsed Secondary Script Tools + Next CTA */}
-          <aside className="w-[316px] xl:w-[344px] shrink-0 border-l border-sp-line bg-sp-canvas flex flex-col min-h-0">
+          {step03RightPaneOpen && (
+          <aside
+            data-testid="insar-step03-right-pane"
+            className="w-[316px] xl:w-[344px] shrink-0 border-l border-sp-line bg-sp-canvas flex flex-col min-h-0"
+          >
             <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3.5">
               <div className="space-y-1">
                 <div className="flex items-center gap-1.5">
@@ -2020,6 +2031,7 @@ export function InsarInversionTab({
               </div>
             </div>
           </aside>
+          )}
         </div>
       )}
 
@@ -2030,7 +2042,11 @@ export function InsarInversionTab({
           className="flex-1 min-h-0 flex overflow-hidden"
         >
           {/* Left Parameter & Runtime Control Column */}
-          <aside className="w-[336px] xl:w-[368px] shrink-0 border-r border-sp-line bg-sp-canvas flex flex-col min-h-0">
+          {step04LeftPaneOpen && (
+          <aside
+            data-testid="insar-step04-left-pane"
+            className="w-[336px] xl:w-[368px] shrink-0 border-r border-sp-line bg-sp-canvas flex flex-col min-h-0"
+          >
             <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3">
               <div className="text-xs text-sp-text-muted truncate">
                 {activeStack
@@ -2240,6 +2256,7 @@ export function InsarInversionTab({
               </div>
             </div>
           </aside>
+          )}
 
           {/* Right Spacious Column: Authoritative Vertical 7-Stage MintPy Execution Timeline */}
           <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-3.5 bg-sp-surface">
@@ -2270,8 +2287,8 @@ export function InsarInversionTab({
                     onTrigger={() =>
                       onDiagnosePipelineError(
                         pipelinePrescription
-                          ? `[${pipelinePrescription.code}] ${pipelinePrescription.summary}`
-                          : pipelineError,
+                          ? `[${sanitizeInsarLiveContextText(pipelinePrescription.code, 48)}] ${sanitizeInsarLiveContextText(pipelinePrescription.summary, 180)}`
+                          : sanitizeInsarLiveContextText(pipelineError ?? "", 180),
                       )
                     }
                   />

@@ -241,7 +241,7 @@ import {
 } from "@/shell/components/settings/AccountsSettingsTab";
 import { DesktopDownloadDrawer, reconcilePendingPreparations, upsertFailedPendingPreparation, type DesktopPendingDownloadPreparation, type DownloadTaskItem, type TaskOutputRef } from "./DesktopDownloadDrawer";
 import { GlobalCommandPalette } from "./GlobalCommandPalette";
-import { subscribeSessionsChanged } from "./useSessionOrganizer";
+import { notifySessionsChanged, subscribeSessionsChanged } from "./useSessionOrganizer";
 import { defaultUnifiedClient } from "@/shell/api/unifiedClient";
 import type {
   ExistingDownloadCheckItem,
@@ -15204,10 +15204,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   navigate("settings");
                 }}
                 onOpenFullAgent={(sid) => {
+                  notifySessionsChanged();
                   if (sid) {
-                    setAgentOpenSessionId(sid);
+                    handleOpenSessionFromNav(sid);
+                  } else {
+                    handleStartNewChat();
                   }
-                  navigate("agent");
                 }}
                 onOpenGacosRequest={() => {
                   navigate("workbench");

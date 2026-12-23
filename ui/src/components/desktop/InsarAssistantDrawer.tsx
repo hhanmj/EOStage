@@ -69,11 +69,13 @@ import {
   readSessionModelSelection,
   saveSessionModelSelection,
 } from "@/shell/api/agentModelSelectionMemory";
+import { subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
 import type {
   AgentInsarLiveContextSnapshot,
   AgentModelSelection,
 } from "@/lib/generated/v3-contracts";
 import { AgentModelPicker } from "./AgentModelPicker";
+import { notifySessionsChanged } from "./useSessionOrganizer";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import { AgentThinkingCard } from "./agent/AgentThinkingCard";
 import { TurnWorkProcessTree } from "./agent/TurnWorkProcessTree";
@@ -159,7 +161,12 @@ const INSAR_PARAM_LABEL_KEYS: Record<InsarSuggestedParamKey, MessageKey> = {
   referenceLalo: "panels.hyp3.inversionRefLaloLabel",
 };
 
-function shortModelLabel(selection: AgentModelSelection | null, channels: AgentChannelView[]): string {
+function shortModelLabel(
+  selection: AgentModelSelection | null,
+  channels: AgentChannelView[],
+  disabled: boolean,
+): string {
+  if (disabled) return "";
   if (selection) {
     const ch = channels.find((c) => c.id === selection.channel_id);
     const modelMeta = ch?.models?.find((m) => m.id === selection.model_id);
@@ -234,11 +241,16 @@ function InsarParamSuggestionCard({
     () => buildInsarParamDiffs(block, currentParams),
     [block, currentParams],
   );
+  const allMatchesCurrent = useMemo(
+    () => diffs.length > 0 && diffs.every((row) => !row.changed),
+    [diffs],
+  );
+  const isApplied = applied && allMatchesCurrent;
 
   return (
     <div
       data-testid="insar-param-suggestion-card"
-      data-applied={applied ? "true" : "false"}
+      data-applied={isApplied ? "true" : "false"}
       className="mt-2 rounded-sp-md border border-sp-accent/35 bg-sp-surface-muted/85 p-2.5 text-xs space-y-2"
     >
       <div className="flex items-center justify-between gap-2">
@@ -277,15 +289,21 @@ function InsarParamSuggestionCard({
               <span className="text-xs font-medium text-sp-text-secondary truncate">
                 {t(INSAR_PARAM_LABEL_KEYS[row.key])}
               </span>
-              <span className="inline-flex items-center gap-1 font-mono text-xs shrink-0">
-                <span className="text-sp-text-muted line-through decoration-sp-line">
-                  {formatParamDisplayValue(row.key, row.currentValue, t)}
+              {row.changed ? (
+                <span className="inline-flex items-center gap-1 font-mono text-xs shrink-0">
+                  <span className="text-sp-text-muted line-through decoration-sp-line">
+                    {formatParamDisplayValue(row.key, row.currentValue, t)}
+                  </span>
+                  <ArrowRight className="h-3 w-3 text-sp-text-muted shrink-0" />
+                  <span className="font-semibold text-sp-accent">
+                    {formatParamDisplayValue(row.key, row.suggestedValue, t)}
+                  </span>
                 </span>
-                <ArrowRight className="h-3 w-3 text-sp-text-muted shrink-0" />
-                <span className="font-semibold text-sp-accent">
+              ) : (
+                <span className="inline-flex items-center gap-1 font-mono text-xs shrink-0 font-medium text-sp-text-secondary">
                   {formatParamDisplayValue(row.key, row.suggestedValue, t)}
                 </span>
-              </span>
+              )}
             </div>
             {row.rationale && (
               <p className="mt-0.5 text-xs leading-snug text-sp-text-muted">
@@ -300,7 +318,7 @@ function InsarParamSuggestionCard({
         <span className="text-xs text-sp-text-muted">
           {t("panels.hyp3.insarAssistantParamManualHint")}
         </span>
-        {applied ? (
+        {isApplied ? (
           <span
             data-testid="insar-param-applied-badge"
             className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-success-text/30 bg-sp-success-bg px-2.5 py-1 text-xs font-medium text-sp-success-text"
@@ -456,11 +474,26 @@ export function InsarAssistantDrawer({
 
   // ── 渠道与模型选择状态 ──
   const [channels, setChannels] = useState<AgentChannelView[]>([]);
+  const [backendDisabled, setBackendDisabled] = useState<{
+    providers: Record<string, boolean>;
+    models: Record<string, Record<string, boolean>>;
+  }>({ providers: {}, models: {} });
   const [channelsLoaded, setChannelsLoaded] = useState(false);
+  const [reopenSynced, setReopenSynced] = useState(false);
   const [modelSelection, setModelSelection] = useState<AgentModelSelection | null>(() =>
     readSessionModelSelection(null),
   );
   const [modelPrefsRev, setModelPrefsRev] = useState(0);
+  const mountedRef = useRef(true);
+  const channelsReqRef = useRef(0);
+  const historyReqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const onPrefChange = () => setModelPrefsRev((v) => v + 1);
@@ -469,31 +502,79 @@ export function InsarAssistantDrawer({
   }, []);
 
   const refreshChannels = useCallback(async () => {
+    const reqId = ++channelsReqRef.current;
     if (!agentBridge) {
+      if (!mountedRef.current || reqId !== channelsReqRef.current) return;
       setChannels([]);
+      setBackendDisabled({ providers: {}, models: {} });
       setChannelsLoaded(true);
       return;
     }
     try {
-      const views = await agentBridge.channelsGet();
+      const [views, disabledItems] = await Promise.all([
+        agentBridge.channelsGet(),
+        typeof agentBridge.disabledItemsGet === "function"
+          ? agentBridge.disabledItemsGet().catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (!mountedRef.current || reqId !== channelsReqRef.current) return;
       setChannels(Array.isArray(views) ? views : []);
+      if (disabledItems) {
+        const provMap: Record<string, boolean> = {};
+        if (Array.isArray(disabledItems.disabled_providers)) {
+          for (const id of disabledItems.disabled_providers) {
+            if (id) provMap[id] = true;
+          }
+        }
+        const modMap: Record<string, Record<string, boolean>> = {};
+        if (Array.isArray(disabledItems.disabled_models)) {
+          for (const key of disabledItems.disabled_models) {
+            if (typeof key !== "string") continue;
+            const idx = key.indexOf("::");
+            if (idx > 0) {
+              const cid = key.slice(0, idx);
+              const mid = key.slice(idx + 2);
+              if (!modMap[cid]) modMap[cid] = {};
+              modMap[cid][mid] = true;
+            }
+          }
+        }
+        setBackendDisabled({ providers: provMap, models: modMap });
+      }
     } catch {
+      if (!mountedRef.current || reqId !== channelsReqRef.current) return;
       setChannels([]);
     } finally {
-      setChannelsLoaded(true);
+      if (mountedRef.current && reqId === channelsReqRef.current) {
+        setChannelsLoaded(true);
+      }
     }
   }, [agentBridge]);
 
   useEffect(() => {
-    if (!open) return;
-    void refreshChannels();
-  }, [open, refreshChannels]);
+    const unsubLocal = subscribeChannelsChanged(() => {
+      void refreshChannels();
+    });
+    const unsubHost = subscribeDesktopHostEvent("agent:channels-updated", () => {
+      void refreshChannels();
+    });
+    return () => {
+      unsubLocal();
+      unsubHost();
+    };
+  }, [refreshChannels]);
 
   const enabledChannels = useMemo(() => {
-    const disabledProviders = loadDisabledProviders();
+    const disabledProviders = {
+      ...backendDisabled.providers,
+      ...loadDisabledProviders(),
+    };
     const disabledModelsByChannel: Record<string, Record<string, boolean>> = {};
     for (const ch of channels) {
-      disabledModelsByChannel[ch.id] = loadDisabledChannelModels(ch.id);
+      disabledModelsByChannel[ch.id] = {
+        ...(backendDisabled.models[ch.id] ?? {}),
+        ...loadDisabledChannelModels(ch.id),
+      };
     }
     return filterEnabledChannelGroups(channels, disabledProviders, disabledModelsByChannel).map(
       (group) => ({
@@ -504,7 +585,7 @@ export function InsarAssistantDrawer({
         models: group.models,
       }),
     );
-  }, [channels, modelPrefsRev]);
+  }, [channels, backendDisabled, modelPrefsRev]);
 
   const channelReadiness = useMemo(
     () => channelReadinessFromViews(enabledChannels),
@@ -521,6 +602,7 @@ export function InsarAssistantDrawer({
   const [isEphemeral, setIsEphemeral] = useState<boolean>(true);
   const [events, setEvents] = useState<AgentStreamEvent[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [isSending, setIsSending] = useState(false);
   const [liveDelta, setLiveDelta] = useState<{
     runId: string;
     thinkingText: string;
@@ -543,8 +625,11 @@ export function InsarAssistantDrawer({
   const cursorRef = useRef<number>(0);
   const sessionIdRef = useRef<string | null>(null);
   sessionIdRef.current = sessionId;
+  const isEphemeralRef = useRef<boolean>(true);
+  isEphemeralRef.current = isEphemeral;
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = activeRunId;
+  const sendingRef = useRef<boolean>(false);
   const epochRef = useRef<number>(0);
   const handoffWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingHandoffRef = useRef(false);
@@ -555,7 +640,10 @@ export function InsarAssistantDrawer({
 
   const handleModelChange = useCallback((sel: AgentModelSelection | null) => {
     setModelSelection(sel);
-    saveSessionModelSelection(sessionIdRef.current, sel);
+    const sid = sessionIdRef.current;
+    if (sid) {
+      saveSessionModelSelection(sid, sel, { updateGlobal: false });
+    }
   }, []);
 
   // 自动滚动
@@ -607,6 +695,29 @@ export function InsarAssistantDrawer({
       // 忽略单次轮询网络抖动
     }
   }, [agentBridge]);
+
+  useEffect(() => {
+    if (!open) {
+      setReopenSynced(false);
+      return;
+    }
+    let cancelled = false;
+    setReopenSynced(false);
+    const syncOnOpen = async () => {
+      const tasks: Array<Promise<unknown>> = [refreshChannels()];
+      if (sessionIdRef.current && activeRunIdRef.current) {
+        tasks.push(pollOnce());
+      }
+      await Promise.allSettled(tasks);
+      if (!cancelled && mountedRef.current) {
+        setReopenSynced(true);
+      }
+    };
+    void syncOnOpen();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, pollOnce, refreshChannels]);
 
   useEffect(() => {
     if (!open || !activeRunId || !sessionId || !agentBridge) return;
@@ -678,22 +789,25 @@ export function InsarAssistantDrawer({
 
   // 发送消息
   const sendMessage = useCallback(
-    async (rawText: string) => {
+    async (rawText: string, options?: { forceAttachContext?: boolean }) => {
       const trimmed = rawText.trim();
-      if (!trimmed || !agentBridge || activeRunIdRef.current) return;
+      if (!trimmed || !agentBridge || activeRunIdRef.current || sendingRef.current) return;
       if (channelReadiness.disabled) {
         setActionError(channelReadiness.reason_zh || t("panels.hyp3.insarAssistantNoModelTitle"));
         return;
       }
 
-      const health = resolveSelectionHealth(enabledChannels, effectiveModelSelection);
+      const health = resolveSelectionHealth(enabledChannels, modelSelection);
       if (health.status === "stale") {
         setActionError(t("agent.modelStaleRecoveryBlocked"));
         return;
       }
 
+      sendingRef.current = true;
+      setIsSending(true);
       setActionError(null);
       const sendEpoch = epochRef.current;
+      const attachContext = options?.forceAttachContext ?? contextAttached;
 
       try {
         let targetSid = sessionIdRef.current;
@@ -702,8 +816,12 @@ export function InsarAssistantDrawer({
           const stepBadge = INSAR_STEP_BADGES[activeMod] ?? "InSAR";
           const title = t("panels.hyp3.insarAssistantSessionTitle", { badge: stepBadge });
           const created = await agentBridge.sessionsCreate(title, null, true);
-          if (sendEpoch !== epochRef.current) return;
+          if (!mountedRef.current || sendEpoch !== epochRef.current) return;
           targetSid = created.session_id;
+          // Persist the draft's model selection to the new session BEFORE updating
+          // sessionId so AgentModelPicker hydrates the chosen model instead of
+          // resetting Turn 2+ back to null. Never touch __global__.
+          saveSessionModelSelection(targetSid, modelSelection, { updateGlobal: false });
           sessionIdRef.current = targetSid;
           setSessionId(targetSid);
           setIsEphemeral(created.ephemeral !== false);
@@ -716,11 +834,18 @@ export function InsarAssistantDrawer({
           null,
           "insar_drawer",
           modelForSend,
-          contextAttached ? (insarContext ?? null) : null,
+          attachContext ? (insarContext ?? null) : null,
         );
 
         const runId = await agentBridge.send(targetSid, trimmed, sendCtx);
-        if (sendEpoch !== epochRef.current) return;
+        if (!mountedRef.current || sendEpoch !== epochRef.current) {
+          void agentBridge.runCancel(runId).catch(() => {});
+          return;
+        }
+        if (pendingHandoffRef.current) {
+          void agentBridge.runCancel(runId).catch(() => {});
+          return;
+        }
         setInputText("");
         setAtBottom(true);
         setLiveDelta({
@@ -729,10 +854,11 @@ export function InsarAssistantDrawer({
           assistantText: "",
           thinkingStatus: "thinking",
         });
+        activeRunIdRef.current = runId;
         setActiveRunId(runId);
 
         const page = await agentBridge.streamPoll(targetSid, cursorRef.current);
-        if (sendEpoch !== epochRef.current) return;
+        if (!mountedRef.current || sendEpoch !== epochRef.current) return;
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
           setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
@@ -748,8 +874,15 @@ export function InsarAssistantDrawer({
           }
         }
       } catch (err) {
-        if (sendEpoch !== epochRef.current) return;
+        if (!mountedRef.current || sendEpoch !== epochRef.current) return;
         setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
+      } finally {
+        if (sendEpoch === epochRef.current) {
+          sendingRef.current = false;
+          if (mountedRef.current) {
+            setIsSending(false);
+          }
+        }
       }
     },
     [
@@ -760,6 +893,7 @@ export function InsarAssistantDrawer({
       effectiveModelSelection,
       enabledChannels,
       insarContext,
+      modelSelection,
       t,
     ],
   );
@@ -768,17 +902,25 @@ export function InsarAssistantDrawer({
   useEffect(() => {
     if (!open || !pendingPromptRequest) return;
     if (pendingPromptRequest.nonce <= lastDispatchedPromptNonceRef.current) return;
-    if (!channelsLoaded) return;
+    if (!channelsLoaded || !reopenSynced) return;
 
     lastDispatchedPromptNonceRef.current = pendingPromptRequest.nonce;
     onPendingPromptHandled?.();
-    if (channelReadiness.disabled || activeRunIdRef.current) {
+    if (channelReadiness.disabled || activeRunIdRef.current || sendingRef.current) {
       setInputText(pendingPromptRequest.prompt);
       return;
     }
     setContextAttached(true);
-    void sendMessage(pendingPromptRequest.prompt);
-  }, [open, pendingPromptRequest, channelsLoaded, channelReadiness.disabled, onPendingPromptHandled, sendMessage]);
+    void sendMessage(pendingPromptRequest.prompt, { forceAttachContext: true });
+  }, [
+    open,
+    pendingPromptRequest,
+    channelsLoaded,
+    reopenSynced,
+    channelReadiness.disabled,
+    onPendingPromptHandled,
+    sendMessage,
+  ]);
 
   const handleStop = useCallback(async () => {
     const rid = activeRunIdRef.current;
@@ -790,10 +932,7 @@ export function InsarAssistantDrawer({
     }
   }, [agentBridge]);
 
-  const handleNewChat = useCallback(() => {
-    if (activeRunIdRef.current && agentBridge) {
-      void agentBridge.runCancel(activeRunIdRef.current).catch(() => {});
-    }
+  const resetDrawerToFreshDraft = useCallback((focusInput: boolean) => {
     if (handoffWaitTimerRef.current) {
       clearTimeout(handoffWaitTimerRef.current);
       handoffWaitTimerRef.current = null;
@@ -801,56 +940,90 @@ export function InsarAssistantDrawer({
     pendingHandoffRef.current = false;
     setHandoffState("idle");
     epochRef.current += 1;
+    sendingRef.current = false;
+    setIsSending(false);
     cursorRef.current = 0;
     sessionIdRef.current = null;
     setSessionId(null);
     setIsEphemeral(true);
     setEvents([]);
+    activeRunIdRef.current = null;
     setActiveRunId(null);
     setLiveDelta(null);
     setActionError(null);
     setHistoryOpen(false);
     setAppliedParamCardIds({});
-    textareaRef.current?.focus();
-  }, [agentBridge]);
+    setModelSelection(readSessionModelSelection(null));
+    if (focusInput) {
+      textareaRef.current?.focus();
+    }
+  }, []);
+
+  const handleNewChat = useCallback(() => {
+    if (activeRunIdRef.current && agentBridge) {
+      void agentBridge.runCancel(activeRunIdRef.current).catch(() => {});
+    }
+    resetDrawerToFreshDraft(true);
+  }, [agentBridge, resetDrawerToFreshDraft]);
 
   const finishPromoteAndOpen = useCallback(
     async (sid: string) => {
+      const promoteEpoch = epochRef.current;
       setHandoffState("promoting");
       try {
-        if (isEphemeral && agentBridge?.sessionsPromote) {
+        if (isEphemeralRef.current && agentBridge?.sessionsPromote) {
           await agentBridge.sessionsPromote(sid);
+          if (
+            !mountedRef.current ||
+            promoteEpoch !== epochRef.current ||
+            sessionIdRef.current !== sid
+          ) {
+            return;
+          }
           setIsEphemeral(false);
+          notifySessionsChanged();
         }
-        setHandoffState("idle");
+        if (
+          !mountedRef.current ||
+          promoteEpoch !== epochRef.current ||
+          sessionIdRef.current !== sid
+        ) {
+          return;
+        }
+        // Detach the promoted session from the drawer so returning to #/insar
+        // and clicking a trigger chip never injects into the active main Agent session.
+        resetDrawerToFreshDraft(false);
+        setInputText("");
         onOpenFullAgent?.(sid);
         onClose();
       } catch (err) {
+        if (
+          !mountedRef.current ||
+          promoteEpoch !== epochRef.current ||
+          sessionIdRef.current !== sid
+        ) {
+          return;
+        }
         setHandoffState("error");
         setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
       }
     },
-    [agentBridge, isEphemeral, onClose, onOpenFullAgent, t],
+    [agentBridge, onClose, onOpenFullAgent, resetDrawerToFreshDraft, t],
   );
 
   const handleContinueInWorkbench = useCallback(async () => {
     if (!onOpenFullAgent) return;
     const sid = sessionIdRef.current;
-    if (!sid) {
-      onOpenFullAgent(null);
-      onClose();
-      return;
-    }
     setActionError(null);
-    if (activeRunIdRef.current) {
+    if (sendingRef.current || activeRunIdRef.current) {
       pendingHandoffRef.current = true;
       setHandoffState("waiting_stop");
-      if (agentBridge) {
+      if (activeRunIdRef.current && agentBridge) {
         void agentBridge.runCancel(activeRunIdRef.current).catch(() => {});
       }
       if (handoffWaitTimerRef.current) clearTimeout(handoffWaitTimerRef.current);
       handoffWaitTimerRef.current = setTimeout(() => {
-        if (pendingHandoffRef.current) {
+        if (pendingHandoffRef.current && mountedRef.current) {
           pendingHandoffRef.current = false;
           setHandoffState("error");
           setActionError(t("panels.hyp3.insarAssistantContinueTimeout"));
@@ -858,11 +1031,16 @@ export function InsarAssistantDrawer({
       }, continueWaitTimeoutMs);
       return;
     }
+    if (!sid) {
+      onOpenFullAgent(null);
+      onClose();
+      return;
+    }
     await finishPromoteAndOpen(sid);
   }, [agentBridge, continueWaitTimeoutMs, finishPromoteAndOpen, onClose, onOpenFullAgent, t]);
 
   useEffect(() => {
-    if (!activeRunId && pendingHandoffRef.current) {
+    if (!activeRunId && !isSending && pendingHandoffRef.current) {
       pendingHandoffRef.current = false;
       if (handoffWaitTimerRef.current) {
         clearTimeout(handoffWaitTimerRef.current);
@@ -873,9 +1051,11 @@ export function InsarAssistantDrawer({
         void finishPromoteAndOpen(sid);
       } else {
         setHandoffState("idle");
+        onOpenFullAgent?.(null);
+        onClose();
       }
     }
-  }, [activeRunId, finishPromoteAndOpen]);
+  }, [activeRunId, isSending, finishPromoteAndOpen, onOpenFullAgent, onClose]);
 
   useEffect(() => {
     return () => {
@@ -885,31 +1065,46 @@ export function InsarAssistantDrawer({
 
   const handleSaveSession = useCallback(async () => {
     const sid = sessionIdRef.current;
-    if (!sid || !isEphemeral || !agentBridge?.sessionsPromote || savingSession) return;
+    if (!sid || !isEphemeralRef.current || !agentBridge?.sessionsPromote || savingSession) return;
+    const saveEpoch = epochRef.current;
     setSavingSession(true);
     setActionError(null);
     try {
       await agentBridge.sessionsPromote(sid);
+      if (!mountedRef.current || saveEpoch !== epochRef.current || sessionIdRef.current !== sid) {
+        return;
+      }
       setIsEphemeral(false);
+      notifySessionsChanged();
     } catch (err) {
+      if (!mountedRef.current || saveEpoch !== epochRef.current || sessionIdRef.current !== sid) {
+        return;
+      }
       setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
     } finally {
-      setSavingSession(false);
+      if (mountedRef.current && saveEpoch === epochRef.current) {
+        setSavingSession(false);
+      }
     }
-  }, [agentBridge, isEphemeral, savingSession, t]);
+  }, [agentBridge, savingSession, t]);
 
   const handleToggleHistory = useCallback(async () => {
     const nextOpen = !historyOpen;
     setHistoryOpen(nextOpen);
     if (!nextOpen || !agentBridge?.sessionsList) return;
+    const reqId = ++historyReqRef.current;
     setLoadingHistory(true);
     try {
       const all = await agentBridge.sessionsList();
+      if (!mountedRef.current || reqId !== historyReqRef.current) return;
       setSavedSessions(all.filter((s) => !s.ephemeral));
     } catch {
+      if (!mountedRef.current || reqId !== historyReqRef.current) return;
       setSavedSessions([]);
     } finally {
-      setLoadingHistory(false);
+      if (mountedRef.current && reqId === historyReqRef.current) {
+        setLoadingHistory(false);
+      }
     }
   }, [agentBridge, historyOpen]);
 
@@ -919,24 +1114,34 @@ export function InsarAssistantDrawer({
       if (activeRunIdRef.current) {
         void agentBridge.runCancel(activeRunIdRef.current).catch(() => {});
       }
+      if (handoffWaitTimerRef.current) {
+        clearTimeout(handoffWaitTimerRef.current);
+        handoffWaitTimerRef.current = null;
+      }
+      pendingHandoffRef.current = false;
+      setHandoffState("idle");
       epochRef.current += 1;
+      sendingRef.current = false;
+      setIsSending(false);
       const loadEpoch = epochRef.current;
       cursorRef.current = 0;
       sessionIdRef.current = summary.session_id;
       setSessionId(summary.session_id);
       setIsEphemeral(false);
+      activeRunIdRef.current = null;
       setActiveRunId(null);
       setLiveDelta(null);
       setActionError(null);
       setHistoryOpen(false);
       setAppliedParamCardIds({});
+      setModelSelection(readSessionModelSelection(summary.session_id));
       try {
         const page = await agentBridge.streamPoll(summary.session_id, 0);
-        if (loadEpoch !== epochRef.current) return;
+        if (!mountedRef.current || loadEpoch !== epochRef.current) return;
         cursorRef.current = page.cursor;
         setEvents(page.events);
       } catch (err) {
-        if (loadEpoch !== epochRef.current) return;
+        if (!mountedRef.current || loadEpoch !== epochRef.current) return;
         setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
       }
     },
@@ -947,11 +1152,14 @@ export function InsarAssistantDrawer({
   const handleApprovePlan = useCallback(
     async (planId: string, baseSnapshot: unknown, outputDir?: string) => {
       if (!agentBridge?.planApprove) return;
+      const approveEpoch = epochRef.current;
       try {
         setActionError(null);
         await agentBridge.planApprove(planId, baseSnapshot, outputDir);
+        if (!mountedRef.current || approveEpoch !== epochRef.current) return;
         await pollOnce();
       } catch (err) {
+        if (!mountedRef.current || approveEpoch !== epochRef.current) return;
         setActionError(explainActionError(err, t("agent.workbench.approveFailed")));
       }
     },
@@ -961,11 +1169,14 @@ export function InsarAssistantDrawer({
   const handleRejectPlan = useCallback(
     async (planId: string) => {
       if (!agentBridge?.planReject) return;
+      const rejectEpoch = epochRef.current;
       try {
         setActionError(null);
         await agentBridge.planReject(planId);
+        if (!mountedRef.current || rejectEpoch !== epochRef.current) return;
         await pollOnce();
       } catch (err) {
+        if (!mountedRef.current || rejectEpoch !== epochRef.current) return;
         setActionError(explainActionError(err, t("agent.workbench.rejectFailed")));
       }
     },
@@ -1076,9 +1287,13 @@ export function InsarAssistantDrawer({
 
   if (!open) return null;
 
-  const isRunning = Boolean(activeRunId);
+  const isRunning = Boolean(activeRunId) || isSending;
   const canSend = inputText.trim().length > 0 && !isRunning && !channelReadiness.disabled;
-  const currentModelLabel = shortModelLabel(effectiveModelSelection, enabledChannels);
+  const currentModelLabel = shortModelLabel(
+    effectiveModelSelection,
+    enabledChannels,
+    channelReadiness.disabled,
+  );
   const handoffBusy = handoffState === "waiting_stop" || handoffState === "promoting";
   const hasConversation = classifiedItems.length > 0 || Boolean(liveDelta);
 
@@ -1090,7 +1305,9 @@ export function InsarAssistantDrawer({
       aria-label={t("panels.hyp3.insarAssistantTitle")}
       className={cn(
         "relative flex h-full shrink-0 flex-col border-l border-sp-line bg-sp-surface overflow-hidden transition-[width] duration-150 ease-out",
-        expanded ? "w-[480px]" : "w-[360px] xl:w-[400px]",
+        expanded
+          ? "w-[480px] max-w-[min(480px,calc(100%-240px))]"
+          : "w-[360px] xl:w-[400px] max-w-[min(400px,calc(100%-240px))]",
       )}
     >
       {/* 顶栏：标题 + 步骤徽标 + 临时态 + 工具按钮 */}
@@ -1592,6 +1809,7 @@ export function InsarAssistantDrawer({
                 sessionId={sessionId}
                 ready={channelReadiness.ready}
                 compact
+                isolateGlobal
                 onChange={handleModelChange}
                 onGoSettings={onOpenModelSettings}
               />

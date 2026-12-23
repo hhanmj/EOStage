@@ -102,6 +102,7 @@ import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
 import {
   buildInsarLiveContextSnapshot,
   INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS,
+  sanitizeInsarLiveContextText,
   type InsarRecentErrorInput,
 } from "@/lib/insarLiveContext";
 
@@ -193,7 +194,13 @@ export function InsarProcessingPage({
     resolveModuleFromFocus(focusTabRequest)
   );
   const [assistantOpen, setAssistantOpen] = useState(false);
-  const assistantTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [step03RightPaneOpen, setStep03RightPaneOpen] = useState(true);
+  const [step04LeftPaneOpen, setStep04LeftPaneOpen] = useState(true);
+  const autoCollapsedPanesRef = useRef<{
+    compose: boolean;
+    step03: boolean;
+    step04: boolean;
+  }>({ compose: false, step03: false, step04: false });
   const [pendingAssistantPrompt, setPendingAssistantPrompt] =
     useState<InsarAssistantPromptRequest | null>(null);
   const assistantPromptNonceRef = useRef<number>(0);
@@ -1473,17 +1480,67 @@ export function InsarProcessingPage({
   const setAssistantOpenDocked = useCallback(
     (nextOpen: boolean) => {
       if (nextOpen && isCompactAssistantViewport()) {
+        autoCollapsedPanesRef.current = {
+          compose: composeRightPaneOpen || autoCollapsedPanesRef.current.compose,
+          step03: step03RightPaneOpen || autoCollapsedPanesRef.current.step03,
+          step04: step04LeftPaneOpen || autoCollapsedPanesRef.current.step04,
+        };
         setComposeRightPaneOpen(false);
+        setStep03RightPaneOpen(false);
+        setStep04LeftPaneOpen(false);
+      } else if (!nextOpen) {
+        const restore = autoCollapsedPanesRef.current;
+        autoCollapsedPanesRef.current = { compose: false, step03: false, step04: false };
+        if (restore.compose) setComposeRightPaneOpen(true);
+        if (restore.step03) setStep03RightPaneOpen(true);
+        if (restore.step04) setStep04LeftPaneOpen(true);
       }
       setAssistantOpen(nextOpen);
     },
-    [isCompactAssistantViewport]
+    [
+      isCompactAssistantViewport,
+      composeRightPaneOpen,
+      step03RightPaneOpen,
+      step04LeftPaneOpen,
+    ]
   );
 
   const handleToggleComposeRightPane = useCallback(() => {
     setComposeRightPaneOpen((prev) => {
       const next = !prev;
       if (next && isCompactAssistantViewport()) {
+        const restore = autoCollapsedPanesRef.current;
+        autoCollapsedPanesRef.current = { compose: false, step03: false, step04: false };
+        if (restore.step03) setStep03RightPaneOpen(true);
+        if (restore.step04) setStep04LeftPaneOpen(true);
+        setAssistantOpen(false);
+      }
+      return next;
+    });
+  }, [isCompactAssistantViewport]);
+
+  const handleToggleStep03RightPane = useCallback(() => {
+    setStep03RightPaneOpen((prev) => {
+      const next = !prev;
+      if (next && isCompactAssistantViewport()) {
+        const restore = autoCollapsedPanesRef.current;
+        autoCollapsedPanesRef.current = { compose: false, step03: false, step04: false };
+        if (restore.compose) setComposeRightPaneOpen(true);
+        if (restore.step04) setStep04LeftPaneOpen(true);
+        setAssistantOpen(false);
+      }
+      return next;
+    });
+  }, [isCompactAssistantViewport]);
+
+  const handleToggleStep04LeftPane = useCallback(() => {
+    setStep04LeftPaneOpen((prev) => {
+      const next = !prev;
+      if (next && isCompactAssistantViewport()) {
+        const restore = autoCollapsedPanesRef.current;
+        autoCollapsedPanesRef.current = { compose: false, step03: false, step04: false };
+        if (restore.compose) setComposeRightPaneOpen(true);
+        if (restore.step03) setStep03RightPaneOpen(true);
         setAssistantOpen(false);
       }
       return next;
@@ -1493,13 +1550,24 @@ export function InsarProcessingPage({
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onResize = () => {
-      if (window.innerWidth < 1440 && assistantOpen && composeRightPaneOpen) {
-        setComposeRightPaneOpen(false);
+      if (window.innerWidth < 1440 && assistantOpen) {
+        if (composeRightPaneOpen) {
+          autoCollapsedPanesRef.current.compose = true;
+          setComposeRightPaneOpen(false);
+        }
+        if (step03RightPaneOpen) {
+          autoCollapsedPanesRef.current.step03 = true;
+          setStep03RightPaneOpen(false);
+        }
+        if (step04LeftPaneOpen) {
+          autoCollapsedPanesRef.current.step04 = true;
+          setStep04LeftPaneOpen(false);
+        }
       }
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
-  }, [assistantOpen, composeRightPaneOpen]);
+  }, [assistantOpen, composeRightPaneOpen, step03RightPaneOpen, step04LeftPaneOpen]);
 
   const triggerAssistantScenario = useCallback(
     (scenario: InsarAssistantScenario, detail?: string | null) => {
@@ -1550,50 +1618,6 @@ export function InsarProcessingPage({
     },
     [t]
   );
-
-  const assistantQuickPrompts = useMemo(() => {
-    switch (activeModule) {
-      case "01":
-        return [
-          t("panels.hyp3.insarAssistantPrompt01A"),
-          t("panels.hyp3.insarAssistantPrompt01B"),
-        ];
-      case "02":
-        return [
-          t("panels.hyp3.insarAssistantPrompt02A"),
-          t("panels.hyp3.insarAssistantPrompt02B"),
-          t("panels.hyp3.insarAssistantPrompt03A"),
-        ];
-      case "03":
-        return [
-          t("panels.hyp3.insarAssistantPrompt03A"),
-          t("panels.hyp3.insarAssistantPrompt03B"),
-          t("panels.hyp3.insarAssistantPrompt04A"),
-        ];
-      case "04":
-        return [
-          t("panels.hyp3.insarAssistantPrompt04A"),
-          t("panels.hyp3.insarAssistantPrompt04B"),
-          t("panels.hyp3.insarAssistantPrompt04C"),
-        ];
-      case "05":
-        return [
-          t("panels.hyp3.insarAssistantPrompt05A"),
-          t("panels.hyp3.insarAssistantPrompt05B"),
-          t("panels.hyp3.insarAssistantPrompt04B"),
-        ];
-    }
-  }, [activeModule, t]);
-
-  const assistantContextBadge = `${activeModule} · ${stepHeaderTitle}${
-    inversionRuntime?.activeStackName
-      ? ` · ${inversionRuntime.activeStackName}`
-      : selectedInversionBatch
-        ? ` · ${selectedInversionBatch}`
-        : scenes.length > 0
-          ? ` · ${scenes.length} scenes`
-          : ""
-  }`;
 
   // WS2: keep the last few real diagnostics with the module/time they occurred
   // in. Capturing at occurrence time means switching steps later cannot rewrite
@@ -1683,6 +1707,24 @@ export function InsarProcessingPage({
         }
       : null;
 
+    const summaryParts: string[] = [];
+    if (inversionRuntime?.activeStackName) {
+      summaryParts.push(`${inversionRuntime.epochCount} epochs / ${inversionRuntime.pairCount} pairs`);
+    }
+    if (baselineNetwork) {
+      summaryParts.push(
+        `components=${baselineNetwork.componentCount} (${baselineNetwork.componentCount <= 1 ? "connected" : "disconnected"})`
+      );
+    }
+    summaryParts.push(`pairing=${pairingMode}`);
+    if (pairingMode !== "manual") {
+      summaryParts.push(`maxTemp=${maxTemporalDaysText.trim() || "0"}d`);
+      summaryParts.push(`maxBperp=${maxPerpBaselineText.trim() || "0"}m`);
+    }
+    summaryParts.push(
+      `step04(tropo=${step04Params.tropoMethod}, unwrap=${step04Params.unwrapErrorMethod}, coh=${step04Params.coherenceThreshold.trim() || "0.4"}, ref=${step04Params.referenceLalo.trim() || "auto"})`
+    );
+
     return buildInsarLiveContextSnapshot({
       activeModule,
       stageLabel: stepHeaderTitle,
@@ -1703,9 +1745,7 @@ export function InsarProcessingPage({
       // Real stack readiness / network identity from InsarInversionTab, never
       // a stack name or the staged scene list.
       stackReady: inversionRuntime?.stackReady ?? false,
-      networkSummary: inversionRuntime?.activeStackName
-        ? `${inversionRuntime.epochCount} epochs / ${inversionRuntime.pairCount} pairs`
-        : null,
+      networkSummary: summaryParts.join("; "),
       pipelineStatus: inversionRuntime?.pipelineState ?? "idle",
       completedSteps,
       resultMetrics,
@@ -1844,18 +1884,51 @@ export function InsarProcessingPage({
                 )}
               </>
             ) : activeModule === "03" || activeModule === "04" || activeModule === "05" ? (
-              <button
-                type="button"
-                onClick={() => setActiveModule("02")}
-                className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap shrink-0"
-              >
-                <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>{t("panels.hyp3.inversionManageJobsBtn")}</span>
-              </button>
+              <>
+                {activeModule === "03" && (
+                  <button
+                    type="button"
+                    data-testid="insar-step03-toggle-right-btn"
+                    onClick={handleToggleStep03RightPane}
+                    title={t("panels.hyp3.toggleRightPaneLabel")}
+                    aria-label={t("panels.hyp3.toggleRightPaneLabel")}
+                    className="eo-settings-btn-secondary h-7 w-7 !px-0 shrink-0"
+                  >
+                    {step03RightPaneOpen ? (
+                      <PanelRightClose className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    ) : (
+                      <PanelRightOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    )}
+                  </button>
+                )}
+                {activeModule === "04" && (
+                  <button
+                    type="button"
+                    data-testid="insar-step04-toggle-left-btn"
+                    onClick={handleToggleStep04LeftPane}
+                    title={t("panels.hyp3.toggleRightPaneLabel")}
+                    aria-label={t("panels.hyp3.toggleRightPaneLabel")}
+                    className="eo-settings-btn-secondary h-7 w-7 !px-0 shrink-0"
+                  >
+                    {step04LeftPaneOpen ? (
+                      <PanelLeftClose className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    ) : (
+                      <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveModule("02")}
+                  className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap shrink-0"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t("panels.hyp3.inversionManageJobsBtn")}</span>
+                </button>
+              </>
             ) : null}
 
             <button
-              ref={assistantTriggerRef}
               type="button"
               data-testid="insar-assistant-trigger"
               data-active={assistantOpen ? "true" : undefined}
@@ -1931,6 +2004,8 @@ export function InsarProcessingPage({
             onInterpretResults={() => triggerAssistantScenario("interpret_result")}
             onStep04ParamsChange={setStep04Params}
             externalParamPatch={step04ParamPatch}
+            step03RightPaneOpen={step03RightPaneOpen}
+            step04LeftPaneOpen={step04LeftPaneOpen}
           />
         </div>
         {activeTab === "compose" &&
@@ -1947,7 +2022,7 @@ export function InsarProcessingPage({
               onDiagnoseFailedJob={(tracked) =>
                 triggerAssistantScenario(
                   "failed_job",
-                  `${tracked.job.job_id} (${tracked.job.name || tracked.job.job_type})`
+                  `${sanitizeInsarLiveContextText(tracked.job.job_id, 64)} (${sanitizeInsarLiveContextText(tracked.job.name || tracked.job.job_type, 96)})`
                 )
               }
               onSendToInversion={(batchName, allJobs) => {
