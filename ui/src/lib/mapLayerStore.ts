@@ -1113,7 +1113,12 @@ export function setWorkspaceCloudSwipePair(
 
 export function updateWorkspaceCloudLayer(
   id: string,
-  patch: Partial<Pick<CloudMapLayerItem, "visible" | "opacity" | "pinned" | "title">>,
+  patch: Partial<
+    Pick<
+      CloudMapLayerItem,
+      "visible" | "opacity" | "pinned" | "title" | "tileUrlTemplate" | "visMin" | "visMax" | "palette"
+    >
+  >,
   workspaceId: MapWorkspaceId = "manual",
 ): void {
   updateWorkspace(workspaceId, (current) => {

@@ -18636,6 +18636,55 @@ pub fn execute_open_geodata_query_with_cancel(
     })
 }
 
+pub fn execute_gee_restyle_query_with_guard(
+    app_data_dir: &Path,
+    req: &OpenGeodataQueryRequest,
+    can_persist: &dyn Fn() -> bool,
+) -> Result<Value, String> {
+    let session_scope = match req.session_id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(sid) => {
+            if !crate::gee_cloud_suite::is_safe_artifact_segment(sid) {
+                return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+            }
+            Some(sid)
+        }
+    };
+    if let Some(bb) = req.bbox {
+        validate_wgs84_bbox(bb)?;
+    }
+    validate_optional_absolute_output_path(req.output_path.as_deref(), "GEE_RESTYLE_LAYER")?;
+    validate_supported_tool_name(req, &["search", "preview", "restyle"], "gee_restyle_layer")?;
+    let p = req
+        .gee_params
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let art_id = p["artifact_id"]
+        .as_str()
+        .or(req.keyword.as_deref())
+        .ok_or_else(|| "GEE_ARTIFACT_ID_REQUIRED".to_owned())?;
+    let vis_min = p.get("vis_min").and_then(Value::as_f64);
+    let vis_max = p.get("vis_max").and_then(Value::as_f64);
+    let palette: Option<Vec<String>> = p.get("palette").and_then(|v| {
+        v.as_array().map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+    });
+    crate::gee_cloud_suite::execute_gee_restyle_layer_guarded(
+        app_data_dir,
+        session_scope,
+        art_id,
+        vis_min,
+        vis_max,
+        palette.as_deref(),
+        Some(can_persist),
+    )
+}
+
 pub fn execute_open_geodata_query_with_progress(
     app_data_dir: &Path,
     req: &OpenGeodataQueryRequest,
@@ -18688,6 +18737,8 @@ pub fn execute_open_geodata_query_with_progress(
             | "gee_chunked_download"
             | "gee_download"
             | "gee_artifact_get"
+            | "gee_restyle_layer"
+            | "gee_probe_pixel"
             | "gee_script_env_status"
             | "gee_script_preview"
             | "gee_script_execute"
@@ -18729,6 +18780,8 @@ pub fn execute_open_geodata_query_with_progress(
             "gee_export_preflight" => &["search", "preview", "preflight"],
             "gee_cloud_analyze" => &["search", "preview", "analyze"],
             "gee_verify_dataset" => &["search", "preview", "verify"],
+            "gee_restyle_layer" => &["search", "preview", "restyle"],
+            "gee_probe_pixel" => &["search", "preview", "probe"],
             _ => &["search", "preview"],
         };
         validate_supported_tool_name(req, allowed_tools, &dataset)?;
