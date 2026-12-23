@@ -2755,7 +2755,7 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
       React.createElement(InsarProcessingPage, {
         scenes: [],
         onOpenAccountSettings: () => {},
-        floatingAgentBridgeOverride: {
+        assistantBridgeOverride: {
           channelsGet: async () => [{
             id: "integration-openai",
             display_name: "Integration",
@@ -2823,15 +2823,15 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
 
     // Page -> real production snapshot -> Floating must agree that both
     // Earthdata and MintPy are ready (the snapshot has no synthetic `ready`).
-    fireEvent.click(view.getByTestId("floating-agent-trigger"));
+    fireEvent.click(view.getByTestId("insar-assistant-trigger"));
     await waitFor(() => {
-      assert.ok(view.getByTestId("floating-agent-model-pill") !== null);
+      assert.ok(view.getByTestId("insar-assistant-model-pill") !== null);
       assert.equal(
-        view.getByTestId("floating-agent-status-capsule").getAttribute("data-tone"),
+        view.getByTestId("insar-assistant-status-capsule").getAttribute("data-tone"),
         "ready",
       );
     });
-    fireEvent.click(view.getByTestId("floating-agent-trigger"));
+    fireEvent.click(view.getByTestId("insar-assistant-trigger"));
 
     // 5. Running MintPy completes and stays on Step 04 with the quality summary + CTA
     fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
@@ -3142,7 +3142,7 @@ test("page keeps newest-first real error identities and forwards production read
             { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
           ],
         }),
-        floatingAgentBridgeOverride: {
+        assistantBridgeOverride: {
           channelsGet: async () => [{
             id: "errors-openai",
             display_name: "Errors",
@@ -3187,27 +3187,27 @@ test("page keeps newest-first real error identities and forwards production read
     };
     const captureContext = async () => {
       const before = sentContexts.length;
-      fireEvent.change(view.getByTestId("floating-agent-input"), {
+      fireEvent.change(view.getByTestId("insar-assistant-input"), {
         target: { value: "诊断当前错误" },
       });
-      fireEvent.click(view.getByTestId("floating-agent-send-btn"));
+      fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
       await waitFor(() => assert.equal(sentContexts.length, before + 1));
       await waitFor(() =>
-        assert.equal((view.getByTestId("floating-agent-send-btn") as HTMLButtonElement).disabled, false),
+        assert.equal((view.getByTestId("insar-assistant-send-btn") as HTMLButtonElement).disabled, false),
       );
       return sentContexts[sentContexts.length - 1];
     };
 
     await waitForAccountError(0);
     assert.equal(accountCalls, 1, "the initial mount refreshes the account only once");
-    fireEvent.click(view.getByTestId("floating-agent-trigger"));
-    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill")));
+    fireEvent.click(view.getByTestId("insar-assistant-trigger"));
+    await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-model-pill")));
     const firstContext = await captureContext();
     const firstError = firstContext.recent_errors?.[0];
     assert.ok(firstError?.includes("[01/HYP3_ACCOUNT_1]"));
     assert.equal(firstContext.readiness?.earthdata_ready, true);
     assert.equal(firstContext.readiness?.mintpy_ready, true);
-    assert.equal(view.getByTestId("floating-agent-status-capsule").getAttribute("data-tone"), "warning");
+    assert.equal(view.getByTestId("insar-assistant-status-capsule").getAttribute("data-tone"), "warning");
 
     let retainedFirstError: string | undefined;
     for (let index = 1; index < 4; index += 1) {
@@ -3235,11 +3235,11 @@ test("page keeps newest-first real error identities and forwards production read
       "the oldest error is evicted",
     );
     assert.equal(
-      view.getByTestId("floating-agent-status-capsule").textContent?.includes(
+      view.getByTestId("insar-assistant-status-capsule").textContent?.includes(
         issuedAccountErrors[issuedAccountErrors.length - 1].message,
       ),
       true,
-      "Floating labels the truly latest error",
+      "Assistant drawer labels the truly latest error",
     );
 
     failManifest = true;
@@ -3251,7 +3251,7 @@ test("page keeps newest-first real error identities and forwards production read
     assert.equal(isceContext.readiness?.earthdata_ready, true);
     assert.equal(isceContext.readiness?.mintpy_ready, true);
     assert.equal(isceContext.readiness?.ready, undefined, "production readiness has no synthetic ready flag");
-    assert.equal(view.getByTestId("floating-agent-status-capsule").getAttribute("data-tone"), "warning");
+    assert.equal(view.getByTestId("insar-assistant-status-capsule").getAttribute("data-tone"), "warning");
 
     // Switching steps never mutates the first diagnostic's captured identity.
     assert.equal(retainedFirstError, firstError);
@@ -3303,7 +3303,7 @@ test("page moves a recurring A→B→A error back to newest and Floating shows A
             { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
           ],
         }),
-        floatingAgentBridgeOverride: {
+        assistantBridgeOverride: {
           channelsGet: async () => [{
             id: "recurrence-openai",
             display_name: "Recurrence",
@@ -3348,13 +3348,13 @@ test("page moves a recurring A→B→A error back to newest and Floating shows A
     };
     const captureContext = async () => {
       const before = sentContexts.length;
-      fireEvent.change(view.getByTestId("floating-agent-input"), {
+      fireEvent.change(view.getByTestId("insar-assistant-input"), {
         target: { value: "诊断当前错误" },
       });
-      fireEvent.click(view.getByTestId("floating-agent-send-btn"));
+      fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
       await waitFor(() => assert.equal(sentContexts.length, before + 1));
       await waitFor(() =>
-        assert.equal((view.getByTestId("floating-agent-send-btn") as HTMLButtonElement).disabled, false),
+        assert.equal((view.getByTestId("insar-assistant-send-btn") as HTMLButtonElement).disabled, false),
       );
       return sentContexts[sentContexts.length - 1];
     };
@@ -3366,8 +3366,8 @@ test("page moves a recurring A→B→A error back to newest and Floating shows A
 
     await waitForAccountError(0);
     assert.equal(accountCalls, 1, "the initial mount refreshes the account only once");
-    fireEvent.click(view.getByTestId("floating-agent-trigger"));
-    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill")));
+    fireEvent.click(view.getByTestId("insar-assistant-trigger"));
+    await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-model-pill")));
     const firstContext = await captureContext();
     assert.ok(firstContext.recent_errors?.[0]?.includes("[01/HYP3_ACCOUNT_A]"));
 
@@ -3394,7 +3394,7 @@ test("page moves a recurring A→B→A error back to newest and Floating shows A
       firstContext.recent_errors?.[0],
       "a recurrent error receives a fresh occurredAt timestamp",
     );
-    const capsule = view.getByTestId("floating-agent-status-capsule");
+    const capsule = view.getByTestId("insar-assistant-status-capsule");
     assert.ok(capsule.textContent?.includes("account failure A"));
     assert.ok(!capsule.textContent?.includes("account failure B"));
   } finally {

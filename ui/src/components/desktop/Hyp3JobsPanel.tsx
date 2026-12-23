@@ -13,6 +13,7 @@ import {
   Search,
   XCircle,
 } from "lucide-react";
+import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { pickDirectory } from "@/lib/bridge";
@@ -56,6 +57,8 @@ export interface Hyp3JobsPanelProps {
   onJobsChange?: (jobs: Hyp3TrackedJob[]) => void;
   /** WS2: keep the parent-owned account/credits in sync after a remote sync. */
   onAccountChange?: (account: Hyp3AccountAndCosts | null) => void;
+  /** Open the docked InSAR Assistant to diagnose a failed HyP3 job. */
+  onDiagnoseFailedJob?: (job: Hyp3TrackedJob) => void;
 }
 
 type JobFilter = "all" | "active" | "succeeded" | "failed";
@@ -69,6 +72,7 @@ export function Hyp3JobsPanel({
   onSendToInversion,
   onJobsChange,
   onAccountChange,
+  onDiagnoseFailedJob,
 }: Hyp3JobsPanelProps) {
   const { t } = useI18n();
   const [readiness, setReadiness] = useState<Hyp3EarthdataReadiness>("missing");
@@ -890,7 +894,8 @@ export function Hyp3JobsPanel({
                   {/* Dense Single-Line Job Rows */}
                   {!isCollapsed && (
                     <div className="divide-y divide-sp-line">
-                      {group.items.map(({ job, local_project_name, local_downloads }) => {
+                      {group.items.map((tracked) => {
+                        const { job, local_project_name, local_downloads } = tracked;
                         const expInfo = computeExpirationBadge(job.expiration_time);
                         const isExpired = expInfo.status === "expired";
                         const displayProjectName =
@@ -1299,10 +1304,18 @@ export function Hyp3JobsPanel({
                               <div
                                 role="alert"
                                 data-testid={`hyp3-failed-job-notice-${job.job_id}`}
-                                className="rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text flex items-start gap-2"
+                                className="rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text flex flex-wrap items-center justify-between gap-2"
                               >
-                                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                                <span>{t("panels.hyp3.failedJobHint")}</span>
+                                <div className="flex items-start gap-2 min-w-0">
+                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                  <span>{t("panels.hyp3.failedJobHint")}</span>
+                                </div>
+                                {onDiagnoseFailedJob && (
+                                  <InsarAssistantTrigger
+                                    scenario="failed_job"
+                                    onTrigger={() => onDiagnoseFailedJob(tracked)}
+                                  />
+                                )}
                               </div>
                             )}
                           </div>

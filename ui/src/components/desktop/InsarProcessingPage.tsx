@@ -86,9 +86,18 @@ import {
   type InsarModuleKey,
 } from "./InsarWorkflowPhase1Rail";
 import {
-  FloatingAgentDialog,
-  type FloatingAgentBridgeSlice,
-} from "./FloatingAgentDialog";
+  InsarAssistantDrawer,
+  type InsarAssistantBridgeSlice,
+  type InsarAssistantPromptRequest,
+} from "./InsarAssistantDrawer";
+import {
+  buildInsarScenarioPrompt,
+  type InsarAssistantScenario,
+} from "./InsarAssistantTrigger";
+import type {
+  InsarCurrentParamsSnapshot,
+  InsarParamPatch,
+} from "@/lib/insarParamSuggestions";
 import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
 import {
   buildInsarLiveContextSnapshot,
@@ -134,7 +143,7 @@ export interface InsarProcessingPageProps {
   onSubmitted?: () => void;
   onDownloadCompleted?: () => void;
   inspectExternalGisOverride?: () => Promise<ExternalGisInspectReport | null>;
-  floatingAgentBridgeOverride?: FloatingAgentBridgeSlice | null;
+  assistantBridgeOverride?: InsarAssistantBridgeSlice | null;
 }
 
 type JobTypeOption =
@@ -177,14 +186,28 @@ export function InsarProcessingPage({
   onSubmitted,
   onDownloadCompleted,
   inspectExternalGisOverride,
-  floatingAgentBridgeOverride,
+  assistantBridgeOverride,
 }: InsarProcessingPageProps) {
   const { t } = useI18n();
   const [activeModule, setActiveModule] = useState<InsarModuleKey>(() =>
     resolveModuleFromFocus(focusTabRequest)
   );
-  const [floatingAgentOpen, setFloatingAgentOpen] = useState(false);
-  const floatingAgentTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const assistantTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [pendingAssistantPrompt, setPendingAssistantPrompt] =
+    useState<InsarAssistantPromptRequest | null>(null);
+  const assistantPromptNonceRef = useRef<number>(0);
+  const [step04Params, setStep04Params] = useState<
+    Pick<
+      InsarCurrentParamsSnapshot,
+      "coherenceThreshold" | "tropoMethod" | "unwrapErrorMethod" | "referenceLalo"
+    >
+  >({ coherenceThreshold: "0.4", tropoMethod: "pyaps", unwrapErrorMethod: "no", referenceLalo: "" });
+  const [step04ParamPatch, setStep04ParamPatch] = useState<{
+    nonce: number;
+    patch: InsarParamPatch;
+  } | null>(null);
+  const step04PatchNonceRef = useRef<number>(0);
   const activeTab: InsarTabKey =
     activeModule === "01" || activeModule === "02" ? "compose" : "inversion";
   const composeView: "plan" | "jobs" = activeModule === "02" ? "jobs" : "plan";
@@ -1442,42 +1465,127 @@ export function InsarProcessingPage({
     }
   })();
 
-  const floatingQuickPrompts = useMemo(() => {
+  const isCompactAssistantViewport = useCallback(
+    () => typeof window !== "undefined" && window.innerWidth < 1440,
+    []
+  );
+
+  const setAssistantOpenDocked = useCallback(
+    (nextOpen: boolean) => {
+      if (nextOpen && isCompactAssistantViewport()) {
+        setComposeRightPaneOpen(false);
+      }
+      setAssistantOpen(nextOpen);
+    },
+    [isCompactAssistantViewport]
+  );
+
+  const handleToggleComposeRightPane = useCallback(() => {
+    setComposeRightPaneOpen((prev) => {
+      const next = !prev;
+      if (next && isCompactAssistantViewport()) {
+        setAssistantOpen(false);
+      }
+      return next;
+    });
+  }, [isCompactAssistantViewport]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => {
+      if (window.innerWidth < 1440 && assistantOpen && composeRightPaneOpen) {
+        setComposeRightPaneOpen(false);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [assistantOpen, composeRightPaneOpen]);
+
+  const triggerAssistantScenario = useCallback(
+    (scenario: InsarAssistantScenario, detail?: string | null) => {
+      assistantPromptNonceRef.current += 1;
+      const prompt = buildInsarScenarioPrompt(scenario, t, detail);
+      setPendingAssistantPrompt({
+        nonce: assistantPromptNonceRef.current,
+        prompt,
+        scenario,
+      });
+      setAssistantOpenDocked(true);
+    },
+    [setAssistantOpenDocked, t]
+  );
+
+  const currentAssistantParams = useMemo<InsarCurrentParamsSnapshot>(() => {
+    return {
+      maxTemporalBaselineDays: maxTemporalDaysText.trim(),
+      maxPerpendicularBaselineMeters: maxPerpBaselineText.trim(),
+      coherenceThreshold: step04Params.coherenceThreshold,
+      tropoMethod: step04Params.tropoMethod,
+      unwrapErrorMethod: step04Params.unwrapErrorMethod,
+      referenceLalo: step04Params.referenceLalo,
+    };
+  }, [maxTemporalDaysText, maxPerpBaselineText, step04Params]);
+
+  const handleApplyParamSuggestions = useCallback(
+    (patch: InsarParamPatch) => {
+      if (typeof patch.maxTemporalBaselineDays === "number") {
+        setMaxTemporalDaysText(String(patch.maxTemporalBaselineDays));
+      }
+      if (typeof patch.maxPerpendicularBaselineMeters === "number") {
+        setMaxPerpBaselineText(String(patch.maxPerpendicularBaselineMeters));
+      }
+      if (
+        patch.coherenceThreshold !== undefined ||
+        patch.tropoMethod !== undefined ||
+        patch.unwrapErrorMethod !== undefined ||
+        patch.referenceLalo !== undefined
+      ) {
+        step04PatchNonceRef.current += 1;
+        setStep04ParamPatch({ nonce: step04PatchNonceRef.current, patch });
+      }
+      emitTopToast({
+        tone: "success",
+        text: t("panels.hyp3.insarAssistantParamApplied"),
+      });
+    },
+    [t]
+  );
+
+  const assistantQuickPrompts = useMemo(() => {
     switch (activeModule) {
       case "01":
         return [
-          t("panels.hyp3.floatingAgentPrompt01A"),
-          t("panels.hyp3.floatingAgentPrompt01B"),
-          t("panels.hyp3.floatingAgentPrompt01C"),
+          t("panels.hyp3.insarAssistantPrompt01A"),
+          t("panels.hyp3.insarAssistantPrompt01B"),
         ];
       case "02":
         return [
-          t("panels.hyp3.floatingAgentPrompt02A"),
-          t("panels.hyp3.floatingAgentPrompt02B"),
-          t("panels.hyp3.floatingAgentPrompt03A"),
+          t("panels.hyp3.insarAssistantPrompt02A"),
+          t("panels.hyp3.insarAssistantPrompt02B"),
+          t("panels.hyp3.insarAssistantPrompt03A"),
         ];
       case "03":
         return [
-          t("panels.hyp3.floatingAgentPrompt03A"),
-          t("panels.hyp3.floatingAgentPrompt03B"),
-          t("panels.hyp3.floatingAgentPrompt04A"),
+          t("panels.hyp3.insarAssistantPrompt03A"),
+          t("panels.hyp3.insarAssistantPrompt03B"),
+          t("panels.hyp3.insarAssistantPrompt04A"),
         ];
       case "04":
         return [
-          t("panels.hyp3.floatingAgentPrompt04A"),
-          t("panels.hyp3.floatingAgentPrompt04B"),
-          t("panels.hyp3.floatingAgentPrompt04C"),
+          t("panels.hyp3.insarAssistantPrompt04A"),
+          t("panels.hyp3.insarAssistantPrompt04B"),
+          t("panels.hyp3.insarAssistantPrompt04C"),
         ];
       case "05":
         return [
-          t("panels.hyp3.floatingAgentPrompt05A"),
-          t("panels.hyp3.floatingAgentPrompt05B"),
-          t("panels.hyp3.floatingAgentPrompt04B"),
+          t("panels.hyp3.insarAssistantPrompt05A"),
+          t("panels.hyp3.insarAssistantPrompt05B"),
+          t("panels.hyp3.insarAssistantPrompt04B"),
         ];
     }
   }, [activeModule, t]);
 
-  const floatingContextBadge = `${activeModule} · ${stepHeaderTitle}${
+  const assistantContextBadge = `${activeModule} · ${stepHeaderTitle}${
     inversionRuntime?.activeStackName
       ? ` · ${inversionRuntime.activeStackName}`
       : selectedInversionBatch
@@ -1533,7 +1641,7 @@ export function InsarProcessingPage({
   // WS2: rebuild the structured, whitelist-only snapshot from the latest state
   // on every render (no long-lived memo with a stale captured_at). It is
   // passive background context, never an instruction or an authorization.
-  const computeFloatingInsarContext = () => {
+  const computeAssistantInsarContext = () => {
     const countsByStatus: Record<string, number> = {};
     for (const tracked of localJobs) {
       const status = tracked.job.status_code || "UNKNOWN";
@@ -1605,7 +1713,7 @@ export function InsarProcessingPage({
       recentErrors: insarErrorLog,
     });
   };
-  const floatingInsarContext = computeFloatingInsarContext();
+  const assistantInsarContext = computeAssistantInsarContext();
 
   return (
     <div
@@ -1643,7 +1751,7 @@ export function InsarProcessingPage({
         </aside>
       )}
 
-      {/* Main Column: Single Slim Context Header + Focused Single-Module Workspace + Floating Copilot */}
+      {/* Main Column: Single Slim Context Header + Focused Single-Module Workspace */}
       <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden bg-sp-surface">
         <header className="h-10 shrink-0 border-b border-sp-line bg-sp-canvas/70 px-3 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
@@ -1722,7 +1830,7 @@ export function InsarProcessingPage({
                   <button
                     type="button"
                     data-testid="insar-compose-toggle-right-btn"
-                    onClick={() => setComposeRightPaneOpen((prev) => !prev)}
+                    onClick={handleToggleComposeRightPane}
                     title={t("panels.hyp3.toggleRightPaneLabel")}
                     aria-label={t("panels.hyp3.toggleRightPaneLabel")}
                     className="eo-settings-btn-secondary h-7 w-7 !px-0"
@@ -1747,20 +1855,20 @@ export function InsarProcessingPage({
             ) : null}
 
             <button
-              ref={floatingAgentTriggerRef}
+              ref={assistantTriggerRef}
               type="button"
-              data-testid="floating-agent-trigger"
-              data-active={floatingAgentOpen ? "true" : undefined}
-              aria-expanded={floatingAgentOpen}
-              aria-label={t("panels.hyp3.floatingAgentTriggerLabel")}
-              onClick={() => setFloatingAgentOpen((prev) => !prev)}
+              data-testid="insar-assistant-trigger"
+              data-active={assistantOpen ? "true" : undefined}
+              aria-expanded={assistantOpen}
+              aria-label={t("panels.hyp3.insarAssistantTriggerLabel")}
+              onClick={() => setAssistantOpenDocked(!assistantOpen)}
               className={cn(
                 "eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap shrink-0",
-                floatingAgentOpen && "border-sp-accent-fill bg-sp-selected text-sp-text",
+                assistantOpen && "border-sp-accent-fill bg-sp-selected text-sp-text",
               )}
             >
               <Bot className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-              <span>{t("panels.hyp3.floatingAgentTriggerLabel")}</span>
+              <span>{t("panels.hyp3.insarAssistantTriggerLabel")}</span>
             </button>
 
           </div>
@@ -1816,6 +1924,13 @@ export function InsarProcessingPage({
             onPushToMap={onPushToMap}
             onPreviewExportOnMap={onPreviewExportOnMap}
             inspectExternalGisOverride={inspectExternalGisOverride}
+            onRecommendTropoMode={() => triggerAssistantScenario("tropo_mode")}
+            onDiagnosePipelineError={(summary) =>
+              triggerAssistantScenario("pipeline_error", summary)
+            }
+            onInterpretResults={() => triggerAssistantScenario("interpret_result")}
+            onStep04ParamsChange={setStep04Params}
+            externalParamPatch={step04ParamPatch}
           />
         </div>
         {activeTab === "compose" &&
@@ -1829,6 +1944,12 @@ export function InsarProcessingPage({
               onJobsChange={setLocalJobs}
               onAccountChange={setAccountCosts}
               onDownloadCompleted={handlePanelDownloadCompleted}
+              onDiagnoseFailedJob={(tracked) =>
+                triggerAssistantScenario(
+                  "failed_job",
+                  `${tracked.job.job_id} (${tracked.job.name || tracked.job.job_type})`
+                )
+              }
               onSendToInversion={(batchName, allJobs) => {
                 setLocalJobs(allJobs);
                 setSelectedInversionBatch(batchName);
@@ -2335,6 +2456,7 @@ export function InsarProcessingPage({
                         maxPerpBaselineM={maxPerpBaselineM}
                         onTogglePairExclude={handleTogglePairExclude}
                         onTogglePairIds={handleTogglePairIds}
+                        onDiagnoseNetwork={() => triggerAssistantScenario("network")}
                       />
                     )}
 
@@ -2995,24 +3117,20 @@ export function InsarProcessingPage({
           </footer>
           </div>
           ))}
-
-        <FloatingAgentDialog
-          moduleTitle={t("panels.hyp3.floatingAgentTitle")}
-          contextBadge={floatingContextBadge}
-          // Read-only structured snapshot; forwarded as `insar_context` on every send.
-          insarContext={floatingInsarContext}
-          quickPrompts={floatingQuickPrompts}
-          onOpenModelSettings={onOpenModelSettings}
-          onOpenFullAgent={onOpenFullAgent}
-          agentBridgeOverride={floatingAgentBridgeOverride}
-          open={floatingAgentOpen}
-          onOpenChange={setFloatingAgentOpen}
-          hideTrigger={true}
-          anchor="top-right"
-          triggerRef={floatingAgentTriggerRef}
-        />
-
       </div>
+
+      <InsarAssistantDrawer
+        open={assistantOpen}
+        onClose={() => setAssistantOpenDocked(false)}
+        insarContext={assistantInsarContext}
+        currentParams={currentAssistantParams}
+        onApplyParamSuggestions={handleApplyParamSuggestions}
+        pendingPromptRequest={pendingAssistantPrompt}
+        onPendingPromptHandled={() => setPendingAssistantPrompt(null)}
+        onOpenModelSettings={onOpenModelSettings}
+        onOpenFullAgent={onOpenFullAgent}
+        bridgeOverride={assistantBridgeOverride ?? undefined}
+      />
     </div>
   );
 }

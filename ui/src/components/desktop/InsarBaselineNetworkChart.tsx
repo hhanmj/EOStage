@@ -2,6 +2,7 @@ import { useId, useMemo, useRef, useState } from "react";
 import { Download, FileCode2, FileText, RefreshCw, Upload, X } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import {
   BASELINE_PLOT_PALETTE,
   type InsarBaselineNetwork,
@@ -48,6 +49,8 @@ export interface InsarBaselineNetworkChartProps {
   onExportSvg?: (svgContent: string) => void;
   onExportPythonScript?: (pyContent: string) => void;
   onExportGammaBperp?: (bperpContent: string) => void;
+  /** Open the docked InSAR Assistant to diagnose the current baseline network. */
+  onDiagnoseNetwork?: () => void;
 }
 
 export function InsarBaselineNetworkChart({
@@ -82,6 +85,7 @@ export function InsarBaselineNetworkChart({
   onExportSvg,
   onExportPythonScript,
   onExportGammaBperp,
+  onDiagnoseNetwork,
 }: InsarBaselineNetworkChartProps) {
   const { t } = useI18n();
   const gradId = useId().replace(/:/g, "");
@@ -547,6 +551,12 @@ export function InsarBaselineNetworkChart({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onDiagnoseNetwork && (
+            <InsarAssistantTrigger
+              scenario="network"
+              onTrigger={onDiagnoseNetwork}
+            />
+          )}
           {baselinesError && onRetryBaselines && (
             <button
               type="button"

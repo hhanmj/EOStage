@@ -161,6 +161,8 @@ export interface InsarMintpyResultPanelProps {
   onPreviewExportOnMap?: (filePath: string) => void | Promise<void>;
   /** Quick jump back to Step 04 when the locked troposphere mode must change. */
   onReturnToStep04?: () => void;
+  /** Open the docked InSAR Assistant to interpret velocity/quality results. */
+  onInterpretResults?: () => void;
 }
 
 export function InsarMintpyResultPanel({
@@ -197,6 +199,7 @@ export function InsarMintpyResultPanel({
   onPushToMap,
   onPreviewExportOnMap,
   onReturnToStep04,
+  onInterpretResults,
 }: InsarMintpyResultPanelProps) {
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -533,7 +536,10 @@ export function InsarMintpyResultPanel({
         </div>
       </div>
 
-      <InsarModeQualityCard verdict={overview.mode_quality ?? correctionsReport?.mode_quality ?? null} />
+      <InsarModeQualityCard
+        verdict={overview.mode_quality ?? correctionsReport?.mode_quality ?? null}
+        onInterpretResults={onInterpretResults}
+      />
 
       {/* Main Split Analytical Surface */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)]">

@@ -85,6 +85,8 @@ import {
 } from "./InsarMintpyResultPanel";
 import { BurstSafePreflightCard } from "./BurstSafePreflightCard";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
+import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
+import type { InsarParamPatch } from "@/lib/insarParamSuggestions";
 import {
   INSAR_PIPELINE_DISPLAY_STAGES,
   resolveInsarEffectiveRunState,
@@ -139,6 +141,21 @@ export interface InsarInversionTabProps {
   onPushToMap?: (layer: InsarMapOverlayLayer) => void;
   onPreviewExportOnMap?: (filePath: string) => void | Promise<void>;
   inspectExternalGisOverride?: () => Promise<ExternalGisInspectReport | null>;
+  /** Open docked InSAR Assistant to recommend troposphere correction mode. */
+  onRecommendTropoMode?: () => void;
+  /** Open docked InSAR Assistant to diagnose a pipeline error or prescription. */
+  onDiagnosePipelineError?: (errorSummary?: string | null) => void;
+  /** Open docked InSAR Assistant to interpret Step 05 velocity/quality results. */
+  onInterpretResults?: () => void;
+  /** Report current Step 04 form parameters for parameter-suggestion diff previews. */
+  onStep04ParamsChange?: (params: {
+    coherenceThreshold: string;
+    tropoMethod: Hyp3MintpyTropoMethod;
+    unwrapErrorMethod: Hyp3MintpyUnwrapErrorMethod;
+    referenceLalo: string;
+  }) => void;
+  /** Explicit user-confirmed parameter patch applied from the InSAR Assistant card. */
+  externalParamPatch?: { nonce: number; patch: InsarParamPatch } | null;
 }
 
 interface WorkspaceSummaryView {
@@ -225,6 +242,11 @@ export function InsarInversionTab({
   onPushToMap,
   onPreviewExportOnMap,
   inspectExternalGisOverride,
+  onRecommendTropoMode,
+  onDiagnosePipelineError,
+  onInterpretResults,
+  onStep04ParamsChange,
+  externalParamPatch,
 }: InsarInversionTabProps) {
   const { t } = useI18n();
   const [internalSubStep, setInternalSubStep] = useState<InsarInversionSubStep>("03");
@@ -261,6 +283,36 @@ export function InsarInversionTab({
   const [referenceLalo, setReferenceLalo] = useState<string>("");
   const [unwrapErrorMethod, setUnwrapErrorMethod] =
     useState<Hyp3MintpyUnwrapErrorMethod>("no");
+  const lastAppliedParamPatchNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!onStep04ParamsChange) return;
+    onStep04ParamsChange({
+      coherenceThreshold: coherenceThresholdText.trim(),
+      tropoMethod,
+      unwrapErrorMethod,
+      referenceLalo: referenceLalo.trim(),
+    });
+  }, [coherenceThresholdText, tropoMethod, unwrapErrorMethod, referenceLalo, onStep04ParamsChange]);
+
+  useEffect(() => {
+    if (!externalParamPatch) return;
+    if (externalParamPatch.nonce === lastAppliedParamPatchNonceRef.current) return;
+    lastAppliedParamPatchNonceRef.current = externalParamPatch.nonce;
+    const { patch } = externalParamPatch;
+    if (typeof patch.coherenceThreshold === "number" && Number.isFinite(patch.coherenceThreshold)) {
+      setCoherenceThresholdText(String(patch.coherenceThreshold));
+    }
+    if (patch.tropoMethod) {
+      setTropoMethod(patch.tropoMethod);
+    }
+    if (patch.unwrapErrorMethod) {
+      setUnwrapErrorMethod(patch.unwrapErrorMethod);
+    }
+    if (typeof patch.referenceLalo === "string") {
+      setReferenceLalo(patch.referenceLalo);
+    }
+  }, [externalParamPatch]);
   const [preparingWorkspace, setPreparingWorkspace] = useState<boolean>(false);
   const [workspaceResult, setWorkspaceResult] = useState<WorkspaceSummaryView | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -2046,11 +2098,19 @@ export function InsarInversionTab({
               </div>
 
               <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-[12px] font-medium text-sp-text-secondary">
-                    {t("panels.hyp3.inversionTropoMethodLabel")}
-                  </label>
-                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintTropoModes")}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <label className="text-[12px] font-medium text-sp-text-secondary">
+                      {t("panels.hyp3.inversionTropoMethodLabel")}
+                    </label>
+                    <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintTropoModes")}</span>
+                  </div>
+                  {onRecommendTropoMode && (
+                    <InsarAssistantTrigger
+                      scenario="tropo_mode"
+                      onTrigger={onRecommendTropoMode}
+                    />
+                  )}
                 </div>
                 <SpSelect
                   data-testid="insar-tropo-method-select"
@@ -2187,21 +2247,35 @@ export function InsarInversionTab({
               <div
                 role="alert"
                 data-testid="insar-pipeline-error-alert"
-                className="flex items-start gap-2 rounded-sp-md border border-sp-line bg-sp-danger-bg px-3 py-2.5 text-xs text-sp-danger-text"
+                className="flex flex-wrap items-start justify-between gap-2 rounded-sp-md border border-sp-line bg-sp-danger-bg px-3 py-2.5 text-xs text-sp-danger-text"
               >
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <div className="space-y-1">
-                  {pipelinePrescription ? (
-                    <>
-                      <div className="font-bold">
-                        [{pipelinePrescription.code}] {pipelinePrescription.summary}
-                      </div>
-                      <div>{pipelinePrescription.actionable_fix}</div>
-                    </>
-                  ) : (
-                    <div>{pipelineError}</div>
-                  )}
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <div className="space-y-1">
+                    {pipelinePrescription ? (
+                      <>
+                        <div className="font-bold">
+                          [{pipelinePrescription.code}] {pipelinePrescription.summary}
+                        </div>
+                        <div>{pipelinePrescription.actionable_fix}</div>
+                      </>
+                    ) : (
+                      <div>{pipelineError}</div>
+                    )}
+                  </div>
                 </div>
+                {onDiagnosePipelineError && (
+                  <InsarAssistantTrigger
+                    scenario="pipeline_error"
+                    onTrigger={() =>
+                      onDiagnosePipelineError(
+                        pipelinePrescription
+                          ? `[${pipelinePrescription.code}] ${pipelinePrescription.summary}`
+                          : pipelineError,
+                      )
+                    }
+                  />
+                )}
               </div>
             )}
 
@@ -2447,6 +2521,7 @@ export function InsarInversionTab({
               onChangeTempCohThreshold={setTempCohText}
               onChangeReferenceLalo={setCorrRefLalo}
               onChangeReferenceDate={setCorrRefDate}
+              onInterpretResults={onInterpretResults}
               onChangeFitModel={(m) => {
                 setFitModel(m);
                 if (activePipelineWs && lastPickedCoords) {

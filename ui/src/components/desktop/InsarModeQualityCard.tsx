@@ -3,6 +3,7 @@ import { AlertTriangle, Check, ChevronRight, X } from "lucide-react";
 import { translate, useI18n, type Locale } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type { InsarModeQualityReason, InsarModeQualityVerdict, InsarModeQualityStatus } from "@/shell/api/insarMintpy";
+import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 
 type Translate = ReturnType<typeof useI18n>["t"];
 
@@ -104,7 +105,13 @@ function formatPercent(value: number | null | undefined): string {
   return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "—";
 }
 
-export function InsarModeQualityCard({ verdict }: { verdict: InsarModeQualityVerdict | null }) {
+export function InsarModeQualityCard({
+  verdict,
+  onInterpretResults,
+}: {
+  verdict: InsarModeQualityVerdict | null;
+  onInterpretResults?: () => void;
+}) {
   const { t } = useI18n();
   const [showReasons, setShowReasons] = useState(false);
   if (!verdict) return null;
@@ -139,18 +146,26 @@ export function InsarModeQualityCard({ verdict }: { verdict: InsarModeQualityVer
             {verdict.base_mode} → {verdict.corrected_mode}
           </span>
         </div>
-        {verdict.reasons.length > 0 && (
-          <button
-            type="button"
-            data-testid="insar-mode-quality-reasons-toggle"
-            aria-expanded={showReasons}
-            onClick={() => setShowReasons((prev) => !prev)}
-            className="inline-flex items-center gap-1 text-xs font-medium text-sp-text-secondary hover:text-sp-text cursor-pointer"
-          >
-            {t("panels.hyp3.inversionModeQualityReasons", { count: String(verdict.reasons.length) })}
-            <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", showReasons && "rotate-90")} />
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {onInterpretResults && (
+            <InsarAssistantTrigger
+              scenario="interpret_result"
+              onTrigger={onInterpretResults}
+            />
+          )}
+          {verdict.reasons.length > 0 && (
+            <button
+              type="button"
+              data-testid="insar-mode-quality-reasons-toggle"
+              aria-expanded={showReasons}
+              onClick={() => setShowReasons((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-xs font-medium text-sp-text-secondary hover:text-sp-text cursor-pointer"
+            >
+              {t("panels.hyp3.inversionModeQualityReasons", { count: String(verdict.reasons.length) })}
+              <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", showReasons && "rotate-90")} />
+            </button>
+          )}
+        </div>
       </div>
 
       <p className="text-xs text-sp-text-secondary">
