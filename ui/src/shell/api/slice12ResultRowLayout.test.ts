@@ -199,14 +199,16 @@ test("W4 Slice 12-5b - Owner Feedback (d) Result Catalog Full Row Layout", async
     );
   });
 
-  await t.test("7. ManualWorkbench.tsx 源码断言：列表行内清除小字号类（无 text-[9px]/text-[9.5px]/text-[10px]/text-[11px]）", () => {
+  await t.test("7. ManualWorkbench.tsx 与 SceneResultGrouping.tsx 源码断言：列表行内清除小字号类（无 text-[9px]/text-[9.5px]/text-[10px]/text-[11px]）", () => {
     const dockPath = path.join(desktopDir, "ManualWorkbench.tsx");
     const content = fs.readFileSync(dockPath, "utf8");
+    const groupingPath = path.join(desktopDir, "SceneResultGrouping.tsx");
+    const groupingContent = fs.readFileSync(groupingPath, "utf8");
 
-    // 截取列表行渲染部分 (scenes.map ...)
-    const listMapStart = content.indexOf("scenes.map");
-    assert.ok(listMapStart > 0, "ManualWorkbench.tsx must have scenes.map block");
-    const listSlice = content.slice(listMapStart);
+    // 截取列表行渲染部分（已抽离至共享 SSOT 组件 SceneGroupedResultsList）
+    const listStart = content.indexOf("<SceneGroupedResultsList");
+    assert.ok(listStart > 0, "ManualWorkbench.tsx must render shared SceneGroupedResultsList");
+    const listSlice = content.slice(listStart) + "\n" + groupingContent;
 
     assert.strictEqual(
       listSlice.includes("text-[9px]"),
