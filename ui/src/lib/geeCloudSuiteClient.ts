@@ -1,4 +1,23 @@
-import { nextFocusSequence, type MapWorkspaceId } from "./mapLayerStore.ts";
+import {
+  clearUnpinnedWorkspaceCloudLayers,
+  copyWorkspaceCloudLayersToManual,
+  getWorkspaceCloudSnapshot,
+  migrateWorkspaceCloudLayers,
+  pushWorkspaceCloudLayer,
+  removeWorkspaceCloudLayer,
+  resetMapLayerStoreForTest,
+  resetWorkspaceCloudLayers,
+  setWorkspaceCloudSwipePair,
+  setWorkspaceCloudSwipeState,
+  subscribeMapLayerStore,
+  truncateWorkspaceCloudLayersFromSeq,
+  updateWorkspaceCloudLayer,
+  zoomToWorkspaceCloudBbox,
+  type CloudLayerStoreSnapshot,
+  type CloudMapLayerItem,
+  type CloudSwipeState,
+  type MapWorkspaceId,
+} from "./mapLayerStore.ts";
 import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
 import { getCurrentLocale, t, translate } from "@/i18n";
 
@@ -352,17 +371,14 @@ export interface GeeChunkedDownloadRequest {
   use_preview_scale?: boolean;
 }
 
-export interface GeeScriptInspectReport {
-  ok: boolean;
-  blocked_reasons: string[];
-  scientific_warnings: string[];
-  findings?: GeeScriptReviewFinding[];
-  approval_id?: string | null;
-  script_sha256: string;
-  env_ready: boolean;
-}
-
 export type GeeQueryInvoker = (request: Record<string, any>) => Promise<any>;
+
+/** Session/card scope for renderer-driven GEE executions (see OpenGeodataQueryRequest). */
+export interface GeeQueryScopeOptions {
+  sessionId?: string | null;
+  originEventSeq?: number | null;
+  originRunId?: string | null;
+}
 
 let testOverrideInvoker: GeeQueryInvoker | null = null;
 
@@ -379,9 +395,10 @@ export async function invokeGeeQuery<T = any>(
     start_date?: string;
     end_date?: string;
     output_path?: string;
-  } = {}
+  } = {},
+  scope?: GeeQueryScopeOptions
 ): Promise<T> {
-  const payload = {
+  const payload: Record<string, any> = {
     dataset,
     keyword: topLevel.keyword,
     bbox: topLevel.bbox ?? geeParams.bbox,
@@ -390,6 +407,19 @@ export async function invokeGeeQuery<T = any>(
     output_path: topLevel.output_path ?? geeParams.output_path,
     gee_params: geeParams,
   };
+  if (scope?.sessionId) {
+    payload.session_id = scope.sessionId;
+  }
+  if (
+    typeof scope?.originEventSeq === "number" &&
+    Number.isFinite(scope.originEventSeq) &&
+    scope.originEventSeq > 0
+  ) {
+    payload.origin_event_seq = Math.floor(scope.originEventSeq);
+  }
+  if (scope?.originRunId) {
+    payload.origin_run_id = scope.originRunId;
+  }
   if (testOverrideInvoker) {
     return (await testOverrideInvoker(payload)) as T;
   }
@@ -561,23 +591,36 @@ export function geeCheckAvailability(params: {
   return invokeGeeQuery<GeeAvailabilityResult>("gee_check_availability", params);
 }
 
-export function geeCloudAnalyze(params: GeeCloudAnalyzeRequest): Promise<any> {
-  return invokeGeeQuery("gee_cloud_analyze", params);
+export function geeCloudAnalyze(
+  params: GeeCloudAnalyzeRequest,
+  scope?: GeeQueryScopeOptions
+): Promise<any> {
+  return invokeGeeQuery("gee_cloud_analyze", params, {}, scope);
 }
 
-export function geeChunkedDownload(params: GeeChunkedDownloadRequest): Promise<any> {
-  return invokeGeeQuery("gee_chunked_download", params);
+export function geeChunkedDownload(
+  params: GeeChunkedDownloadRequest,
+  scope?: GeeQueryScopeOptions
+): Promise<any> {
+  return invokeGeeQuery("gee_chunked_download", params, {}, scope);
 }
 
-export function geeArtifactGet(artifactId: string): Promise<GeeArtifactRecord> {
+export async function geeArtifactGet(
+  artifactId: string,
+  sessionId?: string | null
+): Promise<GeeArtifactRecord> {
+  if (sessionId) {
+    let reader: ((sid: string, id: string) => Promise<Record<string, unknown>>) | undefined;
+    try {
+      reader = getDesktopShellBridge()?.agent?.readSessionArtifact;
+    } catch {
+      reader = undefined;
+    }
+    if (typeof reader === "function") {
+      return (await reader(sessionId, artifactId)) as unknown as GeeArtifactRecord;
+    }
+  }
   return invokeGeeQuery<GeeArtifactRecord>("gee_artifact_get", { artifact_id: artifactId });
-}
-
-export function geeScriptInspect(
-  script: string,
-  bbox?: [number, number, number, number]
-): Promise<GeeScriptInspectReport> {
-  return invokeGeeQuery<GeeScriptInspectReport>("gee_script_inspect", { script, bbox });
 }
 
 export function geeScriptPreview(
@@ -589,185 +632,72 @@ export function geeScriptPreview(
 export function geeScriptExecute(
   approvalId: string,
   script: string,
-  bbox?: [number, number, number, number]
+  bbox?: [number, number, number, number],
+  scope?: GeeQueryScopeOptions
 ): Promise<any> {
-  return invokeGeeQuery("gee_script_execute", {
-    approval_id: approvalId,
-    script,
-    bbox,
-  });
+  return invokeGeeQuery(
+    "gee_script_execute",
+    {
+      approval_id: approvalId,
+      script,
+      bbox,
+    },
+    {},
+    scope
+  );
 }
 
 // ============================================================================
-// Shared Multi-Layer Stack & Split-Screen Swipe State Store (`WorkbenchMap`)
+// Workspace-Bucketed Cloud Layer Facade (backed exclusively by `mapLayerStore`)
 // ============================================================================
 
-export interface GeeMapLayerItem {
-  id: string;
-  title: string;
-  datasetId: string;
-  operation: string;
-  sourceKind?: "gee" | "local_raster" | "local_vector";
-  localPath?: string | null;
-  aoiGeometry?: Record<string, unknown> | null;
-  aoiGeometryDeferred?: boolean;
-  bbox: [number, number, number, number];
-  visible: boolean;
-  opacity: number;
-  pinned: boolean;
-  tileUrlTemplate?: string | null;
-  previewDataUrl?: string | null;
-  vectorGeoJson?: Record<string, any> | null;
-  visMin: number;
-  visMax: number;
-  palette: string[];
-  unit: string;
-  stats?: Record<string, any>;
-}
-
-export interface GeeSwipeState {
-  enabled: boolean;
-  positionPct: number;
-  leftLayerId: string | null;
-  rightLayerId: string | null;
-}
-
-export interface GeeLayerStoreSnapshot {
-  layers: GeeMapLayerItem[];
-  swipe: GeeSwipeState;
-  zoomTarget: { bbox: [number, number, number, number]; nonce: number; sourceKind?: GeeMapLayerItem["sourceKind"] } | null;
-}
-
-const EMPTY_SWIPE_STATE: GeeSwipeState = Object.freeze({
-  enabled: false,
-  positionPct: 50,
-  leftLayerId: null,
-  rightLayerId: null,
-});
-
-const EMPTY_GEE_WORKSPACE_SNAPSHOT: GeeLayerStoreSnapshot = Object.freeze({
-  layers: [],
-  swipe: EMPTY_SWIPE_STATE,
-  zoomTarget: null,
-});
-
-function createEmptyGeeWorkspaceSnapshot(): GeeLayerStoreSnapshot {
-  return {
-    layers: [],
-    swipe: { ...EMPTY_SWIPE_STATE },
-    zoomTarget: null,
-  };
-}
-
-let storeByWorkspace: Partial<Record<MapWorkspaceId, GeeLayerStoreSnapshot>> = {
-  manual: createEmptyGeeWorkspaceSnapshot(),
-};
-
-const listeners = new Set<() => void>();
-
-function emitChange() {
-  for (const listener of listeners) {
-    listener();
-  }
-}
-
-function readWorkspaceBucket(workspaceId: MapWorkspaceId): GeeLayerStoreSnapshot {
-  return storeByWorkspace[workspaceId] ?? EMPTY_GEE_WORKSPACE_SNAPSHOT;
-}
-
-function writeWorkspaceBucket(
-  workspaceId: MapWorkspaceId,
-  nextBucket: GeeLayerStoreSnapshot
-): void {
-  storeByWorkspace = {
-    ...storeByWorkspace,
-    [workspaceId]: nextBucket,
-  };
-}
+export type GeeMapLayerItem = CloudMapLayerItem;
+export type GeeSwipeState = CloudSwipeState;
+export type GeeLayerStoreSnapshot = CloudLayerStoreSnapshot;
 
 export function getGeeLayerStoreSnapshot(
   workspaceId: MapWorkspaceId = "manual"
 ): GeeLayerStoreSnapshot {
-  return readWorkspaceBucket(workspaceId);
+  return getWorkspaceCloudSnapshot(workspaceId);
 }
 
 export function subscribeGeeLayerStore(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
+  return subscribeMapLayerStore(listener);
 }
 
 export function resetGeeLayerStoreForTest(): void {
-  storeByWorkspace = {
-    manual: createEmptyGeeWorkspaceSnapshot(),
-  };
-  emitChange();
+  resetMapLayerStoreForTest();
 }
 
 export function resetWorkspaceGeeLayers(workspaceId: MapWorkspaceId): void {
-  if (!storeByWorkspace[workspaceId]) return;
-  writeWorkspaceBucket(workspaceId, createEmptyGeeWorkspaceSnapshot());
-  emitChange();
+  resetWorkspaceCloudLayers(workspaceId);
 }
 
 export function migrateWorkspaceGeeLayers(
   fromWorkspaceId: MapWorkspaceId,
   toWorkspaceId: MapWorkspaceId
 ): void {
-  if (fromWorkspaceId === toWorkspaceId) return;
-  const src = readWorkspaceBucket(fromWorkspaceId);
-  if (src.layers.length === 0) return;
-  const dst = readWorkspaceBucket(toWorkspaceId);
-  const srcIds = new Set(src.layers.map((l) => l.id));
-  const mergedLayers = [
-    ...src.layers.map((l) => ({
-      ...l,
-      bbox: [...l.bbox] as [number, number, number, number],
-      palette: [...l.palette],
-    })),
-    ...dst.layers.filter((l) => !srcIds.has(l.id)),
-  ];
-  writeWorkspaceBucket(toWorkspaceId, {
-    layers: mergedLayers,
-    swipe: src.swipe.enabled ? { ...src.swipe } : dst.swipe,
-    zoomTarget: src.zoomTarget ? { ...src.zoomTarget } : dst.zoomTarget,
-  });
-  writeWorkspaceBucket(fromWorkspaceId, createEmptyGeeWorkspaceSnapshot());
-  emitChange();
+  migrateWorkspaceCloudLayers(fromWorkspaceId, toWorkspaceId);
 }
 
 /**
- * Explicit Copy-on-Handoff helper: copies GEE / GeoVector / local GIS layers
+ * Explicit Copy-on-Handoff helper: deep-clones cloud / vector / local GIS layers
  * (and active swipe pair if present) from an Agent session workspace into Manual Workbench
  * ONLY when explicitly invoked by the user's sync-to-workbench action.
  */
 export function copyWorkspaceGeeLayersToManual(sourceWorkspaceId: MapWorkspaceId): number {
-  if (sourceWorkspaceId === "manual") return 0;
-  const src = readWorkspaceBucket(sourceWorkspaceId);
-  if (src.layers.length === 0) return 0;
-  const dst = readWorkspaceBucket("manual");
-  const copiedIds = new Set(src.layers.map((l) => l.id));
-  const clonedLayers: GeeMapLayerItem[] = src.layers.map((l) => ({
-    ...l,
-    bbox: [...l.bbox] as [number, number, number, number],
-    palette: [...l.palette],
-  }));
-  const remainingDst = dst.layers.filter((l) => !copiedIds.has(l.id));
-  const nextSwipe = src.swipe.enabled ? { ...src.swipe } : dst.swipe;
-  writeWorkspaceBucket("manual", {
-    layers: [...clonedLayers, ...remainingDst],
-    swipe: nextSwipe,
-    zoomTarget: clonedLayers[0]
-      ? {
-          bbox: clonedLayers[0].bbox,
-          nonce: nextFocusSequence(),
-          sourceKind: clonedLayers[0].sourceKind,
-        }
-      : dst.zoomTarget,
-  });
-  emitChange();
-  return clonedLayers.length;
+  return copyWorkspaceCloudLayersToManual(sourceWorkspaceId);
+}
+
+/**
+ * Atomic turn-revert rollback: removes all cloud layers in `workspaceId` whose
+ * `createdAtEventSeq >= beforeSeq` and clears dangling swipe references.
+ */
+export function truncateWorkspaceGeeLayersFromSeq(
+  workspaceId: MapWorkspaceId,
+  beforeSeq: number
+): string[] {
+  return truncateWorkspaceCloudLayersFromSeq(workspaceId, beforeSeq);
 }
 
 export function pushGeeMapLayer(
@@ -782,42 +712,67 @@ export function pushGeeMapLayer(
   const autoZoom = typeof autoZoomOrWorkspace === "boolean" ? autoZoomOrWorkspace : true;
   const workspaceId: MapWorkspaceId =
     typeof autoZoomOrWorkspace === "string" ? autoZoomOrWorkspace : workspaceIdArg;
-  const cur = readWorkspaceBucket(workspaceId);
-  const nextLayer: GeeMapLayerItem = {
-    ...input,
-    visible: input.visible ?? true,
-    opacity: input.opacity ?? 0.88,
-    pinned: input.pinned ?? false,
-  };
-  const filtered = cur.layers.filter((item) => item.id !== nextLayer.id);
-  const layers = [nextLayer, ...filtered];
-  writeWorkspaceBucket(workspaceId, {
-    ...cur,
-    layers,
-    zoomTarget: autoZoom
-      ? { bbox: nextLayer.bbox, nonce: nextFocusSequence(), sourceKind: nextLayer.sourceKind }
-      : cur.zoomTarget,
-  });
-  emitChange();
-  return nextLayer;
+  return pushWorkspaceCloudLayer(input, autoZoom, workspaceId);
+}
+
+export function formatCompactGeeDateRangeTag(
+  startDate?: string | null,
+  endDate?: string | null
+): string {
+  const s = (startDate ?? "").trim();
+  const e = (endDate ?? "").trim();
+  if (!s && !e) return "";
+  if (s && !e) return s;
+  if (!s && e) return e;
+  if (s === e) return s;
+  const sMatch = s.match(/^(\d{4})-(\d{2})(?:-\d{2})?$/);
+  const eMatch = e.match(/^(\d{4})-(\d{2})(?:-\d{2})?$/);
+  if (sMatch && eMatch) {
+    if (sMatch[1] === eMatch[1]) {
+      return sMatch[2] === eMatch[2]
+        ? `${sMatch[1]}-${sMatch[2]}`
+        : `${sMatch[1]}-${sMatch[2]}~${eMatch[2]}`;
+    }
+    return `${sMatch[1]}-${sMatch[2]}~${eMatch[1]}-${eMatch[2]}`;
+  }
+  return `${s}~${e}`;
+}
+
+export function resolveGeeArtifactDisplayTitle(record: GeeArtifactRecord): string {
+  const baseTitle = (record.title ?? "").trim();
+  const tr = record.data_layer_record?.time_range;
+  const startDate = record.start_date ?? (tr?.is_timeless ? null : tr?.start_date) ?? null;
+  const endDate = record.end_date ?? (tr?.is_timeless ? null : tr?.end_date) ?? null;
+  const tag = formatCompactGeeDateRangeTag(startDate, endDate);
+  if (!tag || !baseTitle) return baseTitle;
+  if (baseTitle.includes(tag) || (startDate && baseTitle.includes(startDate))) {
+    return baseTitle;
+  }
+  const trailingParen = baseTitle.match(/^(.*)\(([^()]+)\)\s*$/);
+  if (trailingParen) {
+    return `${trailingParen[1].trim()} (${trailingParen[2].trim()} · ${tag})`;
+  }
+  return `${baseTitle} (${tag})`;
 }
 
 export function pushGeeArtifactToMap(
   record: GeeArtifactRecord,
   mode: "single" | "swipe" = "single",
-  workspaceId: MapWorkspaceId = "manual"
+  workspaceId: MapWorkspaceId = "manual",
+  options?: { createdAtEventSeq?: number | null; autoZoom?: boolean }
 ): void {
+  const createdAtEventSeq = options?.createdAtEventSeq ?? null;
+  const displayTitle = resolveGeeArtifactDisplayTitle(record);
   if (
     mode === "swipe" &&
     (record.before_tile_url_template || record.before_preview_data_url) &&
     (record.after_tile_url_template || record.after_preview_data_url)
   ) {
-    const cur = readWorkspaceBucket(workspaceId);
     const beforeId = `${record.artifact_id}-before`;
     const afterId = `${record.artifact_id}-after`;
     const beforeLayer: GeeMapLayerItem = {
       id: beforeId,
-      title: t("mapWorkbench.gee.beforePeriodSuffix", { title: record.title }),
+      title: t("mapWorkbench.gee.beforePeriodSuffix", { title: displayTitle }),
       datasetId: record.dataset_id,
       operation: "before",
       bbox: record.bbox,
@@ -830,10 +785,12 @@ export function pushGeeArtifactToMap(
       visMax: 1,
       palette: ["#d73027", "#fee08b", "#1a9850"],
       unit: record.unit,
+      createdAtEventSeq,
+      artifactId: record.artifact_id,
     };
     const afterLayer: GeeMapLayerItem = {
       id: afterId,
-      title: t("mapWorkbench.gee.afterPeriodSuffix", { title: record.title }),
+      title: t("mapWorkbench.gee.afterPeriodSuffix", { title: displayTitle }),
       datasetId: record.dataset_id,
       operation: "after",
       bbox: record.bbox,
@@ -846,26 +803,23 @@ export function pushGeeArtifactToMap(
       visMax: 1,
       palette: ["#d73027", "#fee08b", "#1a9850"],
       unit: record.unit,
+      createdAtEventSeq,
+      artifactId: record.artifact_id,
     };
-    const rest = cur.layers.filter((l) => l.id !== beforeId && l.id !== afterId);
-    writeWorkspaceBucket(workspaceId, {
-      layers: [afterLayer, beforeLayer, ...rest],
-      swipe: {
-        enabled: true,
-        positionPct: 50,
-        leftLayerId: beforeId,
-        rightLayerId: afterId,
-      },
-      zoomTarget: { bbox: record.bbox, nonce: nextFocusSequence() },
-    });
-    emitChange();
+    setWorkspaceCloudSwipePair(
+      beforeLayer,
+      afterLayer,
+      record.bbox,
+      workspaceId,
+      options?.autoZoom ?? true
+    );
     return;
   }
 
   pushGeeMapLayer(
     {
       id: record.artifact_id,
-      title: record.title,
+      title: displayTitle,
       datasetId: record.dataset_id,
       operation: record.operation,
       bbox: record.bbox,
@@ -877,8 +831,10 @@ export function pushGeeArtifactToMap(
       unit: record.unit || "",
       stats: record.stats,
       pinned: false,
+      createdAtEventSeq,
+      artifactId: record.artifact_id,
     },
-    true,
+    options?.autoZoom ?? true,
     workspaceId
   );
 }
@@ -888,95 +844,30 @@ export function updateGeeMapLayer(
   patch: Partial<Pick<GeeMapLayerItem, "visible" | "opacity" | "pinned" | "title">>,
   workspaceId: MapWorkspaceId = "manual"
 ): void {
-  const cur = readWorkspaceBucket(workspaceId);
-  writeWorkspaceBucket(workspaceId, {
-    ...cur,
-    layers: cur.layers.map((layer) => (layer.id === id ? { ...layer, ...patch } : layer)),
-  });
-  emitChange();
+  updateWorkspaceCloudLayer(id, patch, workspaceId);
 }
 
 export function removeGeeMapLayer(
   id: string,
   workspaceId: MapWorkspaceId = "manual"
 ): void {
-  const cur = readWorkspaceBucket(workspaceId);
-  const nextLayers = cur.layers.filter((layer) => layer.id !== id);
-  const nextLeft = cur.swipe.leftLayerId === id ? null : cur.swipe.leftLayerId;
-  const nextRight = cur.swipe.rightLayerId === id ? null : cur.swipe.rightLayerId;
-  writeWorkspaceBucket(workspaceId, {
-    ...cur,
-    layers: nextLayers,
-    swipe: {
-      ...cur.swipe,
-      leftLayerId: nextLeft,
-      rightLayerId: nextRight,
-      enabled: Boolean(cur.swipe.enabled && nextLeft && nextRight),
-    },
-  });
-  emitChange();
+  removeWorkspaceCloudLayer(id, workspaceId);
 }
 
 export function clearUnpinnedGeeMapLayers(workspaceId: MapWorkspaceId = "manual"): void {
-  const cur = readWorkspaceBucket(workspaceId);
-  const kept = cur.layers.filter((layer) => layer.pinned);
-  const keptIds = new Set(kept.map((l) => l.id));
-  const nextLeft =
-    cur.swipe.leftLayerId && keptIds.has(cur.swipe.leftLayerId)
-      ? cur.swipe.leftLayerId
-      : null;
-  const nextRight =
-    cur.swipe.rightLayerId && keptIds.has(cur.swipe.rightLayerId)
-      ? cur.swipe.rightLayerId
-      : null;
-  writeWorkspaceBucket(workspaceId, {
-    ...cur,
-    layers: kept,
-    swipe: {
-      ...cur.swipe,
-      leftLayerId: nextLeft,
-      rightLayerId: nextRight,
-      enabled: Boolean(cur.swipe.enabled && nextLeft && nextRight),
-    },
-  });
-  emitChange();
+  clearUnpinnedWorkspaceCloudLayers(workspaceId);
 }
 
 export function setGeeSwipeState(
   patch: Partial<GeeSwipeState>,
   workspaceId: MapWorkspaceId = "manual"
 ): void {
-  const cur = readWorkspaceBucket(workspaceId);
-  const merged: GeeSwipeState = {
-    ...cur.swipe,
-    ...patch,
-    positionPct:
-      typeof patch.positionPct === "number"
-        ? Math.max(2, Math.min(98, patch.positionPct))
-        : cur.swipe.positionPct,
-  };
-  const swipeableLayers = cur.layers.filter(
-    (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
-  );
-  if (merged.enabled && (!merged.leftLayerId || !merged.rightLayerId) && swipeableLayers.length >= 2) {
-    merged.leftLayerId = merged.leftLayerId ?? swipeableLayers[1].id;
-    merged.rightLayerId = merged.rightLayerId ?? swipeableLayers[0].id;
-  }
-  writeWorkspaceBucket(workspaceId, {
-    ...cur,
-    swipe: merged,
-  });
-  emitChange();
+  setWorkspaceCloudSwipeState(patch, workspaceId);
 }
 
 export function zoomToGeeBbox(
   bbox: [number, number, number, number],
   workspaceId: MapWorkspaceId = "manual"
 ): void {
-  const cur = readWorkspaceBucket(workspaceId);
-  writeWorkspaceBucket(workspaceId, {
-    ...cur,
-    zoomTarget: { bbox, nonce: nextFocusSequence() },
-  });
-  emitChange();
+  zoomToWorkspaceCloudBbox(bbox, workspaceId);
 }

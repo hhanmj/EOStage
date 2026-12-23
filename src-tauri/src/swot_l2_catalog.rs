@@ -564,6 +564,27 @@ fn swot_write_sha256_sidecar(dest: &Path, file_name: &str, sha256_hex: &str) -> 
     std::fs::rename(&temp, &sidecar).map_err(|e| format!("SWOT_L2_SHA256_SIDECAR_FAILED: {e}"))
 }
 
+/// Parses a `<file>.sha256` sidecar written in `sha256sum` format
+/// (`"<64-hex>  <file_name>\n"`). Returns the lowercase hex digest only when
+/// the sidecar matches `expected_file_name` exactly.
+fn swot_read_verified_sha256_sidecar(dest: &Path, expected_file_name: &str) -> Option<String> {
+    let mut sidecar_os = dest.as_os_str().to_os_string();
+    sidecar_os.push(".sha256");
+    let raw = std::fs::read_to_string(std::path::PathBuf::from(sidecar_os)).ok()?;
+    let line = raw.trim();
+    if line.contains('\n') {
+        return None;
+    }
+    let (digest, name) = line.split_once("  ")?;
+    if name != expected_file_name
+        || digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(digest.to_ascii_lowercase())
+}
+
 pub(crate) fn is_trusted_swot_data_url(raw_url: &str, allow_debug_loopback: bool) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
         return false;
@@ -1099,9 +1120,12 @@ fn confirm_swot_item_matches_filters(item: &Value, parsed: &ParsedSwotL2Request)
         }
     }
     if let Some(ref req_cc) = parsed.continent_code {
-        let item_cc = item.get("continent_code").and_then(Value::as_str);
-        if !item_cc.is_some_and(|c| c.eq_ignore_ascii_case(req_cc)) {
-            return false;
+        // Raster granules are UTM-tiled and carry no continent code token.
+        if item.get("subproduct").and_then(Value::as_str) != Some("Raster") {
+            let item_cc = item.get("continent_code").and_then(Value::as_str);
+            if !item_cc.is_some_and(|c| c.eq_ignore_ascii_case(req_cc)) {
+                return false;
+            }
         }
     }
 
@@ -1320,33 +1344,6 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
             .target_item_id
             .as_deref()
             .expect("checked target_item_id");
-        if let Some(out_dir) = check_out_dir {
-            for ext in ["zip", "nc"] {
-                let clean_stem = safe_canonical_asset_stem(target_id, "swot_l2_granule");
-                let cand = out_dir.join(format!("{clean_stem}.{ext}"));
-                if matches!(
-                    insar_download::probe_existing_path(&cand),
-                    Ok(insar_download::StructuralIntegrity::Intact)
-                ) {
-                    if let Ok(meta) = std::fs::metadata(&cand) {
-                        let path_str = cand.to_string_lossy().to_string();
-                        return Ok(json!({
-                            "ok": true,
-                            "dataset": SWOT_L2_DATASET_KEY,
-                            "resource_id": SWOT_L2_RESOURCE_ID,
-                            "provider": "NASA PO.DAAC",
-                            "already_exists": true,
-                            "target_item_id": target_id,
-                            "downloaded_file": path_str,
-                            "downloaded_path": path_str,
-                            "downloaded_bytes": meta.len(),
-                            "count": 0,
-                            "items": [],
-                        }));
-                    }
-                }
-            }
-        }
 
         let lookup_url =
             build_swot_cmr_target_lookup_url(cmr_umm_url, parsed.subproduct, target_id)?;
@@ -1390,6 +1387,65 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
             .filter(|s| *s == file_name && !s.contains(['/', '\\', '\0']))
             .ok_or_else(|| "SWOT_L2_UNSAFE_FILENAME: 远端文件名包含非法路径字符".to_owned())?;
         let dest = out_dir.join(safe_name);
+        let expected_ext = if safe_name.to_ascii_lowercase().ends_with(".nc") {
+            "nc"
+        } else {
+            "zip"
+        };
+        // The PO.DAAC checksum (when the UMM-G granule carries one) is verified
+        // both before reusing an existing local file and on freshly streamed
+        // bytes before they replace any existing file.
+        let expected_checksum = matched["checksum_algorithm"]
+            .as_str()
+            .zip(matched["checksum_value"].as_str())
+            .and_then(|(algorithm, value)| {
+                insar_download::ExpectedChecksum::new(algorithm, value).ok()
+            });
+
+        // Reuse an existing file only when it passes structural integrity AND
+        // byte-level verification (provider UMM checksum, or matching durable
+        // `<file>.sha256` sidecar when the provider omits a checksum).
+        if dest.is_file()
+            && matches!(
+                insar_download::probe_existing_path(&dest),
+                Ok(insar_download::StructuralIntegrity::Intact)
+            )
+            && std::fs::File::open(&dest).ok().is_some_and(|mut f| {
+                validate_science_artifact_open_file(&mut f, expected_ext).is_ok()
+            })
+        {
+            let verified_sha256 = if let Some(checksum) = expected_checksum.as_ref() {
+                if insar_download::verify_file_checksum(&dest, checksum).is_ok() {
+                    swot_sha256_file_hex(&dest).ok()
+                } else {
+                    None
+                }
+            } else if let Some(expected_sha) = swot_read_verified_sha256_sidecar(&dest, safe_name) {
+                swot_sha256_file_hex(&dest)
+                    .ok()
+                    .filter(|actual| actual == &expected_sha)
+            } else {
+                None
+            };
+            if let (Some(sha256), Ok(meta)) = (verified_sha256, std::fs::metadata(&dest)) {
+                let path_str = dest.to_string_lossy().to_string();
+                return Ok(json!({
+                    "ok": true,
+                    "dataset": SWOT_L2_DATASET_KEY,
+                    "resource_id": SWOT_L2_RESOURCE_ID,
+                    "provider": "NASA PO.DAAC",
+                    "already_exists": true,
+                    "target_item_id": target_id,
+                    "downloaded_file": path_str,
+                    "downloaded_path": path_str,
+                    "downloaded_bytes": meta.len(),
+                    "sha256": sha256,
+                    "checksum_verified": expected_checksum.is_some(),
+                    "count": 0,
+                    "items": [],
+                }));
+            }
+        }
 
         let auth = if let Some(tok) = bearer_override {
             EarthdataAuthMaterials {
@@ -1406,19 +1462,6 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
             SWOT_L2_AUTH_ERR_MSG,
             allow_debug_loopback,
         )?;
-        let expected_ext = if safe_name.to_ascii_lowercase().ends_with(".nc") {
-            "nc"
-        } else {
-            "zip"
-        };
-        // The PO.DAAC checksum (when the UMM-G granule carries one) is verified
-        // on the freshly streamed bytes before they replace any existing file.
-        let expected_checksum = matched["checksum_algorithm"]
-            .as_str()
-            .zip(matched["checksum_value"].as_str())
-            .and_then(|(algorithm, value)| {
-                insar_download::ExpectedChecksum::new(algorithm, value).ok()
-            });
         // Without a PO.DAAC UMM checksum the landed bytes must still be
         // verifiable: require the HTTP Content-Length (cross-checked against the
         // CMR-reported size when present) instead of accepting an unbounded
@@ -2404,5 +2447,171 @@ mod tests {
         );
         assert!(!swot_direct_destination(&tmp).exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn swot_direct_download_redownloads_structurally_valid_zip_with_corrupted_payload() {
+        let good_zip = swot_test_zip();
+        // Flip a byte inside a second entry's payload so the ZIP container
+        // stays structurally intact for header probing yet fails checksum.
+        let mut corrupt_zip = Vec::new();
+        {
+            let cursor = std::io::Cursor::new(&mut corrupt_zip);
+            let mut writer = zip::ZipWriter::new(cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("corrupt.bin", opts).expect("start entry");
+            use std::io::Write as _;
+            writer.write_all(b"tampered-payload").expect("write entry");
+            writer.finish().expect("finish zip");
+        }
+        assert_ne!(good_zip, corrupt_zip);
+
+        // Case 1: UMM-G publishes SHA-256 checksum; corrupted existing ZIP must re-download.
+        let good_sha = swot_tests_sha256_hex(&good_zip);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let mut lookup = swot_lookup_body(&base, SWOT_DIRECT_TARGET, Some(good_zip.len() as u64));
+        lookup["items"][0]["umm"]["DataGranule"]["ArchiveAndDistributionInformation"][0]
+            ["Checksum"] = json!({ "Algorithm": "SHA256", "Value": good_sha });
+        let data_response = http_response(
+            "200 OK",
+            &[
+                ("Content-Type", "application/zip"),
+                ("Content-Length", &good_zip.len().to_string()),
+            ],
+            &good_zip,
+        );
+        let handle = spawn_swot_server(listener, lookup.clone(), data_response);
+        let tmp = swot_test_app_data_dir("corrupt_umm", &base);
+        let dest = swot_direct_destination(&tmp);
+        std::fs::create_dir_all(dest.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&dest, &corrupt_zip).expect("seed corrupt zip");
+        assert!(matches!(
+            insar_download::probe_existing_path(&dest),
+            Ok(insar_download::StructuralIntegrity::Intact)
+        ));
+
+        let cmr_url = format!("{base}/granules.umm_json");
+        let req = swot_direct_download_request(SWOT_DIRECT_TARGET);
+        let res = execute_swot_l2_query_with_hooks(&tmp, &req, &cmr_url, true, Some("test-token"))
+            .expect("corrupt existing file with UMM checksum must re-download");
+        handle.join().expect("server thread");
+        assert_eq!(res["already_exists"], json!(false));
+        assert_eq!(res["checksum_verified"], json!(true));
+        assert_eq!(std::fs::read(&dest).expect("re-downloaded zip"), good_zip);
+
+        // Calling again with intact file matching UMM checksum reuses it cleanly.
+        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr2 = listener2.local_addr().expect("addr");
+        let base2 = format!("http://{addr2}");
+        std::fs::write(
+            tmp.join("network-settings.json"),
+            serde_json::to_vec(&json!({ "mpc_test_base_url": base2 })).expect("fixture"),
+        )
+        .expect("update network settings");
+        let mut lookup2 = swot_lookup_body(&base2, SWOT_DIRECT_TARGET, Some(good_zip.len() as u64));
+        lookup2["items"][0]["umm"]["DataGranule"]["ArchiveAndDistributionInformation"][0]
+            ["Checksum"] = json!({ "Algorithm": "SHA256", "Value": good_sha });
+        let lookup_body = lookup2.to_string();
+        let handle2 = std::thread::spawn(move || {
+            let resp = http_response(
+                "200 OK",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("CMR-Hits", "1"),
+                    ("Content-Length", &lookup_body.len().to_string()),
+                ],
+                lookup_body.as_bytes(),
+            );
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+            }
+        });
+        let reuse = execute_swot_l2_query_with_hooks(
+            &tmp,
+            &req,
+            &format!("{base2}/granules.umm_json"),
+            true,
+            Some("test-token"),
+        )
+        .expect("verified intact file must reuse");
+        handle2.join().expect("server thread 2");
+        assert_eq!(reuse["already_exists"], json!(true));
+        assert_eq!(reuse["checksum_verified"], json!(true));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Case 2: No UMM checksum, corrupted existing ZIP with stale `.sha256` sidecar.
+        let listener3 = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr3 = listener3.local_addr().expect("addr");
+        let base3 = format!("http://{addr3}");
+        let lookup3 = swot_lookup_body(&base3, SWOT_DIRECT_TARGET, Some(good_zip.len() as u64));
+        let data_response3 = http_response(
+            "200 OK",
+            &[
+                ("Content-Type", "application/zip"),
+                ("Content-Length", &good_zip.len().to_string()),
+            ],
+            &good_zip,
+        );
+        let handle3 = spawn_swot_server(listener3, lookup3, data_response3);
+        let tmp3 = swot_test_app_data_dir("corrupt_sidecar", &base3);
+        let dest3 = swot_direct_destination(&tmp3);
+        std::fs::create_dir_all(dest3.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&dest3, &corrupt_zip).expect("seed corrupt zip");
+        swot_write_sha256_sidecar(&dest3, SWOT_DIRECT_TARGET, &good_sha).expect("seed sidecar");
+
+        let res3 = execute_swot_l2_query_with_hooks(
+            &tmp3,
+            &req,
+            &format!("{base3}/granules.umm_json"),
+            true,
+            Some("test-token"),
+        )
+        .expect("corrupt existing file with sidecar mismatch must re-download");
+        handle3.join().expect("server thread 3");
+        assert_eq!(res3["already_exists"], json!(false));
+        assert_eq!(std::fs::read(&dest3).expect("re-downloaded zip"), good_zip);
+        let _ = std::fs::remove_dir_all(&tmp3);
+    }
+
+    #[test]
+    fn confirm_swot_item_matches_filters_ignores_continent_for_raster_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-swot-cc-filter-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let req = sample_req(json!({
+            "dataset": "swot_l2_hydrology",
+            "bbox": [31.5, -3.1, 34.9, 0.5],
+            "gee_params": { "subproduct": "ALL", "continent_code": "AF" }
+        }));
+        let parsed = validate_swot_l2_request_pre_side_effect(&tmp, &req).expect("parse req");
+
+        let raster_item = json!({
+            "subproduct": "Raster",
+            "subtype": "100m",
+            "resolution": "100m",
+            "continent_code": Value::Null,
+        });
+        let lakesp_af = json!({
+            "subproduct": "LakeSP",
+            "subtype": "Obs",
+            "continent_code": "AF",
+        });
+        let lakesp_as = json!({
+            "subproduct": "LakeSP",
+            "subtype": "Obs",
+            "continent_code": "AS",
+        });
+
+        assert!(confirm_swot_item_matches_filters(&raster_item, &parsed));
+        assert!(confirm_swot_item_matches_filters(&lakesp_af, &parsed));
+        assert!(!confirm_swot_item_matches_filters(&lakesp_as, &parsed));
     }
 }

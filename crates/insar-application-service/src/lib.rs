@@ -2202,22 +2202,37 @@ pub struct ServiceReadiness {
     pub status: ServiceStatus,
     #[serde(default)]
     pub store_schema_version: Option<i64>,
+    /// Presence-only credential snapshot, keyed by the same canonical provider
+    /// ids as `upstream_status` (Earthdata/ASF is `asf_earthdata`) so the two
+    /// lists join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_presence: Option<Vec<insar_core::CredentialPresenceReport>>,
+    /// Confirmed degraded/outage upstream reports only. `Operational` and
+    /// `Unknown` probe outcomes stay diagnostic-only and never appear here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_status: Option<Vec<insar_core::UpstreamOutageReport>>,
 }
 
 impl ServiceReadiness {
     fn store_ready(health: &StoreHealth) -> Self {
+        let upstream = insar_provider::diagnostics::cached_upstream_outage_reports();
         Self {
             contract: APPLICATION_SERVICE_CONTRACT_VERSION.to_owned(),
             status: ServiceStatus::StoreReady,
             store_schema_version: Some(health.schema_version),
+            credential_presence: Some(insar_download::probe_all_credential_presence()),
+            upstream_status: (!upstream.is_empty()).then_some(upstream),
         }
     }
 
     fn liveness_only() -> Self {
+        let upstream = insar_provider::diagnostics::cached_upstream_outage_reports();
         Self {
             contract: APPLICATION_SERVICE_CONTRACT_VERSION.to_owned(),
             status: ServiceStatus::LivenessOnly,
             store_schema_version: None,
+            credential_presence: Some(insar_download::probe_all_credential_presence()),
+            upstream_status: (!upstream.is_empty()).then_some(upstream),
         }
     }
 }
@@ -11501,7 +11516,9 @@ impl ApplicationService {
                     activate_workbench,
                     progress,
                 )?;
-                return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
+                return Ok(unified_search::SarFirstPageOutcome::Sealed(Box::new(
+                    snapshot,
+                )));
             }
             StoreSarCacheDecision::SubsetReuse {
                 batch: cached,
@@ -11528,7 +11545,9 @@ impl ApplicationService {
                     activate_workbench,
                     progress,
                 )?;
-                return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
+                return Ok(unified_search::SarFirstPageOutcome::Sealed(Box::new(
+                    snapshot,
+                )));
             }
             StoreSarCacheDecision::Incremental {
                 source_batch,
@@ -11704,7 +11723,9 @@ impl ApplicationService {
                     )
                     .map_err(ApplicationServiceError::from)
             })?;
-            return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
+            return Ok(unified_search::SarFirstPageOutcome::Sealed(Box::new(
+                snapshot,
+            )));
         }
 
         let batch_header = FrozenSearchBatch {
@@ -11747,7 +11768,7 @@ impl ApplicationService {
             Ok(())
         })?;
         Ok(unified_search::SarFirstPageOutcome::StagedForContinuation(
-            unified_search::SarContinuationPlan {
+            Box::new(unified_search::SarContinuationPlan {
                 request_id: request.request_id,
                 batch_id: request.batch_id,
                 created_at: request.created_at,
@@ -11757,7 +11778,7 @@ impl ApplicationService {
                 seen_ids,
                 stats: search_stats,
                 continuation_cap,
-            },
+            }),
         ))
     }
 

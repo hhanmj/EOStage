@@ -283,7 +283,8 @@ export async function geoVectorArtifactGet(
 export function pushGeoVectorLayerToMap(
   artifact: GeoVectorArtifactRecord,
   title?: string,
-  workspaceId: MapWorkspaceId = "manual"
+  workspaceId: MapWorkspaceId = "manual",
+  options?: { createdAtEventSeq?: number | null }
 ): boolean {
   const geojson = artifact.features_geojson_4326 ?? artifact.boundaries_geojson ?? null;
   if (!geojson || !Array.isArray(geojson.features) || geojson.features.length === 0) {
@@ -312,6 +313,7 @@ export function pushGeoVectorLayerToMap(
       unit: "",
       opacity: 0.95,
       pinned: false,
+      createdAtEventSeq: options?.createdAtEventSeq ?? null,
     },
     true,
     workspaceId

@@ -4648,6 +4648,7 @@ export function ManualConditionsPanel({
                                   updateWorkbenchToolOptions({
                                     openGeodataSubProduct: val,
                                     swotSubtype: "ALL",
+                                    ...(val === "Raster" ? { swotContinent: "ALL" } : {}),
                                   })
                                 }
                                 options={[
@@ -4670,26 +4671,28 @@ export function ManualConditionsPanel({
                                 />
                               </div>
                             )}
-                            <div className="flex flex-col gap-1">
-                              <span className="text-xs text-sp-text-secondary">{T.swotContinentLabel}</span>
-                              <SpSelect
-                                value={toolOptions.swotContinent || "ALL"}
-                                onChange={(val) => updateWorkbenchToolOptions({ swotContinent: val })}
-                                options={[
-                                  { value: "ALL", label: T.swotContinentAll },
-                                  { value: "AS", label: T.swotContinentAs },
-                                  { value: "EU", label: T.swotContinentEu },
-                                  { value: "NA", label: T.swotContinentNa },
-                                  { value: "SA", label: T.swotContinentSa },
-                                  { value: "AF", label: T.swotContinentAf },
-                                  { value: "AU", label: T.swotContinentAu },
-                                  { value: "SI", label: T.swotContinentSi },
-                                  { value: "GR", label: T.swotContinentGr },
-                                  { value: "AR", label: T.swotContinentAr },
-                                ]}
-                                aria-label={T.swotContinentAria}
-                              />
-                            </div>
+                            {activeSubproduct !== "Raster" && (
+                              <div className="flex flex-col gap-1">
+                                <span className="text-xs text-sp-text-secondary">{T.swotContinentLabel}</span>
+                                <SpSelect
+                                  value={toolOptions.swotContinent || "ALL"}
+                                  onChange={(val) => updateWorkbenchToolOptions({ swotContinent: val })}
+                                  options={[
+                                    { value: "ALL", label: T.swotContinentAll },
+                                    { value: "AS", label: T.swotContinentAs },
+                                    { value: "EU", label: T.swotContinentEu },
+                                    { value: "NA", label: T.swotContinentNa },
+                                    { value: "SA", label: T.swotContinentSa },
+                                    { value: "AF", label: T.swotContinentAf },
+                                    { value: "AU", label: T.swotContinentAu },
+                                    { value: "SI", label: T.swotContinentSi },
+                                    { value: "GR", label: T.swotContinentGr },
+                                    { value: "AR", label: T.swotContinentAr },
+                                  ]}
+                                  aria-label={T.swotContinentAria}
+                                />
+                              </div>
+                            )}
                             <div className="grid grid-cols-2 gap-2">
                               <label className="flex flex-col gap-1">
                                 <span className="text-xs text-sp-text-secondary">{T.swotCycleLabel}</span>

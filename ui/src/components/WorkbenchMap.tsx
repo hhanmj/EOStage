@@ -2201,6 +2201,7 @@ function WorkbenchMapComponent({
   const legendPopoverRef = useRef<HTMLDivElement | null>(null);
   const topRightDockRef = useRef<HTMLDivElement | null>(null);
   const [horizontalDockBottomPx, setHorizontalDockBottomPx] = useState<number>(0);
+  const [geeBottomDockOffsetPx, setGeeBottomDockOffsetPx] = useState<number>(44);
   const legendButtonRef = useRef<HTMLButtonElement | null>(null);
   const legendTriggerLeftRef = useRef<HTMLSpanElement | null>(null);
   const legendGridContentRef = useRef<HTMLDivElement | null>(null);
@@ -3886,6 +3887,27 @@ function WorkbenchMapComponent({
     setHorizontalDockBottomPx(0);
   }, [hasDeclutterTopRightDock, verticalTopRightControls, legendOpen, containerWidth, topOverlayOffsetClass]);
 
+  useEffect(() => {
+    if (!declutter) {
+      setGeeBottomDockOffsetPx(44);
+      return;
+    }
+    const dockEl = topRightDockRef.current;
+    if (!dockEl) {
+      setGeeBottomDockOffsetPx(44);
+      return;
+    }
+    const updateOffset = () => {
+      const h = Math.ceil(dockEl.getBoundingClientRect().height || dockEl.offsetHeight || 0);
+      setGeeBottomDockOffsetPx(h > 0 ? 44 + h + 8 : 44);
+    };
+    updateOffset();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateOffset);
+    ro.observe(dockEl);
+    return () => ro.disconnect();
+  }, [declutter, topControls, geodataOverlayToggleChip, mapStatus, globeMode, globeBasemapFallback, hasGlobeGeeConflict, hideDefaultLegend, declutterLegendItems.length]);
+
   const isShortHeight = containerHeight > 0 && containerHeight < 340;
   const isNarrowMap = containerWidth > 0 && containerWidth < 420;
   const compactVerticalDockForShortNarrow = Boolean(
@@ -4535,6 +4557,7 @@ function WorkbenchMapComponent({
         onSwipePositionChange={onSwipePositionChange}
         onClearSwipe={onClearSwipe}
         onSetLayerAsAoi={handleSetLayerAsAoi}
+        bottomOffsetPx={geeBottomDockOffsetPx}
       />
       )}
 
