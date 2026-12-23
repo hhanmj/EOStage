@@ -7462,19 +7462,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
               ref={agentDropContainerRef}
               className="chat flex flex-1 flex-col h-full bg-sp-surface min-w-0 border-r border-sp-line overflow-hidden select-text"
             >
-              {/* 消息区域包装容器 (flex-1 min-h-0 relative) */}
-              <div className="relative flex-1 min-h-0">
+              {/* 消息区域包装容器 (flex flex-col flex-1 min-h-0 relative) */}
+              <div className="relative flex flex-1 flex-col min-h-0">
                 <AgentTaskProgressCard
                   classifiedItems={classifiedItems}
                   activeRunId={activeRunId}
                   compactWhenSplit={isPanelOpen}
-                  className="absolute top-3 right-5 z-20"
+                  layoutSlot="top-bar"
                 />
                 {/* 消息滚动流 */}
                 <div
                   ref={scrollContainerRef}
                   onScroll={handleScroll}
-                  className="cds-scroll-fade-y h-full overflow-y-auto sp-scroll-gutter"
+                  className="cds-scroll-fade-y flex-1 min-h-0 overflow-y-auto sp-scroll-gutter"
                 >
                 <div className="w-full max-w-[760px] mx-auto px-6 pt-6 pb-12 flex flex-col gap-4">
                   {!isRealDesktop && !isFixtureMode ? (

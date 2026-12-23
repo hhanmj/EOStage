@@ -193,6 +193,7 @@ export interface AgentTaskProgressCardProps {
   classifiedItems: readonly StreamItem[];
   activeRunId?: string | null;
   compactWhenSplit?: boolean;
+  layoutSlot?: "inline" | "top-bar";
   className?: string;
 }
 
@@ -200,6 +201,7 @@ export function AgentTaskProgressCard({
   classifiedItems,
   activeRunId,
   compactWhenSplit = false,
+  layoutSlot = "inline",
   className,
 }: AgentTaskProgressCardProps) {
   const progress = useMemo(
@@ -673,7 +675,7 @@ export function AgentTaskProgressCard({
           data-testid={isGhost ? undefined : "agent-task-pill-icon-done"}
           viewBox="0 0 16 16"
           fill="none"
-          className="h-3.5 w-3.5 shrink-0 text-sp-status-success"
+          className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
         >
           <path
             d="M3.5 8.5L6.5 11.5L12.5 4.5"
@@ -693,17 +695,19 @@ export function AgentTaskProgressCard({
     );
   };
 
-  return (
+  const cardElement = (
     <aside
       ref={outerRef}
       data-testid={isExpanded ? "agent-task-progress-card" : "agent-task-progress-pill"}
       data-spring-card="true"
       aria-label="本轮任务进度清单"
       className={cn(
-        "relative border border-sp-line bg-sp-surface text-xs text-sp-text dark:bg-sp-card",
-        renderCardView
-          ? "w-[268px] rounded-[14px] sp-solid-glass-popover"
-          : "inline-flex items-center rounded-full sp-solid-glass-card",
+        "border border-sp-line bg-sp-surface text-xs text-sp-text dark:bg-sp-card",
+        layoutSlot === "top-bar" && renderCardView
+          ? "absolute top-1.5 right-5 z-30 w-[268px] rounded-[14px] sp-solid-glass-popover"
+          : renderCardView
+            ? "relative w-[268px] rounded-[14px] sp-solid-glass-popover"
+            : "relative inline-flex items-center rounded-full sp-solid-glass-card",
         className
       )}
     >
@@ -813,7 +817,7 @@ export function AgentTaskProgressCard({
               style={{ width: `${pct}%` }}
               className={cn(
                 "h-full rounded-full transition-[width] duration-300",
-                progress.hasFailed ? "bg-sp-status-warning" : "bg-sp-status-success"
+                progress.hasFailed ? "bg-sp-status-warning" : "bg-emerald-600 dark:bg-emerald-400"
               )}
             />
           </div>
@@ -841,7 +845,7 @@ export function AgentTaskProgressCard({
                         <svg
                           viewBox="0 0 16 16"
                           fill="none"
-                          className="h-3.5 w-3.5 text-sp-status-success"
+                          className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
                         >
                           <path
                             d="M3.5 8.5L6.5 11.5L12.5 4.5"
@@ -890,4 +894,17 @@ export function AgentTaskProgressCard({
       )}
     </aside>
   );
+
+  if (layoutSlot === "top-bar") {
+    return (
+      <div
+        data-testid="agent-task-progress-topbar"
+        className="relative z-20 flex min-h-[38px] shrink-0 items-center justify-end border-b border-sp-line/60 bg-sp-surface px-5 py-1.5"
+      >
+        {cardElement}
+      </div>
+    );
+  }
+
+  return cardElement;
 }

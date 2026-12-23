@@ -1603,11 +1603,18 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
           classifiedItems={multiStepItems}
           activeRunId={null}
           compactWhenSplit={true}
+          layoutSlot="top-bar"
         />
       );
+      const topbar = view.getByTestId("agent-task-progress-topbar");
+      assert.ok(topbar.className.includes("shrink-0"));
+      assert.ok(topbar.className.includes("border-b"));
       const pill = view.getByTestId("agent-task-progress-pill");
       assert.ok(!pill.className.includes("backdrop-blur"));
+      assert.ok(!pill.className.includes("absolute"));
       assert.ok(pill.textContent?.includes("已完成 2/2 步"));
+      const doneIcon = view.getByTestId("agent-task-pill-icon-done");
+      assert.ok(doneIcon.getAttribute("class")?.includes("text-emerald-600"));
       const pillInner = pill.firstElementChild as HTMLElement | null;
       assert.ok(pillInner !== null);
       assert.ok(pillInner.className.includes("relative") && pillInner.className.includes("z-10"));
