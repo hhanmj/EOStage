@@ -12046,6 +12046,7 @@ struct ActiveExternalTransferContext {
     dataset: String,
     task_id: String,
     item_id: String,
+    output_root: PathBuf,
 }
 
 thread_local! {
@@ -12063,6 +12064,7 @@ impl ActiveExternalTransferGuard {
         dataset: String,
         task_id: String,
         item_id: String,
+        output_root: PathBuf,
     ) -> Self {
         let prev = ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
             slot.borrow_mut().replace(ActiveExternalTransferContext {
@@ -12070,10 +12072,23 @@ impl ActiveExternalTransferGuard {
                 dataset,
                 task_id,
                 item_id,
+                output_root,
             })
         });
         Self { prev }
     }
+}
+
+fn active_external_transfer_meta_path() -> Option<PathBuf> {
+    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
+        slot.borrow().as_ref().and_then(|ctx| {
+            insar_application_service::external_part_meta_path(
+                &ctx.output_root,
+                &ctx.task_id,
+                &ctx.item_id,
+            )
+        })
+    })
 }
 
 impl Drop for ActiveExternalTransferGuard {
@@ -12394,10 +12409,121 @@ where
     Ok(written)
 }
 
+fn extract_response_validators(
+    resp: &reqwest::blocking::Response,
+) -> (Option<String>, Option<String>) {
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("W/"))
+        .map(str::to_owned);
+    let last_modified = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (etag, last_modified)
+}
+
+fn load_external_part_metadata(
+    meta_path: &Path,
+) -> Option<insar_application_service::ExternalPartMetadata> {
+    let meta = fs::symlink_metadata(meta_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let bytes = fs::read(meta_path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_external_part_metadata(
+    meta_path: &Path,
+    meta: &insar_application_service::ExternalPartMetadata,
+) {
+    let Some(parent) = meta_path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(meta) {
+        let _ = fs::write(meta_path, bytes);
+    }
+}
+
+fn remove_external_part_meta(meta_path: Option<&Path>) {
+    if let Some(mp) = meta_path {
+        let _ = fs::remove_file(mp);
+        insar_application_service::cleanup_external_part_meta_dirs(mp);
+    }
+}
+
+fn remove_external_part_and_meta(part_path: &Path, meta_path: Option<&Path>) {
+    if let Ok(m) = fs::symlink_metadata(part_path) {
+        if m.is_file() && !m.file_type().is_symlink() {
+            let _ = fs::remove_file(part_path);
+        }
+    }
+    remove_external_part_meta(meta_path);
+}
+
+fn open_external_part_file_nofollow(
+    parent: &Path,
+    part_path: &Path,
+    resume: bool,
+    context_tag: &str,
+) -> Result<fs::File, String> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let Some(part_name) = part_path.file_name() else {
+            return Err(format!("{context_tag}: 无效暂存文件名"));
+        };
+        let name_c = CString::new(part_name.as_bytes())
+            .map_err(|_| format!("{context_tag}: 暂存文件名含非法空字符"))?;
+        let dir_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, context_tag)?;
+        let flags = if resume {
+            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        } else {
+            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name_c.as_ptr(), flags, 0o644) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("{context_tag}: 打开断点暂存文件失败 ({err})"));
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{context_tag}: 读取断点暂存文件属性失败 ({e})"))?;
+        if !meta.is_file() {
+            return Err(format!("{context_tag}: 断点暂存路径不是普通文件"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        preflight_safe_output_file(part_path, context_tag)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true);
+        if !resume {
+            opts.create(true).truncate(true);
+        }
+        opts.open(part_path)
+            .map_err(|e| format!("{context_tag}: 打开断点暂存文件失败 ({e})"))
+    }
+}
+
 /// Resumable SSRF-guarded HTTPS download to a validated destination file.
-/// Preserves a deterministic `.eostage.part` sibling file on Pause and resumes
-/// via HTTP `Range: bytes=<offset>-` on Resume/Retry; cleans up `.eostage.part`
-/// on Cancel or validation failure.
+/// Preserves a deterministic `.eostage.part` sibling file (plus validator
+/// sidecar) on Pause and resumes via HTTP `Range` + `If-Range` on Resume/Retry;
+/// cleans up `.eostage.part` on Cancel, history deletion, or validation failure.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn download_ssrf_guarded_resumable_to_validated_dest<F>(
     app_data_dir: &Path,
@@ -12415,12 +12541,13 @@ where
     F: FnOnce(&mut fs::File) -> Result<(), String>,
 {
     use std::io::{Seek, SeekFrom};
+    let meta_path = active_external_transfer_meta_path();
+    let part_path = deterministic_external_part_path(dest)
+        .ok_or_else(|| format!("{context_tag}: 无效暂存路径"))?;
     if let Some(ctrl) = active_external_transfer_control_state() {
         match ctrl {
             insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
-                if let Some(part) = deterministic_external_part_path(dest) {
-                    let _ = fs::remove_file(&part);
-                }
+                remove_external_part_and_meta(&part_path, meta_path.as_deref());
                 return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
             }
             insar_application_service::ExternalDownloadTaskControlState::Paused => {
@@ -12435,8 +12562,6 @@ where
         .ok_or_else(|| format!("{context_tag}: 无效目标输出路径"))?;
     preflight_safe_output_file(dest, context_tag)?;
     fs::create_dir_all(parent).map_err(|e| format!("{context_tag}: 创建目标目录失败 ({e})"))?;
-    let part_path = deterministic_external_part_path(dest)
-        .ok_or_else(|| format!("{context_tag}: 无效暂存路径"))?;
     preflight_safe_output_file(&part_path, context_tag)?;
 
     let existing_offset = fs::symlink_metadata(&part_path)
@@ -12444,21 +12569,50 @@ where
         .filter(|m| m.is_file() && !m.file_type().is_symlink())
         .map(|m| m.len())
         .unwrap_or(0);
+    let saved_meta = meta_path.as_deref().and_then(load_external_part_metadata);
+    let saved_validator_header = saved_meta.as_ref().and_then(|m| {
+        m.etag
+            .as_deref()
+            .filter(|e| !e.is_empty() && !e.starts_with("W/"))
+            .or_else(|| m.last_modified.as_deref().filter(|l| !l.is_empty()))
+            .map(str::to_owned)
+    });
 
-    let mut range_header = (existing_offset > 0 && existing_offset < max_bytes)
-        .then(|| format!("bytes={existing_offset}-"));
-    let mut resp = execute_ssrf_guarded_get(
+    let mut range_header =
+        (existing_offset > 0 && existing_offset < max_bytes && saved_validator_header.is_some())
+            .then(|| format!("bytes={existing_offset}-"));
+    let if_range_headers: Option<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>> =
+        if range_header.is_some() {
+            saved_validator_header.as_deref().and_then(|val| {
+                reqwest::header::HeaderValue::from_str(val)
+                    .ok()
+                    .map(|hv| vec![(reqwest::header::IF_RANGE, hv)])
+            })
+        } else {
+            None
+        };
+    let cleanup_if_cancelled = || {
+        if active_external_transfer_control_state()
+            == Some(insar_application_service::ExternalDownloadTaskControlState::Cancelled)
+        {
+            remove_external_part_and_meta(&part_path, meta_path.as_deref());
+        }
+    };
+
+    let mut resp = execute_ssrf_guarded_get_with_headers(
         app_data_dir,
         raw_url,
         bearer_token,
         range_header.as_deref(),
+        if_range_headers.as_deref(),
         host_allowlist_fn,
         allow_debug_loopback,
         timeout_secs,
         context_tag,
-    )?;
+    )
+    .inspect_err(|_| cleanup_if_cancelled())?;
     if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && range_header.is_some() {
-        let _ = fs::remove_file(&part_path);
+        remove_external_part_and_meta(&part_path, meta_path.as_deref());
         range_header = None;
         resp = execute_ssrf_guarded_get(
             app_data_dir,
@@ -12469,23 +12623,42 @@ where
             allow_debug_loopback,
             timeout_secs,
             context_tag,
-        )?;
+        )
+        .inspect_err(|_| cleanup_if_cancelled())?;
     }
     let status = resp.status();
     if !status.is_success() {
+        cleanup_if_cancelled();
         return Err(format!("{context_tag}: HTTP {status}"));
     }
-    check_response_headers_safe(&resp, context_tag, false)?;
+    if let Err(err) = check_response_headers_safe(&resp, context_tag, false) {
+        cleanup_if_cancelled();
+        return Err(err);
+    }
 
     let (resume_offset, total_expected) =
         if status == reqwest::StatusCode::PARTIAL_CONTENT && range_header.is_some() {
+            let (resp_etag, resp_lm) = extract_response_validators(&resp);
+            let validator_mismatch = saved_meta.as_ref().is_some_and(|sm| {
+                let etag_bad = sm
+                    .etag
+                    .as_deref()
+                    .zip(resp_etag.as_deref())
+                    .is_some_and(|(a, b)| a != b);
+                let lm_bad = sm
+                    .last_modified
+                    .as_deref()
+                    .zip(resp_lm.as_deref())
+                    .is_some_and(|(a, b)| a != b);
+                etag_bad || lm_bad
+            });
             let cr = resp
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range_start_and_total);
             match cr {
-                Some((start, total)) if start == existing_offset => {
+                Some((start, total)) if start == existing_offset && !validator_mismatch => {
                     let total_len = total.or_else(|| {
                         resp.content_length()
                             .map(|cl| existing_offset.saturating_add(cl))
@@ -12493,8 +12666,8 @@ where
                     (existing_offset, total_len)
                 }
                 _ => {
-                    // Server returned unexpected range; restart cleanly from 0.
-                    let _ = fs::remove_file(&part_path);
+                    // Server returned unexpected range or mismatched validator; restart cleanly from 0.
+                    remove_external_part_and_meta(&part_path, meta_path.as_deref());
                     resp = execute_ssrf_guarded_get(
                         app_data_dir,
                         raw_url,
@@ -12504,10 +12677,15 @@ where
                         allow_debug_loopback,
                         timeout_secs,
                         context_tag,
-                    )?
+                    )
+                    .inspect_err(|_| cleanup_if_cancelled())?
                     .error_for_status()
-                    .map_err(|e| format!("{context_tag}: HTTP_ERROR ({e})"))?;
-                    check_response_headers_safe(&resp, context_tag, false)?;
+                    .map_err(|e| format!("{context_tag}: HTTP_ERROR ({e})"))
+                    .inspect_err(|_| cleanup_if_cancelled())?;
+                    if let Err(err) = check_response_headers_safe(&resp, context_tag, false) {
+                        cleanup_if_cancelled();
+                        return Err(err);
+                    }
                     (0, resp.content_length())
                 }
             }
@@ -12517,32 +12695,59 @@ where
 
     if let Some(total) = total_expected {
         if total == 0 {
+            remove_external_part_and_meta(&part_path, meta_path.as_deref());
             return Err(format!("{context_tag}: 远端响应长度为 0 字节"));
         }
         if total > max_bytes {
+            remove_external_part_and_meta(&part_path, meta_path.as_deref());
             return Err(format!(
                 "{context_tag}: PAYLOAD_TOO_LARGE (Content-Length {total} bytes 超过上限 {max_bytes} bytes)"
             ));
         }
     }
 
-    let mut open_file = if resume_offset > 0 {
-        let mut f = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&part_path)
-            .map_err(|e| format!("{context_tag}: 打开断点暂存文件失败 ({e})"))?;
-        f.seek(SeekFrom::Start(resume_offset))
-            .map_err(|e| format!("{context_tag}: 定位断点偏移失败 ({e})"))?;
-        f
-    } else {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&part_path)
-            .map_err(|e| format!("{context_tag}: 创建断点暂存文件失败 ({e})"))?
+    let (resp_etag, resp_lm) = extract_response_validators(&resp);
+    if let Some(mp) = meta_path.as_deref() {
+        let etag = if resume_offset > 0 {
+            resp_etag.or_else(|| saved_meta.as_ref().and_then(|m| m.etag.clone()))
+        } else {
+            resp_etag
+        };
+        let last_modified = if resume_offset > 0 {
+            resp_lm.or_else(|| saved_meta.as_ref().and_then(|m| m.last_modified.clone()))
+        } else {
+            resp_lm
+        };
+        save_external_part_metadata(
+            mp,
+            &insar_application_service::ExternalPartMetadata {
+                part_path: part_path.to_string_lossy().to_string(),
+                etag,
+                last_modified,
+            },
+        );
+    }
+
+    let mut open_file = match open_external_part_file_nofollow(
+        parent,
+        &part_path,
+        resume_offset > 0,
+        context_tag,
+    ) {
+        Ok(mut f) => {
+            if resume_offset > 0 {
+                if let Err(e) = f.seek(SeekFrom::Start(resume_offset)) {
+                    drop(f);
+                    cleanup_if_cancelled();
+                    return Err(format!("{context_tag}: 定位断点偏移失败 ({e})"));
+                }
+            }
+            f
+        }
+        Err(err) => {
+            cleanup_if_cancelled();
+            return Err(err);
+        }
     };
 
     let expected_chunk_len = resp.content_length();
@@ -12559,8 +12764,11 @@ where
         Ok(w) => w,
         Err(err) => {
             drop(open_file);
-            if !err.contains("EXTERNAL_DOWNLOAD_PAUSED") {
-                let _ = fs::remove_file(&part_path);
+            let is_paused = err.contains("EXTERNAL_DOWNLOAD_PAUSED")
+                && active_external_transfer_control_state()
+                    != Some(insar_application_service::ExternalDownloadTaskControlState::Cancelled);
+            if !is_paused {
+                remove_external_part_and_meta(&part_path, meta_path.as_deref());
             }
             return Err(err);
         }
@@ -12568,7 +12776,7 @@ where
 
     if let Err(err) = validator(&mut open_file) {
         drop(open_file);
-        let _ = fs::remove_file(&part_path);
+        remove_external_part_and_meta(&part_path, meta_path.as_deref());
         return Err(err);
     }
     let expected_dev_ino = file_dev_ino(&open_file);
@@ -12576,11 +12784,12 @@ where
     drop(open_file);
     atomic_replace_verified_file(&part_path, dest, expected_dev_ino, context_tag).inspect_err(
         |_e| {
-            let _ = fs::remove_file(&part_path);
+            remove_external_part_and_meta(&part_path, meta_path.as_deref());
         },
     )?;
     #[cfg(unix)]
     drop(open_file);
+    remove_external_part_meta(meta_path.as_deref());
     Ok(written)
 }
 
@@ -31906,34 +32115,75 @@ fn external_provider_label_for_dataset(dataset: &str) -> &'static str {
     }
 }
 
-fn active_external_download_workers() -> &'static std::sync::Mutex<std::collections::HashSet<String>>
-{
-    static WORKERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+fn active_external_download_workers(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, bool>> {
+    static WORKERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
         std::sync::OnceLock::new();
-    WORKERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    WORKERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 struct ActiveExternalWorkerGuard {
     task_id: String,
+    released: bool,
 }
 
 impl ActiveExternalWorkerGuard {
     fn try_acquire(task_id: &str) -> Option<Self> {
-        let mut guard = active_external_download_workers().lock().ok()?;
-        if guard.insert(task_id.to_owned()) {
+        Self::try_acquire_in(active_external_download_workers(), task_id)
+    }
+
+    fn try_acquire_in(
+        registry: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
+        task_id: &str,
+    ) -> Option<Self> {
+        let mut guard = registry.lock().ok()?;
+        if let Some(rearm_pending) = guard.get_mut(task_id) {
+            *rearm_pending = true;
+            None
+        } else {
+            guard.insert(task_id.to_owned(), false);
             Some(Self {
                 task_id: task_id.to_owned(),
+                released: false,
             })
-        } else {
-            None
         }
+    }
+
+    /// Atomically consume a pending re-arm flag if a Resume/Retry arrived while
+    /// this worker was unwinding. Returns `true` to keep ownership and loop;
+    /// returns `false` after unregistering the worker cleanly.
+    fn take_rearm_or_release(&mut self) -> bool {
+        self.take_rearm_or_release_in(active_external_download_workers())
+    }
+
+    fn take_rearm_or_release_in(
+        &mut self,
+        registry: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    ) -> bool {
+        if self.released {
+            return false;
+        }
+        if let Ok(mut guard) = registry.lock() {
+            if let Some(rearm_pending) = guard.get_mut(&self.task_id) {
+                if *rearm_pending {
+                    *rearm_pending = false;
+                    return true;
+                }
+            }
+            guard.remove(&self.task_id);
+        }
+        self.released = true;
+        false
     }
 }
 
 impl Drop for ActiveExternalWorkerGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = active_external_download_workers().lock() {
-            guard.remove(&self.task_id);
+        if !self.released {
+            if let Ok(mut guard) = active_external_download_workers().lock() {
+                guard.remove(&self.task_id);
+            }
+            self.released = true;
         }
     }
 }
@@ -31952,12 +32202,14 @@ fn extract_external_saved_file_path(result: &serde_json::Value) -> Option<PathBu
     ]
     .iter()
     .find_map(|key| {
-        result
+        let path = result
             .get(*key)
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .map(PathBuf::from)?;
+        let meta = fs::metadata(&path).ok()?;
+        (meta.is_file() && meta.len() > 0).then_some(path)
     })
 }
 
@@ -32083,17 +32335,21 @@ pub(crate) fn spawn_external_download_batch_worker(
     service: std::sync::Arc<insar_application_service::ApplicationService>,
     task_id: String,
 ) {
-    let Some(worker_guard) = ActiveExternalWorkerGuard::try_acquire(&task_id) else {
+    let Some(mut worker_guard) = ActiveExternalWorkerGuard::try_acquire(&task_id) else {
         return;
     };
     tauri::async_runtime::spawn_blocking(move || {
         use tauri::{Emitter, Manager};
-        let _guard = worker_guard;
         let state = app.state::<crate::application::ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        run_external_download_batch_worker(&app_data, &service, &task_id, |event| {
-            let _ = app.emit("geodata:external-download-updated", event);
-        });
+        loop {
+            run_external_download_batch_worker(&app_data, &service, &task_id, |event| {
+                let _ = app.emit("geodata:external-download-updated", event);
+            });
+            if !worker_guard.take_rearm_or_release() {
+                break;
+            }
+        }
     });
 }
 
@@ -32192,6 +32448,7 @@ pub(crate) fn run_external_download_batch_worker<F>(
             plan.dataset.clone(),
             task_id.to_owned(),
             item.item_id.clone(),
+            plan.output_root.clone(),
         );
         let exec_res = execute_open_geodata_query_with_progress(app_data_dir, &item_req, &|_| {});
         drop(transfer_guard);
@@ -51696,6 +51953,7 @@ mod raster_probe_source_tests {
                 "aws_sentinel1_grd".to_owned(),
                 task_id.clone(),
                 item_id,
+                root.clone(),
             );
             assert_eq!(
                 active_external_transfer_control_state(),
@@ -51736,6 +51994,121 @@ mod raster_probe_source_tests {
         assert_eq!(active_external_transfer_control_state(), None);
 
         let _ = service.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_external_worker_guard_rearms_when_resume_arrives_during_unwind() {
+        let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            bool,
+        >::new()));
+        let task_id = "geodata-race-task-1";
+        let mut guard =
+            ActiveExternalWorkerGuard::try_acquire_in(&registry, task_id).expect("first acquire");
+
+        let reg_clone = std::sync::Arc::clone(&registry);
+        let resume_handle = std::thread::spawn(move || {
+            // Simulates rapid Resume arriving while exiting worker still holds the guard.
+            ActiveExternalWorkerGuard::try_acquire_in(&reg_clone, task_id).is_none()
+        });
+        assert!(
+            resume_handle.join().expect("resume thread"),
+            "concurrent Resume must defer via rearm_pending instead of spawning a second worker"
+        );
+
+        assert!(
+            guard.take_rearm_or_release_in(&registry),
+            "exiting worker must observe rearm_pending and stay registered for another pass"
+        );
+        assert!(
+            !guard.take_rearm_or_release_in(&registry),
+            "second pass with no new Resume must release the worker slot cleanly"
+        );
+        assert!(
+            ActiveExternalWorkerGuard::try_acquire_in(&registry, task_id).is_some(),
+            "after release, a subsequent submit/resume must acquire immediately"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_external_part_file_nofollow_rejects_symlink_and_preserves_target() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-part-nofollow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let target = root.join("innocent.txt");
+        fs::write(&target, b"keep-me").expect("write target");
+        let part_link = root.join(".scene.tiff.eostage.part");
+        std::os::unix::fs::symlink(&target, &part_link).expect("create symlink");
+
+        let err_fresh = open_external_part_file_nofollow(&root, &part_link, false, "TEST_NOFOLLOW")
+            .expect_err("fresh open must reject symlink");
+        assert!(!err_fresh.is_empty());
+        assert_eq!(
+            fs::read(&target).expect("target intact"),
+            b"keep-me",
+            "symlink target must never be truncated"
+        );
+
+        let err_resume = open_external_part_file_nofollow(&root, &part_link, true, "TEST_NOFOLLOW")
+            .expect_err("resume open must reject symlink");
+        assert!(!err_resume.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_external_saved_file_path_rejects_directory_and_missing_or_empty_files() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-ext-saved-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let empty = root.join("empty.tif");
+        fs::write(&empty, b"").expect("write empty");
+        let valid = root.join("valid.tif");
+        fs::write(&valid, b"TIFF").expect("write valid");
+        let missing = root.join("missing.tif");
+
+        assert_eq!(
+            extract_external_saved_file_path(&serde_json::json!({
+                "output_path": root.to_string_lossy()
+            })),
+            None,
+            "directory output_path must never be accepted as completed file"
+        );
+        assert_eq!(
+            extract_external_saved_file_path(&serde_json::json!({
+                "output_path": missing.to_string_lossy()
+            })),
+            None
+        );
+        assert_eq!(
+            extract_external_saved_file_path(&serde_json::json!({
+                "output_path": empty.to_string_lossy()
+            })),
+            None
+        );
+        assert_eq!(
+            extract_external_saved_file_path(&serde_json::json!({
+                "output_path": valid.to_string_lossy()
+            })),
+            Some(valid)
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1346,11 +1346,197 @@ fn may_have_nisar_range_workspace(record: &insar_store::StoredTask) -> bool {
     })
 }
 
+pub const EXTERNAL_PARTS_META_DIR: &str = ".eostage-external-parts";
+
+/// Persisted metadata for an in-flight/paused resumable external direct download
+/// `.eostage.part` file, enabling restart-safe `If-Range` validation and
+/// deterministic cleanup on Cancel / History Delete.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalPartMetadata {
+    pub part_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+}
+
+fn safe_external_task_segment(task_id: &str) -> Option<&str> {
+    let trimmed = task_id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Deterministic sidecar metadata path under
+/// `<output_root>/.eostage-external-parts/<task_id>/<sha256_16(item_id)>.json`.
+pub fn external_part_meta_path(
+    output_root: &Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<PathBuf> {
+    use sha2::Digest as _;
+    if !output_root.is_absolute()
+        || output_root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let safe_task = safe_external_task_segment(task_id)?;
+    let digest = sha2::Sha256::digest(item_id.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(
+        output_root
+            .join(EXTERNAL_PARTS_META_DIR)
+            .join(safe_task)
+            .join(format!("{hex}.json")),
+    )
+}
+
+/// Remove empty `<task_id>` and `.eostage-external-parts` metadata directories
+/// after deleting a sidecar file.
+pub fn cleanup_external_part_meta_dirs(meta_path: &Path) {
+    if let Some(task_dir) = meta_path.parent() {
+        let _ = std::fs::remove_dir(task_dir);
+        if let Some(meta_root) = task_dir.parent() {
+            if meta_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == EXTERNAL_PARTS_META_DIR)
+            {
+                let _ = std::fs::remove_dir(meta_root);
+            }
+        }
+    }
+}
+
+fn is_external_background_task(record: &insar_store::StoredTask) -> bool {
+    record.snapshot.provider_id != "open_geodata.nisar_hdf5_subset"
+        && record.snapshot.candidates.iter().any(|item| {
+            item.metadata
+                .get("external_background_download")
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
+}
+
+fn is_safe_external_part_path_under_root(output_root: &Path, part_path: &Path) -> bool {
+    if !part_path.is_absolute()
+        || part_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(name) = part_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with('.') || !name.ends_with(".eostage.part") {
+        return false;
+    }
+    let Some(part_parent) = part_path.parent() else {
+        return false;
+    };
+    if part_parent.starts_with(output_root) {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(output_root),
+        std::fs::canonicalize(part_parent),
+    ) {
+        (Ok(canon_root), Ok(canon_parent)) => canon_parent.starts_with(canon_root),
+        _ => false,
+    }
+}
+
+fn cleanup_external_part_for_item(output_root: &Path, task_id: &str, item_id: &str) {
+    let Some(meta_path) = external_part_meta_path(output_root, task_id, item_id) else {
+        return;
+    };
+    let meta_bytes = match std::fs::symlink_metadata(&meta_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => std::fs::read(&meta_path).ok(),
+        _ => None,
+    };
+    if let Some(bytes) = meta_bytes {
+        if let Ok(meta) = serde_json::from_slice::<ExternalPartMetadata>(&bytes) {
+            let part_path = PathBuf::from(meta.part_path.trim());
+            if is_safe_external_part_path_under_root(output_root, &part_path) {
+                if let Ok(pm) = std::fs::symlink_metadata(&part_path) {
+                    if pm.is_file() && !pm.file_type().is_symlink() {
+                        let _ = std::fs::remove_file(&part_path);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&meta_path);
+    }
+    cleanup_external_part_meta_dirs(&meta_path);
+}
+
+fn cleanup_cancelled_external_part_files(
+    record: &insar_store::StoredTask,
+    command: &insar_core::StoreTaskCommand,
+) {
+    if !is_external_background_task(record) {
+        return;
+    }
+    let cancel_all = matches!(command.kind, insar_core::TaskStateCommandKind::CancelTask);
+    for item in &record.snapshot.candidates {
+        let targeted = cancel_all || command.item_ids.iter().any(|id| id == &item.item_id);
+        let item_cancelled = record.runtime.cancelled_item_ids.contains(&item.item_id)
+            || record.runtime.status == insar_core::TaskLifecycleStatus::Cancelled;
+        if !targeted || !item_cancelled || record.runtime.completed_item_ids.contains(&item.item_id)
+        {
+            continue;
+        }
+        cleanup_external_part_for_item(
+            &record.snapshot.output_root,
+            &record.snapshot.task_id,
+            &item.item_id,
+        );
+    }
+}
+
+fn cleanup_deleted_external_part_files(record: &insar_store::StoredTask) {
+    if !is_external_background_task(record) {
+        return;
+    }
+    for item in &record.snapshot.candidates {
+        cleanup_external_part_for_item(
+            &record.snapshot.output_root,
+            &record.snapshot.task_id,
+            &item.item_id,
+        );
+    }
+    if let Some(safe_task) = safe_external_task_segment(&record.snapshot.task_id) {
+        let task_dir = record
+            .snapshot
+            .output_root
+            .join(EXTERNAL_PARTS_META_DIR)
+            .join(safe_task);
+        let _ = std::fs::remove_dir(&task_dir);
+        let _ = std::fs::remove_dir(record.snapshot.output_root.join(EXTERNAL_PARTS_META_DIR));
+    }
+}
+
 pub(crate) fn cleanup_cancelled_task_temporary_workspaces(
     record: &insar_store::StoredTask,
     command: &insar_core::StoreTaskCommand,
     has_active_recovery_dep: bool,
 ) {
+    cleanup_cancelled_external_part_files(record, command);
     if !may_have_nisar_range_workspace(record) {
         return;
     }
@@ -1421,6 +1607,7 @@ pub(crate) fn cleanup_cancelled_task_temporary_workspaces(
 }
 
 pub(crate) fn cleanup_deleted_task_temporary_workspaces(record: &insar_store::StoredTask) {
+    cleanup_deleted_external_part_files(record);
     if !may_have_nisar_range_workspace(record) {
         return;
     }
@@ -2404,6 +2591,587 @@ mod tests {
                 "interrupted external direct download must be retryable"
             );
         }
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_stale_external_direct_multi_scene_with_progress_preserves_completed_sibling() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-ext-direct-reconcile-partial-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("tasks.sqlite3");
+
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&db_path),
+        );
+        let reqs = vec![
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: "S1A_GRD_PARTIAL_1".to_owned(),
+                display_name: "S1A_GRD_PARTIAL_1.tiff".to_owned(),
+                acquisition_datetime: Some("2025-01-01T10:00:00Z".to_owned()),
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 4096,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: "S1A_GRD_PARTIAL_2".to_owned(),
+                display_name: "S1A_GRD_PARTIAL_2.tiff".to_owned(),
+                acquisition_datetime: Some("2025-01-13T10:00:00Z".to_owned()),
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 8192,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        ];
+        let payloads = vec![
+            serde_json::json!({
+                "delivery_mode": "download",
+                "open_geodata_request": { "dataset": "aws_sentinel1_grd", "keyword": "pol:VV" }
+            })
+            .as_object()
+            .cloned()
+            .expect("payload object"),
+            serde_json::json!({
+                "delivery_mode": "download",
+                "open_geodata_request": { "dataset": "aws_sentinel1_grd", "keyword": "pol:VV" }
+            })
+            .as_object()
+            .cloned()
+            .expect("payload object"),
+        ];
+        let recorded = service
+            .record_pending_external_download_batch_with_payloads(&reqs, Some(&payloads))
+            .expect("record multi-scene task");
+        let task_id = recorded.task_id;
+
+        // Scene 1 completes cleanly (advances download_engine_state.revision >= 1).
+        let scene1_path = dir.join("S1A_GRD_PARTIAL_1.tiff");
+        std::fs::write(&scene1_path, vec![0x42u8; 4096]).expect("write scene 1");
+        service
+            .finalize_pending_external_download_batch_item(
+                "aws_sentinel1_grd",
+                &task_id,
+                &insar_core::DownloadItemResult {
+                    task_id: task_id.clone(),
+                    item_id: "S1A_GRD_PARTIAL_1".to_owned(),
+                    outcome: insar_core::DownloadOutcome::Completed,
+                    destination: scene1_path,
+                    bytes_written: 4096,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-12-22T23:00:00Z".to_owned(),
+                },
+            )
+            .expect("complete scene 1");
+
+        // Scene 2 writes live progress (advances download_engine_state.revision again) before crash.
+        service.report_pending_external_download_progress(
+            "aws_sentinel1_grd",
+            &task_id,
+            "S1A_GRD_PARTIAL_2",
+            2048,
+            Some(8192),
+            1024.0,
+        );
+        let _ = service.shutdown();
+
+        // Simulate app restart: startup() MUST succeed without RevisionConflict or invalid_transition.
+        let restarted = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&db_path),
+        );
+        restarted
+            .startup()
+            .expect("startup reconciliation must succeed after progress writes");
+
+        let read_store = restarted.read_store_handle().expect("read store");
+        {
+            let store = read_store.lock().expect("lock store");
+            let rec = store
+                .load_task_record(&task_id)
+                .expect("load")
+                .expect("exists");
+            assert!(
+                rec.runtime
+                    .completed_item_ids
+                    .iter()
+                    .any(|id| id == "S1A_GRD_PARTIAL_1"),
+                "completed sibling must stay completed"
+            );
+            assert!(
+                rec.runtime
+                    .failed_item_ids
+                    .iter()
+                    .any(|id| id == "S1A_GRD_PARTIAL_2"),
+                "in-flight sibling must move to failed"
+            );
+            let dl = store
+                .load_download_snapshot(&task_id)
+                .expect("download snapshot");
+            let res1 = dl
+                .results
+                .iter()
+                .find(|r| r.item_id == "S1A_GRD_PARTIAL_1")
+                .expect("scene 1 result");
+            assert_eq!(res1.outcome, insar_core::DownloadOutcome::Completed);
+            assert_eq!(res1.bytes_written, 4096);
+            let res2 = dl
+                .results
+                .iter()
+                .find(|r| r.item_id == "S1A_GRD_PARTIAL_2")
+                .expect("scene 2 result");
+            assert_eq!(res2.outcome, insar_core::DownloadOutcome::Failed);
+            let err = res2.failure.as_ref().expect("scene 2 error");
+            assert_eq!(err.code, "EXTERNAL_DOWNLOAD_BACKGROUND_INTERRUPTED");
+            assert!(err.retryable);
+        }
+
+        let _ = restarted.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_direct_part_file_preserved_on_pause_and_cleaned_on_cancel_and_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-ext-direct-part-cleanup-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("tasks.sqlite3");
+
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&db_path),
+        );
+        let reqs = vec![
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: "S1A_PART_1".to_owned(),
+                display_name: "S1A_PART_1.tiff".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 4096,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: "S1A_PART_2".to_owned(),
+                display_name: "S1A_PART_2.tiff".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 4096,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        ];
+        let payloads = vec![
+            serde_json::json!({
+                "delivery_mode": "download",
+                "open_geodata_request": { "dataset": "aws_sentinel1_grd", "keyword": "pol:VV" }
+            })
+            .as_object()
+            .cloned()
+            .expect("payload"),
+            serde_json::json!({
+                "delivery_mode": "download",
+                "open_geodata_request": { "dataset": "aws_sentinel1_grd", "keyword": "pol:VV" }
+            })
+            .as_object()
+            .cloned()
+            .expect("payload"),
+        ];
+        let task_id = service
+            .record_pending_external_download_batch_with_payloads(&reqs, Some(&payloads))
+            .expect("record task")
+            .task_id;
+
+        let part1 = dir.join(".S1A_PART_1.tiff.eostage.part");
+        let part2 = dir.join(".S1A_PART_2.tiff.eostage.part");
+        std::fs::write(&part1, b"partial-1").expect("write part1");
+        std::fs::write(&part2, b"partial-2").expect("write part2");
+        let meta1 = external_part_meta_path(&dir, &task_id, "S1A_PART_1").expect("meta1");
+        let meta2 = external_part_meta_path(&dir, &task_id, "S1A_PART_2").expect("meta2");
+        std::fs::create_dir_all(meta1.parent().unwrap()).expect("mkdir meta");
+        std::fs::write(
+            &meta1,
+            serde_json::to_vec(&ExternalPartMetadata {
+                part_path: part1.to_string_lossy().into_owned(),
+                etag: Some("\"etag-1\"".to_owned()),
+                last_modified: None,
+            })
+            .unwrap(),
+        )
+        .expect("write meta1");
+        std::fs::write(
+            &meta2,
+            serde_json::to_vec(&ExternalPartMetadata {
+                part_path: part2.to_string_lossy().into_owned(),
+                etag: Some("\"etag-2\"".to_owned()),
+                last_modified: None,
+            })
+            .unwrap(),
+        )
+        .expect("write meta2");
+
+        // Pause preserves both .part files and validator sidecars.
+        let read_store = service.read_store_handle().expect("read store");
+        let rev0 = read_store
+            .lock()
+            .unwrap()
+            .load_task_record(&task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev0,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::PauseTask,
+                    item_ids: vec![],
+                },
+                event_id: "evt-part-pause".to_owned(),
+                occurred_at: "2026-12-23T01:00:00Z".to_owned(),
+            })
+            .expect("pause task");
+        assert!(part1.exists() && meta1.exists());
+        assert!(part2.exists() && meta2.exists());
+
+        // Item-level cancel deletes ONLY item 1's .part + meta.
+        let rev1 = read_store
+            .lock()
+            .unwrap()
+            .load_task_record(&task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev1,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::CancelItems,
+                    item_ids: vec!["S1A_PART_1".to_owned()],
+                },
+                event_id: "evt-part-cancel-item-1".to_owned(),
+                occurred_at: "2026-12-23T01:01:00Z".to_owned(),
+            })
+            .expect("cancel item 1");
+        assert!(!part1.exists(), "cancelled item .part must be deleted");
+        assert!(!meta1.exists(), "cancelled item meta must be deleted");
+        assert!(part2.exists(), "sibling .part must stay untouched");
+
+        // Task-level cancel deletes remaining item 2's .part + meta and prunes metadata dir.
+        let rev2 = read_store
+            .lock()
+            .unwrap()
+            .load_task_record(&task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev2,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::CancelTask,
+                    item_ids: vec![],
+                },
+                event_id: "evt-part-cancel-all".to_owned(),
+                occurred_at: "2026-12-23T01:02:00Z".to_owned(),
+            })
+            .expect("cancel paused task");
+        assert!(!part2.exists(), "task cancel must remove paused .part");
+        assert!(!meta2.exists(), "task cancel must remove paused meta");
+        assert!(!dir.join(EXTERNAL_PARTS_META_DIR).exists());
+
+        // History deletion also cleans up any leftover .part + meta on a deleted task.
+        std::fs::write(&part2, b"leftover").expect("write leftover part2");
+        std::fs::create_dir_all(meta2.parent().unwrap()).expect("mkdir meta2");
+        std::fs::write(
+            &meta2,
+            serde_json::to_vec(&ExternalPartMetadata {
+                part_path: part2.to_string_lossy().into_owned(),
+                etag: None,
+                last_modified: None,
+            })
+            .unwrap(),
+        )
+        .expect("write meta2");
+        service
+            .task_delete_history(task_id.clone())
+            .expect("delete cancelled task history");
+        assert!(!part2.exists(), "history delete must remove leftover .part");
+        assert!(!meta2.exists(), "history delete must remove leftover meta");
+        assert!(!dir.join(EXTERNAL_PARTS_META_DIR).exists());
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item_level_resume_while_task_paused_and_archived_item_retry_rearm_external_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-ext-direct-item-rearm-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("tasks.sqlite3");
+
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&db_path),
+        );
+        let rearmed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rearmed_cap = std::sync::Arc::clone(&rearmed);
+        service.set_external_download_rearm_hook(std::sync::Arc::new(move |tid| {
+            rearmed_cap.lock().unwrap().push(tid.to_owned());
+        }));
+
+        let reqs = vec![
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: "S1A_REARM_1".to_owned(),
+                display_name: "S1A_REARM_1.tiff".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 4096,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+            PendingExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: "S1A_REARM_2".to_owned(),
+                display_name: "S1A_REARM_2.tiff".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([116.0, 39.5, 117.0, 40.5]),
+                output_root: dir.clone(),
+                estimated_bytes: 4096,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        ];
+        let payloads = vec![
+            serde_json::json!({
+                "delivery_mode": "download",
+                "open_geodata_request": { "dataset": "aws_sentinel1_grd", "keyword": "pol:VV" }
+            })
+            .as_object()
+            .cloned()
+            .expect("payload"),
+            serde_json::json!({
+                "delivery_mode": "download",
+                "open_geodata_request": { "dataset": "aws_sentinel1_grd", "keyword": "pol:VV" }
+            })
+            .as_object()
+            .cloned()
+            .expect("payload"),
+        ];
+        let task_id = service
+            .record_pending_external_download_batch_with_payloads(&reqs, Some(&payloads))
+            .expect("record task")
+            .task_id;
+        let read_store = service.read_store_handle().expect("read store");
+
+        // (a) Item-level Resume while task_paused == true must re-arm worker.
+        let rev0 = read_store
+            .lock()
+            .unwrap()
+            .load_task_record(&task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev0,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::PauseTask,
+                    item_ids: vec![],
+                },
+                event_id: "evt-rearm-pause".to_owned(),
+                occurred_at: "2026-12-23T01:05:00Z".to_owned(),
+            })
+            .expect("pause task");
+        let rev_paused = read_store
+            .lock()
+            .unwrap()
+            .load_task_record(&task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        service
+            .task_item_action(
+                task_id.clone(),
+                Some(rev_paused),
+                "S1A_REARM_1".to_owned(),
+                crate::UnifiedTaskItemAction::Resume,
+            )
+            .expect("item resume while task_paused");
+        assert_eq!(
+            rearmed.lock().unwrap().as_slice(),
+            std::slice::from_ref(&task_id),
+            "item-level Resume while task_paused must invoke external_download_rearm_hook"
+        );
+
+        // (b) Item-level Retry on an auto-archived Failed task must re-arm worker.
+        rearmed.lock().unwrap().clear();
+        service
+            .reconcile_stale_pending_external_download_tasks()
+            .expect("mark stale task failed");
+        let _ = service.task_overview().expect("auto-archive failed task");
+        let rev_failed = read_store
+            .lock()
+            .unwrap()
+            .load_task_record(&task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        service
+            .task_item_action(
+                task_id.clone(),
+                Some(rev_failed),
+                "S1A_REARM_1".to_owned(),
+                crate::UnifiedTaskItemAction::Retry,
+            )
+            .expect("item retry on archived failed task");
+        assert_eq!(
+            rearmed.lock().unwrap().as_slice(),
+            std::slice::from_ref(&task_id),
+            "item-level Retry on archived failed task must invoke external_download_rearm_hook"
+        );
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_direct_distinct_polarization_payloads_are_not_deduplicated() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-ext-direct-pol-dedup-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("tasks.sqlite3");
+
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&db_path),
+        );
+        let base_req = vec![PendingExternalDownloadTaskRequest {
+            dataset: "aws_sentinel1_grd".to_owned(),
+            provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+            item_id: "S1A_POL_SCENE".to_owned(),
+            display_name: "S1A_POL_SCENE.tiff".to_owned(),
+            acquisition_datetime: Some("2025-01-01T10:00:00Z".to_owned()),
+            bbox: Some([116.0, 39.5, 117.0, 40.5]),
+            output_root: dir.clone(),
+            estimated_bytes: 4096,
+            frequencies: Vec::new(),
+            datasets: Vec::new(),
+            band: None,
+            product_level: None,
+            cache_key: None,
+            mosaic_adjacent_frames: false,
+        }];
+        let vv_payload = vec![serde_json::json!({
+            "delivery_mode": "download",
+            "open_geodata_request": {
+                "dataset": "aws_sentinel1_grd",
+                "keyword": "2025-01-01..2025-01-02|pol:VV|download",
+                "output_path": dir.to_string_lossy()
+            }
+        })
+        .as_object()
+        .cloned()
+        .expect("vv payload")];
+        let vh_payload = vec![serde_json::json!({
+            "delivery_mode": "download",
+            "open_geodata_request": {
+                "dataset": "aws_sentinel1_grd",
+                "keyword": "2025-01-01..2025-01-02|pol:VH|download",
+                "output_path": dir.to_string_lossy()
+            }
+        })
+        .as_object()
+        .cloned()
+        .expect("vh payload")];
+
+        let rec_vv = service
+            .record_pending_external_download_batch_with_payloads(&base_req, Some(&vv_payload))
+            .expect("record VV");
+        assert!(!rec_vv.already_recorded);
+
+        let rec_vh = service
+            .record_pending_external_download_batch_with_payloads(&base_req, Some(&vh_payload))
+            .expect("record VH");
+        assert!(
+            !rec_vh.already_recorded,
+            "VH download of the same scene must not deduplicate against VV"
+        );
+        assert_ne!(rec_vv.task_id, rec_vh.task_id);
+
+        let rec_vv_dup = service
+            .record_pending_external_download_batch_with_payloads(&base_req, Some(&vv_payload))
+            .expect("re-record VV");
+        assert!(
+            rec_vv_dup.already_recorded,
+            "identical VV download must still deduplicate"
+        );
+        assert_eq!(rec_vv_dup.task_id, rec_vv.task_id);
 
         let _ = service.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

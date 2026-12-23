@@ -152,3 +152,36 @@ test("openGeodataSubmitDownloadBatch wraps payload inside { request } for Tauri 
   assert.equal(recorded[0].cmd, "application_open_geodata_submit_download_batch");
   assert.deepEqual(recorded[0].args, { request: payload });
 });
+
+test("buildOpenGeodataDownloadBatchRequest reads file_size_remote and file_name from SceneRow hints", () => {
+  const payload = buildOpenGeodataDownloadBatchRequest({
+    resourceId: "science.aws.sentinel-1-grd.v1",
+    dataset: "aws_sentinel1_grd",
+    targetIds: ["S1A_GRD_REMOTE_SIZE", "S1A_GRD_NATIVE_SIZE"],
+    outputRoot: "/tmp/out",
+    aoi: { west: 116, south: 39, east: 117, north: 40 },
+    startDate: "2025-01-01",
+    endDate: "2025-01-02",
+    sceneLookup: (id) => {
+      if (id === "S1A_GRD_REMOTE_SIZE") {
+        return {
+          scene_id: id,
+          file_name: "S1A_IW_GRDH_1SDV_VV.tiff",
+          file_size_remote: 746_271_539,
+        };
+      }
+      return {
+        scene_id: id,
+        native_metadata: {
+          file_name: "S1A_IW_GRDH_1SDV_VH.tiff",
+          file_size_remote: 612_000_000,
+        },
+      };
+    },
+  });
+
+  assert.equal(payload.items[0].display_name, "S1A_IW_GRDH_1SDV_VV.tiff");
+  assert.equal(payload.items[0].estimated_bytes, 746_271_539);
+  assert.equal(payload.items[1].display_name, "S1A_IW_GRDH_1SDV_VH.tiff");
+  assert.equal(payload.items[1].estimated_bytes, 612_000_000);
+});

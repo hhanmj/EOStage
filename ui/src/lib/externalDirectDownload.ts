@@ -37,9 +37,11 @@ export interface ExternalDirectSceneHint {
   scene_id?: string;
   product_key?: string;
   title?: string;
+  file_name?: string | null;
   acquisition_datetime?: string | null;
   size_bytes?: number | null;
   file_size_bytes?: number | null;
+  file_size_remote?: number | null;
   native_metadata?: Record<string, unknown> | null;
 }
 
@@ -96,8 +98,10 @@ function extractEstimatedBytes(scene?: ExternalDirectSceneHint): number {
   const candidates = [
     scene.size_bytes,
     scene.file_size_bytes,
+    scene.file_size_remote,
     scene.native_metadata?.size_bytes,
     scene.native_metadata?.file_size_bytes,
+    scene.native_metadata?.file_size_remote,
     scene.native_metadata?.estimated_bytes,
   ];
   for (const raw of candidates) {
@@ -111,12 +115,16 @@ function extractEstimatedBytes(scene?: ExternalDirectSceneHint): number {
 function resolveDisplayName(itemId: string, scene?: ExternalDirectSceneHint): string {
   const title = typeof scene?.title === "string" ? scene.title.trim() : "";
   if (title) return title;
+  const fileName = typeof scene?.file_name === "string" ? scene.file_name.trim() : "";
+  if (fileName) return fileName;
   const metaName =
     typeof scene?.native_metadata?.title === "string"
       ? scene.native_metadata.title.trim()
-      : typeof scene?.native_metadata?.name === "string"
-        ? scene.native_metadata.name.trim()
-        : "";
+      : typeof scene?.native_metadata?.file_name === "string"
+        ? scene.native_metadata.file_name.trim()
+        : typeof scene?.native_metadata?.name === "string"
+          ? scene.native_metadata.name.trim()
+          : "";
   if (metaName) return metaName;
   const sceneId = typeof scene?.scene_id === "string" ? scene.scene_id.trim() : "";
   return sceneId || itemId;

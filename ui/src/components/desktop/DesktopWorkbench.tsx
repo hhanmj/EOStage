@@ -15408,6 +15408,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const frozenResourceId =
                 frozenGeoSnapshot?.resourceId ||
                 (typeof frozen?.resource_id === "string" ? frozen.resource_id : activeResourceIdRef.current);
+              const frozenSelectedScenesSnapshot = downloadConfirmationDraft?.frozenSelectedScenes
+                ? [...downloadConfirmationDraft.frozenSelectedScenes]
+                : [];
               const runGeodataPreparation = async () => {
                 let prepSettledAsFailed = false;
                 const geodataBaselineTaskIds = snapshotBaselineTaskIds();
@@ -15458,6 +15461,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       datasetAliases: frozenGeoSnapshot?.datasetAliases,
                       rawItemIds: frozenGeoSnapshot?.rawItemIds,
                       sceneLookup: (id) =>
+                        frozenSelectedScenesSnapshot.find(
+                          (s) => s.scene_id === id || s.product_key === id,
+                        ) ??
                         scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
                         checkedScenesRef.current.get(id),
                     });

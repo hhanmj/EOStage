@@ -131,10 +131,11 @@ use external_download_task::{
     cleanup_cancelled_task_temporary_workspaces, cleanup_deleted_task_temporary_workspaces,
 };
 pub use external_download_task::{
-    ExternalBackgroundResumeItem, ExternalBackgroundResumePlan, ExternalDownloadRearmHook,
-    ExternalDownloadTaskControlState, NisarRslcConcatRearmHook, NisarRslcConcatTaskTarget,
+    cleanup_external_part_meta_dirs, external_part_meta_path, ExternalBackgroundResumeItem,
+    ExternalBackgroundResumePlan, ExternalDownloadRearmHook, ExternalDownloadTaskControlState,
+    ExternalPartMetadata, NisarRslcConcatRearmHook, NisarRslcConcatTaskTarget,
     PendingExternalDownloadTaskRequest, RecordExternalDownloadTaskRequest,
-    RecordedExternalDownloadTask,
+    RecordedExternalDownloadTask, EXTERNAL_PARTS_META_DIR,
 };
 pub use gacos_import_service::GacosCreateImportTaskRequest;
 pub use gacos_result_service::{GacosCreateResultTaskRequest, GacosSupplyResultLinkRequest};
