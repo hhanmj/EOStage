@@ -489,6 +489,13 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
       });
       fireEvent.click(view.getByTestId("agent-context-batch-pill"));
       await waitFor(() => assert.ok(view.getByTestId("agent-map-provenance-badge")));
+      const provenanceBadge = view.getByTestId("agent-map-provenance-badge");
+      assert.ok(provenanceBadge.textContent?.includes("来自当前对话"));
+      assert.ok(
+        !/bg-\[#8b5cf6\]|bg-violet-|bg-purple-|#7c3aed|#a78bfa/i.test(provenanceBadge.innerHTML),
+        "Agent 地图来源胶囊不应包含无解释的紫色圆点"
+      );
+      assert.ok(provenanceBadge.querySelector("svg") !== null, "Agent 地图来源胶囊应显示语义一致的中性图标");
       fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
       await waitFor(() => {
         assert.ok(view.getByTestId("harness-synced-layers").textContent?.includes("sess-1::batch-hefei-agent"));

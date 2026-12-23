@@ -732,4 +732,91 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       assert.strictEqual(cancelCalls, 1);
     }
   );
+
+  await suite.test(
+    "10. AgentMarkdownRenderer 表格操作栏对齐：标题/短标题/单条编号标题与复制下载放大同排对齐，独立表格与长段落后表格使用紧凑集成顶栏",
+    async () => {
+      const md = [
+        "### 1. 合肥市行政区边界（WGS84 坐标系范围及周边缓冲区详细说明用于长标题换行不挤压按钮）",
+        "",
+        "| 字段 | 值 |",
+        "| :--- | :--- |",
+        "| 行政区 | 合肥市 |",
+        "",
+        "**2. 平台数据源检索能力**",
+        "",
+        "| 数据源 | 状态 |",
+        "| :--- | :--- |",
+        "| Sentinel-1 | 可用 |",
+        "",
+        "1. 合肥市推荐像对",
+        "",
+        "| 轨道 | 方向 |",
+        "| :--- | :--- |",
+        "| 142 | 升轨 |",
+        "",
+        "这是一段包含完整句号的说明文字，用来解释下方表格中的各项参数含义以及筛选规则，因此不应被强行塞进表格操作栏。",
+        "",
+        "| 参数 | 默认值 |",
+        "| :--- | ---: |",
+        "| 云量上限 | 20% |",
+        "| 分辨率 | 10 m |",
+        "",
+        "---",
+        "",
+        "| 独立列A | 独立列B |",
+        "| :--- | :--- |",
+        "| v1 | v2 |",
+      ].join("\n");
+
+      const view = render(<AgentMarkdownRenderer content={md} />);
+      const tables = view.getAllByTestId("agent-markdown-table");
+      assert.strictEqual(tables.length, 5);
+
+      // 1) Heading + table paired on same header row, long heading wraps cleanly without squishing 3 buttons
+      const t0HeaderRow = tables[0].querySelector('[data-testid="md-table-header-row"]');
+      assert.ok(t0HeaderRow !== null);
+      assert.ok(tables[0].querySelector('[data-testid="md-table-standalone-bar"]') === null);
+      const t0Heading = t0HeaderRow!.querySelector("h4");
+      assert.ok(t0Heading !== null);
+      assert.ok((t0Heading!.textContent || "").includes("1. 合肥市行政区边界"));
+      assert.ok(t0Heading!.className.includes("break-words"));
+      assert.ok(t0HeaderRow!.querySelector('[data-testid="btn-copy-table-markdown"]') !== null);
+      assert.ok(t0HeaderRow!.querySelector('[data-testid="btn-download-table-csv"]') !== null);
+      assert.ok(t0HeaderRow!.querySelector('[data-testid="btn-expand-table-preview"]') !== null);
+      const t0ActionsParent = t0HeaderRow!.querySelector('[data-testid="btn-copy-table-markdown"]')!.parentElement!.parentElement!;
+      assert.ok(t0ActionsParent.className.includes("shrink-0"));
+
+      // 2) Bold short title paragraph + table paired on same header row
+      const t1HeaderRow = tables[1].querySelector('[data-testid="md-table-header-row"]');
+      assert.ok(t1HeaderRow !== null);
+      assert.ok(tables[1].querySelector('[data-testid="md-table-standalone-bar"]') === null);
+      assert.ok((t1HeaderRow!.querySelector("strong")?.textContent || "").includes("2. 平台数据源检索能力"));
+      assert.ok(t1HeaderRow!.querySelector('[data-testid="btn-expand-table-preview"]') !== null);
+
+      // 3) Single-item ordered list title + table paired on same header row
+      const t2HeaderRow = tables[2].querySelector('[data-testid="md-table-header-row"]');
+      assert.ok(t2HeaderRow !== null);
+      assert.ok(tables[2].querySelector('[data-testid="md-table-standalone-bar"]') === null);
+      assert.ok((t2HeaderRow!.querySelector("ol li")?.textContent || "").includes("合肥市推荐像对"));
+      assert.ok(t2HeaderRow!.querySelector('[data-testid="btn-download-table-csv"]') !== null);
+
+      // 4) Table after full sentence paragraph uses compact integrated standalone bar (never swallows prose)
+      assert.ok(tables[3].querySelector('[data-testid="md-table-header-row"]') === null);
+      const t3Bar = tables[3].querySelector('[data-testid="md-table-standalone-bar"]');
+      assert.ok(t3Bar !== null);
+      assert.ok((t3Bar!.textContent || "").includes("2 行 × 2 列"));
+      assert.ok(t3Bar!.querySelector('[data-testid="btn-copy-table-markdown"]') !== null);
+      assert.ok(t3Bar!.querySelector('[data-testid="btn-download-table-csv"]') !== null);
+      assert.ok(t3Bar!.querySelector('[data-testid="btn-expand-table-preview"]') !== null);
+      assert.ok(view.getByText(/这是一段包含完整句号的说明文字/).tagName === "P");
+
+      // 5) Standalone table after hr uses compact integrated standalone bar
+      assert.ok(tables[4].querySelector('[data-testid="md-table-header-row"]') === null);
+      const t4Bar = tables[4].querySelector('[data-testid="md-table-standalone-bar"]');
+      assert.ok(t4Bar !== null);
+      assert.ok((t4Bar!.textContent || "").includes("1 行 × 2 列"));
+      assert.ok(tables[4].querySelector('[data-testid="md-table-scroll-box"]')!.className.includes("overflow-x-auto"));
+    }
+  );
 });

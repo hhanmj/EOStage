@@ -1711,18 +1711,41 @@ function MarkdownTableContent({
   );
 }
 
+function isTableTitleBlock(block: BlockNode): boolean {
+  if (block.type === "heading") {
+    return true;
+  }
+  if (block.type === "paragraph" && block.lines.length === 1) {
+    const raw = block.lines[0].trim();
+    if (raw.length === 0) return false;
+    if (/^\*\*[^*\n]+\*\*[：:]?$/.test(raw)) {
+      return raw.length <= 80 && !/[。！？!?]\*\*[：:]?$/.test(raw);
+    }
+    return raw.length <= 60 && !raw.includes("。") && !/[！？!?]$/.test(raw);
+  }
+  if (block.type === "ol" && block.items.length === 1) {
+    const raw = block.items[0].trim();
+    return raw.length > 0 && raw.length <= 60 && !raw.includes("。") && !/[！？!?]$/.test(raw);
+  }
+  return false;
+}
+
 function MarkdownTableView({
   headers,
   alignments,
   rows,
   keyPrefix,
   sourceMap,
+  titleNode,
+  titleRowClassName,
 }: {
   headers: string[];
   alignments: TableAlignment[];
   rows: string[][];
   keyPrefix: string;
   sourceMap?: ReadonlyMap<string, AgentVerifiedWebSource>;
+  titleNode?: React.ReactNode;
+  titleRowClassName?: string;
 }) {
   const [copiedMd, setCopiedMd] = useState(false);
   const [downloadedCsv, setDownloadedCsv] = useState(false);
@@ -1822,21 +1845,56 @@ function MarkdownTableView({
 
   return (
     <div data-testid="agent-markdown-table" className="my-1.5">
-      <div className="mb-1 flex items-center justify-end">
-        {toolbarButtons(false)}
-      </div>
-      <div
-        data-testid="md-table-scroll-box"
-        className="relative overflow-x-auto max-w-full rounded-lg border border-sp-line"
-      >
-        <MarkdownTableContent
-          headers={headers}
-          alignments={alignments}
-          rows={rows}
-          keyPrefix={keyPrefix}
-          sourceMap={sourceMap}
-        />
-      </div>
+      {titleNode ? (
+        <>
+          <div
+            data-testid="md-table-header-row"
+            className={cn(
+              "mb-1.5 flex items-start justify-between gap-2 min-w-0",
+              titleRowClassName
+            )}
+          >
+            <div className="min-w-0 flex-1 leading-6">{titleNode}</div>
+            <div className="shrink-0 flex h-6 items-center">{toolbarButtons(false)}</div>
+          </div>
+          <div
+            data-testid="md-table-scroll-box"
+            className="relative overflow-x-auto max-w-full rounded-lg border border-sp-line"
+          >
+            <MarkdownTableContent
+              headers={headers}
+              alignments={alignments}
+              rows={rows}
+              keyPrefix={keyPrefix}
+              sourceMap={sourceMap}
+            />
+          </div>
+        </>
+      ) : (
+        <div className="overflow-hidden rounded-lg border border-sp-line bg-sp-card">
+          <div
+            data-testid="md-table-standalone-bar"
+            className="flex items-center justify-between gap-2 border-b border-sp-line bg-sp-surface px-3 py-1 select-none"
+          >
+            <span className="min-w-0 truncate text-xs text-sp-text-muted tabular-nums">
+              {rows.length} 行 × {headers.length} 列
+            </span>
+            <div className="shrink-0 flex h-6 items-center">{toolbarButtons(false)}</div>
+          </div>
+          <div
+            data-testid="md-table-scroll-box"
+            className="relative overflow-x-auto max-w-full"
+          >
+            <MarkdownTableContent
+              headers={headers}
+              alignments={alignments}
+              rows={rows}
+              keyPrefix={keyPrefix}
+              sourceMap={sourceMap}
+            />
+          </div>
+        </div>
+      )}
       {expanded && (
         <ModalOverlay
           closeOnBackdropClick={false}
@@ -1901,6 +1959,179 @@ export function AgentMarkdownRenderer({
   const lastBlock = blocks[blocks.length - 1];
   const trailingCaretInParagraph = streaming && lastBlock?.type === "paragraph";
 
+  const renderedBlocks: React.ReactNode[] = [];
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const block = blocks[bIdx];
+    const nextBlock = blocks[bIdx + 1];
+    const key = `md-b-${bIdx}`;
+
+    if (nextBlock?.type === "table" && isTableTitleBlock(block)) {
+      let titleNode: React.ReactNode = null;
+      let titleRowClassName: string | undefined;
+      if (block.type === "heading") {
+        const children = renderInlineNodes(parseInlineNodes(block.text), key, sourceMap);
+        if (block.level === 1) {
+          titleRowClassName = "pt-1";
+          titleNode = (
+            <h2 className="m-0 text-base font-semibold text-sp-text tracking-tight leading-6 break-words">
+              {children}
+            </h2>
+          );
+        } else if (block.level === 2) {
+          titleRowClassName = "pt-1";
+          titleNode = (
+            <h3 className="m-0 text-sm font-semibold text-sp-text tracking-tight leading-6 break-words">
+              {children}
+            </h3>
+          );
+        } else {
+          titleRowClassName = "pt-0.5";
+          titleNode = (
+            <h4 className="m-0 text-xs font-semibold text-sp-text tracking-tight leading-6 break-words">
+              {children}
+            </h4>
+          );
+        }
+      } else if (block.type === "paragraph") {
+        titleNode = (
+          <p className="m-0 leading-6 break-words">
+            {renderInlineNodes(parseInlineNodes(block.lines[0]), `${key}-p-0`, sourceMap)}
+          </p>
+        );
+      } else if (block.type === "ol") {
+        titleNode = (
+          <ol start={block.start} className="list-decimal pl-5 m-0 leading-6 break-words">
+            <li className="text-sp-text">
+              {renderInlineNodes(parseInlineNodes(block.items[0]), `${key}-oli-0`, sourceMap)}
+            </li>
+          </ol>
+        );
+      }
+      renderedBlocks.push(
+        <MarkdownTableView
+          key={`md-b-${bIdx + 1}`}
+          headers={nextBlock.headers}
+          alignments={nextBlock.alignments}
+          rows={nextBlock.rows}
+          keyPrefix={`md-b-${bIdx + 1}`}
+          sourceMap={sourceMap}
+          titleNode={titleNode}
+          titleRowClassName={titleRowClassName}
+        />
+      );
+      bIdx++;
+      continue;
+    }
+
+    switch (block.type) {
+      case "heading": {
+        const children = renderInlineNodes(parseInlineNodes(block.text), key, sourceMap);
+        if (block.level === 1) {
+          renderedBlocks.push(
+            <h2 key={key} className="text-base font-semibold text-sp-text tracking-tight pt-1">
+              {children}
+            </h2>
+          );
+        } else if (block.level === 2) {
+          renderedBlocks.push(
+            <h3 key={key} className="text-sm font-semibold text-sp-text tracking-tight pt-1">
+              {children}
+            </h3>
+          );
+        } else {
+          renderedBlocks.push(
+            <h4 key={key} className="text-xs font-semibold text-sp-text tracking-tight pt-0.5">
+              {children}
+            </h4>
+          );
+        }
+        break;
+      }
+
+      case "code_block":
+        renderedBlocks.push(
+          <FencedCodeBlockView key={key} language={block.language} code={block.code} />
+        );
+        break;
+
+      case "math_block":
+        renderedBlocks.push(renderLatexFormula(block.latex, true, key));
+        break;
+
+      case "blockquote":
+        renderedBlocks.push(
+          <blockquote
+            key={key}
+            className="border-l-2 border-sp-accent pl-3 py-0.5 text-sp-text-secondary space-y-1 m-0"
+          >
+            {block.lines.map((ln, lIdx) => (
+              <div key={`${key}-q-${lIdx}`}>
+                {renderInlineNodes(parseInlineNodes(ln), `${key}-q-${lIdx}`, sourceMap)}
+              </div>
+            ))}
+          </blockquote>
+        );
+        break;
+
+      case "ul":
+        renderedBlocks.push(
+          <ul key={key} className="list-disc pl-5 space-y-1 m-0">
+            {block.items.map((item, iIdx) => (
+              <li key={`${key}-li-${iIdx}`} className="text-sp-text">
+                {renderInlineNodes(parseInlineNodes(item), `${key}-li-${iIdx}`, sourceMap)}
+              </li>
+            ))}
+          </ul>
+        );
+        break;
+
+      case "ol":
+        renderedBlocks.push(
+          <ol key={key} start={block.start} className="list-decimal pl-5 space-y-1 m-0">
+            {block.items.map((item, iIdx) => (
+              <li key={`${key}-oli-${iIdx}`} className="text-sp-text">
+                {renderInlineNodes(parseInlineNodes(item), `${key}-oli-${iIdx}`, sourceMap)}
+              </li>
+            ))}
+          </ol>
+        );
+        break;
+
+      case "table":
+        renderedBlocks.push(
+          <MarkdownTableView
+            key={key}
+            headers={block.headers}
+            alignments={block.alignments}
+            rows={block.rows}
+            keyPrefix={key}
+            sourceMap={sourceMap}
+          />
+        );
+        break;
+
+      case "hr":
+        renderedBlocks.push(<hr key={key} className="border-0 border-t border-sp-line my-2" />);
+        break;
+
+      case "paragraph":
+        renderedBlocks.push(
+          <p key={key} className="m-0 whitespace-pre-wrap">
+            {block.lines.map((ln, lIdx) => (
+              <React.Fragment key={`${key}-p-${lIdx}`}>
+                {lIdx > 0 && "\n"}
+                {renderInlineNodes(parseInlineNodes(ln), `${key}-p-${lIdx}`, sourceMap)}
+              </React.Fragment>
+            ))}
+            {trailingCaretInParagraph && bIdx === blocks.length - 1 && (
+              <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
+            )}
+          </p>
+        );
+        break;
+    }
+  }
+
   return (
     <div
       data-testid="agent-markdown-renderer"
@@ -1910,105 +2141,7 @@ export function AgentMarkdownRenderer({
         className
       )}
     >
-      {blocks.map((block, bIdx) => {
-        const key = `md-b-${bIdx}`;
-        switch (block.type) {
-          case "heading": {
-            const children = renderInlineNodes(parseInlineNodes(block.text), key, sourceMap);
-            if (block.level === 1) {
-              return (
-                <h2 key={key} className="text-base font-semibold text-sp-text tracking-tight pt-1">
-                  {children}
-                </h2>
-              );
-            }
-            if (block.level === 2) {
-              return (
-                <h3 key={key} className="text-sm font-semibold text-sp-text tracking-tight pt-1">
-                  {children}
-                </h3>
-              );
-            }
-            return (
-              <h4 key={key} className="text-xs font-semibold text-sp-text tracking-tight pt-0.5">
-                {children}
-              </h4>
-            );
-          }
-
-          case "code_block":
-            return <FencedCodeBlockView key={key} language={block.language} code={block.code} />;
-
-          case "math_block":
-            return renderLatexFormula(block.latex, true, key);
-
-          case "blockquote":
-            return (
-              <blockquote
-                key={key}
-                className="border-l-2 border-sp-accent pl-3 py-0.5 text-sp-text-secondary space-y-1 m-0"
-              >
-                {block.lines.map((ln, lIdx) => (
-                  <div key={`${key}-q-${lIdx}`}>
-                    {renderInlineNodes(parseInlineNodes(ln), `${key}-q-${lIdx}`, sourceMap)}
-                  </div>
-                ))}
-              </blockquote>
-            );
-
-          case "ul":
-            return (
-              <ul key={key} className="list-disc pl-5 space-y-1 m-0">
-                {block.items.map((item, iIdx) => (
-                  <li key={`${key}-li-${iIdx}`} className="text-sp-text">
-                    {renderInlineNodes(parseInlineNodes(item), `${key}-li-${iIdx}`, sourceMap)}
-                  </li>
-                ))}
-              </ul>
-            );
-
-          case "ol":
-            return (
-              <ol key={key} start={block.start} className="list-decimal pl-5 space-y-1 m-0">
-                {block.items.map((item, iIdx) => (
-                  <li key={`${key}-oli-${iIdx}`} className="text-sp-text">
-                    {renderInlineNodes(parseInlineNodes(item), `${key}-oli-${iIdx}`, sourceMap)}
-                  </li>
-                ))}
-              </ol>
-            );
-
-          case "table":
-            return (
-              <MarkdownTableView
-                key={key}
-                headers={block.headers}
-                alignments={block.alignments}
-                rows={block.rows}
-                keyPrefix={key}
-                sourceMap={sourceMap}
-              />
-            );
-
-          case "hr":
-            return <hr key={key} className="border-0 border-t border-sp-line my-2" />;
-
-          case "paragraph":
-            return (
-              <p key={key} className="m-0 whitespace-pre-wrap">
-                {block.lines.map((ln, lIdx) => (
-                  <React.Fragment key={`${key}-p-${lIdx}`}>
-                    {lIdx > 0 && "\n"}
-                    {renderInlineNodes(parseInlineNodes(ln), `${key}-p-${lIdx}`, sourceMap)}
-                  </React.Fragment>
-                ))}
-                {trailingCaretInParagraph && bIdx === blocks.length - 1 && (
-                  <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
-                )}
-              </p>
-            );
-        }
-      })}
+      {renderedBlocks}
       {streaming && !trailingCaretInParagraph && (
         <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
       )}
