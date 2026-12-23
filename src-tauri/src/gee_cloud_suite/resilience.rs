@@ -534,45 +534,16 @@ pub fn build_whitelisted_script_retry(
         return None;
     }
 
-    // Only patch `.reduceRegion(` or `.reduceRegions(` call spans.
+    // Only patch real `.reduceRegion(` or `.reduceRegions(` call spans (skipping comments & strings).
     let mut patched = script.to_owned();
     let mut changed: Option<(Option<i64>, i64)> = None;
 
     for call_pat in [".reduceRegion(", ".reduceRegions("] {
         let mut search_from = 0usize;
-        while let Some(rel_idx) = patched[search_from..].find(call_pat) {
-            let open_paren = search_from + rel_idx + call_pat.len() - 1;
-            let bytes = patched.as_bytes();
-            let mut depth = 1usize;
-            let mut j = open_paren + 1;
-            let mut in_single = false;
-            let mut in_double = false;
-            while j < bytes.len() && depth > 0 {
-                let b = bytes[j];
-                if b == b'\\' && (in_single || in_double) {
-                    j = (j + 2).min(bytes.len());
-                    continue;
-                }
-                if b == b'\'' && !in_double {
-                    in_single = !in_single;
-                } else if b == b'"' && !in_single {
-                    in_double = !in_double;
-                } else if !in_single && !in_double {
-                    if b == b'(' {
-                        depth += 1;
-                    } else if b == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                j += 1;
-            }
-            if depth != 0 || j <= open_paren {
+        while let Some(open_paren) = find_next_code_call(&patched, search_from, call_pat) {
+            let Some(close_paren) = find_matching_close_paren(&patched, open_paren) else {
                 break;
-            }
-            let close_paren = j;
+            };
             let inner = &patched[open_paren + 1..close_paren];
             if let Some((old_val, new_inner)) = bump_tilescale_kwarg(inner) {
                 let next_val = next_tilescale_value(old_val);
@@ -615,63 +586,412 @@ fn next_tilescale_value(current: Option<i64>) -> i64 {
     }
 }
 
-fn bump_tilescale_kwarg(inner: &str) -> Option<(Option<i64>, String)> {
-    // Check if `tileScale=<int>` already exists at top level.
-    let needle = "tileScale";
-    let mut depth = 0usize;
-    let chars: Vec<(usize, char)> = inner.char_indices().collect();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PyScanState {
+    Code,
+    Comment,
+    Single,
+    Double,
+    TripleSingle,
+    TripleDouble,
+}
+
+fn find_next_code_call(src: &str, start: usize, call_pat: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let pat = call_pat.as_bytes();
+    let mut state = PyScanState::Code;
     let mut i = 0usize;
-    while i < chars.len() {
-        let (byte_pos, ch) = chars[i];
-        match ch {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && inner[byte_pos..].starts_with(needle) => {
-                let prev_ok = i == 0 || {
-                    let pc = chars[i - 1].1;
-                    !pc.is_ascii_alphanumeric() && pc != '_'
-                };
-                if prev_ok {
-                    let after_name = byte_pos + needle.len();
-                    let rest = &inner[after_name..];
-                    let ws_len = rest.len() - rest.trim_start().len();
-                    let after_ws = &rest[ws_len..];
-                    if let Some(after_eq) = after_ws.strip_prefix('=') {
-                        let eq_ws_len = after_eq.len() - after_eq.trim_start().len();
-                        let val_slice = &after_eq[eq_ws_len..];
-                        let digits_len =
-                            val_slice.bytes().take_while(|b| b.is_ascii_digit()).count();
-                        if digits_len > 0 {
-                            let cur_val = val_slice[..digits_len].parse::<i64>().ok()?;
-                            let next_val = next_tilescale_value(Some(cur_val));
-                            if next_val <= cur_val {
-                                return None;
-                            }
-                            let val_start = after_name + ws_len + 1 + eq_ws_len;
-                            let val_end = val_start + digits_len;
-                            let mut out = String::with_capacity(inner.len() + 2);
-                            out.push_str(&inner[..val_start]);
-                            out.push_str(&next_val.to_string());
-                            out.push_str(&inner[val_end..]);
-                            return Some((Some(cur_val), out));
-                        }
-                    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        match state {
+            PyScanState::Code => {
+                if b == b'#' {
+                    state = PyScanState::Comment;
+                    i += 1;
+                } else if bytes[i..].starts_with(b"'''") {
+                    state = PyScanState::TripleSingle;
+                    i += 3;
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    state = PyScanState::TripleDouble;
+                    i += 3;
+                } else if b == b'\'' {
+                    state = PyScanState::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    state = PyScanState::Double;
+                    i += 1;
+                } else if i >= start && bytes[i..].starts_with(pat) {
+                    return Some(i + pat.len() - 1);
+                } else {
+                    i += 1;
                 }
             }
-            _ => {}
+            PyScanState::Comment => {
+                if b == b'\n' {
+                    state = PyScanState::Code;
+                }
+                i += 1;
+            }
+            PyScanState::Single => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if b == b'\'' {
+                    state = PyScanState::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            PyScanState::Double => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if b == b'"' {
+                    state = PyScanState::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            PyScanState::TripleSingle => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i..].starts_with(b"'''") {
+                    state = PyScanState::Code;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            PyScanState::TripleDouble => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    state = PyScanState::Code;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
         }
-        i += 1;
+    }
+    None
+}
+
+fn find_matching_close_paren(src: &str, open_paren: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut depth = 1usize;
+    let mut state = PyScanState::Code;
+    let mut j = open_paren + 1;
+    while j < bytes.len() && depth > 0 {
+        let b = bytes[j];
+        match state {
+            PyScanState::Code => {
+                if b == b'#' {
+                    state = PyScanState::Comment;
+                    j += 1;
+                } else if bytes[j..].starts_with(b"'''") {
+                    state = PyScanState::TripleSingle;
+                    j += 3;
+                } else if bytes[j..].starts_with(b"\"\"\"") {
+                    state = PyScanState::TripleDouble;
+                    j += 3;
+                } else if b == b'\'' {
+                    state = PyScanState::Single;
+                    j += 1;
+                } else if b == b'"' {
+                    state = PyScanState::Double;
+                    j += 1;
+                } else if b == b'(' {
+                    depth += 1;
+                    j += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j);
+                    }
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            PyScanState::Comment => {
+                if b == b'\n' {
+                    state = PyScanState::Code;
+                }
+                j += 1;
+            }
+            PyScanState::Single => {
+                if b == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                } else if b == b'\'' {
+                    state = PyScanState::Code;
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            PyScanState::Double => {
+                if b == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                } else if b == b'"' {
+                    state = PyScanState::Code;
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            PyScanState::TripleSingle => {
+                if b == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                } else if bytes[j..].starts_with(b"'''") {
+                    state = PyScanState::Code;
+                    j += 3;
+                } else {
+                    j += 1;
+                }
+            }
+            PyScanState::TripleDouble => {
+                if b == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                } else if bytes[j..].starts_with(b"\"\"\"") {
+                    state = PyScanState::Code;
+                    j += 3;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_last_code_end(inner: &str) -> usize {
+    let bytes = inner.as_bytes();
+    let mut state = PyScanState::Code;
+    let mut last_code_end = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match state {
+            PyScanState::Code => {
+                if b == b'#' {
+                    state = PyScanState::Comment;
+                    i += 1;
+                } else if bytes[i..].starts_with(b"'''") {
+                    state = PyScanState::TripleSingle;
+                    i += 3;
+                    last_code_end = i;
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    state = PyScanState::TripleDouble;
+                    i += 3;
+                    last_code_end = i;
+                } else if b == b'\'' {
+                    state = PyScanState::Single;
+                    i += 1;
+                    last_code_end = i;
+                } else if b == b'"' {
+                    state = PyScanState::Double;
+                    i += 1;
+                    last_code_end = i;
+                } else {
+                    if !b.is_ascii_whitespace() {
+                        last_code_end = i + 1;
+                    }
+                    i += 1;
+                }
+            }
+            PyScanState::Comment => {
+                if b == b'\n' {
+                    state = PyScanState::Code;
+                }
+                i += 1;
+            }
+            PyScanState::Single => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if b == b'\'' {
+                    state = PyScanState::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                last_code_end = i;
+            }
+            PyScanState::Double => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if b == b'"' {
+                    state = PyScanState::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                last_code_end = i;
+            }
+            PyScanState::TripleSingle => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i..].starts_with(b"'''") {
+                    state = PyScanState::Code;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                last_code_end = i;
+            }
+            PyScanState::TripleDouble => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    state = PyScanState::Code;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                last_code_end = i;
+            }
+        }
+    }
+    last_code_end
+}
+
+fn bump_tilescale_kwarg(inner: &str) -> Option<(Option<i64>, String)> {
+    // Check if `tileScale=<int>` already exists at top level in real Python code (skipping comments/strings).
+    let needle = "tileScale";
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut state = PyScanState::Code;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match state {
+            PyScanState::Code => {
+                if b == b'#' {
+                    state = PyScanState::Comment;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"'''") {
+                    state = PyScanState::TripleSingle;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = PyScanState::TripleDouble;
+                    i += 3;
+                    continue;
+                }
+                if b == b'\'' {
+                    state = PyScanState::Single;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    state = PyScanState::Double;
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                    _ if depth == 0 && inner[i..].starts_with(needle) => {
+                        let prev_ok = i == 0 || {
+                            let pc = bytes[i - 1];
+                            !pc.is_ascii_alphanumeric() && pc != b'_'
+                        };
+                        if prev_ok {
+                            let after_name = i + needle.len();
+                            let rest = &inner[after_name..];
+                            let ws_len = rest.len() - rest.trim_start().len();
+                            let after_ws = &rest[ws_len..];
+                            if let Some(after_eq) = after_ws.strip_prefix('=') {
+                                let eq_ws_len = after_eq.len() - after_eq.trim_start().len();
+                                let val_slice = &after_eq[eq_ws_len..];
+                                let digits_len =
+                                    val_slice.bytes().take_while(|d| d.is_ascii_digit()).count();
+                                if digits_len > 0 {
+                                    let cur_val = val_slice[..digits_len].parse::<i64>().ok()?;
+                                    let next_val = next_tilescale_value(Some(cur_val));
+                                    if next_val <= cur_val {
+                                        return None;
+                                    }
+                                    let val_start = after_name + ws_len + 1 + eq_ws_len;
+                                    let val_end = val_start + digits_len;
+                                    let mut out = String::with_capacity(inner.len() + 2);
+                                    out.push_str(&inner[..val_start]);
+                                    out.push_str(&next_val.to_string());
+                                    out.push_str(&inner[val_end..]);
+                                    return Some((Some(cur_val), out));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            PyScanState::Comment => {
+                if b == b'\n' {
+                    state = PyScanState::Code;
+                }
+                i += 1;
+            }
+            PyScanState::Single => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if b == b'\'' {
+                    state = PyScanState::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            PyScanState::Double => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if b == b'"' {
+                    state = PyScanState::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            PyScanState::TripleSingle => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i..].starts_with(b"'''") {
+                    state = PyScanState::Code;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            PyScanState::TripleDouble => {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    state = PyScanState::Code;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+        }
     }
 
-    // Inject `tileScale=4` only when the call uses non-empty keyword/positional arguments.
-    let trimmed = inner.trim();
-    if trimmed.is_empty() {
+    // Inject `tileScale=4` strictly at the end of real code, before any trailing `# comment`.
+    let code_end = find_last_code_end(inner);
+    if code_end == 0 {
         return None;
     }
-    let sep = if trimmed.ends_with(',') { " " } else { ", " };
-    let trimmed_end = inner.trim_end();
-    let trailing_ws = &inner[trimmed_end.len()..];
-    Some((None, format!("{trimmed_end}{sep}tileScale=4{trailing_ws}")))
+    let code_head = &inner[..code_end];
+    let tail = &inner[code_end..];
+    let sep = if code_head.trim_end().ends_with(',') {
+        " "
+    } else {
+        ", "
+    };
+    Some((None, format!("{code_head}{sep}tileScale=4{tail}")))
 }
 
 #[cfg(test)]
@@ -967,5 +1287,32 @@ mod tests {
         assert!(build_whitelisted_script_retry(at_max, "User memory limit exceeded").is_none());
 
         assert!(build_whitelisted_script_retry(script, "HTTP 403 Forbidden").is_none());
+
+        // Comment-blind regression checks [P1-5]:
+        // 1. Trailing inline comment on last arg must receive tileScale=4 BEFORE `# comment`
+        let commented_last = "res = img.reduceRegion(\n    reducer=ee.Reducer.mean(),\n    geometry=AOI,\n    scale=10  # native 10m\n)\nRESULT = res.getInfo()";
+        let (patched_c1, _) =
+            build_whitelisted_script_retry(commented_last, "User memory limit exceeded")
+                .expect("should patch multiline call with trailing comment");
+        assert!(
+            patched_c1.contains("scale=10, tileScale=4  # native 10m"),
+            "tileScale=4 must be injected before `# comment`, got:\n{patched_c1}"
+        );
+
+        // 2. Parenthesis & unmatched quote inside inline `# comment` must not corrupt matching
+        let comment_with_paren = "res = img.reduceRegion(\n    reducer=ee.Reducer.mean(),\n    scale=10,  # meters (native) don't change\n    geometry=AOI\n)\nRESULT = res.getInfo()";
+        let (patched_c2, _) =
+            build_whitelisted_script_retry(comment_with_paren, "Computation timed out")
+                .expect("comment with paren/quote must not break call span matching");
+        assert!(
+            patched_c2.contains("geometry=AOI, tileScale=4\n)"),
+            "expected tileScale=4 after geometry=AOI, got:\n{patched_c2}"
+        );
+
+        // 3. Commented-out `.reduceRegion(...)` line must be ignored
+        let only_commented = "# old = img.reduceRegion(scale=10)\nval = 1";
+        assert!(
+            build_whitelisted_script_retry(only_commented, "User memory limit exceeded").is_none()
+        );
     }
 }

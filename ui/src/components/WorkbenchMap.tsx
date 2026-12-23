@@ -2510,8 +2510,10 @@ function WorkbenchMapComponent({
     getWorkspaceGeeSnapshot,
   );
   const [geeProbeMode, setGeeProbeMode] = useState(false);
+  const geeProbeReqSeqRef = useRef(0);
   const [geeProbeState, setGeeProbeState] = useState<{
     loading: boolean;
+    artifactId?: string;
     lon: number;
     lat: number;
     result?: {
@@ -2522,6 +2524,37 @@ function WorkbenchMapComponent({
     } | null;
     error?: string | null;
   } | null>(null);
+  useEffect(() => {
+    geeProbeReqSeqRef.current += 1;
+    setGeeProbeMode(false);
+    setGeeProbeState(null);
+  }, [mapWorkspaceId]);
+  useEffect(() => {
+    if (drawActive) {
+      setGeeProbeMode(false);
+    }
+  }, [drawActive]);
+  useEffect(() => {
+    const hasVisibleProbeable = geeLayerSnap.layers.some(
+      (l) =>
+        l.visible &&
+        Boolean(l.artifactId) &&
+        l.operation !== "before" &&
+        l.operation !== "after"
+    );
+    if (!hasVisibleProbeable) {
+      setGeeProbeMode(false);
+    }
+    if (
+      geeProbeState?.artifactId &&
+      !geeLayerSnap.layers.some(
+        (l) => l.visible && l.artifactId === geeProbeState.artifactId
+      )
+    ) {
+      geeProbeReqSeqRef.current += 1;
+      setGeeProbeState(null);
+    }
+  }, [geeLayerSnap.layers, geeProbeState?.artifactId]);
   const handleGeeMapProbeClick = useCallback(
     (coord: { lon: number; lat: number; point: { x: number; y: number } }) => {
       const visibleProbeable = [...geeLayerSnap.layers]
@@ -2530,6 +2563,8 @@ function WorkbenchMapComponent({
           (l) =>
             l.visible &&
             Boolean(l.artifactId) &&
+            l.operation !== "before" &&
+            l.operation !== "after" &&
             Array.isArray(l.bbox) &&
             l.bbox.length === 4 &&
             coord.lon >= Math.min(l.bbox[0], l.bbox[2]) &&
@@ -2538,6 +2573,7 @@ function WorkbenchMapComponent({
             coord.lat <= Math.max(l.bbox[1], l.bbox[3])
         );
       if (!visibleProbeable || !visibleProbeable.artifactId) {
+        geeProbeReqSeqRef.current += 1;
         setGeeProbeState({
           loading: false,
           lon: coord.lon,
@@ -2547,8 +2583,11 @@ function WorkbenchMapComponent({
         });
         return;
       }
+      const reqSeq = ++geeProbeReqSeqRef.current;
+      const targetArtifactId = visibleProbeable.artifactId;
       setGeeProbeState({
         loading: true,
+        artifactId: targetArtifactId,
         lon: coord.lon,
         lat: coord.lat,
         result: null,
@@ -2556,14 +2595,16 @@ function WorkbenchMapComponent({
       });
       void import("@/lib/geeCloudSuiteClient").then(({ geeProbePixel, resolveSessionIdFromWorkspaceId }) =>
         geeProbePixel({
-          artifactId: visibleProbeable.artifactId!,
+          artifactId: targetArtifactId,
           sessionId: resolveSessionIdFromWorkspaceId(mapWorkspaceId),
           lon: coord.lon,
           lat: coord.lat,
         })
           .then((res) => {
+            if (geeProbeReqSeqRef.current !== reqSeq) return;
             setGeeProbeState({
               loading: false,
+              artifactId: targetArtifactId,
               lon: res.lon,
               lat: res.lat,
               result: res,
@@ -2571,8 +2612,10 @@ function WorkbenchMapComponent({
             });
           })
           .catch((err: any) => {
+            if (geeProbeReqSeqRef.current !== reqSeq) return;
             setGeeProbeState({
               loading: false,
+              artifactId: targetArtifactId,
               lon: coord.lon,
               lat: coord.lat,
               result: null,

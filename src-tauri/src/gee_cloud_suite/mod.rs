@@ -29,7 +29,7 @@ use script_runner::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -98,8 +98,51 @@ pub struct GeeArtifactRecord {
     pub created_at: u64,
 }
 
-static ARTIFACT_CACHE: LazyLock<Mutex<HashMap<String, GeeArtifactRecord>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_ARTIFACT_CACHE_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct BoundedArtifactCache {
+    entries: HashMap<String, GeeArtifactRecord>,
+    order: VecDeque<String>,
+}
+
+impl BoundedArtifactCache {
+    fn insert(&mut self, key: String, record: GeeArtifactRecord) {
+        self.order.retain(|existing| existing != &key);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, record);
+        while self.order.len() > MAX_ARTIFACT_CACHE_ENTRIES {
+            if let Some(evict) = self.order.pop_front() {
+                self.entries.remove(&evict);
+            }
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<GeeArtifactRecord> {
+        let rec = self.entries.get(key)?.clone();
+        self.order.retain(|existing| existing != key);
+        self.order.push_back(key.to_owned());
+        Some(rec)
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.order.retain(|existing| existing != key);
+    }
+
+    fn retain_not_prefixed(&mut self, prefix: &str) {
+        self.entries.retain(|k, _| !k.starts_with(prefix));
+        self.order.retain(|k| !k.starts_with(prefix));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static ARTIFACT_CACHE: LazyLock<Mutex<BoundedArtifactCache>> =
+    LazyLock::new(|| Mutex::new(BoundedArtifactCache::default()));
 
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
@@ -1136,7 +1179,14 @@ impl ExprBuilder {
             let ten_v = eb.constant(json!(10.0_f64));
             let ten_img = eb.call("Image.constant", &[("value", &ten_v)]);
             let db_div_10 = eb.call("Image.divide", &[("image1", &src), ("image2", &ten_img)]);
-            eb.call("Image.pow", &[("image1", &ten_img), ("image2", &db_div_10)])
+            let lin = eb.call("Image.pow", &[("image1", &ten_img), ("image2", &db_div_10)]);
+            // GEE Image.pow(10, img) names a 1-band output "constant"; rename back to preserve VV/VH.
+            if bands_owned.len() == 1 {
+                let names = eb.constant(json!(bands_owned));
+                eb.call("Image.rename", &[("input", &lin), ("names", &names)])
+            } else {
+                lin
+            }
         });
         let comp_lin = self.composite_and_select_bands(&lin_col, reducer_mode, raw_bands);
         let log_p = self.call("Image.log10", &[("value", &comp_lin)]);
@@ -1144,7 +1194,7 @@ impl ExprBuilder {
         let ten_img = self.call("Image.constant", &[("value", &ten_v)]);
         self.call(
             "Image.multiply",
-            &[("image1", &ten_img), ("image2", &log_p)],
+            &[("image1", &log_p), ("image2", &ten_img)],
         )
     }
 
@@ -1466,7 +1516,14 @@ impl ExprBuilder {
                 "Image.multiply",
                 &[("image1", comp_node), ("image2", &c_img)],
             );
-            return (scaled, Some((-0.2, 0.85, "NDVI")));
+            let unit = if bands.len() == 1 && bands[0] == "EVI" {
+                "EVI"
+            } else if bands.iter().any(|b| b == "EVI") && bands.iter().any(|b| b == "NDVI") {
+                "NDVI / EVI"
+            } else {
+                "NDVI"
+            };
+            return (scaled, Some((-0.2, 0.85, unit)));
         }
         if is_modis_lst_asset(asset_id)
             && !bands.is_empty()
@@ -2559,9 +2616,8 @@ pub fn store_session_gee_artifact(
         let _ = fs::remove_file(&tmp_path);
         format!("GEE_SESSION_ARTIFACT_RENAME_ERR: {e}")
     })?;
-    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
-        guard.insert(format!("{session_id}::{id}"), record);
-    }
+    // Session-scoped artifacts are always loaded directly from disk (`load_session_gee_artifact`)
+    // to enforce strict session isolation; never keep dead write-only copies in ARTIFACT_CACHE.
     Ok(id)
 }
 
@@ -2616,7 +2672,7 @@ pub fn load_session_gee_artifact(
 pub fn clear_session_artifact_cache(session_id: &str) {
     if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
         let prefix = format!("{session_id}::");
-        guard.retain(|key, _| !key.starts_with(&prefix));
+        guard.retain_not_prefixed(&prefix);
     }
 }
 
@@ -2692,7 +2748,7 @@ pub fn load_gee_artifact(
     if clean_id.is_empty() {
         return Err("GEE_ARTIFACT_ID_EMPTY".to_owned());
     }
-    if let Ok(guard) = ARTIFACT_CACHE.lock() {
+    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
         if let Some(rec) = guard.get(&clean_id) {
             return Ok(rec.clone());
         }
@@ -4112,21 +4168,16 @@ pub fn execute_gee_cloud_analyze(
             let b_end = b_end_owned.as_str();
             let a_start = a_start_owned.as_str();
             let a_end = a_end_owned.as_str();
-            let (b_mask_strategy, b_qa_method) = resolve_cloud_mask_strategy(
+            let (mut b_mask_strategy, mut b_qa_method) = resolve_cloud_mask_strategy(
                 asset_id,
                 params.cloud_mask_mode.as_deref(),
                 Some(b_start),
             )?;
-            let (a_mask_strategy, a_qa_method) = resolve_cloud_mask_strategy(
+            let (mut a_mask_strategy, mut a_qa_method) = resolve_cloud_mask_strategy(
                 asset_id,
                 params.cloud_mask_mode.as_deref(),
                 Some(a_start),
             )?;
-            let qa_mask_method = if b_qa_method == a_qa_method {
-                b_qa_method.to_owned()
-            } else {
-                format!("{b_qa_method}+{a_qa_method}")
-            };
 
             let mut healing_log: Vec<resilience::HealingEvent> = Vec::new();
             let mut eff_b_start = b_start.to_owned();
@@ -4183,6 +4234,30 @@ pub fn execute_gee_cloud_analyze(
                 eff_a_cloud = a_res.effective_max_cloud;
                 scene_est = (b_res.scene_count.saturating_add(a_res.scene_count) as usize).max(2);
             }
+            // Re-evaluate auto cloud masking against post-healing dates (e.g. expanded into 2017).
+            if eff_b_start != b_start {
+                let (s, m) = resolve_cloud_mask_strategy(
+                    asset_id,
+                    params.cloud_mask_mode.as_deref(),
+                    Some(eff_b_start.as_str()),
+                )?;
+                b_mask_strategy = s;
+                b_qa_method = m;
+            }
+            if eff_a_start != a_start {
+                let (s, m) = resolve_cloud_mask_strategy(
+                    asset_id,
+                    params.cloud_mask_mode.as_deref(),
+                    Some(eff_a_start.as_str()),
+                )?;
+                a_mask_strategy = s;
+                a_qa_method = m;
+            }
+            let qa_mask_method = if b_qa_method == a_qa_method {
+                b_qa_method.to_owned()
+            } else {
+                format!("{b_qa_method}+{a_qa_method}")
+            };
             let eecu_estimate = estimate_job_eecu_seconds(
                 app_data_dir,
                 bbox,
@@ -4694,7 +4769,7 @@ pub fn execute_gee_cloud_analyze(
         let eff_start = if is_timeless { None } else { Some(start_d) };
         let eff_end = if is_timeless { None } else { Some(end_d) };
         let eff_cloud = if is_timeless { None } else { max_cloud };
-        let (mask_strategy, qa_mask_method) =
+        let (mut mask_strategy, mut qa_mask_method) =
             resolve_cloud_mask_strategy(asset_id, params.cloud_mask_mode.as_deref(), eff_start)?;
         let mut healing_log: Vec<resilience::HealingEvent> = Vec::new();
         let mut eff_start_owned = eff_start.map(str::to_owned);
@@ -4728,6 +4803,15 @@ pub fn execute_gee_cloud_analyze(
         let eff_start = eff_start_owned.as_deref();
         let eff_end = eff_end_owned.as_deref();
         let eff_cloud = eff_cloud_adj;
+        if eff_start != if is_timeless { None } else { Some(start_d) } {
+            let (s, m) = resolve_cloud_mask_strategy(
+                asset_id,
+                params.cloud_mask_mode.as_deref(),
+                eff_start,
+            )?;
+            mask_strategy = s;
+            qa_mask_method = m;
+        }
         let eecu_estimate = estimate_job_eecu_seconds(
             app_data_dir,
             bbox,
@@ -5282,6 +5366,10 @@ pub struct GeeChunkedDownloadParams {
     pub confirm_full_resolution: bool,
     #[serde(default)]
     pub use_preview_scale: bool,
+    #[serde(default)]
+    pub cloud_mask_mode: Option<String>,
+    #[serde(default)]
+    pub sar_linear_power: Option<bool>,
     /// Internal only: session-scoped artifact storage, see `GeeCloudAnalyzeParams`.
     #[serde(skip)]
     pub(crate) session_scope: Option<String>,
@@ -5432,8 +5520,8 @@ pub fn execute_gee_chunked_download(
         let eff_cloud = if is_timeless { None } else { max_cloud };
 
         let (mask_strategy, qa_mask_method) =
-            resolve_cloud_mask_strategy(asset_id, None, eff_start)?;
-        let sar_linear_power = resolve_sar_linear_power(asset_id, None);
+            resolve_cloud_mask_strategy(asset_id, params.cloud_mask_mode.as_deref(), eff_start)?;
+        let sar_linear_power = resolve_sar_linear_power(asset_id, params.sar_linear_power);
 
         let (target_node, vis_min, vis_max, palette, title_label) = if let Some(idx_raw) = index_opt
         {
@@ -6432,6 +6520,7 @@ pub fn sanitize_for_agent_trace(raw: &Value) -> Value {
                         | "before_tile_url_template"
                         | "after_tile_url_template"
                         | "expression_dag"
+                        | "vector_geojson"
                         | "output_path"
                         | "output_root"
                         | "preview_png_path"
@@ -7972,7 +8061,12 @@ mod tests {
         );
         let cache_empty = ARTIFACT_CACHE
             .lock()
-            .map(|guard| !guard.keys().any(|key| key.starts_with("sess-alpha::")))
+            .map(|guard| {
+                !guard
+                    .entries
+                    .keys()
+                    .any(|key| key.starts_with("sess-alpha::"))
+            })
             .unwrap_or(false);
         assert!(cache_empty, "session cache entries must be cleared");
 
@@ -9077,14 +9171,63 @@ mod tests {
         assert!(probe_str.contains("117.25"));
         assert!(probe_str.contains("31.85"));
 
-        // 5. sanitize_for_agent_trace strips cached expression_dag
+        // 5. sanitize_for_agent_trace strips cached expression_dag and vector_geojson
         let sanitized = sanitize_for_agent_trace(&json!({
             "ok": true,
             "artifact_id": "gee-1",
             "expression_dag": cached,
+            "vector_geojson": { "type": "FeatureCollection", "features": [] },
         }));
         assert!(sanitized.get("expression_dag").is_none());
+        assert!(sanitized.get("vector_geojson").is_none());
         assert_eq!(sanitized["artifact_id"], "gee-1");
+
+        // 5b. BoundedArtifactCache evicts LRU entries at MAX_ARTIFACT_CACHE_ENTRIES and skips session writes
+        {
+            let mut cache = BoundedArtifactCache::default();
+            for i in 0..(MAX_ARTIFACT_CACHE_ENTRIES + 10) {
+                cache.insert(
+                    format!("global-{i}"),
+                    sample_artifact(&format!("global-{i}"), "T"),
+                );
+            }
+            assert_eq!(cache.len(), MAX_ARTIFACT_CACHE_ENTRIES);
+            assert!(cache.get("global-0").is_none());
+            assert!(cache
+                .get(&format!("global-{}", MAX_ARTIFACT_CACHE_ENTRIES + 9))
+                .is_some());
+        }
+
+        // 5c. 1-band Sentinel-1 linear power preserves band name (never renames to "constant")
+        let mut eb_s1 = ExprBuilder::new();
+        let col_s1 = eb_s1.call("ImageCollection.load", &[("id", "0")]);
+        let lin_s1 = eb_s1.composite_s1_linear_power(&col_s1, "median", &["VV".to_owned()]);
+        let dag_s1 = eb_s1.build(&lin_s1);
+        let dag_s1_str = dag_s1.to_string();
+        assert!(
+            dag_s1_str.contains("\"Image.rename\""),
+            "1-band S1 pow must rename back to VV"
+        );
+        let root_node =
+            &dag_s1["values"][dag_s1["result"].as_str().unwrap()]["functionInvocationValue"];
+        assert_eq!(root_node["functionName"], "Image.multiply");
+        let img1_ref = root_node["arguments"]["image1"]["valueReference"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            dag_s1["values"][img1_ref]["functionInvocationValue"]["functionName"], "Image.log10",
+            "log10 must be image1 in outer multiply so output keeps VV band name"
+        );
+
+        // 5d. MOD13Q1 EVI-only composite emits EVI unit instead of hardcoded NDVI
+        let mut eb_mod = ExprBuilder::new();
+        let mod_src = eb_mod.call("Image.constant", &[("value", "0")]);
+        let (_cal_mod, mod_vis) = eb_mod.calibrate_modis_composite_node(
+            "MODIS/061/MOD13Q1",
+            &mod_src,
+            &["EVI".to_owned()],
+        );
+        assert_eq!(mod_vis.map(|(_, _, u)| u), Some("EVI"));
 
         // 6. Restyle / probe reject artifacts missing expression_dag
         let tmp = std::env::temp_dir().join(format!(

@@ -318,6 +318,36 @@ fn agent_cloud_audit_session_scope_cleanup_and_script_gate_boundary() {
     assert!(geodata.contains("dispatch_gee_geodata_query_scoped("));
     assert!(commands.contains(".register_session_artifact_event("));
     assert!(commands.contains("origin_event_seq"));
+    assert!(
+        commands.contains("let creates_session_artifact = matches!("),
+        "open_geodata_query must gate artifact_registered & rollback-delete to artifact-creating datasets"
+    );
+    let gate_start = commands
+        .find("let creates_session_artifact = matches!(")
+        .expect("creates_session_artifact exists");
+    let gate_end = commands[gate_start..]
+        .find("if creates_session_artifact {")
+        .expect("if creates_session_artifact follows");
+    let gate_block = &commands[gate_start..gate_start + gate_end];
+    for creating in [
+        "\"gee_cloud_analyze\"",
+        "\"gee_map_tiles\"",
+        "\"gee_chunked_download\"",
+        "\"gee_download\"",
+        "\"gee_script_execute\"",
+    ] {
+        assert!(gate_block.contains(creating), "missing {creating}");
+    }
+    for non_creating in [
+        "\"gee_restyle_layer\"",
+        "\"gee_probe_pixel\"",
+        "\"gee_artifact_get\"",
+    ] {
+        assert!(
+            !gate_block.contains(non_creating),
+            "non-creating query {non_creating} must not register/delete session artifacts"
+        );
+    }
     assert!(session.contains("pub fn register_session_artifact_event("));
     assert!(session.contains("\"action\": \"artifact_registered\""));
 

@@ -169,8 +169,17 @@ export function GeeLayerStackHud({
   const [restyleError, setRestyleError] = useState<string | null>(null);
   const overlayTrackRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
+  const restyleReqSeqRef = useRef(0);
+  const restyleOpenIdRef = useRef<string | null>(null);
+  restyleOpenIdRef.current = restyleOpenId;
   const sessionId = resolveSessionIdFromWorkspaceId(workspaceId);
-  const hasProbeableLayer = layers.some((l) => l.visible && Boolean(l.artifactId));
+  const hasProbeableLayer = layers.some(
+    (l) =>
+      l.visible &&
+      Boolean(l.artifactId) &&
+      l.operation !== "before" &&
+      l.operation !== "after"
+  );
 
   const openRestyleFor = (layer: GeeMapLayerItem) => {
     if (restyleOpenId === layer.id) {
@@ -181,10 +190,10 @@ export function GeeLayerStackHud({
     setRestyleOpenId(layer.id);
     setRestyleMin(String(Number(layer.visMin ?? 0).toFixed(2)));
     setRestyleMax(String(Number(layer.visMax ?? 1).toFixed(2)));
+    // Preserve empty palette on multi-band RGB composites so stretch-only restyle
+    // never injects single-band paletteColors (which fails GEE /maps with HTTP 400).
     setRestylePalette(
-      Array.isArray(layer.palette) && layer.palette.length >= 2
-        ? layer.palette
-        : [...GEE_PALETTE_PRESETS[0].colors]
+      Array.isArray(layer.palette) && layer.palette.length >= 2 ? [...layer.palette] : []
     );
     setRestyleError(null);
   };
@@ -197,7 +206,9 @@ export function GeeLayerStackHud({
       setRestyleError(t("mapWorkbench.gee.restyleInvalidRange"));
       return;
     }
-    const nextPalette = paletteOverride ?? restylePalette;
+    const isRgbComposite = !Array.isArray(layer.palette) || layer.palette.length < 2;
+    const nextPalette = isRgbComposite ? [] : paletteOverride ?? restylePalette;
+    const reqSeq = ++restyleReqSeqRef.current;
     setRestyleBusyId(layer.id);
     setRestyleError(null);
     try {
@@ -208,6 +219,8 @@ export function GeeLayerStackHud({
         visMax: nextMax,
         palette: nextPalette.length >= 2 ? nextPalette : undefined,
       });
+      // Always update the originating layer's tile source/legend in store,
+      // but only update drawer form state if this request is still the latest for the open layer.
       updateGeeMapLayer(
         layer.id,
         {
@@ -218,13 +231,19 @@ export function GeeLayerStackHud({
         },
         workspaceId
       );
-      setRestylePalette(res.palette);
-      setRestyleMin(String(res.vis_min));
-      setRestyleMax(String(res.vis_max));
+      if (restyleReqSeqRef.current === reqSeq && restyleOpenIdRef.current === layer.id) {
+        setRestylePalette(res.palette);
+        setRestyleMin(String(res.vis_min));
+        setRestyleMax(String(res.vis_max));
+      }
     } catch (err: any) {
-      setRestyleError(err?.message || t("mapWorkbench.gee.errorCallFailed"));
+      if (restyleReqSeqRef.current === reqSeq && restyleOpenIdRef.current === layer.id) {
+        setRestyleError(err?.message || t("mapWorkbench.gee.errorCallFailed"));
+      }
     } finally {
-      setRestyleBusyId(null);
+      if (restyleReqSeqRef.current === reqSeq) {
+        setRestyleBusyId(null);
+      }
     }
   };
 
@@ -732,38 +751,40 @@ export function GeeLayerStackHud({
                         data-testid={`gee-restyle-panel-${layer.id}`}
                         className="mt-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2 flex flex-col gap-2 text-xs"
                       >
-                        <div className="flex flex-wrap items-center gap-1">
-                          <span className="text-sp-text-secondary shrink-0">
-                            {t("mapWorkbench.gee.restylePaletteLabel")}
-                          </span>
-                          {GEE_PALETTE_PRESETS.map((preset) => (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              data-testid={`gee-restyle-palette-${preset.id}`}
-                              disabled={restyleBusyId === layer.id}
-                              onClick={() => {
-                                setRestylePalette([...preset.colors]);
-                                void applyRestyle(layer, [...preset.colors]);
-                              }}
-                              title={preset.label}
-                              className={cn(
-                                "h-5 rounded-sp-sm border px-2 inline-flex items-center gap-1 cursor-pointer hover:border-sp-accent disabled:opacity-50",
-                                restylePalette.join(",") === preset.colors.join(",")
-                                  ? "border-sp-accent bg-sp-accent/10 text-sp-accent"
-                                  : "border-sp-line bg-sp-surface text-sp-text-secondary"
-                              )}
-                            >
-                              <span
-                                className="h-2 w-5 rounded-full"
-                                style={{
-                                  background: `linear-gradient(to right, ${preset.colors.join(", ")})`,
+                        {Array.isArray(layer.palette) && layer.palette.length >= 2 && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-sp-text-secondary shrink-0">
+                              {t("mapWorkbench.gee.restylePaletteLabel")}
+                            </span>
+                            {GEE_PALETTE_PRESETS.map((preset) => (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                data-testid={`gee-restyle-palette-${preset.id}`}
+                                disabled={restyleBusyId === layer.id}
+                                onClick={() => {
+                                  setRestylePalette([...preset.colors]);
+                                  void applyRestyle(layer, [...preset.colors]);
                                 }}
-                              />
-                              <span className="text-xs">{preset.label}</span>
-                            </button>
-                          ))}
-                        </div>
+                                title={preset.label}
+                                className={cn(
+                                  "h-5 rounded-sp-sm border px-2 inline-flex items-center gap-1 cursor-pointer hover:border-sp-accent disabled:opacity-50",
+                                  restylePalette.join(",") === preset.colors.join(",")
+                                    ? "border-sp-accent bg-sp-accent/10 text-sp-accent"
+                                    : "border-sp-line bg-sp-surface text-sp-text-secondary"
+                                )}
+                              >
+                                <span
+                                  className="h-2 w-5 rounded-full"
+                                  style={{
+                                    background: `linear-gradient(to right, ${preset.colors.join(", ")})`,
+                                  }}
+                                />
+                                <span className="text-xs">{preset.label}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         <div className="flex items-center gap-1">
                           <input
                             type="number"

@@ -564,7 +564,7 @@ function syncExtraVectorLayers(
 function syncGeeRasterLayers(
   map: MapLibreMap,
   layers: readonly GlobeGeeRasterLayer[],
-  activeIds: Set<string>,
+  activeUrls: Map<string, string>,
 ) {
   const nextIds = new Set<string>();
   const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
@@ -573,6 +573,25 @@ function syncGeeRasterLayers(
     const sourceId = `globe-gee-raster-${layer.id}`;
     nextIds.add(sourceId);
     const opacity = Math.max(0, Math.min(1, layer.opacity ?? 0.9));
+    const prevUrl = activeUrls.get(sourceId);
+    const existingSource = map.getSource(sourceId);
+
+    if (existingSource && prevUrl && prevUrl !== layer.urlTemplate) {
+      // Dynamic restyle updated tileUrlTemplate on the same layer id: reload tiles immediately.
+      const maybeSetTiles = (existingSource as unknown as { setTiles?: (tiles: string[]) => void }).setTiles;
+      if (typeof maybeSetTiles === "function") {
+        try {
+          maybeSetTiles.call(existingSource, [layer.urlTemplate]);
+          activeUrls.set(sourceId, layer.urlTemplate);
+        } catch {
+          if (map.getLayer(sourceId)) map.removeLayer(sourceId);
+          map.removeSource(sourceId);
+        }
+      } else {
+        if (map.getLayer(sourceId)) map.removeLayer(sourceId);
+        map.removeSource(sourceId);
+      }
+    }
 
     if (!map.getSource(sourceId)) {
       map.addSource(sourceId, {
@@ -581,6 +600,9 @@ function syncGeeRasterLayers(
         tileSize: 256,
         maxzoom: layer.maxZoom ?? 18,
       });
+      activeUrls.set(sourceId, layer.urlTemplate);
+    } else if (!prevUrl) {
+      activeUrls.set(sourceId, layer.urlTemplate);
     }
     if (!map.getLayer(sourceId)) {
       map.addLayer(
@@ -604,13 +626,12 @@ function syncGeeRasterLayers(
     }
   }
 
-  for (const staleId of Array.from(activeIds)) {
+  for (const staleId of Array.from(activeUrls.keys())) {
     if (nextIds.has(staleId)) continue;
     if (map.getLayer(staleId)) map.removeLayer(staleId);
     if (map.getSource(staleId)) map.removeSource(staleId);
-    activeIds.delete(staleId);
+    activeUrls.delete(staleId);
   }
-  for (const id of nextIds) activeIds.add(id);
 }
 
 function syncLocalPmTilesLayer(
@@ -817,7 +838,7 @@ export function WorkbenchGlobeMap({
   const activeExtVectorIdsRef = useRef<Set<string>>(new Set());
   const activeGeeVectorIdsRef = useRef<Set<string>>(new Set());
   const activeExtraVectorIdsRef = useRef<Set<string>>(new Set());
-  const activeGeeRasterIdsRef = useRef<Set<string>>(new Set());
+  const activeGeeRasterIdsRef = useRef<Map<string, string>>(new Map());
   const activePmTilesSigRef = useRef("");
   const lastFitSigRef = useRef("");
   const lastFocusSeqRef = useRef(-1);
@@ -1317,7 +1338,6 @@ export function WorkbenchGlobeMap({
       };
 
       const onClick = (event: { point: { x: number; y: number }; originalEvent?: { detail?: number } }) => {
-        if (drawActiveRef.current) return;
         if ((event.originalEvent?.detail ?? 1) >= 2) return;
         const coord = safeMapPointerLonLat({
           map: map as never,
@@ -1329,6 +1349,7 @@ export function WorkbenchGlobeMap({
           onMapProbeClickRef.current({ lon: coord[0], lat: coord[1], point: event.point });
           return;
         }
+        if (drawActiveRef.current) return;
         if (!styleReadyRef.current || !map.getLayer("globe-scene-fill")) return;
         const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
         const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
@@ -1655,6 +1676,22 @@ export function WorkbenchGlobeMap({
       ensureAoiOnTop(mapRef.current);
     }
   }, [drawMode, drawActive, layers.aoi, styleVersion, syncAllLayers]);
+
+  useEffect(() => {
+    const map = mapRef.current as (MapLibreMap & { getCanvas?: () => HTMLCanvasElement | null }) | null;
+    const canvas = typeof map?.getCanvas === "function" ? map.getCanvas() : null;
+    if (!canvas) return;
+    if (probeModeActive) {
+      canvas.style.cursor = "crosshair";
+    } else if (canvas.style.cursor === "crosshair") {
+      canvas.style.cursor = "";
+    }
+    return () => {
+      if (canvas.style.cursor === "crosshair") {
+        canvas.style.cursor = "";
+      }
+    };
+  }, [probeModeActive, styleVersion]);
 
   // Update projection in AOI controller when toggling 2D <-> 3D and refresh
   // mounted ImageSource coordinates so static quicklooks re-project cleanly.

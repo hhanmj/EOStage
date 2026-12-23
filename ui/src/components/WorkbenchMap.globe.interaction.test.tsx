@@ -23,6 +23,7 @@ import {
 } from "../lib/mapLayerStore";
 import {
   pushGeeMapLayer,
+  updateGeeMapLayer,
   zoomToGeeBbox,
   resetGeeLayerStoreForTest,
   setGeeSwipeState,
@@ -3242,5 +3243,58 @@ test("consecutive image overlay rejections across hover resync while getPreviewA
     cleanup();
     clearAllTopToastsForTest();
     clearTestDesktopShellBridge();
+  }
+});
+
+test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTemplate changes on the same layer id", async () => {
+  const globe = fakeRuntime(true);
+  resetGeeLayerStoreForTest();
+  try {
+    pushGeeMapLayer(
+      {
+        id: "restyle-map-1",
+        artifactId: "restyle-map-1",
+        title: "Hefei NDVI",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index",
+        bbox: [110, 30, 111, 31],
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/old/tiles/{z}/{x}/{y}",
+        visMin: -0.2,
+        visMax: 0.8,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+      },
+      false,
+      "manual",
+    );
+    render(<Harness globe={globe} />);
+    await waitFor(() => {
+      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
+      assert.ok(src, "initial GEE raster source must mount");
+      assert.deepEqual(src.tiles, [
+        "https://earthengine.googleapis.com/v1/projects/p/maps/old/tiles/{z}/{x}/{y}",
+      ]);
+    });
+
+    await act(async () => {
+      updateGeeMapLayer(
+        "restyle-map-1",
+        {
+          tileUrlTemplate:
+            "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
+        },
+        "manual",
+      );
+    });
+    await waitFor(() => {
+      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
+      assert.ok(src, "restyled GEE raster source must stay mounted");
+      assert.deepEqual(src.tiles, [
+        "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
+      ]);
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
   }
 });

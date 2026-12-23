@@ -1238,11 +1238,29 @@ def main():
                 vis.setdefault("dimensions", 512)
                 vis.setdefault("format", "png")
                 thumb_url = preview_img.getThumbURL(vis)
-                r = requests.get(thumb_url, timeout=45)
-                if r.ok and r.content[:8] == b"\x89PNG\r\n\x1a\n":
-                    with open(preview_png_path_str, "wb") as pf:
-                        pf.write(r.content)
-                    saved_local = True
+                if (
+                    isinstance(thumb_url, str)
+                    and thumb_url.startswith("https://earthengine.googleapis.com/")
+                    and "@" not in thumb_url
+                ):
+                    with requests.get(thumb_url, timeout=45, stream=True) as r:
+                        if r.ok:
+                            chunks = []
+                            total = 0
+                            too_large = False
+                            for chunk in r.iter_content(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                total += len(chunk)
+                                if total > 16 * 1024 * 1024:
+                                    too_large = True
+                                    break
+                                chunks.append(chunk)
+                            data = b"".join(chunks)
+                            if not too_large and data[:8] == b"\x89PNG\r\n\x1a\n":
+                                with open(preview_png_path_str, "wb") as pf:
+                                    pf.write(data)
+                                saved_local = True
         elif os.path.isfile(preview_png_path_str) and os.path.getsize(preview_png_path_str) > 0:
             saved_local = True
 
@@ -1430,6 +1448,7 @@ if __name__ == "__main__":
 }
 
 const MAX_SCRIPT_VECTOR_GEOJSON_BYTES: usize = 256_000;
+const MAX_SCRIPT_VECTOR_GEOJSON_FEATURES: usize = 1_000;
 
 /// Strictly allowlists Google Earth Engine HTTPS tile templates returned by custom scripts.
 pub fn validate_gee_tile_url_template(raw: &str) -> Option<String> {
@@ -1452,15 +1471,28 @@ pub fn validate_gee_tile_url_template(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Accepts only valid, bounded GeoJSON objects (<= 256 KB) from custom script executions.
+/// Accepts only valid, bounded GeoJSON objects (<= 256 KB, <= 1000 features) from custom scripts.
 pub fn validate_bounded_vector_geojson(val: &Value) -> Option<Value> {
     let obj = val.as_object()?;
     let gj_type = obj.get("type")?.as_str()?;
     if !matches!(
         gj_type,
-        "FeatureCollection" | "Feature" | "Polygon" | "MultiPolygon" | "Point" | "LineString"
+        "FeatureCollection"
+            | "Feature"
+            | "Polygon"
+            | "MultiPolygon"
+            | "Point"
+            | "MultiPoint"
+            | "LineString"
+            | "MultiLineString"
     ) {
         return None;
+    }
+    if gj_type == "FeatureCollection" {
+        let features = obj.get("features")?.as_array()?;
+        if features.len() > MAX_SCRIPT_VECTOR_GEOJSON_FEATURES {
+            return None;
+        }
     }
     let serialized = serde_json::to_vec(val).ok()?;
     if serialized.len() > MAX_SCRIPT_VECTOR_GEOJSON_BYTES {
@@ -1825,6 +1857,19 @@ Export.image.toDrive(image=avg_cls, description='out')
         // Bounded GeoJSON check
         let valid_gj = json!({ "type": "FeatureCollection", "features": [] });
         assert!(validate_bounded_vector_geojson(&valid_gj).is_some());
+        assert!(validate_bounded_vector_geojson(
+            &json!({ "type": "MultiPoint", "coordinates": [[1.0, 2.0]] })
+        )
+        .is_some());
+        assert!(validate_bounded_vector_geojson(
+            &json!({ "type": "MultiLineString", "coordinates": [[[0.0, 0.0], [1.0, 1.0]]] })
+        )
+        .is_some());
+        let too_many_features = json!({
+            "type": "FeatureCollection",
+            "features": vec![json!({"type": "Feature", "geometry": null, "properties": {}}); MAX_SCRIPT_VECTOR_GEOJSON_FEATURES + 1]
+        });
+        assert!(validate_bounded_vector_geojson(&too_many_features).is_none());
         let bad_type = json!({ "type": "NotGeoJson" });
         assert!(validate_bounded_vector_geojson(&bad_type).is_none());
         let oversized = json!({

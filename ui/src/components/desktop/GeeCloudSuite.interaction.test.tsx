@@ -2683,3 +2683,106 @@ test("P2-S4: GeeScriptConfirmCard renders healing log and EECU badge", async () 
   const badge = view.getByTestId("gee-eecu-badge");
   assert.ok(badge.textContent?.includes("12.34"));
 });
+
+test("P1-1/P2-2: RGB composite restyle omits paletteColors and stale restyle completion never clobbers another layer", async () => {
+  const calls: Array<Record<string, any>> = [];
+  let resolveA!: (val: any) => void;
+  setGeeQueryInvokerForTest(async (req) => {
+    calls.push(req);
+    if (req.dataset === "gee_restyle_layer" && req.gee_params.artifact_id === "rgb-layer-a") {
+      return await new Promise((resolve) => {
+        resolveA = resolve;
+      });
+    }
+    return {
+      ok: true,
+      dataset: "gee_restyle_layer",
+      artifact_id: req.gee_params.artifact_id,
+      tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-new/tiles/{z}/{x}/{y}",
+      vis_min: req.gee_params.vis_min,
+      vis_max: req.gee_params.vis_max,
+      palette: req.gee_params.palette ?? [],
+      legend_label: "100 – 3500 DN",
+    };
+  });
+
+  pushGeeMapLayer(
+    {
+      id: "rgb-layer-a",
+      artifactId: "rgb-layer-a",
+      title: "S2 True Color RGB",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "composite",
+      bbox: [117.1, 31.7, 117.3, 31.9],
+      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-old/tiles/{z}/{x}/{y}",
+      visMin: 0,
+      visMax: 3000,
+      palette: [],
+      unit: "DN",
+    },
+    false,
+    "agent:sess-rgb"
+  );
+  pushGeeMapLayer(
+    {
+      id: "ndvi-layer-b",
+      artifactId: "ndvi-layer-b",
+      title: "Hefei NDVI",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "index",
+      bbox: [117.1, 31.7, 117.3, 31.9],
+      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/ndvi-old/tiles/{z}/{x}/{y}",
+      visMin: -0.2,
+      visMax: 0.8,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+    },
+    false,
+    "agent:sess-rgb"
+  );
+
+  const view = render(<GeeLayerStackHud workspaceId="agent:sess-rgb" />);
+
+  // RGB composite must NOT render single-band palette presets or send `palette`
+  fireEvent.click(view.getByTestId("gee-restyle-toggle-rgb-layer-a"));
+  assert.equal(view.queryByTestId("gee-restyle-palette-viridis"), null);
+  fireEvent.change(view.getByTestId("gee-restyle-min-rgb-layer-a"), { target: { value: "100" } });
+  fireEvent.change(view.getByTestId("gee-restyle-max-rgb-layer-a"), { target: { value: "3500" } });
+  fireEvent.click(view.getByTestId("gee-restyle-apply-rgb-layer-a"));
+  await settle(20);
+  const callA = calls.find((c) => c.gee_params?.artifact_id === "rgb-layer-a");
+  assert.ok(callA, "RGB restyle request must be sent");
+  assert.equal(callA.gee_params.palette, undefined, "RGB composite must NOT send paletteColors");
+
+  // Switch to Layer B while Layer A request is still in flight
+  fireEvent.click(view.getByTestId("gee-restyle-toggle-ndvi-layer-b"));
+  assert.equal(
+    (view.getByTestId("gee-restyle-min-ndvi-layer-b") as HTMLInputElement).value,
+    "-0.20"
+  );
+
+  // Now resolve stale Layer A response: Layer A store updates, Layer B form inputs stay intact!
+  await act(async () => {
+    resolveA({
+      ok: true,
+      dataset: "gee_restyle_layer",
+      artifact_id: "rgb-layer-a",
+      tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-late/tiles/{z}/{x}/{y}",
+      vis_min: 100,
+      vis_max: 3500,
+      palette: [],
+      legend_label: "100 – 3500 DN",
+    });
+  });
+  await settle(20);
+  assert.equal(
+    (view.getByTestId("gee-restyle-min-ndvi-layer-b") as HTMLInputElement).value,
+    "-0.20",
+    "late Layer A response must not overwrite Layer B drawer inputs"
+  );
+  const updatedA = getGeeLayerStoreSnapshot("agent:sess-rgb").layers.find((l) => l.id === "rgb-layer-a");
+  assert.equal(
+    updatedA?.tileUrlTemplate,
+    "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-late/tiles/{z}/{x}/{y}"
+  );
+});
