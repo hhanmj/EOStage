@@ -823,6 +823,33 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     }
                 }),
             },
+            ToolDescription {
+                name: "plan_local_s1_burst_safe".into(),
+                description: "只读扫描本地 Sentinel-1 SLC-BURST 目录（支持子目录 7.tiff+7.xml 与平铺命名，自动忽略 *.eostage-conflict-* 与已有 *.SAFE），按平台与任务号规划标准 ESA .SAFE 分组、统计孤立文件并检查 ESD 连续性。绝不修改或删除任何原始文件。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "input_dir": { "type": "string", "description": "本地 Sentinel-1 Burst 目录的绝对路径（须位于受控/授权目录内）" },
+                        "output_dir": { "type": "string", "description": "可选输出目录绝对路径（留空则默认与 input_dir 相同）" }
+                    },
+                    "required": ["input_dir"]
+                }),
+            },
+            ToolDescription {
+                name: "reconstruct_local_s1_burst_safe".into(),
+                description: "将本地已下载的 Sentinel-1 SLC-BURST 目录离线重组为标准 ESA .SAFE 目录（原子写入与校验）。默认不覆盖已存在的 .SAFE（overwrite_existing=false），且绝不修改或删除原始 Burst .tiff/.xml 与 *.eostage-conflict-* 备份。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "input_dir": { "type": "string", "description": "本地 Sentinel-1 Burst 目录的绝对路径（须位于受控/授权目录内）" },
+                        "output_dir": { "type": "string", "description": "可选输出目录绝对路径（留空则默认与 input_dir 相同）" },
+                        "overwrite_existing": { "type": "boolean", "description": "是否覆盖已存在的同名 .SAFE 目录（默认 false，跳过已存在目录）" }
+                    },
+                    "required": ["input_dir"]
+                }),
+            },
         ]);
         if gdal_stream_active {
             tools.push(ToolDescription {
@@ -1343,6 +1370,24 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }
                 None
             }
+            "reconstruct_local_s1_burst_safe" => {
+                let app_data_dir = self.inner.data_root()?;
+                let configured_root = self.inner.application_default_output_root().ok().flatten();
+                if let Err(err) = validate_local_burst_safe_agent_input(
+                    &app_data_dir,
+                    configured_root.as_deref(),
+                    &clean,
+                    true,
+                ) {
+                    return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": err,
+                    })));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -1554,6 +1599,20 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }
             }
             return Some(self.call_gis_extension_tool(tool_id, &clean_input));
+        }
+        if matches!(
+            tool_id,
+            "plan_local_s1_burst_safe" | "reconstruct_local_s1_burst_safe"
+        ) {
+            let clean_input = if tool_id == "reconstruct_local_s1_burst_safe" {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(v) => v,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                input.clone()
+            };
+            return Some(self.call_local_burst_safe_extension_tool(tool_id, &clean_input));
         }
         if !matches!(
             tool_id,
@@ -1859,9 +1918,9 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         prompt.push_str("\n\n");
     }
     let local_gis_summary = if gdal_stream_active {
-        "- `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize`\n"
+        "- `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize` / `plan_local_s1_burst_safe` / `reconstruct_local_s1_burst_safe`\n"
     } else {
-        "- `local_gis`: `gis_toolchains_status` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize`（`gis_local_process` 需在「插件与技能」启用 `eostage-gdal-stream-plugin`）\n"
+        "- `local_gis`: `gis_toolchains_status` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize` / `plan_local_s1_burst_safe` / `reconstruct_local_s1_burst_safe`（`gis_local_process` 需在「插件与技能」启用 `eostage-gdal-stream-plugin`）\n"
     };
     prompt.push_str(
         "<available_toolsets>\n\
@@ -2107,10 +2166,13 @@ fn collect_relative_skill_files(base_dir: &Path) -> Vec<String> {
             }
             if p.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !name.starts_with('.') {
+                if !name.starts_with('.') && name != "__pycache__" {
                     walk(base, &p, out);
                 }
             } else if p.is_file() {
+                if matches!(p.extension().and_then(|s| s.to_str()), Some("pyc" | "pyo")) {
+                    continue;
+                }
                 if let Ok(rel) = p.strip_prefix(base) {
                     let s = rel.to_string_lossy().replace('\\', "/");
                     if s != "skill.json" {
@@ -3384,6 +3446,79 @@ impl DesktopGeeAgentService {
 }
 
 impl DesktopGeeAgentService {
+    fn call_local_burst_safe_extension_tool(
+        &self,
+        tool_id: &str,
+        input: &Value,
+    ) -> Result<Value, ErrorClass> {
+        let Some(app_data_dir) = self.inner.data_root() else {
+            return Err(ErrorClass::Internal);
+        };
+        let configured_root = self.inner.application_default_output_root().ok().flatten();
+        let allow_create_output = tool_id == "reconstruct_local_s1_burst_safe";
+        let (resolved_input, resolved_output) = match validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            configured_root.as_deref(),
+            input,
+            allow_create_output,
+        ) {
+            Ok(paths) => paths,
+            Err(err) => {
+                return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "error": err,
+                })));
+            }
+        };
+        let input_str = resolved_input.to_string_lossy().to_string();
+        let output_str = resolved_output.to_string_lossy().to_string();
+        match tool_id {
+            "plan_local_s1_burst_safe" => {
+                let req = insar_s1_safe::LocalBurstSafePlanRequest {
+                    input_dir: input_str,
+                    output_dir: Some(output_str),
+                };
+                match insar_s1_safe::plan_local_s1_burst_safe(&req) {
+                    Ok(report) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": true,
+                        "tool_id": "plan_local_s1_burst_safe",
+                        "plan": summarize_local_burst_safe_plan_for_agent(&report),
+                    }))),
+                    Err(err) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "plan_local_s1_burst_safe",
+                        "error": err,
+                    }))),
+                }
+            }
+            "reconstruct_local_s1_burst_safe" => {
+                let overwrite_existing = input
+                    .get("overwrite_existing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let req = insar_s1_safe::LocalBurstSafeReconstructRequest {
+                    input_dir: input_str,
+                    output_dir: Some(output_str),
+                    overwrite_existing,
+                };
+                match insar_s1_safe::reconstruct_local_s1_burst_safe(&req) {
+                    Ok(report) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": true,
+                        "tool_id": "reconstruct_local_s1_burst_safe",
+                        "result": summarize_local_burst_safe_reconstruct_for_agent(&report),
+                    }))),
+                    Err(err) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "reconstruct_local_s1_burst_safe",
+                        "error": err,
+                    }))),
+                }
+            }
+            _ => Err(ErrorClass::Unsupported),
+        }
+    }
+
     fn call_gis_extension_tool(&self, tool_id: &str, input: &Value) -> Result<Value, ErrorClass> {
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(ErrorClass::Internal);
@@ -4063,6 +4198,320 @@ fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Resu
     }
     crate::geodata_tools::preflight_validate_open_geodata_request(&req)?;
     Ok(())
+}
+
+/// Maximum number of orphan diagnostics projected into an Agent tool result.
+const LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT: usize = 8;
+/// Maximum number of planned/created `.SAFE` entries projected into a tool result.
+const LOCAL_BURST_SAFE_AGENT_MAX_ROWS: usize = 64;
+/// Maximum characters kept for any projected text field.
+const LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS: usize = 240;
+
+fn local_burst_safe_compact_text(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_owned();
+    }
+    let mut out: String = raw.chars().take(max_chars).collect();
+    out.push_str("...");
+    out
+}
+
+/// Basename-only identifier for a local path: the Agent sees `7.xml`, never the
+/// absolute directory it lives in.
+fn local_burst_safe_basename_identifier(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
+    let name = if name.is_empty() { "?" } else { name };
+    local_burst_safe_compact_text(name, 120)
+}
+
+/// Bounded, path-free projection of orphan diagnostics. The raw report carries
+/// one absolute path per orphan, which both leaks local directories and can grow
+/// without limit; the Agent only needs the count and a short basename sample.
+fn local_burst_safe_orphan_fields(
+    orphans: &[insar_s1_safe::LocalBurstOrphanEntry],
+    dropped: usize,
+) -> (usize, bool, Vec<Value>) {
+    let total = orphans.len().saturating_add(dropped);
+    let samples: Vec<Value> = orphans
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT)
+        .map(|orphan| {
+            json!({
+                "file_name": local_burst_safe_basename_identifier(&orphan.path),
+                "kind": serde_json::to_value(orphan.kind).unwrap_or(Value::Null),
+                "reason": local_burst_safe_compact_text(
+                    &orphan.reason,
+                    LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+                ),
+            })
+        })
+        .collect();
+    (total, total > samples.len(), samples)
+}
+
+fn local_burst_safe_failed_group_summary(entry: &insar_s1_safe::FailedSafeGroupEntry) -> Value {
+    json!({
+        "group_key": entry.group_key,
+        "platform": entry.platform,
+        "mission_data_take_id": entry.mission_data_take_id,
+        "burst_count": entry.burst_count,
+        "error": local_burst_safe_compact_text(
+            &entry.error,
+            LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+        ),
+    })
+}
+
+/// Compact Agent-facing plan summary: safe-name identifiers only, no absolute
+/// input/output paths and no unbounded orphan or group lists.
+fn summarize_local_burst_safe_plan_for_agent(
+    report: &insar_s1_safe::LocalBurstSafePlanReport,
+) -> Value {
+    let groups: Vec<Value> = report
+        .groups
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(|group| {
+            json!({
+                "group_key": group.group_key,
+                "planned_safe_name": group.planned_safe_name,
+                "platform": group.platform,
+                "mission_data_take_id": group.mission_data_take_id,
+                "absolute_orbit": group.absolute_orbit,
+                "acquisition_date": group.acquisition_date,
+                "swaths": group.swaths,
+                "polarizations": group.polarizations,
+                "burst_count": group.burst_count,
+                "esd_ok": group.esd_ok,
+                "esd_warnings": group
+                    .esd_warnings
+                    .iter()
+                    .take(LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT)
+                    .map(|warning| local_burst_safe_compact_text(
+                        warning,
+                        LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+                    ))
+                    .collect::<Vec<_>>(),
+                "already_exists": group.already_exists,
+            })
+        })
+        .collect();
+    let planning_errors: Vec<Value> = report
+        .planning_errors
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(local_burst_safe_failed_group_summary)
+        .collect();
+    let (orphan_count, orphan_truncated, orphan_samples) =
+        local_burst_safe_orphan_fields(&report.orphan_files, report.orphan_files_truncated);
+    json!({
+        "discovered_pair_count": report.discovered_pair_count,
+        "valid_burst_count": report.valid_burst_count,
+        "planned_safe_count": report.planned_safe_count,
+        "existing_safe_count": report.existing_safe_count,
+        "source_files_preserved": report.source_files_preserved,
+        "groups_truncated": report.groups.len() > groups.len(),
+        "groups": groups,
+        "planning_errors_truncated": report.planning_errors.len() > planning_errors.len(),
+        "planning_errors": planning_errors,
+        "orphan_count": orphan_count,
+        "orphan_truncated": orphan_truncated,
+        "orphan_samples": orphan_samples,
+    })
+}
+
+/// Compact Agent-facing reconstruction summary: safe-name identifiers only.
+fn summarize_local_burst_safe_reconstruct_for_agent(
+    report: &insar_s1_safe::LocalBurstSafeReconstructReport,
+) -> Value {
+    let created: Vec<Value> = report
+        .created_safe_dirs
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(|item| {
+            json!({
+                "group_key": item.group_key,
+                "safe_name": item.safe_name,
+                "platform": item.platform,
+                "mission_data_take_id": item.mission_data_take_id,
+                "acquisition_date": item.acquisition_date,
+                "swaths": item.swaths,
+                "polarizations": item.polarizations,
+                "burst_count": item.burst_count,
+                "stream_count": item.stream_count,
+                "overwritten_existing": item.overwritten_existing,
+                "esd_ok": item.esd_ok,
+            })
+        })
+        .collect();
+    let skipped: Vec<Value> = report
+        .skipped_existing
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(|item| {
+            json!({
+                "group_key": item.group_key,
+                "safe_name": item.safe_name,
+                "reason": local_burst_safe_compact_text(
+                    &item.reason,
+                    LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+                ),
+            })
+        })
+        .collect();
+    let failed: Vec<Value> = report
+        .failed_groups
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(local_burst_safe_failed_group_summary)
+        .collect();
+    let (orphan_count, orphan_truncated, orphan_samples) =
+        local_burst_safe_orphan_fields(&report.orphan_files, report.orphan_files_truncated);
+    json!({
+        "discovered_pair_count": report.discovered_pair_count,
+        "elapsed_ms": report.elapsed_ms,
+        "source_files_preserved": report.source_files_preserved,
+        "created_count": report.created_safe_dirs.len(),
+        "created_truncated": report.created_safe_dirs.len() > created.len(),
+        "created_safe_dirs": created,
+        "skipped_count": report.skipped_existing.len(),
+        "skipped_truncated": report.skipped_existing.len() > skipped.len(),
+        "skipped_existing": skipped,
+        "failed_count": report.failed_groups.len(),
+        "failed_truncated": report.failed_groups.len() > failed.len(),
+        "failed_groups": failed,
+        "orphan_count": orphan_count,
+        "orphan_truncated": orphan_truncated,
+        "orphan_samples": orphan_samples,
+    })
+}
+
+/// Canonicalizes `path` by canonicalizing its longest existing ancestor and
+/// re-attaching the not-yet-existing tail literally. Symlinks on the way are
+/// resolved by `canonicalize`, so the result is always in canonical space and
+/// can be compared with `starts_with` even when the leaf directory does not
+/// exist on disk yet.
+fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(cursor) {
+            let mut joined = canonical;
+            for part in tail.iter().rev() {
+                joined.push(part);
+            }
+            return Some(joined);
+        }
+        let file_name = cursor.file_name()?.to_os_string();
+        tail.push(file_name);
+        cursor = cursor.parent()?;
+        if cursor.as_os_str().is_empty() {
+            return None;
+        }
+    }
+}
+
+/// Authorized workspace roots for the local Burst -> `.SAFE` Agent tools.
+///
+/// Fails closed: the application data directory is always an authorized root,
+/// and the configured default output root is added only when it is an absolute,
+/// traversal-free path without symlink ancestors (the same predicate
+/// `allocate_safe_gis_agent_output_path` applies). When no default output root
+/// is configured the fence still restricts the tools to `app_data_dir` instead
+/// of admitting every directory on the machine.
+fn local_burst_safe_authorized_roots(
+    app_data_dir: &Path,
+    configured_root: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if std::fs::symlink_metadata(app_data_dir)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        return roots;
+    }
+    if let Some(canonical_app_data) = canonicalize_existing_ancestor(app_data_dir) {
+        roots.push(canonical_app_data);
+    }
+    if let Some(root) = configured_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = Path::new(root);
+        let literal_is_clean = candidate.is_absolute()
+            && !candidate
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir));
+        if literal_is_clean
+            && crate::geodata_tools::check_no_symlink_ancestors_io(
+                &candidate.join("local_burst_safe").join("probe"),
+                "LOCAL_BURST_SAFE_PATH_DENIED",
+            )
+            .is_ok()
+        {
+            if let Some(canonical_root) = canonicalize_existing_ancestor(candidate) {
+                roots.push(canonical_root);
+            }
+        }
+    }
+    roots
+}
+
+fn validate_local_burst_safe_agent_input(
+    app_data_dir: &Path,
+    configured_root: Option<&str>,
+    input: &Value,
+    allow_create_output: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let raw_input = input
+        .get("input_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_input.is_empty() {
+        return Err("LOCAL_BURST_SAFE_INVALID_INPUT_DIR: 缺少有效的 input_dir 目录路径".to_owned());
+    }
+    let resolved_input = insar_agent::local_files::resolve_scoped_directory(raw_input, false)
+        .map_err(|err| format!("LOCAL_BURST_SAFE_PATH_DENIED: {err}"))?;
+    if !resolved_input.is_dir() {
+        return Err("LOCAL_BURST_SAFE_INVALID_INPUT_DIR: input_dir 不存在或不是目录".to_owned());
+    }
+    let raw_output = input
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_output = match raw_output {
+        Some(out) => insar_agent::local_files::resolve_scoped_directory(out, allow_create_output)
+            .map_err(|err| format!("LOCAL_BURST_SAFE_PATH_DENIED: {err}"))?,
+        None => resolved_input.clone(),
+    };
+    // `resolve_scoped_directory` returns the canonicalized path when the leaf
+    // exists and `canonical(existing ancestor) + literal tail` when it does not,
+    // so re-canonicalizing here closes the "output_dir does not exist yet" gap:
+    // a candidate that escapes through a symlinked ancestor can never compare as
+    // being inside an authorized root.
+    let canonical_input = canonicalize_existing_ancestor(&resolved_input)
+        .ok_or_else(|| "LOCAL_BURST_SAFE_PATH_DENIED: 无法解析 input_dir 的规范路径".to_owned())?;
+    let canonical_output = canonicalize_existing_ancestor(&resolved_output)
+        .ok_or_else(|| "LOCAL_BURST_SAFE_PATH_DENIED: 无法解析 output_dir 的规范路径".to_owned())?;
+    let authorized_roots = local_burst_safe_authorized_roots(app_data_dir, configured_root);
+    if authorized_roots.is_empty() {
+        return Err("LOCAL_BURST_SAFE_PATH_DENIED: 无法确定当前授权工作区目录范围".to_owned());
+    }
+    let within_authorized = |candidate: &Path| -> bool {
+        authorized_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+    };
+    if !within_authorized(&canonical_input) {
+        return Err(
+            "LOCAL_BURST_SAFE_PATH_DENIED: input_dir 超出当前授权工作区目录范围".to_owned(),
+        );
+    }
+    if !within_authorized(&canonical_output) {
+        return Err(
+            "LOCAL_BURST_SAFE_PATH_DENIED: output_dir 超出当前授权工作区目录范围".to_owned(),
+        );
+    }
+    Ok((resolved_input, resolved_output))
 }
 
 fn validate_gis_local_process_agent_input(
@@ -5853,40 +6302,49 @@ fn proxy_policy_from_network_settings(
 /// The default channel (or, without one, the first with a saved key) drives
 /// new runs. A refused reasoning switch is written back to that channel
 /// (W3o), so later runs send none.
+fn resolve_ai_model_proxy_mode(
+    settings: &insar_application_service::ApplicationNetworkSettings,
+) -> insar_core::ResolvedProxyPolicy {
+    use insar_application_service::NetworkProxyMode;
+    match settings.proxy_mode() {
+        NetworkProxyMode::Manual => {
+            insar_core::ResolvedProxyPolicy::Manual(settings.proxy_url.trim().to_owned())
+        }
+        NetworkProxyMode::Auto | NetworkProxyMode::Direct => {
+            insar_core::resolve_ai_model_proxy(settings)
+        }
+    }
+}
+
 fn network_proxy_cache_key(
     application: &AgentApplication,
     timeout: Duration,
 ) -> Result<(String, String, u64), ModelError> {
-    use insar_application_service::NetworkProxyMode;
     let settings = application
         .0
         .get_network_settings()
         .map_err(|_| ModelError::new(insar_agent_model::ErrorKind::Parameter, None))?;
-    let mode = match settings.proxy_mode() {
-        NetworkProxyMode::Auto => "auto".to_owned(),
-        NetworkProxyMode::Direct => "direct".to_owned(),
-        NetworkProxyMode::Manual => "manual".to_owned(),
+    let (mode, url) = match resolve_ai_model_proxy_mode(&settings) {
+        insar_core::ResolvedProxyPolicy::System => ("system".to_owned(), String::new()),
+        insar_core::ResolvedProxyPolicy::Direct => ("direct".to_owned(), String::new()),
+        insar_core::ResolvedProxyPolicy::Manual(url) => ("manual".to_owned(), url),
     };
-    Ok((
-        mode,
-        settings.proxy_url.trim().to_owned(),
-        timeout.as_secs(),
-    ))
+    Ok((mode, url, timeout.as_secs()))
 }
 
 fn model_client(
     application: &AgentApplication,
     timeout: Duration,
 ) -> Result<ModelClient, ModelError> {
-    use insar_application_service::NetworkProxyMode;
     let settings = application
         .0
         .get_network_settings()
         .map_err(|_| ModelError::new(insar_agent_model::ErrorKind::Parameter, None))?;
-    let proxy = match settings.proxy_mode() {
-        NetworkProxyMode::Auto => ModelProxy::System,
-        NetworkProxyMode::Direct => ModelProxy::Direct,
-        NetworkProxyMode::Manual => ModelProxy::Manual(settings.proxy_url.trim()),
+    let resolved = resolve_ai_model_proxy_mode(&settings);
+    let proxy = match &resolved {
+        insar_core::ResolvedProxyPolicy::System => ModelProxy::System,
+        insar_core::ResolvedProxyPolicy::Direct => ModelProxy::Direct,
+        insar_core::ResolvedProxyPolicy::Manual(url) => ModelProxy::Manual(url.as_str()),
     };
     ModelClient::with_proxy(timeout, proxy)
 }
@@ -6500,6 +6958,242 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::net::TcpListener;
+
+    fn unique_local_burst_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-local-burst-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Canonical identity of a path that may not exist yet: the longest
+    /// existing ancestor is canonicalized (resolving `/var` aliases, Windows
+    /// `\\?\C:\...` verbatim prefixes and symlinks) and the literal tail is
+    /// re-attached, so comparisons are spelling-independent.
+    fn canonical_identity(path: &std::path::Path) -> std::path::PathBuf {
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = path;
+        loop {
+            if let Ok(canonical) = std::fs::canonicalize(cursor) {
+                let mut joined = canonical;
+                for part in tail.iter().rev() {
+                    joined.push(part);
+                }
+                return joined;
+            }
+            let Some(name) = cursor.file_name() else {
+                return path.to_path_buf();
+            };
+            let Some(parent) = cursor.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                return path.to_path_buf();
+            };
+            tail.push(name.to_os_string());
+            cursor = parent;
+        }
+    }
+
+    fn same_canonical_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+        canonical_identity(left) == canonical_identity(right)
+    }
+
+    fn canonical_path_starts_with(child: &std::path::Path, root: &std::path::Path) -> bool {
+        canonical_identity(child).starts_with(canonical_identity(root))
+    }
+
+    /// Best-effort directory symlink/junction. Returns `false` when the host
+    /// refuses (on Windows symlink creation needs Developer Mode or an elevated
+    /// token), so capability-dependent cases can be skipped explicitly instead
+    /// of silently disappearing behind `#[cfg(unix)]`.
+    fn try_symlink_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn local_burst_safe_agent_fence_fails_closed_without_default_output_root() {
+        let root = unique_local_burst_test_dir("fence-none");
+        let app_data_dir = root.join("app-data");
+        let outside = root.join("user-folder").join("bursts");
+        std::fs::create_dir_all(&app_data_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // The fence takes the literal absolute paths a caller passes. On Windows
+        // `std::fs::canonicalize` returns a `\\?\C:\...` verbatim path, which
+        // the shared local-file sandbox deliberately refuses (it only accepts
+        // drive-letter rooted paths), so inputs stay literal and path identity is
+        // compared canonically below instead of by string equality.
+        let outside_input = outside.to_string_lossy().into_owned();
+
+        // No default output root configured: the fence still applies instead of
+        // admitting every directory on the machine.
+        for configured_root in [None, Some(""), Some("   ")] {
+            let err = validate_local_burst_safe_agent_input(
+                &app_data_dir,
+                configured_root,
+                &json!({"input_dir": outside_input}),
+                false,
+            )
+            .expect_err("input outside the authorized workspace must be denied");
+            assert!(err.contains("LOCAL_BURST_SAFE_PATH_DENIED"), "{err}");
+        }
+
+        // app_data_dir stays authorized, so a plan inside it still works.
+        let inside = app_data_dir.join("bursts");
+        std::fs::create_dir_all(&inside).unwrap();
+        let inside_input = inside.to_string_lossy().into_owned();
+        let (resolved_input, resolved_output) = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            None,
+            &json!({"input_dir": inside_input}),
+            false,
+        )
+        .expect("app_data_dir stays inside the authorized workspace");
+        assert!(
+            same_canonical_path(&resolved_input, &inside),
+            "unexpected resolved input: {resolved_input:?}"
+        );
+        assert!(
+            same_canonical_path(&resolved_output, &inside),
+            "unexpected resolved output: {resolved_output:?}"
+        );
+
+        // A not-yet-existing output_dir keeps its literal tail and stays inside
+        // the authorized workspace.
+        let nested_new_output = inside.join("nested").join("new-output");
+        assert!(!nested_new_output.exists());
+        let (_, resolved_new_output) = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            None,
+            &json!({
+                "input_dir": inside_input,
+                "output_dir": nested_new_output.to_string_lossy(),
+            }),
+            true,
+        )
+        .expect("a not-yet-existing output_dir inside app_data_dir is authorized");
+        assert!(
+            canonical_path_starts_with(&resolved_new_output, &inside),
+            "unexpected nested output: {resolved_new_output:?}"
+        );
+
+        // ...while a not-yet-existing output_dir outside the workspace is denied
+        // even though its leaf cannot be canonicalized.
+        let outside_new_output = root.join("outside-new-output");
+        assert!(!outside_new_output.exists());
+        let err = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            None,
+            &json!({
+                "input_dir": inside_input,
+                "output_dir": outside_new_output.to_string_lossy(),
+            }),
+            true,
+        )
+        .expect_err("a not-yet-existing output_dir outside the workspace must be denied");
+        assert!(err.contains("LOCAL_BURST_SAFE_PATH_DENIED"), "{err}");
+
+        // A symlinked ancestor must not smuggle a missing output_dir outside the
+        // workspace. Directory symlinks need extra privileges on Windows, so this
+        // single case is skipped only when the host refuses to create the link.
+        let escape_via_symlink = root.join("link-to-outside");
+        if try_symlink_dir(&outside, &escape_via_symlink) {
+            let err = validate_local_burst_safe_agent_input(
+                &app_data_dir,
+                None,
+                &json!({
+                    "input_dir": inside_input,
+                    "output_dir": escape_via_symlink
+                        .join("nested")
+                        .join("new-output")
+                        .to_string_lossy(),
+                }),
+                true,
+            )
+            .expect_err("symlinked ancestor escape must be denied");
+            assert!(err.contains("LOCAL_BURST_SAFE_PATH_DENIED"), "{err}");
+        }
+
+        // A configured default output root re-opens exactly that root.
+        let configured_root = root.join("configured-out-root");
+        let configured_inside = configured_root.join("collection").join("bursts");
+        std::fs::create_dir_all(&configured_inside).unwrap();
+        let (resolved_configured_input, _) = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            Some(configured_root.to_string_lossy().as_ref()),
+            &json!({"input_dir": configured_inside.to_string_lossy()}),
+            false,
+        )
+        .expect("configured default output root must be authorized");
+        assert!(
+            canonical_path_starts_with(&resolved_configured_input, &configured_root),
+            "unexpected configured input: {resolved_configured_input:?}"
+        );
+
+        // A relative or `..` configured root is ignored, not trusted.
+        let roots = local_burst_safe_authorized_roots(&app_data_dir, Some("../escape"));
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert!(
+            same_canonical_path(&roots[0], &app_data_dir),
+            "unexpected authorized roots: {roots:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_burst_safe_agent_projection_stays_bounded_and_path_free() {
+        let orphan = insar_s1_safe::LocalBurstOrphanEntry {
+            path: "/Users/someone/secret/bursts/orphan_only.tiff".to_string(),
+            kind: insar_s1_safe::LocalBurstOrphanKind::MissingXml,
+            reason: "missing paired .xml metadata for 'orphan_only'".to_string(),
+        };
+        let orphan_files = vec![orphan; 30];
+        let plan = insar_s1_safe::LocalBurstSafePlanReport {
+            input_dir: "/Users/someone/secret/bursts".to_string(),
+            output_dir: "/Users/someone/secret/bursts".to_string(),
+            discovered_pair_count: 2,
+            valid_burst_count: 2,
+            orphan_files,
+            orphan_files_truncated: 170,
+            planned_safe_count: 0,
+            existing_safe_count: 0,
+            groups: Vec::new(),
+            planning_errors: Vec::new(),
+            source_files_preserved: true,
+        };
+        let projected = summarize_local_burst_safe_plan_for_agent(&plan);
+        assert_eq!(projected["orphan_count"], 200);
+        assert_eq!(projected["orphan_truncated"], true);
+        assert_eq!(
+            projected["orphan_samples"].as_array().unwrap().len(),
+            LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT
+        );
+        assert_eq!(
+            projected["orphan_samples"][0]["file_name"],
+            "orphan_only.tiff"
+        );
+        let text = projected.to_string();
+        assert!(!text.contains("someone"), "absolute path leaked: {text}");
+        assert!(!text.contains("secret"));
+    }
 
     #[test]
     fn local_raster_projection_keeps_metadata_and_removes_paths() {
@@ -8666,13 +9360,42 @@ data: [DONE]
         let application = AgentApplication(Arc::new(svc_inner));
         let svc = DesktopGeeAgentService { inner: application };
         let tools = svc.application_extension_tools();
-        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools + 1 open_geodata_query + 2 controlled web tools (web_search, web_fetch)
-        assert_eq!(tools.len(), 23);
+        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 2 local Burst->.SAFE tools
+        // + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools
+        // + 1 open_geodata_query + 2 controlled web tools (web_search, web_fetch)
+        assert_eq!(tools.len(), 25);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
         assert!(tools.iter().any(|t| t.name == "web_search"));
         assert!(tools.iter().any(|t| t.name == "web_fetch"));
+        // The two local Burst -> .SAFE tools are registered and their envelopes
+        // pass the run safe_value gate (a denied path still answers with a
+        // structured, path-free envelope instead of throwing).
+        for tool_id in [
+            "plan_local_s1_burst_safe",
+            "reconstruct_local_s1_burst_safe",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == tool_id)
+                .unwrap_or_else(|| panic!("{tool_id} registered"));
+            assert_eq!(tool.parameters["required"], json!(["input_dir"]));
+        }
+        let denied_burst_plan = svc
+            .application_call_extension_tool(
+                "plan_local_s1_burst_safe",
+                &json!({ "input_dir": root.join("outside-or-missing").to_string_lossy() }),
+            )
+            .expect("plan_local_s1_burst_safe handled")
+            .expect("plan_local_s1_burst_safe envelope");
+        assert_eq!(denied_burst_plan["ok"], false);
+        assert_eq!(denied_burst_plan["tool_id"], "plan_local_s1_burst_safe");
+        assert_eq!(
+            insar_agent::run::safe_value(&denied_burst_plan)
+                .expect("local burst plan envelope passes safe_value"),
+            denied_burst_plan
+        );
 
         let aoi_check = svc
             .application_call_extension_tool(
@@ -9981,9 +10704,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 13 base non-plugin tools (including web_search + web_fetch; no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 15 base non-plugin tools (including web_search + web_fetch + local S1 burst SAFE tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 13, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 15, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -10055,7 +10778,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 21);
+        assert_eq!(svc.application_extension_tools().len(), 23);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -10064,7 +10787,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 22);
+        assert_eq!(svc.application_extension_tools().len(), 24);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -10077,7 +10800,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 23);
+        assert_eq!(svc.application_extension_tools().len(), 25);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -10117,7 +10840,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 15);
+        assert_eq!(svc.application_extension_tools().len(), 17);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -10137,7 +10860,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 13);
+        assert_eq!(svc.application_extension_tools().len(), 15);
 
         // Disabling controlled web search removes BOTH web_search and web_fetch tools + prompt section cleanly
         crate::web_tools::save_web_search_settings_at(
@@ -10149,7 +10872,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_disabled = svc.application_extension_tools();
-        assert_eq!(tools_web_disabled.len(), 11);
+        assert_eq!(tools_web_disabled.len(), 13);
         assert!(!tools_web_disabled
             .iter()
             .any(|t| t.name == "web_search" || t.name == "web_fetch"));
@@ -10167,7 +10890,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_reenabled = svc.application_extension_tools();
-        assert_eq!(tools_web_reenabled.len(), 13);
+        assert_eq!(tools_web_reenabled.len(), 15);
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_search"));
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_fetch"));
 
@@ -10561,6 +11284,21 @@ data: [DONE]
             proxy_policy_from_network_settings(&manual),
             ProxyPolicy::Manual(_)
         ));
+
+        // AI model provider channels stay on System proxy under remote-sensing Direct
+        // defaults (Smart Split & All Direct) and honor explicit Manual proxy.
+        assert_eq!(
+            resolve_ai_model_proxy_mode(&direct),
+            insar_core::ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_ai_model_proxy_mode(&auto),
+            insar_core::ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_ai_model_proxy_mode(&manual),
+            insar_core::ResolvedProxyPolicy::Manual("http://127.0.0.1:7890".to_owned())
+        );
     }
 
     #[test]
@@ -10584,6 +11322,36 @@ data: [DONE]
         );
         assert_eq!(batch["ok"], true, "{batch}");
         assert_eq!(batch["files"].as_array().unwrap().len(), 2, "{batch}");
+    }
+
+    #[test]
+    fn skill_file_collection_skips_python_bytecode_caches() {
+        for (skill_id, rel, _) in EMBEDDED_BUILTIN_SKILLS {
+            assert!(
+                !rel.contains("__pycache__") && !rel.ends_with(".pyc") && !rel.ends_with(".pyo"),
+                "embedded builtin skill leaks python bytecode cache: {skill_id}/{rel}"
+            );
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("eostage-skill-cache-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("scripts/__pycache__")).unwrap();
+        std::fs::write(base.join("SKILL.md"), "# skill\n").unwrap();
+        std::fs::write(base.join("scripts/run.py"), "print('ok')\n").unwrap();
+        std::fs::write(
+            base.join("scripts/__pycache__/run.cpython-313.pyc"),
+            [0xff_u8, 0xfe, 0x00],
+        )
+        .unwrap();
+        std::fs::write(base.join("scripts/stale.pyc"), [0xff_u8, 0xfe]).unwrap();
+
+        let files = collect_relative_skill_files(&base);
+        assert_eq!(
+            files,
+            vec!["SKILL.md".to_owned(), "scripts/run.py".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -10771,7 +11539,7 @@ data: [DONE]
             );
         }
 
-        // Also prove updated GEE prompt + all 23 tools (including advisor, preflight, disaster, geo_vector, AOI guard, open_geodata_query & web_search/web_fetch) pass all 4 protocols
+        // Also prove updated GEE prompt + all 25 tools (including advisor, preflight, disaster, geo_vector, AOI guard, open_geodata_query, web_search/web_fetch and the two local Burst->.SAFE tools) pass all 4 protocols
         for plugin_id in [
             "eostage-gee-plugin",
             "eostage-gdal-stream-plugin",
@@ -10787,9 +11555,15 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 23);
+        assert_eq!(gee_tools.len(), 25);
         assert!(gee_tools.iter().any(|t| t.name == "web_search"));
         assert!(gee_tools.iter().any(|t| t.name == "web_fetch"));
+        assert!(gee_tools
+            .iter()
+            .any(|t| t.name == "plan_local_s1_burst_safe"));
+        assert!(gee_tools
+            .iter()
+            .any(|t| t.name == "reconstruct_local_s1_burst_safe"));
         let gee_msgs = vec![
             Message {
                 role: "system".into(),
@@ -10980,6 +11754,31 @@ data: [DONE]
             .as_str()
             .unwrap()
             .contains("COPERNICUS/S2_SR_HARMONIZED"));
+    }
+
+    #[test]
+    fn ecmwf_open_data_embeds_extensionless_license_and_notice() {
+        // PR #146 thread PRRT_kwDOV-KneM7HzSBA: standalone embedded fallback must
+        // keep resolving the extensionless LICENSE and NOTICE files.
+        let embedded_files = embedded_builtin_skill_files("ecmwf-open-data");
+        for expected in ["SKILL.md", "LICENSE", "NOTICE"] {
+            assert!(
+                embedded_files.iter().any(|f| f == expected),
+                "embedded ecmwf-open-data files missing {expected}: {embedded_files:?}"
+            );
+        }
+        let license = read_embedded_builtin_skill_file("ecmwf-open-data", "LICENSE")
+            .expect("embedded ecmwf-open-data/LICENSE present");
+        assert!(
+            license.contains("Apache License"),
+            "unexpected embedded LICENSE body: {license}"
+        );
+        let notice = read_embedded_builtin_skill_file("ecmwf-open-data", "NOTICE")
+            .expect("embedded ecmwf-open-data/NOTICE present");
+        assert!(
+            notice.contains("European Centre for Medium-Range Weather Forecasts"),
+            "unexpected embedded NOTICE body: {notice}"
+        );
     }
 
     #[test]
@@ -14322,6 +15121,457 @@ data: [DONE]
             .unwrap()
             .unwrap()
             .is_empty());
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_s1_burst_safe_agent_tools_are_registered_and_enforce_authorized_directory_fence() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-agent-local-burst-safe-fence-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let authorized_workspace = root.join("authorized_workspace");
+        let outside_dir = root.join("outside_unauthorized");
+        std::fs::create_dir_all(&authorized_workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("data/fixture.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        let tools = svc.application_extension_tools();
+        assert!(tools.iter().any(|t| t.name == "plan_local_s1_burst_safe"));
+        assert!(tools
+            .iter()
+            .any(|t| t.name == "reconstruct_local_s1_burst_safe"));
+
+        // Authorized-directory fence rejects directories outside configured_root
+        let outside_err = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            Some(authorized_workspace.to_string_lossy().as_ref()),
+            &json!({ "input_dir": outside_dir.to_string_lossy() }),
+            false,
+        )
+        .expect_err("outside directory must be rejected by authorized-directory fence");
+        assert!(outside_err.contains("LOCAL_BURST_SAFE_PATH_DENIED"));
+
+        // Sensitive system directories and relative traversal paths are rejected
+        let sensitive_err = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            None,
+            &json!({ "input_dir": "/etc" }),
+            false,
+        )
+        .expect_err("sensitive system dir must be rejected");
+        assert!(sensitive_err.contains("LOCAL_BURST_SAFE_PATH_DENIED"));
+
+        let rel_err = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            None,
+            &json!({ "input_dir": "../escape" }),
+            false,
+        )
+        .expect_err("relative path must be rejected");
+        assert!(rel_err.contains("LOCAL_BURST_SAFE_PATH_DENIED"));
+
+        // Path inside authorized workspace succeeds
+        let (resolved_in, resolved_out) = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            Some(authorized_workspace.to_string_lossy().as_ref()),
+            &json!({ "input_dir": authorized_workspace.to_string_lossy() }),
+            false,
+        )
+        .expect("authorized workspace path must succeed");
+        assert_eq!(resolved_in, resolved_out);
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Single-burst ASF-wrapped SLC-BURST XML fixture with complete `<product>`,
+    /// `<calibration>` and `<noise>` subtrees. A fixture without `<calibration>`
+    /// or `<noise>` fails closed with `MissingRequiredMetadata`, which is exactly
+    /// the defect round-1 shipped: the tool call returned no `.SAFE` at all.
+    fn local_burst_complete_fixture_xml() -> String {
+        const LINES_PER_BURST: u32 = 4;
+        const SAMPLES_PER_BURST: u32 = 4;
+        const AZ_INTERVAL: f64 = 0.002_055_556;
+        const ORBIT: u32 = 41_398;
+        const DATA_TAKE: u32 = 327_029;
+        const REL_BURST_ID: u32 = 53_831;
+        const SLANT_RANGE_TIME: f64 = 5.33e-3;
+        const RANGE_SAMPLING_RATE: f64 = 6.434_523_812_571_428e7;
+        const ANX_TIME: f64 = 1_520.0;
+
+        let first_az = insar_s1_safe::UtcTimestamp::parse("2022-01-10T11:15:20.000000")
+            .expect("fixture azimuth time");
+        let as_of = |offset: f64| -> String {
+            first_az
+                .add_seconds(offset)
+                .expect("fixture offset")
+                .format_iso_micros()
+        };
+        let start_iso = first_az.format_iso_micros();
+        let stop_iso = first_az
+            .add_seconds(f64::from(LINES_PER_BURST - 1) * AZ_INTERVAL)
+            .expect("fixture stop time")
+            .format_iso_micros();
+        let total_lines = LINES_PER_BURST;
+
+        let orbit_xml: String = [-120.0, -55.0, 0.0, 55.0, 120.0]
+            .iter()
+            .map(|offset| {
+                format!(
+                    "<orbit><time>{}</time><frame>Earth Fixed</frame>\
+                     <position><x>1000.0</x><y>2000.0</y><z>3000.0</z></position>\
+                     <velocity><x>1.0</x><y>2.0</y><z>3.0</z></velocity></orbit>",
+                    as_of(*offset)
+                )
+            })
+            .collect();
+        let attitude_xml: String = [-100.0, -40.0, 0.0, 40.0, 100.0]
+            .iter()
+            .map(|offset| {
+                format!(
+                    "<attitude><time>{}</time><frame>Earth Fixed</frame>\
+                     <q0>0.5</q0><q1>0.5</q1><q2>0.5</q2><q3>0.5</q3></attitude>",
+                    as_of(*offset)
+                )
+            })
+            .collect();
+        let mut fm_xml = String::new();
+        let mut dc_xml = String::new();
+        let mut ap_xml = String::new();
+        for offset in [-20.0, -4.0, 0.0, 4.0, 20.0] {
+            let t = as_of(offset);
+            fm_xml.push_str(&format!(
+                "<azimuthFmRate><azimuthTime>{t}</azimuthTime>\
+                 <t0>{SLANT_RANGE_TIME:.10e}</t0>\
+                 <azimuthFmRatePolynomial count=\"3\">-2000.0 10.0 -0.1</azimuthFmRatePolynomial>\
+                 </azimuthFmRate>"
+            ));
+            dc_xml.push_str(&format!(
+                "<dcEstimate><azimuthTime>{t}</azimuthTime>\
+                 <t0>{SLANT_RANGE_TIME:.10e}</t0>\
+                 <geometryDcPolynomial count=\"3\">0.0 0.0 0.0</geometryDcPolynomial>\
+                 </dcEstimate>"
+            ));
+            ap_xml.push_str(&format!(
+                "<antennaPattern><swath>IW2</swath><azimuthTime>{t}</azimuthTime>\
+                 <slantRangeTime count=\"2\">{SLANT_RANGE_TIME:.10e} 0.006</slantRangeTime>\
+                 <elevationAngle count=\"2\">30.0 35.0</elevationAngle>\
+                 <elevationPattern count=\"2\">1.0 1.0</elevationPattern>\
+                 </antennaPattern>"
+            ));
+        }
+
+        // Outer burst lines are edge-invalid (`-1`), interior lines carry samples.
+        let first_valid: Vec<&str> = (0..LINES_PER_BURST)
+            .map(|r| {
+                if r == 0 || r + 1 == LINES_PER_BURST {
+                    "-1"
+                } else {
+                    "1"
+                }
+            })
+            .collect();
+        let last_valid: Vec<String> = (0..LINES_PER_BURST)
+            .map(|r| {
+                if r == 0 || r + 1 == LINES_PER_BURST {
+                    "-1".to_string()
+                } else {
+                    (SAMPLES_PER_BURST - 2).to_string()
+                }
+            })
+            .collect();
+        let bursts_xml = format!(
+            "<burst><azimuthTime>{start_iso}</azimuthTime>\
+             <azimuthAnxTime>{ANX_TIME:.12e}</azimuthAnxTime>\
+             <sensingTime>{start_iso}</sensingTime>\
+             <byteOffset>0</byteOffset>\
+             <firstValidSample count=\"{LINES_PER_BURST}\">{}</firstValidSample>\
+             <lastValidSample count=\"{LINES_PER_BURST}\">{}</lastValidSample>\
+             <burstId absolute=\"{}\">{REL_BURST_ID}</burstId></burst>",
+            first_valid.join(" "),
+            last_valid.join(" "),
+            100_000_000u64 + u64::from(REL_BURST_ID),
+        );
+
+        // (num_bursts + 1) geolocation grid lines x 2 pixels, matching the
+        // stitched grid so the reconstructor can remap every point.
+        let mut geo_xml = String::new();
+        for edge in 0..=1u32 {
+            let line = edge * LINES_PER_BURST;
+            let lat = 35.0 + f64::from(edge) * 0.15;
+            for px in [0u32, SAMPLES_PER_BURST - 1] {
+                let lon = 120.8 + if px == 0 { 0.0 } else { 0.7 };
+                geo_xml.push_str(&format!(
+                    "<geolocationGridPoint><azimuthTime>{start_iso}</azimuthTime>\
+                     <slantRangeTime>{SLANT_RANGE_TIME:.10e}</slantRangeTime>\
+                     <line>{line}</line><pixel>{px}</pixel>\
+                     <latitude>{lat:.6}</latitude><longitude>{lon:.6}</longitude>\
+                     <height>12.5</height><incidenceAngle>34.0</incidenceAngle>\
+                     <elevationAngle>30.0</elevationAngle></geolocationGridPoint>"
+                ));
+            }
+        }
+
+        let mut calibration_vectors = String::new();
+        let mut noise_range_vectors = String::new();
+        for edge in 0..=1u32 {
+            let line = edge * LINES_PER_BURST;
+            let px_last = SAMPLES_PER_BURST - 1;
+            calibration_vectors.push_str(&format!(
+                "<calibrationVector><azimuthTime>{start_iso}</azimuthTime>\
+                 <line>{line}</line><pixel count=\"2\">0 {px_last}</pixel>\
+                 <sigmaNought count=\"2\">1.0 1.1</sigmaNought>\
+                 <betaNought count=\"2\">1.0 1.1</betaNought>\
+                 <gamma count=\"2\">1.0 1.1</gamma>\
+                 <dn count=\"2\">1.0 1.1</dn></calibrationVector>"
+            ));
+            noise_range_vectors.push_str(&format!(
+                "<noiseRangeVector><azimuthTime>{start_iso}</azimuthTime>\
+                 <line>{line}</line><pixel count=\"2\">0 {px_last}</pixel>\
+                 <noiseRangeLut count=\"2\">2.0e+02 2.2e+02</noiseRangeLut>\
+                 </noiseRangeVector>"
+            ));
+        }
+
+        let ads_header = |tag: &str| {
+            format!(
+                "<{tag}><missionId>S1A</missionId><productType>SLC</productType>\
+                 <polarisation>VV</polarisation><mode>IW</mode><swath>IW2</swath>\
+                 <startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime>\
+                 <absoluteOrbitNumber>{ORBIT}</absoluteOrbitNumber>\
+                 <missionDataTakeId>{DATA_TAKE}</missionDataTakeId>\
+                 <imageNumber>001</imageNumber></{tag}>"
+            )
+        };
+
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <burst><manifest><metadataSection>\
+               <metadataObject ID=\"processing\"><metadataWrap><xmlData>\
+                 <safe:processing name=\"SLC Post Processing\">\
+                   <safe:facility name=\"ASF\">\
+                     <safe:software name=\"Sentinel-1 IPF\" version=\"003.71\"/>\
+                   </safe:facility></safe:processing>\
+               </xmlData></metadataWrap></metadataObject>\
+               <metadataObject ID=\"measurementOrbitReference\"><metadataWrap><xmlData>\
+                 <safe:orbitReference>\
+                   <safe:relativeOrbitNumber type=\"start\">123</safe:relativeOrbitNumber>\
+                   <safe:relativeOrbitNumber type=\"stop\">123</safe:relativeOrbitNumber>\
+                   <safe:cycleNumber>210</safe:cycleNumber>\
+                 </safe:orbitReference></xmlData></metadataWrap></metadataObject>\
+             </metadataSection></manifest><metadata>\
+             <product source_filename=\"LOCAL_BURST_FIXTURE\">\
+               {product_ads}\
+               <generalAnnotation>\
+                 <productInformation>\
+                   <pass>Ascending</pass><timelinessCategory>Fast-24h</timelinessCategory>\
+                   <platformHeading>-10.5</platformHeading><projection>Slant Range</projection>\
+                   <rangeSamplingRate>{RANGE_SAMPLING_RATE:.10e}</rangeSamplingRate>\
+                   <radarFrequency>5.405000454334350e+09</radarFrequency>\
+                   <azimuthSteeringRate>1.590368784000000e+00</azimuthSteeringRate>\
+                 </productInformation>\
+                 <orbitList count=\"5\">{orbit_xml}</orbitList>\
+                 <attitudeList count=\"5\">{attitude_xml}</attitudeList>\
+                 <azimuthFmRateList count=\"5\">{fm_xml}</azimuthFmRateList>\
+               </generalAnnotation>\
+               <imageAnnotation><imageInformation>\
+                 <productFirstLineUtcTime>{start_iso}</productFirstLineUtcTime>\
+                 <productLastLineUtcTime>{stop_iso}</productLastLineUtcTime>\
+                 <ascendingNodeTime>2022-01-10T10:50:00.000000</ascendingNodeTime>\
+                 <anchorTime>{start_iso}</anchorTime>\
+                 <productComposition>Slice</productComposition><sliceNumber>1</sliceNumber>\
+                 <sliceList count=\"0\"/><sliceProductFlag>true</sliceProductFlag>\
+                 <slantRangeTime>{SLANT_RANGE_TIME:.10e}</slantRangeTime>\
+                 <pixelValue>Complex</pixelValue>\
+                 <outputPixels>16 bit Signed Integer</outputPixels>\
+                 <rangePixelSpacing>2.329562e+00</rangePixelSpacing>\
+                 <azimuthPixelSpacing>1.395125e+01</azimuthPixelSpacing>\
+                 <azimuthTimeInterval>{AZ_INTERVAL:.12e}</azimuthTimeInterval>\
+                 <azimuthFrequency>4.864863102995529e+02</azimuthFrequency>\
+                 <numberOfSamples>{SAMPLES_PER_BURST}</numberOfSamples>\
+                 <numberOfLines>{total_lines}</numberOfLines>\
+                 <imageStatistics>\
+                   <outputDataMean><re>0.0</re><im>0.0</im></outputDataMean>\
+                   <outputDataStdDev><re>0.0</re><im>0.0</im></outputDataStdDev>\
+                 </imageStatistics>\
+               </imageInformation></imageAnnotation>\
+               <dopplerCentroid><dcEstimateList count=\"5\">{dc_xml}</dcEstimateList></dopplerCentroid>\
+               <antennaPattern><antennaPatternList count=\"5\">{ap_xml}</antennaPatternList></antennaPattern>\
+               <swathTiming>\
+                 <linesPerBurst>{LINES_PER_BURST}</linesPerBurst>\
+                 <samplesPerBurst>{SAMPLES_PER_BURST}</samplesPerBurst>\
+                 <burstList count=\"1\">{bursts_xml}</burstList>\
+               </swathTiming>\
+               <geolocationGrid>\
+                 <geolocationGridPointList count=\"4\">{geo_xml}</geolocationGridPointList>\
+               </geolocationGrid>\
+             </product>\
+             <calibration>\
+               {calibration_ads}\
+               <calibrationInformation><absoluteCalibrationConstant>1.0</absoluteCalibrationConstant></calibrationInformation>\
+               <calibrationVectorList count=\"2\">{calibration_vectors}</calibrationVectorList>\
+             </calibration>\
+             <noise>\
+               {noise_ads}\
+               <noiseRangeVectorList count=\"2\">{noise_range_vectors}</noiseRangeVectorList>\
+               <noiseAzimuthVectorList count=\"1\"><noiseAzimuthVector>\
+                 <swath>IW2</swath><firstAzimuthLine>0</firstAzimuthLine>\
+                 <firstRangeSample>0</firstRangeSample>\
+                 <lastAzimuthLine>{last_azimuth_line}</lastAzimuthLine>\
+                 <lastRangeSample>{last_range_sample}</lastRangeSample>\
+                 <line count=\"2\">0 {LINES_PER_BURST}</line>\
+                 <noiseAzimuthLut count=\"2\">1.000 1.050</noiseAzimuthLut>\
+               </noiseAzimuthVector></noiseAzimuthVectorList>\
+             </noise>\
+             </metadata></burst>",
+            product_ads = ads_header("adsHeader"),
+            calibration_ads = ads_header("adsHeader"),
+            noise_ads = ads_header("adsHeader"),
+            last_azimuth_line = total_lines - 1,
+            last_range_sample = SAMPLES_PER_BURST - 1,
+        )
+    }
+
+    /// Writes the complete synthetic Burst fixture (`7.tiff` + `7.xml`) that
+    /// `plan_local_s1_burst_safe` / `reconstruct_local_s1_burst_safe` can turn
+    /// into a verified `.SAFE` directory.
+    fn write_local_burst_complete_fixture(burst_dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        const LINES_PER_BURST: u32 = 4;
+        const SAMPLES_PER_BURST: u32 = 4;
+        std::fs::create_dir_all(burst_dir).expect("create burst dir");
+        let xml_path = burst_dir.join("7.xml");
+        let tiff_path = burst_dir.join("7.tiff");
+        std::fs::write(&xml_path, local_burst_complete_fixture_xml()).expect("write fixture xml");
+        let spec = insar_s1_safe::MeasurementTiffSpec::new(SAMPLES_PER_BURST, LINES_PER_BURST);
+        let file = std::fs::File::create(&tiff_path).expect("create fixture tiff");
+        let mut writer =
+            insar_s1_safe::MeasurementTiffWriter::new(file, &spec).expect("init fixture tiff");
+        for row_index in 0..LINES_PER_BURST {
+            let mut row = Vec::with_capacity((SAMPLES_PER_BURST as usize) * 4);
+            for col in 0..SAMPLES_PER_BURST {
+                let re: i16 = 100 + (row_index as i16) * 7 + (col as i16) * 3;
+                let im: i16 = -(row_index as i16) * 5 - (col as i16) * 2;
+                row.extend_from_slice(&re.to_le_bytes());
+                row.extend_from_slice(&im.to_le_bytes());
+            }
+            writer.write_row(&row).expect("write fixture tiff row");
+        }
+        let _ = writer.finish().expect("finish fixture tiff");
+        (xml_path, tiff_path)
+    }
+
+    #[test]
+    fn local_s1_burst_safe_agent_reconstruct_requires_approval_and_projects_path_free_result() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-agent-local-burst-safe-exec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bursts_dir = root.join("bursts");
+        let burst_sub = bursts_dir.join("S1_053831_IW2_20220110T111520_VV_4066-BURST");
+        let (xml_path, tiff_path) = write_local_burst_complete_fixture(&burst_sub);
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("fixture.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        // 1. Dry-run plan tool runs read-only without approval
+        let plan_res = svc
+            .application_call_extension_tool(
+                "plan_local_s1_burst_safe",
+                &json!({ "input_dir": bursts_dir.to_string_lossy() }),
+            )
+            .expect("plan handled")
+            .expect("plan ok");
+        assert_eq!(plan_res["ok"], true, "{plan_res:?}");
+        assert_eq!(plan_res["plan"]["planned_safe_count"], 1);
+        assert_eq!(plan_res["plan"]["source_files_preserved"], true);
+        // The Agent projection is path-free: only counts and basename samples.
+        assert_eq!(plan_res["plan"]["orphan_count"], 0);
+        assert!(!plan_res
+            .to_string()
+            .contains(&bursts_dir.to_string_lossy().to_string()));
+
+        // 2. Reconstruct without persisted approval is refused
+        let unapproved = svc
+            .application_call_extension_tool(
+                "reconstruct_local_s1_burst_safe",
+                &json!({ "input_dir": bursts_dir.to_string_lossy() }),
+            )
+            .expect("reconstruct handled")
+            .expect("reconstruct refusal envelope");
+        assert_eq!(unapproved["ok"], false);
+
+        // 3. Reconstruct with persisted approval writes .SAFE and preserves original Burst files
+        let approved_input = approve_test_extension_call(
+            &svc,
+            "reconstruct_local_s1_burst_safe",
+            json!({ "input_dir": bursts_dir.to_string_lossy(), "overwrite_existing": false }),
+        );
+        let exec_res = svc
+            .application_call_extension_tool("reconstruct_local_s1_burst_safe", &approved_input)
+            .expect("reconstruct handled")
+            .expect("reconstruct ok");
+        assert_eq!(exec_res["ok"], true, "{exec_res:?}");
+        assert_eq!(exec_res["result"]["source_files_preserved"], true);
+        // A real .SAFE is produced: one created deliverable, nothing failed.
+        assert_eq!(
+            exec_res["result"]["failed_count"], 0,
+            "reconstruction must not fail: {exec_res:?}"
+        );
+        assert_eq!(exec_res["result"]["created_count"], 1, "{exec_res:?}");
+        let created = exec_res["result"]["created_safe_dirs"]
+            .as_array()
+            .expect("created_safe_dirs array");
+        assert_eq!(created.len(), 1);
+        let safe_name = created[0]["safe_name"]
+            .as_str()
+            .expect("created deliverable carries a safe_name");
+        assert!(
+            safe_name.ends_with(".SAFE"),
+            "unexpected safe_name: {safe_name}"
+        );
+        // The .SAFE directory really exists on disk in the Burst directory.
+        let safe_dir = bursts_dir.join(safe_name);
+        assert!(safe_dir.is_dir(), "missing .SAFE at {}", safe_dir.display());
+        assert!(safe_dir.join("manifest.safe").is_file());
+        assert!(safe_dir.join("measurement").is_dir());
+        // Safe-name identifiers only: no absolute path leaks to the model.
+        let projected = exec_res.to_string();
+        assert!(
+            !projected.contains(&bursts_dir.to_string_lossy().to_string()),
+            "absolute Burst directory leaked into the Agent projection: {projected}"
+        );
+        assert!(!projected.contains(&root.to_string_lossy().to_string()));
+        assert!(
+            !projected.contains("[local]"),
+            "path scrubbing leaked: {projected}"
+        );
+        // The original Burst sources are untouched.
+        assert!(tiff_path.exists() && xml_path.exists());
+
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

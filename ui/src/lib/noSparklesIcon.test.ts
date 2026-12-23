@@ -16,7 +16,7 @@ function collectSourceFiles(dir: string): string[] {
     if (!entry.isFile()) continue;
     if (!/\.(ts|tsx)$/.test(entry.name)) continue;
     if (/\.test\.(ts|tsx)$/.test(entry.name)) continue;
-    if (entry.name === "geoscienceSkillsCatalog.ts") continue;
+    if (entry.name === "geoscienceSkillsCatalog.ts" || entry.name === "geoscienceSkillsPayloads.ts") continue;
     files.push(full);
   }
   return files;

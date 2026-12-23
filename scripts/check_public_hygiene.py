@@ -423,14 +423,15 @@ def main() -> int:
                     if "EOStage Contributors" in combined_lic:
                         errors.append(f"ui/public/skills/{sid}: third-party LICENSE wrongly names EOStage Contributors")
 
-    # 2b. Verify every bundledFileContents entry in geoscienceSkillsCatalog.ts exists on disk (fail-closed)
+    # 2b. Verify every bundledFileContents entry in geoscienceSkillsCatalog.ts / geoscienceSkillsPayloads.ts exists on disk (fail-closed)
     catalog_ts_path = ROOT / "ui/src/lib/geoscienceSkillsCatalog.ts"
+    payloads_ts_path = ROOT / "ui/src/lib/geoscienceSkillsPayloads.ts"
     if not catalog_ts_path.is_file():
         errors.append("ui/src/lib/geoscienceSkillsCatalog.ts: missing generated skills catalog")
     else:
         ts_raw = catalog_ts_path.read_text(encoding="utf-8")
         ts_match = re.search(
-            r"export\s+const\s+GEOSCIENCE_SKILL_PACKAGES\s*:\s*readonly\s+GeoscienceSkillPackage\[\]\s*=\s*(\[\s*\{[\s\S]*\n\]);",
+            r"export\s+const\s+GEOSCIENCE_SKILL_PACKAGES\s*:\s*readonly\s+GeoscienceSkillPackage\[\]\s*=\s*(\[\s*\{[\s\S]*?\n\]);",
             ts_raw,
         )
         if not ts_match:
@@ -451,6 +452,33 @@ def main() -> int:
                 if sid == "radar-satellite-analysis" and "天气雷达" in json.dumps(pkg, ensure_ascii=False):
                     errors.append(
                         "ui/src/lib/geoscienceSkillsCatalog.ts: radar-satellite-analysis still contains weather-radar metadata"
+                    )
+
+    if not payloads_ts_path.is_file():
+        errors.append("ui/src/lib/geoscienceSkillsPayloads.ts: missing lazy-loaded skills payload chunk")
+    else:
+        pl_raw = payloads_ts_path.read_text(encoding="utf-8")
+        pl_match = re.search(
+            r"export\s+const\s+GEOSCIENCE_SKILL_PAYLOADS\s*:\s*Readonly<Record<string,\s*GeoscienceSkillPayload>>\s*=\s*(\{[\s\S]*\n\});",
+            pl_raw,
+        )
+        if not pl_match:
+            errors.append(
+                "ui/src/lib/geoscienceSkillsPayloads.ts: failed to parse GEOSCIENCE_SKILL_PAYLOADS map"
+            )
+        else:
+            ts_payloads = json.loads(pl_match.group(1))
+            if not ts_payloads:
+                errors.append("ui/src/lib/geoscienceSkillsPayloads.ts: GEOSCIENCE_SKILL_PAYLOADS is empty")
+            for sid, payload in ts_payloads.items():
+                for rel_file in payload.get("bundledFileContents", {}).keys():
+                    if not (ROOT / "ui/public/skills" / sid / rel_file).is_file():
+                        errors.append(
+                            f"ui/src/lib/geoscienceSkillsPayloads.ts: skill {sid!r} bundles deleted file {rel_file!r}"
+                        )
+                if sid == "radar-satellite-analysis" and "天气雷达" in json.dumps(payload, ensure_ascii=False):
+                    errors.append(
+                        "ui/src/lib/geoscienceSkillsPayloads.ts: radar-satellite-analysis still contains weather-radar metadata"
                     )
 
     # 2c. Verify eoAgentSuite.ts comments referencing Python scripts attribute GeoAgent or cite an existing file

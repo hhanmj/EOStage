@@ -324,6 +324,11 @@ pub(crate) fn provider_probe_targets() -> Vec<ProviderProbeTarget> {
                 .into(),
             site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
         },
+        ProviderProbeTarget {
+            id: "public_data",
+            endpoint: concat!("https://", "huggingface.co", "/").into(),
+            site: concat!("https://", "huggingface.co", "/"),
+        },
     ]
 }
 
@@ -373,6 +378,7 @@ pub(crate) fn probe_channel_for(id: &str) -> Option<insar_core::NetworkSourceCha
         "gee" => Some(insar_core::NetworkSourceChannel::Gee),
         "gacos" => Some(insar_core::NetworkSourceChannel::Gacos),
         "comet_licsar" => Some(insar_core::NetworkSourceChannel::CometLicsar),
+        "public_data" => Some(insar_core::NetworkSourceChannel::PublicData),
         _ => None,
     }
 }
@@ -993,6 +999,10 @@ mod tests {
             ProviderNetworkPolicy::system()
         );
         assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::PublicData, &direct),
+            ProviderNetworkPolicy::system()
+        );
+        assert_eq!(
             policy_for_channel(insar_core::NetworkSourceChannel::Earthdata, &direct),
             ProviderNetworkPolicy::direct()
         );
@@ -1064,6 +1074,7 @@ mod tests {
                 "gee",
                 "gacos",
                 "comet_licsar",
+                "public_data",
             ]
         );
         for target in &targets {
@@ -1169,6 +1180,10 @@ mod tests {
         );
         assert_eq!(
             probe_policy_for("gee", &direct),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(
+            probe_policy_for("public_data", &direct),
             insar_core::ProxyPolicy::System
         );
         for id in [
@@ -1561,6 +1576,46 @@ mod tests {
             insar_core::ProxyPolicy::Manual(
                 insar_core::ManualProxy::from_url("http://127.0.0.1:7897").unwrap()
             )
+        );
+    }
+
+    #[test]
+    fn deserializing_v013_9_channel_settings_preserves_overrides_and_defaults_public_data_to_system(
+    ) {
+        let old_json = r#"{
+            "proxy_enabled": false,
+            "proxy_url": "http://127.0.0.1:7890",
+            "global_mode": "direct",
+            "source_overrides": {
+                "gee": "system",
+                "bhoonidhi": "direct",
+                "earthdata": "follow_global",
+                "cdse": "manual",
+                "usgs_m2m": "follow_global",
+                "dem": "follow_global",
+                "gacos": "follow_global",
+                "mpc": "follow_global",
+                "comet_licsar": "system"
+            }
+        }"#;
+        let parsed: crate::ApplicationNetworkSettings = serde_json::from_str(old_json).unwrap();
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::Bhoonidhi, &parsed),
+            ProviderNetworkPolicy::direct()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::Cdse, &parsed).route(),
+            insar_core::ProxyPolicy::Manual(
+                insar_core::ManualProxy::from_url("http://127.0.0.1:7890").unwrap()
+            )
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::CometLicsar, &parsed),
+            ProviderNetworkPolicy::system()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::PublicData, &parsed),
+            ProviderNetworkPolicy::system()
         );
     }
 }

@@ -117,6 +117,84 @@ fn authorized_roots(configured: Option<&str>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Validate an existing real directory before revealing it in the OS file manager.
+///
+/// The renderer cannot ask the host to open an arbitrary directory: the target
+/// must be a real (non-symlink) directory outside sensitive trees, and it must
+/// either live inside the configured export root / Downloads / Documents or be
+/// an output directory this host itself recorded after a verified local write
+/// ([`VerifiedLocalOutputDirectories`]).
+pub fn validate_local_directory_action_target(
+    path: &str,
+    configured_root: Option<&str>,
+    approved_directories: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+        return Err("V3_LOCAL_DIRECTORY_INVALID_PATH".to_string());
+    }
+    let requested = PathBuf::from(trimmed);
+    if !requested.is_absolute() {
+        return Err("V3_LOCAL_DIRECTORY_INVALID_PATH".to_string());
+    }
+    let link_meta = std::fs::symlink_metadata(&requested)
+        .map_err(|_| "V3_LOCAL_DIRECTORY_NOT_FOUND".to_string())?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
+        return Err("V3_LOCAL_DIRECTORY_NOT_FOUND".to_string());
+    }
+    let resolved = canonical(&requested).ok_or("V3_LOCAL_DIRECTORY_NOT_FOUND")?;
+    if sensitive_reason(&requested) || sensitive_reason(&resolved) {
+        return Err("V3_LOCAL_DIRECTORY_SENSITIVE_DENIED".to_string());
+    }
+    let approved = approved_directories
+        .iter()
+        .any(|directory| resolved == *directory || resolved.starts_with(directory));
+    let inside_export_root = authorized_roots(configured_root)
+        .iter()
+        .any(|root| resolved.starts_with(root));
+    if !approved && !inside_export_root {
+        return Err("V3_LOCAL_DIRECTORY_ROOT_DENIED".to_string());
+    }
+    Ok(resolved)
+}
+
+/// Directories this desktop host verified as the output of a local write. Only
+/// these (plus the configured export roots) may be handed to the OS folder
+/// opener by the renderer.
+#[derive(Default)]
+pub struct VerifiedLocalOutputDirectories {
+    directories: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl VerifiedLocalOutputDirectories {
+    const MAX_ENTRIES: usize = 64;
+
+    /// Records one directory the host just wrote into. Non-existent or
+    /// uncanonicalizable paths are ignored rather than authorizing a guess.
+    pub fn record(&self, directory: &Path) {
+        let Some(canonical) = canonical(directory) else {
+            return;
+        };
+        let Ok(mut directories) = self.directories.lock() else {
+            return;
+        };
+        if directories.iter().any(|existing| existing == &canonical) {
+            return;
+        }
+        if directories.len() >= Self::MAX_ENTRIES {
+            directories.remove(0);
+        }
+        directories.push(canonical);
+    }
+
+    pub fn snapshot(&self) -> Vec<PathBuf> {
+        self.directories
+            .lock()
+            .map(|directories| directories.clone())
+            .unwrap_or_default()
+    }
+}
+
 /// Validate an existing regular file inside the configured export root, the
 /// user's Downloads/Documents, or an exact successfully exported file.
 /// Canonical containment permits in-root aliases but rejects symlinks escaping
@@ -260,6 +338,26 @@ pub fn reveal_local_file(path: &Path) -> Result<(), String> {
     command_result(result, "reveal the folder")
 }
 
+/// Reveal one directory in Finder (macOS) / Explorer (Windows) / the file manager.
+pub fn reveal_local_directory(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open")
+        .arg(path)
+        .output()
+        .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("explorer.exe")
+        .arg(path.to_string_lossy().as_ref())
+        .output()
+        .map_err(|error| error.to_string())?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(path)
+        .output()
+        .map_err(|error| error.to_string())?;
+    command_result(result, "open the folder")
+}
+
 fn command_result(result: std::process::Output, action: &str) -> Result<(), String> {
     if result.status.success() {
         Ok(())
@@ -290,6 +388,83 @@ mod tests {
             assert!(sensitive_reason(Path::new(path)), "{path}");
         }
         assert!(!SAFE_OPEN_EXTENSIONS.contains(&"html"));
+    }
+
+    #[test]
+    fn folder_opener_only_accepts_verified_output_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-folder-opener-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let output_dir = root.join("workbench-output");
+        let other_dir = root.join("unrelated");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let canonical_output = std::fs::canonicalize(&output_dir).unwrap();
+
+        let registry = VerifiedLocalOutputDirectories::default();
+        registry.record(&output_dir);
+        registry.record(&output_dir);
+        assert_eq!(registry.snapshot(), vec![canonical_output.clone()]);
+
+        assert_eq!(
+            validate_local_directory_action_target(
+                &output_dir.to_string_lossy(),
+                None,
+                &registry.snapshot(),
+            )
+            .unwrap(),
+            canonical_output
+        );
+        // A recorded .SAFE inside the recorded output directory stays openable.
+        let safe_dir = output_dir
+            .join("S1A_IW_SLC__1SSV_20250501T000500_20250501T000502_052001_04A1B2_ABCD.SAFE");
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        registry.record(&safe_dir);
+        assert!(validate_local_directory_action_target(
+            &safe_dir.to_string_lossy(),
+            None,
+            &registry.snapshot(),
+        )
+        .is_ok());
+
+        // Without a recorded grant (and outside the export roots) the folder is refused.
+        assert_eq!(
+            validate_local_directory_action_target(
+                &other_dir.to_string_lossy(),
+                None,
+                &registry.snapshot(),
+            ),
+            Err("V3_LOCAL_DIRECTORY_ROOT_DENIED".to_string())
+        );
+        // A regular file is not a directory target.
+        let file = output_dir.join("manifest.safe");
+        std::fs::write(&file, b"<x/>").unwrap();
+        assert_eq!(
+            validate_local_directory_action_target(
+                &file.to_string_lossy(),
+                None,
+                &registry.snapshot(),
+            ),
+            Err("V3_LOCAL_DIRECTORY_NOT_FOUND".to_string())
+        );
+        // Sibling directories that merely share the recorded prefix are refused.
+        let sibling = output_dir.with_file_name("workbench-output-other");
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert_eq!(
+            validate_local_directory_action_target(
+                &sibling.to_string_lossy(),
+                None,
+                &registry.snapshot(),
+            ),
+            Err("V3_LOCAL_DIRECTORY_ROOT_DENIED".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

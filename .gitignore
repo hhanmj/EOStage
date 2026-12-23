@@ -118,3 +118,6 @@ notes/
 # ---- Server-ready onboarding high-res pack (previewed locally via /atlas-cdn, never committed) ----
 /atlas-cdn-pack/
 /ui/atlas-cdn-pack/
+
+# ---- Agent evaluation harness runtime outputs ----
+evals/results/

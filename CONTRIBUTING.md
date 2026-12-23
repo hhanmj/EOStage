@@ -56,7 +56,14 @@ INSAR_GIS_RUNTIME_ROOT=/path/to/runtime/gis bash scripts/run_native_gis_tests.sh
 python3 scripts/check_public_hygiene.py
 python3 scripts/audit_tauri_host_licenses.py --mode distribution
 node scripts/check_atlas_cdn_csp.mjs
+
+# GeoAgent declarative evaluation suite (offline replay, zero model cost)
+cargo build --locked -p insar-agent --bin eval_replay
+python3 scripts/run_evals.py --mode replay
+python3 -m unittest discover -s scripts/tests
 ```
+
+See [evals/README.md](evals/README.md) for the eval case contract and authoring guide.
 
 ## Contributing Rules
 

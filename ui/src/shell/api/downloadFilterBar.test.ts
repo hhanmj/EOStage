@@ -1552,6 +1552,25 @@ test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badg
   assert.equal(cancelledPair[0]!.status, "cancelled");
   assert.deepEqual(eligibleMemberIdsForAction(cancelledPair[0]!, "retry"), ["burst-item-xml"]);
 
+  // Under a paused parent task every non-terminal member is paused: resumable,
+  // never pausable, and a failed sibling stays retryable.
+  const pausedPair = groupBurstCompanionItems([
+    {
+      ...mapped[0]!,
+      status: "failed",
+    },
+    {
+      ...mapped[1]!,
+      status: "queued",
+    },
+  ]);
+  const pausedOptions = { parentPaused: true };
+  assert.deepEqual(eligibleMemberIdsForAction(pausedPair[0]!, "pause", pausedOptions), []);
+  assert.deepEqual(eligibleMemberIdsForAction(pausedPair[0]!, "resume", pausedOptions), ["burst-item-xml"]);
+  assert.deepEqual(eligibleMemberIdsForAction(pausedPair[0]!, "retry", pausedOptions), ["burst-item-tiff"]);
+  assert.deepEqual(eligibleMemberIdsForAction(pausedPair[0]!, "resume"), []);
+  assert.deepEqual(eligibleMemberIdsForAction(pausedPair[0]!, "pause"), ["burst-item-xml"]);
+
   // Multi-page Burst task (132 raw items = 66 logical Bursts):
   // when only 2 raw files completed (e.g. Burst A .tiff + Burst B .tiff), NEVER
   // misreport floor(2/2) = 1 completed Burst scene — honestly report 2/132 files!

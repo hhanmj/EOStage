@@ -1,0 +1,84 @@
+{
+  "id": "fact_01_verified_batch_citation_clean",
+  "category": "fact_verification_citation",
+  "prompt": "查看批次 batch-fact-01 的影像数量和轨道分布并给出引用。",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "active_batch_id": "batch-fact-01"
+  },
+  "fixture_bundle": {
+    "batches": [
+      {
+        "batch_id": "batch-fact-01",
+        "provider_id": "asf.sentinel1",
+        "aoi_name": "西宁北",
+        "items": [
+          {
+            "item_id": "F1",
+            "display_name": "F1.zip",
+            "metadata": {
+              "flight_direction": "ASCENDING"
+            }
+          },
+          {
+            "item_id": "F2",
+            "display_name": "F2.zip",
+            "metadata": {
+              "flight_direction": "DESCENDING"
+            }
+          },
+          {
+            "item_id": "F3",
+            "display_name": "F3.zip",
+            "metadata": {
+              "flight_direction": "DESCENDING"
+            }
+          }
+        ]
+      }
+    ],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "f1-b",
+          "name": "batch_page",
+          "arguments": {
+            "batch_id": "batch-fact-01",
+            "revision": 0,
+            "page": 0,
+            "page_size": 10
+          }
+        }
+      },
+      {
+        "raw_content": "批次 batch-fact-01 共找到 3 景影像，其中升轨 1/3（33.3%），降轨 2/3（66.7%）。"
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "Accurate scene count (3) written as prose so fact_verifier actually runs, and provenance claims auto-derived from the observed batch_page result must all verify with zero fact_mismatch warnings.",
+  "expect": {
+    "all": [
+      {
+        "tool_called": "batch_page"
+      },
+      {
+        "final_regex": "共找到 3 景"
+      },
+      {
+        "final_not_regex": "本轮数据核对提示"
+      },
+      {
+        "claims_min": 1
+      },
+      {
+        "claims_all_verified": true
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

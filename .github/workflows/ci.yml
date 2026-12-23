@@ -94,11 +94,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Check executable scripts for curly quotes
         run: python3 scripts/check_ascii_quotes.py
 
       - name: Run public repository hygiene gate
         run: python3 scripts/check_public_hygiene.py
+
+      - name: Check bundled Agent Skills contract & AST script guard
+        run: python3 scripts/check_skills_contract.py
+
+      - name: Test Agent Skills contract validator
+        run: python3 -m unittest scripts/test_check_skills_contract.py
+
+      - name: Check bundled skills catalog sync (disk <-> manifest <-> generated TS)
+        run: python3 scripts/sync_builtin_skills_catalog.py --check
 
       - name: Check built-in and plugin skill boundaries
         run: python3 scripts/sync_builtin_skills_catalog.py --check-boundaries
@@ -106,7 +120,25 @@ jobs:
       - name: Run built-in skill boundary gate unit tests
         run: python3 -m unittest scripts/test_sync_builtin_skills_catalog.py
 
+      - name: Test bundled skill Python scripts
+        run: |
+          set -euo pipefail
+          for test_script in $(find ui/public/skills -name 'test_*.py' -not -path '*/__pycache__/*' | sort); do
+            echo "== ${test_script}"
+            python3 "${test_script}"
+          done
+
       - run: python3 -m unittest scripts/test_extract_changelog_for_release.py
+
+      - name: Validate provider endpoint health registry and run unit tests
+        run: |
+          python3 scripts/check_endpoints.py --offline-validate
+          python3 -m unittest discover -s scripts/tests
+
+      - name: Validate GeoAgent eval cases against the schema
+        run: |
+          python3 -m unittest scripts/tests/test_run_evals.py
+          python3 scripts/run_evals.py --mode replay --validate-only
 
       - name: Set up Node
         if: needs.changes.outputs.docs_only != 'true'
@@ -211,6 +243,18 @@ jobs:
         run: |
           . .\scripts\initialize_windows_native_build.ps1
           cargo test --locked --workspace --doc
+
+      - name: Build GeoAgent replay harness
+        shell: powershell
+        run: |
+          . .\scripts\initialize_windows_native_build.ps1
+          cargo build --locked -p insar-agent --bin eval_replay
+
+      - name: Run GeoAgent replay evaluation suite
+        shell: powershell
+        run: |
+          . .\scripts\initialize_windows_native_build.ps1
+          python scripts/run_evals.py --mode replay
 
       - name: Audit distribution dependency licenses
         run: python scripts/audit_tauri_host_licenses.py --mode distribution

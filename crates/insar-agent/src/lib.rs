@@ -3,6 +3,7 @@
 pub mod aoi;
 pub mod catalog;
 pub mod citation;
+pub mod eval_harness;
 pub mod executor;
 pub mod fact_verifier;
 pub mod goal_manifest;

@@ -3035,7 +3035,8 @@ fn card_snapshot(
             tool @ ("gis_local_process"
             | "gis_external_execute"
             | "geo_vector_prepare"
-            | "geo_vector_vectorize"),
+            | "geo_vector_vectorize"
+            | "reconstruct_local_s1_burst_safe"),
         ) => {
             let source = match tool {
                 "gis_external_execute" => format!(
@@ -3046,6 +3047,7 @@ fn card_snapshot(
                         .unwrap_or("unknown")
                 ),
                 "geo_vector_prepare" | "geo_vector_vectorize" => "geo_vector".to_owned(),
+                "reconstruct_local_s1_burst_safe" => "local_burst_safe".to_owned(),
                 _ => "local_gis".to_owned(),
             };
             let op_or_action = match tool {
@@ -3074,6 +3076,7 @@ fn card_snapshot(
                         format!("vectorize: {job}")
                     }
                 }
+                "reconstruct_local_s1_burst_safe" => "reconstruct_local_s1_burst_safe".to_owned(),
                 _ => format!(
                     "{}{}",
                     field("domain"),
@@ -3546,6 +3549,7 @@ fn tool_target_label(tool_id: &str, args: &Value, summary: Option<&Value>) -> Op
                 .or_else(|| pick_str("op"))
                 .or_else(|| pick_str("dataset"))
         }
+        "plan_local_s1_burst_safe" | "reconstruct_local_s1_burst_safe" => pick_str("input_dir"),
         "geo_vector_prepare" => pick_str("target_type")
             .or_else(|| pick_str("gee_artifact_id"))
             .or_else(|| pick_str("gis_output_name"))
@@ -4334,7 +4338,10 @@ fn geo_vector_has_unverified_dir_override(tool_id: &str, args: &Value) -> bool {
 }
 
 fn is_side_effect_local_execution_tool(tool_id: &str) -> bool {
-    matches!(tool_id, "gis_external_execute" | "gis_local_process")
+    matches!(
+        tool_id,
+        "gis_external_execute" | "gis_local_process" | "reconstruct_local_s1_burst_safe"
+    )
 }
 
 fn is_valid_geo_bbox_array(arr: &[Value]) -> bool {
@@ -4477,6 +4484,21 @@ fn is_supported_open_geodata_dataset(ds_lc: &str) -> bool {
 
 fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> Option<Value> {
     match tool_id {
+        "reconstruct_local_s1_burst_safe" => {
+            let has_input_dir = args
+                .get("input_dir")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_input_dir {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": "reconstruct_local_s1_burst_safe",
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "LOCAL_BURST_SAFE_INVALID_INPUT_DIR: input_dir must be a non-empty local directory path",
+                }));
+            }
+            None
+        }
         "gis_local_process" => {
             let domain = args
                 .get("domain")
@@ -17455,6 +17477,12 @@ mod tests {
     fn gis_external_execute_is_gated_as_local_execution_and_blocks_output_overrides() {
         assert!(is_side_effect_local_execution_tool("gis_external_execute"));
         assert!(is_side_effect_local_execution_tool("gis_local_process"));
+        assert!(is_side_effect_local_execution_tool(
+            "reconstruct_local_s1_burst_safe"
+        ));
+        assert!(!is_side_effect_local_execution_tool(
+            "plan_local_s1_burst_safe"
+        ));
         assert!(!is_side_effect_local_execution_tool(
             "gis_toolchains_status"
         ));

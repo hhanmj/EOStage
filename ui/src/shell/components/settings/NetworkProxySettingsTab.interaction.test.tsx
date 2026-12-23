@@ -93,7 +93,7 @@ test("saved Direct mode is the first render after re-entry from another page", a
   });
 });
 
-test("per-channel routing renders all 9 unified channels with inline probe, clickable portal links, no default-proxy badge, and selective override + reset", async () => {
+test("per-channel routing renders all 10 unified channels with subtitles, inline probe, clickable portal links, no default-proxy badge, and selective override + reset", async () => {
   let persisted: Record<string, unknown> = {
     ...directSettings,
     global_mode: "direct",
@@ -101,6 +101,7 @@ test("per-channel routing renders all 9 unified channels with inline probe, clic
   const savedPayloads: Record<string, unknown>[] = [];
   const openedSites: string[] = [];
   let probeCalled = 0;
+  const hfSite = "https://" + "huggingface.co/";
   const application = {
     getNetworkSettings: async () => ({ ...persisted }),
     saveNetworkSettings: async (settings: Record<string, unknown>) => {
@@ -124,6 +125,7 @@ test("per-channel routing renders all 9 unified channels with inline probe, clic
         { id: "gee", site: "https://earthengine.google.com/", ok: true, latency_ms: 210, http_status: 200, error_code: "http_reached" },
         { id: "gacos", site: "http://www.gacos.net/", ok: true, latency_ms: 650, http_status: 200, error_code: "http_reached" },
         { id: "comet_licsar", site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/", ok: true, latency_ms: 715, http_status: 200, error_code: "http_reached" },
+        { id: "public_data", site: hfSite, ok: true, latency_ms: 260, http_status: 200, error_code: "http_reached" },
       ];
     },
   };
@@ -135,12 +137,17 @@ test("per-channel routing renders all 9 unified channels with inline probe, clic
   const view = render(<ProxiedNetworkProxySettingsTab />);
   await waitFor(() => {
     assert.ok(view.getByTestId("network-channel-row-gee"));
+    assert.ok(view.getByTestId("network-channel-row-public_data"));
     assert.ok(view.getByTestId("network-channel-row-comet_licsar"));
+    assert.match(view.getByTestId("network-channel-subtitle-gee").textContent || "", /GEM-15/);
+    assert.match(view.getByTestId("network-channel-subtitle-public_data").textContent || "", /FABDEM/);
+    assert.match(view.getByTestId("network-channel-subtitle-mpc").textContent || "", /Sentinel-2/);
     assert.equal(view.queryByTestId("network-channel-default-badge-gee"), null);
     assert.equal(view.queryByTestId("network-channel-default-badge-bhoonidhi"), null);
     assert.equal(view.queryByText("默认走代理"), null);
     assert.equal(view.queryByTestId("network-probe-row-gee"), null);
     assert.match(view.getByTestId("network-channel-effective-gee").textContent || "", /系统代理/);
+    assert.match(view.getByTestId("network-channel-effective-public_data").textContent || "", /系统代理/);
     assert.match(view.getByTestId("network-channel-effective-earthdata").textContent || "", /直连/);
     assert.match(view.getByTestId("network-channel-effective-comet_licsar").textContent || "", /直连/);
   });
@@ -151,12 +158,13 @@ test("per-channel routing renders all 9 unified channels with inline probe, clic
     assert.deepEqual(openedSites, ["https://comet.nerc.ac.uk/COMET-LiCS-portal/"]);
   });
 
-  // Header "测试连接" button runs connectivity probe and shows inline latency + timestamp
+  // Header "测试连接" button runs connectivity probe and shows inline latency + timestamp for all 10 channels
   fireEvent.click(view.getByTestId("network-test-connection"));
   await waitFor(() => {
     assert.equal(probeCalled, 1);
     assert.match(view.getByTestId("network-probe-status-comet_licsar").textContent || "", /715 ms/);
     assert.match(view.getByTestId("network-probe-status-dem").textContent || "", /480 ms/);
+    assert.match(view.getByTestId("network-probe-status-public_data").textContent || "", /260 ms/);
     assert.ok(view.getByTestId("network-probe-timestamp"));
   });
 
@@ -459,4 +467,73 @@ test("blocks Test Connection and preserves error feedback on invalid port 0 or r
   });
   assert.equal(probeCalls, 0);
   assert.equal((view.getByTestId("network-test-connection") as HTMLButtonElement).disabled, false);
+});
+
+test("three one-click scene presets switch all 10 channels cleanly while preserving upgraded 9-channel user overrides before preset click", async () => {
+  let persisted: Record<string, unknown> = {
+    ...directSettings,
+    global_mode: "direct",
+    source_overrides: {
+      gee: "system",
+      bhoonidhi: "direct",
+      earthdata: "follow_global",
+      cdse: "system",
+      usgs_m2m: "follow_global",
+      dem: "follow_global",
+      gacos: "follow_global",
+      mpc: "follow_global",
+      comet_licsar: "follow_global",
+    },
+  };
+  const savedPayloads: Record<string, unknown>[] = [];
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      getNetworkSettings: async () => ({ ...persisted }),
+      saveNetworkSettings: async (settings: Record<string, unknown>) => {
+        savedPayloads.push(settings);
+        persisted = { ...settings };
+        return settings;
+      },
+    },
+  } as unknown as DesktopShellBridge);
+
+  const view = render(<ProxiedNetworkProxySettingsTab />);
+  await waitFor(() => {
+    assert.match(view.getByTestId("network-channel-effective-bhoonidhi").textContent || "", /直连/);
+    assert.match(view.getByTestId("network-channel-effective-cdse").textContent || "", /系统代理/);
+    assert.match(view.getByTestId("network-channel-effective-public_data").textContent || "", /系统代理/);
+    assert.equal(view.getByTestId("network-preset-smart_split").getAttribute("aria-pressed"), "false");
+  });
+
+  fireEvent.click(view.getByTestId("network-preset-all_system"));
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 1);
+    assert.equal(savedPayloads[0]!.global_mode, "system");
+    assert.equal(savedPayloads[0]!.proxy_enabled, true);
+    assert.equal(view.getByTestId("network-preset-all_system").getAttribute("aria-pressed"), "true");
+    assert.match(view.getByTestId("network-channel-effective-earthdata").textContent || "", /系统代理/);
+    assert.match(view.getByTestId("network-channel-effective-public_data").textContent || "", /系统代理/);
+  });
+
+  fireEvent.click(view.getByTestId("network-preset-all_direct"));
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 2);
+    assert.equal(savedPayloads[1]!.global_mode, "direct");
+    assert.equal(savedPayloads[1]!.proxy_enabled, false);
+    assert.equal(view.getByTestId("network-preset-all_direct").getAttribute("aria-pressed"), "true");
+    assert.match(view.getByTestId("network-channel-effective-gee").textContent || "", /直连/);
+    assert.match(view.getByTestId("network-channel-effective-public_data").textContent || "", /直连/);
+  });
+
+  fireEvent.click(view.getByTestId("network-preset-smart_split"));
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 3);
+    assert.equal(savedPayloads[2]!.global_mode, "direct");
+    assert.equal(view.getByTestId("network-preset-smart_split").getAttribute("aria-pressed"), "true");
+    assert.match(view.getByTestId("network-channel-effective-gee").textContent || "", /系统代理/);
+    assert.match(view.getByTestId("network-channel-effective-bhoonidhi").textContent || "", /系统代理/);
+    assert.match(view.getByTestId("network-channel-effective-public_data").textContent || "", /系统代理/);
+    assert.match(view.getByTestId("network-channel-effective-cdse").textContent || "", /直连/);
+  });
 });
