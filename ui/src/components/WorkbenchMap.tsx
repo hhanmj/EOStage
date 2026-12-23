@@ -3987,13 +3987,6 @@ function WorkbenchMapComponent({
         images.push({ id: "catalog-preview", bbox: displayPreviewBbox, url: preview.url });
       }
     }
-    if (adminPreviewGeometry) {
-      externalVectors.push({
-        id: "admin-boundary-preview",
-        geojson: adminPreviewGeometry,
-        opacity: 0.9,
-      });
-    }
     const hasControlledPair = Boolean(
       swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id,
     );
@@ -4118,6 +4111,26 @@ function WorkbenchMapComponent({
         lineWidth: 1.5,
         dashArray: [5, 5],
       });
+    }
+    if (adminPreviewGeometry && typeof adminPreviewGeometry === "object") {
+      const raw = adminPreviewGeometry as Record<string, unknown>;
+      const features: Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: any }> =
+        raw.type === "FeatureCollection" && Array.isArray(raw.features)
+          ? (raw.features as Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: any }>)
+          : raw.type === "Feature" && raw.geometry && typeof raw.geometry === "object"
+            ? [{ type: "Feature", properties: { kind: "admin-boundary-preview" }, geometry: raw.geometry }]
+            : [{ type: "Feature", properties: { kind: "admin-boundary-preview" }, geometry: raw }];
+      if (features.length > 0) {
+        extraVectorLayers.push({
+          id: "admin-boundary-preview",
+          geojson: { type: "FeatureCollection", features },
+          strokeColor: "#0891b2",
+          fillColor: "#0891b2",
+          fillOpacity: 0.06,
+          lineWidth: 2,
+          dashArray: [6, 4],
+        });
+      }
     }
     for (const extra of extraFootprintLayers) {
       if (!extra.visible || !gisEffectiveVisible(`agent:${extra.id}`)) continue;
