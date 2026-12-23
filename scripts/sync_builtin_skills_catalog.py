@@ -226,9 +226,14 @@ BUNDLE_ALL_TEXT_IDS = {
 
 PARTIAL_METADATA_OVERRIDES: dict[str, dict] = {
     "gee-textbook-cookbook": {
-        "version": "1.2.0",
-        "shortDescriptionZh": "系统讲解 GEE 云端架构、Cloud Score+ 与 SCL 选型、谐波与趋势对比、Olofsson 无偏面积估计及 EECU 配额、跨传感器协调、QA 缩放与 DAG 排错 15 篇规程。",
-        "overviewZh": "面向 Google Earth Engine Python 开发与遥感科学方法学的统一手册（5 章方法学教材 + 10 张工程实战守则卡）：覆盖光学去云与基线对齐、谐波回归与趋势/断点选型、空间独立交叉验证与 Olofsson (2014) 无偏面积、水文地形与预演分块导出，以及 EECU 配额控制、多传感器 QA/定标矩阵、S1 线性功率边界、数据血缘台账与服务端 DAG 性能调优；与 99 项即用配方库 eo-analysis-recipes 互补。",
+        "version": "1.4.0",
+        "shortDescriptionZh": "系统讲解 GEE 云端架构、Cloud Score+ 与 SCL 选型、谐波与趋势对比、Olofsson 无偏面积估计及 EECU 配额、自愈执行、论文制图与五大科学护栏 17 篇规程。",
+        "overviewZh": "面向 Google Earth Engine Python 与声明式云端分析的统一手册（5 章方法学教材 + 12 张工程实战守则卡）：覆盖光学去云与基线对齐、谐波回归与趋势/断点选型、空间独立交叉验证与 Olofsson (2014) 无偏面积、水文地形与预演分块导出，以及 EECU 150h 配额与自愈执行（tileScale / 空集合放宽 / 429 退避）、论文级制图、复现脚本、直接 COG 落盘与五大负向科学护栏；与 99 项即用配方库 eo-analysis-recipes 互补。",
+    },
+    "eo-analysis-recipes": {
+        "version": "1.3.0",
+        "shortDescriptionZh": "涵盖 83 项 GEE Python 云端算子（含 Track A 声明式配方映射、Cloud Score+、Dynamic World、LandTrendr/CCDC）与 16 项本地 GeoTIFF 统计配方。",
+        "overviewZh": "集成 83 项 Google Earth Engine 云端分析配方（含与 EOStage Track A 声明式 recipe_id 映射、复现脚本溯源、直接分块下载与五大科学护栏）及 16 项本地 GeoTIFF 分块流式统计配方，共 99 项即用卡片。",
     },
     "sar-insar-textbook": {
         "version": "1.2.0",

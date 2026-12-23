@@ -150,6 +150,23 @@ description: 当任务涉及 Earth Engine Python 光学或 SAR 遥感、物候�
 | Sentinel-1 线性功率域 Lee 相干斑滤波 | [s1-speckle-lee-filter.md](references/s1-speckle-lee-filter.md) |
 | 服务端跨传感器集合时间空间配对 (`ee.Join`) | [ee-temporal-collection-join.md](references/ee-temporal-collection-join.md) |
 
+## Track A Declarative Recipe Mapping & Scientific Guardrails
+
+When EOStage exposes declarative cloud execution (`gee_cloud_analyze` / `gee_recipe_run`), route high-frequency tasks through Track A instead of writing ad-hoc Python from scratch, and always emit a read-only `reproducible_script` (`ee.py`) for peer review:
+
+| EOStage `recipe_id` | Paired Recipe Reference | Built-In Scientific Contract |
+| --- | --- | --- |
+| `s2_cs_plus_ndvi_v1` | [s2-cloud-score-plus.md](references/s2-cloud-score-plus.md) | `COPERNICUS/S2_SR_HARMONIZED`, Cloud Score+ `cs_cdf >= 0.60` (or `SCL` fallback), no `QA60` gap |
+| `landsat_c2_lst_c_v1` | [landsat-surface-temperature.md](references/landsat-surface-temperature.md) | `LANDSAT/LC08\|09/C02/T1_L2`, `ST_B10 * 0.00341802 + 149.0 - 273.15`, `QA_PIXEL` mask |
+| `s1_linear_power_flood_v1` | [s1-inundation.md](references/s1-inundation.md) | `COPERNICUS/S1_GRD`, `VV`/`VH`, orbit lock, linear power `10^(dB/10)` averaging, permanent water & slope masks |
+| `s2_wildfire_dnbr_v1` | [s2-wildfire-dnbr.md](references/s2-wildfire-dnbr.md) | Pre/post `NBR` -> `dNBR`/`RdNBR` with pixel-level cloud masking and severity area shares |
+| `worldcover_class_area_v1` | [worldcover-class-area.md](references/worldcover-class-area.md) | Discrete classes forbid `.mean()`; aggregate with `mode()` and `pixelArea()` (km2) |
+| `dynamic_world_lulc_v1` | [dynamic-world-lulc.md](references/dynamic-world-lulc.md) | Near-real-time class probability and `label` mode with transition matrix |
+| `zonal_stats_regions_v1` | [regional-image-statistics.md](references/regional-image-statistics.md) | Server-side `reduceRegions` with `tileScale` self-healing and CSV export |
+| `direct_cog_export_v1` | [geotiff-tile-plan.md](references/geotiff-tile-plan.md) | `gee_export_preflight` -> `gee_chunked_download` (`tile_safe`, `<= 64` chunks) without Drive |
+
+Enforce all five scientific negative guardrails before execution: no unscaled Landsat C2 DN, no scene-only `CLOUDY_PIXEL_PERCENTAGE` claimed as pixel masking, no S1 dB-domain linear averaging, no silent downsampling or fabricated empty-collection stats, and no unbounded `getInfo()` or unnecessary Drive export when direct chunked download handles it.
+
 ## Boundaries
 
 - **Auth prerequisites**: The 83 Google Earth Engine recipes require Earth Engine OAuth credentials and a configured Cloud project; the 16 local GeoTIFF recipes need no credentials.
