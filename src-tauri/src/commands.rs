@@ -4581,7 +4581,9 @@ pub async fn agent_sessions_delete(
         app.state::<AgentHostState>()
             .host()?
             .session_delete(&session_id)
-            .map_err(agent_error)
+            .map_err(agent_error)?;
+        crate::gee_cloud_suite::clear_session_artifact_cache(&session_id);
+        Ok(())
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -4835,6 +4837,41 @@ pub async fn agent_read_session_attachment(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+#[tauri::command]
+pub async fn agent_read_session_artifact(
+    window: tauri::WebviewWindow,
+    session_id: String,
+    artifact_id: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let host_state = app.state::<AgentHostState>();
+        let Some(app_data_dir) = host_state.application().data_root() else {
+            return Err(ShellError::application_service(
+                "V3_APPLICATION_UNAVAILABLE",
+            ));
+        };
+        let record = crate::gee_cloud_suite::load_session_gee_artifact(
+            &app_data_dir,
+            &session_id,
+            &artifact_id,
+        )
+        .map_err(|err| {
+            if err.contains("INVALID") || err.contains("UNSAFE_PATH") {
+                insar_agent::session::HostError::Invalid
+            } else {
+                insar_agent::session::HostError::NotFound
+            }
+        })
+        .map_err(agent_error)?;
+        serde_json::to_value(record)
+            .map_err(|_| ShellError::application_service("GEE_ARTIFACT_SERDE"))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
 /// Desktop confirm card only: `snapshot` must equal the card the host showed.
 /// `output_dir` is a directory the user chose on a create_task card; the
 /// plan is rewritten to write there before it is approved.
@@ -4964,6 +5001,7 @@ pub async fn agent_session_truncate(
             .host()?
             .session_truncate(&session_id, before_seq, restore)
             .map_err(agent_error)?;
+        crate::gee_cloud_suite::clear_session_artifact_cache(&session_id);
         if out.aoi_restored || out.workspace_restored {
             crate::emit_host_event(
                 &app,
@@ -6905,6 +6943,22 @@ pub async fn application_open_geodata_query(
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
         let app_for_emit = app.clone();
+        let session_scope = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty())
+            .map(str::to_owned);
+        let origin_event_seq = request.origin_event_seq;
+        let origin_run_id = request.origin_run_id.clone();
+        let card_host = session_scope.as_deref().and_then(|sid| {
+            app.try_state::<AgentHostState>()
+                .and_then(|state| state.host().ok())
+                .map(|host| (host, sid.to_owned()))
+        });
+        let origin_truncate_epoch = card_host
+            .as_ref()
+            .and_then(|(host, sid)| host.session_truncate_epoch(sid).ok());
         let mut result = crate::geodata_tools::execute_open_geodata_query_with_progress(
             &app_data,
             &request,
@@ -6921,6 +6975,48 @@ pub async fn application_open_geodata_query(
             &mut result,
             started.elapsed(),
         );
+        if let Some(sid) = session_scope.as_deref() {
+            if let Some(art_id) = result
+                .get("artifact_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| crate::gee_cloud_suite::is_safe_artifact_segment(id))
+            {
+                let artifact_kind = result
+                    .get("operation")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or(request.dataset.as_str());
+                let mut registered = false;
+                if let Some((host, host_sid)) = card_host.as_ref() {
+                    let epoch_current =
+                        match (origin_truncate_epoch, host.session_truncate_epoch(host_sid)) {
+                            (Some(before), Ok(after)) => before == after,
+                            _ => false,
+                        };
+                    if epoch_current
+                        && host
+                            .register_session_artifact_event(
+                                host_sid,
+                                art_id,
+                                artifact_kind,
+                                origin_event_seq,
+                                origin_run_id.as_deref(),
+                            )
+                            .is_ok()
+                    {
+                        registered = true;
+                    }
+                }
+                if !registered {
+                    // The originating turn was reverted/deleted while the card
+                    // execution ran: never emit workspace_sync for it and remove
+                    // the artifact already written under sessions/{sid}/artifacts.
+                    crate::gee_cloud_suite::remove_session_gee_artifact(&app_data, sid, art_id);
+                }
+            }
+        }
         Ok(result)
     })
     .await
@@ -10049,6 +10145,20 @@ pub fn dispatch_macos_cdp_command(
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_read_session_artifact" => {
+            let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
+            let arg_artifact_id: String = extract_cdp_arg(args, "artifact_id", "artifactId")?;
+            match tauri::async_runtime::block_on(agent_read_session_artifact(
+                window.clone(),
+                arg_session_id,
+                arg_artifact_id,
+            )) {
+                Ok(val) => Ok(val),
                 Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 )),

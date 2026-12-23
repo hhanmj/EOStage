@@ -18211,6 +18211,188 @@ fn run_cancel_during_blocking_builtin_read_takes_over_within_bounded_time_and_pr
     );
 }
 
+#[test]
+fn cross_turn_card_artifact_survives_truncation_of_later_turn() {
+    let f = fixture("agent2-cross-turn-artifact", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        text_turn(json!({"text": "第一轮完成", "claims": []})),
+        text_turn(json!({"text": "第二轮完成", "claims": []})),
+    ]);
+    let run1 = f
+        .host
+        .send(&f.session, "第一轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let _run2 = f
+        .host
+        .send(&f.session, "第二轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let turn1_seq = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第一轮"
+        })
+        .expect("turn 1 user message")
+        .seq;
+    let turn2_seq = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第二轮"
+        })
+        .expect("turn 2 user message")
+        .seq;
+
+    let artifacts_dir = f.root.join("sessions").join(&f.session).join("artifacts");
+    fs::create_dir_all(&artifacts_dir).unwrap();
+    let artifact_path = artifacts_dir.join("gee-art-crossturn.json");
+    fs::write(&artifact_path, br#"{"artifact_id":"gee-art-crossturn"}"#).unwrap();
+
+    // User approves turn 1's confirmation card AFTER turn 2 completed: the
+    // appended workspace_sync event lands after turn 2 but points back to turn 1.
+    let appended_seq = f
+        .host
+        .register_session_artifact_event(
+            &f.session,
+            "gee-art-crossturn",
+            "index",
+            Some(turn1_seq),
+            Some(&run1),
+        )
+        .unwrap();
+    assert!(appended_seq > turn2_seq, "{appended_seq} <= {turn2_seq}");
+
+    // Truncating turn 2 must keep the kept-turn artifact (disk + event).
+    f.host
+        .session_truncate(&f.session, turn2_seq, false)
+        .unwrap();
+    assert!(
+        artifact_path.is_file(),
+        "truncating a later turn must not delete an earlier turn's approved artifact"
+    );
+    let after = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(
+        after.events.iter().any(|e| {
+            e.seq == appended_seq
+                && e.kind == "workspace_sync"
+                && e.payload["action"] == "artifact_registered"
+                && e.payload["created_at_event_seq"] == json!(turn1_seq)
+        }),
+        "cross-turn artifact registration event must survive later-turn truncation: {:?}",
+        after.events
+    );
+
+    // Truncating away the originating turn drops both the event and artifact.
+    f.host
+        .session_truncate(&f.session, turn1_seq, false)
+        .unwrap();
+    assert!(!artifact_path.exists());
+}
+
+#[test]
+fn register_session_artifact_event_rejects_truncated_origin_and_epoch_changes() {
+    let f = fixture("agent2-stale-artifact-origin", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        text_turn(json!({"text": "第一轮完成", "claims": []})),
+        text_turn(json!({"text": "第二轮完成", "claims": []})),
+    ]);
+    let run1 = f
+        .host
+        .send(&f.session, "第一轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let run2 = f
+        .host
+        .send(&f.session, "第二轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let turn1_event = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第一轮"
+        })
+        .expect("turn 1 user message");
+    let turn2_seq = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第二轮"
+        })
+        .expect("turn 2 user message")
+        .seq;
+    let turn1_seq = turn1_event.seq;
+
+    let epoch_before = f.host.session_truncate_epoch(&f.session).unwrap();
+    f.host
+        .session_truncate(&f.session, turn2_seq, false)
+        .unwrap();
+    let epoch_after = f.host.session_truncate_epoch(&f.session).unwrap();
+    assert_ne!(
+        epoch_before, epoch_after,
+        "truncate must advance the session truncate epoch"
+    );
+
+    // In-flight card for the reverted turn must not register an event.
+    assert!(
+        f.host
+            .register_session_artifact_event(
+                &f.session,
+                "gee-art-stale-turn",
+                "index",
+                Some(turn2_seq),
+                Some(&run2),
+            )
+            .is_err(),
+        "registration for a truncated origin event must be rejected"
+    );
+    // Even without an origin seq, a truncated origin run must be rejected.
+    assert!(
+        f.host
+            .register_session_artifact_event(
+                &f.session,
+                "gee-art-stale-run",
+                "index",
+                None,
+                Some(&run2),
+            )
+            .is_err(),
+        "registration for a truncated origin run must be rejected"
+    );
+    let after_stale = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(!after_stale.events.iter().any(|e| {
+        e.kind == "workspace_sync"
+            && e.payload["action"] == "artifact_registered"
+            && (e.payload["artifact_id"] == "gee-art-stale-turn"
+                || e.payload["artifact_id"] == "gee-art-stale-run")
+    }));
+
+    // A kept turn's origin still registers normally.
+    let kept_seq = f
+        .host
+        .register_session_artifact_event(
+            &f.session,
+            "gee-art-kept-turn",
+            "index",
+            Some(turn1_seq),
+            Some(&run1),
+        )
+        .expect("kept turn artifact registration must succeed");
+    let after_kept = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(after_kept.events.iter().any(|e| {
+        e.seq == kept_seq
+            && e.kind == "workspace_sync"
+            && e.payload["action"] == "artifact_registered"
+            && e.payload["artifact_id"] == "gee-art-kept-turn"
+    }));
+}
+
 /// The run-record `guardrail_rejection` events of a run.
 fn guardrail_rejection_events(f: &Fixture, run_id: &str) -> Vec<Value> {
     f.host

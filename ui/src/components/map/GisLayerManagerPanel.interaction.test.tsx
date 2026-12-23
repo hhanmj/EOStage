@@ -9,6 +9,7 @@ import {
   registerExternalMapLayer,
   resetMapLayerStoreForTest,
   selectOrderedLayers,
+  setWorkspaceCloudSwipeState,
   syncDerivedMapLayers,
   type DerivedMapLayerInput,
 } from "../../lib/mapLayerStore";
@@ -380,4 +381,27 @@ test("mixed pinned+unpinned preview clear removes only unpinned preview IDs", ()
   assert.deepEqual(removed, [["s1"]]);
   assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["preview:s1"], undefined);
   assert.ok(getMapLayerStoreSnapshot().workspaces.manual.layersById["preview:s2"], "pinned preview must survive");
+});
+
+
+test("auto-hydrated cloud dual swipe is visible in GisLayerManagerPanel L/R slots", () => {
+  // Simulate auto-hydration writing cloud.swipe with bare cloud layer ids.
+  setWorkspaceCloudSwipeState(
+    { enabled: true, leftLayerId: "ndvi", rightLayerId: "ndvi2", positionPct: 45 },
+    "manual",
+  );
+  const ws = getMapLayerStoreSnapshot().workspaces.manual;
+  assert.equal(ws.cloud.swipe.enabled, true);
+  assert.equal(ws.swipe.enabled, true);
+  assert.equal(ws.swipe.leftLayerId, "gee:ndvi");
+  assert.equal(ws.swipe.rightLayerId, "gee:ndvi2");
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" swipeSupported />);
+  // The panel expands one row at a time; verify each slot after expanding its own row.
+  const leftRow = view.getByTestId("gis-layer-row-gee:ndvi");
+  fireEvent.click(leftRow.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(rowButton(leftRow, "卷帘 L").getAttribute("aria-pressed"), "true");
+  const rightRow = view.getByTestId("gis-layer-row-gee:ndvi2");
+  fireEvent.click(rightRow.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(rowButton(rightRow, "卷帘 R").getAttribute("aria-pressed"), "true");
 });

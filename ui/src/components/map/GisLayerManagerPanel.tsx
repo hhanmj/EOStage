@@ -230,14 +230,14 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   const syncGeeSwipeIfApplicable = (nextLeftId: string | null, nextRightId: string | null, nextPos: number) => {
     const leftGee = nextLeftId ? workspace.layersById[nextLeftId]?.source.geeLayerId ?? null : null;
     const rightGee = nextRightId ? workspace.layersById[nextRightId]?.source.geeLayerId ?? null : null;
-    if (leftGee || rightGee) {
-      props.onSwipeGeeChange?.({
-        enabled: Boolean(leftGee && rightGee && leftGee !== rightGee),
-        leftLayerId: leftGee,
-        rightLayerId: rightGee,
-        positionPct: nextPos,
-      });
-    }
+    // Always notify (including the both-null case): replacing both sides with
+    // non-GEE layers must clear the mirrored cloud.swipe instead of leaving it stale.
+    props.onSwipeGeeChange?.({
+      enabled: Boolean(leftGee && rightGee && leftGee !== rightGee),
+      leftLayerId: leftGee,
+      rightLayerId: rightGee,
+      positionPct: nextPos,
+    });
   };
 
   const handleToggleVisible = (layer: MapLayerRecord) => {

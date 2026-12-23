@@ -168,6 +168,16 @@ pub struct OpenGeodataQueryRequest {
     pub overlay_source: Option<String>,
     #[serde(default)]
     pub custom_headers: Option<std::collections::BTreeMap<String, String>>,
+    /// Agent session scope for card-driven executions: produced GEE artifacts are
+    /// stored only under `sessions/{session_id}/artifacts` instead of the global store.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Originating stream event seq of the confirmation card that triggered execution.
+    #[serde(default)]
+    pub origin_event_seq: Option<u64>,
+    /// Originating run id of the confirmation card that triggered execution.
+    #[serde(default)]
+    pub origin_run_id: Option<String>,
 }
 
 fn non_legacy_dev_gis_candidates(
@@ -18455,6 +18465,21 @@ pub fn execute_open_geodata_query_with_progress(
     on_progress: &(dyn Fn(Value) + Send + Sync),
 ) -> Result<Value, String> {
     let dataset = req.dataset.trim().to_ascii_lowercase();
+    if dataset == "gee_script_inspect" {
+        return Err(
+            "GEE_SCRIPT_SUBMISSION_FORBIDDEN: 自定义脚本不再接受渲染进程直接提交，请使用云端分析方案确认卡批准执行"
+                .to_owned(),
+        );
+    }
+    let session_scope = match req.session_id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(sid) => {
+            if !crate::gee_cloud_suite::is_safe_artifact_segment(sid) {
+                return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+            }
+            Some(sid)
+        }
+    };
     if !matches!(
         dataset.as_str(),
         "xyz_satellite_tiles" | "satellite_tiles" | "xyz_tiles"
@@ -18487,7 +18512,6 @@ pub fn execute_open_geodata_query_with_progress(
             | "gee_download"
             | "gee_artifact_get"
             | "gee_script_env_status"
-            | "gee_script_inspect"
             | "gee_script_preview"
             | "gee_script_execute"
     ) || (dataset == "gee_map_tiles" && req.gee_params.is_some())
@@ -18526,13 +18550,12 @@ pub fn execute_open_geodata_query_with_progress(
             "gee_script_execute" => &["execute", "download"],
             "gee_quota_status" | "gee_script_env_status" => &["search", "status"],
             "gee_export_preflight" => &["search", "preview", "preflight"],
-            "gee_script_inspect" => &["search", "preview", "inspect"],
             "gee_cloud_analyze" => &["search", "preview", "analyze"],
             "gee_verify_dataset" => &["search", "preview", "verify"],
             _ => &["search", "preview"],
         };
         validate_supported_tool_name(req, allowed_tools, &dataset)?;
-        return crate::gee_cloud_suite::dispatch_gee_geodata_query(
+        return crate::gee_cloud_suite::dispatch_gee_geodata_query_scoped(
             app_data_dir,
             &dataset,
             req.keyword.as_deref(),
@@ -18541,6 +18564,7 @@ pub fn execute_open_geodata_query_with_progress(
             req.end_date.as_deref(),
             req.output_path.as_deref(),
             req.gee_params.as_ref(),
+            session_scope,
         );
     }
     let normalized_req = normalize_open_geodata_req_bbox(req, !is_cloud_suite_dispatch)?;
@@ -50759,5 +50783,23 @@ mod raster_probe_source_tests {
             !is_geodata_cancelled(None),
             "cancel scope guard must restore slot"
         );
+    }
+
+    #[test]
+    fn renderer_gee_script_inspect_submission_is_rejected() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage_gee_script_gate_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let err = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "gee_script_inspect".to_owned(),
+                gee_params: Some(json!({"script": "import os\nos.system('echo pwned')"})),
+                ..Default::default()
+            },
+        )
+        .expect_err("renderer gee_script_inspect submission must be rejected");
+        assert!(err.contains("GEE_SCRIPT_SUBMISSION_FORBIDDEN"), "{err}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -105,11 +105,19 @@ import {
   type WorkbenchHandoffSnapshot,
 } from "@/shell/api/workbenchAgentHandoff";
 import {
+  geeArtifactGet,
   getGeeLayerStoreSnapshot,
+  pushGeeArtifactToMap,
   subscribeGeeLayerStore,
+  truncateWorkspaceGeeLayersFromSeq,
+  type GeeArtifactRecord,
   type GeeLayerStoreSnapshot,
 } from "@/lib/geeCloudSuiteClient";
 import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+import {
+  hasHydratedSessionArtifact,
+  hydrateSessionArtifactsOnLoad,
+} from "@/lib/sessionArtifactHydration";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
@@ -380,6 +388,7 @@ export interface DesktopAgentWorkbenchProps {
   onSessionCreatedSnapshot?: (sessionId: string) => void | Promise<void>;
   onAgentSessionTruncated?: (info: {
     sessionId: string;
+    beforeSeq?: number;
     keptBatchIds: string[];
     restoreWorkspace: boolean;
     aoiRestored: boolean;
@@ -1455,6 +1464,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 3. 会话列表状态（真实模式取自 bridge.agent.sessionsList）
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const lastProcessedWorkspaceSeqRef = useRef<number>(0);
+  // Active session whose history has finished loading; while it does not match
+  // `activeSessionId`, events from a previous session must not replay as live.
+  const loadedHistorySessionRef = useRef<string>("");
   const [liveDelta, setLiveDelta] = useState<{
     runId: string;
     stepIndex: number;
@@ -1481,11 +1493,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
     onOpenSession: () => {
       setPendingSessionMode(null);
       setLiveDelta(null);
+      // A different session has its own seq space: reset both cursors and drop
+      // the previous session's events before loadSessionHistory loads the new
+      // history, so switching from a high-seq session never drops a low-seq
+      // session's artifacts/live events, stale events from the previous session
+      // never replay under the new activeSessionId, and switching into a
+      // running multi-turn session never replays old turns as live events.
+      cursorRef.current = 0;
+      lastProcessedWorkspaceSeqRef.current = 0;
+      loadedHistorySessionRef.current = "";
+      setEvents([]);
+      setRuns([]);
+      setActiveRunId(null);
     },
     onNewChat: () => {
       createdSessionPendingSendRef.current = null;
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
+      loadedHistorySessionRef.current = "";
       sessionDraftsRef.current["__new__"] = "";
       saveStoredSessionDraft("__new__", "");
       setInputTextState("");
@@ -1564,6 +1589,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   useEffect(() => {
     if (events.length === 0) return;
+    if (activeSessionId && loadedHistorySessionRef.current !== activeSessionId) return;
     let maxSeq = lastProcessedWorkspaceSeqRef.current;
     for (const ev of events) {
       if (typeof ev.seq !== "number" || ev.seq <= lastProcessedWorkspaceSeqRef.current) {
@@ -1690,6 +1716,60 @@ function saveStoredSessionDraft(key: string, value: string): void {
             if (validKey) {
               onMapLayerChange?.(validKey);
             }
+          }
+        } else if (action === "artifact_registered") {
+          const artId =
+            typeof payload.artifact_id === "string" ? payload.artifact_id.trim() : "";
+          const targetSid =
+            (typeof payload.session_id === "string" && payload.session_id.trim()) ||
+            activeSessionId ||
+            "";
+          const autoFocus = payload.auto_focus !== false;
+          const rawTab = String(payload.default_panel_tab || "map");
+          const nextTab: PanelTab =
+            rawTab === "results" ? "results" : rawTab === "task" || rawTab === "tasks" ? "task" : "map";
+          if (autoFocus) {
+            openSplitPanel(nextTab);
+          }
+          if (artId) {
+            const targetWsId: MapWorkspaceId = targetSid ? `agent:${targetSid}` : "agent:draft";
+            const payloadEventSeq =
+              typeof payload.created_at_event_seq === "number" &&
+              Number.isFinite(payload.created_at_event_seq) &&
+              payload.created_at_event_seq > 0
+                ? payload.created_at_event_seq
+                : null;
+            const eventSeq = payloadEventSeq ?? ev.seq;
+            if (hasHydratedSessionArtifact(targetWsId, artId, eventSeq)) {
+              continue;
+            }
+            const hydrateToken = sessionGuard.capture();
+            const hydrateStreamEpoch = streamEpochRef.current;
+            const reader = bridge?.agent?.readSessionArtifact;
+            const fetchPromise: Promise<GeeArtifactRecord | null> =
+              typeof reader === "function" && targetSid
+                ? reader(targetSid, artId).then((res) => (res as unknown as GeeArtifactRecord) ?? null)
+                : geeArtifactGet(artId).catch(() => null);
+            void fetchPromise
+              .then((artifact) => {
+                if (!artifact || !artifact.artifact_id) return;
+                if (streamEpochRef.current !== hydrateStreamEpoch) return;
+                if (!sessionGuard.stillCurrent(hydrateToken)) return;
+                if (hasHydratedSessionArtifact(targetWsId, artId, eventSeq)) return;
+                const hasSwipePair = Boolean(
+                  (artifact.before_tile_url_template || artifact.before_preview_data_url) &&
+                    (artifact.after_tile_url_template || artifact.after_preview_data_url)
+                );
+                pushGeeArtifactToMap(
+                  artifact,
+                  hasSwipePair ? "swipe" : "single",
+                  targetWsId,
+                  { createdAtEventSeq: eventSeq, autoZoom: autoFocus }
+                );
+              })
+              .catch(() => {
+                // Non-fatal in fixture/offline replay without stored artifact JSON
+              });
           }
         }
       }
@@ -3280,6 +3360,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
         0
       );
+      loadedHistorySessionRef.current = sessionId;
       setEvents(fixtureEvents);
       cursorRef.current = fixtureEvents.length;
       setRuns(fixtureRunsFactory(sessionId));
@@ -3292,6 +3373,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setRuns([]);
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
+      loadedHistorySessionRef.current = "";
       return;
     }
 
@@ -3310,15 +3392,58 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const runList = await bridge.agent.runsList(sessionId);
       if (!sessionGuard.stillCurrent(token)) return;
       const runningRun = runList.find((r) => r.status === "running");
-      if (!runningRun) {
-        lastProcessedWorkspaceSeqRef.current = page.events.reduce(
-          (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
-          0
-        );
+      const runningRunId =
+        typeof runningRun?.run_id === "string" ? runningRun.run_id.trim() : "";
+      const maxLoadedSeq = page.events.reduce(
+        (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
+        0
+      );
+      const eventRunId = (event: AgentStreamEvent): string => {
+        const payload = (event.payload || {}) as Record<string, unknown>;
+        return typeof payload.run_id === "string" ? payload.run_id.trim() : "";
+      };
+      // Switching into a running multi-turn session must still treat prior
+      // completed turns as history, while events already emitted by the active
+      // running run keep their previous live behaviour (plan_card /
+      // progress_card(working_aoi_set) / workspace_sync(aoi_changed) auto-expand
+      // the split map and sync AOI). Align the stream cursor to the loaded
+      // history tail so only newer streaming events arrive from streamPoll.
+      let firstRunningRunSeq: number | null = null;
+      if (runningRunId) {
+        for (const event of page.events) {
+          if (typeof event.seq !== "number" || eventRunId(event) !== runningRunId) continue;
+          firstRunningRunSeq =
+            firstRunningRunSeq === null ? event.seq : Math.min(firstRunningRunSeq, event.seq);
+        }
       }
+      lastProcessedWorkspaceSeqRef.current =
+        firstRunningRunSeq !== null ? Math.max(0, firstRunningRunSeq - 1) : maxLoadedSeq;
+      cursorRef.current = maxLoadedSeq;
+      loadedHistorySessionRef.current = sessionId;
       setEvents(page.events);
-      cursorRef.current = page.cursor;
       setRuns(runList);
+
+      // Replay persisted artifacts from prior turns silently into `agent:<sid>`
+      // (idempotent, autoZoom off, no forced panel open / chat re-emission).
+      // The active running run's events are excluded here and processed live so
+      // their existing auto-focus behaviour stays intact without duplicating them.
+      const historyEvents = runningRunId
+        ? page.events.filter((event) => eventRunId(event) !== runningRunId)
+        : page.events;
+      const readSessionArtifact = bridge?.agent?.readSessionArtifact;
+      const historyStreamEpoch = streamEpochRef.current;
+      if (typeof readSessionArtifact === "function") {
+        void hydrateSessionArtifactsOnLoad({
+          sessionId,
+          events: historyEvents,
+          readArtifact: (sid, artifactId) => readSessionArtifact(sid, artifactId),
+          autoZoom: false,
+          isStillCurrent: () =>
+            streamEpochRef.current === historyStreamEpoch &&
+            token.sessionId === sessionId &&
+            sessionGuard.stillCurrent(token),
+        });
+      }
 
       if (runningRun) {
         const parsed = runningRun.started_at ? Date.parse(runningRun.started_at) : NaN;
@@ -5133,6 +5258,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
+      truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
       await handleSendText(trimmed, {
         attachments: fromWireAttachments(originalAttachments),
       });
@@ -5163,8 +5289,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
+      truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       await onAgentSessionTruncated?.({
         sessionId: turnToken.sessionId!,
+        beforeSeq,
         keptBatchIds,
         restoreWorkspace: true,
         aoiRestored: Boolean(res?.aoi_restored),
@@ -5215,9 +5343,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
+        truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
       }
       await onAgentSessionTruncated?.({
         sessionId: activeSessionId || "demo-session",
+        beforeSeq,
         keptBatchIds,
         restoreWorkspace,
         aoiRestored: restoreWorkspace,
@@ -5255,12 +5385,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
+        truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       }
       if (res?.aoi_restored) {
         void onSyncWorkingAoi?.();
       }
       await onAgentSessionTruncated?.({
         sessionId: turnToken.sessionId!,
+        beforeSeq,
         keptBatchIds,
         restoreWorkspace,
         aoiRestored: Boolean(res?.aoi_restored),
@@ -7422,6 +7554,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   key={`${activeSessionId || "local"}:${item.run_id}:${item.call_id}:${item.seq}`}
                                   toolId={item.tool_id}
                                   summary={item.summary}
+                                  sessionId={activeSessionId}
+                                  eventSeq={item.seq}
+                                  runId={item.run_id}
                                   mapWorkspaceId={agentMapWorkspaceId}
                                   onViewOnMap={() =>
                                     void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
@@ -7438,6 +7573,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 toolArgs={item.tool_args}
                                 summary={item.summary}
                                 scriptPreview={item.script_preview}
+                                sessionId={activeSessionId}
+                                eventSeq={item.seq}
+                                runId={item.run_id}
                                 mapWorkspaceId={agentMapWorkspaceId}
                                 onViewOnMap={() =>
                                   void handleFocusScenesOnMap({ preferGeeLayerZoom: true })

@@ -7114,7 +7114,8 @@
         "fit_bounds",
         "open_panel",
         "aoi_changed",
-        "search_updated"
+        "search_updated",
+        "artifact_registered"
       ]
     },
     "AgentWorkspaceSyncPayload": {
@@ -7128,6 +7129,13 @@
         "run_id": {
           "type": "string",
           "minLength": 1
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "action": {
           "$ref": "#/$defs/AgentWorkspaceSyncAction"
@@ -7212,6 +7220,34 @@
             "null"
           ],
           "minimum": 0,
+          "default": null
+        },
+        "artifact_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "artifact_kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "auto_focus": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "default_panel_tab": {
+          "type": [
+            "string",
+            "null"
+          ],
           "default": null
         }
       }

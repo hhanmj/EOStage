@@ -138,6 +138,7 @@ export function GeeLayerStackHud({
   onSwipePositionChange,
   onClearSwipe,
   onSetLayerAsAoi,
+  bottomOffsetPx = 44,
 }: {
   workspaceId?: MapWorkspaceId;
   swipeLeftLayer?: MapSwipeLayerSpec | null;
@@ -146,6 +147,7 @@ export function GeeLayerStackHud({
   onSwipePositionChange?: (position: number) => void;
   onClearSwipe?: () => void;
   onSetLayerAsAoi?: (layer: GeeMapLayerItem) => void;
+  bottomOffsetPx?: number;
 } = {}) {
   const { t } = useI18n();
   const { layers, swipe } = useGeeLayerStore(workspaceId);
@@ -368,7 +370,9 @@ export function GeeLayerStackHud({
 
       {layers.length > 0 && (
       <div
-        className="pointer-events-auto absolute bottom-9 left-3 z-[630] flex flex-col items-start gap-2"
+        data-testid="gee-layer-stack-container"
+        style={{ bottom: `${Math.max(36, Math.round(bottomOffsetPx))}px` }}
+        className="pointer-events-auto absolute left-3 z-[630] flex flex-col items-start gap-2"
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
@@ -378,18 +382,18 @@ export function GeeLayerStackHud({
         {panelOpen && (
           <div
             data-testid="gee-layer-stack-panel"
-            className="w-[300px] max-h-[300px] overflow-y-auto rounded-sp-modal border border-sp-line bg-sp-surface/95 p-3 shadow-overlay backdrop-blur-xl flex flex-col gap-2"
+            className="w-[300px] max-h-[min(300px,calc(100vh-14rem))] overflow-y-auto rounded-sp-modal border border-sp-line bg-sp-surface/95 p-3 shadow-overlay backdrop-blur-xl flex flex-col gap-2"
           >
             <div className="flex items-center justify-between gap-2 border-b border-sp-line pb-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-sp-text">
-                <Layers className="h-3.5 w-3.5 text-sp-accent" />
-                <span>
+              <div className="flex items-center gap-2 text-xs font-semibold text-sp-text min-w-0">
+                <Layers className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+                <span className="truncate">
                   {hasLocalLayers
                     ? t("mapWorkbench.gee.unifiedLayerStackHeading", { count: layers.length })
                     : t("mapWorkbench.gee.layerStackHeading", { count: layers.length })}
                 </span>
               </div>
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 shrink-0">
                 {swipeableLayers.length >= 2 && (
                   <button
                     type="button"
@@ -405,14 +409,14 @@ export function GeeLayerStackHud({
                       )
                     }
                     className={cn(
-                      "h-6 px-2 rounded-full text-[13px] font-semibold border transition-colors cursor-pointer inline-flex items-center gap-1",
+                      "h-6 px-2 rounded-full text-[13px] font-semibold border transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap shrink-0",
                       swipe.enabled
                         ? "border-sp-accent bg-sp-accent/12 text-sp-accent"
                         : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover"
                     )}
                   >
-                    <Columns2 className="h-3 w-3" />
-                    <span>{t("mapWorkbench.gee.swipeToggleBtn")}</span>
+                    <Columns2 className="h-3 w-3 shrink-0" />
+                    <span className="whitespace-nowrap">{t("mapWorkbench.gee.swipeToggleBtn")}</span>
                   </button>
                 )}
                 <button
