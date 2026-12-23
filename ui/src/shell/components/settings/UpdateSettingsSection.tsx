@@ -7,6 +7,7 @@ import {
   refreshControlPlane,
   type ControlPlaneStatusView,
 } from "@/lib/bridge";
+import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import {
   readAutoCheckEnabled,
   readAutoUpdateEnabled,
@@ -63,42 +64,19 @@ export function UpdateSettingsSection() {
       })
       .catch(() => {});
 
-    let unlisten: (() => void) | undefined;
-    if (typeof window !== "undefined") {
-      const tauriEvent = (window as unknown as {
-        __TAURI__?: {
-          event?: {
-            listen?: (
-              event: string,
-              handler: () => void,
-            ) => Promise<() => void>;
-          };
-        };
-      }).__TAURI__?.event?.listen;
-      if (typeof tauriEvent === "function") {
-        void tauriEvent("eostage:control-plane-updated", () => {
-          void getControlPlaneStatus()
-            .then((next) => {
-              if (active && next) {
-                setCatalogStatus(next);
-              }
-            })
-            .catch(() => {});
+    const unlisten = subscribeDesktopHostEvent("eostage:control-plane-updated", () => {
+      void getControlPlaneStatus()
+        .then((next) => {
+          if (active && next) {
+            setCatalogStatus(next);
+          }
         })
-          .then((fn) => {
-            if (active) {
-              unlisten = fn;
-            } else {
-              fn();
-            }
-          })
-          .catch(() => {});
-      }
-    }
+        .catch(() => {});
+    });
 
     return () => {
       active = false;
-      unlisten?.();
+      unlisten();
     };
   }, []);
 
@@ -216,7 +194,10 @@ export function UpdateSettingsSection() {
             </div>
           </div>
 
-          <div className="eo-settings-card-row" data-testid="settings-catalog-overlay-row">
+          <div
+            className="eo-settings-card-row eo-settings-card-row-static"
+            data-testid="settings-catalog-overlay-row"
+          >
             <div className="flex items-start justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-1">
                 <div className="flex flex-wrap items-center gap-2">
@@ -225,7 +206,7 @@ export function UpdateSettingsSection() {
                   </h4>
                   <span
                     data-testid="settings-catalog-revision-badge"
-                    className="eo-settings-badge font-mono tabular-nums"
+                    className="eo-settings-badge text-xs font-mono tabular-nums"
                   >
                     {appliedRevision > 0
                       ? t("settings.updates.catalogRevisionBadge", {
@@ -280,7 +261,7 @@ export function UpdateSettingsSection() {
 
           {releaseNotice && (
             <div
-              className="eo-settings-card-row"
+              className="eo-settings-card-row eo-settings-card-row-static"
               data-testid="settings-release-notice-row"
             >
               <div className="flex flex-wrap items-start justify-between gap-3">

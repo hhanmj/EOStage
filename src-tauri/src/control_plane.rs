@@ -10,7 +10,7 @@
 //! - Live `RwLock<Arc<...>>` hot-swap fanout to `ResourceRegistry`, `nisar_catalog`,
 //!   and `execution_policy::nisar`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -26,7 +26,8 @@ use insar_core::ed25519_trust::{TrustedEd25519Key, MAX_SIGNATURE_BYTES, MAX_SIGN
 use insar_core::ResourceRegistry;
 use insar_download::{apply_nisar_overlay_policies, reset_nisar_overlay_policies};
 use insar_provider::asf::nisar_catalog::{
-    apply_nisar_catalog_overlay, reset_nisar_catalog_to_embedded,
+    apply_nisar_catalog_overlay, apply_provider_collection_bindings_overlay,
+    reset_nisar_catalog_to_embedded, reset_provider_collection_bindings_to_embedded,
 };
 use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH};
 use reqwest::redirect::Policy as RedirectPolicy;
@@ -158,6 +159,7 @@ pub struct ControlPlaneRefreshResult {
 struct RuntimeState {
     status: ControlPlaneStatus,
     last_manual_refresh: Option<Instant>,
+    active_expires_at: Option<DateTime<Utc>>,
 }
 
 fn runtime_state() -> &'static Mutex<RuntimeState> {
@@ -166,8 +168,23 @@ fn runtime_state() -> &'static Mutex<RuntimeState> {
         Mutex::new(RuntimeState {
             status: ControlPlaneStatus::default(),
             last_manual_refresh: None,
+            active_expires_at: None,
         })
     })
+}
+
+/// Dedicated coordinator lock serializing startup cache loading and all
+/// manual/background refreshes so concurrent calls never race or roll back.
+fn refresh_coordinator_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn reset_all_overlays_to_embedded() {
+    let _ = ResourceRegistry::reset_active_to_embedded();
+    reset_nisar_catalog_to_embedded();
+    reset_nisar_overlay_policies();
+    reset_provider_collection_bindings_to_embedded();
 }
 
 /// Return the currently active control-plane status snapshot.
@@ -187,15 +204,14 @@ pub fn active_overlay_revision() -> u64 {
 /// to the compiled baseline (used by tests simulating a cold process restart).
 #[doc(hidden)]
 pub fn reset_runtime_for_tests() {
-    let _ = ResourceRegistry::reset_active_to_embedded();
-    reset_nisar_catalog_to_embedded();
-    reset_nisar_overlay_policies();
+    reset_all_overlays_to_embedded();
     let mut guard = match runtime_state().lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
     guard.status = ControlPlaneStatus::default();
     guard.last_manual_refresh = None;
+    guard.active_expires_at = None;
 }
 
 /// Explicit endpoint/verifier configuration used by deterministic loopback E2E tests.
@@ -252,14 +268,24 @@ fn format_rfc3339(dt: DateTime<Utc>) -> String {
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("read metadata failed: {e}"))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("read metadata failed: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("symlink rejected".to_owned());
+    }
     if !meta.is_file() || meta.len() == 0 {
         return Err("file missing or empty".to_owned());
     }
     if meta.len() as usize > max_bytes {
         return Err("OVERLAY_TOO_LARGE".to_owned());
     }
-    let mut file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).map_err(|e| format!("open failed: {e}"))?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     let n = Read::by_ref(&mut file)
         .take((max_bytes + 1) as u64)
@@ -287,6 +313,21 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "cache target missing parent directory".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| format!("create cache dir failed: {e}"))?;
+    let parent_meta =
+        fs::symlink_metadata(parent).map_err(|e| format!("read cache dir metadata failed: {e}"))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err("cache directory symlink rejected".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    if let Ok(existing_meta) = fs::symlink_metadata(target) {
+        if existing_meta.file_type().is_symlink() {
+            return Err("cache target symlink rejected".to_owned());
+        }
+    }
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -298,9 +339,14 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp_name = format!("{file_name}.tmp.{}.{nonce}", std::process::id());
     let tmp_path = parent.join(tmp_name);
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
         .open(&tmp_path)
         .map_err(|e| format!("create temp file failed: {e}"))?;
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
@@ -359,30 +405,53 @@ fn verify_overlay_pair(
     }
 }
 
-/// Atomically hot-swap all runtime registries from a verified overlay.
-/// Only mutates `nisar_catalog` and `execution_policy` after `ResourceRegistry`
-/// patch validation passes, so a malformed registry patch never leaves split state.
+/// Unconditionally rebuild all runtime overlay registries from the compiled
+/// baseline so clearing/emptying any vector in a newer revision removes stale
+/// entries from prior revisions immediately (matching cold-start behavior).
 fn apply_verified_overlay_to_runtime(overlay: &ControlPlaneOverlayV1) -> Result<(), String> {
-    if !overlay
+    if overlay
         .catalog_overlays
         .resource_registry_patches
         .is_empty()
     {
+        ResourceRegistry::reset_active_to_embedded()?;
+    } else {
         ResourceRegistry::apply_overlay_patches(
             &overlay.catalog_overlays.resource_registry_patches,
         )?;
     }
-    if !overlay.catalog_overlays.nisar_l_band_collections.is_empty() {
+    if overlay.catalog_overlays.nisar_l_band_collections.is_empty() {
+        reset_nisar_catalog_to_embedded();
+        reset_nisar_overlay_policies();
+    } else {
         apply_nisar_catalog_overlay(&overlay.catalog_overlays.nisar_l_band_collections)?;
         apply_nisar_overlay_policies(&overlay.catalog_overlays.nisar_l_band_collections);
+    }
+    if overlay
+        .catalog_overlays
+        .provider_collection_bindings
+        .is_empty()
+    {
+        reset_provider_collection_bindings_to_embedded();
+    } else {
+        apply_provider_collection_bindings_overlay(
+            &overlay.catalog_overlays.provider_collection_bindings,
+        );
     }
     Ok(())
 }
 
+fn parse_overlay_expiry(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
 /// Zero-blocking synchronous startup loader (`< 5 ms`, ZERO network I/O).
 /// Loads and verifies `<app_data_dir>/control-plane/control-plane-overlay.v1.json` + `.sig`,
-/// falling back cleanly to the embedded compiled baseline on any missing, corrupt,
-/// expired, or untrusted cache file.
+/// enforcing the persisted monotonic `applied_revision` floor and falling back
+/// cleanly to the embedded baseline on any missing, corrupt, expired, or
+/// downgraded cache file.
 pub fn load_cached_overlay_on_startup(app_data_dir: &Path) -> ControlPlaneStatus {
     load_cached_overlay_on_startup_with_keys(app_data_dir, Utc::now(), None)
 }
@@ -393,11 +462,16 @@ pub fn load_cached_overlay_on_startup_with_keys(
     now_utc: DateTime<Utc>,
     keys_override: Option<&[TrustedEd25519Key]>,
 ) -> ControlPlaneStatus {
-    let meta = load_meta(app_data_dir);
+    let _refresh_guard = match refresh_coordinator_lock().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let mut meta = load_meta(app_data_dir);
     let json_path = overlay_json_path(app_data_dir);
     let sig_path = overlay_sig_path(app_data_dir);
 
     if !json_path.is_file() || !sig_path.is_file() {
+        reset_all_overlays_to_embedded();
         let status = ControlPlaneStatus {
             source: "embedded".to_owned(),
             applied_revision: EMBEDDED_OVERLAY_BASELINE_REVISION,
@@ -411,6 +485,7 @@ pub fn load_cached_overlay_on_startup_with_keys(
         };
         if let Ok(mut guard) = runtime_state().lock() {
             guard.status = status.clone();
+            guard.active_expires_at = None;
         }
         return status;
     }
@@ -419,6 +494,7 @@ pub fn load_cached_overlay_on_startup_with_keys(
         Ok(bytes) => bytes,
         Err(err) => {
             eprintln!("CONTROL_PLANE_CACHE_READ_WARNING json={err}");
+            reset_all_overlays_to_embedded();
             return fail_closed_status(&meta, "OVERLAY_CACHE_INVALID");
         }
     };
@@ -426,29 +502,36 @@ pub fn load_cached_overlay_on_startup_with_keys(
         Ok(bytes) => bytes,
         Err(err) => {
             eprintln!("CONTROL_PLANE_CACHE_READ_WARNING sig={err}");
+            reset_all_overlays_to_embedded();
             return fail_closed_status(&meta, "OVERLAY_CACHE_INVALID");
         }
     };
 
-    let overlay = match verify_overlay_pair(
-        &raw_json,
-        &raw_sig,
-        now_utc,
-        EMBEDDED_OVERLAY_BASELINE_REVISION,
-        keys_override,
-    ) {
-        Ok(ov) => ov,
-        Err(err) => {
-            eprintln!("CONTROL_PLANE_CACHE_VERIFY_WARNING code={}", err.code());
-            return fail_closed_status(&meta, err.code());
-        }
-    };
+    let min_revision = meta.applied_revision;
+    let overlay =
+        match verify_overlay_pair(&raw_json, &raw_sig, now_utc, min_revision, keys_override) {
+            Ok(ov) => ov,
+            Err(err) => {
+                eprintln!("CONTROL_PLANE_CACHE_VERIFY_WARNING code={}", err.code());
+                reset_all_overlays_to_embedded();
+                if err.code() == "OVERLAY_EXPIRED" {
+                    let _ = fs::remove_file(&json_path);
+                    let _ = fs::remove_file(&sig_path);
+                    meta.etag = None;
+                    meta.last_error_code = Some("OVERLAY_EXPIRED".to_owned());
+                    let _ = persist_meta(app_data_dir, &meta);
+                }
+                return fail_closed_status(&meta, err.code());
+            }
+        };
 
     if let Err(err) = apply_verified_overlay_to_runtime(&overlay) {
         eprintln!("CONTROL_PLANE_CACHE_APPLY_WARNING err={err}");
+        reset_all_overlays_to_embedded();
         return fail_closed_status(&meta, "OVERLAY_APPLY_FAILED");
     }
 
+    let expires_at = parse_overlay_expiry(&overlay.expires_at);
     let status = ControlPlaneStatus {
         source: "cache".to_owned(),
         applied_revision: overlay.revision,
@@ -465,6 +548,7 @@ pub fn load_cached_overlay_on_startup_with_keys(
     };
     if let Ok(mut guard) = runtime_state().lock() {
         guard.status = status.clone();
+        guard.active_expires_at = expires_at;
     }
     status
 }
@@ -483,6 +567,7 @@ fn fail_closed_status(meta: &ControlPlaneMetaV1, error_code: &str) -> ControlPla
     };
     if let Ok(mut guard) = runtime_state().lock() {
         guard.status = status.clone();
+        guard.active_expires_at = None;
     }
     status
 }
@@ -801,8 +886,12 @@ pub fn refresh_with_config(
     config: &ControlPlaneEndpointConfig,
     is_manual: bool,
 ) -> ControlPlaneRefreshResult {
+    let _refresh_guard = match refresh_coordinator_lock().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
     let now_utc = config.now_override.unwrap_or_else(Utc::now);
-    let current = {
+    let (current, active_expires_at) = {
         let mut guard = match runtime_state().lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -821,12 +910,18 @@ pub fn refresh_with_config(
             }
             guard.last_manual_refresh = Some(Instant::now());
         }
-        guard.status.clone()
+        (guard.status.clone(), guard.active_expires_at)
     };
 
     let mut meta = load_meta(app_data_dir);
     let min_revision = current.applied_revision.max(meta.applied_revision);
-    let etag_ref = meta.etag.as_deref();
+    // Omit If-None-Match when running on the embedded baseline so an expired
+    // or evicted cache can never be masked by a CDN/server 304 response.
+    let etag_ref = if current.applied_revision > EMBEDDED_OVERLAY_BASELINE_REVISION {
+        meta.etag.as_deref()
+    } else {
+        None
+    };
 
     let mut outcome = fetch_and_verify_from_origin(
         OriginTarget {
@@ -878,6 +973,51 @@ pub fn refresh_with_config(
             etag,
             host,
         } => {
+            let current_floor = meta.applied_revision.max(current_status().applied_revision);
+            if overlay.revision < current_floor {
+                meta.last_checked_at = Some(now_str.clone());
+                meta.last_error_code = Some("OVERLAY_REVISION_ROLLBACK".to_owned());
+                let _ = persist_meta(app_data_dir, &meta);
+                let mut next_status = current;
+                next_status.last_checked_at = Some(now_str);
+                next_status.last_error_code = Some("OVERLAY_REVISION_ROLLBACK".to_owned());
+                set_status(next_status.clone(), active_expires_at);
+                return ControlPlaneRefreshResult {
+                    outcome: "kept_cached".to_owned(),
+                    previous_revision: min_revision,
+                    upgraded: false,
+                    status: next_status,
+                    error_code: Some("OVERLAY_REVISION_ROLLBACK".to_owned()),
+                };
+            }
+
+            // Persist atomically (.sig -> .json -> meta) BEFORE mutating live
+            // in-memory registries so disk/rename failures fail closed cleanly.
+            let mut next_meta = meta.clone();
+            next_meta.etag = etag;
+            next_meta.last_checked_at = Some(now_str.clone());
+            next_meta.last_updated_at = Some(now_str.clone());
+            next_meta.applied_revision = overlay.revision;
+            next_meta.source_host = Some(host.clone());
+            next_meta.last_http_status = Some(200);
+            next_meta.last_error_code = None;
+            if let Err(persist_err) =
+                persist_verified_overlay(app_data_dir, &raw_json, &raw_sig, &next_meta)
+            {
+                eprintln!("CONTROL_PLANE_PERSIST_ERROR err={persist_err}");
+                let mut next_status = current;
+                next_status.last_checked_at = Some(now_str);
+                next_status.last_error_code = Some("CONTROL_PLANE_CACHE_PERSIST_FAILED".to_owned());
+                set_status(next_status.clone(), active_expires_at);
+                return ControlPlaneRefreshResult {
+                    outcome: "error".to_owned(),
+                    previous_revision: min_revision,
+                    upgraded: false,
+                    status: next_status,
+                    error_code: Some("CONTROL_PLANE_CACHE_PERSIST_FAILED".to_owned()),
+                };
+            }
+
             if let Err(apply_err) = apply_verified_overlay_to_runtime(&overlay) {
                 eprintln!("CONTROL_PLANE_APPLY_ERROR err={apply_err}");
                 meta.last_checked_at = Some(now_str.clone());
@@ -886,7 +1026,7 @@ pub fn refresh_with_config(
                 let mut next_status = current;
                 next_status.last_checked_at = Some(now_str);
                 next_status.last_error_code = Some("OVERLAY_APPLY_FAILED".to_owned());
-                set_status(next_status.clone());
+                set_status(next_status.clone(), active_expires_at);
                 return ControlPlaneRefreshResult {
                     outcome: "error".to_owned(),
                     previous_revision: min_revision,
@@ -896,15 +1036,7 @@ pub fn refresh_with_config(
                 };
             }
 
-            meta.etag = etag;
-            meta.last_checked_at = Some(now_str.clone());
-            meta.last_updated_at = Some(now_str.clone());
-            meta.applied_revision = overlay.revision;
-            meta.source_host = Some(host.clone());
-            meta.last_http_status = Some(200);
-            meta.last_error_code = None;
-            let _ = persist_verified_overlay(app_data_dir, &raw_json, &raw_sig, &meta);
-
+            let expires_at = parse_overlay_expiry(&overlay.expires_at);
             let next_status = ControlPlaneStatus {
                 source: "remote".to_owned(),
                 applied_revision: overlay.revision,
@@ -920,7 +1052,7 @@ pub fn refresh_with_config(
                     .map(ControlPlaneReleaseNoticeView::from),
             };
             let upgraded = overlay.revision > min_revision;
-            set_status(next_status.clone());
+            set_status(next_status.clone(), expires_at);
             ControlPlaneRefreshResult {
                 outcome: "updated".to_owned(),
                 previous_revision: min_revision,
@@ -930,6 +1062,25 @@ pub fn refresh_with_config(
             }
         }
         SingleOriginOutcome::NotModified { etag, host } => {
+            if active_expires_at.is_some_and(|exp| now_utc > exp) {
+                reset_all_overlays_to_embedded();
+                let _ = fs::remove_file(overlay_json_path(app_data_dir));
+                let _ = fs::remove_file(overlay_sig_path(app_data_dir));
+                meta.etag = None;
+                meta.last_checked_at = Some(now_str.clone());
+                meta.source_host = Some(host.clone());
+                meta.last_http_status = Some(304);
+                meta.last_error_code = Some("OVERLAY_EXPIRED".to_owned());
+                let _ = persist_meta(app_data_dir, &meta);
+                let status = fail_closed_status(&meta, "OVERLAY_EXPIRED");
+                return ControlPlaneRefreshResult {
+                    outcome: "fallback_embedded".to_owned(),
+                    previous_revision: min_revision,
+                    upgraded: false,
+                    status,
+                    error_code: Some("OVERLAY_EXPIRED".to_owned()),
+                };
+            }
             meta.etag = etag;
             meta.last_checked_at = Some(now_str.clone());
             meta.source_host = Some(host.clone());
@@ -942,7 +1093,7 @@ pub fn refresh_with_config(
             next_status.source_host = Some(host);
             next_status.last_http_status = Some(304);
             next_status.last_error_code = None;
-            set_status(next_status.clone());
+            set_status(next_status.clone(), active_expires_at);
             ControlPlaneRefreshResult {
                 outcome: "not_modified".to_owned(),
                 previous_revision: min_revision,
@@ -961,6 +1112,25 @@ pub fn refresh_with_config(
             http_status,
             host,
         } => {
+            if active_expires_at.is_some_and(|exp| now_utc > exp) {
+                reset_all_overlays_to_embedded();
+                let _ = fs::remove_file(overlay_json_path(app_data_dir));
+                let _ = fs::remove_file(overlay_sig_path(app_data_dir));
+                meta.etag = None;
+                meta.last_checked_at = Some(now_str.clone());
+                meta.source_host = Some(host.clone());
+                meta.last_http_status = http_status;
+                meta.last_error_code = Some("OVERLAY_EXPIRED".to_owned());
+                let _ = persist_meta(app_data_dir, &meta);
+                let status = fail_closed_status(&meta, "OVERLAY_EXPIRED");
+                return ControlPlaneRefreshResult {
+                    outcome: "fallback_embedded".to_owned(),
+                    previous_revision: min_revision,
+                    upgraded: false,
+                    status,
+                    error_code: Some("OVERLAY_EXPIRED".to_owned()),
+                };
+            }
             meta.last_checked_at = Some(now_str.clone());
             meta.source_host = Some(host.clone());
             meta.last_http_status = http_status;
@@ -972,7 +1142,7 @@ pub fn refresh_with_config(
             next_status.source_host = Some(host);
             next_status.last_http_status = http_status;
             next_status.last_error_code = Some(error_code.clone());
-            set_status(next_status.clone());
+            set_status(next_status.clone(), active_expires_at);
 
             let outcome_label = if next_status.applied_revision > EMBEDDED_OVERLAY_BASELINE_REVISION
             {
@@ -991,9 +1161,10 @@ pub fn refresh_with_config(
     }
 }
 
-fn set_status(status: ControlPlaneStatus) {
+fn set_status(status: ControlPlaneStatus, expires_at: Option<DateTime<Utc>>) {
     if let Ok(mut guard) = runtime_state().lock() {
         guard.status = status;
+        guard.active_expires_at = expires_at;
     }
 }
 
@@ -1061,7 +1232,9 @@ pub fn start_background_refresh_thread(app: tauri::AppHandle, app_data_dir: Path
                     &ControlPlaneEndpointConfig::default(),
                     false,
                 );
-                if result.outcome == "updated" {
+                if result.outcome == "updated"
+                    || (result.outcome == "fallback_embedded" && result.previous_revision > 0)
+                {
                     emit_updated_event(
                         &app,
                         &result.status,

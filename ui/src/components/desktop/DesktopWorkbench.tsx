@@ -4727,6 +4727,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   handleAgentSyncWorkingAoiRef.current = handleAgentSyncWorkingAoi;
 
   useEffect(() => {
+    let active = true;
     const unsubAoi = subscribeDesktopHostEvent<{ session_id?: string }>(
       "workbench:aoi-changed",
       (payload) => {
@@ -4773,9 +4774,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         void handleAgentSearchSettledRef.current({ resourceId: null }).catch(() => {});
       }
     );
+    const unsubControlPlane = subscribeDesktopHostEvent(
+      "eostage:control-plane-updated",
+      () => {
+        // Silent SSOT refresh: keep available source descriptors synced with
+        // the active signed control-plane overlay without showing any toast.
+        void listSources()
+          .then((nextSources) => {
+            if (active && Array.isArray(nextSources) && nextSources.length > 0) {
+              setAvailableSources(nextSources);
+            }
+          })
+          .catch(() => {});
+      }
+    );
     return () => {
+      active = false;
       unsubAoi();
       unsubSearch();
+      unsubControlPlane();
     };
   }, []);
 

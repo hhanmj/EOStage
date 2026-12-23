@@ -866,16 +866,38 @@ fn aggregate_route_credential(
     }
 }
 
+enum RegistryBacking<'a> {
+    Borrowed(&'a ResourceRegistry),
+    Shared(std::sync::Arc<ResourceRegistry>),
+}
+
+impl std::ops::Deref for RegistryBacking<'_> {
+    type Target = ResourceRegistry;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Shared(r) => r.as_ref(),
+        }
+    }
+}
+
 /// The single combination owner for static declarations and independent
 /// runtime observations. Every query is deterministic and network-free.
 pub struct EffectiveCapabilityService<'a> {
-    registry: &'a ResourceRegistry,
+    registry: RegistryBacking<'a>,
     observations: CapabilityRuntimeObservations,
 }
 
 impl EffectiveCapabilityService<'static> {
     pub fn embedded(observations: CapabilityRuntimeObservations) -> Result<Self, String> {
         Ok(Self::new(ResourceRegistry::embedded_ref()?, observations))
+    }
+
+    pub fn active(observations: CapabilityRuntimeObservations) -> Result<Self, String> {
+        Ok(Self {
+            registry: RegistryBacking::Shared(ResourceRegistry::active()?),
+            observations,
+        })
     }
 }
 
@@ -885,7 +907,7 @@ impl<'a> EffectiveCapabilityService<'a> {
         observations: CapabilityRuntimeObservations,
     ) -> Self {
         Self {
-            registry,
+            registry: RegistryBacking::Borrowed(registry),
             observations,
         }
     }
@@ -976,7 +998,7 @@ impl<'a> EffectiveCapabilityService<'a> {
         &self,
         resource_id: &str,
         capability_kind: CapabilityKind,
-    ) -> Result<Vec<ProviderRouteCandidate<'a>>, String> {
+    ) -> Result<Vec<ProviderRouteCandidate<'_>>, String> {
         Ok(self
             .registry
             .provider_route_candidates(resource_id, capability_kind)?
@@ -1002,7 +1024,7 @@ impl<'a> EffectiveCapabilityService<'a> {
         logical_dataset: &str,
         provider_id: &str,
         native_collection_id: &str,
-    ) -> Result<Option<Vec<ProviderRouteCandidate<'a>>>, String> {
+    ) -> Result<Option<Vec<ProviderRouteCandidate<'_>>>, String> {
         let Some(resource) = self.registry.catalogue_search_resource_for_source(
             logical_dataset,
             provider_id,
@@ -1028,7 +1050,7 @@ impl<'a> EffectiveCapabilityService<'a> {
         &self,
         resource_id: &str,
         capability_kind: CapabilityKind,
-    ) -> Result<Option<ProviderRouteCandidate<'a>>, String> {
+    ) -> Result<Option<ProviderRouteCandidate<'_>>, String> {
         Ok(self
             .executable_provider_routes(resource_id, capability_kind)?
             .into_iter()
@@ -1238,12 +1260,14 @@ mod tests {
     #[test]
     fn provider_selection_uses_route_specific_readiness_and_never_user_choice() {
         let registry = ResourceRegistry::embedded_ref().unwrap();
-        let preferred = EffectiveCapabilityService::new(registry, dual_landsat_observations())
+        let preferred_svc = EffectiveCapabilityService::new(registry, dual_landsat_observations());
+        let preferred = preferred_svc
             .select_provider_route(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
             .unwrap()
             .expect("one reviewed route is executable");
         assert_eq!(preferred.route.route_id, MPC_ROUTE);
-        let ordered = EffectiveCapabilityService::new(registry, dual_landsat_observations())
+        let ordered_svc = EffectiveCapabilityService::new(registry, dual_landsat_observations());
+        let ordered = ordered_svc
             .executable_provider_routes(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
             .unwrap();
         assert_eq!(
@@ -1254,38 +1278,43 @@ mod tests {
             vec![MPC_ROUTE, EARTH_ROUTE, USGS_ROUTE]
         );
 
-        let fallback = EffectiveCapabilityService::new(
+        let fallback_svc = EffectiveCapabilityService::new(
             registry,
             dual_landsat_observations().with_runtime(MPC_BINDING, RuntimeReadinessState::NotReady),
-        )
-        .select_provider_route(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
-        .unwrap()
-        .expect("reviewed Earth Search fallback is executable");
+        );
+        let fallback = fallback_svc
+            .select_provider_route(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
+            .unwrap()
+            .expect("reviewed Earth Search fallback is executable");
         assert_eq!(fallback.route.route_id, EARTH_ROUTE);
 
-        let usgs_fallback = EffectiveCapabilityService::new(
+        let usgs_fallback_svc = EffectiveCapabilityService::new(
             registry,
             dual_landsat_observations()
                 .with_runtime(MPC_BINDING, RuntimeReadinessState::NotReady)
                 .with_runtime(EARTH_BINDING, RuntimeReadinessState::NotReady),
-        )
-        .select_provider_route(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
-        .unwrap()
-        .expect("explicitly admitted USGS remains the third candidate");
+        );
+        let usgs_fallback = usgs_fallback_svc
+            .select_provider_route(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
+            .unwrap()
+            .expect("explicitly admitted USGS remains the third candidate");
         assert_eq!(usgs_fallback.route.route_id, USGS_ROUTE);
 
-        let primary_only = EffectiveCapabilityService::new(
+        let primary_only_svc = EffectiveCapabilityService::new(
             registry,
             dual_landsat_observations()
                 .with_credential(USGS_ROUTE, CredentialReadinessState::Missing)
                 .with_admission(USGS_ADMISSION, EvidenceAdmissionState::Rejected),
-        )
-        .select_provider_route(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
-        .unwrap()
-        .expect("backup failure must not block the primary route");
+        );
+        let primary_only = primary_only_svc
+            .select_provider_route(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
+            .unwrap()
+            .expect("backup failure must not block the primary route");
         assert_eq!(primary_only.route.route_id, MPC_ROUTE);
 
-        let catalogue_plan = EffectiveCapabilityService::new(registry, dual_landsat_observations())
+        let catalogue_plan_svc =
+            EffectiveCapabilityService::new(registry, dual_landsat_observations());
+        let catalogue_plan = catalogue_plan_svc
             .executable_catalogue_fallback_routes_for_source(
                 "optical.landsat.c2.l2",
                 "usgs.eros.m2m",
@@ -1300,15 +1329,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![MPC_ROUTE, EARTH_ROUTE, USGS_ROUTE]
         );
-        let sentinel2_plan =
-            EffectiveCapabilityService::new(registry, dual_sentinel2_observations())
-                .executable_catalogue_fallback_routes_for_source(
-                    "optical.sentinel-2.l2a",
-                    "copernicus.dataspace.odata",
-                    "SENTINEL-2",
-                )
-                .unwrap()
-                .expect("multi-route Sentinel-2 search owns a bounded fallback plan");
+        let sentinel2_plan_svc =
+            EffectiveCapabilityService::new(registry, dual_sentinel2_observations());
+        let sentinel2_plan = sentinel2_plan_svc
+            .executable_catalogue_fallback_routes_for_source(
+                "optical.sentinel-2.l2a",
+                "copernicus.dataspace.odata",
+                "SENTINEL-2",
+            )
+            .unwrap()
+            .expect("multi-route Sentinel-2 search owns a bounded fallback plan");
         assert_eq!(
             sentinel2_plan
                 .iter()
@@ -1316,18 +1346,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![CDSE_S2_ROUTE, MPC_S2_ROUTE]
         );
-        let anonymous_only = EffectiveCapabilityService::new(
+        let anonymous_only_svc = EffectiveCapabilityService::new(
             registry,
             dual_sentinel2_observations()
                 .with_credential(CDSE_S2_ROUTE, CredentialReadinessState::Missing),
-        )
-        .executable_catalogue_fallback_routes_for_source(
-            "optical.sentinel-2.l2a",
-            "copernicus.dataspace.odata",
-            "SENTINEL-2",
-        )
-        .unwrap()
-        .expect("public CDSE search does not require a download login");
+        );
+        let anonymous_only = anonymous_only_svc
+            .executable_catalogue_fallback_routes_for_source(
+                "optical.sentinel-2.l2a",
+                "copernicus.dataspace.odata",
+                "SENTINEL-2",
+            )
+            .unwrap()
+            .expect("public CDSE search does not require a download login");
         assert_eq!(
             anonymous_only
                 .iter()
@@ -1336,18 +1367,19 @@ mod tests {
             vec![CDSE_S2_ROUTE, MPC_S2_ROUTE]
         );
         // Runtime failure may still choose Microsoft; missing login alone may not.
-        let no_cdse_runtime = EffectiveCapabilityService::new(
+        let no_cdse_runtime_svc = EffectiveCapabilityService::new(
             registry,
             dual_sentinel2_observations()
                 .with_runtime(CDSE_S2_BINDING, RuntimeReadinessState::NotReady),
-        )
-        .executable_catalogue_fallback_routes_for_source(
-            "optical.sentinel-2.l2a",
-            "copernicus.dataspace.odata",
-            "SENTINEL-2",
-        )
-        .unwrap()
-        .unwrap();
+        );
+        let no_cdse_runtime = no_cdse_runtime_svc
+            .executable_catalogue_fallback_routes_for_source(
+                "optical.sentinel-2.l2a",
+                "copernicus.dataspace.odata",
+                "SENTINEL-2",
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(
             no_cdse_runtime
                 .iter()
@@ -1372,19 +1404,21 @@ mod tests {
             .with_runtime(MPC_BINDING, RuntimeReadinessState::NotReady)
             .with_runtime(USGS_BINDING, RuntimeReadinessState::Ready)
             .with_credential(USGS_ROUTE, CredentialReadinessState::Ready);
-        let selected = EffectiveCapabilityService::new(registry, observations)
+        let selected_svc = EffectiveCapabilityService::new(registry, observations);
+        let selected = selected_svc
             .select_provider_route(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
             .unwrap();
         assert!(selected.is_none());
-        let candidates = EffectiveCapabilityService::new(
+        let candidates_svc = EffectiveCapabilityService::new(
             registry,
             application_default_capability_observations()
                 .with_runtime(MPC_BINDING, RuntimeReadinessState::NotReady)
                 .with_runtime(USGS_BINDING, RuntimeReadinessState::Ready)
                 .with_credential(USGS_ROUTE, CredentialReadinessState::Ready),
-        )
-        .executable_provider_routes(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
-        .unwrap();
+        );
+        let candidates = candidates_svc
+            .executable_provider_routes(LANDSAT_RESOURCE_ID, CapabilityKind::Search)
+            .unwrap();
         assert!(
             candidates.is_empty(),
             "unadmitted USGS cannot enter fallback plan"

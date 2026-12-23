@@ -2565,29 +2565,37 @@ impl ApplicationCatalogSearchAndFreezeRequest {
                 .validate_query(&self.search, route_use)
                 .map_err(|_| "offline fixture request is not admitted".to_owned());
         }
-        let route = resolve_catalogue_route(
+        let overlay_active = insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
             &self.search.logical_dataset,
             &self.search.provider_id,
             &self.search.native_collection_id,
-            route_use,
-            live_acceptance_candidate,
         )
-        .map_err(|_| "catalogue route is unavailable for this runtime".to_owned())?;
-        let profile = CollectionProfileRegistry
-            .get(route.collection_profile_id)
-            .ok_or_else(|| "catalogue collection profile is unavailable".to_owned())?;
-        if route.catalogue_aoi_crs != "EPSG:4326"
-            || profile.logical_dataset != self.search.logical_dataset
-            || profile.provider_id != self.search.provider_id
-            || profile.native_collection_id != self.search.native_collection_id
-        {
-            return Err("catalogue route/profile does not match the request".to_owned());
-        }
-        if matches!(route_use, RouteUse::Production)
-            && !live_acceptance_candidate
-            && (!route.production_enabled || !profile.production_enabled)
-        {
-            return Err("catalogue route/profile is not enabled for production".to_owned());
+        .is_some();
+        if !overlay_active {
+            let route = resolve_catalogue_route(
+                &self.search.logical_dataset,
+                &self.search.provider_id,
+                &self.search.native_collection_id,
+                route_use,
+                live_acceptance_candidate,
+            )
+            .map_err(|_| "catalogue route is unavailable for this runtime".to_owned())?;
+            let profile = CollectionProfileRegistry
+                .get(route.collection_profile_id)
+                .ok_or_else(|| "catalogue collection profile is unavailable".to_owned())?;
+            if route.catalogue_aoi_crs != "EPSG:4326"
+                || profile.logical_dataset != self.search.logical_dataset
+                || profile.provider_id != self.search.provider_id
+                || profile.native_collection_id != self.search.native_collection_id
+            {
+                return Err("catalogue route/profile does not match the request".to_owned());
+            }
+            if matches!(route_use, RouteUse::Production)
+                && !live_acceptance_candidate
+                && (!route.production_enabled || !profile.production_enabled)
+            {
+                return Err("catalogue route/profile is not enabled for production".to_owned());
+            }
         }
         DatasetRoutePolicyRegistry
             .validate_filter_keys(
@@ -4491,8 +4499,8 @@ impl ApplicationService {
         {
             return Ok(vec![seed.clone()]);
         }
-        let Some(candidates) = self
-            .capability_query_service()?
+        let capability_service = self.capability_query_service()?;
+        let Some(candidates) = capability_service
             .executable_catalogue_fallback_routes_for_source(
                 &seed.logical_dataset,
                 &seed.provider_id,
@@ -4516,33 +4524,42 @@ impl ApplicationService {
                             "provider_native_collection",
                         )
                     })?;
-            DatasetRoutePolicyRegistry
-                .resolve(
-                    &seed.logical_dataset,
-                    &candidate.route.provider_id,
-                    native_collection_id,
-                    RouteUse::Production,
-                )
-                .map_err(|_| {
-                    catalogue_provider_error(
-                        "CATALOGUE_ROUTE_UNAVAILABLE",
-                        "已审核的数据来源与目录路由不一致",
-                        "provider_route_binding",
-                    )
-                })?;
-            CollectionProfileRegistry
-                .for_source(
+            let overlay_active =
+                insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
                     &seed.logical_dataset,
                     &candidate.route.provider_id,
                     native_collection_id,
                 )
-                .ok_or_else(|| {
-                    catalogue_provider_error(
-                        "CATALOGUE_ROUTE_UNAVAILABLE",
-                        "已审核的数据来源缺少产品绑定",
-                        "provider_collection_profile",
+                .is_some();
+            if !overlay_active {
+                DatasetRoutePolicyRegistry
+                    .resolve(
+                        &seed.logical_dataset,
+                        &candidate.route.provider_id,
+                        native_collection_id,
+                        RouteUse::Production,
                     )
-                })?;
+                    .map_err(|_| {
+                        catalogue_provider_error(
+                            "CATALOGUE_ROUTE_UNAVAILABLE",
+                            "已审核的数据来源与目录路由不一致",
+                            "provider_route_binding",
+                        )
+                    })?;
+                CollectionProfileRegistry
+                    .for_source(
+                        &seed.logical_dataset,
+                        &candidate.route.provider_id,
+                        native_collection_id,
+                    )
+                    .ok_or_else(|| {
+                        catalogue_provider_error(
+                            "CATALOGUE_ROUTE_UNAVAILABLE",
+                            "已审核的数据来源缺少产品绑定",
+                            "provider_collection_profile",
+                        )
+                    })?;
+            }
             let mut query = seed.clone();
             query.provider_id = candidate.route.provider_id.clone();
             query.native_collection_id = native_collection_id.to_owned();
@@ -13451,6 +13468,20 @@ impl ApplicationService {
         for route in resource_capabilities::application_earthdata_route_ids() {
             observations = observations.with_credential(*route, earthdata_state);
         }
+        if let Ok(active_registry) = insar_core::ResourceRegistry::active() {
+            for resource in &active_registry.resources {
+                for route in &resource.common().provider_routes {
+                    if route.provider_id == "asf.nasa.earthdata"
+                        && route.credential_requirement
+                            == insar_core::CredentialRequirement::Required
+                        && route.route_id.contains(".ov.")
+                    {
+                        observations =
+                            observations.with_credential(&route.route_id, earthdata_state);
+                    }
+                }
+            }
+        }
         let bhoonidhi_state =
             if desktop_bhoonidhi_readiness() == BhoonidhiCredentialReadiness::Ready {
                 insar_core::CredentialReadinessState::Ready
@@ -13473,7 +13504,7 @@ impl ApplicationService {
             observations = observations
                 .without_admission(resource_capabilities::NISAR_SUBSET_ADMISSION_POLICY);
         }
-        EffectiveCapabilityService::embedded(observations)
+        EffectiveCapabilityService::active(observations)
             .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable)
     }
 

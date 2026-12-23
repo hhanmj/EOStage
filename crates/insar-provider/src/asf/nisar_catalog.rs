@@ -5,9 +5,17 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use insar_core::control_plane_overlay::{
     LocalizedText, NisarOverlayAvailability, NisarOverlayBand, NisarOverlayProductType,
-    NisarOverlayTier, NisarProductOverlayEntry, OverlayOperation,
+    NisarOverlayTier, NisarProductOverlayEntry, OverlayOperation, ProviderCollectionBindingOverlay,
 };
 use serde_json::{json, Value};
+
+use crate::catalog::{
+    NISAR_COLLECTION_VERSION, NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID, NISAR_PROFILE_ID,
+    NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_RESOLVER_POLICY_ID,
+    NISAR_VALIDATED_COLLECTION_VERSION, NISAR_VALIDATED_LOGICAL_DATASET,
+    NISAR_VALIDATED_NATIVE_COLLECTION_ID, NISAR_VALIDATED_PROFILE_ID,
+    NISAR_VALIDATED_QUALITY_STATUS,
+};
 
 /// Empty-state explanation when NASA CMR returns zero ARIA S1-GUNW granules.
 pub const ARIA_S1_GUNW_EMPTY_REASON_ZH: &str =
@@ -222,6 +230,152 @@ fn current_base_records() -> Vec<NisarProductCatalogRecord> {
         }
     }
     embedded_catalog_records()
+}
+
+/// Resolved runtime route/profile descriptor for an overlay-registered NISAR
+/// L-band RSLC collection so Manual Workbench (`Dispatcher` / `AsfCatalogClient`)
+/// and Agent (`nisar_catalog`) share one live source of truth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveNisarOverlayRouteSpec {
+    pub profile_id: String,
+    pub logical_dataset: String,
+    pub provider_id: String,
+    pub native_collection_id: String,
+    pub short_name: String,
+    pub quality_status: String,
+    pub collection_version: String,
+    pub resolver_policy_id: String,
+    pub supports_client_subset_v2: bool,
+}
+
+fn active_provider_bindings_slot() -> &'static RwLock<Arc<Vec<ProviderCollectionBindingOverlay>>> {
+    static ACTIVE: OnceLock<RwLock<Arc<Vec<ProviderCollectionBindingOverlay>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(Arc::new(Vec::new())))
+}
+
+/// Replace active `provider_collection_bindings` from a verified overlay.
+pub fn apply_provider_collection_bindings_overlay(bindings: &[ProviderCollectionBindingOverlay]) {
+    let mut guard = match active_provider_bindings_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = Arc::new(bindings.to_vec());
+}
+
+/// Reset active `provider_collection_bindings` back to empty embedded state.
+pub fn reset_provider_collection_bindings_to_embedded() {
+    let mut guard = match active_provider_bindings_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = Arc::new(Vec::new());
+}
+
+/// Read the active verified `provider_collection_bindings` snapshot.
+pub fn provider_collection_bindings_active() -> Arc<Vec<ProviderCollectionBindingOverlay>> {
+    match active_provider_bindings_slot().read() {
+        Ok(g) => Arc::clone(&g),
+        Err(p) => Arc::clone(&p.into_inner()),
+    }
+}
+
+/// Resolve an active overlay-registered NISAR L-band RSLC route for Manual
+/// Workbench typed catalogue search and dispatcher registration.
+pub fn resolve_active_nisar_rslc_route(
+    logical_dataset: &str,
+    provider_id: &str,
+    native_collection_id: &str,
+) -> Option<ActiveNisarOverlayRouteSpec> {
+    if provider_id != NISAR_PROVIDER_ID {
+        return None;
+    }
+    let active = nisar_product_catalog_active();
+    let record = active.iter().find(|entry| {
+        if entry.band != NisarBand::L
+            || entry.product_type != NisarProductType::Rslc
+            || matches!(
+                entry.availability,
+                NisarProductAvailability::PendingAgencyRelease
+                    | NisarProductAvailability::ProtectedBhoonidhiPortal
+            )
+        {
+            return false;
+        }
+        if entry.collection_concept_id.as_deref() != Some(native_collection_id) {
+            return false;
+        }
+        let expected_logical = derived_nisar_rslc_logical_dataset(entry);
+        expected_logical == logical_dataset
+    })?;
+
+    let (default_profile, quality_status, collection_version) = match record.tier {
+        NisarReleaseTier::Validated => (
+            NISAR_VALIDATED_PROFILE_ID,
+            NISAR_VALIDATED_QUALITY_STATUS,
+            NISAR_VALIDATED_COLLECTION_VERSION,
+        ),
+        NisarReleaseTier::Provisional => (
+            NISAR_PROFILE_ID,
+            NISAR_QUALITY_STATUS,
+            NISAR_COLLECTION_VERSION,
+        ),
+        NisarReleaseTier::AgencyStandard => return None,
+    };
+
+    Some(ActiveNisarOverlayRouteSpec {
+        profile_id: record
+            .profile_id
+            .clone()
+            .unwrap_or_else(|| default_profile.to_owned()),
+        logical_dataset: logical_dataset.to_owned(),
+        provider_id: NISAR_PROVIDER_ID.to_owned(),
+        native_collection_id: native_collection_id.to_owned(),
+        short_name: record.short_name.clone(),
+        quality_status: quality_status.to_owned(),
+        collection_version: collection_version.to_owned(),
+        resolver_policy_id: NISAR_RESOLVER_POLICY_ID.to_owned(),
+        supports_client_subset_v2: record.supports_client_subset_v2,
+    })
+}
+
+fn derived_nisar_rslc_logical_dataset(entry: &NisarProductCatalogRecord) -> String {
+    if entry.collection_concept_id.as_deref() == Some(NISAR_VALIDATED_NATIVE_COLLECTION_ID)
+        || (entry.tier == NisarReleaseTier::Validated
+            && entry.profile_id.as_deref() == Some(NISAR_VALIDATED_PROFILE_ID))
+    {
+        return NISAR_VALIDATED_LOGICAL_DATASET.to_owned();
+    }
+    if entry.collection_concept_id.as_deref() == Some(NISAR_NATIVE_COLLECTION_ID)
+        || (entry.tier == NisarReleaseTier::Provisional
+            && entry.profile_id.as_deref() == Some(NISAR_PROFILE_ID))
+    {
+        return NISAR_LOGICAL_DATASET.to_owned();
+    }
+    if let Some(profile) = entry.profile_id.as_deref() {
+        let bare = profile.strip_prefix("asf.").unwrap_or(profile);
+        return format!("sar.{bare}");
+    }
+    match entry.tier {
+        NisarReleaseTier::Validated => NISAR_VALIDATED_LOGICAL_DATASET.to_owned(),
+        NisarReleaseTier::Provisional => NISAR_LOGICAL_DATASET.to_owned(),
+        NisarReleaseTier::AgencyStandard => "sar.nisar.s.ssar.rslc.v1".to_owned(),
+    }
+}
+
+/// Look up an active NISAR L-band RSLC catalog record by `logical_dataset`,
+/// returning `true` when `logical_dataset` is registered in the live active catalog.
+pub fn is_active_nisar_rslc_logical_dataset(logical_dataset: &str) -> bool {
+    let active = nisar_product_catalog_active();
+    active.iter().any(|entry| {
+        entry.band == NisarBand::L
+            && entry.product_type == NisarProductType::Rslc
+            && !matches!(
+                entry.availability,
+                NisarProductAvailability::PendingAgencyRelease
+                    | NisarProductAvailability::ProtectedBhoonidhiPortal
+            )
+            && derived_nisar_rslc_logical_dataset(entry) == logical_dataset
+    })
 }
 
 /// Return the live active NISAR catalog snapshot (`O(1)` `Arc` clone).
@@ -686,18 +840,8 @@ pub fn lookup_nisar_l_band_entries_active(
 
 pub fn lookup_nisar_l_band_entries(
     product_type: NisarProductType,
-) -> Vec<&'static NisarProductCatalogEntry> {
-    NISAR_MULTI_PRODUCT_CATALOG
-        .iter()
-        .filter(|entry| {
-            entry.band == NisarBand::L
-                && entry.product_type == product_type
-                && !matches!(
-                    entry.availability,
-                    NisarProductAvailability::PendingAgencyRelease
-                )
-        })
-        .collect()
+) -> Vec<NisarProductCatalogRecord> {
+    lookup_nisar_l_band_entries_active(product_type)
 }
 
 /// Resolve a user/API token (e.g. `GCOV`, `NISAR_GSLC`, `NISAR_L2_GUNW_V1`, `SME2`)
@@ -1249,6 +1393,10 @@ pub fn parse_nisar_l_band_umm_items(
         // Product) in BOTH Validated (`NISAR_L1_RSLC_V1`) and Provisional
         // (`NISAR_L1_RSLC_PROVISIONAL_V1`) granule filenames. Never infer release_tier from
         // `_PR_` in the granule ID; always derive it from CMR collection identity.
+        let supports_subset_v2 = catalog_entry.map_or_else(
+            || parsed_product.is_some_and(NisarProductType::supports_client_subset_v2),
+            |entry| entry.supports_client_subset_v2,
+        );
         let (release_tier, tier_label, resolved_short_name) = if let Some(entry) = catalog_entry {
             let rt = match entry.tier {
                 NisarReleaseTier::Validated => "validated",
@@ -1294,7 +1442,7 @@ pub fn parse_nisar_l_band_umm_items(
             "frame": frame,
             "flight_direction": flight_direction,
             "look_direction": look_direction,
-            "supports_subset_v2": parsed_product.is_some_and(NisarProductType::supports_client_subset_v2),
+            "supports_subset_v2": supports_subset_v2,
             "datetime": dt,
             "end_date": end_dt,
             "href": data_url,

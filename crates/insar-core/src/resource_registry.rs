@@ -1987,17 +1987,20 @@ fn rewrite_cloned_descriptor_ids(
                     }
                 }
             }
+            let bare_resource_id = new_resource_id
+                .strip_prefix("science.")
+                .unwrap_or(new_resource_id);
             if let Some(search) = &mut science.sar_search {
                 if let Some(mapped) = route_map.get(&search.provider_route_id) {
                     search.provider_route_id = mapped.clone();
                 }
                 search.projection_order = next_projection_order;
                 if search.logical_dataset.is_some() {
-                    search.logical_dataset = Some(format!("sar.{new_resource_id}"));
+                    search.logical_dataset = Some(format!("sar.{bare_resource_id}"));
                 }
             }
             if science.catalogue_logical_dataset.is_some() {
-                science.catalogue_logical_dataset = Some(format!("cat.{new_resource_id}"));
+                science.catalogue_logical_dataset = Some(format!("cat.{bare_resource_id}"));
             }
         }
         ResourceDescriptor::Orbit { common, .. }

@@ -1173,14 +1173,7 @@ const NISAR_PRODUCT_LEVEL_SET: ReadonlySet<string> = new Set(
 export function isNisarLogicalResourceId(resourceId?: string | null): boolean {
   if (!resourceId) return false;
   const norm = resourceId.trim().toLowerCase();
-  return (
-    norm === "science.nisar.l.v1" ||
-    norm === "science.nisar.s.v1" ||
-    norm === "science.nisar.l.rslc.provisional.v1" ||
-    norm === "science.nisar.s.ssar.rslc.v1" ||
-    norm === "science.nisar.s.rslc.v1" ||
-    norm.startsWith("sar.nisar.")
-  );
+  return norm.startsWith("science.nisar.") || norm.startsWith("sar.nisar.");
 }
 
 export function isNisarSBandResourceId(resourceId?: string | null): boolean {

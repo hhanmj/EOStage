@@ -24,7 +24,11 @@ use crate::catalog::{
 
 use super::alos2::map_alos2_umm_granule;
 use super::client::AsfHttpClient;
-use super::nisar::{build_nisar_rslc_query, map_nisar_rslc_umm_granule};
+use super::nisar::{
+    build_nisar_rslc_query, build_nisar_rslc_query_for_active, map_nisar_rslc_umm_granule,
+    map_nisar_rslc_umm_granule_for_active,
+};
+use super::nisar_catalog::ActiveNisarOverlayRouteSpec;
 #[cfg(feature = "nisar-subset-live-acceptance")]
 use super::nisar_subset::{
     normalize_nisar_subset_aoi, validate_nisar_catalogue_footprint_intersection,
@@ -314,8 +318,9 @@ impl AsfCatalogClient {
         self.resolve_route(query).map_err(route_policy_error)?;
         let plan = build_alos2_cmr_query(query, profile)?;
         let spatial_transport_mode = plan.spatial_transport_mode;
+        let descriptor = collection_descriptor(profile);
         self.search_complete(
-            profile,
+            descriptor,
             &plan,
             |item| {
                 let envelope = CmrGranuleEnvelope::try_from(item)?;
@@ -366,12 +371,62 @@ impl AsfCatalogClient {
         let query = &insar_core::clamp_catalogue_search_query(query);
         self.resolve_route(query).map_err(route_policy_error)?;
         let plan = build_nisar_rslc_query(query, profile)?;
+        let descriptor = collection_descriptor(profile);
         self.search_complete(
-            profile,
+            descriptor,
             &plan,
             |item| {
                 let envelope = CmrGranuleEnvelope::try_from(item)?;
                 match map_nisar_rslc_umm_granule(&envelope, profile) {
+                    Ok(product) => Ok(CatalogMapperOutcome::Product(product)),
+                    Err(error) if error.code == "ASF_PRODUCT_SCOPE_MISMATCH" => {
+                        Ok(CatalogMapperOutcome::ItemError(error))
+                    }
+                    Err(error) => Err(error),
+                }
+            },
+            |product| {
+                nisar_product_matches_complete_batch_filters(
+                    product,
+                    &plan.complete_batch_local_filters,
+                ) && (!plan.requires_exact_spatial_post_filter
+                    || plan.canonical_geometry.as_ref().is_some_and(|aoi| {
+                        product.footprint_geojson.as_ref().is_some_and(|footprint| {
+                            footprint_intersects_exact_catalogue_aoi(footprint, aoi)
+                        })
+                    }))
+            },
+            IntraPartDuplicatePolicy::Reject,
+            cancelled,
+            progress,
+        )
+    }
+
+    pub fn search_nisar_active_overlay(
+        &self,
+        query: &CatalogSearchQuery,
+        spec: &ActiveNisarOverlayRouteSpec,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        progress: &dyn Fn(CatalogSearchProviderProgress),
+    ) -> ProviderResult<CatalogSearchResponse> {
+        let query = &insar_core::clamp_catalogue_search_query(query);
+        let plan = build_nisar_rslc_query_for_active(query, spec)?;
+        let descriptor = CatalogCollectionDescriptor {
+            logical_dataset: spec.logical_dataset.clone(),
+            provider_id: spec.provider_id.clone(),
+            native_collection_id: spec.native_collection_id.clone(),
+            collection_profile_id: spec.profile_id.clone(),
+            identity_rule_id: crate::catalog::NISAR_IDENTITY_RULE_ID.to_owned(),
+            filename_rule_id: crate::catalog::NISAR_FILENAME_RULE_ID.to_owned(),
+            delivery_model: crate::catalog::CatalogDeliveryModel::ArchiveFirst,
+            production_enabled: true,
+        };
+        self.search_complete(
+            descriptor,
+            &plan,
+            |item| {
+                let envelope = CmrGranuleEnvelope::try_from(item)?;
+                match map_nisar_rslc_umm_granule_for_active(&envelope, spec) {
                     Ok(product) => Ok(CatalogMapperOutcome::Product(product)),
                     Err(error) if error.code == "ASF_PRODUCT_SCOPE_MISMATCH" => {
                         Ok(CatalogMapperOutcome::ItemError(error))
@@ -475,7 +530,7 @@ impl AsfCatalogClient {
     #[allow(clippy::too_many_arguments)]
     fn search_complete(
         &self,
-        profile: &CollectionProfile,
+        collection: CatalogCollectionDescriptor,
         plan: &AsfCmrQuery,
         mapper: impl Fn(&Value) -> ProviderResult<CatalogMapperOutcome>,
         complete_batch_filter: impl Fn(&ProviderProduct) -> bool,
@@ -714,7 +769,7 @@ impl AsfCatalogClient {
             .cloned()
             .collect::<Vec<_>>();
         let response = CatalogSearchResponse {
-            collection: collection_descriptor(profile),
+            collection,
             stats: CatalogSearchStats {
                 requested_limit: finite_target,
                 matched_count: if plan.is_multi_polygon {

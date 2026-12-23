@@ -182,6 +182,15 @@ pub fn reset_nisar_overlay_policies() {
     *guard = Arc::new(HashMap::new());
 }
 
+/// Return `true` when an overlay-registered NISAR RSLC policy matches `profile_id`.
+pub(super) fn has_active_nisar_overlay_profile(profile_id: &str) -> bool {
+    let guard = match active_nisar_overlay_policies_slot().read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.values().any(|p| p.profile_id == profile_id)
+}
+
 /// Look up an overlay-registered NISAR RSLC collection policy by CMR concept ID.
 pub fn resolve_nisar_overlay_policy(collection_id: &str) -> Option<NisarOverlayCollectionPolicy> {
     let guard = match active_nisar_overlay_policies_slot().read() {

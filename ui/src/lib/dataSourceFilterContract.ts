@@ -258,6 +258,15 @@ export function getDataSourceFilterSpec(
   const id = (resourceId || "").trim();
 
   if (!id || !Object.prototype.hasOwnProperty.call(DATA_SOURCE_FILTER_REGISTRY, id)) {
+    if (
+      id.startsWith("science.nisar.l.") &&
+      Object.prototype.hasOwnProperty.call(
+        DATA_SOURCE_FILTER_REGISTRY,
+        "science.nisar.l.rslc.provisional.v1",
+      )
+    ) {
+      return { ...DATA_SOURCE_FILTER_REGISTRY["science.nisar.l.rslc.provisional.v1"] };
+    }
     return {
       aoiMode: "required",
       timeMode: "none",

@@ -540,8 +540,17 @@ pub fn validate_execution_policy(
             let definition = policies.get(&policy.policy_id).ok_or_else(|| {
                 ExecutionPolicyError::UnknownResolverPolicy(policy.policy_id.clone())
             })?;
-            if policy.collection_profile_id.as_deref() != Some(definition.collection_profile_id)
-                || !profiles.has_resolver_profile(definition.collection_profile_id)
+            let overlay_profile_matches = matches!(
+                definition.delivery_model,
+                ExecutionDeliveryModel::NisarRemoteSubset
+            ) && policy
+                .collection_profile_id
+                .as_deref()
+                .is_some_and(nisar::has_active_nisar_overlay_profile);
+            if !overlay_profile_matches
+                && (policy.collection_profile_id.as_deref()
+                    != Some(definition.collection_profile_id)
+                    || !profiles.has_resolver_profile(definition.collection_profile_id))
             {
                 return Err(ExecutionPolicyError::ResolverProfileMismatch);
             }
@@ -711,7 +720,12 @@ pub(crate) fn evaluate_resolver_cutover_eligibility_with_artifact_validators(
             evaluate_nisar_resolver_cutover_eligibility(item, policy, artifact_validators)
         }
         ExecutionDeliveryModel::NisarRemoteSubset => {
-            evaluate_nisar_remote_subset_resolver_eligibility(item, policy)
+            match evaluate_nisar_remote_subset_resolver_eligibility(item, policy) {
+                ResolverCutoverEligibility::Eligible(eligible) => {
+                    ResolverCutoverEligibility::Eligible(eligible)
+                }
+                other => evaluate_nisar_overlay_remote_subset_eligibility(item).unwrap_or(other),
+            }
         }
         ExecutionDeliveryModel::NisarSsarArchiveFirst => {
             evaluate_bhoonidhi_resolver_cutover_eligibility(item, policy, artifact_validators)
