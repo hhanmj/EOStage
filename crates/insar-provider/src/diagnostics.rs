@@ -445,7 +445,7 @@ fn redact_percent_encoded_userinfo(text: &str) -> String {
                 copied = userinfo_end;
             }
         }
-        search = authority_end.max(authority_start + "%3a%2f%2f".len());
+        search = authority_end;
     }
     out.push_str(&text[copied..]);
     out
@@ -1141,22 +1141,21 @@ pub fn upstream_diagnostic_for_error(error: &ContractError) -> Option<ErrorDiagn
             credential_presence: None,
         });
     }
-    if error.code.starts_with("STAC_") {
-        // STAC transport errors do not carry the route provider id; attach only
-        // when exactly one STAC provider has a fresh confirmed outage.
-        let mut reports = cached_upstream_outage_reports()
-            .into_iter()
-            .filter(|report| {
-                matches!(
-                    report.provider_id.as_str(),
-                    "planetary_computer" | "earth_search"
-                )
+    if matches!(
+        error.code.as_str(),
+        "STAC_TIMEOUT" | "STAC_NETWORK_ERROR" | "STAC_SERVER_ERROR"
+    ) {
+        let provider_id = error
+            .debug_context
+            .get("provider_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(canonical_upstream_provider_id)?;
+        if matches!(provider_id, "planetary_computer" | "earth_search") {
+            return upstream_outage_report_for(provider_id).map(|report| ErrorDiagnosticContext {
+                upstream_outage: Some(report),
+                credential_presence: None,
             });
-        let first = reports.next()?;
-        return reports.next().is_none().then_some(ErrorDiagnosticContext {
-            upstream_outage: Some(first),
-            credential_presence: None,
-        });
+        }
     }
     None
 }
@@ -2592,5 +2591,90 @@ mod tests {
         ] {
             assert_eq!(provider_id_for_error_code(code), expected, "{code}");
         }
+    }
+
+    #[test]
+    fn secret_scrubber_handles_short_and_empty_encoded_authorities_without_panicking() {
+        let scrubber = SecretScrubber::new();
+        for input in [
+            "https%3A%2F%2Fx",
+            "http%3A%2F%2Fa",
+            "https%3A%2F%2F",
+            "redirect_uri=https%3A%2F%2Fx&next=http%3A%2F%2Falice%3Ahunter2%40example.com%2Fcb",
+        ] {
+            let scrubbed = scrubber.scrub(input);
+            assert!(!scrubbed.contains("hunter2"), "input={input}");
+            if input.contains("hunter2") {
+                assert!(scrubbed.contains(REDACTED), "input={input}");
+            }
+        }
+    }
+
+    #[test]
+    fn stac_diagnostics_match_originating_provider_and_never_guess_or_tag_4xx() {
+        let _guard = test_support::lock_upstream_status_cache_for_test();
+        let mpc_outage = UpstreamOutageReport {
+            provider_id: "planetary_computer".to_owned(),
+            status: ServiceHealth::Outage,
+            banner_summary: Some("MPC outage".to_owned()),
+            status_page_url: "https://planetarycomputer.microsoft.com/".to_owned(),
+            checked_at_utc: "2026-12-23T00:00:00Z".to_owned(),
+            probe_error: Some("HTTP 503".to_owned()),
+        };
+        global_upstream_status_cache().insert(mpc_outage.clone());
+
+        let make_stac = |code: &str, provider_id: Option<&str>| {
+            let mut ctx = serde_json::Map::new();
+            if let Some(pid) = provider_id {
+                ctx.insert(
+                    "provider_id".to_owned(),
+                    serde_json::Value::String(pid.to_owned()),
+                );
+            }
+            ContractError::new(code, "stac failure", ctx).expect("bounded error")
+        };
+
+        // Never guess on generic untagged STAC errors.
+        assert!(upstream_diagnostic_for_error(&make_stac("STAC_TIMEOUT", None)).is_none());
+        assert!(upstream_diagnostic_for_error(&make_stac("STAC_ITEM_NOT_FOUND", None)).is_none());
+
+        // Never attribute MPC outage to Earth Search or to a 4xx status error.
+        assert!(upstream_diagnostic_for_error(&make_stac(
+            "STAC_ITEM_NOT_FOUND",
+            Some("earth_search")
+        ))
+        .is_none());
+        assert!(upstream_diagnostic_for_error(&make_stac(
+            "STAC_SERVER_ERROR",
+            Some("earth_search")
+        ))
+        .is_none());
+        assert!(upstream_diagnostic_for_error(&make_stac(
+            "STAC_ITEM_NOT_FOUND",
+            Some("planetary_computer")
+        ))
+        .is_none());
+
+        // Explicit matching route attaches its own cached outage accurately.
+        let mpc_diag = upstream_diagnostic_for_error(&make_stac(
+            "STAC_SERVER_ERROR",
+            Some("planetary_computer"),
+        ))
+        .expect("matching MPC outage attaches");
+        assert_eq!(mpc_diag.upstream_outage, Some(mpc_outage));
+
+        let es_outage = UpstreamOutageReport {
+            provider_id: "earth_search".to_owned(),
+            status: ServiceHealth::Degraded,
+            banner_summary: Some("Earth Search degraded".to_owned()),
+            status_page_url: "https://earth-search.aws.element84.com/v1/".to_owned(),
+            checked_at_utc: "2026-12-23T00:00:00Z".to_owned(),
+            probe_error: Some("HTTP 502".to_owned()),
+        };
+        global_upstream_status_cache().insert(es_outage.clone());
+        let es_diag =
+            upstream_diagnostic_for_error(&make_stac("STAC_TIMEOUT", Some("earth_search")))
+                .expect("matching Earth Search outage attaches");
+        assert_eq!(es_diag.upstream_outage, Some(es_outage));
     }
 }

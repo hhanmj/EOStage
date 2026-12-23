@@ -286,7 +286,10 @@ impl UsgsM2mBrowseClient {
         let bytes = read_bounded_body(response, cancelled).inspect_err(|error| {
             let failure = match error.code() {
                 UsgsM2mErrorCode::Timeout => crate::diagnostics::UpstreamFailureKind::Timeout,
-                _ => crate::diagnostics::UpstreamFailureKind::TransportFailure,
+                UsgsM2mErrorCode::TransportFailed => {
+                    crate::diagnostics::UpstreamFailureKind::TransportFailure
+                }
+                _ => return,
             };
             let _ = self.upstream_status.record_with_secrets(failure, &[]);
         })?;
@@ -567,6 +570,87 @@ mod tests {
         let cached = crate::diagnostics::cached_upstream_outage_reports();
         assert!(cached.iter().any(|report| report.provider_id == "usgs_m2m"
             && report.status == crate::diagnostics::ServiceHealth::Outage));
+    }
+
+    #[test]
+    fn browse_body_read_cancelled_never_probes_upstream_status() {
+        let _guard = crate::diagnostics::test_support::lock_upstream_status_cache_for_test();
+        let probe = crate::diagnostics::test_support::LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"major","description":"must not be probed"}}"#,
+        );
+        let adapter = crate::diagnostics::UpstreamAdapterConfig {
+            provider_id: "usgs_m2m".to_owned(),
+            probe_url: probe.url("/api/api/json/stable/"),
+            status_page_url: "https://earthexplorer.usgs.gov/".to_owned(),
+            timeout: Duration::from_secs(5),
+            accepted_status: vec![200],
+            network_policy: ProviderNetworkPolicy::direct(),
+        };
+        let response = b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n\xFF\xD8\xFF".to_vec();
+        let (origin, _captured, handle) = serve_once(response);
+        let client = fixture_client(&origin).with_upstream_status_probe(
+            crate::diagnostics::UpstreamStatusProbe::with_adapter(adapter),
+        );
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let error = client
+            .fetch(LOCATOR, &|| {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2
+            })
+            .expect_err("cancelled body read fails");
+        handle.join().expect("server thread");
+        assert_eq!(error.code(), UsgsM2mErrorCode::Cancelled);
+        assert_eq!(probe.hits(), 0, "cancellation must not probe upstream");
+    }
+
+    #[test]
+    fn browse_body_read_response_too_large_never_probes_upstream_status() {
+        let _guard = crate::diagnostics::test_support::lock_upstream_status_cache_for_test();
+        let probe = crate::diagnostics::test_support::LoopbackHttpServer::spawn(
+            200,
+            "application/json",
+            r#"{"status":{"indicator":"major","description":"must not be probed"}}"#,
+        );
+        let adapter = crate::diagnostics::UpstreamAdapterConfig {
+            provider_id: "usgs_m2m".to_owned(),
+            probe_url: probe.url("/api/api/json/stable/"),
+            status_page_url: "https://earthexplorer.usgs.gov/".to_owned(),
+            timeout: Duration::from_secs(5),
+            accepted_status: vec![200],
+            network_policy: ProviderNetworkPolicy::direct(),
+        };
+        // Stream LANDSAT_BROWSE_MAX_BYTES + 1 bytes without Content-Length so
+        // read_bounded_body enforces the safety limit.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let origin = format!("http://{addr}");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request_buf = [0_u8; 2048];
+            let _ = stream.read(&mut request_buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nConnection: close\r\n\r\n",
+            );
+            let chunk = vec![0xAA_u8; 64 * 1024];
+            let mut remaining = LANDSAT_BROWSE_MAX_BYTES + 1;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                if stream.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+        });
+        let client = fixture_client(&origin).with_upstream_status_probe(
+            crate::diagnostics::UpstreamStatusProbe::with_adapter(adapter),
+        );
+        let error = client
+            .fetch(LOCATOR, &|| false)
+            .expect_err("oversized body fails");
+        handle.join().expect("server thread");
+        assert_eq!(error.code(), UsgsM2mErrorCode::ResponseTooLarge);
+        assert_eq!(probe.hits(), 0, "size limit must not probe upstream");
     }
 
     #[test]

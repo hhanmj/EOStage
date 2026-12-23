@@ -172,6 +172,18 @@ impl StacTransport {
 
     /// Injects an explicit on-failure upstream status probe seat (loopback
     /// tests). Production transports keep the reviewed route adapter.
+    fn tag_provider_id(&self, mut err: ContractError) -> ContractError {
+        if let Some(provider_id) =
+            crate::diagnostics::canonical_upstream_provider_id(&self.route.provider_id)
+        {
+            err.debug_context.insert(
+                "provider_id".to_owned(),
+                serde_json::Value::String(provider_id.to_owned()),
+            );
+        }
+        err
+    }
+
     #[cfg(test)]
     pub(crate) fn with_upstream_status_probe(
         mut self,
@@ -796,9 +808,9 @@ impl StacTransport {
                 .upstream_status
                 .record_with_secrets(crate::diagnostics::classify_transport_failure(&err), &[]);
             if err.is_timeout() {
-                timeout_error("request_deadline")
+                self.tag_provider_id(timeout_error("request_deadline"))
             } else {
-                network_error("request_failed")
+                self.tag_provider_id(network_error("request_failed"))
             }
         })?;
         let status = response.status().as_u16();
@@ -808,6 +820,7 @@ impl StacTransport {
                 let _ = self
                     .upstream_status
                     .record_with_secrets(crate::diagnostics::classify_status_failure(status), &[]);
+                return Err(self.tag_provider_id(status_error(status)));
             }
             return Err(status_error(status));
         }
@@ -859,9 +872,9 @@ impl StacTransport {
                     let _ = self
                         .upstream_status
                         .record_with_secrets(crate::diagnostics::UpstreamFailureKind::Timeout, &[]);
-                    timeout_error("body_deadline")
+                    self.tag_provider_id(timeout_error("body_deadline"))
                 } else {
-                    network_error("body_read")
+                    self.tag_provider_id(network_error("body_read"))
                 }
             })?;
             if n == 0 {
