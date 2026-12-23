@@ -1016,3 +1016,31 @@ fn browse_absence_is_honest_and_does_not_invalidate_the_complete_product() {
         .iter()
         .any(|asset| asset.role == AssetRole::Thumbnail));
 }
+
+#[test]
+fn raw_validated_rslc_umm_normalizes_with_validated_quality_and_is_rejected_by_provisional_mapper()
+{
+    let mut raw = captured_raw_umm();
+    let producer = raw["umm"]["GranuleUR"]
+        .as_str()
+        .expect("producer granule id")
+        .to_owned();
+    raw["meta"]["collection-concept-id"] = json!("C3622236985-ASF");
+    raw["umm"]["CollectionReference"]["ShortName"] = json!("NISAR_L1_RSLC_V1");
+    raw["umm"]["CollectionReference"]["Version"] = json!("1");
+    raw["umm"]["DataGranule"]["Identifiers"] = json!([
+        {"IdentifierType": "ProducerGranuleId", "Identifier": producer},
+        {"IdentifierType": "CRID", "Identifier": "P05036"}
+    ]);
+
+    let envelope =
+        CmrGranuleEnvelope::try_from(&raw).expect("validated raw UMM-G envelope normalizes");
+    assert_eq!(envelope.collection["concept_id"], "C3622236985-ASF");
+    assert_eq!(envelope.collection["short_name"], "NISAR_L1_RSLC_V1");
+    assert_eq!(envelope.granule["quality_status"], "Validated");
+    assert_eq!(envelope.granule["crid"], "P05036");
+
+    // The frozen Provisional-only mapper must fail closed on Validated granules.
+    let err = map(&raw).expect_err("Provisional mapper rejects Validated collection");
+    assert_eq!(err.code, "ASF_COLLECTION_IDENTITY_MISMATCH");
+}

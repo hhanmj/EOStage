@@ -225,6 +225,9 @@ fn test_credentials_empty_project_id_rejected_gracefully() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     );
     assert!(res.is_err(), "empty project_id must be rejected");
@@ -267,6 +270,9 @@ fn test_credentials_empty_project_id_rejected_gracefully() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     );
     assert!(res_ws.is_err());
@@ -302,6 +308,9 @@ fn test_credentials_empty_project_id_rejected_gracefully() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     );
     assert!(res_ver.is_err());
@@ -359,6 +368,9 @@ fn test_credentials_broken_json_and_missing_keys_handled_without_panic() {
                 output_crs: None,
                 overlay_source: None,
                 custom_headers: None,
+                session_id: None,
+                origin_event_seq: None,
+                origin_run_id: None,
             },
         );
         assert!(res.is_err(), "Payload '{bad}' must fail");
@@ -400,6 +412,9 @@ fn test_credentials_broken_json_and_missing_keys_handled_without_panic() {
                 output_crs: None,
                 overlay_source: None,
                 custom_headers: None,
+                session_id: None,
+                origin_event_seq: None,
+                origin_run_id: None,
             },
         );
         assert!(res.is_err());
@@ -454,6 +469,9 @@ fn test_credentials_corrupt_rsa_key_fails_gracefully_with_no_file_leaks() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     );
 
@@ -537,6 +555,9 @@ fn test_credentials_oauth_http_errors_handled_gracefully() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     );
     let _ = server.join();
@@ -593,6 +614,9 @@ fn test_tile_generation_zoom_bounds_clamp_without_overflow() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         };
 
         // Must clamp zoom into [1, 21] without bitshift overflow (1u64 << z) or crash
@@ -635,6 +659,9 @@ fn test_tile_generation_zoom_bounds_clamp_without_overflow() {
         output_crs: None,
         overlay_source: None,
         custom_headers: None,
+        session_id: None,
+        origin_event_seq: None,
+        origin_run_id: None,
     };
     let tile_res =
         execute_open_geodata_query(&dir, &tile_req).expect("gee_map_tiles with wide range");
@@ -691,6 +718,9 @@ fn test_tile_generation_inverted_and_degenerate_bbox_normalized() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         };
 
         let res = execute_open_geodata_query(&dir, &req);
@@ -730,6 +760,9 @@ fn test_tile_generation_inverted_and_degenerate_bbox_normalized() {
         output_crs: None,
         overlay_source: None,
         custom_headers: None,
+        session_id: None,
+        origin_event_seq: None,
+        origin_run_id: None,
     };
     let bad_gee_err = execute_open_geodata_query(&dir, &bad_gee_req)
         .expect_err("gee_catalog with inverted bbox must reject upfront");
@@ -780,6 +813,9 @@ fn test_tile_generation_empty_and_whitespace_asset_ids_fallback_safely() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         };
         let res = execute_open_geodata_query(&dir, &req).expect("fallback on empty asset id");
         assert_eq!(res["ok"], true);
@@ -818,6 +854,9 @@ fn test_tile_generation_empty_and_whitespace_asset_ids_fallback_safely() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         };
         let res =
             execute_open_geodata_query(&dir, &req).expect("fallback on empty catalog asset id");
@@ -868,6 +907,9 @@ fn test_geotiff_magic_byte_rejection_of_html_and_corrupt_payloads() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     )
     .expect("seed oauth token in isolated vault");
@@ -969,6 +1011,9 @@ fn test_geotiff_magic_byte_rejection_of_html_and_corrupt_payloads() {
                 output_crs: None,
                 overlay_source: None,
                 custom_headers: None,
+                session_id: None,
+                origin_event_seq: None,
+                origin_run_id: None,
             },
         );
         let _ = server.join();
@@ -1036,6 +1081,9 @@ fn test_geotiff_valid_headers_accepted_both_little_and_big_endian() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     )
     .expect("seed oauth token in isolated vault");
@@ -1148,6 +1196,9 @@ fn test_geotiff_valid_headers_accepted_both_little_and_big_endian() {
                 output_crs: None,
                 overlay_source: None,
                 custom_headers: None,
+                session_id: None,
+                origin_event_seq: None,
+                origin_run_id: None,
             },
         );
         let _ = server.join();

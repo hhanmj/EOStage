@@ -382,6 +382,7 @@ test("dataSourceCatalogLogic test suite", async (suite) => {
       "science.nasa.ecostress.l2t.v1",
       "science.noaa.etopo-2022.v1",
       "science.overture.maps.v1",
+      "science.swot.l2-hr.hydrology.v1",
       "science.tum.eot20.v1",
       "science.whu.clcd.v1",
     ]);

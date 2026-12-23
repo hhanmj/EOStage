@@ -301,6 +301,11 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
         ]}
       />
     );
+    // Settled card defaults to compact summary (unselected option pills collapsed)
+    assert.ok(settledView.queryByTestId("agent-question-option-0") === null);
+    assert.ok(settledView.getByTestId("agent-question-settled-badge"));
+    assert.equal(settledView.queryByText("推荐"), null);
+    fireEvent.click(settledView.getByTestId("agent-question-expand-details"));
     assert.equal(settledView.getByTestId("agent-question-option-0").getAttribute("aria-pressed"), "false");
     assert.equal(settledView.getByTestId("agent-question-option-1").getAttribute("aria-pressed"), "true");
     assert.equal(
@@ -308,10 +313,9 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       false
     );
     assert.equal(settledView.queryByText("推荐"), null);
-    assert.ok(settledView.getByTestId("agent-question-settled-badge"));
     cleanup();
 
-    // 4.1 统一多题 + 自定义「其他 / 补充说明」结构化提交，以及 readOnly / answered 锁定态
+    // 4.1 统一多题步进向导（一次只展示 1 题）+ 自动前进 + 自定义「其他 / 补充说明」结构化提交
     const submittedStructured: Array<{ answers: AgentQuestionAnswer[]; summary: string }> = [];
     const multiQView = render(
       <AgentQuestionCard
@@ -348,7 +352,13 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
         }}
       />
     );
+    assert.ok(multiQView.getByTestId("agent-question-item-0"));
+    assert.ok(multiQView.queryByTestId("agent-question-item-1") === null);
+    assert.ok(multiQView.getByTestId("agent-question-step-indicator").textContent?.includes("1 / 2"));
+    // Selecting single-select Q1 option auto-advances to Q2
     fireEvent.click(multiQView.getByTestId("agent-question-option-0"));
+    assert.ok(multiQView.getByTestId("agent-question-item-1"));
+    assert.ok(multiQView.queryByTestId("agent-question-item-0") === null);
     assert.ok(
       multiQView.getByTestId("agent-question-submit-btn").textContent?.includes("1/2")
     );
@@ -364,7 +374,7 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
     assert.strictEqual(submittedStructured[0].answers[1].custom_text, "重点补充 2025 春季");
     cleanup();
 
-    // 4.2 历史卡片 readOnly + status="answered" 永久锁定，点击不触发任何回调
+    // 4.2 历史卡片 readOnly + status="answered" 默认紧凑摘要、展开后永久锁定
     let lockedClicks = 0;
     const lockedView = render(
       <AgentQuestionCard
@@ -383,11 +393,13 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
         }}
       />
     );
+    assert.ok(lockedView.getByTestId("agent-question-settled-badge"));
+    assert.ok(lockedView.getByTestId("agent-question-answer-summary").textContent?.includes("升轨"));
+    assert.ok(lockedView.queryByTestId("agent-question-option-0") === null);
+    fireEvent.click(lockedView.getByTestId("agent-question-expand-details"));
     const lockedOpt0 = lockedView.getByTestId("agent-question-option-0") as HTMLButtonElement;
     assert.strictEqual(lockedOpt0.disabled, true);
     assert.strictEqual(lockedOpt0.getAttribute("aria-pressed"), "true");
-    assert.ok(lockedView.getByTestId("agent-question-settled-badge"));
-    assert.ok(lockedView.getByTestId("agent-question-answer-summary").textContent?.includes("升轨"));
     fireEvent.click(lockedOpt0);
     assert.strictEqual(lockedClicks, 0);
   });

@@ -21,6 +21,7 @@ import {
   inspectLocalGisFile,
   normalizeDroppedGisPaths,
   pushLocalGisResultToMapLayer,
+  requiresDeferredVectorAoiResolution,
 } from "../../lib/localGisDrop";
 import { useNativeVectorDropTarget } from "../../lib/vectorDropImport";
 import {
@@ -834,5 +835,71 @@ test("DesktopAgentWorkbench ignores late Agent chat GIS drop after session switc
   assert.ok(
     view.container.querySelector('[data-testid="composer-attachment-error"]') === null,
     "stale Agent drop must not mutate error banner in the new session",
+  );
+});
+
+test("deferred polygon vector layers require on-demand AOI resolution instead of bbox fallback", () => {
+  const deferredResult: Extract<DesktopLocalGisInspectResult, { ok: true }> = {
+    ...SAMPLE_VECTOR_RESULT,
+    path: "D:/data/large_lakes.zip",
+    file_name: "large_lakes.zip",
+    aoi_geometry: null,
+    aoi_geometry_deferred: true,
+  };
+  const pushedDeferred = pushLocalGisResultToMapLayer(deferredResult);
+  assert.equal(pushedDeferred.ok, true);
+  if (pushedDeferred.ok) {
+    assert.equal(pushedDeferred.layer.aoiGeometryDeferred, true);
+    assert.equal(requiresDeferredVectorAoiResolution(pushedDeferred.layer), true);
+  }
+
+  // Even without explicit flag, polygonal local_vector layers with null aoiGeometry must not silently fall back to bbox.
+  const implicitNullPoly = pushLocalGisResultToMapLayer({
+    ...SAMPLE_VECTOR_RESULT,
+    path: "D:/data/failed_normalize_poly.shp",
+    file_name: "failed_normalize_poly.shp",
+    aoi_geometry: null,
+  });
+  assert.equal(implicitNullPoly.ok, true);
+  if (implicitNullPoly.ok) {
+    assert.equal(requiresDeferredVectorAoiResolution(implicitNullPoly.layer), true);
+  }
+
+  // Resolved polygon vector layer proceeds directly.
+  const pushedResolved = pushLocalGisResultToMapLayer(SAMPLE_VECTOR_RESULT);
+  assert.equal(pushedResolved.ok, true);
+  if (pushedResolved.ok) {
+    assert.equal(pushedResolved.layer.aoiGeometryDeferred, false);
+    assert.equal(requiresDeferredVectorAoiResolution(pushedResolved.layer), false);
+  }
+
+  // Point / LineString / raster layers keep bbox-based Set as AOI behavior.
+  const pointLayer = pushLocalGisResultToMapLayer({
+    ...SAMPLE_VECTOR_RESULT,
+    path: "D:/data/points.geojson",
+    file_name: "points.geojson",
+    aoi_geometry: null,
+    vector_geojson: {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {},
+          geometry: { type: "Point", coordinates: [117.1, 31.8] },
+        },
+      ],
+    },
+  });
+  assert.equal(pointLayer.ok, true);
+  if (pointLayer.ok) {
+    assert.equal(requiresDeferredVectorAoiResolution(pointLayer.layer), false);
+  }
+  assert.equal(
+    requiresDeferredVectorAoiResolution({
+      sourceKind: "local_raster",
+      aoiGeometry: null,
+      vectorGeoJson: null,
+    }),
+    false,
   );
 });

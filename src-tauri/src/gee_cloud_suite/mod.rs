@@ -3,6 +3,7 @@ pub mod quota;
 pub mod raster_mosaic;
 pub mod recipes;
 pub mod reproduce_script;
+pub mod resilience;
 pub mod script_runner;
 
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
@@ -14,8 +15,8 @@ use catalog::{
     CatalogSearchOptions, GeeDatasetProfile,
 };
 use quota::{
-    finalize_gee_tracker, flush_pending_profiles, get_gee_quota_status, invalidate_quota_cache,
-    GeeCallTracker, GeeLedgerOpKind,
+    estimate_job_eecu_seconds, finalize_gee_tracker, flush_pending_profiles, get_gee_quota_status,
+    invalidate_quota_cache, GeeCallTracker, GeeLedgerOpKind,
 };
 use raster_mosaic::{
     decode_npy_tile, plan_chunk_grid, summarize_raster_stats, write_geotiff_f32_epsg4326,
@@ -30,7 +31,7 @@ use script_runner::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -88,11 +89,71 @@ pub struct GeeArtifactRecord {
     pub reproducible_script: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reproducible_script_sha256: Option<String>,
+    #[serde(default)]
+    pub healing_log: Vec<resilience::HealingEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_eecu_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression_dag: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_mask_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_geojson: Option<Value>,
     pub created_at: u64,
 }
 
-static ARTIFACT_CACHE: LazyLock<Mutex<HashMap<String, GeeArtifactRecord>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_ARTIFACT_CACHE_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct BoundedArtifactCache {
+    entries: HashMap<String, GeeArtifactRecord>,
+    order: VecDeque<String>,
+}
+
+impl BoundedArtifactCache {
+    fn insert(&mut self, key: String, record: GeeArtifactRecord) {
+        self.order.retain(|existing| existing != &key);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, record);
+        while self.order.len() > MAX_ARTIFACT_CACHE_ENTRIES {
+            if let Some(evict) = self.order.pop_front() {
+                self.entries.remove(&evict);
+            }
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<GeeArtifactRecord> {
+        let rec = self.entries.get(key)?.clone();
+        self.order.retain(|existing| existing != key);
+        self.order.push_back(key.to_owned());
+        Some(rec)
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.order.retain(|existing| existing != key);
+    }
+
+    fn retain_not_prefixed(&mut self, prefix: &str) {
+        self.entries.retain(|k, _| !k.starts_with(prefix));
+        self.order.retain(|k| !k.starts_with(prefix));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static ARTIFACT_CACHE: LazyLock<Mutex<BoundedArtifactCache>> =
+    LazyLock::new(|| Mutex::new(BoundedArtifactCache::default()));
+
+/// Serializes restyle in-place updates against concurrent session delete / turn
+/// truncation cleanup so an in-flight `/maps` response can never resurrect a
+/// removed artifact or recreate a deleted session directory.
+static SESSION_ARTIFACT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
@@ -114,6 +175,49 @@ pub(super) fn gee_rest_api_base(_app_data_dir: &Path) -> String {
                 {
                     return base.trim_end_matches('/').to_owned();
                 }
+            }
+        }
+    }
+    "https://earthengine.googleapis.com".to_owned()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_GEE_API_BASE_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct TestGeeApiBaseGuard(Option<String>);
+
+#[cfg(test)]
+impl Drop for TestGeeApiBaseGuard {
+    fn drop(&mut self) {
+        TEST_GEE_API_BASE_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn enter_test_gee_api_base(app_data_dir: &Path) -> TestGeeApiBaseGuard {
+    let base = gee_rest_api_base(app_data_dir);
+    let override_val = if base.starts_with("http://127.0.0.1:") {
+        Some(base)
+    } else {
+        None
+    };
+    let prev = TEST_GEE_API_BASE_OVERRIDE
+        .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), override_val));
+    TestGeeApiBaseGuard(prev)
+}
+
+fn active_gee_rest_api_base() -> String {
+    #[cfg(test)]
+    {
+        if let Some(base) = TEST_GEE_API_BASE_OVERRIDE.with(|slot| slot.borrow().clone()) {
+            if !base.is_empty() {
+                return base;
             }
         }
     }
@@ -849,6 +953,143 @@ struct ExprBuilder {
     values: serde_json::Map<String, Value>,
 }
 
+const CLOUD_SCORE_PLUS_ASSET_ID: &str = "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED";
+const CLOUD_SCORE_PLUS_MIN_CDF: f64 = 0.60;
+const CLOUD_SCORE_PLUS_AUTO_START_DATE: &str = "2018-01-01";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloudMaskStrategy {
+    S2CloudScorePlus,
+    S2Scl,
+    LandsatQaPixel { has_cirrus_bit: bool },
+    None,
+}
+
+fn is_s2_sr_asset(asset_id: &str) -> bool {
+    let upper = asset_id.trim().to_ascii_uppercase();
+    upper == "COPERNICUS/S2_SR"
+        || upper == "COPERNICUS/S2_SR_HARMONIZED"
+        || upper.starts_with("COPERNICUS/S2_SR/")
+        || upper.starts_with("COPERNICUS/S2_SR_HARMONIZED/")
+}
+
+fn is_landsat_c2_l2_asset(asset_id: &str) -> bool {
+    let upper = asset_id.trim().to_ascii_uppercase();
+    upper.starts_with("LANDSAT/") && upper.contains("/C02/") && upper.contains("_L2")
+}
+
+fn is_landsat_l8_l9_c2_l2(asset_id: &str) -> bool {
+    let upper = asset_id.trim().to_ascii_uppercase();
+    is_landsat_c2_l2_asset(asset_id) && (upper.contains("LC08") || upper.contains("LC09"))
+}
+
+fn is_landsat_l5_l7_c2_l2(asset_id: &str) -> bool {
+    let upper = asset_id.trim().to_ascii_uppercase();
+    is_landsat_c2_l2_asset(asset_id) && (upper.contains("LT05") || upper.contains("LE07"))
+}
+
+fn is_s1_grd_asset(asset_id: &str) -> bool {
+    let upper = asset_id.trim().to_ascii_uppercase();
+    upper == "COPERNICUS/S1_GRD" || upper.starts_with("COPERNICUS/S1_GRD/")
+}
+
+fn is_modis_veg_asset(asset_id: &str) -> bool {
+    let upper = asset_id.trim().to_ascii_uppercase();
+    upper.contains("MOD13Q1") || upper.contains("MYD13Q1")
+}
+
+fn is_modis_lst_asset(asset_id: &str) -> bool {
+    let upper = asset_id.trim().to_ascii_uppercase();
+    upper.contains("MOD11A1") || upper.contains("MYD11A1")
+}
+
+fn is_hls_asset(asset_id: &str) -> bool {
+    let upper = asset_id.trim().to_ascii_uppercase();
+    upper.starts_with("NASA/HLS/")
+}
+
+fn is_pre_cs_plus_date(start_date: Option<&str>) -> bool {
+    let Some(raw) = start_date.map(str::trim).filter(|s| s.len() >= 10) else {
+        return false;
+    };
+    let date_prefix = &raw[..10];
+    date_prefix < CLOUD_SCORE_PLUS_AUTO_START_DATE
+}
+
+fn resolve_cloud_mask_strategy(
+    asset_id: &str,
+    requested_mode: Option<&str>,
+    start_date: Option<&str>,
+) -> Result<(CloudMaskStrategy, &'static str), String> {
+    let mode = requested_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+
+    match mode.as_str() {
+        "none" => Ok((CloudMaskStrategy::None, "none")),
+        "cs_plus" => {
+            if !is_s2_sr_asset(asset_id) {
+                return Err(format!(
+                    "INCOMPATIBLE_CLOUD_MASK_MODE: cloud_mask_mode=cs_plus 仅适用于 Sentinel-2 SR 数据集，当前为 {asset_id}"
+                ));
+            }
+            Ok((CloudMaskStrategy::S2CloudScorePlus, "cs_plus_cdf>=0.60"))
+        }
+        "scl" => {
+            if !is_s2_sr_asset(asset_id) {
+                return Err(format!(
+                    "INCOMPATIBLE_CLOUD_MASK_MODE: cloud_mask_mode=scl 仅适用于 Sentinel-2 SR 数据集，当前为 {asset_id}"
+                ));
+            }
+            Ok((CloudMaskStrategy::S2Scl, "s2_scl"))
+        }
+        "qa_pixel" => {
+            if !is_landsat_c2_l2_asset(asset_id) {
+                return Err(format!(
+                    "INCOMPATIBLE_CLOUD_MASK_MODE: cloud_mask_mode=qa_pixel 仅适用于 Landsat C2 L2 数据集，当前为 {asset_id}"
+                ));
+            }
+            Ok((
+                CloudMaskStrategy::LandsatQaPixel {
+                    has_cirrus_bit: is_landsat_l8_l9_c2_l2(asset_id),
+                },
+                "landsat_qa_pixel",
+            ))
+        }
+        "auto" => {
+            if is_s2_sr_asset(asset_id) {
+                if is_pre_cs_plus_date(start_date) {
+                    Ok((CloudMaskStrategy::S2Scl, "s2_scl"))
+                } else {
+                    Ok((CloudMaskStrategy::S2CloudScorePlus, "cs_plus_cdf>=0.60"))
+                }
+            } else if is_landsat_c2_l2_asset(asset_id) {
+                Ok((
+                    CloudMaskStrategy::LandsatQaPixel {
+                        has_cirrus_bit: is_landsat_l8_l9_c2_l2(asset_id),
+                    },
+                    "landsat_qa_pixel",
+                ))
+            } else {
+                Ok((CloudMaskStrategy::None, "none"))
+            }
+        }
+        other => Err(format!(
+            "INVALID_CLOUD_MASK_MODE: 不支持的去云模式 `{other}`（支持 auto, cs_plus, scl, qa_pixel, none）"
+        )),
+    }
+}
+
+fn resolve_sar_linear_power(asset_id: &str, requested: Option<bool>) -> bool {
+    is_s1_grd_asset(asset_id) && requested.unwrap_or(true)
+}
+
+fn is_two_period_only_index(index_name: &str) -> bool {
+    matches!(index_name, "dNBR" | "RdNBR" | "S1_FLOOD")
+}
+
 impl ExprBuilder {
     fn new() -> Self {
         Self::default()
@@ -865,6 +1106,10 @@ impl ExprBuilder {
         self.alloc(json!({ "constantValue": v }))
     }
 
+    fn arg_ref(&mut self, name: &str) -> String {
+        self.alloc(json!({ "argumentReference": name }))
+    }
+
     fn call(&mut self, func_name: &str, args: &[(&str, &str)]) -> String {
         let mut arg_map = serde_json::Map::new();
         for (k, ref_id) in args {
@@ -876,6 +1121,135 @@ impl ExprBuilder {
                 "arguments": arg_map,
             }
         }))
+    }
+
+    fn map_collection<F>(&mut self, col_node: &str, build_body: F) -> String
+    where
+        F: FnOnce(&mut Self, &str) -> String,
+    {
+        let var_name = format!("_MAPPING_VAR_{}", self.next_id);
+        let arg_node = self.arg_ref(&var_name);
+        let body_id = build_body(self, &arg_node);
+        let fn_def = self.alloc(json!({
+            "functionDefinitionValue": {
+                "argumentNames": [var_name],
+                "body": body_id,
+            }
+        }));
+        self.call(
+            "Collection.map",
+            &[("collection", col_node), ("baseAlgorithm", &fn_def)],
+        )
+    }
+
+    fn apply_cloud_mask(&mut self, col_node: &str, strategy: CloudMaskStrategy) -> String {
+        match strategy {
+            CloudMaskStrategy::S2CloudScorePlus => {
+                let cs_id = self.constant(json!(CLOUD_SCORE_PLUS_ASSET_ID));
+                let cs_col = self.call("ImageCollection.load", &[("id", &cs_id)]);
+                let linked_bands = self.constant(json!(["cs_cdf"]));
+                let match_prop = self.constant(json!("system:index"));
+                self.map_collection(col_node, |eb, img| {
+                    let linked_img = eb.call(
+                        "Image.linkCollection",
+                        &[
+                            ("input", img),
+                            ("imageCollection", &cs_col),
+                            ("linkedBands", &linked_bands),
+                            ("matchPropertyName", &match_prop),
+                        ],
+                    );
+                    let cs_band = eb.select_single_band(&linked_img, "cs_cdf");
+                    let thr_v = eb.constant(json!(CLOUD_SCORE_PLUS_MIN_CDF));
+                    let thr_img = eb.call("Image.constant", &[("value", &thr_v)]);
+                    let mask = eb.call("Image.gte", &[("image1", &cs_band), ("image2", &thr_img)]);
+                    eb.call(
+                        "Image.updateMask",
+                        &[("image", &linked_img), ("mask", &mask)],
+                    )
+                })
+            }
+            CloudMaskStrategy::S2Scl => self.map_collection(col_node, |eb, img| {
+                let scl = eb.select_single_band(img, "SCL");
+                // Exclude SCL classes: 1 (saturated/defective), 3 (cloud shadow),
+                // 8 (cloud medium prob), 9 (cloud high prob), 10 (thin cirrus).
+                let mut combined_mask: Option<String> = None;
+                for bad_class in [1_i64, 3, 8, 9, 10] {
+                    let cls_v = eb.constant(json!(bad_class));
+                    let cls_img = eb.call("Image.constant", &[("value", &cls_v)]);
+                    let neq = eb.call("Image.neq", &[("image1", &scl), ("image2", &cls_img)]);
+                    combined_mask = Some(match combined_mask {
+                        Some(prev) => eb.call("Image.and", &[("image1", &prev), ("image2", &neq)]),
+                        None => neq,
+                    });
+                }
+                let mask = combined_mask.unwrap_or_else(|| {
+                    let one = eb.constant(json!(1));
+                    eb.call("Image.constant", &[("value", &one)])
+                });
+                eb.call("Image.updateMask", &[("image", img), ("mask", &mask)])
+            }),
+            CloudMaskStrategy::LandsatQaPixel { has_cirrus_bit } => {
+                // Bit 1: dilated cloud (2), Bit 2: cirrus for L8/L9 (4),
+                // Bit 3: cloud (8), Bit 4: cloud shadow (16).
+                let mask_bits: i64 =
+                    (1 << 1) | if has_cirrus_bit { 1 << 2 } else { 0 } | (1 << 3) | (1 << 4);
+                self.map_collection(col_node, |eb, img| {
+                    let qa = eb.select_single_band(img, "QA_PIXEL");
+                    let bits_v = eb.constant(json!(mask_bits));
+                    let bits_img = eb.call("Image.constant", &[("value", &bits_v)]);
+                    let anded = eb.call(
+                        "Image.bitwiseAnd",
+                        &[("image1", &qa), ("image2", &bits_img)],
+                    );
+                    let zero_v = eb.constant(json!(0_i64));
+                    let zero_img = eb.call("Image.constant", &[("value", &zero_v)]);
+                    let clear = eb.call("Image.eq", &[("image1", &anded), ("image2", &zero_img)]);
+                    eb.call("Image.updateMask", &[("image", img), ("mask", &clear)])
+                })
+            }
+            CloudMaskStrategy::None => col_node.to_owned(),
+        }
+    }
+
+    fn composite_s1_linear_power(
+        &mut self,
+        col_node: &str,
+        reducer_mode: &str,
+        raw_bands: &[String],
+    ) -> String {
+        let mode = reducer_mode.trim().to_ascii_lowercase();
+        if mode == "mosaic" {
+            return self.composite_and_select_bands(col_node, reducer_mode, raw_bands);
+        }
+        let bands_owned = raw_bands.to_vec();
+        let lin_col = self.map_collection(col_node, |eb, img| {
+            let src = if bands_owned.is_empty() {
+                img.to_owned()
+            } else {
+                let sel = eb.constant(json!(bands_owned));
+                eb.call("Image.select", &[("input", img), ("bandSelectors", &sel)])
+            };
+            let ten_v = eb.constant(json!(10.0_f64));
+            let ten_img = eb.call("Image.constant", &[("value", &ten_v)]);
+            let db_div_10 = eb.call("Image.divide", &[("image1", &src), ("image2", &ten_img)]);
+            let lin = eb.call("Image.pow", &[("image1", &ten_img), ("image2", &db_div_10)]);
+            // GEE Image.pow(10, img) names a 1-band output "constant"; rename back to preserve VV/VH.
+            if bands_owned.len() == 1 {
+                let names = eb.constant(json!(bands_owned));
+                eb.call("Image.rename", &[("input", &lin), ("names", &names)])
+            } else {
+                lin
+            }
+        });
+        let comp_lin = self.composite_and_select_bands(&lin_col, reducer_mode, raw_bands);
+        let log_p = self.call("Image.log10", &[("value", &comp_lin)]);
+        let ten_v = self.constant(json!(10.0_f64));
+        let ten_img = self.call("Image.constant", &[("value", &ten_v)]);
+        self.call(
+            "Image.multiply",
+            &[("image1", &log_p), ("image2", &ten_img)],
+        )
     }
 
     fn build(self, root_id: &str) -> Value {
@@ -1106,7 +1480,7 @@ impl ExprBuilder {
         band_name: &str,
     ) -> String {
         let upper_id = asset_id.to_ascii_uppercase();
-        if upper_id.contains("S2_SR") {
+        if upper_id.contains("S2_SR") || is_hls_asset(asset_id) {
             let factor = self.constant(json!(0.0001_f64));
             let c_img = self.call("Image.constant", &[("value", &factor)]);
             return self.call(
@@ -1114,7 +1488,7 @@ impl ExprBuilder {
                 &[("image1", band_img_node), ("image2", &c_img)],
             );
         }
-        if upper_id.contains("C02/T1_L2") && band_name.starts_with("SR_B") {
+        if is_landsat_c2_l2_asset(asset_id) && band_name.starts_with("SR_B") {
             let mult_v = self.constant(json!(0.0000275_f64));
             let off_v = self.constant(json!(-0.2_f64));
             let mult_img = self.call("Image.constant", &[("value", &mult_v)]);
@@ -1125,7 +1499,107 @@ impl ExprBuilder {
             );
             return self.call("Image.add", &[("image1", &scaled), ("image2", &off_img)]);
         }
+        if is_modis_veg_asset(asset_id) && matches!(band_name, "NDVI" | "EVI") {
+            let factor = self.constant(json!(0.0001_f64));
+            let c_img = self.call("Image.constant", &[("value", &factor)]);
+            return self.call(
+                "Image.multiply",
+                &[("image1", band_img_node), ("image2", &c_img)],
+            );
+        }
         band_img_node.to_owned()
+    }
+
+    fn calibrate_thermal_to_celsius(
+        &mut self,
+        asset_id: &str,
+        band_img_node: &str,
+        band_name: &str,
+    ) -> String {
+        if is_landsat_c2_l2_asset(asset_id) && matches!(band_name, "ST_B10" | "ST_B6") {
+            // Official USGS Collection 2 Level-2 surface temperature:
+            // T(K) = DN * 0.00341802 + 149.0; T(°C) = T(K) - 273.15
+            let mult_v = self.constant(json!(0.00341802_f64));
+            let add_v = self.constant(json!(149.0_f64));
+            let k_to_c_v = self.constant(json!(273.15_f64));
+            let mult_img = self.call("Image.constant", &[("value", &mult_v)]);
+            let add_img = self.call("Image.constant", &[("value", &add_v)]);
+            let k_to_c_img = self.call("Image.constant", &[("value", &k_to_c_v)]);
+            let scaled = self.call(
+                "Image.multiply",
+                &[("image1", band_img_node), ("image2", &mult_img)],
+            );
+            let kelvin = self.call("Image.add", &[("image1", &scaled), ("image2", &add_img)]);
+            return self.call(
+                "Image.subtract",
+                &[("image1", &kelvin), ("image2", &k_to_c_img)],
+            );
+        }
+        if is_modis_lst_asset(asset_id) && matches!(band_name, "LST_Day_1km" | "LST_Night_1km") {
+            // Official MODIS MOD11A1/MYD11A1 LST scale factor:
+            // T(K) = DN * 0.02; T(°C) = T(K) - 273.15
+            let mult_v = self.constant(json!(0.02_f64));
+            let k_to_c_v = self.constant(json!(273.15_f64));
+            let mult_img = self.call("Image.constant", &[("value", &mult_v)]);
+            let k_to_c_img = self.call("Image.constant", &[("value", &k_to_c_v)]);
+            let kelvin = self.call(
+                "Image.multiply",
+                &[("image1", band_img_node), ("image2", &mult_img)],
+            );
+            return self.call(
+                "Image.subtract",
+                &[("image1", &kelvin), ("image2", &k_to_c_img)],
+            );
+        }
+        band_img_node.to_owned()
+    }
+
+    fn calibrate_modis_composite_node(
+        &mut self,
+        asset_id: &str,
+        comp_node: &str,
+        bands: &[String],
+    ) -> (String, Option<(f64, f64, &'static str)>) {
+        if is_modis_veg_asset(asset_id)
+            && !bands.is_empty()
+            && bands.iter().all(|b| b == "NDVI" || b == "EVI")
+        {
+            let factor = self.constant(json!(0.0001_f64));
+            let c_img = self.call("Image.constant", &[("value", &factor)]);
+            let scaled = self.call(
+                "Image.multiply",
+                &[("image1", comp_node), ("image2", &c_img)],
+            );
+            let unit = if bands.len() == 1 && bands[0] == "EVI" {
+                "EVI"
+            } else if bands.iter().any(|b| b == "EVI") && bands.iter().any(|b| b == "NDVI") {
+                "NDVI / EVI"
+            } else {
+                "NDVI"
+            };
+            return (scaled, Some((-0.2, 0.85, unit)));
+        }
+        if is_modis_lst_asset(asset_id)
+            && !bands.is_empty()
+            && bands
+                .iter()
+                .all(|b| b == "LST_Day_1km" || b == "LST_Night_1km")
+        {
+            let mult_v = self.constant(json!(0.02_f64));
+            let k_to_c_v = self.constant(json!(273.15_f64));
+            let mult_img = self.call("Image.constant", &[("value", &mult_v)]);
+            let k_to_c_img = self.call("Image.constant", &[("value", &k_to_c_v)]);
+            let kelvin = self.call(
+                "Image.multiply",
+                &[("image1", comp_node), ("image2", &mult_img)],
+            );
+            let celsius = self.call(
+                "Image.subtract",
+                &[("image1", &kelvin), ("image2", &k_to_c_img)],
+            );
+            return (celsius, Some((5.0, 45.0, "°C")));
+        }
+        (comp_node.to_owned(), None)
     }
 
     fn normalized_diff_calibrated(
@@ -1324,7 +1798,10 @@ fn compute_value(
     expression: Value,
     tracker: &mut GeeCallTracker,
 ) -> Result<Value, String> {
-    let url = format!("https://earthengine.googleapis.com/v1/projects/{project_id}/value:compute");
+    let url = format!(
+        "{}/v1/projects/{project_id}/value:compute",
+        active_gee_rest_api_base()
+    );
     let res = gee_post_json(
         client,
         project_id,
@@ -1347,7 +1824,10 @@ fn try_create_map_tile_url(
     palette: &[String],
     tracker: &mut GeeCallTracker,
 ) -> Result<String, String> {
-    let url = format!("https://earthengine.googleapis.com/v1/projects/{project_id}/maps");
+    let url = format!(
+        "{}/v1/projects/{project_id}/maps",
+        active_gee_rest_api_base()
+    );
     let mut vis = json!({
         "ranges": [{ "min": vis_min, "max": vis_max }],
     });
@@ -1472,8 +1952,10 @@ fn try_render_png_preview_data_url(
     palette: &[String],
     tracker: &mut GeeCallTracker,
 ) -> Result<String, String> {
-    let url =
-        format!("https://earthengine.googleapis.com/v1/projects/{project_id}/image:computePixels");
+    let url = format!(
+        "{}/v1/projects/{project_id}/image:computePixels",
+        active_gee_rest_api_base()
+    );
     let body = build_compute_pixels_png_body(expression, bbox, vis_min, vis_max, palette);
     let png_bytes = gee_post_bytes(client, project_id, access_token, &url, &body, tracker)?;
     if png_bytes.len() < 8 || &png_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
@@ -1526,16 +2008,17 @@ struct IndexSpec {
 
 fn resolve_index_spec(asset_id: &str, index_raw: &str) -> Result<IndexSpec, String> {
     let idx = index_raw.trim().to_ascii_uppercase();
-    let upper_asset = asset_id.to_ascii_uppercase();
-    let is_landsat_l2 = upper_asset.contains("LC08") || upper_asset.contains("LC09");
-    let is_landsat5 = upper_asset.contains("LT05") || upper_asset.contains("LE07");
+    let is_landsat_l89 = is_landsat_l8_l9_c2_l2(asset_id);
+    let is_landsat_57 = is_landsat_l5_l7_c2_l2(asset_id);
+    let is_optical_multispec =
+        is_s2_sr_asset(asset_id) || is_landsat_l89 || is_landsat_57 || is_hls_asset(asset_id);
 
-    let (blue, green, red, nir, swir1, swir2) = if is_landsat_l2 {
+    let (blue, green, red, nir, swir1, swir2) = if is_landsat_l89 {
         ("SR_B2", "SR_B3", "SR_B4", "SR_B5", "SR_B6", "SR_B7")
-    } else if is_landsat5 {
+    } else if is_landsat_57 {
         ("SR_B1", "SR_B2", "SR_B3", "SR_B4", "SR_B5", "SR_B7")
     } else {
-        // Default Sentinel-2 MSI band naming
+        // Default Sentinel-2 / HLS MSI band naming
         ("B2", "B3", "B4", "B8", "B11", "B12")
     };
 
@@ -1555,24 +2038,76 @@ fn resolve_index_spec(asset_id: &str, index_raw: &str) -> Result<IndexSpec, Stri
         .into_iter()
         .map(str::to_owned)
         .collect();
+    let thermal_pal: Vec<String> = [
+        "#313695", "#4575b4", "#74add1", "#fee090", "#f46d43", "#a50026",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let burn_pal: Vec<String> = [
+        "#1a9850", "#91cf60", "#ffffbf", "#fdae61", "#d73027", "#67001f",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let flood_pal: Vec<String> = [
+        "#08306b", "#2171b5", "#c6dbef", "#f7f7f7", "#fc9272", "#cb181d",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
 
     match idx.as_str() {
-        "NDVI" => Ok(IndexSpec {
-            index_name: "NDVI".into(),
-            required_bands: vec![nir.into(), red.into()],
-            vis_min: -0.2,
-            vis_max: 0.85,
-            palette: veg_pal,
-            unit: "NDVI".into(),
-        }),
-        "EVI" => Ok(IndexSpec {
-            index_name: "EVI".into(),
-            required_bands: vec![nir.into(), red.into(), blue.into()],
-            vis_min: -0.1,
-            vis_max: 0.8,
-            palette: veg_pal,
-            unit: "EVI".into(),
-        }),
+        "NDVI" => {
+            if is_modis_veg_asset(asset_id) {
+                Ok(IndexSpec {
+                    index_name: "NDVI".into(),
+                    required_bands: vec!["NDVI".into()],
+                    vis_min: -0.2,
+                    vis_max: 0.85,
+                    palette: veg_pal,
+                    unit: "NDVI".into(),
+                })
+            } else if is_s1_grd_asset(asset_id) || is_modis_lst_asset(asset_id) {
+                Err(format!(
+                    "UNSUPPORTED_GEE_INDEX_FOR_SENSOR: NDVI 不支持传感器 {asset_id}"
+                ))
+            } else {
+                Ok(IndexSpec {
+                    index_name: "NDVI".into(),
+                    required_bands: vec![nir.into(), red.into()],
+                    vis_min: -0.2,
+                    vis_max: 0.85,
+                    palette: veg_pal,
+                    unit: "NDVI".into(),
+                })
+            }
+        }
+        "EVI" => {
+            if is_modis_veg_asset(asset_id) {
+                Ok(IndexSpec {
+                    index_name: "EVI".into(),
+                    required_bands: vec!["EVI".into()],
+                    vis_min: -0.1,
+                    vis_max: 0.8,
+                    palette: veg_pal,
+                    unit: "EVI".into(),
+                })
+            } else if is_s1_grd_asset(asset_id) || is_modis_lst_asset(asset_id) {
+                Err(format!(
+                    "UNSUPPORTED_GEE_INDEX_FOR_SENSOR: EVI 不支持传感器 {asset_id}"
+                ))
+            } else {
+                Ok(IndexSpec {
+                    index_name: "EVI".into(),
+                    required_bands: vec![nir.into(), red.into(), blue.into()],
+                    vis_min: -0.1,
+                    vis_max: 0.8,
+                    palette: veg_pal,
+                    unit: "EVI".into(),
+                })
+            }
+        }
         "NDWI" => Ok(IndexSpec {
             index_name: "NDWI".into(),
             required_bands: vec![green.into(), nir.into()],
@@ -1624,8 +2159,112 @@ fn resolve_index_spec(asset_id: &str, index_raw: &str) -> Result<IndexSpec, Stri
                 .collect(),
             unit: "dB".into(),
         }),
+        "LST_C" => {
+            if is_landsat_l89 {
+                Ok(IndexSpec {
+                    index_name: "LST_C".into(),
+                    required_bands: vec!["ST_B10".into()],
+                    vis_min: 5.0,
+                    vis_max: 45.0,
+                    palette: thermal_pal,
+                    unit: "°C".into(),
+                })
+            } else if is_landsat_57 {
+                Ok(IndexSpec {
+                    index_name: "LST_C".into(),
+                    required_bands: vec!["ST_B6".into()],
+                    vis_min: 5.0,
+                    vis_max: 45.0,
+                    palette: thermal_pal,
+                    unit: "°C".into(),
+                })
+            } else if is_modis_lst_asset(asset_id) {
+                Ok(IndexSpec {
+                    index_name: "LST_C".into(),
+                    required_bands: vec!["LST_Day_1km".into()],
+                    vis_min: 5.0,
+                    vis_max: 45.0,
+                    palette: thermal_pal,
+                    unit: "°C".into(),
+                })
+            } else {
+                Err(format!(
+                    "UNSUPPORTED_GEE_INDEX_FOR_SENSOR: LST_C 仅支持 Landsat C2 L2 (ST_B10/ST_B6) 或 MODIS MOD11A1/MYD11A1 (LST_Day_1km)，当前为 {asset_id}"
+                ))
+            }
+        }
+        "DNBR" => {
+            if !is_optical_multispec {
+                return Err(format!(
+                    "UNSUPPORTED_GEE_INDEX_FOR_SENSOR: dNBR 仅支持含 NIR/SWIR2 的光学传感器（Sentinel-2 / Landsat C2 L2 / HLS），当前为 {asset_id}"
+                ));
+            }
+            Ok(IndexSpec {
+                index_name: "dNBR".into(),
+                required_bands: vec![nir.into(), swir2.into()],
+                vis_min: -0.25,
+                vis_max: 0.90,
+                palette: burn_pal,
+                unit: "dNBR".into(),
+            })
+        }
+        "RDNBR" => {
+            if !is_optical_multispec {
+                return Err(format!(
+                    "UNSUPPORTED_GEE_INDEX_FOR_SENSOR: RdNBR 仅支持含 NIR/SWIR2 的光学传感器（Sentinel-2 / Landsat C2 L2 / HLS），当前为 {asset_id}"
+                ));
+            }
+            Ok(IndexSpec {
+                index_name: "RdNBR".into(),
+                required_bands: vec![nir.into(), swir2.into()],
+                vis_min: -0.5,
+                vis_max: 1.35,
+                palette: burn_pal,
+                unit: "RdNBR".into(),
+            })
+        }
+        "FVC" => {
+            if is_modis_veg_asset(asset_id) {
+                Ok(IndexSpec {
+                    index_name: "FVC".into(),
+                    required_bands: vec!["NDVI".into()],
+                    vis_min: 0.0,
+                    vis_max: 1.0,
+                    palette: veg_pal,
+                    unit: "fraction".into(),
+                })
+            } else if is_optical_multispec {
+                Ok(IndexSpec {
+                    index_name: "FVC".into(),
+                    required_bands: vec![nir.into(), red.into()],
+                    vis_min: 0.0,
+                    vis_max: 1.0,
+                    palette: veg_pal,
+                    unit: "fraction".into(),
+                })
+            } else {
+                Err(format!(
+                    "UNSUPPORTED_GEE_INDEX_FOR_SENSOR: FVC 仅支持光学传感器（Sentinel-2 / Landsat C2 L2 / HLS）或 MODIS MOD13Q1，当前为 {asset_id}"
+                ))
+            }
+        }
+        "S1_FLOOD" => {
+            if !is_s1_grd_asset(asset_id) {
+                return Err(format!(
+                    "UNSUPPORTED_GEE_INDEX_FOR_SENSOR: S1_FLOOD 仅支持 COPERNICUS/S1_GRD，当前为 {asset_id}"
+                ));
+            }
+            Ok(IndexSpec {
+                index_name: "S1_FLOOD".into(),
+                required_bands: vec!["VV".into(), "VH".into()],
+                vis_min: -8.0,
+                vis_max: 8.0,
+                palette: flood_pal,
+                unit: "dB".into(),
+            })
+        }
         _ => Err(format!(
-            "UNSUPPORTED_GEE_INDEX: 不支持的内置指数 `{index_raw}`（支持 NDVI, EVI, NDWI, MNDWI, NDBI, NBR, BSI, SAR_DIFF）"
+            "UNSUPPORTED_GEE_INDEX: 不支持的内置指数 `{index_raw}`（支持 NDVI, EVI, NDWI, MNDWI, NDBI, NBR, BSI, SAR_DIFF, LST_C, dNBR, RdNBR, FVC, S1_FLOOD）"
         )),
     }
 }
@@ -1638,8 +2277,52 @@ fn build_index_node(
 ) -> String {
     let b = &spec.required_bands;
     match spec.index_name.as_str() {
+        "NDVI" if is_modis_veg_asset(asset_id) => {
+            let raw = eb.select_single_band(comp_node, &b[0]);
+            let cal = eb.calibrate_optical_band(asset_id, &raw, &b[0]);
+            let names = eb.constant(json!(["NDVI"]));
+            eb.call("Image.rename", &[("input", &cal), ("names", &names)])
+        }
+        "EVI" if is_modis_veg_asset(asset_id) => {
+            let raw = eb.select_single_band(comp_node, &b[0]);
+            let cal = eb.calibrate_optical_band(asset_id, &raw, &b[0]);
+            let names = eb.constant(json!(["EVI"]));
+            eb.call("Image.rename", &[("input", &cal), ("names", &names)])
+        }
         "NDVI" | "NDWI" | "MNDWI" | "NDBI" | "NBR" => {
             eb.normalized_diff_calibrated(asset_id, comp_node, &b[0], &b[1], &spec.index_name)
+        }
+        "FVC" => {
+            // Dimidiate pixel model: FVC = clamp((NDVI - 0.05) / (0.85 - 0.05), 0.0, 1.0)
+            let ndvi_node = if is_modis_veg_asset(asset_id) {
+                let raw = eb.select_single_band(comp_node, &b[0]);
+                eb.calibrate_optical_band(asset_id, &raw, &b[0])
+            } else {
+                eb.normalized_diff_calibrated(asset_id, comp_node, &b[0], &b[1], "NDVI")
+            };
+            let soil_v = eb.constant(json!(0.05_f64));
+            let span_v = eb.constant(json!(0.80_f64));
+            let low_v = eb.constant(json!(0.0_f64));
+            let high_v = eb.constant(json!(1.0_f64));
+            let soil_img = eb.call("Image.constant", &[("value", &soil_v)]);
+            let span_img = eb.call("Image.constant", &[("value", &span_v)]);
+            let num = eb.call(
+                "Image.subtract",
+                &[("image1", &ndvi_node), ("image2", &soil_img)],
+            );
+            let frac = eb.call("Image.divide", &[("image1", &num), ("image2", &span_img)]);
+            let clamped = eb.call(
+                "Image.clamp",
+                &[("input", &frac), ("low", &low_v), ("high", &high_v)],
+            );
+            let names = eb.constant(json!(["FVC"]));
+            eb.call("Image.rename", &[("input", &clamped), ("names", &names)])
+        }
+        "LST_C" => {
+            let raw = eb.select_single_band(comp_node, &b[0]);
+            let celsius = eb.calibrate_thermal_to_celsius(asset_id, &raw, &b[0]);
+            let names = eb.constant(json!(["LST_C"]));
+            eb.call("Image.rename", &[("input", &celsius), ("names", &names)])
         }
         "EVI" => {
             // 2.5 * (NIR - RED) / (NIR + 6*RED - 7.5*BLUE + 1.0)
@@ -1701,6 +2384,169 @@ fn build_index_node(
     }
 }
 
+struct ChangeDetectGraph {
+    before_node: String,
+    after_node: String,
+    diff_node: String,
+    period_band_name: String,
+    diff_band_name: String,
+    period_vis_min: f64,
+    period_vis_max: f64,
+    period_palette: Vec<String>,
+    diff_vis_min: f64,
+    diff_vis_max: f64,
+    diff_palette: Vec<String>,
+    default_threshold: (f64, &'static str),
+}
+
+fn build_change_detect_image_nodes(
+    eb: &mut ExprBuilder,
+    asset_id: &str,
+    comp_before: &str,
+    comp_after: &str,
+    spec: &IndexSpec,
+) -> ChangeDetectGraph {
+    let b = &spec.required_bands;
+    let default_diff_pal: Vec<String> = ["#b2182b", "#ef8a62", "#f7f7f7", "#67a9cf", "#2166ac"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let nbr_pal: Vec<String> = [
+        "#d73027", "#fdae61", "#ffffbf", "#a6d96a", "#1a9850", "#006837",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let sar_pal: Vec<String> = ["#000000", "#404040", "#808080", "#bfbfbf", "#ffffff"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    match spec.index_name.as_str() {
+        "dNBR" => {
+            let nbr_before =
+                eb.normalized_diff_calibrated(asset_id, comp_before, &b[0], &b[1], "NBR");
+            let nbr_after =
+                eb.normalized_diff_calibrated(asset_id, comp_after, &b[0], &b[1], "NBR");
+            // Standard USGS burn severity convention: dNBR = NBR_pre - NBR_post (positive = burned)
+            let raw_dnbr = eb.call(
+                "Image.subtract",
+                &[("image1", &nbr_before), ("image2", &nbr_after)],
+            );
+            let names = eb.constant(json!(["dNBR"]));
+            let dnbr = eb.call("Image.rename", &[("input", &raw_dnbr), ("names", &names)]);
+            ChangeDetectGraph {
+                before_node: nbr_before,
+                after_node: nbr_after,
+                diff_node: dnbr,
+                period_band_name: "NBR".into(),
+                diff_band_name: "dNBR".into(),
+                period_vis_min: -0.5,
+                period_vis_max: 0.8,
+                period_palette: nbr_pal,
+                diff_vis_min: spec.vis_min,
+                diff_vis_max: spec.vis_max,
+                diff_palette: spec.palette.clone(),
+                default_threshold: (0.27, "gt"),
+            }
+        }
+        "RdNBR" => {
+            let nbr_before =
+                eb.normalized_diff_calibrated(asset_id, comp_before, &b[0], &b[1], "NBR");
+            let nbr_after =
+                eb.normalized_diff_calibrated(asset_id, comp_after, &b[0], &b[1], "NBR");
+            // Miller & Thode (2007): RdNBR = (NBR_pre - NBR_post) / sqrt(max(|NBR_pre|, 0.001))
+            let dnbr = eb.call(
+                "Image.subtract",
+                &[("image1", &nbr_before), ("image2", &nbr_after)],
+            );
+            let abs_pre = eb.call("Image.abs", &[("value", &nbr_before)]);
+            let eps_v = eb.constant(json!(0.001_f64));
+            let cap_v = eb.constant(json!(10.0_f64));
+            let safe_pre = eb.call(
+                "Image.clamp",
+                &[("input", &abs_pre), ("low", &eps_v), ("high", &cap_v)],
+            );
+            let denom = eb.call("Image.sqrt", &[("value", &safe_pre)]);
+            let raw_rdnbr = eb.call("Image.divide", &[("image1", &dnbr), ("image2", &denom)]);
+            let names = eb.constant(json!(["RdNBR"]));
+            let rdnbr = eb.call("Image.rename", &[("input", &raw_rdnbr), ("names", &names)]);
+            ChangeDetectGraph {
+                before_node: nbr_before,
+                after_node: nbr_after,
+                diff_node: rdnbr,
+                period_band_name: "NBR".into(),
+                diff_band_name: "RdNBR".into(),
+                period_vis_min: -0.5,
+                period_vis_max: 0.8,
+                period_palette: nbr_pal,
+                diff_vis_min: spec.vis_min,
+                diff_vis_max: spec.vis_max,
+                diff_palette: spec.palette.clone(),
+                default_threshold: (0.316, "gt"),
+            }
+        }
+        "S1_FLOOD" => {
+            // Post - Pre VV dB difference (after linear-power temporal compositing).
+            // Negative drop (e.g. < -3.0 dB) highlights smooth water / potential flooding.
+            let pre_vv = eb.select_single_band(comp_before, "VV");
+            let post_vv = eb.select_single_band(comp_after, "VV");
+            let raw_diff = eb.call(
+                "Image.subtract",
+                &[("image1", &post_vv), ("image2", &pre_vv)],
+            );
+            let names = eb.constant(json!(["S1_FLOOD"]));
+            let diff_node = eb.call("Image.rename", &[("input", &raw_diff), ("names", &names)]);
+            ChangeDetectGraph {
+                before_node: pre_vv,
+                after_node: post_vv,
+                diff_node,
+                period_band_name: "VV".into(),
+                diff_band_name: "S1_FLOOD".into(),
+                period_vis_min: -25.0,
+                period_vis_max: 0.0,
+                period_palette: sar_pal,
+                diff_vis_min: spec.vis_min,
+                diff_vis_max: spec.vis_max,
+                diff_palette: spec.palette.clone(),
+                default_threshold: (-3.0, "lt"),
+            }
+        }
+        _ => {
+            let idx_before = build_index_node(eb, asset_id, comp_before, spec);
+            let idx_after = build_index_node(eb, asset_id, comp_after, spec);
+            let diff_raw = eb.call(
+                "Image.subtract",
+                &[("image1", &idx_after), ("image2", &idx_before)],
+            );
+            let diff_names = eb.constant(json!(["DIFF"]));
+            let idx_diff = eb.call(
+                "Image.rename",
+                &[("input", &diff_raw), ("names", &diff_names)],
+            );
+            let diff_range = match spec.index_name.as_str() {
+                "SAR_DIFF" => 6.0,
+                "LST_C" => 10.0,
+                _ => 0.35,
+            };
+            ChangeDetectGraph {
+                before_node: idx_before,
+                after_node: idx_after,
+                diff_node: idx_diff,
+                period_band_name: spec.index_name.clone(),
+                diff_band_name: "DIFF".into(),
+                period_vis_min: spec.vis_min,
+                period_vis_max: spec.vis_max,
+                period_palette: spec.palette.clone(),
+                diff_vis_min: -diff_range,
+                diff_vis_max: diff_range,
+                diff_palette: default_diff_pal,
+                default_threshold: (0.1, "gt"),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_source_image_node(
     eb: &mut ExprBuilder,
@@ -1712,6 +2558,8 @@ fn build_source_image_node(
     max_cloud: Option<f64>,
     reducer_mode: &str,
     bands_to_keep: &[String],
+    cloud_mask_strategy: CloudMaskStrategy,
+    sar_linear_power: bool,
 ) -> String {
     let asset_type = profile
         .map(|p| p.asset_type.as_str())
@@ -1731,13 +2579,301 @@ fn build_source_image_node(
         let col = eb.filtered_collection(
             asset_id, geom_node, start_date, end_date, cloud_prop, max_cloud,
         );
-        eb.composite_and_select_bands(&col, reducer_mode, bands_to_keep)
+        let masked_col = eb.apply_cloud_mask(&col, cloud_mask_strategy);
+        if is_s1_grd_asset(asset_id) && sar_linear_power {
+            eb.composite_s1_linear_power(&masked_col, reducer_mode, bands_to_keep)
+        } else {
+            eb.composite_and_select_bands(&masked_col, reducer_mode, bands_to_keep)
+        }
     }
 }
 
 // ============================================================================
 // Artifact Persistence Registry (bridges Safe Agent Traces <-> Rich UI Overlays)
 // ============================================================================
+
+/// Strict path-segment validation for session IDs and artifact IDs to prevent
+/// path traversal (`..`, `/`, `\`, NUL) and non-ASCII filesystem quirks.
+pub fn is_safe_artifact_segment(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed == raw
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn session_artifacts_dir(app_data_dir: &Path, session_id: &str) -> Result<PathBuf, String> {
+    if !is_safe_artifact_segment(session_id) {
+        return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+    }
+    Ok(app_data_dir
+        .join("sessions")
+        .join(session_id)
+        .join("artifacts"))
+}
+
+fn ensure_safe_artifact_subdir(
+    parent: &Path,
+    segment: &str,
+    create_if_missing: bool,
+) -> Result<Option<PathBuf>, String> {
+    let dir = parent.join(segment);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+            }
+            Ok(Some(dir))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if create_if_missing {
+                fs::create_dir(&dir).map_err(|e| format!("GEE_SESSION_ARTIFACT_MKDIR_ERR: {e}"))?;
+                Ok(Some(dir))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) => Err(format!("GEE_SESSION_ARTIFACT_STAT_ERR: {err}")),
+    }
+}
+
+pub fn store_session_gee_artifact(
+    app_data_dir: &Path,
+    session_id: &str,
+    record: GeeArtifactRecord,
+) -> Result<String, String> {
+    if !is_safe_artifact_segment(session_id) {
+        return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+    }
+    if !is_safe_artifact_segment(&record.artifact_id) {
+        return Err("GEE_ARTIFACT_INVALID_ID".to_owned());
+    }
+    let id = record.artifact_id.clone();
+    let sessions_dir = ensure_safe_artifact_subdir(app_data_dir, "sessions", true)?
+        .ok_or_else(|| "GEE_SESSION_ARTIFACT_MKDIR_ERR".to_owned())?;
+    let session_dir = ensure_safe_artifact_subdir(&sessions_dir, session_id, true)?
+        .ok_or_else(|| "GEE_SESSION_ARTIFACT_MKDIR_ERR".to_owned())?;
+    let artifacts_dir = ensure_safe_artifact_subdir(&session_dir, "artifacts", true)?
+        .ok_or_else(|| "GEE_SESSION_ARTIFACT_MKDIR_ERR".to_owned())?;
+
+    let path = artifacts_dir.join(format!("{id}.json"));
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+            return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&record)
+        .map_err(|e| format!("GEE_ARTIFACT_SERIALIZE_ERR: {e}"))?;
+    let tmp_path = artifacts_dir.join(format!("{id}.json.tmp.{}", std::process::id()));
+    if let Ok(meta) = fs::symlink_metadata(&tmp_path) {
+        if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+            return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+    fs::write(&tmp_path, &bytes).map_err(|e| format!("GEE_SESSION_ARTIFACT_WRITE_ERR: {e}"))?;
+    fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("GEE_SESSION_ARTIFACT_RENAME_ERR: {e}")
+    })?;
+    // Session-scoped artifacts are always loaded directly from disk (`load_session_gee_artifact`)
+    // to enforce strict session isolation; never keep dead write-only copies in ARTIFACT_CACHE.
+    Ok(id)
+}
+
+/// Reads an artifact strictly from `sessions/{session_id}/artifacts/{artifact_id}.json`.
+///
+/// There is deliberately no fallback to the global `gee_artifacts/` store or the
+/// global `ARTIFACT_CACHE[artifact_id]` bucket: it would break per-session isolation
+/// (cross-session reads) and keep returning artifacts after session delete / turn
+/// truncation cleaned only the session directory.
+pub fn load_session_gee_artifact(
+    app_data_dir: &Path,
+    session_id: &str,
+    artifact_id: &str,
+) -> Result<GeeArtifactRecord, String> {
+    if !is_safe_artifact_segment(session_id) {
+        return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+    }
+    if !is_safe_artifact_segment(artifact_id) {
+        return Err("GEE_ARTIFACT_INVALID_ID".to_owned());
+    }
+    if let Some(sessions_dir) = ensure_safe_artifact_subdir(app_data_dir, "sessions", false)? {
+        if let Some(session_dir) = ensure_safe_artifact_subdir(&sessions_dir, session_id, false)? {
+            if let Some(artifacts_dir) =
+                ensure_safe_artifact_subdir(&session_dir, "artifacts", false)?
+            {
+                let session_path = artifacts_dir.join(format!("{artifact_id}.json"));
+                match fs::symlink_metadata(&session_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                            return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+                        }
+                        let raw = fs::read_to_string(&session_path)
+                            .map_err(|e| format!("GEE_ARTIFACT_READ_ERR: {e}"))?;
+                        return serde_json::from_str(&raw)
+                            .map_err(|e| format!("GEE_ARTIFACT_PARSE_ERR: {e}"));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(format!("GEE_ARTIFACT_STAT_ERR: {err}")),
+                }
+            }
+        }
+    }
+    Err(format!(
+        "GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {artifact_id} 的分析图层"
+    ))
+}
+
+/// Drops every cached session-scoped artifact entry for `session_id`.
+///
+/// Called by the desktop host after session delete / turn truncation so the
+/// in-memory cache cannot outlive the session artifacts removed on disk.
+pub fn clear_session_artifact_cache(session_id: &str) {
+    let _lifecycle = SESSION_ARTIFACT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
+        let prefix = format!("{session_id}::");
+        guard.retain_not_prefixed(&prefix);
+    }
+}
+
+/// Removes one session-scoped artifact file and its cache entry, used when a
+/// late card execution completes for a turn that was reverted while in flight.
+pub fn remove_session_gee_artifact(
+    app_data_dir: &Path,
+    session_id: &str,
+    artifact_id: &str,
+) -> bool {
+    if !is_safe_artifact_segment(session_id) || !is_safe_artifact_segment(artifact_id) {
+        return false;
+    }
+    let _lifecycle = SESSION_ARTIFACT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
+        guard.remove(&format!("{session_id}::{artifact_id}"));
+    }
+    let Ok(artifacts_dir) = session_artifacts_dir(app_data_dir, session_id) else {
+        return false;
+    };
+    let path = artifacts_dir.join(format!("{artifact_id}.json"));
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
+            fs::remove_file(&path).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Updates an existing artifact file in place without ever creating missing
+/// session/artifact directories or resurrecting a deleted/rolled-back artifact.
+fn update_existing_artifact_for_scope(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    record: GeeArtifactRecord,
+    can_persist: Option<&dyn Fn() -> bool>,
+) -> Result<(), String> {
+    let _lifecycle = SESSION_ARTIFACT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(guard) = can_persist {
+        if !guard() {
+            return Err(
+                "GEE_RESTYLE_SESSION_CHANGED: 会话已回滚或删除，已取消写回样式更新".to_owned(),
+            );
+        }
+    }
+    let id = record.artifact_id.clone();
+    if !is_safe_artifact_segment(&id) {
+        return Err("GEE_ARTIFACT_INVALID_ID".to_owned());
+    }
+    if let Some(session_id) = session_scope {
+        if !is_safe_artifact_segment(session_id) {
+            return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+        }
+        let sessions_dir = ensure_safe_artifact_subdir(app_data_dir, "sessions", false)?
+            .ok_or_else(|| format!("GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"))?;
+        let session_dir = ensure_safe_artifact_subdir(&sessions_dir, session_id, false)?
+            .ok_or_else(|| format!("GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"))?;
+        let artifacts_dir = ensure_safe_artifact_subdir(&session_dir, "artifacts", false)?
+            .ok_or_else(|| format!("GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"))?;
+        let path = artifacts_dir.join(format!("{id}.json"));
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"
+                ));
+            }
+            Err(err) => return Err(format!("GEE_ARTIFACT_STAT_ERR: {err}")),
+        }
+        let bytes = serde_json::to_vec_pretty(&record)
+            .map_err(|e| format!("GEE_ARTIFACT_SERIALIZE_ERR: {e}"))?;
+        let tmp_path = artifacts_dir.join(format!("{id}.json.tmp.{}", std::process::id()));
+        if let Ok(meta) = fs::symlink_metadata(&tmp_path) {
+            if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+                return Err("GEE_SESSION_ARTIFACT_UNSAFE_PATH".to_owned());
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
+        fs::write(&tmp_path, &bytes).map_err(|e| format!("GEE_SESSION_ARTIFACT_WRITE_ERR: {e}"))?;
+        fs::rename(&tmp_path, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("GEE_SESSION_ARTIFACT_RENAME_ERR: {e}")
+        })?;
+        return Ok(());
+    }
+
+    let artifacts_dir = app_data_dir.join("gee_artifacts");
+    let path = artifacts_dir.join(format!("{id}.json"));
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Err("GEE_ARTIFACT_UNSAFE_PATH".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
+                guard.remove(&id);
+            }
+            return Err(format!(
+                "GEE_ARTIFACT_NOT_FOUND: 未找到编号为 {id} 的分析图层"
+            ));
+        }
+        Err(err) => return Err(format!("GEE_ARTIFACT_STAT_ERR: {err}")),
+    }
+    let bytes = serde_json::to_vec_pretty(&record)
+        .map_err(|e| format!("GEE_ARTIFACT_SERIALIZE_ERR: {e}"))?;
+    crate::geodata_tools::atomic_write_bytes_exclusive(&path, &bytes, "GEE_ARTIFACT")?;
+    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
+        guard.insert(id, record);
+    }
+    Ok(())
+}
+
+/// Stores an artifact under the active agent session directory when `session_id`
+/// is set, otherwise in the legacy global `gee_artifacts/` store (manual flows).
+///
+/// Agent sessions never write the global copy, so cross-session fallback and
+/// session cleanup cannot leave a shared artifact behind.
+fn store_artifact_for_scope(
+    app_data_dir: &Path,
+    session_id: Option<&str>,
+    record: GeeArtifactRecord,
+) -> String {
+    if let Some(sid) = session_id {
+        let id = record.artifact_id.clone();
+        if is_safe_artifact_segment(sid) {
+            let _ = store_session_gee_artifact(app_data_dir, sid, record);
+        }
+        // Never fall back to the global store for an agent-session write: an
+        // invalid or unwritable session store must not leak artifacts across sessions.
+        return id;
+    }
+    store_gee_artifact(app_data_dir, record)
+}
 
 pub fn store_gee_artifact(app_data_dir: &Path, record: GeeArtifactRecord) -> String {
     let id = record.artifact_id.clone();
@@ -1764,7 +2900,7 @@ pub fn load_gee_artifact(
     if clean_id.is_empty() {
         return Err("GEE_ARTIFACT_ID_EMPTY".to_owned());
     }
-    if let Ok(guard) = ARTIFACT_CACHE.lock() {
+    if let Ok(mut guard) = ARTIFACT_CACHE.lock() {
         if let Some(rec) = guard.get(&clean_id) {
             return Ok(rec.clone());
         }
@@ -2284,6 +3420,15 @@ pub struct GeeCloudAnalyzeParams {
     pub step_count: Option<usize>,
     /// Step size in days for `time_series` (aligned with Agent tool schema)
     pub step_days: Option<u32>,
+    /// Pixel-level cloud masking mode: `"auto"` (default) | `"cs_plus"` | `"scl"` | `"qa_pixel"` | `"none"`
+    pub cloud_mask_mode: Option<String>,
+    /// For Sentinel-1 GRD temporal compositing: convert dB -> linear power (`10^(dB/10)`)
+    /// before reducing and convert back (`10*log10(power)`). Defaults to `true`.
+    pub sar_linear_power: Option<bool>,
+    /// Internal only: when set, produced artifacts are stored exclusively under
+    /// `sessions/{session_id}/artifacts` instead of the global `gee_artifacts/` store.
+    #[serde(skip)]
+    pub(crate) session_scope: Option<String>,
 }
 
 fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
@@ -2330,37 +3475,49 @@ pub(crate) fn resolve_time_series_steps(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_non_empty_collection(
+fn verify_non_empty_collection_with_healing(
     client: &reqwest::blocking::Client,
     project_id: &str,
     access_token: &str,
     asset_id: &str,
+    is_static_asset: bool,
     bbox: [f64; 4],
     start_date: Option<&str>,
     end_date: Option<&str>,
     cloud_prop: Option<&str>,
     max_cloud: Option<f64>,
     tracker: &mut GeeCallTracker,
-) -> Result<u64, String> {
-    let mut eb = ExprBuilder::new();
-    let geom = eb.rectangle(bbox);
-    let col = eb.filtered_collection(asset_id, &geom, start_date, end_date, cloud_prop, max_cloud);
-    let sz = eb.call("Collection.size", &[("collection", &col)]);
-    let val = compute_value(client, project_id, access_token, eb.build(&sz), tracker)?;
-    let count = val.as_u64().ok_or_else(|| {
-        format!("GEE_INVALID_COLLECTION_SIZE: Earth Engine 未返回有效景数 ({val})")
-    })?;
-    if count == 0 {
-        return Err(
-            "GEE_EMPTY_COLLECTION: 当前研究区与时间窗内未检索到可用影像（0 景），请放宽日期或云量阈值。"
-                .to_owned(),
-        );
+) -> Result<resilience::EmptyCollectionResolution, String> {
+    let resolution = resilience::resolve_empty_collection_with_healing(
+        asset_id,
+        is_static_asset,
+        cloud_prop.is_some(),
+        max_cloud,
+        start_date,
+        end_date,
+        |s, e, mc| {
+            let mut eb = ExprBuilder::new();
+            let geom = eb.rectangle(bbox);
+            let col = eb.filtered_collection(asset_id, &geom, s, e, cloud_prop, mc);
+            let sz = eb.call("Collection.size", &[("collection", &col)]);
+            let val = compute_value(client, project_id, access_token, eb.build(&sz), tracker)?;
+            val.as_u64().ok_or_else(|| {
+                format!("GEE_INVALID_COLLECTION_SIZE: Earth Engine 未返回有效景数 ({val})")
+            })
+        },
+    )?;
+    if !resolution.found {
+        let msg = resolution
+            .message_zh
+            .clone()
+            .unwrap_or_else(|| "当前研究区与时间窗内未检索到可用影像（0 景）。".to_owned());
+        return Err(format!("GEE_EMPTY_COLLECTION: {msg}"));
     }
-    Ok(count)
+    Ok(resolution)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_single_band_stats_and_area(
+fn compute_single_band_stats_once(
     client: &reqwest::blocking::Client,
     project_id: &str,
     access_token: &str,
@@ -2369,24 +3526,34 @@ fn compute_single_band_stats_and_area(
     band_name: &str,
     geom_node: &str,
     scale_m: f64,
-    threshold: Option<(f64, &str)>,
+    tile_scale: i64,
     tracker: &mut GeeCallTracker,
-) -> Result<Value, String> {
+) -> Result<resilience::QuadrantReduceResult, String> {
     let mut eb = eb_base.clone();
     let r_mean = eb.call("Reducer.mean", &[]);
     let r_mm = eb.call("Reducer.minMax", &[]);
+    let r_cnt = eb.call("Reducer.count", &[]);
     let shared_true = eb.constant(json!(true));
+    let r_mm_cnt = eb.call(
+        "Reducer.combine",
+        &[
+            ("reducer1", &r_mm),
+            ("reducer2", &r_cnt),
+            ("sharedInputs", &shared_true),
+        ],
+    );
     let r_comb = eb.call(
         "Reducer.combine",
         &[
             ("reducer1", &r_mean),
-            ("reducer2", &r_mm),
+            ("reducer2", &r_mm_cnt),
             ("sharedInputs", &shared_true),
         ],
     );
     let sc_node = eb.constant(json!(scale_m));
-    let best_effort = eb.constant(json!(true));
+    let best_effort = eb.constant(json!(false));
     let max_px = eb.constant(json!(50_000_000_i64));
+    let ts_node = eb.constant(json!(tile_scale));
     let stats_node = eb.call(
         "Image.reduceRegion",
         &[
@@ -2396,6 +3563,7 @@ fn compute_single_band_stats_and_area(
             ("scale", &sc_node),
             ("bestEffort", &best_effort),
             ("maxPixels", &max_px),
+            ("tileScale", &ts_node),
         ],
     );
     let raw_stats = compute_value(
@@ -2409,57 +3577,145 @@ fn compute_single_band_stats_and_area(
     let mean_key = format!("{band_name}_mean");
     let min_key = format!("{band_name}_min");
     let max_key = format!("{band_name}_max");
+    let count_key = format!("{band_name}_count");
     let mean_v = raw_stats.get(&mean_key).and_then(Value::as_f64);
     let min_v = raw_stats.get(&min_key).and_then(Value::as_f64);
     let max_v = raw_stats.get(&max_key).and_then(Value::as_f64);
+    let count_v = raw_stats
+        .get(&count_key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().map(|f| f.max(0.0).round() as u64))
+        })
+        .unwrap_or(0);
+
+    Ok(resilience::QuadrantReduceResult {
+        mean: mean_v,
+        min: min_v,
+        max: max_v,
+        count: count_v,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_single_band_stats_and_area(
+    client: &reqwest::blocking::Client,
+    project_id: &str,
+    access_token: &str,
+    eb_base: &ExprBuilder,
+    img_node: &str,
+    band_name: &str,
+    geom_node: &str,
+    bbox: [f64; 4],
+    scale_m: f64,
+    threshold: Option<(f64, &str)>,
+    tracker: &mut GeeCallTracker,
+) -> Result<(Value, Vec<resilience::HealingEvent>), String> {
+    let (merged, mut healing_log) =
+        resilience::run_reduce_with_tile_scale_and_quadtree(bbox, |sub_bbox, ts| {
+            if let Some(q_bbox) = sub_bbox {
+                let mut eb_q = eb_base.clone();
+                let sub_geom = eb_q.rectangle(q_bbox);
+                compute_single_band_stats_once(
+                    client,
+                    project_id,
+                    access_token,
+                    &eb_q,
+                    img_node,
+                    band_name,
+                    &sub_geom,
+                    scale_m,
+                    ts,
+                    tracker,
+                )
+            } else {
+                compute_single_band_stats_once(
+                    client,
+                    project_id,
+                    access_token,
+                    eb_base,
+                    img_node,
+                    band_name,
+                    geom_node,
+                    scale_m,
+                    ts,
+                    tracker,
+                )
+            }
+        })?;
 
     let mut area_km2_val: Option<f64> = None;
     if let Some((thresh, op)) = threshold {
-        let mut eb_a = eb_base.clone();
-        let th_const = eb_a.constant(json!(thresh));
-        let th_img = eb_a.call("Image.constant", &[("value", &th_const)]);
-        let cmp_fn = if op.eq_ignore_ascii_case("lt") {
-            "Image.lt"
-        } else {
-            "Image.gt"
-        };
-        let mask = eb_a.call(cmp_fn, &[("image1", img_node), ("image2", &th_img)]);
-        let px_area = eb_a.call("Image.pixelArea", &[]);
-        let masked_area = eb_a.call("Image.updateMask", &[("image", &px_area), ("mask", &mask)]);
-        let r_sum = eb_a.call("Reducer.sum", &[]);
-        let sc_a = eb_a.constant(json!(scale_m));
-        let be_a = eb_a.constant(json!(true));
-        let mp_a = eb_a.constant(json!(50_000_000_i64));
-        let sum_node = eb_a.call(
-            "Image.reduceRegion",
-            &[
-                ("image", &masked_area),
-                ("reducer", &r_sum),
-                ("geometry", geom_node),
-                ("scale", &sc_a),
-                ("bestEffort", &be_a),
-                ("maxPixels", &mp_a),
-            ],
-        );
-        let area_res = compute_value(
-            client,
-            project_id,
-            access_token,
-            eb_a.build(&sum_node),
-            tracker,
-        )?;
-        if let Some(area_m2) = area_res.get("area").and_then(Value::as_f64) {
-            area_km2_val = Some((area_m2 / 1_000_000.0 * 1000.0).round() / 1000.0);
+        let (area_res, area_log) =
+            resilience::run_reduce_with_tile_scale_and_quadtree(bbox, |sub_bbox, ts| {
+                let mut eb_a = eb_base.clone();
+                let target_geom = if let Some(q_bbox) = sub_bbox {
+                    eb_a.rectangle(q_bbox)
+                } else {
+                    geom_node.to_owned()
+                };
+                let th_const = eb_a.constant(json!(thresh));
+                let th_img = eb_a.call("Image.constant", &[("value", &th_const)]);
+                let cmp_fn = if op.eq_ignore_ascii_case("lt") {
+                    "Image.lt"
+                } else {
+                    "Image.gt"
+                };
+                let mask = eb_a.call(cmp_fn, &[("image1", img_node), ("image2", &th_img)]);
+                let px_area = eb_a.call("Image.pixelArea", &[]);
+                let masked_area =
+                    eb_a.call("Image.updateMask", &[("image", &px_area), ("mask", &mask)]);
+                let r_sum = eb_a.call("Reducer.sum", &[]);
+                let sc_a = eb_a.constant(json!(scale_m));
+                let be_a = eb_a.constant(json!(false));
+                let mp_a = eb_a.constant(json!(50_000_000_i64));
+                let ts_a = eb_a.constant(json!(ts));
+                let sum_node = eb_a.call(
+                    "Image.reduceRegion",
+                    &[
+                        ("image", &masked_area),
+                        ("reducer", &r_sum),
+                        ("geometry", &target_geom),
+                        ("scale", &sc_a),
+                        ("bestEffort", &be_a),
+                        ("maxPixels", &mp_a),
+                        ("tileScale", &ts_a),
+                    ],
+                );
+                let out = compute_value(
+                    client,
+                    project_id,
+                    access_token,
+                    eb_a.build(&sum_node),
+                    tracker,
+                )?;
+                let area_m2 = out.get("area").and_then(Value::as_f64).unwrap_or(0.0);
+                Ok(resilience::QuadrantReduceResult {
+                    mean: Some(area_m2),
+                    min: None,
+                    max: None,
+                    count: 1,
+                })
+            })?;
+        healing_log.extend(area_log);
+        // For quadtree area sum: `mean` * `count` reconstructs exact total sum across the 4 quadrants!
+        if let Some(avg_q_area) = area_res.mean {
+            let total_area_m2 = avg_q_area * (area_res.count.max(1) as f64);
+            area_km2_val = Some((total_area_m2 / 1_000_000.0 * 1000.0).round() / 1000.0);
         }
     }
 
-    Ok(json!({
-        "band": band_name,
-        "mean": mean_v.map(|v| (v * 10000.0).round() / 10000.0),
-        "min": min_v.map(|v| (v * 10000.0).round() / 10000.0),
-        "max": max_v.map(|v| (v * 10000.0).round() / 10000.0),
-        "threshold_area_km2": area_km2_val,
-    }))
+    Ok((
+        json!({
+            "band": band_name,
+            "mean": merged.mean.map(|v| (v * 10000.0).round() / 10000.0),
+            "min": merged.min.map(|v| (v * 10000.0).round() / 10000.0),
+            "max": merged.max.map(|v| (v * 10000.0).round() / 10000.0),
+            "valid_pixel_count": merged.count,
+            "threshold_area_km2": area_km2_val,
+        }),
+        healing_log,
+    ))
 }
 
 fn default_single_band_palette() -> Vec<String> {
@@ -2920,6 +4176,23 @@ pub fn plan_gee_export_preflight(_app_data_dir: &Path, params: &GeeExportPreflig
         params.index_name.as_deref(),
     );
 
+    let eecu_estimate = valid_bbox.map(|b| {
+        estimate_job_eecu_seconds(
+            _app_data_dir,
+            b,
+            eff_scale,
+            bands_est,
+            10,
+            alg_kind,
+            Some(540_000.0),
+        )
+    });
+    if let Some(ref est) = eecu_estimate {
+        if let Some(ref w) = est.warning_zh {
+            warnings.push(w.clone());
+        }
+    }
+
     json!({
         "ok": true,
         "dataset": "gee_export_preflight",
@@ -2939,6 +4212,8 @@ pub fn plan_gee_export_preflight(_app_data_dir: &Path, params: &GeeExportPreflig
         "chunks_y": chunks_y,
         "raw_total_chunks": raw_total_chunks,
         "estimated_mb": estimated_mb,
+        "estimated_eecu_seconds": eecu_estimate.as_ref().map(|e| e.estimated_eecu_seconds),
+        "eecu_estimate": eecu_estimate,
         "grid_plan": grid_plan_val,
         "missing_parameters": missing_parameters,
         "warnings": warnings,
@@ -2951,6 +4226,8 @@ pub fn execute_gee_cloud_analyze(
     app_data_dir: &Path,
     params: &GeeCloudAnalyzeParams,
 ) -> Result<Value, String> {
+    #[cfg(test)]
+    let _api_base_guard = enter_test_gee_api_base(app_data_dir);
     let asset_id = params
         .asset_id
         .as_deref()
@@ -2972,6 +4249,57 @@ pub fn execute_gee_cloud_analyze(
         .or_else(|| profile.as_ref().map(|p| p.native_scale_m))
         .unwrap_or(30.0)
         .clamp(10.0, 10_000.0);
+    let sar_linear_power = resolve_sar_linear_power(asset_id, params.sar_linear_power);
+    let is_timeless = is_static_dem_or_timeless_asset(asset_id, profile.as_ref());
+
+    // Fail-closed validation of cloud_mask_mode and index compatibility BEFORE any network/token call.
+    if op == "change_detect" || op == "change" {
+        let idx_name = params.index_name.as_deref().unwrap_or("NDVI");
+        let _ = resolve_index_spec(asset_id, idx_name)?;
+        let (b_start_check, _, a_start_check, _) = resolve_change_detect_dates(params);
+        let _ = resolve_cloud_mask_strategy(
+            asset_id,
+            params.cloud_mask_mode.as_deref(),
+            Some(b_start_check.as_str()),
+        )?;
+        let _ = resolve_cloud_mask_strategy(
+            asset_id,
+            params.cloud_mask_mode.as_deref(),
+            Some(a_start_check.as_str()),
+        )?;
+    } else if op == "time_series" {
+        let idx_name = params.index_name.as_deref().unwrap_or("NDVI");
+        let spec = resolve_index_spec(asset_id, idx_name)?;
+        if is_two_period_only_index(&spec.index_name) {
+            return Err(format!(
+                "INVALID_INDEX_OPERATION: {} 为双期差分指数，请使用 operation=\"change_detect\" 并提供前后两期日期",
+                spec.index_name
+            ));
+        }
+        let s_raw = params.start_date.as_deref().unwrap_or("2025-01-01");
+        let _ =
+            resolve_cloud_mask_strategy(asset_id, params.cloud_mask_mode.as_deref(), Some(s_raw))?;
+    } else {
+        let start_d = params.start_date.as_deref().unwrap_or("2025-05-01");
+        let eff_start = if is_timeless { None } else { Some(start_d) };
+        let _ =
+            resolve_cloud_mask_strategy(asset_id, params.cloud_mask_mode.as_deref(), eff_start)?;
+        if op == "index"
+            || params
+                .index_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            let idx_name = params.index_name.as_deref().unwrap_or("NDVI");
+            let spec = resolve_index_spec(asset_id, idx_name)?;
+            if is_two_period_only_index(&spec.index_name) {
+                return Err(format!(
+                    "INVALID_INDEX_OPERATION: {} 为双期差分指数，请使用 operation=\"change_detect\" 并提供前后两期日期",
+                    spec.index_name
+                ));
+            }
+        }
+    }
 
     let client = build_gee_http_client(app_data_dir, 60)?;
     let (project_id, access_token) = resolve_gee_access_token(app_data_dir, &client, None)?;
@@ -2998,13 +4326,33 @@ pub fn execute_gee_cloud_analyze(
             let b_end = b_end_owned.as_str();
             let a_start = a_start_owned.as_str();
             let a_end = a_end_owned.as_str();
+            let (mut b_mask_strategy, mut b_qa_method) = resolve_cloud_mask_strategy(
+                asset_id,
+                params.cloud_mask_mode.as_deref(),
+                Some(b_start),
+            )?;
+            let (mut a_mask_strategy, mut a_qa_method) = resolve_cloud_mask_strategy(
+                asset_id,
+                params.cloud_mask_mode.as_deref(),
+                Some(a_start),
+            )?;
+
+            let mut healing_log: Vec<resilience::HealingEvent> = Vec::new();
+            let mut eff_b_start = b_start.to_owned();
+            let mut eff_b_end = b_end.to_owned();
+            let mut eff_b_cloud = max_cloud;
+            let mut eff_a_start = a_start.to_owned();
+            let mut eff_a_end = a_end.to_owned();
+            let mut eff_a_cloud = max_cloud;
+            let mut scene_est = 6usize;
 
             if is_collection {
-                verify_non_empty_collection(
+                let b_res = verify_non_empty_collection_with_healing(
                     &client,
                     &project_id,
                     &access_token,
                     asset_id,
+                    is_timeless,
                     bbox,
                     Some(b_start),
                     Some(b_end),
@@ -3012,11 +4360,21 @@ pub fn execute_gee_cloud_analyze(
                     max_cloud,
                     &mut tracker,
                 )?;
-                verify_non_empty_collection(
+                healing_log.extend(b_res.healing_log);
+                if let Some(s) = b_res.effective_start_date {
+                    eff_b_start = s;
+                }
+                if let Some(e) = b_res.effective_end_date {
+                    eff_b_end = e;
+                }
+                eff_b_cloud = b_res.effective_max_cloud;
+
+                let a_res = verify_non_empty_collection_with_healing(
                     &client,
                     &project_id,
                     &access_token,
                     asset_id,
+                    is_timeless,
                     bbox,
                     Some(a_start),
                     Some(a_end),
@@ -3024,7 +4382,49 @@ pub fn execute_gee_cloud_analyze(
                     max_cloud,
                     &mut tracker,
                 )?;
+                healing_log.extend(a_res.healing_log);
+                if let Some(s) = a_res.effective_start_date {
+                    eff_a_start = s;
+                }
+                if let Some(e) = a_res.effective_end_date {
+                    eff_a_end = e;
+                }
+                eff_a_cloud = a_res.effective_max_cloud;
+                scene_est = (b_res.scene_count.saturating_add(a_res.scene_count) as usize).max(2);
             }
+            // Re-evaluate auto cloud masking against post-healing dates (e.g. expanded into 2017).
+            if eff_b_start != b_start {
+                let (s, m) = resolve_cloud_mask_strategy(
+                    asset_id,
+                    params.cloud_mask_mode.as_deref(),
+                    Some(eff_b_start.as_str()),
+                )?;
+                b_mask_strategy = s;
+                b_qa_method = m;
+            }
+            if eff_a_start != a_start {
+                let (s, m) = resolve_cloud_mask_strategy(
+                    asset_id,
+                    params.cloud_mask_mode.as_deref(),
+                    Some(eff_a_start.as_str()),
+                )?;
+                a_mask_strategy = s;
+                a_qa_method = m;
+            }
+            let qa_mask_method = if b_qa_method == a_qa_method {
+                b_qa_method.to_owned()
+            } else {
+                format!("{b_qa_method}+{a_qa_method}")
+            };
+            let eecu_estimate = estimate_job_eecu_seconds(
+                app_data_dir,
+                bbox,
+                scale_m,
+                spec.required_bands.len(),
+                scene_est,
+                "change_detect",
+                Some(540_000.0),
+            );
 
             let mut eb = ExprBuilder::new();
             let geom = eb.rectangle(bbox);
@@ -3033,94 +4433,97 @@ pub fn execute_gee_cloud_analyze(
                 profile.as_ref(),
                 asset_id,
                 &geom,
-                Some(b_start),
-                Some(b_end),
-                max_cloud,
+                Some(eff_b_start.as_str()),
+                Some(eff_b_end.as_str()),
+                eff_b_cloud,
                 reducer_mode,
                 &spec.required_bands,
+                b_mask_strategy,
+                sar_linear_power,
             );
             let comp_after = build_source_image_node(
                 &mut eb,
                 profile.as_ref(),
                 asset_id,
                 &geom,
-                Some(a_start),
-                Some(a_end),
-                max_cloud,
+                Some(eff_a_start.as_str()),
+                Some(eff_a_end.as_str()),
+                eff_a_cloud,
                 reducer_mode,
                 &spec.required_bands,
+                a_mask_strategy,
+                sar_linear_power,
             );
-            let idx_before = build_index_node(&mut eb, asset_id, &comp_before, &spec);
-            let idx_after = build_index_node(&mut eb, asset_id, &comp_after, &spec);
-            let diff_raw = eb.call(
-                "Image.subtract",
-                &[("image1", &idx_after), ("image2", &idx_before)],
-            );
-            let diff_names = eb.constant(json!(["DIFF"]));
-            let idx_diff = eb.call(
-                "Image.rename",
-                &[("input", &diff_raw), ("names", &diff_names)],
+            let chg = build_change_detect_image_nodes(
+                &mut eb,
+                asset_id,
+                &comp_before,
+                &comp_after,
+                &spec,
             );
 
-            let clipped_before =
-                eb.call("Image.clip", &[("input", &idx_before), ("geometry", &geom)]);
-            let clipped_after =
-                eb.call("Image.clip", &[("input", &idx_after), ("geometry", &geom)]);
-            let clipped_diff = eb.call("Image.clip", &[("input", &idx_diff), ("geometry", &geom)]);
+            let clipped_before = eb.call(
+                "Image.clip",
+                &[("input", &chg.before_node), ("geometry", &geom)],
+            );
+            let clipped_after = eb.call(
+                "Image.clip",
+                &[("input", &chg.after_node), ("geometry", &geom)],
+            );
+            let clipped_diff = eb.call(
+                "Image.clip",
+                &[("input", &chg.diff_node), ("geometry", &geom)],
+            );
 
             let thresh = params
                 .threshold
                 .map(|t| (t, params.threshold_op.as_deref().unwrap_or("gt")));
-            let stats_before = compute_single_band_stats_and_area(
+            let (stats_before, b_heal) = compute_single_band_stats_and_area(
                 &client,
                 &project_id,
                 &access_token,
                 &eb,
-                &idx_before,
-                &spec.index_name,
+                &chg.before_node,
+                &chg.period_band_name,
                 &geom,
+                bbox,
                 scale_m,
                 None,
                 &mut tracker,
             )?;
-            let stats_after = compute_single_band_stats_and_area(
+            healing_log.extend(b_heal);
+            let (stats_after, a_heal) = compute_single_band_stats_and_area(
                 &client,
                 &project_id,
                 &access_token,
                 &eb,
-                &idx_after,
-                &spec.index_name,
+                &chg.after_node,
+                &chg.period_band_name,
                 &geom,
+                bbox,
                 scale_m,
                 None,
                 &mut tracker,
             )?;
-            let stats_diff = compute_single_band_stats_and_area(
+            healing_log.extend(a_heal);
+            let (stats_diff, d_heal) = compute_single_band_stats_and_area(
                 &client,
                 &project_id,
                 &access_token,
                 &eb,
-                &idx_diff,
-                "DIFF",
+                &chg.diff_node,
+                &chg.diff_band_name,
                 &geom,
+                bbox,
                 scale_m,
-                thresh.or(Some((0.1, "gt"))),
+                thresh.or(Some(chg.default_threshold)),
                 &mut tracker,
             )?;
+            healing_log.extend(d_heal);
 
             let expr_before = eb.clone().build(&clipped_before);
             let expr_after = eb.clone().build(&clipped_after);
             let expr_diff = eb.build(&clipped_diff);
-
-            let diff_palette: Vec<String> = ["#b2182b", "#ef8a62", "#f7f7f7", "#67a9cf", "#2166ac"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            let diff_range = if spec.index_name == "SAR_DIFF" {
-                6.0
-            } else {
-                0.35
-            };
 
             let before_png = try_render_png_preview_data_url(
                 &client,
@@ -3128,9 +4531,9 @@ pub fn execute_gee_cloud_analyze(
                 &access_token,
                 &expr_before,
                 bbox,
-                spec.vis_min,
-                spec.vis_max,
-                &spec.palette,
+                chg.period_vis_min,
+                chg.period_vis_max,
+                &chg.period_palette,
                 &mut tracker,
             )
             .ok();
@@ -3140,9 +4543,9 @@ pub fn execute_gee_cloud_analyze(
                 &access_token,
                 &expr_after,
                 bbox,
-                spec.vis_min,
-                spec.vis_max,
-                &spec.palette,
+                chg.period_vis_min,
+                chg.period_vis_max,
+                &chg.period_palette,
                 &mut tracker,
             )
             .ok();
@@ -3152,9 +4555,9 @@ pub fn execute_gee_cloud_analyze(
                 &access_token,
                 &expr_diff,
                 bbox,
-                -diff_range,
-                diff_range,
-                &diff_palette,
+                chg.diff_vis_min,
+                chg.diff_vis_max,
+                &chg.diff_palette,
                 &mut tracker,
             );
             let before_tiles = try_create_map_tile_url(
@@ -3162,9 +4565,9 @@ pub fn execute_gee_cloud_analyze(
                 &project_id,
                 &access_token,
                 &expr_before,
-                spec.vis_min,
-                spec.vis_max,
-                &spec.palette,
+                chg.period_vis_min,
+                chg.period_vis_max,
+                &chg.period_palette,
                 &mut tracker,
             )
             .ok();
@@ -3173,9 +4576,9 @@ pub fn execute_gee_cloud_analyze(
                 &project_id,
                 &access_token,
                 &expr_after,
-                spec.vis_min,
-                spec.vis_max,
-                &spec.palette,
+                chg.period_vis_min,
+                chg.period_vis_max,
+                &chg.period_palette,
                 &mut tracker,
             )
             .ok();
@@ -3184,9 +4587,9 @@ pub fn execute_gee_cloud_analyze(
                 &project_id,
                 &access_token,
                 &expr_diff,
-                -diff_range,
-                diff_range,
-                &diff_palette,
+                chg.diff_vis_min,
+                chg.diff_vis_max,
+                &chg.diff_palette,
                 &mut tracker,
             );
             if let (Err(preview_err), Err(tile_err)) = (&diff_png_res, &diff_tiles_res) {
@@ -3202,38 +4605,44 @@ pub fn execute_gee_cloud_analyze(
                 "after": stats_after,
                 "diff": stats_diff,
             });
+            let unit_str = if is_two_period_only_index(&spec.index_name) {
+                spec.unit.clone()
+            } else {
+                format!("Δ{}", spec.unit)
+            };
 
             let art_id = new_artifact_id(&format!("chg-{asset_id}-{}", spec.index_name));
             let title = format!(
                 "{} 前后两期变化 ({} -> {})",
-                spec.index_name, b_start, a_end
+                spec.index_name, eff_b_start, eff_a_end
             );
             let data_layer_record = build_data_layer_record(
                 asset_id,
                 profile.as_ref(),
                 Some(&spec.index_name),
-                Some(b_start),
-                Some(a_end),
+                Some(eff_b_start.as_str()),
+                Some(eff_a_end.as_str()),
                 Some(reducer_mode),
                 Some(bbox),
                 "working_or_request_bbox",
                 Some(scale_m),
                 Some("EPSG:4326"),
                 &spec.required_bands,
-                None,
+                Some(&qa_mask_method),
                 "cloud_map_layer",
-                Some(&format!("Δ{}", spec.unit)),
+                Some(&unit_str),
             );
-            store_gee_artifact(
+            store_artifact_for_scope(
                 app_data_dir,
+                params.session_scope.as_deref(),
                 GeeArtifactRecord {
                     artifact_id: art_id.clone(),
                     title: title.clone(),
                     dataset_id: asset_id.to_owned(),
                     operation: "change_detect".to_owned(),
                     bbox,
-                    start_date: Some(b_start.to_owned()),
-                    end_date: Some(a_end.to_owned()),
+                    start_date: Some(eff_b_start.clone()),
+                    end_date: Some(eff_a_end.clone()),
                     preview_data_url: diff_png.clone(),
                     before_preview_data_url: before_png.clone(),
                     after_preview_data_url: after_png.clone(),
@@ -3242,19 +4651,25 @@ pub fn execute_gee_cloud_analyze(
                     after_tile_url_template: after_tiles.clone(),
                     output_path: None,
                     size_bytes: None,
-                    vis_min: -diff_range,
-                    vis_max: diff_range,
-                    palette: diff_palette.clone(),
-                    unit: format!("Δ{}", spec.unit),
+                    vis_min: chg.diff_vis_min,
+                    vis_max: chg.diff_vis_max,
+                    palette: chg.diff_palette.clone(),
+                    unit: unit_str.clone(),
                     stats: combined_stats.clone(),
                     data_layer_record: Some(data_layer_record.clone()),
                     reproducible_script: repro_script_opt.clone(),
                     reproducible_script_sha256: repro_sha_opt.clone(),
+                    healing_log: healing_log.clone(),
+                    estimated_eecu_seconds: Some(eecu_estimate.estimated_eecu_seconds),
+                    expression_dag: Some(expr_diff.clone()),
+                    qa_mask_method: Some(qa_mask_method.clone()),
+                    scale_m: Some(scale_m),
+                    vector_geojson: None,
                     created_at: now_epoch_secs(),
                 },
             );
 
-            return Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "dataset": "gee_cloud_analyze",
                 "operation": "change_detect",
@@ -3264,6 +4679,11 @@ pub fn execute_gee_cloud_analyze(
                 "index_name": spec.index_name,
                 "bbox": bbox,
                 "scale_m": scale_m,
+                "qa_mask_method": qa_mask_method,
+                "healing_log": healing_log,
+                "estimated_eecu_seconds": eecu_estimate.estimated_eecu_seconds,
+                "eecu_estimate": eecu_estimate,
+                "unit": unit_str,
                 "stats": combined_stats,
                 "reproducible_script": repro_script_opt,
                 "reproducible_script_sha256": repro_sha_opt,
@@ -3274,11 +4694,15 @@ pub fn execute_gee_cloud_analyze(
                 "tile_url_template": diff_tiles,
                 "before_tile_url_template": before_tiles,
                 "after_tile_url_template": after_tiles,
-                "vis_min": -diff_range,
-                "vis_max": diff_range,
-                "palette": diff_palette,
+                "vis_min": chg.diff_vis_min,
+                "vis_max": chg.diff_vis_max,
+                "palette": chg.diff_palette,
                 "data_layer_record": data_layer_record,
-            }));
+            });
+            if is_s1_grd_asset(asset_id) {
+                resp["sar_linear_power"] = json!(sar_linear_power);
+            }
+            return Ok(resp);
         }
 
         // 2. Stepped Time Series Curve Extraction
@@ -3318,6 +4742,17 @@ pub fn execute_gee_cloud_analyze(
             };
 
             let mut points = Vec::with_capacity(steps);
+            let mut ts_qa_methods: Vec<&'static str> = Vec::new();
+            let mut ts_healing_log: Vec<resilience::HealingEvent> = Vec::new();
+            let ts_eecu_estimate = estimate_job_eecu_seconds(
+                app_data_dir,
+                bbox,
+                scale_m.max(30.0),
+                spec.required_bands.len(),
+                steps.saturating_mul(3),
+                "time_series",
+                Some(540_000.0),
+            );
             for i in 0..steps {
                 let ws = s_dt + chrono::Duration::days((i as i64) * stride_days);
                 let we = if i + 1 == steps {
@@ -3331,6 +4766,14 @@ pub fn execute_gee_cloud_analyze(
                 };
                 let ws_s = ws.format("%Y-%m-%d").to_string();
                 let we_s = we.format("%Y-%m-%d").to_string();
+                let (step_mask_strategy, step_qa_method) = resolve_cloud_mask_strategy(
+                    asset_id,
+                    params.cloud_mask_mode.as_deref(),
+                    Some(&ws_s),
+                )?;
+                if !ts_qa_methods.contains(&step_qa_method) {
+                    ts_qa_methods.push(step_qa_method);
+                }
 
                 let mut eb = ExprBuilder::new();
                 let geom = eb.rectangle(bbox);
@@ -3371,9 +4814,14 @@ pub fn execute_gee_cloud_analyze(
                     }));
                     continue;
                 }
-                let comp = eb.composite_and_select_bands(&col, reducer_mode, &spec.required_bands);
+                let masked_col = eb.apply_cloud_mask(&col, step_mask_strategy);
+                let comp = if is_s1_grd_asset(asset_id) && sar_linear_power {
+                    eb.composite_s1_linear_power(&masked_col, reducer_mode, &spec.required_bands)
+                } else {
+                    eb.composite_and_select_bands(&masked_col, reducer_mode, &spec.required_bands)
+                };
                 let idx_node = build_index_node(&mut eb, asset_id, &comp, &spec);
-                let st = compute_single_band_stats_and_area(
+                let (st, step_heal) = compute_single_band_stats_and_area(
                     &client,
                     &project_id,
                     &access_token,
@@ -3381,10 +4829,12 @@ pub fn execute_gee_cloud_analyze(
                     &idx_node,
                     &spec.index_name,
                     &geom,
+                    bbox,
                     scale_m.max(30.0),
                     None,
                     &mut tracker,
                 )?;
+                ts_healing_log.extend(step_heal);
                 points.push(json!({
                     "window_start": ws_s,
                     "window_end": we_s,
@@ -3399,6 +4849,11 @@ pub fn execute_gee_cloud_analyze(
                     },
                 }));
             }
+            let qa_mask_method = if ts_qa_methods.is_empty() {
+                "none".to_owned()
+            } else {
+                ts_qa_methods.join("+")
+            };
 
             let ts_stats = json!({
                 "series": points,
@@ -3417,12 +4872,13 @@ pub fn execute_gee_cloud_analyze(
                 Some(scale_m.max(30.0)),
                 Some("EPSG:4326"),
                 &spec.required_bands,
-                None,
+                Some(&qa_mask_method),
                 "time_series_table",
                 Some(&spec.unit),
             );
-            store_gee_artifact(
+            store_artifact_for_scope(
                 app_data_dir,
+                params.session_scope.as_deref(),
                 GeeArtifactRecord {
                     artifact_id: art_id.clone(),
                     title: title.clone(),
@@ -3447,11 +4903,17 @@ pub fn execute_gee_cloud_analyze(
                     data_layer_record: Some(data_layer_record.clone()),
                     reproducible_script: repro_script_opt.clone(),
                     reproducible_script_sha256: repro_sha_opt.clone(),
+                    healing_log: ts_healing_log.clone(),
+                    estimated_eecu_seconds: Some(ts_eecu_estimate.estimated_eecu_seconds),
+                    expression_dag: None,
+                    qa_mask_method: Some(qa_mask_method.clone()),
+                    scale_m: Some(scale_m.max(30.0)),
+                    vector_geojson: None,
                     created_at: now_epoch_secs(),
                 },
             );
 
-            return Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "dataset": "gee_cloud_analyze",
                 "operation": "time_series",
@@ -3463,28 +4925,43 @@ pub fn execute_gee_cloud_analyze(
                 "start_date": s_raw,
                 "end_date": e_raw,
                 "step_count": steps,
+                "qa_mask_method": qa_mask_method,
+                "healing_log": ts_healing_log,
+                "estimated_eecu_seconds": ts_eecu_estimate.estimated_eecu_seconds,
+                "eecu_estimate": ts_eecu_estimate,
                 "stats": ts_stats,
                 "series": points,
                 "reproducible_script": repro_script_opt,
                 "reproducible_script_sha256": repro_sha_opt,
                 "reproducible_script_filename": repro_filename_opt,
                 "data_layer_record": data_layer_record,
-            }));
+            });
+            if is_s1_grd_asset(asset_id) {
+                resp["sar_linear_power"] = json!(sar_linear_power);
+            }
+            return Ok(resp);
         }
 
         // 3. Single-Period Composite / Spectral-or-Radar Index / Zonal Stats + Area
         let start_d = params.start_date.as_deref().unwrap_or("2025-05-01");
         let end_d = params.end_date.as_deref().unwrap_or("2025-09-30");
-        let is_timeless = is_static_dem_or_timeless_asset(asset_id, profile.as_ref());
         let eff_start = if is_timeless { None } else { Some(start_d) };
         let eff_end = if is_timeless { None } else { Some(end_d) };
         let eff_cloud = if is_timeless { None } else { max_cloud };
+        let (mut mask_strategy, mut qa_mask_method) =
+            resolve_cloud_mask_strategy(asset_id, params.cloud_mask_mode.as_deref(), eff_start)?;
+        let mut healing_log: Vec<resilience::HealingEvent> = Vec::new();
+        let mut eff_start_owned = eff_start.map(str::to_owned);
+        let mut eff_end_owned = eff_end.map(str::to_owned);
+        let mut eff_cloud_adj = eff_cloud;
+        let mut scene_est = 6usize;
         if is_collection {
-            verify_non_empty_collection(
+            let res = verify_non_empty_collection_with_healing(
                 &client,
                 &project_id,
                 &access_token,
                 asset_id,
+                is_timeless,
                 bbox,
                 eff_start,
                 eff_end,
@@ -3492,7 +4969,37 @@ pub fn execute_gee_cloud_analyze(
                 eff_cloud,
                 &mut tracker,
             )?;
+            healing_log.extend(res.healing_log);
+            if res.effective_start_date.is_some() {
+                eff_start_owned = res.effective_start_date;
+            }
+            if res.effective_end_date.is_some() {
+                eff_end_owned = res.effective_end_date;
+            }
+            eff_cloud_adj = res.effective_max_cloud;
+            scene_est = (res.scene_count as usize).max(1);
         }
+        let eff_start = eff_start_owned.as_deref();
+        let eff_end = eff_end_owned.as_deref();
+        let eff_cloud = eff_cloud_adj;
+        if eff_start != if is_timeless { None } else { Some(start_d) } {
+            let (s, m) = resolve_cloud_mask_strategy(
+                asset_id,
+                params.cloud_mask_mode.as_deref(),
+                eff_start,
+            )?;
+            mask_strategy = s;
+            qa_mask_method = m;
+        }
+        let eecu_estimate = estimate_job_eecu_seconds(
+            app_data_dir,
+            bbox,
+            scale_m,
+            params.bands.as_ref().map(Vec::len).unwrap_or(2),
+            scene_est,
+            &op,
+            Some(540_000.0),
+        );
         let mut eb = ExprBuilder::new();
         let geom = eb.rectangle(bbox);
 
@@ -3515,6 +5022,8 @@ pub fn execute_gee_cloud_analyze(
                 eff_cloud,
                 reducer_mode,
                 &spec.required_bands,
+                mask_strategy,
+                sar_linear_power,
             );
             let idx_node = build_index_node(&mut eb, asset_id, &comp, &spec);
             (
@@ -3566,11 +5075,23 @@ pub fn execute_gee_cloud_analyze(
                 eff_cloud,
                 reducer_mode,
                 &default_bands,
+                mask_strategy,
+                sar_linear_power,
             );
+            let (cal_comp, modis_vis_override) =
+                eb.calibrate_modis_composite_node(asset_id, &comp, &default_bands);
             let (vis_node, vis_stat_band, pal) =
-                prepare_composite_vis_node(&mut eb, &comp, &default_bands);
-            let vmin = profile.as_ref().map(|p| p.vis_min).unwrap_or(0.0);
-            let vmax = profile.as_ref().map(|p| p.vis_max).unwrap_or(3000.0);
+                prepare_composite_vis_node(&mut eb, &cal_comp, &default_bands);
+            let (vmin, vmax, unit_str) = if let Some((mv_min, mv_max, mv_unit)) = modis_vis_override
+            {
+                (mv_min, mv_max, mv_unit.to_owned())
+            } else {
+                (
+                    profile.as_ref().map(|p| p.vis_min).unwrap_or(0.0),
+                    profile.as_ref().map(|p| p.vis_max).unwrap_or(3000.0),
+                    "DN".to_owned(),
+                )
+            };
             let title_zh = profile
                 .as_ref()
                 .map(|p| p.title_zh.as_str())
@@ -3583,7 +5104,7 @@ pub fn execute_gee_cloud_analyze(
                 pal,
                 format!("{title_zh} ({reducer_mode})"),
                 vis_stat_band,
-                "DN".to_owned(),
+                unit_str,
             )
         };
 
@@ -3592,7 +5113,7 @@ pub fn execute_gee_cloud_analyze(
             let thresh = params
                 .threshold
                 .map(|t| (t, params.threshold_op.as_deref().unwrap_or("gt")));
-            compute_single_band_stats_and_area(
+            let (s_val, s_heal) = compute_single_band_stats_and_area(
                 &client,
                 &project_id,
                 &access_token,
@@ -3600,10 +5121,13 @@ pub fn execute_gee_cloud_analyze(
                 &single,
                 sb,
                 &geom,
+                bbox,
                 scale_m,
                 thresh,
                 &mut tracker,
-            )?
+            )?;
+            healing_log.extend(s_heal);
+            s_val
         } else {
             json!({})
         };
@@ -3664,20 +5188,21 @@ pub fn execute_gee_cloud_analyze(
             Some(scale_m),
             Some("EPSG:4326"),
             params.bands.as_deref().unwrap_or(&[]),
-            None,
+            Some(qa_mask_method),
             "cloud_map_layer",
             Some(&unit),
         );
-        store_gee_artifact(
+        store_artifact_for_scope(
             app_data_dir,
+            params.session_scope.as_deref(),
             GeeArtifactRecord {
                 artifact_id: art_id.clone(),
                 title: label_title.clone(),
                 dataset_id: asset_id.to_owned(),
                 operation: op.clone(),
                 bbox,
-                start_date: Some(start_d.to_owned()),
-                end_date: Some(end_d.to_owned()),
+                start_date: eff_start.map(str::to_owned),
+                end_date: eff_end.map(str::to_owned),
                 preview_data_url: preview_png.clone(),
                 before_preview_data_url: None,
                 after_preview_data_url: None,
@@ -3694,11 +5219,17 @@ pub fn execute_gee_cloud_analyze(
                 data_layer_record: Some(data_layer_record.clone()),
                 reproducible_script: repro_script_opt,
                 reproducible_script_sha256: repro_sha_opt.clone(),
+                healing_log: healing_log.clone(),
+                estimated_eecu_seconds: Some(eecu_estimate.estimated_eecu_seconds),
+                expression_dag: Some(expr.clone()),
+                qa_mask_method: Some(qa_mask_method.to_owned()),
+                scale_m: Some(scale_m),
+                vector_geojson: None,
                 created_at: now_epoch_secs(),
             },
         );
 
-        Ok(json!({
+        let mut resp = json!({
             "ok": true,
             "dataset": "gee_cloud_analyze",
             "operation": op,
@@ -3706,9 +5237,13 @@ pub fn execute_gee_cloud_analyze(
             "title": label_title,
             "asset_id": asset_id,
             "bbox": bbox,
-            "start_date": start_d,
-            "end_date": end_d,
+            "start_date": eff_start.unwrap_or(start_d),
+            "end_date": eff_end.unwrap_or(end_d),
             "scale_m": scale_m,
+            "qa_mask_method": qa_mask_method,
+            "healing_log": healing_log,
+            "estimated_eecu_seconds": eecu_estimate.estimated_eecu_seconds,
+            "eecu_estimate": eecu_estimate,
             "stats": stats,
             "reproducible_script": analyze_repro.as_ref().map(|r| r.script.as_str()),
             "reproducible_script_sha256": repro_sha_opt,
@@ -3720,7 +5255,11 @@ pub fn execute_gee_cloud_analyze(
             "palette": palette,
             "unit": unit,
             "data_layer_record": data_layer_record,
-        }))
+        });
+        if is_s1_grd_asset(asset_id) {
+            resp["sar_linear_power"] = json!(sar_linear_power);
+        }
+        Ok(resp)
     })();
 
     finalize_gee_tracker(
@@ -3731,6 +5270,290 @@ pub fn execute_gee_cloud_analyze(
         tracker,
     );
     outcome
+}
+
+fn load_artifact_for_scope(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    artifact_id: &str,
+) -> Result<GeeArtifactRecord, String> {
+    match session_scope {
+        Some(sid) => load_session_gee_artifact(app_data_dir, sid, artifact_id),
+        None => load_gee_artifact(app_data_dir, artifact_id),
+    }
+}
+
+pub fn validate_hex_palette(palette: &[String]) -> Result<Vec<String>, String> {
+    if palette.len() < 2 {
+        return Err("GEE_INVALID_PALETTE: 色带至少需要 2 个有效的十六进制颜色".to_owned());
+    }
+    if palette.len() > 16 {
+        return Err("GEE_INVALID_PALETTE: 色带颜色数量不得超过 16 个".to_owned());
+    }
+    let mut normalized = Vec::with_capacity(palette.len());
+    for raw in palette {
+        let trimmed = raw.trim();
+        let hex = trimmed
+            .strip_prefix('#')
+            .ok_or_else(|| format!("GEE_INVALID_PALETTE: 颜色 `{trimmed}` 必须以 # 开头"))?;
+        let valid_len = hex.len() == 3 || hex.len() == 6;
+        if !valid_len || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "GEE_INVALID_PALETTE: 非法十六进制颜色 `{trimmed}`（仅支持 #RGB 或 #RRGGBB）"
+            ));
+        }
+        normalized.push(format!("#{}", hex.to_ascii_lowercase()));
+    }
+    Ok(normalized)
+}
+
+pub fn validate_restyle_range(vis_min: f64, vis_max: f64) -> Result<(f64, f64), String> {
+    if !vis_min.is_finite() || !vis_max.is_finite() || vis_min >= vis_max {
+        return Err(
+            "GEE_INVALID_VIS_RANGE: 可视化拉伸范围必须为有限数值且满足 vis_min < vis_max"
+                .to_owned(),
+        );
+    }
+    Ok((vis_min, vis_max))
+}
+
+pub fn validate_probe_coords(lon: f64, lat: f64) -> Result<(f64, f64), String> {
+    if !lon.is_finite()
+        || !lat.is_finite()
+        || !(-180.0..=180.0).contains(&lon)
+        || !(-90.0..=90.0).contains(&lat)
+    {
+        return Err(
+            "GEE_INVALID_COORDS: 坐标必须是有效的 WGS84 经纬度（经度 -180..180，纬度 -90..90）"
+                .to_owned(),
+        );
+    }
+    Ok((lon, lat))
+}
+
+/// Builds a lightweight 1-pixel `Image.reduceRegion(Reducer.first())` expression DAG
+/// around a cached `expression_dag` without mutating or re-computing statistics over the full AOI.
+/// Copies `cached_dag["values"]` verbatim and starts new node IDs strictly above the max numeric
+/// key so nested `functionDefinitionValue.body` references (e.g. `Collection.map`) stay intact.
+pub fn build_point_probe_expression(
+    cached_dag: &Value,
+    lon: f64,
+    lat: f64,
+    scale_m: f64,
+) -> Result<Value, String> {
+    let (lon, lat) = validate_probe_coords(lon, lat)?;
+    let root_id = cached_dag
+        .get("result")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GEE_ARTIFACT_INVALID_DAG: 缓存的计算图缺少 result 根节点".to_owned())?;
+    let values_obj = cached_dag
+        .get("values")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "GEE_ARTIFACT_INVALID_DAG: 缓存的计算图缺少 values 节点表".to_owned())?;
+    if !values_obj.contains_key(root_id) {
+        return Err("GEE_ARTIFACT_INVALID_DAG: 缓存的计算图 result 引用不存在".to_owned());
+    }
+
+    let mut eb = ExprBuilder::new();
+    let mut next_id: usize = 0;
+    for (k, v) in values_obj {
+        if let Ok(parsed) = k.parse::<usize>() {
+            next_id = next_id.max(parsed.saturating_add(1));
+        }
+        eb.values.insert(k.clone(), v.clone());
+    }
+    eb.next_id = next_id;
+
+    let coords = eb.constant(json!([lon, lat]));
+    let point_geom = eb.call("GeometryConstructors.Point", &[("coordinates", &coords)]);
+    let reducer = eb.call("Reducer.first", &[]);
+    let scale_node = eb.constant(json!(scale_m.max(10.0)));
+    let best_effort = eb.constant(json!(false));
+    let max_pixels = eb.constant(json!(1000_i64));
+    let reduce_node = eb.call(
+        "Image.reduceRegion",
+        &[
+            ("image", root_id),
+            ("reducer", &reducer),
+            ("geometry", &point_geom),
+            ("scale", &scale_node),
+            ("bestEffort", &best_effort),
+            ("maxPixels", &max_pixels),
+        ],
+    );
+    Ok(eb.build(&reduce_node))
+}
+
+/// Restyles an existing cloud artifact directly via GEE `/maps` reusing its cached `expression_dag`.
+/// Does NOT re-run `reduceRegion`. Also supports silent `/maps` token re-signing when optional
+/// parameters are omitted.
+pub fn execute_gee_restyle_layer(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    artifact_id: &str,
+    vis_min_opt: Option<f64>,
+    vis_max_opt: Option<f64>,
+    palette_opt: Option<&[String]>,
+) -> Result<Value, String> {
+    execute_gee_restyle_layer_guarded(
+        app_data_dir,
+        session_scope,
+        artifact_id,
+        vis_min_opt,
+        vis_max_opt,
+        palette_opt,
+        None,
+    )
+}
+
+pub fn execute_gee_restyle_layer_guarded(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    artifact_id: &str,
+    vis_min_opt: Option<f64>,
+    vis_max_opt: Option<f64>,
+    palette_opt: Option<&[String]>,
+    can_persist: Option<&dyn Fn() -> bool>,
+) -> Result<Value, String> {
+    #[cfg(test)]
+    let _api_base_guard = enter_test_gee_api_base(app_data_dir);
+    let mut record = load_artifact_for_scope(app_data_dir, session_scope, artifact_id)?;
+    let (vis_min, vis_max) = validate_restyle_range(
+        vis_min_opt.unwrap_or(record.vis_min),
+        vis_max_opt.unwrap_or(record.vis_max),
+    )?;
+    let palette = match palette_opt {
+        Some(p) => validate_hex_palette(p)?,
+        None => {
+            if record.palette.len() >= 2 {
+                validate_hex_palette(&record.palette)?
+            } else {
+                record.palette.clone()
+            }
+        }
+    };
+    let dag = record.expression_dag.clone().ok_or_else(|| {
+        "GEE_ARTIFACT_MISSING_DAG: 该历史图层未缓存 expression_dag，请重新执行一次分析后再动态调色"
+            .to_owned()
+    })?;
+
+    let client = build_gee_http_client(app_data_dir, 30)?;
+    let (project_id, access_token) = resolve_gee_access_token(app_data_dir, &client, None)?;
+    let mut tracker = GeeCallTracker::default();
+    let tile_url_res = try_create_map_tile_url(
+        &client,
+        &project_id,
+        &access_token,
+        &dag,
+        vis_min,
+        vis_max,
+        &palette,
+        &mut tracker,
+    );
+    finalize_gee_tracker(
+        app_data_dir,
+        Some((&client, &project_id, &access_token)),
+        GeeLedgerOpKind::AnalysisRun,
+        tile_url_res.is_ok(),
+        tracker,
+    );
+    let tile_url = tile_url_res?;
+
+    record.vis_min = vis_min;
+    record.vis_max = vis_max;
+    record.palette = palette.clone();
+    record.tile_url_template = Some(tile_url.clone());
+    update_existing_artifact_for_scope(app_data_dir, session_scope, record.clone(), can_persist)?;
+
+    let legend_label = if record.unit.is_empty() {
+        format!("{vis_min:.2} – {vis_max:.2}")
+    } else {
+        format!("{vis_min:.2} – {vis_max:.2} {}", record.unit)
+    };
+    Ok(json!({
+        "ok": true,
+        "dataset": "gee_restyle_layer",
+        "artifact_id": record.artifact_id,
+        "tile_url_template": tile_url,
+        "vis_min": vis_min,
+        "vis_max": vis_max,
+        "palette": palette,
+        "legend_label": legend_label,
+    }))
+}
+
+/// Probes a single WGS84 pixel on a cached cloud artifact `expression_dag` using lightweight
+/// 1-pixel `Image.reduceRegion(Reducer.first())`.
+pub fn execute_gee_probe_pixel(
+    app_data_dir: &Path,
+    session_scope: Option<&str>,
+    artifact_id: &str,
+    lon: f64,
+    lat: f64,
+) -> Result<Value, String> {
+    let (lon, lat) = validate_probe_coords(lon, lat)?;
+    let record = load_artifact_for_scope(app_data_dir, session_scope, artifact_id)?;
+    let dag = record.expression_dag.as_ref().ok_or_else(|| {
+        "GEE_ARTIFACT_MISSING_DAG: 该历史图层未缓存 expression_dag，请重新执行一次分析后再探针查询"
+            .to_owned()
+    })?;
+    let scale_m = record.scale_m.unwrap_or(30.0).max(10.0);
+    let probe_expr = build_point_probe_expression(dag, lon, lat, scale_m)?;
+
+    let client = build_gee_http_client(app_data_dir, 30)?;
+    let (project_id, access_token) = resolve_gee_access_token(app_data_dir, &client, None)?;
+    let mut tracker = GeeCallTracker::default();
+    let val_res = compute_value(
+        &client,
+        &project_id,
+        &access_token,
+        probe_expr,
+        &mut tracker,
+    );
+    finalize_gee_tracker(
+        app_data_dir,
+        Some((&client, &project_id, &access_token)),
+        GeeLedgerOpKind::AnalysisRun,
+        val_res.is_ok(),
+        tracker,
+    );
+    let raw = val_res?;
+
+    let mut values: BTreeMap<String, f64> = BTreeMap::new();
+    if let Some(obj) = raw.as_object() {
+        for (band, v) in obj {
+            if let Some(num) = v.as_f64().filter(|n| n.is_finite()) {
+                values.insert(band.clone(), (num * 10000.0).round() / 10000.0);
+            }
+        }
+    }
+
+    let qa_mask_method = record
+        .qa_mask_method
+        .clone()
+        .or_else(|| {
+            record
+                .data_layer_record
+                .as_ref()
+                .and_then(|d| d.get("qa_mask_method"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    Ok(json!({
+        "ok": true,
+        "dataset": "gee_probe_pixel",
+        "artifact_id": record.artifact_id,
+        "lon": lon,
+        "lat": lat,
+        "values": values,
+        "unit": record.unit,
+        "qa_mask_method": qa_mask_method,
+        "dataset_id": record.dataset_id,
+        "scale_m": scale_m,
+    }))
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -3749,6 +5572,13 @@ pub struct GeeChunkedDownloadParams {
     pub confirm_full_resolution: bool,
     #[serde(default)]
     pub use_preview_scale: bool,
+    #[serde(default)]
+    pub cloud_mask_mode: Option<String>,
+    #[serde(default)]
+    pub sar_linear_power: Option<bool>,
+    /// Internal only: session-scoped artifact storage, see `GeeCloudAnalyzeParams`.
+    #[serde(skip)]
+    pub(crate) session_scope: Option<String>,
 }
 
 /// Google-Drive-Free Chunked Grid Download + Seamless Local Float32 GeoTIFF Stitching.
@@ -3872,6 +5702,17 @@ pub fn execute_gee_chunked_download(
         }));
     }
 
+    // Fail-closed validation before any HTTP client or token exchange.
+    if let Some(idx_raw) = index_opt {
+        let spec = resolve_index_spec(asset_id, idx_raw)?;
+        if is_two_period_only_index(&spec.index_name) {
+            return Err(format!(
+                "INVALID_INDEX_OPERATION: {} 为双期差分指数，暂不支持单期分块下载，请改用 gee_cloud_analyze (operation=\"change_detect\")",
+                spec.index_name
+            ));
+        }
+    }
+
     let client = build_gee_http_client(app_data_dir, 90)?;
     let (project_id, access_token) = resolve_gee_access_token(app_data_dir, &client, None)?;
     let mut tracker = GeeCallTracker::new();
@@ -3883,6 +5724,10 @@ pub fn execute_gee_chunked_download(
         let eff_start = if is_timeless { None } else { Some(start_d) };
         let eff_end = if is_timeless { None } else { Some(end_d) };
         let eff_cloud = if is_timeless { None } else { max_cloud };
+
+        let (mask_strategy, qa_mask_method) =
+            resolve_cloud_mask_strategy(asset_id, params.cloud_mask_mode.as_deref(), eff_start)?;
+        let sar_linear_power = resolve_sar_linear_power(asset_id, params.sar_linear_power);
 
         let (target_node, vis_min, vis_max, palette, title_label) = if let Some(idx_raw) = index_opt
         {
@@ -3897,6 +5742,8 @@ pub fn execute_gee_chunked_download(
                 eff_cloud,
                 reducer_mode,
                 &spec.required_bands,
+                mask_strategy,
+                sar_linear_power,
             );
             let idx_node = build_index_node(&mut eb, asset_id, &comp, &spec);
             let float_node = eb.call("Image.toFloat", &[("value", &idx_node)]);
@@ -3924,10 +5771,20 @@ pub fn execute_gee_chunked_download(
                 eff_cloud,
                 reducer_mode,
                 &sel_bands,
+                mask_strategy,
+                sar_linear_power,
             );
-            let float_node = eb.call("Image.toFloat", &[("value", &comp)]);
-            let vmin = profile.as_ref().map(|p| p.vis_min).unwrap_or(0.0);
-            let vmax = profile.as_ref().map(|p| p.vis_max).unwrap_or(3000.0);
+            let (cal_comp, modis_vis_override) =
+                eb.calibrate_modis_composite_node(asset_id, &comp, &sel_bands);
+            let float_node = eb.call("Image.toFloat", &[("value", &cal_comp)]);
+            let (vmin, vmax) = if let Some((mv_min, mv_max, _)) = modis_vis_override {
+                (mv_min, mv_max)
+            } else {
+                (
+                    profile.as_ref().map(|p| p.vis_min).unwrap_or(0.0),
+                    profile.as_ref().map(|p| p.vis_max).unwrap_or(3000.0),
+                )
+            };
             let pal = if sel_bands.len() == 1 {
                 vec![
                     "#0c2c84".into(),
@@ -4092,12 +5949,13 @@ pub fn execute_gee_chunked_download(
             Some(plan.effective_scale_m),
             Some("EPSG:4326"),
             &band_names,
-            None,
+            Some(qa_mask_method),
             "local_geotiff",
             Some(index_opt.unwrap_or("Float32")),
         );
-        store_gee_artifact(
+        store_artifact_for_scope(
             app_data_dir,
+            params.session_scope.as_deref(),
             GeeArtifactRecord {
                 artifact_id: art_id.clone(),
                 title: format!("{} ({:.0}m GeoTIFF)", title_label, plan.effective_scale_m),
@@ -4122,6 +5980,12 @@ pub fn execute_gee_chunked_download(
                 data_layer_record: Some(data_layer_record.clone()),
                 reproducible_script: None,
                 reproducible_script_sha256: None,
+                healing_log: Vec::new(),
+                estimated_eecu_seconds: None,
+                expression_dag: None,
+                qa_mask_method: Some(qa_mask_method.to_owned()),
+                scale_m: Some(plan.effective_scale_m),
+                vector_geojson: None,
                 created_at: now_epoch_secs(),
             },
         );
@@ -4227,15 +6091,32 @@ fn fetch_and_stitch_gee_chunks(
     let decoded_tiles: Mutex<Vec<Option<DecodedNpyTile>>> =
         Mutex::new((0..jobs.len()).map(|_| None).collect());
     let shared_tracker = Mutex::new(tracker);
+    let throttle_state = Mutex::new(resilience::AdaptiveThrottleState::new(
+        worker_count,
+        resilience::MAX_429_RETRIES,
+    ));
+    let active_workers = AtomicUsize::new(0);
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| {
                 while !abort.load(Ordering::Acquire) {
+                    // Honor adaptive concurrency drop when any worker encountered HTTP 429.
+                    let allowed_cap = throttle_state
+                        .lock()
+                        .map(|s| s.current_concurrency)
+                        .unwrap_or(worker_count);
+                    if active_workers.load(Ordering::Acquire) >= allowed_cap
+                        && allowed_cap < worker_count
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some(&job) = jobs.get(idx) else {
                         break;
                     };
+                    active_workers.fetch_add(1, Ordering::AcqRel);
                     let req_body = json!({
                         "expression": expr,
                         "fileFormat": "NPY",
@@ -4252,18 +6133,51 @@ fn fetch_and_stitch_gee_chunks(
                             "crsCode": "EPSG:4326",
                         }
                     });
-                    let mut local_tracker = GeeCallTracker::new();
-                    let bytes_res = gee_post_bytes(
-                        client,
-                        project_id,
-                        access_token,
-                        compute_url,
-                        &req_body,
-                        &mut local_tracker,
-                    );
-                    if let Ok(mut guard) = shared_tracker.lock() {
-                        guard.merge_from(local_tracker);
-                    }
+                    let mut attempt = 0u32;
+                    let mut last_429_err: Option<String> = None;
+                    let bytes_res = loop {
+                        let mut local_tracker = GeeCallTracker::new();
+                        let res = gee_post_bytes(
+                            client,
+                            project_id,
+                            access_token,
+                            compute_url,
+                            &req_body,
+                            &mut local_tracker,
+                        );
+                        if let Ok(mut guard) = shared_tracker.lock() {
+                            guard.merge_from(local_tracker);
+                        }
+                        match res {
+                            Ok(b) => break Ok(b),
+                            Err(err)
+                                if resilience::classify_gee_error(&err)
+                                    == resilience::GeeErrorClass::RateLimited429 =>
+                            {
+                                let next_wait = throttle_state
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut s| s.on_rate_limit(attempt, idx as u64));
+                                last_429_err = Some(err.clone());
+                                if let Some((delay_ms, _ev)) = next_wait {
+                                    attempt += 1;
+                                    std::thread::sleep(Duration::from_millis(delay_ms));
+                                    if abort.load(Ordering::Acquire) {
+                                        break Err(err);
+                                    }
+                                    continue;
+                                }
+                                break Err(err);
+                            }
+                            Err(err) => {
+                                if let Some(prev_429) = last_429_err.take() {
+                                    break Err(prev_429);
+                                }
+                                break Err(err);
+                            }
+                        }
+                    };
+                    active_workers.fetch_sub(1, Ordering::AcqRel);
                     let bytes = match bytes_res {
                         Ok(b) => b,
                         Err(err) => {
@@ -4468,17 +6382,31 @@ pub fn execute_scientific_recipe(
     app_data_dir: &Path,
     req: &recipes::RecipeRequest,
 ) -> Result<Value, String> {
+    execute_scientific_recipe_scoped(app_data_dir, req, None)
+}
+
+pub fn execute_scientific_recipe_scoped(
+    app_data_dir: &Path,
+    req: &recipes::RecipeRequest,
+    session_scope: Option<&str>,
+) -> Result<Value, String> {
     // Fail-closed validation and deterministic script generation before any network/credential access.
     let plan = recipes::plan_scientific_recipe(req)?;
     let repro = reproduce_script::render_reproducible_script_for_recipe(&plan)?;
-    let analyze_params = build_analyze_params_for_recipe(&plan, req);
+    let mut analyze_params = build_analyze_params_for_recipe(&plan, req);
+    analyze_params.session_scope = session_scope.map(str::to_owned);
+    analyze_params.cloud_mask_mode = req.cloud_mask_mode.clone();
     let mut result = execute_gee_cloud_analyze(app_data_dir, &analyze_params)?;
 
     if let Some(art_id) = result["artifact_id"].as_str() {
-        if let Ok(mut rec) = load_gee_artifact(app_data_dir, art_id) {
+        let loaded = match session_scope {
+            Some(sid) => load_session_gee_artifact(app_data_dir, sid, art_id),
+            None => load_gee_artifact(app_data_dir, art_id),
+        };
+        if let Ok(mut rec) = loaded {
             rec.reproducible_script = Some(repro.script.clone());
             rec.reproducible_script_sha256 = Some(repro.script_sha256.clone());
-            store_gee_artifact(app_data_dir, rec);
+            store_artifact_for_scope(app_data_dir, session_scope, rec);
         }
     }
     if let Some(obj) = result.as_object_mut() {
@@ -4546,6 +6474,39 @@ pub fn dispatch_gee_geodata_query(
     output_path: Option<&str>,
     gee_params: Option<&Value>,
 ) -> Result<Value, String> {
+    dispatch_gee_geodata_query_scoped(
+        app_data_dir,
+        dataset,
+        keyword,
+        bbox,
+        start_date,
+        end_date,
+        output_path,
+        gee_params,
+        None,
+    )
+}
+
+/// Session-scoped variant used by agent tool execution and card-driven
+/// `open_geodata_query` calls: produced artifacts stay under
+/// `sessions/{session_id}/artifacts` and never touch the global `gee_artifacts/` store.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gee_geodata_query_scoped(
+    app_data_dir: &Path,
+    dataset: &str,
+    keyword: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    output_path: Option<&str>,
+    gee_params: Option<&Value>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    let session_scope = match session_id {
+        Some(sid) if is_safe_artifact_segment(sid) => Some(sid),
+        Some(_) => return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned()),
+        None => None,
+    };
     let p = gee_params.cloned().unwrap_or_else(|| json!({}));
 
     match dataset {
@@ -4768,6 +6729,7 @@ pub fn dispatch_gee_geodata_query(
             if dataset == "gee_map_tiles" && parsed.operation.is_none() {
                 parsed.operation = Some("composite".to_owned());
             }
+            parsed.session_scope = session_scope.map(str::to_owned);
             execute_gee_cloud_analyze(app_data_dir, &parsed)
         }
         "gee_chunked_download" | "gee_download" => {
@@ -4788,6 +6750,7 @@ pub fn dispatch_gee_geodata_query(
             if parsed.output_path.is_none() {
                 parsed.output_path = output_path.map(str::to_owned);
             }
+            parsed.session_scope = session_scope.map(str::to_owned);
             execute_gee_chunked_download(app_data_dir, &parsed)
         }
         "gee_artifact_get" => {
@@ -4795,7 +6758,10 @@ pub fn dispatch_gee_geodata_query(
                 .as_str()
                 .or(keyword)
                 .ok_or_else(|| "GEE_ARTIFACT_ID_REQUIRED".to_owned())?;
-            let rec = load_gee_artifact(app_data_dir, art_id)?;
+            let rec = match session_scope {
+                Some(sid) => load_session_gee_artifact(app_data_dir, sid, art_id)?,
+                None => load_gee_artifact(app_data_dir, art_id)?,
+            };
             serde_json::to_value(rec).map_err(|e| format!("GEE_ARTIFACT_JSON_ERR: {e}"))
         }
         "gee_recipe_plan" => {
@@ -4814,7 +6780,7 @@ pub fn dispatch_gee_geodata_query(
         }
         "gee_recipe_execute" => {
             let req = parse_recipe_request_from_dispatch(keyword, bbox, start_date, end_date, &p)?;
-            execute_scientific_recipe(app_data_dir, &req)
+            execute_scientific_recipe_scoped(app_data_dir, &req, session_scope)
         }
         "gee_reproduce_script" => {
             let repro = if let Some(plan_val) = p.get("recipe_plan") {
@@ -4854,6 +6820,45 @@ pub fn dispatch_gee_geodata_query(
                 "summary": repro.summary,
                 "zero_secret_verified": repro.zero_secret_verified,
             }))
+        }
+        "gee_restyle_layer" => {
+            let art_id = p["artifact_id"]
+                .as_str()
+                .or(keyword)
+                .ok_or_else(|| "GEE_ARTIFACT_ID_REQUIRED".to_owned())?;
+            let vis_min = p.get("vis_min").and_then(Value::as_f64);
+            let vis_max = p.get("vis_max").and_then(Value::as_f64);
+            let palette: Option<Vec<String>> = p.get("palette").and_then(|v| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+            });
+            execute_gee_restyle_layer(
+                app_data_dir,
+                session_scope,
+                art_id,
+                vis_min,
+                vis_max,
+                palette.as_deref(),
+            )
+        }
+        "gee_probe_pixel" => {
+            let art_id = p["artifact_id"]
+                .as_str()
+                .or(keyword)
+                .ok_or_else(|| "GEE_ARTIFACT_ID_REQUIRED".to_owned())?;
+            let lon = p
+                .get("lon")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "GEE_INVALID_COORDS: 缺少有效的经度 lon".to_owned())?;
+            let lat = p
+                .get("lat")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "GEE_INVALID_COORDS: 缺少有效的纬度 lat".to_owned())?;
+            execute_gee_probe_pixel(app_data_dir, session_scope, art_id, lon, lat)
         }
         "gee_script_env_status" => Ok(get_script_env_status(app_data_dir)),
         "gee_script_inspect" => {
@@ -4899,42 +6904,61 @@ pub fn dispatch_gee_geodata_query(
             )?;
             flush_pending_profiles(app_data_dir, &client, &project_id, &access_token);
 
-            // If preview.png was produced, encode data URL & register artifact
+            // Register artifact when preview PNG, direct XYZ tile template, or bounded vector GeoJSON is produced.
             let mut out = raw_res;
-            if let Some(png_path_str) = out["preview_png_path"].as_str() {
-                if let Ok(bytes) = fs::read(png_path_str) {
-                    let data_url = format!("data:image/png;base64,{}", B64_STD.encode(&bytes));
-                    let art_id = new_artifact_id("script");
-                    store_gee_artifact(
-                        app_data_dir,
-                        GeeArtifactRecord {
-                            artifact_id: art_id.clone(),
-                            title: "GEE 自定义脚本计算结果".to_owned(),
-                            dataset_id: "CUSTOM_EE_SCRIPT".to_owned(),
-                            operation: "script_execute".to_owned(),
-                            bbox: eff_bbox,
-                            start_date: None,
-                            end_date: None,
-                            preview_data_url: Some(data_url.clone()),
-                            before_preview_data_url: None,
-                            after_preview_data_url: None,
-                            tile_url_template: None,
-                            before_tile_url_template: None,
-                            after_tile_url_template: None,
-                            output_path: None,
-                            size_bytes: None,
-                            vis_min: 0.0,
-                            vis_max: 1.0,
-                            palette: Vec::new(),
-                            unit: "".to_owned(),
-                            stats: out["result"].clone(),
-                            data_layer_record: None,
-                            reproducible_script: None,
-                            reproducible_script_sha256: None,
-                            created_at: now_epoch_secs(),
-                        },
-                    );
-                    out["artifact_id"] = json!(art_id);
+            let script_tile_url = out
+                .get("tile_url_template")
+                .and_then(Value::as_str)
+                .and_then(script_runner::validate_gee_tile_url_template);
+            let script_vector_gj = out
+                .get("vector_geojson")
+                .and_then(script_runner::validate_bounded_vector_geojson);
+            let preview_data_url = out["preview_png_path"]
+                .as_str()
+                .and_then(|png_path_str| fs::read(png_path_str).ok())
+                .map(|bytes| format!("data:image/png;base64,{}", B64_STD.encode(&bytes)));
+            if preview_data_url.is_some() || script_tile_url.is_some() || script_vector_gj.is_some()
+            {
+                let art_id = new_artifact_id("script");
+                store_artifact_for_scope(
+                    app_data_dir,
+                    session_scope,
+                    GeeArtifactRecord {
+                        artifact_id: art_id.clone(),
+                        title: "GEE 结果图层".to_owned(),
+                        dataset_id: "CUSTOM_EE_SCRIPT".to_owned(),
+                        operation: "script_execute".to_owned(),
+                        bbox: eff_bbox,
+                        start_date: None,
+                        end_date: None,
+                        preview_data_url: preview_data_url.clone(),
+                        before_preview_data_url: None,
+                        after_preview_data_url: None,
+                        tile_url_template: script_tile_url.clone(),
+                        before_tile_url_template: None,
+                        after_tile_url_template: None,
+                        output_path: None,
+                        size_bytes: None,
+                        vis_min: 0.0,
+                        vis_max: 1.0,
+                        palette: Vec::new(),
+                        unit: "".to_owned(),
+                        stats: out["result"].clone(),
+                        data_layer_record: None,
+                        reproducible_script: None,
+                        reproducible_script_sha256: None,
+                        healing_log: serde_json::from_value(out["healing_log"].clone())
+                            .unwrap_or_default(),
+                        estimated_eecu_seconds: None,
+                        expression_dag: None,
+                        qa_mask_method: None,
+                        scale_m: None,
+                        vector_geojson: script_vector_gj.clone(),
+                        created_at: now_epoch_secs(),
+                    },
+                );
+                out["artifact_id"] = json!(art_id);
+                if let Some(ref data_url) = preview_data_url {
                     out["preview_data_url"] = json!(data_url);
                 }
             }
@@ -4965,6 +6989,8 @@ pub fn sanitize_for_agent_trace(raw: &Value) -> Value {
                         | "tile_url_template"
                         | "before_tile_url_template"
                         | "after_tile_url_template"
+                        | "expression_dag"
+                        | "vector_geojson"
                         | "output_path"
                         | "output_root"
                         | "preview_png_path"
@@ -5637,6 +7663,7 @@ mod tests {
                 confirm_full_resolution: false,
                 use_preview_scale: false,
                 bands: None,
+                ..Default::default()
             },
         )
         .expect("live 2x2 chunked GEE GeoTIFF download");
@@ -6293,6 +8320,8 @@ mod tests {
         let loaded_legacy = load_gee_artifact(&tmp, "gee-art-legacy001")
             .expect("legacy artifact without data_layer_record must deserialize");
         assert!(loaded_legacy.data_layer_record.is_none());
+        assert!(loaded_legacy.healing_log.is_empty());
+        assert!(loaded_legacy.estimated_eecu_seconds.is_none());
 
         // 7. Sanitization blocks gs://, cookie, docs, query strings & passes safe_value
         let dirty = json!({
@@ -6442,5 +8471,1761 @@ mod tests {
             .expect("sanitized recipe plan must pass safe_value");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn sample_artifact(artifact_id: &str, title: &str) -> GeeArtifactRecord {
+        GeeArtifactRecord {
+            artifact_id: artifact_id.to_owned(),
+            title: title.to_owned(),
+            dataset_id: "COPERNICUS/S2_SR_HARMONIZED".to_owned(),
+            operation: "index".to_owned(),
+            bbox: [116.0, 39.8, 116.5, 40.2],
+            start_date: Some("2025-06-01".to_owned()),
+            end_date: Some("2025-06-30".to_owned()),
+            preview_data_url: Some("data:image/png;base64,AAA".to_owned()),
+            before_preview_data_url: None,
+            after_preview_data_url: None,
+            tile_url_template: Some("/mock-tiles/{z}/{x}/{y}.png".to_owned()),
+            before_tile_url_template: None,
+            after_tile_url_template: None,
+            output_path: None,
+            size_bytes: None,
+            vis_min: -0.2,
+            vis_max: 0.8,
+            palette: vec!["#d73027".to_owned(), "#1a9850".to_owned()],
+            unit: "NDVI".to_owned(),
+            stats: json!({"mean": 0.42}),
+            data_layer_record: None,
+            reproducible_script: None,
+            reproducible_script_sha256: None,
+            healing_log: Vec::new(),
+            estimated_eecu_seconds: None,
+            expression_dag: None,
+            qa_mask_method: None,
+            scale_m: None,
+            vector_geojson: None,
+            created_at: 1_750_000_000,
+        }
+    }
+
+    #[test]
+    fn session_artifact_store_isolation_delete_truncate_cleanup_and_manual_flow() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_gee_session_art_test_{}_{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let rec_a = sample_artifact("gee-art-sess-a-001", "Session A NDVI");
+        let stored_id = store_session_gee_artifact(&tmp, "sess-alpha", rec_a.clone())
+            .expect("store session artifact");
+        assert_eq!(stored_id, "gee-art-sess-a-001");
+        assert!(tmp
+            .join("sessions")
+            .join("sess-alpha")
+            .join("artifacts")
+            .join("gee-art-sess-a-001.json")
+            .is_file());
+
+        // Session A reads its own artifact cleanly
+        let loaded_a = load_session_gee_artifact(&tmp, "sess-alpha", "gee-art-sess-a-001")
+            .expect("load session A artifact");
+        assert_eq!(loaded_a.title, "Session A NDVI");
+        assert_eq!(
+            loaded_a.tile_url_template.as_deref(),
+            Some("/mock-tiles/{z}/{x}/{y}.png")
+        );
+
+        // Session B cannot read Session A's artifact
+        assert!(load_session_gee_artifact(&tmp, "sess-beta", "gee-art-sess-a-001").is_err());
+
+        // Manual (non-agent) flows keep using the global store, but an agent session
+        // loader must NEVER fall back to a global artifact id (cross-session isolation).
+        let global = sample_artifact("gee-art-global-001", "Manual Global Artifact");
+        store_gee_artifact(&tmp, global);
+        let loaded_global =
+            load_gee_artifact(&tmp, "gee-art-global-001").expect("manual global load");
+        assert_eq!(loaded_global.title, "Manual Global Artifact");
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-beta", "gee-art-global-001").is_err(),
+            "session loader must not fall back to global gee_artifacts store"
+        );
+
+        // Scoped storage writes agent artifacts only under sessions/{sid}/artifacts.
+        let scoped_id = store_artifact_for_scope(
+            &tmp,
+            Some("sess-scope"),
+            sample_artifact("gee-art-scoped-001", "Scoped Session Artifact"),
+        );
+        assert_eq!(scoped_id, "gee-art-scoped-001");
+        assert!(tmp
+            .join("sessions")
+            .join("sess-scope")
+            .join("artifacts")
+            .join("gee-art-scoped-001.json")
+            .is_file());
+        assert!(!tmp
+            .join("gee_artifacts")
+            .join("gee-art-scoped-001.json")
+            .exists());
+        assert!(
+            load_gee_artifact(&tmp, "gee-art-scoped-001").is_err(),
+            "global loader must not see agent-session artifacts"
+        );
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-other", "gee-art-scoped-001").is_err(),
+            "other sessions must not read scoped artifacts"
+        );
+        // Manual scoped=None writes only the global store.
+        let manual_id = store_artifact_for_scope(
+            &tmp,
+            None,
+            sample_artifact("gee-art-manual-001", "Manual Flow Artifact"),
+        );
+        assert_eq!(manual_id, "gee-art-manual-001");
+        assert!(tmp
+            .join("gee_artifacts")
+            .join("gee-art-manual-001.json")
+            .is_file());
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-manual", "gee-art-manual-001").is_err(),
+            "manual global artifact must not hydrate into an agent session"
+        );
+
+        // Simulate turn truncation / session delete: the host removes the session
+        // artifact file and clears the session-scoped cache entries.
+        let session_file = tmp
+            .join("sessions")
+            .join("sess-alpha")
+            .join("artifacts")
+            .join("gee-art-sess-a-001.json");
+        assert!(session_file.is_file());
+        fs::remove_file(&session_file).unwrap();
+        clear_session_artifact_cache("sess-alpha");
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-alpha", "gee-art-sess-a-001").is_err(),
+            "deleted/truncated session artifact must not resolve from disk or cache"
+        );
+
+        // Late card completion cleanup removes the already-written session artifact too.
+        let removed_id = store_session_gee_artifact(
+            &tmp,
+            "sess-late",
+            sample_artifact("gee-art-late-001", "Late Reverted Turn"),
+        )
+        .expect("store late artifact");
+        assert!(remove_session_gee_artifact(&tmp, "sess-late", &removed_id));
+        assert!(
+            load_session_gee_artifact(&tmp, "sess-late", "gee-art-late-001").is_err(),
+            "removed stale-turn artifact must not resolve from disk or cache"
+        );
+        let cache_empty = ARTIFACT_CACHE
+            .lock()
+            .map(|guard| {
+                !guard
+                    .entries
+                    .keys()
+                    .any(|key| key.starts_with("sess-alpha::"))
+            })
+            .unwrap_or(false);
+        assert!(cache_empty, "session cache entries must be cleared");
+
+        // Path traversal guards reject unsafe session_id and artifact_id
+        for bad in ["../escape", "a/b", "a\\b", "", "sess.dot", "sess space"] {
+            assert!(
+                store_session_gee_artifact(&tmp, bad, rec_a.clone()).is_err(),
+                "must reject bad session_id {bad:?}"
+            );
+            assert!(
+                load_session_gee_artifact(&tmp, bad, "gee-art-sess-a-001").is_err(),
+                "must reject bad session_id {bad:?}"
+            );
+            assert!(
+                load_session_gee_artifact(&tmp, "sess-alpha", bad).is_err(),
+                "must reject bad artifact_id {bad:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn find_fn_nodes<'a>(dag: &'a Value, fn_name: &str) -> Vec<&'a Value> {
+        dag["values"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter(|node| node["functionInvocationValue"]["functionName"] == fn_name)
+            .collect()
+    }
+
+    fn has_constant_f64(dag: &Value, target: f64) -> bool {
+        dag["values"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .any(|node| {
+                node["constantValue"]
+                    .as_f64()
+                    .is_some_and(|v| (v - target).abs() < 1e-12)
+            })
+    }
+
+    fn has_constant_i64(dag: &Value, target: i64) -> bool {
+        dag["values"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .any(|node| node["constantValue"].as_i64() == Some(target))
+    }
+
+    #[test]
+    fn p2_s1_s2_cloud_masking_cs_plus_scl_fallback_and_none() {
+        let bbox = [117.20, 31.78, 117.34, 31.89];
+        let s2_id = "COPERNICUS/S2_SR_HARMONIZED";
+        let s2_profile = lookup_dataset_profile(s2_id);
+
+        // 1. auto on >=2018-01-01 uses Cloud Score+ (linkCollection + cs_cdf >= 0.60)
+        let (st_auto, method_auto) =
+            resolve_cloud_mask_strategy(s2_id, None, Some("2024-06-01")).unwrap();
+        assert_eq!(st_auto, CloudMaskStrategy::S2CloudScorePlus);
+        assert_eq!(method_auto, "cs_plus_cdf>=0.60");
+        let mut eb = ExprBuilder::new();
+        let geom = eb.rectangle(bbox);
+        let comp = build_source_image_node(
+            &mut eb,
+            s2_profile.as_ref(),
+            s2_id,
+            &geom,
+            Some("2024-06-01"),
+            Some("2024-09-01"),
+            Some(30.0),
+            "median",
+            &["B8".into(), "B4".into()],
+            st_auto,
+            false,
+        );
+        let dag = eb.build(&comp);
+        let dag_str = dag.to_string();
+        assert!(dag_str.contains("Image.linkCollection"));
+        assert!(dag_str.contains("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED"));
+        assert!(dag_str.contains("cs_cdf"));
+        assert!(has_constant_f64(&dag, 0.60));
+        assert_eq!(find_fn_nodes(&dag, "Image.linkCollection").len(), 1);
+        let link_node = find_fn_nodes(&dag, "Image.linkCollection")[0];
+        let link_args = link_node["functionInvocationValue"]["arguments"]
+            .as_object()
+            .expect("Image.linkCollection arguments");
+        for req_arg in [
+            "input",
+            "imageCollection",
+            "linkedBands",
+            "matchPropertyName",
+        ] {
+            assert!(
+                link_args.contains_key(req_arg),
+                "Image.linkCollection missing verified REST v1 arg {req_arg}"
+            );
+        }
+        assert!(!link_args.contains_key("image"));
+        assert_eq!(find_fn_nodes(&dag, "Collection.map").len(), 1);
+        assert_eq!(find_fn_nodes(&dag, "Image.gte").len(), 1);
+        assert_eq!(find_fn_nodes(&dag, "Image.updateMask").len(), 1);
+
+        // 2. auto on pre-2018 date falls back to SCL
+        let (st_pre, method_pre) =
+            resolve_cloud_mask_strategy(s2_id, Some("auto"), Some("2017-06-01")).unwrap();
+        assert_eq!(st_pre, CloudMaskStrategy::S2Scl);
+        assert_eq!(method_pre, "s2_scl");
+        let mut eb_scl = ExprBuilder::new();
+        let geom_scl = eb_scl.rectangle(bbox);
+        let comp_scl = build_source_image_node(
+            &mut eb_scl,
+            s2_profile.as_ref(),
+            s2_id,
+            &geom_scl,
+            Some("2017-06-01"),
+            Some("2017-09-01"),
+            Some(30.0),
+            "median",
+            &["B8".into(), "B4".into()],
+            st_pre,
+            false,
+        );
+        let dag_scl = eb_scl.build(&comp_scl);
+        let dag_scl_str = dag_scl.to_string();
+        assert!(!dag_scl_str.contains("GOOGLE/CLOUD_SCORE_PLUS"));
+        assert!(dag_scl_str.contains("\"SCL\""));
+        assert_eq!(find_fn_nodes(&dag_scl, "Image.neq").len(), 5);
+        assert_eq!(find_fn_nodes(&dag_scl, "Image.and").len(), 4);
+        for excluded_cls in [1_i64, 3, 8, 9, 10] {
+            assert!(
+                has_constant_i64(&dag_scl, excluded_cls),
+                "missing excluded SCL class {excluded_cls}"
+            );
+        }
+
+        // 3. Explicit "scl" on 2024 date uses SCL (no linkCollection)
+        let (st_exp_scl, method_exp_scl) =
+            resolve_cloud_mask_strategy(s2_id, Some("scl"), Some("2024-06-01")).unwrap();
+        assert_eq!(st_exp_scl, CloudMaskStrategy::S2Scl);
+        assert_eq!(method_exp_scl, "s2_scl");
+
+        // 4. Explicit "cs_plus" works on S2 (legacy non-harmonized ID too)
+        let (st_cs, method_cs) =
+            resolve_cloud_mask_strategy("COPERNICUS/S2_SR", Some("cs_plus"), Some("2023-06-01"))
+                .unwrap();
+        assert_eq!(st_cs, CloudMaskStrategy::S2CloudScorePlus);
+        assert_eq!(method_cs, "cs_plus_cdf>=0.60");
+
+        // 5. "none" bypasses masking completely
+        let (st_none, method_none) =
+            resolve_cloud_mask_strategy(s2_id, Some("none"), Some("2024-06-01")).unwrap();
+        assert_eq!(st_none, CloudMaskStrategy::None);
+        assert_eq!(method_none, "none");
+        let mut eb_none = ExprBuilder::new();
+        let geom_none = eb_none.rectangle(bbox);
+        let comp_none = build_source_image_node(
+            &mut eb_none,
+            s2_profile.as_ref(),
+            s2_id,
+            &geom_none,
+            Some("2024-06-01"),
+            Some("2024-09-01"),
+            Some(30.0),
+            "median",
+            &["B8".into(), "B4".into()],
+            st_none,
+            false,
+        );
+        let dag_none = eb_none.build(&comp_none);
+        assert!(find_fn_nodes(&dag_none, "Image.linkCollection").is_empty());
+        assert!(find_fn_nodes(&dag_none, "Collection.map").is_empty());
+        assert!(find_fn_nodes(&dag_none, "Image.updateMask").is_empty());
+
+        // 6. Incompatible explicit mode and invalid mode fail closed
+        assert!(resolve_cloud_mask_strategy(s2_id, Some("qa_pixel"), None).is_err());
+        assert!(resolve_cloud_mask_strategy(s2_id, Some("bogus_mode"), None).is_err());
+        assert!(resolve_cloud_mask_strategy("COPERNICUS/S1_GRD", Some("cs_plus"), None).is_err());
+        assert!(resolve_cloud_mask_strategy("COPERNICUS/S1_GRD", Some("scl"), None).is_err());
+    }
+
+    #[test]
+    fn p2_s1_landsat_qa_pixel_optical_scaling_and_thermal_lst_c() {
+        let bbox = [114.20, 30.50, 114.40, 30.65];
+
+        // 1. Landsat 8/9 C2 L2 uses QA_PIXEL bitmask 30 (bits 1,2,3,4)
+        let l9_id = "LANDSAT/LC09/C02/T1_L2";
+        let l9_profile = lookup_dataset_profile(l9_id);
+        let (st_l9, method_l9) =
+            resolve_cloud_mask_strategy(l9_id, None, Some("2024-07-01")).unwrap();
+        assert_eq!(
+            st_l9,
+            CloudMaskStrategy::LandsatQaPixel {
+                has_cirrus_bit: true
+            }
+        );
+        assert_eq!(method_l9, "landsat_qa_pixel");
+
+        let ndvi_spec = resolve_index_spec(l9_id, "NDVI").unwrap();
+        let mut eb_l9 = ExprBuilder::new();
+        let geom = eb_l9.rectangle(bbox);
+        let comp_l9 = build_source_image_node(
+            &mut eb_l9,
+            l9_profile.as_ref(),
+            l9_id,
+            &geom,
+            Some("2024-07-01"),
+            Some("2024-08-31"),
+            Some(20.0),
+            "median",
+            &ndvi_spec.required_bands,
+            st_l9,
+            false,
+        );
+        let ndvi_l9 = build_index_node(&mut eb_l9, l9_id, &comp_l9, &ndvi_spec);
+        let dag_l9 = eb_l9.build(&ndvi_l9);
+        assert!(dag_l9.to_string().contains("\"QA_PIXEL\""));
+        assert_eq!(find_fn_nodes(&dag_l9, "Image.bitwiseAnd").len(), 1);
+        assert!(has_constant_i64(&dag_l9, 30)); // bits 1|2|3|4
+        assert!(has_constant_f64(&dag_l9, 0.0000275));
+        assert!(has_constant_f64(&dag_l9, -0.2));
+
+        // 2. Landsat 5/7 C2 L2 uses QA_PIXEL bitmask 26 (bits 1,3,4; no cirrus bit)
+        for id in ["LANDSAT/LT05/C02/T1_L2", "LANDSAT/LE07/C02/T1_L2"] {
+            let (st_old, method_old) =
+                resolve_cloud_mask_strategy(id, Some("qa_pixel"), Some("2005-07-01")).unwrap();
+            assert_eq!(
+                st_old,
+                CloudMaskStrategy::LandsatQaPixel {
+                    has_cirrus_bit: false
+                }
+            );
+            assert_eq!(method_old, "landsat_qa_pixel");
+            let mut eb_old = ExprBuilder::new();
+            let col_old = eb_old.constant(json!(0));
+            let masked_old = eb_old.apply_cloud_mask(&col_old, st_old);
+            let dag_old = eb_old.build(&masked_old);
+            assert!(has_constant_i64(&dag_old, 26));
+        }
+
+        // 3. Landsat 8/9 LST_C thermal calibration: ST_B10 * 0.00341802 + 149.0 - 273.15
+        let lst_spec = resolve_index_spec(l9_id, "LST_C").unwrap();
+        assert_eq!(lst_spec.index_name, "LST_C");
+        assert_eq!(lst_spec.required_bands, vec!["ST_B10"]);
+        assert_eq!(lst_spec.unit, "°C");
+        let mut eb_lst = ExprBuilder::new();
+        let comp_lst = eb_lst.constant(json!(0));
+        let lst_node = build_index_node(&mut eb_lst, l9_id, &comp_lst, &lst_spec);
+        let dag_lst = eb_lst.build(&lst_node);
+        assert!(dag_lst.to_string().contains("\"ST_B10\""));
+        assert!(has_constant_f64(&dag_lst, 0.00341802));
+        assert!(has_constant_f64(&dag_lst, 149.0));
+        assert!(has_constant_f64(&dag_lst, 273.15));
+        assert_eq!(find_fn_nodes(&dag_lst, "Image.subtract").len(), 1);
+    }
+
+    #[test]
+    fn p2_s1_sentinel1_linear_power_compositing_and_flood_index() {
+        let bbox = [115.80, 28.80, 116.20, 29.20];
+        let s1_id = "COPERNICUS/S1_GRD";
+        let s1_profile = lookup_dataset_profile(s1_id);
+        assert!(resolve_sar_linear_power(s1_id, None));
+        assert!(resolve_sar_linear_power(s1_id, Some(true)));
+        assert!(!resolve_sar_linear_power(s1_id, Some(false)));
+        assert!(!resolve_sar_linear_power(
+            "COPERNICUS/S2_SR_HARMONIZED",
+            None
+        ));
+
+        // 1. Default sar_linear_power=true builds 10^(dB/10) -> reduce -> 10*log10(power)
+        let mut eb_lin = ExprBuilder::new();
+        let geom = eb_lin.rectangle(bbox);
+        let comp_lin = build_source_image_node(
+            &mut eb_lin,
+            s1_profile.as_ref(),
+            s1_id,
+            &geom,
+            Some("2024-07-01"),
+            Some("2024-07-31"),
+            None,
+            "mean",
+            &["VV".into(), "VH".into()],
+            CloudMaskStrategy::None,
+            true,
+        );
+        let dag_lin = eb_lin.build(&comp_lin);
+        assert_eq!(find_fn_nodes(&dag_lin, "Collection.map").len(), 1);
+        assert_eq!(find_fn_nodes(&dag_lin, "Image.pow").len(), 1);
+        assert_eq!(find_fn_nodes(&dag_lin, "Image.log10").len(), 1);
+        assert!(has_constant_f64(&dag_lin, 10.0));
+
+        // 2. Explicit sar_linear_power=false skips linear-power conversion
+        let mut eb_db = ExprBuilder::new();
+        let geom_db = eb_db.rectangle(bbox);
+        let comp_db = build_source_image_node(
+            &mut eb_db,
+            s1_profile.as_ref(),
+            s1_id,
+            &geom_db,
+            Some("2024-07-01"),
+            Some("2024-07-31"),
+            None,
+            "mean",
+            &["VV".into(), "VH".into()],
+            CloudMaskStrategy::None,
+            false,
+        );
+        let dag_db = eb_db.build(&comp_db);
+        assert!(find_fn_nodes(&dag_db, "Image.pow").is_empty());
+        assert!(find_fn_nodes(&dag_db, "Image.log10").is_empty());
+
+        // 3. S1_FLOOD change_detect builds two linear-power composites and subtracts post.VV - pre.VV
+        let flood_spec = resolve_index_spec(s1_id, "S1_FLOOD").unwrap();
+        assert_eq!(flood_spec.index_name, "S1_FLOOD");
+        assert_eq!(flood_spec.unit, "dB");
+        assert!(resolve_index_spec("COPERNICUS/S2_SR_HARMONIZED", "S1_FLOOD").is_err());
+
+        let mut eb_fl = ExprBuilder::new();
+        let geom_fl = eb_fl.rectangle(bbox);
+        let pre = build_source_image_node(
+            &mut eb_fl,
+            s1_profile.as_ref(),
+            s1_id,
+            &geom_fl,
+            Some("2024-05-01"),
+            Some("2024-06-15"),
+            None,
+            "median",
+            &flood_spec.required_bands,
+            CloudMaskStrategy::None,
+            true,
+        );
+        let post = build_source_image_node(
+            &mut eb_fl,
+            s1_profile.as_ref(),
+            s1_id,
+            &geom_fl,
+            Some("2024-07-01"),
+            Some("2024-07-20"),
+            None,
+            "median",
+            &flood_spec.required_bands,
+            CloudMaskStrategy::None,
+            true,
+        );
+        let chg = build_change_detect_image_nodes(&mut eb_fl, s1_id, &pre, &post, &flood_spec);
+        assert_eq!(chg.diff_band_name, "S1_FLOOD");
+        assert_eq!(chg.default_threshold, (-3.0, "lt"));
+        let dag_fl = eb_fl.build(&chg.diff_node);
+        assert_eq!(find_fn_nodes(&dag_fl, "Image.pow").len(), 2);
+        assert_eq!(find_fn_nodes(&dag_fl, "Image.log10").len(), 2);
+        assert_eq!(find_fn_nodes(&dag_fl, "Image.subtract").len(), 1);
+
+        // Two distinct mapping var names so pre/post do not collide
+        let map_vars: std::collections::HashSet<String> = dag_fl["values"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|v| {
+                v["functionDefinitionValue"]["argumentNames"][0]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(map_vars.len(), 2);
+    }
+
+    #[test]
+    fn p2_s1_modis_calibration_and_all_new_scientific_indices() {
+        // 1. MODIS/061/MOD13Q1 NDVI & EVI use 0.0001 scaling and native band names
+        let m13 = "MODIS/061/MOD13Q1";
+        let m13_ndvi = resolve_index_spec(m13, "NDVI").unwrap();
+        assert_eq!(m13_ndvi.required_bands, vec!["NDVI"]);
+        let mut eb_m13 = ExprBuilder::new();
+        let src_m13 = eb_m13.constant(json!(0));
+        let ndvi_m13 = build_index_node(&mut eb_m13, m13, &src_m13, &m13_ndvi);
+        let dag_m13 = eb_m13.build(&ndvi_m13);
+        assert!(has_constant_f64(&dag_m13, 0.0001));
+
+        let m13_evi = resolve_index_spec(m13, "EVI").unwrap();
+        assert_eq!(m13_evi.required_bands, vec!["EVI"]);
+        let mut eb_evi = ExprBuilder::new();
+        let src_evi = eb_evi.constant(json!(0));
+        let evi_m13 = build_index_node(&mut eb_evi, m13, &src_evi, &m13_evi);
+        assert!(has_constant_f64(&eb_evi.build(&evi_m13), 0.0001));
+
+        // MODIS composite helper calibrates LST & NDVI/EVI
+        let mut eb_mc = ExprBuilder::new();
+        let raw_mc = eb_mc.constant(json!(0));
+        let (cal_mc, vis_mc) = eb_mc.calibrate_modis_composite_node(m13, &raw_mc, &["NDVI".into()]);
+        assert_eq!(vis_mc, Some((-0.2, 0.85, "NDVI")));
+        assert!(has_constant_f64(&eb_mc.build(&cal_mc), 0.0001));
+
+        // 2. MODIS/061/MOD11A1 and MYD11A1 LST_C use 0.02 - 273.15
+        for lst_id in ["MODIS/061/MOD11A1", "MODIS/061/MYD11A1"] {
+            assert!(lookup_dataset_profile(lst_id).is_some());
+            let spec = resolve_index_spec(lst_id, "LST_C").unwrap();
+            assert_eq!(spec.required_bands, vec!["LST_Day_1km"]);
+            assert_eq!(spec.unit, "°C");
+            let mut eb = ExprBuilder::new();
+            let src = eb.constant(json!(0));
+            let node = build_index_node(&mut eb, lst_id, &src, &spec);
+            let dag = eb.build(&node);
+            assert!(has_constant_f64(&dag, 0.02));
+            assert!(has_constant_f64(&dag, 273.15));
+            assert!(dag.to_string().contains("\"LST_Day_1km\""));
+
+            let mut eb_comp = ExprBuilder::new();
+            let raw_comp = eb_comp.constant(json!(0));
+            let (cal_comp, vis_comp) =
+                eb_comp.calibrate_modis_composite_node(lst_id, &raw_comp, &["LST_Day_1km".into()]);
+            assert_eq!(vis_comp, Some((5.0, 45.0, "°C")));
+            let dag_comp = eb_comp.build(&cal_comp);
+            assert!(has_constant_f64(&dag_comp, 0.02));
+            assert!(has_constant_f64(&dag_comp, 273.15));
+        }
+
+        // LST_C rejects Sentinel-2 and Sentinel-1
+        assert!(resolve_index_spec("COPERNICUS/S2_SR_HARMONIZED", "LST_C").is_err());
+        assert!(resolve_index_spec("COPERNICUS/S1_GRD", "LST_C").is_err());
+
+        // 3. FVC works on S2, Landsat, and MODIS MOD13Q1 with clamp [0, 1]
+        for fvc_id in [
+            "COPERNICUS/S2_SR_HARMONIZED",
+            "LANDSAT/LC08/C02/T1_L2",
+            "MODIS/061/MOD13Q1",
+        ] {
+            let spec = resolve_index_spec(fvc_id, "FVC").unwrap();
+            assert_eq!(spec.index_name, "FVC");
+            assert_eq!(spec.vis_min, 0.0);
+            assert_eq!(spec.vis_max, 1.0);
+            assert_eq!(spec.unit, "fraction");
+            let mut eb = ExprBuilder::new();
+            let src = eb.constant(json!(0));
+            let node = build_index_node(&mut eb, fvc_id, &src, &spec);
+            let dag = eb.build(&node);
+            assert_eq!(find_fn_nodes(&dag, "Image.clamp").len(), 1);
+            assert!(has_constant_f64(&dag, 0.05));
+            assert!(has_constant_f64(&dag, 0.80));
+            assert!(has_constant_f64(&dag, 0.0));
+            assert!(has_constant_f64(&dag, 1.0));
+        }
+        assert!(resolve_index_spec("COPERNICUS/S1_GRD", "FVC").is_err());
+
+        // 4. dNBR & RdNBR (case-insensitive resolution, burn severity math)
+        let s2_id = "COPERNICUS/S2_SR_HARMONIZED";
+        let dnbr_spec = resolve_index_spec(s2_id, "dnbr").unwrap();
+        assert_eq!(dnbr_spec.index_name, "dNBR");
+        assert_eq!(dnbr_spec.required_bands, vec!["B8", "B12"]);
+        let mut eb_dnbr = ExprBuilder::new();
+        let pre = eb_dnbr.constant(json!(0));
+        let post = eb_dnbr.constant(json!(1));
+        let chg_dnbr =
+            build_change_detect_image_nodes(&mut eb_dnbr, s2_id, &pre, &post, &dnbr_spec);
+        assert_eq!(chg_dnbr.diff_band_name, "dNBR");
+        assert_eq!(chg_dnbr.default_threshold, (0.27, "gt"));
+        let dag_dnbr = eb_dnbr.build(&chg_dnbr.diff_node);
+        // Verify dNBR = NBR_pre - NBR_post (not post - pre)
+        let sub_node = dag_dnbr["values"].as_object().unwrap().values().find(|v| {
+            v["functionInvocationValue"]["functionName"] == "Image.subtract"
+                && v["functionInvocationValue"]["arguments"]["image1"]["valueReference"]
+                    == chg_dnbr.before_node
+                && v["functionInvocationValue"]["arguments"]["image2"]["valueReference"]
+                    == chg_dnbr.after_node
+        });
+        assert!(sub_node.is_some(), "dNBR must compute NBR_pre - NBR_post");
+
+        let rdnbr_spec = resolve_index_spec(s2_id, "rdnbr").unwrap();
+        assert_eq!(rdnbr_spec.index_name, "RdNBR");
+        let mut eb_rdnbr = ExprBuilder::new();
+        let pre_r = eb_rdnbr.constant(json!(0));
+        let post_r = eb_rdnbr.constant(json!(1));
+        let chg_rdnbr =
+            build_change_detect_image_nodes(&mut eb_rdnbr, s2_id, &pre_r, &post_r, &rdnbr_spec);
+        assert_eq!(chg_rdnbr.diff_band_name, "RdNBR");
+        assert_eq!(chg_rdnbr.default_threshold, (0.316, "gt"));
+        let dag_rdnbr = eb_rdnbr.build(&chg_rdnbr.diff_node);
+        assert_eq!(find_fn_nodes(&dag_rdnbr, "Image.abs").len(), 1);
+        assert_eq!(find_fn_nodes(&dag_rdnbr, "Image.clamp").len(), 1);
+        assert_eq!(find_fn_nodes(&dag_rdnbr, "Image.sqrt").len(), 1);
+        assert!(has_constant_f64(&dag_rdnbr, 0.001));
+
+        // 5. Fail-closed outer-entry rejection (zero HTTP/token side effects) for bad cloud_mask_mode
+        //    and two-period-only indices on single-period operations.
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-gee-p2s1-reject-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TempDirGuard(tmp.clone());
+
+        let err_mode = execute_gee_cloud_analyze(
+            &tmp,
+            &GeeCloudAnalyzeParams {
+                asset_id: Some(s2_id.into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                cloud_mask_mode: Some("invalid_mask".into()),
+                ..Default::default()
+            },
+        )
+        .expect_err("invalid cloud_mask_mode must reject before credentials/network");
+        assert!(err_mode.contains("INVALID_CLOUD_MASK_MODE"), "{err_mode}");
+
+        for two_period_idx in ["dNBR", "RdNBR", "S1_FLOOD"] {
+            let asset = if two_period_idx == "S1_FLOOD" {
+                "COPERNICUS/S1_GRD"
+            } else {
+                s2_id
+            };
+            let err_op = execute_gee_cloud_analyze(
+                &tmp,
+                &GeeCloudAnalyzeParams {
+                    asset_id: Some(asset.into()),
+                    operation: Some("index".into()),
+                    index_name: Some(two_period_idx.into()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("two-period index must reject single-period index op");
+            assert!(err_op.contains("INVALID_INDEX_OPERATION"), "{err_op}");
+        }
+
+        // 6. qa_mask_method metadata emission in data_layer_record & safe_value compliance
+        let dlr = build_data_layer_record(
+            s2_id,
+            lookup_dataset_profile(s2_id).as_ref(),
+            Some("NDVI"),
+            Some("2024-06-01"),
+            Some("2024-09-01"),
+            Some("median"),
+            Some([117.2, 31.8, 117.3, 31.9]),
+            "working_or_request_bbox",
+            Some(10.0),
+            Some("EPSG:4326"),
+            &["B8".into(), "B4".into()],
+            Some("cs_plus_cdf>=0.60"),
+            "cloud_map_layer",
+            Some("NDVI"),
+        );
+        assert_eq!(dlr["qa_mask_method"], "cs_plus_cdf>=0.60");
+        insar_agent::run::safe_value(&sanitize_for_agent_trace(&dlr))
+            .expect("data_layer_record with qa_mask_method passes safe_value");
+
+        // 7. Existing indices remain backward-compatible and Landsat C2 L2 uses SR_B* bands
+        for idx in ["NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI"] {
+            let s2_spec = resolve_index_spec(s2_id, idx).expect(idx);
+            assert_eq!(s2_spec.index_name, idx);
+            let l8_spec = resolve_index_spec("LANDSAT/LC08/C02/T1_L2", idx).expect(idx);
+            assert!(l8_spec.required_bands.iter().all(|b| b.starts_with("SR_B")));
+        }
+        assert_eq!(
+            resolve_index_spec("COPERNICUS/S1_GRD", "SAR_DIFF")
+                .unwrap()
+                .index_name,
+            "SAR_DIFF"
+        );
+        assert_eq!(
+            resolve_index_spec("COPERNICUS/S1_GRD", "VV_VH_DIFF")
+                .unwrap()
+                .index_name,
+            "SAR_DIFF"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires EOSTAGE_GEE_LIVE_APP_DATA_DIR"]
+    fn live_p2_s1_verify_all_six_pipelines() {
+        let raw_vault_dir = std::env::var("EOSTAGE_GEE_LIVE_APP_DATA_DIR")
+            .expect("EOSTAGE_GEE_LIVE_APP_DATA_DIR must be set");
+        let src_app_dir = PathBuf::from(raw_vault_dir.trim());
+        let src_vault = src_app_dir.join("credentials-vault.v1.json");
+        assert!(src_vault.is_file(), "credentials-vault.v1.json not found");
+
+        let tmp_out = std::env::temp_dir().join(format!(
+            "eostage-gee-p2s1-live-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_out);
+        fs::create_dir_all(&tmp_out).unwrap();
+        let _cleanup_guard = TempDirGuard(tmp_out.clone());
+
+        let decrypted_vault = insar_download::read_local_vault_map_readonly(&src_vault)
+            .expect("read source vault")
+            .expect("source vault non-empty");
+        let dst_vault = tmp_out.join("credentials-vault.v1.json");
+        let serialized_vault = serde_json::to_vec_pretty(&decrypted_vault).unwrap();
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&dst_vault)
+                .unwrap();
+            file.write_all(&serialized_vault).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&dst_vault, &serialized_vault).unwrap();
+        }
+        let src_meta = src_app_dir.join("gee_credentials.json");
+        if src_meta.is_file() {
+            let _ = fs::copy(&src_meta, tmp_out.join("gee_credentials.json"));
+        }
+
+        let mat = load_saved_gee_credentials(&tmp_out)
+            .expect("parse live GEE credentials")
+            .expect("live GEE credentials present");
+        assert!(!mat.project_id.trim().is_empty());
+
+        let hefei_bbox = [117.26, 31.81, 117.31, 31.85];
+        let beijing_bbox = [116.32, 39.88, 116.46, 39.98];
+        let park_fire_bbox = [-121.82, 39.88, -121.70, 39.98];
+        let poyang_bbox = [116.05, 29.00, 116.20, 29.15];
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut run_case =
+            |label: &str,
+             params: GeeCloudAnalyzeParams,
+             check_fn: &dyn Fn(&Value) -> Result<(), String>| {
+                let t0 = std::time::Instant::now();
+                match execute_gee_cloud_analyze(&tmp_out, &params) {
+                    Ok(res) => {
+                        let ms = t0.elapsed().as_millis();
+                        let qa = res["qa_mask_method"].as_str().unwrap_or("<missing>");
+                        let has_tile = res["tile_url_template"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("/tiles/{z}/{x}/{y}"));
+                        let stats_view = if res["operation"] == "change_detect" {
+                            json!({
+                                "before": res["stats"]["before"],
+                                "after": res["stats"]["after"],
+                                "diff": res["stats"]["diff"],
+                            })
+                        } else {
+                            res["stats"].clone()
+                        };
+                        let safe_res = sanitize_for_agent_trace(&res);
+                        if let Err(e) = insar_agent::run::safe_value(&safe_res) {
+                            failures.push(format!("{label}: safe_value failed: {e}"));
+                            println!("[FAIL] {label} ({ms} ms) qa={qa} safe_value={e}");
+                            return;
+                        }
+                        match check_fn(&res) {
+                            Ok(()) => {
+                                println!(
+                                "[PASS] {label} ({ms} ms) qa={qa} tile={has_tile} stats={stats_view}"
+                            );
+                            }
+                            Err(e) => {
+                                failures.push(format!("{label}: check failed: {e}"));
+                                println!(
+                                "[FAIL] {label} ({ms} ms) qa={qa} tile={has_tile} err={e} stats={stats_view}"
+                            );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let ms = t0.elapsed().as_millis();
+                        failures.push(format!("{label}: {err}"));
+                        println!("[FAIL] {label} ({ms} ms) err={err}");
+                    }
+                }
+            };
+
+        // 1a. S2 Cloud Score+ (auto on 2024) + NDVI
+        run_case(
+            "1a_s2_cs_plus_ndvi",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hefei_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                max_cloud: Some(50.0),
+                scale_m: Some(30.0),
+                cloud_mask_mode: Some("cs_plus".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-1.0..=1.0).contains(&m) {
+                    return Err(format!("invalid NDVI mean {m}"));
+                }
+                if r["qa_mask_method"] != "cs_plus_cdf>=0.60" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                if r["tile_url_template"].as_str().is_none() {
+                    return Err("missing tile_url_template".into());
+                }
+                Ok(())
+            },
+        );
+
+        // 1b. S2 auto (2024 -> CS+) + FVC (clamp)
+        run_case(
+            "1b_s2_auto_cs_plus_fvc",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("FVC".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hefei_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                max_cloud: Some(50.0),
+                scale_m: Some(30.0),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                let mn = r["stats"]["min"].as_f64().ok_or("missing min")?;
+                let mx = r["stats"]["max"].as_f64().ok_or("missing max")?;
+                if !m.is_finite() || !(0.0..=1.0).contains(&m) || mn < -1e-6 || mx > 1.0 + 1e-6 {
+                    return Err(format!("FVC out of [0,1]: mean={m} min={mn} max={mx}"));
+                }
+                if r["qa_mask_method"] != "cs_plus_cdf>=0.60" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                Ok(())
+            },
+        );
+
+        // 2a. S2 explicit SCL (2024)
+        run_case(
+            "2a_s2_explicit_scl_ndvi",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hefei_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                max_cloud: Some(50.0),
+                scale_m: Some(30.0),
+                cloud_mask_mode: Some("scl".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-1.0..=1.0).contains(&m) {
+                    return Err(format!("invalid NDVI mean {m}"));
+                }
+                if r["qa_mask_method"] != "s2_scl" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                Ok(())
+            },
+        );
+
+        // 2b. S2 auto pre-2018 -> SCL fallback
+        run_case(
+            "2b_s2_auto_pre2018_scl_fallback",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(beijing_bbox),
+                start_date: Some("2017-07-01".into()),
+                end_date: Some("2017-09-01".into()),
+                max_cloud: Some(60.0),
+                scale_m: Some(60.0),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-1.0..=1.0).contains(&m) {
+                    return Err(format!("invalid NDVI mean {m}"));
+                }
+                if r["qa_mask_method"] != "s2_scl" {
+                    return Err(format!(
+                        "expected s2_scl fallback, got {}",
+                        r["qa_mask_method"]
+                    ));
+                }
+                Ok(())
+            },
+        );
+
+        // 3. Landsat 8 C2 L2 QA_PIXEL + LST_C
+        run_case(
+            "3_landsat8_qa_pixel_lst_c",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("LANDSAT/LC08/C02/T1_L2".into()),
+                operation: Some("index".into()),
+                index_name: Some("LST_C".into()),
+                reducer: Some("median".into()),
+                bbox: Some(beijing_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-31".into()),
+                max_cloud: Some(50.0),
+                scale_m: Some(60.0),
+                cloud_mask_mode: Some("qa_pixel".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-20.0..=65.0).contains(&m) {
+                    return Err(format!("unrealistic LST_C mean {m} C"));
+                }
+                if r["qa_mask_method"] != "landsat_qa_pixel" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                Ok(())
+            },
+        );
+
+        // 4a. Burn severity dNBR (California Park Fire, July 2024)
+        run_case(
+            "4a_s2_dnbr_park_fire",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("change_detect".into()),
+                index_name: Some("dNBR".into()),
+                reducer: Some("median".into()),
+                bbox: Some(park_fire_bbox),
+                before_start_date: Some("2024-06-15".into()),
+                before_end_date: Some("2024-07-15".into()),
+                after_start_date: Some("2024-08-15".into()),
+                after_end_date: Some("2024-09-15".into()),
+                max_cloud: Some(30.0),
+                scale_m: Some(60.0),
+                cloud_mask_mode: Some("cs_plus".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["diff"]["mean"]
+                    .as_f64()
+                    .ok_or("missing diff mean")?;
+                if !m.is_finite() || !(-2.0..=2.0).contains(&m) {
+                    return Err(format!("invalid dNBR mean {m}"));
+                }
+                if r["qa_mask_method"] != "cs_plus_cdf>=0.60" {
+                    return Err(format!("unexpected qa_mask_method {}", r["qa_mask_method"]));
+                }
+                Ok(())
+            },
+        );
+
+        // 4b. Burn severity RdNBR (California Park Fire, July 2024)
+        run_case(
+            "4b_s2_rdnbr_park_fire",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("change_detect".into()),
+                index_name: Some("RdNBR".into()),
+                reducer: Some("median".into()),
+                bbox: Some(park_fire_bbox),
+                before_start_date: Some("2024-06-15".into()),
+                before_end_date: Some("2024-07-15".into()),
+                after_start_date: Some("2024-08-15".into()),
+                after_end_date: Some("2024-09-15".into()),
+                max_cloud: Some(30.0),
+                scale_m: Some(60.0),
+                cloud_mask_mode: Some("cs_plus".into()),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["diff"]["mean"]
+                    .as_f64()
+                    .ok_or("missing diff mean")?;
+                if !m.is_finite() {
+                    return Err(format!("invalid RdNBR mean {m}"));
+                }
+                Ok(())
+            },
+        );
+
+        // 5. Sentinel-1 GRD linear-power + S1_FLOOD (Poyang Lake)
+        run_case(
+            "5_s1_linear_power_flood",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S1_GRD".into()),
+                operation: Some("change_detect".into()),
+                index_name: Some("S1_FLOOD".into()),
+                reducer: Some("median".into()),
+                bbox: Some(poyang_bbox),
+                before_start_date: Some("2024-05-01".into()),
+                before_end_date: Some("2024-06-01".into()),
+                after_start_date: Some("2024-07-01".into()),
+                after_end_date: Some("2024-08-01".into()),
+                scale_m: Some(60.0),
+                sar_linear_power: Some(true),
+                ..Default::default()
+            },
+            &|r| {
+                let pre_m = r["stats"]["before"]["mean"]
+                    .as_f64()
+                    .ok_or("missing pre VV mean")?;
+                let diff_m = r["stats"]["diff"]["mean"]
+                    .as_f64()
+                    .ok_or("missing S1_FLOOD mean")?;
+                if !pre_m.is_finite() || !(-40.0..=10.0).contains(&pre_m) {
+                    return Err(format!("unrealistic S1 VV dB mean {pre_m}"));
+                }
+                if !diff_m.is_finite() || !(-30.0..=30.0).contains(&diff_m) {
+                    return Err(format!("unrealistic S1_FLOOD dB diff {diff_m}"));
+                }
+                if r["sar_linear_power"] != true {
+                    return Err("expected sar_linear_power=true".into());
+                }
+                Ok(())
+            },
+        );
+
+        // 6. MODIS MOD11A1 LST_C
+        run_case(
+            "6_modis_mod11a1_lst_c",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("MODIS/061/MOD11A1".into()),
+                operation: Some("index".into()),
+                index_name: Some("LST_C".into()),
+                reducer: Some("median".into()),
+                bbox: Some(beijing_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                scale_m: Some(1000.0),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-20.0..=65.0).contains(&m) {
+                    return Err(format!("unrealistic MODIS LST_C mean {m} C"));
+                }
+                Ok(())
+            },
+        );
+
+        // 6b. MODIS MYD11A1 LST_C
+        run_case(
+            "6b_modis_myd11a1_lst_c",
+            GeeCloudAnalyzeParams {
+                asset_id: Some("MODIS/061/MYD11A1".into()),
+                operation: Some("index".into()),
+                index_name: Some("LST_C".into()),
+                reducer: Some("median".into()),
+                bbox: Some(beijing_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-01".into()),
+                scale_m: Some(1000.0),
+                ..Default::default()
+            },
+            &|r| {
+                let m = r["stats"]["mean"].as_f64().ok_or("missing mean")?;
+                if !m.is_finite() || !(-20.0..=65.0).contains(&m) {
+                    return Err(format!("unrealistic MODIS MYD11A1 LST_C mean {m} C"));
+                }
+                Ok(())
+            },
+        );
+
+        assert!(
+            failures.is_empty(),
+            "P2-S1 live GEE verification failures ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires EOSTAGE_GEE_LIVE_APP_DATA_DIR"]
+    fn live_p2_s2_empty_collection_self_healing() {
+        let raw_vault_dir = std::env::var("EOSTAGE_GEE_LIVE_APP_DATA_DIR")
+            .expect("EOSTAGE_GEE_LIVE_APP_DATA_DIR must be set");
+        let src_app_dir = PathBuf::from(raw_vault_dir.trim());
+        let src_vault = src_app_dir.join("credentials-vault.v1.json");
+        assert!(src_vault.is_file(), "credentials-vault.v1.json not found");
+
+        let tmp_out = std::env::temp_dir().join(format!(
+            "eostage-gee-p2s2-live-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_out);
+        fs::create_dir_all(&tmp_out).unwrap();
+        let _cleanup_guard = TempDirGuard(tmp_out.clone());
+
+        let decrypted_vault = insar_download::read_local_vault_map_readonly(&src_vault)
+            .expect("read source vault")
+            .expect("source vault non-empty");
+        let dst_vault = tmp_out.join("credentials-vault.v1.json");
+        let serialized_vault = serde_json::to_vec_pretty(&decrypted_vault).unwrap();
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&dst_vault)
+                .unwrap();
+            file.write_all(&serialized_vault).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&dst_vault, &serialized_vault).unwrap();
+        }
+        let src_meta = src_app_dir.join("gee_credentials.json");
+        if src_meta.is_file() {
+            let _ = fs::copy(&src_meta, tmp_out.join("gee_credentials.json"));
+        }
+
+        // Intentionally narrow 3-day window with <5% cloud over Hangzhou during rainy season (June 2024)
+        let hangzhou_bbox = [120.10, 30.20, 120.22, 30.30];
+        let t0 = std::time::Instant::now();
+        let res = execute_gee_cloud_analyze(
+            &tmp_out,
+            &GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hangzhou_bbox),
+                start_date: Some("2024-06-20".into()),
+                end_date: Some("2024-06-23".into()),
+                max_cloud: Some(5.0),
+                scale_m: Some(60.0),
+                cloud_mask_mode: Some("auto".into()),
+                ..Default::default()
+            },
+        )
+        .expect("narrow cloudy S2 window should self-heal cleanly");
+        let elapsed_ms = t0.elapsed().as_millis();
+        let healing_log = res["healing_log"].as_array().expect("healing_log array");
+        println!(
+            "[PASS] live_p2_s2_empty_collection_self_healing ({elapsed_ms} ms) qa={} eecu_est={} stats={} healing_log={}",
+            res["qa_mask_method"],
+            res["estimated_eecu_seconds"],
+            res["stats"],
+            serde_json::to_string(healing_log).unwrap_or_default()
+        );
+        assert!(
+            !healing_log.is_empty(),
+            "expected non-empty healing_log on narrow 3-day <5% cloud window"
+        );
+        assert!(res["estimated_eecu_seconds"]
+            .as_f64()
+            .is_some_and(|v| v > 0.0));
+        assert!(res["stats"]["mean"].as_f64().is_some_and(f64::is_finite));
+        insar_agent::run::safe_value(&sanitize_for_agent_trace(&res))
+            .expect("self-healed live response must pass safe_value");
+    }
+
+    #[test]
+    fn p2_s4_restyle_validation_probe_dag_and_trace_sanitization() {
+        // 1. Hex palette validation
+        let norm = validate_hex_palette(&["#F00".to_owned(), "#00FF88".to_owned()])
+            .expect("valid #RGB/#RRGGBB accepted");
+        assert_eq!(norm, vec!["#f00", "#00ff88"]);
+        assert!(validate_hex_palette(&["#fff".to_owned()]).is_err());
+        assert!(validate_hex_palette(&["red".to_owned(), "#00ff00".to_owned()]).is_err());
+        assert!(validate_hex_palette(&["#12345".to_owned(), "#00ff00".to_owned()]).is_err());
+
+        // 2. Stretch range validation
+        assert!(validate_restyle_range(-0.2, 0.8).is_ok());
+        assert!(validate_restyle_range(0.8, 0.8).is_err());
+        assert!(validate_restyle_range(1.0, 0.2).is_err());
+        assert!(validate_restyle_range(f64::NAN, 1.0).is_err());
+
+        // 3. Probe coordinate bounds validation
+        assert!(validate_probe_coords(117.25, 31.85).is_ok());
+        assert!(validate_probe_coords(181.0, 31.85).is_err());
+        assert!(validate_probe_coords(117.25, -91.0).is_err());
+        assert!(validate_probe_coords(f64::INFINITY, 31.85).is_err());
+
+        // 4. Point probe DAG embeds cached expression_dag verbatim without breaking `functionDefinitionValue.body`
+        let cached = json!({
+            "result": "34",
+            "values": {
+                "33": { "constantValue": 0.42 },
+                "34": {
+                    "functionDefinitionValue": {
+                        "argumentNames": ["_img"],
+                        "body": "33"
+                    }
+                }
+            }
+        });
+        let probe = build_point_probe_expression(&cached, 117.25, 31.85, 10.0)
+            .expect("build point probe DAG");
+        let probe_str = probe.to_string();
+        assert!(probe_str.contains("GeometryConstructors.Point"));
+        assert!(probe_str.contains("Reducer.first"));
+        assert!(probe_str.contains("Image.reduceRegion"));
+        assert_eq!(
+            probe["values"]["34"]["functionDefinitionValue"]["body"],
+            "33"
+        );
+        assert!(probe["result"].as_str().unwrap().parse::<usize>().unwrap() > 34);
+        assert!(probe_str.contains("117.25"));
+        assert!(probe_str.contains("31.85"));
+
+        // 5. sanitize_for_agent_trace strips cached expression_dag and vector_geojson
+        let sanitized = sanitize_for_agent_trace(&json!({
+            "ok": true,
+            "artifact_id": "gee-1",
+            "expression_dag": cached,
+            "vector_geojson": { "type": "FeatureCollection", "features": [] },
+        }));
+        assert!(sanitized.get("expression_dag").is_none());
+        assert!(sanitized.get("vector_geojson").is_none());
+        assert_eq!(sanitized["artifact_id"], "gee-1");
+
+        // 5b. BoundedArtifactCache evicts LRU entries at MAX_ARTIFACT_CACHE_ENTRIES and skips session writes
+        {
+            let mut cache = BoundedArtifactCache::default();
+            for i in 0..(MAX_ARTIFACT_CACHE_ENTRIES + 10) {
+                cache.insert(
+                    format!("global-{i}"),
+                    sample_artifact(&format!("global-{i}"), "T"),
+                );
+            }
+            assert_eq!(cache.len(), MAX_ARTIFACT_CACHE_ENTRIES);
+            assert!(cache.get("global-0").is_none());
+            assert!(cache
+                .get(&format!("global-{}", MAX_ARTIFACT_CACHE_ENTRIES + 9))
+                .is_some());
+        }
+
+        // 5c. 1-band Sentinel-1 linear power preserves band name (never renames to "constant")
+        let mut eb_s1 = ExprBuilder::new();
+        let col_s1 = eb_s1.call("ImageCollection.load", &[("id", "0")]);
+        let lin_s1 = eb_s1.composite_s1_linear_power(&col_s1, "median", &["VV".to_owned()]);
+        let dag_s1 = eb_s1.build(&lin_s1);
+        let dag_s1_str = dag_s1.to_string();
+        assert!(
+            dag_s1_str.contains("\"Image.rename\""),
+            "1-band S1 pow must rename back to VV"
+        );
+        let root_node =
+            &dag_s1["values"][dag_s1["result"].as_str().unwrap()]["functionInvocationValue"];
+        assert_eq!(root_node["functionName"], "Image.multiply");
+        let img1_ref = root_node["arguments"]["image1"]["valueReference"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            dag_s1["values"][img1_ref]["functionInvocationValue"]["functionName"], "Image.log10",
+            "log10 must be image1 in outer multiply so output keeps VV band name"
+        );
+
+        // 5d. MOD13Q1 EVI-only composite emits EVI unit instead of hardcoded NDVI
+        let mut eb_mod = ExprBuilder::new();
+        let mod_src = eb_mod.call("Image.constant", &[("value", "0")]);
+        let (_cal_mod, mod_vis) = eb_mod.calibrate_modis_composite_node(
+            "MODIS/061/MOD13Q1",
+            &mod_src,
+            &["EVI".to_owned()],
+        );
+        assert_eq!(mod_vis.map(|(_, _, u)| u), Some("EVI"));
+
+        // 6. Restyle / probe reject artifacts missing expression_dag
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_p2s4_test_{}_{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let legacy = sample_artifact("p2s4-legacy", "Legacy");
+        store_gee_artifact(&tmp, legacy);
+        let restyle_err = execute_gee_restyle_layer(
+            &tmp,
+            None,
+            "p2s4-legacy",
+            Some(0.0),
+            Some(1.0),
+            Some(&["#000000".to_owned(), "#ffffff".to_owned()]),
+        )
+        .expect_err("missing DAG must return explicit error");
+        assert!(restyle_err.contains("GEE_ARTIFACT_MISSING_DAG"));
+        let probe_err = execute_gee_probe_pixel(&tmp, None, "p2s4-legacy", 117.2, 31.8)
+            .expect_err("missing DAG must fail probe loudly");
+        assert!(probe_err.contains("GEE_ARTIFACT_MISSING_DAG"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires EOSTAGE_GEE_LIVE_APP_DATA_DIR"]
+    fn live_p2_s4_restyle_and_probe_pixel() {
+        let Some(live_dir) = std::env::var_os("EOSTAGE_GEE_LIVE_APP_DATA_DIR") else {
+            return;
+        };
+        let app_dir = PathBuf::from(live_dir);
+        let hefei_bbox = [117.18, 31.78, 117.32, 31.90];
+        let t0 = std::time::Instant::now();
+        let analyzed = execute_gee_cloud_analyze(
+            &app_dir,
+            &GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".into()),
+                operation: Some("index".into()),
+                index_name: Some("NDVI".into()),
+                reducer: Some("median".into()),
+                bbox: Some(hefei_bbox),
+                start_date: Some("2024-07-01".into()),
+                end_date: Some("2024-08-31".into()),
+                max_cloud: Some(30.0),
+                scale_m: Some(30.0),
+                cloud_mask_mode: Some("auto".into()),
+                ..Default::default()
+            },
+        )
+        .expect("live analyze for P2-S4");
+        let art_id = analyzed["artifact_id"].as_str().expect("artifact_id");
+        let orig_tile = analyzed["tile_url_template"].as_str().unwrap_or("");
+
+        let t_restyle = std::time::Instant::now();
+        let viridis = vec![
+            "#440154".to_owned(),
+            "#31688e".to_owned(),
+            "#35b779".to_owned(),
+            "#fde725".to_owned(),
+        ];
+        let restyled = execute_gee_restyle_layer(
+            &app_dir,
+            None,
+            art_id,
+            Some(0.0),
+            Some(0.85),
+            Some(&viridis),
+        )
+        .expect("live gee_restyle_layer");
+        let restyle_ms = t_restyle.elapsed().as_millis();
+        let new_tile = restyled["tile_url_template"]
+            .as_str()
+            .expect("new tile URL");
+        assert!(new_tile.starts_with("https://earthengine.googleapis.com/v1/"));
+        assert!(new_tile.contains("/tiles/{z}/{x}/{y}"));
+        assert_ne!(new_tile, orig_tile);
+
+        let t_probe = std::time::Instant::now();
+        let probed = execute_gee_probe_pixel(&app_dir, None, art_id, 117.25, 31.84)
+            .expect("live gee_probe_pixel");
+        let probe_ms = t_probe.elapsed().as_millis();
+        let values = probed["values"].as_object().expect("values map");
+        assert!(
+            !values.is_empty(),
+            "expected finite pixel value at Hefei center"
+        );
+        let ndvi_val = values
+            .get("NDVI")
+            .and_then(Value::as_f64)
+            .expect("NDVI value");
+        assert!((-1.0..=1.0).contains(&ndvi_val));
+
+        println!(
+            "[PASS] live_p2_s4_restyle_and_probe_pixel total={}ms restyle={}ms probe={}ms qa={} ndvi={} legend={}",
+            t0.elapsed().as_millis(),
+            restyle_ms,
+            probe_ms,
+            probed["qa_mask_method"],
+            ndvi_val,
+            restyled["legend_label"]
+        );
+    }
+
+    #[test]
+    fn unit_empty_collection_healing_persists_effective_dates_on_artifact() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-gee-heal-dates-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TempDirGuard(tmp.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        fs::write(
+            tmp.join("network-settings.json"),
+            r#"{"mode":"direct","source_overrides":{"gee":"direct"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("gee_credentials.json"),
+            json!({
+                "project_id": "mock-unit-proj-heal",
+                "api_base_url": format!("http://{addr}"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cred_env = json!({
+            "project_id": "mock-unit-proj-heal",
+            "auth_mode": "oauth_token",
+            "secret": "mock-token-heal",
+        })
+        .to_string();
+        fs::write(
+            tmp.join("credentials-vault.v1.json"),
+            json!({
+                "eostage:earthengine": {
+                    "project_id": "mock-unit-proj-heal",
+                    "secret": cred_env,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                let content_len = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let lower = l.to_ascii_lowercase();
+                                        lower
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() >= pos + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                let resp_json = if first_line.contains("value:compute") {
+                    if body.contains("\"Collection.size\"") {
+                        // Empty for the original narrow window (2024-06-10..2024-06-13);
+                        // non-empty after symmetric +/-7d expansion (2024-06-03..2024-06-20).
+                        if body.contains("2024-06-03") && body.contains("2024-06-20") {
+                            json!({ "result": 4 })
+                        } else {
+                            json!({ "result": 0 })
+                        }
+                    } else if body.contains("\"Image.reduceRegion\"") {
+                        json!({
+                            "result": {
+                                "NDVI_mean": 0.42,
+                                "NDVI_min": 0.12,
+                                "NDVI_max": 0.78,
+                                "NDVI_stdDev": 0.15,
+                                "NDVI_count": 100
+                            }
+                        })
+                    } else {
+                        json!({ "result": 0 })
+                    }
+                } else if first_line.contains("/maps") {
+                    json!({ "name": "projects/mock-unit-proj-heal/maps/healed-map-1" })
+                } else if first_line.contains("computePixels") {
+                    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n";
+                    let resp_hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_bytes.len()
+                    );
+                    let _ = stream.write_all(resp_hdr.as_bytes());
+                    let _ = stream.write_all(png_bytes);
+                    let _ = stream.flush();
+                    continue;
+                } else {
+                    json!({ "result": {} })
+                };
+
+                let resp_body = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let res = execute_gee_cloud_analyze(
+            &tmp,
+            &GeeCloudAnalyzeParams {
+                asset_id: Some("COPERNICUS/S2_SR_HARMONIZED".to_owned()),
+                operation: Some("index".to_owned()),
+                index_name: Some("NDVI".to_owned()),
+                bbox: Some([117.20, 31.78, 117.30, 31.86]),
+                start_date: Some("2024-06-10".to_owned()),
+                end_date: Some("2024-06-13".to_owned()),
+                max_cloud: Some(20.0),
+                scale_m: Some(30.0),
+                cloud_mask_mode: Some("auto".to_owned()),
+                session_scope: Some("sess-heal-dates".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("healed cloud analyze must succeed");
+
+        assert_eq!(res["start_date"], "2024-06-03");
+        assert_eq!(res["end_date"], "2024-06-20");
+        let art_id = res["artifact_id"].as_str().expect("artifact_id");
+        let persisted = load_session_gee_artifact(&tmp, "sess-heal-dates", art_id)
+            .expect("persisted healed artifact");
+        assert_eq!(persisted.start_date.as_deref(), Some("2024-06-03"));
+        assert_eq!(persisted.end_date.as_deref(), Some("2024-06-20"));
+        assert_eq!(
+            persisted
+                .data_layer_record
+                .as_ref()
+                .and_then(|d| d.get("time_range"))
+                .and_then(|t| t.get("start_date"))
+                .and_then(Value::as_str),
+            Some("2024-06-03")
+        );
+        assert_eq!(
+            persisted
+                .data_layer_record
+                .as_ref()
+                .and_then(|d| d.get("time_range"))
+                .and_then(|t| t.get("end_date"))
+                .and_then(Value::as_str),
+            Some("2024-06-20")
+        );
+        drop(srv);
+    }
+
+    #[test]
+    fn unit_restyle_update_never_resurrects_deleted_or_rolled_back_artifact() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-gee-restyle-guard-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TempDirGuard(tmp.clone());
+
+        let mut rec = sample_artifact("art-race-1", "NDVI");
+        rec.expression_dag = Some(json!({
+            "result": "0",
+            "values": { "0": { "constantValue": 0.5 } }
+        }));
+        rec.vis_min = 0.0;
+        rec.vis_max = 1.0;
+        rec.palette = vec!["#000000".to_owned(), "#ffffff".to_owned()];
+
+        // 1. Direct helper: guard rejecting stale session epoch leaves file untouched.
+        store_session_gee_artifact(&tmp, "sess-guard", rec.clone()).unwrap();
+        let mut updated = rec.clone();
+        updated.vis_max = 0.8;
+        let epoch_err = update_existing_artifact_for_scope(
+            &tmp,
+            Some("sess-guard"),
+            updated.clone(),
+            Some(&|| false),
+        )
+        .expect_err("stale session epoch must abort restyle persistence");
+        assert!(epoch_err.contains("GEE_RESTYLE_SESSION_CHANGED"));
+        let still_old = load_session_gee_artifact(&tmp, "sess-guard", "art-race-1").unwrap();
+        assert_eq!(still_old.vis_max, 1.0);
+
+        // 2. Direct helper: deleted artifact file inside existing session dir is never recreated.
+        assert!(remove_session_gee_artifact(
+            &tmp,
+            "sess-guard",
+            "art-race-1"
+        ));
+        let missing_err =
+            update_existing_artifact_for_scope(&tmp, Some("sess-guard"), updated.clone(), None)
+                .expect_err("deleted session artifact must not be recreated");
+        assert!(missing_err.contains("GEE_ARTIFACT_NOT_FOUND"));
+        assert!(load_session_gee_artifact(&tmp, "sess-guard", "art-race-1").is_err());
+
+        // 3. Direct helper: deleted global artifact is never recreated or re-cached.
+        let global_id = store_gee_artifact(&tmp, rec.clone());
+        let global_path = tmp.join("gee_artifacts").join(format!("{global_id}.json"));
+        fs::remove_file(&global_path).unwrap();
+        let global_err = update_existing_artifact_for_scope(&tmp, None, updated.clone(), None)
+            .expect_err("deleted global artifact must not be recreated");
+        assert!(global_err.contains("GEE_ARTIFACT_NOT_FOUND"));
+        assert!(!global_path.exists());
+        assert!(load_gee_artifact(&tmp, &global_id).is_err());
+
+        // 4. End-to-end in-flight restyle: deleting session directory during `/maps` must not resurrect it.
+        let sid_race = "sess-restyle-race";
+        store_session_gee_artifact(&tmp, sid_race, rec).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        fs::write(
+            tmp.join("network-settings.json"),
+            r#"{"mode":"direct","source_overrides":{"gee":"direct"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("gee_credentials.json"),
+            json!({
+                "project_id": "mock-unit-proj-race",
+                "api_base_url": format!("http://{addr}"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cred_env = json!({
+            "project_id": "mock-unit-proj-race",
+            "auth_mode": "oauth_token",
+            "secret": "mock-token-race",
+        })
+        .to_string();
+        fs::write(
+            tmp.join("credentials-vault.v1.json"),
+            json!({
+                "eostage:earthengine": {
+                    "project_id": "mock-unit-proj-race",
+                    "secret": cred_env,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let session_dir = tmp.join("sessions").join(sid_race);
+        let session_dir_srv = session_dir.clone();
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        // Simulate concurrent session deletion / rollback while `/maps` is in flight.
+                        let _ = fs::remove_dir_all(&session_dir_srv);
+                        clear_session_artifact_cache(sid_race);
+                        let resp_body =
+                            r#"{"name":"projects/mock-unit-proj-race/maps/late-map-1"}"#.to_owned();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        return true;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return false;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        });
+
+        let race_err = execute_gee_restyle_layer_guarded(
+            &tmp,
+            Some(sid_race),
+            "art-race-1",
+            Some(0.1),
+            Some(0.9),
+            Some(&["#111111".to_owned(), "#eeeeee".to_owned()]),
+            Some(&|| true),
+        )
+        .expect_err("in-flight restyle after session delete must fail instead of resurrecting");
+        assert!(
+            srv.join().unwrap(),
+            "mock /maps server must have received request"
+        );
+        assert!(race_err.contains("GEE_ARTIFACT_NOT_FOUND"));
+        assert!(
+            !session_dir.exists(),
+            "deleted session directory must not be recreated by in-flight restyle"
+        );
+        assert!(load_session_gee_artifact(&tmp, sid_race, "art-race-1").is_err());
     }
 }
