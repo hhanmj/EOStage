@@ -2562,3 +2562,270 @@ test("P1-1: quota confirmation download posts session id and originating event s
   assert.equal(dlCall.origin_event_seq, 15);
   assert.equal(dlCall.origin_run_id, "run-quota");
 });
+
+test("P2-S4: GeeLayerStackHud dynamic restyle updates store & validates range, probe button toggles", async () => {
+  const calls: Array<Record<string, any>> = [];
+  setGeeQueryInvokerForTest(async (req) => {
+    calls.push(req);
+    if (req.dataset === "gee_restyle_layer") {
+      return {
+        ok: true,
+        dataset: "gee_restyle_layer",
+        artifact_id: req.gee_params.artifact_id,
+        tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
+        vis_min: req.gee_params.vis_min,
+        vis_max: req.gee_params.vis_max,
+        palette: req.gee_params.palette,
+        legend_label: "0.00 – 0.85 NDVI",
+      };
+    }
+    return { ok: true };
+  });
+
+  pushGeeMapLayer(
+    {
+      id: "art-restyle-1",
+      artifactId: "art-restyle-1",
+      title: "Hefei NDVI 2024",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "index",
+      bbox: [117.18, 31.78, 117.32, 31.90],
+      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/orig/tiles/{z}/{x}/{y}",
+      visMin: -0.2,
+      visMax: 0.8,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+    },
+    false,
+    "agent:sess-p2s4"
+  );
+
+  let probeToggled = 0;
+  const view = render(
+    <GeeLayerStackHud
+      workspaceId="agent:sess-p2s4"
+      probeModeActive={false}
+      onToggleProbeMode={() => {
+        probeToggled += 1;
+      }}
+    />
+  );
+
+  fireEvent.click(view.getByTestId("gee-toggle-probe-btn"));
+  assert.equal(probeToggled, 1);
+
+  fireEvent.click(view.getByTestId("gee-restyle-toggle-art-restyle-1"));
+  assert.ok(view.getByTestId("gee-restyle-panel-art-restyle-1"));
+
+  // Invalid range must show alert and skip backend call
+  fireEvent.change(view.getByTestId("gee-restyle-min-art-restyle-1"), { target: { value: "0.9" } });
+  fireEvent.change(view.getByTestId("gee-restyle-max-art-restyle-1"), { target: { value: "0.5" } });
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-restyle-apply-art-restyle-1"));
+  });
+  assert.equal(calls.length, 0);
+  assert.ok(view.getByRole("alert"));
+
+  // Valid range + Viridis preset calls gee_restyle_layer with session_id and updates store
+  fireEvent.change(view.getByTestId("gee-restyle-min-art-restyle-1"), { target: { value: "0.0" } });
+  fireEvent.change(view.getByTestId("gee-restyle-max-art-restyle-1"), { target: { value: "0.85" } });
+  await act(async () => {
+    fireEvent.click(view.getByTestId("gee-restyle-palette-viridis"));
+  });
+  await settle(40);
+  const restyleCall = calls.find((c) => c.dataset === "gee_restyle_layer");
+  assert.ok(restyleCall, "gee_restyle_layer must be called");
+  assert.equal(restyleCall.session_id, "sess-p2s4");
+  assert.equal(restyleCall.gee_params.artifact_id, "art-restyle-1");
+  assert.equal(restyleCall.gee_params.vis_min, 0);
+  assert.equal(restyleCall.gee_params.vis_max, 0.85);
+  const updated = getGeeLayerStoreSnapshot("agent:sess-p2s4").layers[0];
+  assert.equal(
+    updated.tileUrlTemplate,
+    "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}"
+  );
+  assert.equal(updated.visMin, 0);
+  assert.equal(updated.visMax, 0.85);
+  assert.deepEqual(updated.palette, ["#440154", "#31688e", "#35b779", "#fde725"]);
+});
+
+test("P2-S4: GeeScriptConfirmCard renders healing log and EECU badge", async () => {
+  setGeeQueryInvokerForTest(async (req) => {
+    if (req.dataset === "gee_artifact_get") {
+      return {
+        artifact_id: "art-heal-1",
+        title: "Hangzhou NDVI",
+        dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index",
+        bbox: [120.1, 30.2, 120.22, 30.3],
+        vis_min: -0.2,
+        vis_max: 0.9,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+        stats: { mean: 0.41 },
+        estimated_eecu_seconds: 12.34,
+        healing_log: [
+          { action: "relax_cloud_threshold", error_class: "EmptyCollection", detail: { to: 85 } },
+          { action: "expand_date_window", error_class: "EmptyCollection", detail: { delta_days: 7 } },
+          { action: "escalate_tile_scale", error_class: "MemoryLimitExceeded", detail: { to: 4 } },
+        ],
+        created_at: 1700000000,
+      };
+    }
+    return { ok: true };
+  });
+
+  const view = render(
+    <GeeScriptConfirmCard
+      toolId="gee_cloud_analyze"
+      summary={{
+        ok: true,
+        artifact_id: "art-heal-1",
+        title: "Hangzhou NDVI",
+        stats: { mean: 0.41 },
+      }}
+    />
+  );
+  await settle(60);
+  const strip = view.getByTestId("gee-healing-strip");
+  assert.ok(strip.textContent?.includes("85%"));
+  assert.ok(strip.textContent?.includes("±7"));
+  assert.ok(strip.textContent?.includes("tileScale -> 4"));
+  const badge = view.getByTestId("gee-eecu-badge");
+  assert.ok(badge.textContent?.includes("12.34"));
+});
+
+test("P1-1/P2-2: RGB composite restyle omits paletteColors and stale restyle completion never clobbers another layer", async () => {
+  const calls: Array<Record<string, any>> = [];
+  let resolveA!: (val: any) => void;
+  setGeeQueryInvokerForTest(async (req) => {
+    calls.push(req);
+    if (req.dataset === "gee_restyle_layer" && req.gee_params.artifact_id === "rgb-layer-a") {
+      return await new Promise((resolve) => {
+        resolveA = resolve;
+      });
+    }
+    return {
+      ok: true,
+      dataset: "gee_restyle_layer",
+      artifact_id: req.gee_params.artifact_id,
+      tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-new/tiles/{z}/{x}/{y}",
+      vis_min: req.gee_params.vis_min,
+      vis_max: req.gee_params.vis_max,
+      palette: req.gee_params.palette ?? [],
+      legend_label: "100 – 3500 DN",
+    };
+  });
+
+  pushGeeMapLayer(
+    {
+      id: "rgb-layer-a",
+      artifactId: "rgb-layer-a",
+      title: "S2 True Color RGB",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "composite",
+      bbox: [117.1, 31.7, 117.3, 31.9],
+      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-old/tiles/{z}/{x}/{y}",
+      visMin: 0,
+      visMax: 3000,
+      palette: [],
+      unit: "DN",
+    },
+    false,
+    "agent:sess-rgb"
+  );
+  pushGeeMapLayer(
+    {
+      id: "ndvi-layer-b",
+      artifactId: "ndvi-layer-b",
+      title: "Hefei NDVI",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "index",
+      bbox: [117.1, 31.7, 117.3, 31.9],
+      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/ndvi-old/tiles/{z}/{x}/{y}",
+      visMin: -0.2,
+      visMax: 0.8,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+    },
+    false,
+    "agent:sess-rgb"
+  );
+
+  const view = render(<GeeLayerStackHud workspaceId="agent:sess-rgb" />);
+
+  // RGB composite must NOT render single-band palette presets or send `palette`
+  fireEvent.click(view.getByTestId("gee-restyle-toggle-rgb-layer-a"));
+  assert.equal(view.queryByTestId("gee-restyle-palette-viridis"), null);
+  fireEvent.change(view.getByTestId("gee-restyle-min-rgb-layer-a"), { target: { value: "100" } });
+  fireEvent.change(view.getByTestId("gee-restyle-max-rgb-layer-a"), { target: { value: "3500" } });
+  fireEvent.click(view.getByTestId("gee-restyle-apply-rgb-layer-a"));
+  await settle(20);
+  const callA = calls.find((c) => c.gee_params?.artifact_id === "rgb-layer-a");
+  assert.ok(callA, "RGB restyle request must be sent");
+  assert.equal(callA.gee_params.palette, undefined, "RGB composite must NOT send paletteColors");
+
+  // Switch to Layer B while Layer A request is still in flight
+  fireEvent.click(view.getByTestId("gee-restyle-toggle-ndvi-layer-b"));
+  assert.equal(
+    (view.getByTestId("gee-restyle-min-ndvi-layer-b") as HTMLInputElement).value,
+    "-0.20"
+  );
+
+  // Now resolve stale Layer A response: Layer A store updates, Layer B form inputs stay intact!
+  await act(async () => {
+    resolveA({
+      ok: true,
+      dataset: "gee_restyle_layer",
+      artifact_id: "rgb-layer-a",
+      tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-late/tiles/{z}/{x}/{y}",
+      vis_min: 100,
+      vis_max: 3500,
+      palette: [],
+      legend_label: "100 – 3500 DN",
+    });
+  });
+  await settle(20);
+  assert.equal(
+    (view.getByTestId("gee-restyle-min-ndvi-layer-b") as HTMLInputElement).value,
+    "-0.20",
+    "late Layer A response must not overwrite Layer B drawer inputs"
+  );
+  const updatedA = getGeeLayerStoreSnapshot("agent:sess-rgb").layers.find((l) => l.id === "rgb-layer-a");
+  assert.equal(
+    updatedA?.tileUrlTemplate,
+    "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-late/tiles/{z}/{x}/{y}"
+  );
+});
+
+test("GeeLayerStackHud excludes change-detection before/after period layers from artifact-level restyling", async () => {
+  const ws = "agent:sess-swipe-restyle";
+  const diffRecord = {
+    artifact_id: "chg-art-1",
+    title: "NDVI 前后两期变化",
+    dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+    operation: "change_detect",
+    bbox: [117.2, 31.78, 117.34, 31.89],
+    start_date: "2024-06-01",
+    end_date: "2025-06-30",
+    tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/diff/tiles/{z}/{x}/{y}",
+    before_tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/before/tiles/{z}/{x}/{y}",
+    after_tile_url_template: "https://earthengine.googleapis.com/v1/projects/p/maps/after/tiles/{z}/{x}/{y}",
+    vis_min: -0.5,
+    vis_max: 0.5,
+    palette: ["#b2182b", "#f7f7f7", "#2166ac"],
+    unit: "ΔNDVI",
+    stats: {},
+    created_at: 1,
+  };
+  pushGeeArtifactToMap(diffRecord, "swipe", ws, { autoZoom: false });
+  pushGeeArtifactToMap(diffRecord, "single", ws, { autoZoom: false });
+
+  const view = render(<GeeLayerStackHud workspaceId={ws} />);
+  await settle(20);
+  // Period layers share the diff artifact ID and must not expose artifact-level restyling.
+  assert.equal(view.queryByTestId("gee-restyle-toggle-chg-art-1-before"), null);
+  assert.equal(view.queryByTestId("gee-restyle-toggle-chg-art-1-after"), null);
+  // Primary diff/composite layer retains artifact-level restyling.
+  assert.ok(view.getByTestId("gee-restyle-toggle-chg-art-1"));
+});

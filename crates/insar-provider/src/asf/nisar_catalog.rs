@@ -701,42 +701,93 @@ pub fn umm_additional_attr<'a>(umm: &'a Value, attr_name: &str) -> Option<&'a st
         .filter(|s| !s.is_empty())
 }
 
+/// Closes a ring of UMM-G `Points` and returns its `[lon, lat]` coordinates.
+fn umm_ring(points: &Value) -> Vec<Value> {
+    let mut ring: Vec<Value> = Vec::new();
+    let Some(points) = points.as_array() else {
+        return ring;
+    };
+    for pt in points {
+        if let (Some(lon), Some(lat)) = (
+            pt.get("Longitude").and_then(Value::as_f64),
+            pt.get("Latitude").and_then(Value::as_f64),
+        ) {
+            ring.push(json!([lon, lat]));
+        }
+    }
+    if ring.len() >= 3 && ring.first() != ring.last() {
+        if let Some(first) = ring.first().cloned() {
+            ring.push(first);
+        }
+    }
+    if ring.len() >= 4 {
+        ring
+    } else {
+        Vec::new()
+    }
+}
+
+/// Every polygon of a UMM-G `HorizontalSpatialDomain/Geometry`: each GPolygon
+/// keeps its boundary ring plus any `ExclusiveZone.Boundaries` holes. SWOT
+/// KaRIn granules publish one polygon per swath, so shape intersections must
+/// consider all of them rather than the first one only.
 pub fn umm_spatial_polygon_and_bbox(umm: &Value, fallback_bbox: [f64; 4]) -> ([f64; 4], Value) {
-    let mut poly_coords = Vec::new();
+    let mut polygons: Vec<Vec<Value>> = Vec::new();
     let mut min_lon = f64::INFINITY;
     let mut min_lat = f64::INFINITY;
     let mut max_lon = f64::NEG_INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
-
-    if let Some(points) = umm
-        .pointer("/SpatialExtent/HorizontalSpatialDomain/Geometry/GPolygons/0/Boundary/Points")
-        .and_then(Value::as_array)
-    {
-        for pt in points {
+    let mut extend_bounds = |ring: &[Value]| {
+        for pt in ring {
             if let (Some(lon), Some(lat)) = (
-                pt.get("Longitude").and_then(Value::as_f64),
-                pt.get("Latitude").and_then(Value::as_f64),
+                pt.get(0).and_then(Value::as_f64),
+                pt.get(1).and_then(Value::as_f64),
             ) {
                 min_lon = min_lon.min(lon);
                 max_lon = max_lon.max(lon);
                 min_lat = min_lat.min(lat);
                 max_lat = max_lat.max(lat);
-                poly_coords.push(json!([lon, lat]));
             }
         }
-    }
+    };
 
-    if poly_coords.len() >= 3 && poly_coords.first() != poly_coords.last() {
-        if let Some(first) = poly_coords.first().cloned() {
-            poly_coords.push(first);
+    if let Some(gpolygons) = umm
+        .pointer("/SpatialExtent/HorizontalSpatialDomain/Geometry/GPolygons")
+        .and_then(Value::as_array)
+    {
+        for polygon in gpolygons {
+            let outer = polygon
+                .pointer("/Boundary/Points")
+                .map(umm_ring)
+                .unwrap_or_default();
+            if outer.is_empty() {
+                continue;
+            }
+            extend_bounds(&outer);
+            let mut rings = vec![Value::Array(outer)];
+            if let Some(boundaries) = polygon
+                .pointer("/ExclusiveZone/Boundaries")
+                .and_then(Value::as_array)
+            {
+                for boundary in boundaries {
+                    let hole = boundary.get("Points").map(umm_ring).unwrap_or_default();
+                    if !hole.is_empty() {
+                        rings.push(Value::Array(hole));
+                    }
+                }
+            }
+            polygons.push(rings);
         }
     }
 
-    if poly_coords.len() >= 4 && min_lon.is_finite() && min_lat.is_finite() {
-        return (
-            [min_lon, min_lat, max_lon, max_lat],
-            json!({ "type": "Polygon", "coordinates": [poly_coords] }),
-        );
+    if !polygons.is_empty() && min_lon.is_finite() && min_lat.is_finite() {
+        let bbox = [min_lon, min_lat, max_lon, max_lat];
+        let geometry = if polygons.len() == 1 {
+            json!({ "type": "Polygon", "coordinates": polygons.remove(0) })
+        } else {
+            json!({ "type": "MultiPolygon", "coordinates": polygons })
+        };
+        return (bbox, geometry);
     }
 
     if let Some(rect) =
