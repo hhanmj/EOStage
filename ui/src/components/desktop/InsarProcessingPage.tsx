@@ -82,9 +82,10 @@ import {
 } from "./InsarInversionTab";
 import { Hyp3JobsPanel } from "./Hyp3JobsPanel";
 import {
-  InsarWorkflowPhase1Rail,
+  InsarWorkflowStepper,
   type InsarModuleKey,
-} from "./InsarWorkflowPhase1Rail";
+} from "./InsarWorkflowStepper";
+import { InsarMapPreview } from "./InsarMapPreview";
 import {
   InsarAssistantDrawer,
   type InsarAssistantBridgeSlice,
@@ -397,7 +398,7 @@ export function InsarProcessingPage({
   const [insarIncludeWrappedPhase, setInsarIncludeWrappedPhase] = useState<boolean>(false);
   const [insarWaterMask, setInsarWaterMask] = useState<boolean>(false);
   const [composeRightPaneOpen, setComposeRightPaneOpen] = useState<boolean>(true);
-  const [workflowSidebarOpen, setWorkflowSidebarOpen] = useState<boolean>(true);
+  const [step01VisualMode, setStep01VisualMode] = useState<"network" | "map">("network");
   const [betaBannerDismissed, setBetaBannerDismissed] = useState<boolean>(false);
 
   // INSAR_ISCE_BURST & INSAR_ISCE_MULTI_BURST parameters
@@ -1760,55 +1761,29 @@ export function InsarProcessingPage({
       data-testid="insar-processing-page"
       className="flex flex-1 min-w-0 h-full overflow-hidden bg-sp-surface text-sp-text"
     >
-      {/* Unified Left Modular Sidebar across all 5 steps (00 Prerequisite Monitor + 01-05 Steps) */}
-      {workflowSidebarOpen && (
-        <aside
-          data-testid="insar-workflow-sidebar"
-          className="w-[240px] xl:w-[252px] shrink-0 border-r border-sp-line bg-sp-canvas flex flex-col min-h-0 overflow-hidden"
-        >
-          <div className="flex-1 min-h-0 overflow-y-auto">
-            <InsarWorkflowPhase1Rail
-              activeModule={activeModule}
-              onSelectModule={(mod) => setActiveModule(mod)}
-              earthdataReady={earthdataReady}
-              creditsSummary={creditsSummary}
-              mintpyReady={effectiveMintpyReady}
-              mintpyLabel={effectiveMintpyLabel}
-              probingMintpy={effectiveProbingMintpy}
-              onOpenAccountSettings={onOpenAccountSettings}
-              onOpenRuntimeSettings={onOpenRuntimeSettings}
-              stagedCount={scenes.length}
-              activePairCount={activePairCount}
-              succeededJobCount={succeededJobCount}
-              activeCloudJobCount={activeCloudJobCount}
-              stackCount={effectiveStackCount}
-              activeStackName={inversionRuntime?.activeStackName ?? null}
-              pipelineState={inversionRuntime?.pipelineState ?? null}
-              hasResults={Boolean(inversionRuntime?.hasResults)}
-              resultMeta={inversionRuntime?.resultMeta ?? null}
-            />
-          </div>
-        </aside>
-      )}
-
-      {/* Main Column: Single Slim Context Header + Focused Single-Module Workspace */}
+      {/* Main Column: Top Horizontal Stepper + Single Slim Context Header + Focused Single-Module Workspace */}
       <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden bg-sp-surface">
+        <InsarWorkflowStepper
+          activeModule={activeModule}
+          onSelectModule={(mod) => setActiveModule(mod)}
+          earthdataReady={earthdataReady}
+          creditsSummary={creditsSummary}
+          mintpyReady={effectiveMintpyReady}
+          mintpyLabel={effectiveMintpyLabel}
+          probingMintpy={effectiveProbingMintpy}
+          onOpenAccountSettings={onOpenAccountSettings}
+          onOpenRuntimeSettings={onOpenRuntimeSettings}
+          stagedCount={scenes.length}
+          activePairCount={activePairCount}
+          succeededJobCount={succeededJobCount}
+          activeCloudJobCount={activeCloudJobCount}
+          stackCount={effectiveStackCount}
+          pipelineState={inversionRuntime?.pipelineState ?? null}
+          hasResults={Boolean(inversionRuntime?.hasResults)}
+        />
+
         <header className="h-10 shrink-0 border-b border-sp-line bg-sp-canvas/70 px-3 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <button
-              type="button"
-              data-testid="insar-workflow-sidebar-toggle-btn"
-              onClick={() => setWorkflowSidebarOpen((prev) => !prev)}
-              title={t("panels.hyp3.toggleWorkflowRailLabel")}
-              aria-label={t("panels.hyp3.toggleWorkflowRailLabel")}
-              className="eo-settings-btn-secondary h-7 w-7 !px-0 shrink-0"
-            >
-              {workflowSidebarOpen ? (
-                <PanelLeftClose className="h-3.5 w-3.5" strokeWidth={1.75} />
-              ) : (
-                <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
-              )}
-            </button>
             <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-sp-text-secondary shrink-0">
               {activeModule}
             </span>
@@ -2147,6 +2122,15 @@ export function InsarProcessingPage({
                 >
                   <Cloud className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>{t("panels.hyp3.composeSubviewJobs")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="insar-empty-import-stack-btn"
+                  onClick={() => setActiveModule("03")}
+                  className="eo-settings-btn-secondary h-8"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t("panels.hyp3.emptyImportExistingStackBtn")}</span>
                 </button>
               </div>
             </div>
@@ -2499,8 +2483,46 @@ export function InsarProcessingPage({
                       )}
                     </div>
 
-                    {/* Journal-grade Baseline Network Visualization */}
-                    {baselineNetwork && (
+                    {/* Phase 3 Step 01 View Switcher: Baseline Network Plot | Embedded MapLibre Footprints */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div
+                        role="tablist"
+                        aria-label={t("panels.hyp3.step01ViewNetwork")}
+                        className="eo-segmented-track"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={step01VisualMode === "network"}
+                          data-active={step01VisualMode === "network"}
+                          data-testid="insar-step01-view-network-btn"
+                          onClick={() => setStep01VisualMode("network")}
+                          className="eo-segmented-pill whitespace-nowrap"
+                        >
+                          {t("panels.hyp3.step01ViewNetwork")}
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={step01VisualMode === "map"}
+                          data-active={step01VisualMode === "map"}
+                          data-testid="insar-step01-view-map-btn"
+                          onClick={() => setStep01VisualMode("map")}
+                          className="eo-segmented-pill whitespace-nowrap"
+                        >
+                          {t("panels.hyp3.step01ViewMap")}
+                        </button>
+                      </div>
+                    </div>
+
+                    {step01VisualMode === "map" ? (
+                      <InsarMapPreview
+                        active={active && activeTab === "compose" && composeView === "plan"}
+                        testId="insar-step01-map-preview"
+                        className="h-[320px]"
+                        scenes={scenes}
+                      />
+                    ) : baselineNetwork ? (
                       <InsarBaselineNetworkChart
                         network={baselineNetwork}
                         secondaryNetwork={secondaryBaselineNetwork}
@@ -2533,7 +2555,7 @@ export function InsarProcessingPage({
                         onTogglePairIds={handleTogglePairIds}
                         onDiagnoseNetwork={() => triggerAssistantScenario("network")}
                       />
-                    )}
+                    ) : null}
 
                     {/* Compact Monospace Interferogram Pair Manifest */}
                     <div className="rounded-sp-md border border-sp-line bg-sp-surface overflow-hidden">

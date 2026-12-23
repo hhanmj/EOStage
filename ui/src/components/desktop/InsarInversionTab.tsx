@@ -2561,6 +2561,7 @@ export function InsarInversionTab({
               lastExportInfo={lastExportInfo}
               onPreviewExportOnMap={onPreviewExportOnMap}
               onReturnToStep04={() => selectSubStep("04")}
+              mapActive={active && pageActive && currentStep === "05"}
               onPushToMap={
                 onPushToMap
                   ? () => {

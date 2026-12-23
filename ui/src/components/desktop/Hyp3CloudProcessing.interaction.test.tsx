@@ -2776,21 +2776,17 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
       })
     );
 
-    // 1. Starts cleanly on Step 01 with the persistent vertical left rail
+    // 1. Starts cleanly on Step 01 with the Phase 3 top horizontal stepper (no left 240px sidebar)
     await waitFor(() => {
-      assert.ok(view.getByTestId("insar-workflow-sidebar") !== null);
+      assert.ok(view.getByTestId("insar-workflow-stepper") !== null);
+      assert.equal(view.queryByTestId("insar-workflow-sidebar"), null);
       assert.ok(view.getByTestId("insar-compose-subview-plan") !== null);
       assert.ok(view.getByTestId("insar-compose-subview-jobs") !== null);
       assert.ok(view.getByTestId("insar-module-03-btn") !== null);
       assert.ok(view.getByTestId("insar-module-04-btn") !== null);
       assert.ok(view.getByTestId("insar-module-05-btn") !== null);
+      assert.ok(view.getByTestId("insar-env-status-panel") !== null);
     });
-
-    // Toggle sidebar off & back on
-    fireEvent.click(view.getByTestId("insar-workflow-sidebar-toggle-btn"));
-    assert.ok(view.queryByTestId("insar-workflow-sidebar") === null);
-    fireEvent.click(view.getByTestId("insar-workflow-sidebar-toggle-btn"));
-    assert.ok(view.queryByTestId("insar-workflow-sidebar") !== null);
 
     // 2. Step 02 Cloud Jobs shows only Jobs canvas
     fireEvent.click(view.getByTestId("insar-compose-subview-jobs"));

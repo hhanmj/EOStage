@@ -34,6 +34,7 @@ import {
 } from "@/lib/insarMintpyPlot";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
+import { InsarMapPreview } from "./InsarMapPreview";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { Hyp3MintpyTropoMethod } from "@/shell/api/hyp3";
 
@@ -163,6 +164,8 @@ export interface InsarMintpyResultPanelProps {
   onReturnToStep04?: () => void;
   /** Open the docked InSAR Assistant to interpret velocity/quality results. */
   onInterpretResults?: () => void;
+  /** Whether Step 05 is currently visible (unmounts embedded MapLibre when inactive). */
+  mapActive?: boolean;
 }
 
 export function InsarMintpyResultPanel({
@@ -200,6 +203,7 @@ export function InsarMintpyResultPanel({
   onPreviewExportOnMap,
   onReturnToStep04,
   onInterpretResults,
+  mapActive = true,
 }: InsarMintpyResultPanelProps) {
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -215,6 +219,23 @@ export function InsarMintpyResultPanel({
   const [pinnedPoints, setPinnedPoints] = useState<PinnedPixelSeriesInput[]>([]);
   const [hoveredEpochIdx, setHoveredEpochIdx] = useState<number | null>(null);
   const [showDataTable, setShowDataTable] = useState(false);
+  const hasOverlay = Boolean(
+    overview.map_overlay_png_data_url &&
+      overview.map_overlay_bounds_latlon &&
+      overview.map_overlay_bounds_latlon.length === 4,
+  );
+  const hasWebGL = useMemo(() => {
+    if (typeof document === "undefined") return false;
+    try {
+      const c = document.createElement("canvas");
+      return Boolean(c.getContext("webgl2") || c.getContext("webgl"));
+    } catch {
+      return false;
+    }
+  }, []);
+  const [velocityViewMode, setVelocityViewMode] = useState<"map" | "static">(() =>
+    hasOverlay && hasWebGL ? "map" : "static",
+  );
 
   const nRows = overview.shape?.[0] ?? 0;
   const nCols = overview.shape?.[1] ?? 0;
@@ -546,12 +567,42 @@ export function InsarMintpyResultPanel({
         {/* Left: Spatial Velocity Field + Zoom/Pan + Coord Jump */}
         <div className="space-y-3 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            {/* Zoom Segmented Control */}
+            {/* Zoom Segmented Control + Phase 3 Map/Static Toggle */}
             <div className="flex items-center gap-2">
+              {hasOverlay && (
+                <div
+                  role="tablist"
+                  aria-label={t("panels.hyp3.step05ViewMap")}
+                  className="eo-segmented-track"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={velocityViewMode === "map"}
+                    data-active={velocityViewMode === "map"}
+                    data-testid="insar-step05-view-map-btn"
+                    onClick={() => setVelocityViewMode("map")}
+                    className="eo-segmented-pill whitespace-nowrap"
+                  >
+                    {t("panels.hyp3.step05ViewMap")}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={velocityViewMode === "static"}
+                    data-active={velocityViewMode === "static"}
+                    data-testid="insar-step05-view-static-btn"
+                    onClick={() => setVelocityViewMode("static")}
+                    className="eo-segmented-pill whitespace-nowrap"
+                  >
+                    {t("panels.hyp3.step05ViewStatic")}
+                  </button>
+                </div>
+              )}
               <div
                 role="tablist"
                 aria-label={t("panels.hyp3.inversionZoomLabel")}
-                className="eo-segmented-track"
+                className={cn("eo-segmented-track", velocityViewMode === "map" && hasOverlay && "hidden")}
               >
                 {([1, 2, 4] as const).map((z) => (
                   <button
@@ -610,6 +661,22 @@ export function InsarMintpyResultPanel({
           )}
 
           {/* Velocity Viewport Container */}
+          {velocityViewMode === "map" && hasOverlay ? (
+            <InsarMapPreview
+              active={mapActive}
+              testId="insar-step05-map-preview"
+              className="h-[340px]"
+              overlayDataUrl={overview.map_overlay_png_data_url ?? null}
+              overlayBoundsLatLon={overview.map_overlay_bounds_latlon ?? null}
+              referenceLat={overview.reference_lat ?? null}
+              referenceLon={overview.reference_lon ?? null}
+              activePixelLat={pixelData?.status === "ok" ? (pixelData.lat ?? null) : null}
+              activePixelLon={pixelData?.status === "ok" ? (pixelData.lon ?? null) : null}
+              onClickLatLon={(lat, lon) => {
+                if (onPickLatLon) onPickLatLon(lat, lon);
+              }}
+            />
+          ) : (
           <div
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
@@ -715,6 +782,7 @@ export function InsarMintpyResultPanel({
               </div>
             )}
           </div>
+          )}
 
           {/* RdBu_r Legend + Sign Convention + Spatial Stats */}
           <div className="space-y-2">

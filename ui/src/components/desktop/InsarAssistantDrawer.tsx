@@ -1306,8 +1306,8 @@ export function InsarAssistantDrawer({
       className={cn(
         "relative flex h-full shrink-0 flex-col border-l border-sp-line bg-sp-surface overflow-hidden transition-[width] duration-150 ease-out",
         expanded
-          ? "w-[480px] max-w-[min(480px,calc(100%-240px))]"
-          : "w-[360px] xl:w-[400px] max-w-[min(400px,calc(100%-240px))]",
+          ? "w-[480px] max-w-[min(480px,calc(100%-120px))]"
+          : "w-[360px] xl:w-[400px] max-w-[min(400px,calc(100%-120px))]",
       )}
     >
       {/* 顶栏：标题 + 步骤徽标 + 临时态 + 工具按钮 */}
