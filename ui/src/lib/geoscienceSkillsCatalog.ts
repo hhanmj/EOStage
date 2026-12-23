@@ -761,7 +761,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "解释 NISAR RSLC HDF5 HTTP Range 裁剪产物与原始整景归档在元数据与科学血缘上的区别"
     ],
     "fileCount": 4,
-    "totalBytes": 4066,
+    "totalBytes": 4297,
     "files": [
       {
         "path": "LICENSE.txt",
@@ -770,7 +770,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "SKILL.md",
-        "sizeBytes": 2828,
+        "sizeBytes": 3059,
         "kind": "skill_md"
       },
       {

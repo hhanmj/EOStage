@@ -1080,7 +1080,9 @@ fn catalog_dataset_family(logical_dataset: &str) -> CatalogDatasetFamily {
         CatalogDatasetFamily::LandsatC2L2
     } else if trimmed == "optical.hls.l30.v2" || trimmed == "optical.hls.s30.v2" {
         CatalogDatasetFamily::Hls
-    } else if trimmed == "sar.nisar.l.rslc.provisional.v1" {
+    } else if trimmed == "sar.nisar.l.rslc.provisional.v1"
+        || trimmed == "sar.nisar.l.rslc.validated.v1"
+    {
         CatalogDatasetFamily::Nisar
     } else if trimmed == "sar.alos-2.palsar-2.scansar.l1.1.v1" {
         CatalogDatasetFamily::Alos2

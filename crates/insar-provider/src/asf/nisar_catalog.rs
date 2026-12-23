@@ -594,7 +594,7 @@ pub fn build_cmr_umm_search_url_with_orbit(
     url
 }
 
-fn canonical_nisar_acquisition_key(granule_id: &str) -> Option<String> {
+pub(crate) fn canonical_nisar_acquisition_key(granule_id: &str) -> Option<String> {
     let stem = granule_id.strip_suffix(".h5").unwrap_or(granule_id);
     let parts: Vec<&str> = stem.split('_').collect();
     if parts.first().copied() != Some("NISAR") || parts.len() <= 5 {
