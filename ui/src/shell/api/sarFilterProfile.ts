@@ -1176,6 +1176,7 @@ export function isNisarLogicalResourceId(resourceId?: string | null): boolean {
   return (
     norm === "science.nisar.l.v1" ||
     norm === "science.nisar.s.v1" ||
+    norm === "science.nisar.l.rslc.validated.v1" ||
     norm === "science.nisar.l.rslc.provisional.v1" ||
     norm === "science.nisar.s.ssar.rslc.v1" ||
     norm === "science.nisar.s.rslc.v1" ||

@@ -23,6 +23,7 @@ import {
 } from "../lib/mapLayerStore";
 import {
   pushGeeMapLayer,
+  updateGeeMapLayer,
   zoomToGeeBbox,
   resetGeeLayerStoreForTest,
   setGeeSwipeState,
@@ -3242,5 +3243,139 @@ test("consecutive image overlay rejections across hover resync while getPreviewA
     cleanup();
     clearAllTopToastsForTest();
     clearTestDesktopShellBridge();
+  }
+});
+
+test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTemplate changes on the same layer id", async () => {
+  const globe = fakeRuntime(true);
+  resetGeeLayerStoreForTest();
+  try {
+    pushGeeMapLayer(
+      {
+        id: "restyle-map-1",
+        artifactId: "restyle-map-1",
+        title: "Hefei NDVI",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index",
+        bbox: [110, 30, 111, 31],
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/old/tiles/{z}/{x}/{y}",
+        visMin: -0.2,
+        visMax: 0.8,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+      },
+      false,
+      "manual",
+    );
+    render(<Harness globe={globe} />);
+    await waitFor(() => {
+      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
+      assert.ok(src, "initial GEE raster source must mount");
+      assert.deepEqual(src.tiles, [
+        "https://earthengine.googleapis.com/v1/projects/p/maps/old/tiles/{z}/{x}/{y}",
+      ]);
+    });
+
+    await act(async () => {
+      updateGeeMapLayer(
+        "restyle-map-1",
+        {
+          tileUrlTemplate:
+            "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
+        },
+        "manual",
+      );
+    });
+    await waitFor(() => {
+      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
+      assert.ok(src, "restyled GEE raster source must stay mounted");
+      assert.deepEqual(src.tiles, [
+        "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
+      ]);
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
+  }
+});
+
+test("Real-E2E: duplicate static gee-composite geodataRasterOverlay is suppressed when live GEE XYZ tiles exist, and HUD clears legend dock", async () => {
+  const globe = fakeRuntime(true);
+  resetGeeLayerStoreForTest();
+  try {
+    pushGeeMapLayer(
+      {
+        id: "live-s2-ndvi",
+        artifactId: "live-s2-ndvi",
+        title: "NDVI (median)",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index",
+        bbox: [110, 30, 111, 31],
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/live/tiles/{z}/{x}/{y}",
+        previewDataUrl: "data:image/png;base64,AAA",
+        visMin: -0.2,
+        visMax: 0.85,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+      },
+      false,
+      "manual",
+    );
+    const view = render(
+      <div style={{ width: 1000, height: 600 }}>
+        <WorkbenchMap
+          isVisible
+          bbox={bbox}
+          aoiBbox={bbox}
+          aoiGeometry={aoi as any}
+          aoiName="Test AOI"
+          scenes={scenes}
+          selectedSceneId={null}
+          onSceneSelect={() => {}}
+          geodataRasterOverlay={{
+            id: "gee-composite::COPERNICUS/S2_SR_HARMONIZED",
+            label: "S2 composite",
+            bbox,
+            previewDataUrl: "data:image/png;base64,AAA",
+          }}
+          chrome="default"
+          declutter
+          layerKey="cartoLight"
+          tiandituToken=""
+          onLayerChange={() => {}}
+          drawMode="rect"
+          drawActive={false}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          globeRuntimeLoader={async () => globe.runtime}
+          globeImageLoader={fakeImageLoader}
+        />
+      </div>,
+    );
+    await waitFor(() => {
+      assert.equal(
+        view.queryByTestId("btn-toggle-geodata-raster-overlay"),
+        null,
+        "duplicate gee-composite geodata overlay chip must be suppressed when live XYZ tiles exist",
+      );
+      assert.equal(
+        globe.sources.has("globe-image-geodata-active"),
+        false,
+        "static geodata image source must not mount over live GEE XYZ tiles",
+      );
+      const panel = view.getByTestId("gee-layer-stack-panel");
+      const bottomPx = Number.parseInt(panel.parentElement?.style.bottom || "0", 10);
+      assert.ok(
+        bottomPx >= 84,
+        `GeeLayerStackHud must sit above bottom-left legend dock (>=84px), got: ${panel.parentElement?.style.bottom}`,
+      );
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
   }
 });

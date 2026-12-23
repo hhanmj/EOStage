@@ -1,11 +1,11 @@
 import type { ComposerAttachment } from "@/components/desktop/agent/composerAttachments";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore.ts";
 import { t } from "@/i18n";
 import {
   getDesktopShellBridge,
   type DesktopLocalGisInspectResult,
 } from "@/lib/desktopShellBridge";
 import { pushGeeMapLayer, type GeeMapLayerItem } from "@/lib/geeCloudSuiteClient";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 
 export const LOCAL_RASTER_EXTENSIONS: ReadonlySet<string> = new Set([
   ".tif",
@@ -185,6 +185,39 @@ function isValidBbox4(value: unknown): value is [number, number, number, number]
   );
 }
 
+function isPolygonalGeoJsonNode(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  const rec = node as Record<string, unknown>;
+  const type = typeof rec.type === "string" ? rec.type : "";
+  if (type === "Polygon" || type === "MultiPolygon") return true;
+  if (type === "Feature") return isPolygonalGeoJsonNode(rec.geometry);
+  if (type === "FeatureCollection" && Array.isArray(rec.features)) {
+    return rec.features.some(isPolygonalGeoJsonNode);
+  }
+  if (type === "GeometryCollection" && Array.isArray(rec.geometries)) {
+    return rec.geometries.some(isPolygonalGeoJsonNode);
+  }
+  return false;
+}
+
+export function hasPolygonalVectorFeatures(geojson: unknown): boolean {
+  return isPolygonalGeoJsonNode(geojson);
+}
+
+/**
+ * Returns true when a local vector map layer contains polygonal features whose
+ * authoritative AOI geometry was deferred (or missing). Callers must resolve
+ * exact polygon geometry via backend `aoi_import` / `aoi_normalize` (or fail
+ * closed with a user error) instead of silently substituting `layer.bbox`.
+ */
+export function requiresDeferredVectorAoiResolution(
+  layer: Pick<GeeMapLayerItem, "sourceKind" | "aoiGeometry" | "aoiGeometryDeferred" | "vectorGeoJson">,
+): boolean {
+  if (layer.sourceKind !== "local_vector") return false;
+  if (layer.aoiGeometry && typeof layer.aoiGeometry === "object") return false;
+  return Boolean(layer.aoiGeometryDeferred || hasPolygonalVectorFeatures(layer.vectorGeoJson));
+}
+
 export function pushLocalGisResultToMapLayer(
   result: DesktopLocalGisInspectResult,
   workspaceId: MapWorkspaceId = "manual",
@@ -229,6 +262,10 @@ export function pushLocalGisResultToMapLayer(
       previewDataUrl: result.kind === "raster" ? result.preview_data_url ?? null : null,
       vectorGeoJson: result.kind === "vector" ? (result.vector_geojson as Record<string, any>) ?? null : null,
       aoiGeometry: result.aoi_geometry ?? null,
+      aoiGeometryDeferred:
+        result.kind === "vector" &&
+        !result.aoi_geometry &&
+        Boolean(result.aoi_geometry_deferred || hasPolygonalVectorFeatures(result.vector_geojson)),
       visMin: 0,
       visMax: 1,
       palette: [],
@@ -240,6 +277,21 @@ export function pushLocalGisResultToMapLayer(
     workspaceId,
   );
   return { ok: true, layer };
+}
+
+export async function loadLocalGisPathToMapLayer(
+  path: string,
+  options?: { maxPreviewDim?: number; workspaceId?: MapWorkspaceId },
+): Promise<{ ok: true; layer: GeeMapLayerItem } | { ok: false; error: string }> {
+  const inspected = await inspectLocalGisFile(path, {
+    renderPreview: true,
+    ...(typeof options?.maxPreviewDim === "number"
+      ? { maxPreviewDim: options.maxPreviewDim }
+      : {}),
+  });
+  // The layer lands in the map workspace the user is actually looking at
+  // (manual workbench or the active agent split-pane map), never a hidden one.
+  return pushLocalGisResultToMapLayer(inspected, options?.workspaceId ?? "manual");
 }
 
 function summarizeGisMetadata(result: Extract<DesktopLocalGisInspectResult, { ok: true }>): string {

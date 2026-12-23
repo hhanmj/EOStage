@@ -40,8 +40,10 @@ pub(crate) struct SarContinuationPlan {
 }
 
 pub(crate) enum SarFirstPageOutcome {
-    Sealed(CoreServiceSnapshot),
-    StagedForContinuation(SarContinuationPlan),
+    // Both payloads are boxed so neither expected outcome dominates the size of
+    // every value of this enum.
+    Sealed(Box<CoreServiceSnapshot>),
+    StagedForContinuation(Box<SarContinuationPlan>),
 }
 
 const TERMINAL_RETENTION: Duration = Duration::from_secs(30 * 60);
@@ -1662,9 +1664,9 @@ impl ApplicationService {
                                             publish(update);
                                         },
                                     )? {
-                                    SarFirstPageOutcome::Sealed(snapshot) => Ok(snapshot),
+                                    SarFirstPageOutcome::Sealed(snapshot) => Ok(*snapshot),
                                     SarFirstPageOutcome::StagedForContinuation(plan) => {
-                                        sar_continuation_plan = Some(plan);
+                                        sar_continuation_plan = Some(*plan);
                                         service.core_restore(false)
                                     }
                                 }

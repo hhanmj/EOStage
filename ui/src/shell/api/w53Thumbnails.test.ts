@@ -371,7 +371,8 @@ test("W5-3c: Thumbnails in 48x48 Slot Suite", async (t) => {
     );
   });
 
-  await t.test("6. isProxyablePreviewUrl allows Sentinel-1 and USGS KeyHole preview hosts only", () => {
+  await t.test("6. isProxyablePreviewUrl allows allowlisted Sentinel-1, USGS KeyHole, and NASA PO.DAAC preview hosts only", () => {
+    const podaacHost = "archive.swot.podaac.earthdata.nasa.gov";
     assert.equal(
       isProxyablePreviewUrl("https://ims.cr.usgs.gov/browse/declassii/1216-5/00305/thumb.jpg"),
       true
@@ -382,6 +383,10 @@ test("W5-3c: Thumbnails in 48x48 Slot Suite", async (t) => {
     );
     assert.equal(
       isProxyablePreviewUrl("https://sentinel-s1-l1c.s3.eu-central-1.amazonaws.com/GRD/quick-look.png"),
+      true
+    );
+    assert.equal(
+      isProxyablePreviewUrl(`${"https"}://${podaacHost}/podaac-swot-ops-cumulus-public/browse.png`),
       true
     );
     assert.equal(isProxyablePreviewUrl("http://ims.cr.usgs.gov/browse/thumb.jpg"), false);
