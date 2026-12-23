@@ -785,8 +785,15 @@ fn search_error(error: &ApplicationServiceError) -> TypedError {
             };
             Some(msg.to_owned())
         }
-        ApplicationServiceError::Provider(source) if source.code == "ASF_QUERY_INVALID" => {
-            asf_query_invalid_guidance(source)
+        ApplicationServiceError::Provider(source) if source.code.starts_with("ASF") => {
+            match source.code.as_str() {
+                "ASF_TIMEOUT" => Some("ASF 检索超时，请缩小日期范围或检查网络代理后重试".into()),
+                "ASF_SERVER_ERROR" => Some("ASF 元数据服务暂时不可用，请稍后重试".into()),
+                "ASF_TRANSPORT_FAILED" => Some("无法连接 ASF，请检查网络、DNS 或代理设置".into()),
+                "ASF_RATE_LIMITED" => Some("ASF 请求过于频繁，请稍后重试".into()),
+                "ASF_QUERY_INVALID" => asf_query_invalid_guidance(source),
+                _ => None,
+            }
         }
         ApplicationServiceError::Provider(source) if source.code == "BHOONIDHI_HTTP_ERROR" => {
             source
@@ -807,6 +814,7 @@ fn search_error(error: &ApplicationServiceError) -> TypedError {
     let network = code.contains("NETWORK")
         || code.contains("TRANSPORT")
         || code.contains("TIMEOUT")
+        || code == "ASF_RATE_LIMITED"
         || code.ends_with("_SERVER_ERROR")
         || code == "CATALOGUE_HTTP_SERVER_FAILURE";
     let transient_invalid_response = matches!(
@@ -2235,6 +2243,33 @@ mod error_tests {
         assert!(service.search_progress("done-259").is_some());
         assert!(service.search_progress("running").is_some());
         assert!(registry.progress.lock().unwrap().entries.len() <= 257);
+    }
+
+    #[test]
+    fn asf_timeout_guidance_preserves_retry_and_code() {
+        let source =
+            insar_core::ContractError::new("ASF_TIMEOUT", "timeout", serde_json::Map::new())
+                .unwrap();
+        let typed = search_error(&ApplicationServiceError::Provider(source));
+        assert_eq!(typed.code, "ASF_TIMEOUT");
+        assert!(typed.message_zh.contains("超时"));
+        assert!(typed.retryable);
+    }
+
+    #[test]
+    fn asf_rate_limited_and_transient_failures_stay_retryable() {
+        for code in [
+            "ASF_RATE_LIMITED",
+            "ASF_SERVER_ERROR",
+            "ASF_TRANSPORT_FAILED",
+        ] {
+            let source =
+                insar_core::ContractError::new(code, "fixture", serde_json::Map::new()).unwrap();
+            let typed = search_error(&ApplicationServiceError::Provider(source));
+            assert_eq!(typed.code, code);
+            assert!(typed.retryable, "{code} must stay retryable");
+            assert_ne!(typed.message_zh, "检索失败，请查看错误码与诊断");
+        }
     }
 
     #[test]

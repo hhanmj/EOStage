@@ -336,7 +336,13 @@ test("W5-3a-F1: Per-source SAR Filter Profile & Search Request Suite", async (t)
     const burst = sarFilterProfile("science.sentinel-1.slc-burst.v1");
     assert.ok(burst !== null);
     assert.equal(visibleFilterFields(burst, "common").some((f) => f.id === "productType"), false, "Burst productType is fixed");
-    assert.deepEqual(burst.beamModes?.options, ["IW", "EW"]);
+    assert.deepEqual(burst.beamModes?.options, ["IW", "EW", "IW1", "IW2", "IW3"]);
+    assert.equal(burst.relativeOrbit?.min, 1);
+    assert.equal(burst.relativeOrbit?.max, 175);
+    const filters = buildSarFilters(burst, { relativeOrbit: 139, beamModes: ["IW2"] });
+    assert.equal(filters.relative_orbit, 139);
+    assert.deepEqual(filters.burst, { subswath: "IW2" });
+    assert.equal(filters.beam_modes, undefined);
 
     const nisar = sarFilterProfile("science.nisar.l.rslc.provisional.v1");
     assert.ok(nisar !== null);

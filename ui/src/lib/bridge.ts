@@ -35,8 +35,13 @@ import {
   type DesktopAppendTaskFromSourceBatchRequest,
   type DesktopBurstAppendAssetTaskRequest,
   type DesktopBurstCreateAssetTaskRequest,
+  type DesktopApplicationError,
   type DesktopS1BurstSafePlanReport,
   type DesktopS1BurstSafePlanRequest,
+  type DesktopLocalBurstSafePlanReport,
+  type DesktopLocalBurstSafePlanRequest,
+  type DesktopLocalBurstSafeReconstructReport,
+  type DesktopLocalBurstSafeReconstructRequest,
   type DesktopBurstCreateHistoricalAssetTaskRequest,
   type DesktopCreateTaskFromHistoricalSourceBatchRequest,
   type DesktopTaskSourceBatchPageRequest,
@@ -2917,6 +2922,34 @@ export async function planApplicationS1BurstSafe(
   return computeLocalS1BurstSafePlan(request);
 }
 
+export async function planApplicationLocalS1BurstSafe(
+  request: DesktopLocalBurstSafePlanRequest,
+): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError> {
+  const bridge = getDesktopShellBridge().application;
+  if (typeof bridge.planLocalS1BurstSafe !== "function") {
+    return {
+      ok: false,
+      code: "LOCAL_S1_BURST_SAFE_UNAVAILABLE",
+      error: "Local Burst to .SAFE planner is only available in the desktop runtime.",
+    };
+  }
+  return bridge.planLocalS1BurstSafe(request);
+}
+
+export async function reconstructApplicationLocalS1BurstSafe(
+  request: DesktopLocalBurstSafeReconstructRequest,
+): Promise<DesktopLocalBurstSafeReconstructReport | DesktopApplicationError> {
+  const bridge = getDesktopShellBridge().application;
+  if (typeof bridge.reconstructLocalS1BurstSafe !== "function") {
+    return {
+      ok: false,
+      code: "LOCAL_S1_BURST_SAFE_UNAVAILABLE",
+      error: "Local Burst to .SAFE reconstruction is only available in the desktop runtime.",
+    };
+  }
+  return bridge.reconstructLocalS1BurstSafe(request);
+}
+
 export async function appendApplicationBurstAssetTask(
   request: DesktopBurstAppendAssetTaskRequest,
 ) {
@@ -4155,6 +4188,22 @@ export async function revealLocalFile(path: string): Promise<SimpleOk> {
     return route(trimmed) as Promise<SimpleOk>;
   }
   return { ok: false, error: "仅桌面端支持在本机文件夹中显示文件", code: "GUI003" };
+}
+
+/**
+ * Reveal a host-verified output directory in Finder / Explorer. The host only
+ * opens directories it recorded after a verified local write (or that live
+ * inside the configured export roots), so this never opens an arbitrary folder.
+ */
+export async function revealLocalDirectory(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "目录路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.revealLocalDirectory;
+    if (!route) return demProtocolError("reveal_local_directory");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持打开本机输出目录", code: "GUI003" };
 }
 
 export async function minimizeNativeWindow(): Promise<SimpleOk> {

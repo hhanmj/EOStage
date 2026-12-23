@@ -105,7 +105,22 @@ fn asf_catalog_lists_only_the_initial_real_datasets() {
     assert_eq!(burst.processing_levels, ["BURST"]);
     assert_eq!(burst.product_families, ["BURST"]);
     assert!(burst.frame_filter.is_none());
-    assert!(burst.track_filter.is_none());
+    // SLC-BURST exposes its Path filter through the relative-orbit track
+    // filter (1-175), which the burst query route sends as CMR PATH_NUMBER.
+    assert!(burst.supports_relative_orbit);
+    assert!(!burst.supports_path);
+    let burst_track = burst
+        .track_filter
+        .as_ref()
+        .expect("SLC-BURST advertises its Path / relative-orbit track filter");
+    assert!(burst_track.supported);
+    assert_eq!(burst_track.parameter.as_deref(), Some("relativeOrbit"));
+    assert_eq!(burst_track.value_type, FilterValueType::Integer);
+    assert_eq!(burst_track.pattern.as_deref(), Some("^[0-9]+$"));
+    assert_eq!(burst_track.minimum, Some(1));
+    assert_eq!(burst_track.maximum, Some(175));
+    assert!(burst_track.exact_width.is_none());
+    assert!(burst_track.platform_limits.is_empty());
     assert!(response
         .datasets
         .iter()

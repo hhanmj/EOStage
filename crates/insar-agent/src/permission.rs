@@ -165,6 +165,7 @@ pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
                 | "gis_external_execute"
                 | "geo_vector_prepare"
                 | "geo_vector_vectorize"
+                | "reconstruct_local_s1_burst_safe"
         )
 }
 

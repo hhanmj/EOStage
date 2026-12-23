@@ -29,6 +29,7 @@ insar-core = { path = "../crates/insar-core" }
 insar-download = { path = "../crates/insar-download" }
 insar-gis = { path = "../crates/insar-gis" }
 insar-provider = { path = "../crates/insar-provider" }
+insar-s1-safe = { path = "../crates/insar-s1-safe" }
 keyring = "4.1.6"
 plist = "1"
 quick-xml = "0.41"

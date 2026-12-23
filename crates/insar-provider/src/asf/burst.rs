@@ -224,6 +224,25 @@ pub fn build_burst_cmr_query(query: &SarSearchQuery) -> ProviderResult<BurstCmrQ
             format!("string,ASCENDING_DESCENDING,{flight_direction}"),
         ));
     }
+    if let Some(path) = query.relative_orbit {
+        if !(1..=175).contains(&path) {
+            return Err(burst_error("ASF_QUERY_INVALID", "relative_orbit", "range"));
+        }
+        common_params.push(("attribute[]".into(), format!("int,PATH_NUMBER,{path}")));
+    }
+    if let Some(swath) = query
+        .burst
+        .as_ref()
+        .and_then(|burst| burst.subswath.as_deref())
+    {
+        if !matches!(swath, "IW1" | "IW2" | "IW3") {
+            return Err(burst_error("ASF_QUERY_INVALID", "burst.subswath", "range"));
+        }
+        common_params.push((
+            "attribute[]".into(),
+            format!("string,SUBSWATH_NAME,{swath}"),
+        ));
+    }
     common_params.shrink_to_fit();
     let requested_limit = query
         .max_results
@@ -248,7 +267,6 @@ fn reject_unsupported_burst_query_fields(query: &SarSearchQuery) -> ProviderResu
     if let Some(burst) = query.burst.as_ref() {
         for (present, field) in [
             (burst.burst_id.is_some(), "burst.burst_id"),
-            (burst.subswath.is_some(), "burst.subswath"),
             (burst.burst_index.is_some(), "burst.burst_index"),
         ] {
             if present {
@@ -262,7 +280,6 @@ fn reject_unsupported_burst_query_fields(query: &SarSearchQuery) -> ProviderResu
     }
     for (present, field) in [
         (query.look_direction.is_some(), "look_direction"),
-        (query.relative_orbit.is_some(), "relative_orbit"),
         (query.frame.is_some(), "frame"),
         (query.asf_frame.is_some(), "asf_frame"),
         (query.path.is_some(), "path"),
