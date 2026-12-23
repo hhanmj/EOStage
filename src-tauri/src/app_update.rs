@@ -2164,7 +2164,9 @@ fn is_valid_strict_asset_name(name: &str, host_os: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     match host_os {
-        "macos" => lower.ends_with(".dmg") || lower.ends_with(".pkg"),
+        "macos" => {
+            lower.ends_with(".dmg") || lower.ends_with(".pkg") || lower.ends_with(".app.tar.gz")
+        }
         "windows" => lower.ends_with(".exe") || lower.ends_with(".msi"),
         _ => false,
     }
@@ -5049,6 +5051,19 @@ fn validate_installer_binary_structure(
         validate_dmg_udif_structure(f, file_len)
     } else if lower.ends_with(".pkg") {
         validate_pkg_xar_structure(f, file_len)
+    } else if lower.ends_with(".app.tar.gz") {
+        if file_len < 18 {
+            return Err("INSTALLER_CORRUPT_HEADER: macOS 更新归档文件过小".to_owned());
+        }
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("读取归档头部失败: {e}"))?;
+        let mut magic = [0u8; 2];
+        f.read_exact(&mut magic)
+            .map_err(|e| format!("读取归档魔数失败: {e}"))?;
+        if magic != [0x1f, 0x8b] {
+            return Err("INSTALLER_CORRUPT_HEADER: 非有效 gzip (.app.tar.gz) 归档".to_owned());
+        }
+        Ok(())
     } else {
         Err("INSTALLER_UNSUPPORTED_EXTENSION: 不支持的安装包格式".to_owned())
     }
@@ -5075,6 +5090,24 @@ fn spawn_os_installer(
     let lower = asset_name.to_ascii_lowercase();
     #[cfg(target_os = "macos")]
     {
+        if lower.ends_with(".app.tar.gz") {
+            let current_app =
+                crate::macos_self_update::detect_current_app_bundle().ok_or_else(|| {
+                    "UPDATE_MACOS_READONLY_BUNDLE: 当前未从 EOStage.app 运行，请改用 .dmg 安装包"
+                        .to_owned()
+                })?;
+            let expected_version = asset_name
+                .strip_prefix("EOStage_")
+                .and_then(|rest| rest.split('_').next())
+                .unwrap_or("");
+            let _outcome = crate::macos_self_update::stage_and_launch_macos_self_update(
+                path,
+                &current_app,
+                expected_version,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
         if lower.ends_with(".dmg") || lower.ends_with(".pkg") {
             let dir_meta = stage_dir_fd
                 .metadata()
@@ -5523,9 +5556,12 @@ fn build_install_outcome_meta(
     launched: bool,
     asset_name: &str,
 ) -> (bool, String) {
-    let should_exit = launched && install_strategy == "windows_installer";
+    let should_exit =
+        launched && matches!(install_strategy, "windows_installer" | "macos_app_tar_gz");
     let message_zh = if launched && install_strategy == "windows_installer" {
         format!("新版安装包校验通过并已启动安装程序，应用将自动退出以便完成更新：{asset_name}")
+    } else if launched && install_strategy == "macos_app_tar_gz" {
+        format!("新版应用归档校验通过，正在原地替换并自动重启：{asset_name}")
     } else if launched && install_strategy == "macos_installer" {
         "已打开安装包，请拖入「应用程序」替换并重新启动".to_owned()
     } else if launched {
@@ -5921,6 +5957,9 @@ fn download_and_apply_app_update_with_source_and_controls(
                                         | "application/x-msdos-program"
                                         | "application/zip"
                                         | "application/x-zip-compressed"
+                                        | "application/gzip"
+                                        | "application/x-gzip"
+                                        | "application/x-tar"
                                         | "application/octet"
                                 )
                             {

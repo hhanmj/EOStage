@@ -1,0 +1,684 @@
+//! Zero-fee Ed25519 dual-slot release manifest trust chain.
+//!
+//! Verifies `release-manifest.v1.json` + `release-manifest.v1.json.sig` using
+//! `ring::signature::ED25519` over raw manifest bytes, enforces SemVer
+//! anti-downgrade (`target_version > current_version`), and verifies downloaded
+//! artifact size and SHA-256 digest before any installer or self-updater runs.
+//!
+//! Security invariants:
+//! - Fail closed: missing, malformed, or invalid signatures always return
+//!   `UPDATE_SIGNATURE_INVALID` and NEVER downgrade to an unsigned path.
+//! - Dual-slot key rotation: two embedded public key slots (primary + standby)
+//!   allow seamless key rotation without breaking existing installations.
+//! - Private keys are NEVER stored in this repository. Only 32-byte Ed25519
+//!   public keys are embedded here; signing happens offline or in CI via
+//!   GitHub Actions Secrets (`EOSTAGE_UPDATE_ED25519_PRIVATE_KEY`).
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use ring::signature::{UnparsedPublicKey, ED25519};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+pub const RELEASE_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const MAX_RELEASE_MANIFEST_BYTES: usize = 256 * 1024;
+pub const MAX_RELEASE_SIGNATURE_BYTES: usize = 4 * 1024;
+pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
+pub const ED25519_SIGNATURE_LEN: usize = 64;
+
+pub const ERR_UPDATE_SIGNATURE_INVALID: &str = "UPDATE_SIGNATURE_INVALID";
+pub const ERR_UPDATE_DOWNGRADE_BLOCKED: &str = "UPDATE_DOWNGRADE_BLOCKED";
+pub const ERR_UPDATE_ARTIFACT_HASH_MISMATCH: &str = "UPDATE_ARTIFACT_HASH_MISMATCH";
+pub const ERR_UPDATE_MANIFEST_INVALID: &str = "UPDATE_MANIFEST_INVALID";
+
+/// Embedded Ed25519 public key slot for release manifest verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedUpdateKey {
+    pub key_id: &'static str,
+    pub public_key_bytes: [u8; ED25519_PUBLIC_KEY_LEN],
+    pub active: bool,
+}
+
+/// Dual-slot trusted Ed25519 public keys embedded in the client binary.
+///
+/// Maintainer onboarding (offline keygen):
+/// 1. Run `python3 scripts/sign_release_manifest.py keygen --key-id eostage-release-2026-primary`
+///    on an offline machine.
+/// 2. Store the generated private key ONLY in GitHub Actions Secrets:
+///    - `EOSTAGE_UPDATE_ED25519_PRIVATE_KEY`
+///    - `EOSTAGE_UPDATE_ED25519_KEY_ID`
+/// 3. Replace the placeholder `public_key_bytes` below with the generated 32-byte
+///    public key array and set `active: true`.
+///
+/// While both slots remain placeholder all-zero keys (`active: false`), signature
+/// verification fails closed with `UPDATE_SIGNATURE_INVALID`.
+pub const TRUSTED_ED25519_KEYS: &[TrustedUpdateKey] = &[
+    TrustedUpdateKey {
+        key_id: "eostage-release-2026-primary",
+        public_key_bytes: [0u8; ED25519_PUBLIC_KEY_LEN],
+        active: false,
+    },
+    TrustedUpdateKey {
+        key_id: "eostage-release-2026-standby",
+        public_key_bytes: [0u8; ED25519_PUBLIC_KEY_LEN],
+        active: false,
+    },
+];
+
+/// Signed release manifest (`release-manifest.v1.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseManifestV1 {
+    pub schema_version: u32,
+    pub key_id: String,
+    pub version: String,
+    pub tag: String,
+    pub published_at: String,
+    #[serde(default)]
+    pub min_supported_version: Option<String>,
+    #[serde(default)]
+    pub notes_summary_zh: Option<String>,
+    pub artifacts: BTreeMap<String, ReleaseArtifactV1>,
+}
+
+/// Single platform artifact entry inside `ReleaseManifestV1`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseArtifactV1 {
+    pub filename: String,
+    pub sha256: String,
+    pub size: u64,
+    pub install_kind: String,
+}
+
+/// Structured trust-chain verification error with stable error code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateTrustError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl UpdateTrustError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for UpdateTrustError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for UpdateTrustError {}
+
+/// Returns true if a 32-byte public key is an unconfigured all-zero placeholder.
+pub fn is_placeholder_public_key(bytes: &[u8; ED25519_PUBLIC_KEY_LEN]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+/// Returns true if at least one active, non-placeholder public key is configured.
+pub fn has_active_trusted_keys(trusted_keys: &[TrustedUpdateKey]) -> bool {
+    trusted_keys
+        .iter()
+        .any(|k| k.active && !is_placeholder_public_key(&k.public_key_bytes))
+}
+
+/// Parses a single-line standard Base64 `.sig` payload into raw 64-byte Ed25519 signature bytes.
+pub fn parse_ed25519_signature_b64(
+    sig_text: &str,
+) -> Result<[u8; ED25519_SIGNATURE_LEN], UpdateTrustError> {
+    if sig_text.len() > MAX_RELEASE_SIGNATURE_BYTES {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_SIGNATURE_INVALID,
+            format!(
+                "Signature file exceeds maximum size ({} bytes > {} bytes).",
+                sig_text.len(),
+                MAX_RELEASE_SIGNATURE_BYTES
+            ),
+        ));
+    }
+
+    let trimmed = sig_text.trim();
+    if trimmed.is_empty() {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_SIGNATURE_INVALID,
+            "Signature payload is empty.",
+        ));
+    }
+
+    let decoded = BASE64_STANDARD.decode(trimmed.as_bytes()).map_err(|err| {
+        UpdateTrustError::new(
+            ERR_UPDATE_SIGNATURE_INVALID,
+            format!("Invalid Base64 signature encoding: {err}"),
+        )
+    })?;
+
+    if decoded.len() != ED25519_SIGNATURE_LEN {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_SIGNATURE_INVALID,
+            format!(
+                "Invalid Ed25519 signature length: expected {} bytes, got {} bytes.",
+                ED25519_SIGNATURE_LEN,
+                decoded.len()
+            ),
+        ));
+    }
+
+    let mut sig = [0u8; ED25519_SIGNATURE_LEN];
+    sig.copy_from_slice(&decoded);
+    Ok(sig)
+}
+
+/// Verifies the Ed25519 signature over the exact raw bytes of `release-manifest.v1.json`
+/// against the provided dual-slot key list.
+///
+/// Fails closed with `UPDATE_SIGNATURE_INVALID` on any unknown, inactive,
+/// placeholder, or mismatched key/signature.
+pub fn verify_manifest_signature_bytes(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    trusted_keys: &[TrustedUpdateKey],
+) -> Result<ReleaseManifestV1, UpdateTrustError> {
+    if manifest_bytes.is_empty() {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            "Release manifest payload is empty.",
+        ));
+    }
+    if manifest_bytes.len() > MAX_RELEASE_MANIFEST_BYTES {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            format!(
+                "Release manifest exceeds maximum size ({} bytes > {} bytes).",
+                manifest_bytes.len(),
+                MAX_RELEASE_MANIFEST_BYTES
+            ),
+        ));
+    }
+
+    let manifest: ReleaseManifestV1 = serde_json::from_slice(manifest_bytes).map_err(|err| {
+        UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            format!("Failed to parse release manifest JSON: {err}"),
+        )
+    })?;
+
+    if manifest.schema_version != RELEASE_MANIFEST_SCHEMA_VERSION {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            format!(
+                "Unsupported release manifest schema_version: expected {}, got {}.",
+                RELEASE_MANIFEST_SCHEMA_VERSION, manifest.schema_version
+            ),
+        ));
+    }
+
+    let sig_bytes = parse_ed25519_signature_b64(sig_text)?;
+
+    let key = trusted_keys
+        .iter()
+        .find(|k| {
+            k.active
+                && k.key_id == manifest.key_id
+                && !is_placeholder_public_key(&k.public_key_bytes)
+        })
+        .ok_or_else(|| {
+            UpdateTrustError::new(
+                ERR_UPDATE_SIGNATURE_INVALID,
+                format!(
+                    "Untrusted or inactive release signing key_id '{}'.",
+                    manifest.key_id
+                ),
+            )
+        })?;
+
+    let verifier = UnparsedPublicKey::new(&ED25519, &key.public_key_bytes);
+    verifier.verify(manifest_bytes, &sig_bytes).map_err(|_| {
+        UpdateTrustError::new(
+            ERR_UPDATE_SIGNATURE_INVALID,
+            "Ed25519 signature verification failed for release manifest.",
+        )
+    })?;
+
+    Ok(manifest)
+}
+
+/// Validates manifest fields and verifies Ed25519 signature + anti-downgrade check
+/// against the embedded `TRUSTED_ED25519_KEYS`.
+pub fn verify_release_manifest(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    current_version: &str,
+) -> Result<ReleaseManifestV1, UpdateTrustError> {
+    verify_release_manifest_with_keys(
+        manifest_bytes,
+        sig_text,
+        current_version,
+        TRUSTED_ED25519_KEYS,
+    )
+}
+
+/// Validates manifest fields, verifies Ed25519 signature using `trusted_keys`,
+/// and enforces strict SemVer anti-downgrade (`manifest.version > current_version`).
+pub fn verify_release_manifest_with_keys(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    current_version: &str,
+    trusted_keys: &[TrustedUpdateKey],
+) -> Result<ReleaseManifestV1, UpdateTrustError> {
+    let manifest = verify_manifest_signature_bytes(manifest_bytes, sig_text, trusted_keys)?;
+
+    if manifest.version.trim().is_empty() || manifest.tag.trim().is_empty() {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            "Release manifest must include non-empty version and tag.",
+        ));
+    }
+
+    if !crate::app_update::is_newer_version(current_version, &manifest.version) {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_DOWNGRADE_BLOCKED,
+            format!(
+                "Blocked downgrade or replay: manifest version '{}' is not newer than current version '{}'.",
+                manifest.version, current_version
+            ),
+        ));
+    }
+
+    if manifest.artifacts.is_empty() {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            "Release manifest contains no artifacts.",
+        ));
+    }
+
+    for (platform_key, artifact) in &manifest.artifacts {
+        validate_artifact_metadata(platform_key, artifact)?;
+    }
+
+    Ok(manifest)
+}
+
+fn validate_artifact_metadata(
+    platform_key: &str,
+    artifact: &ReleaseArtifactV1,
+) -> Result<(), UpdateTrustError> {
+    if artifact.filename.trim().is_empty()
+        || artifact.filename.contains('/')
+        || artifact.filename.contains('\\')
+        || artifact.filename.contains("..")
+    {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            format!("Invalid artifact filename for '{}'.", platform_key),
+        ));
+    }
+    if artifact.size == 0 {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            format!("Artifact '{}' must have size > 0.", platform_key),
+        ));
+    }
+    if !is_valid_sha256_hex(&artifact.sha256) {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            format!(
+                "Artifact '{}' has invalid SHA-256 hex digest.",
+                platform_key
+            ),
+        ));
+    }
+    if artifact.install_kind.trim().is_empty() {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_MANIFEST_INVALID,
+            format!("Artifact '{}' is missing install_kind.", platform_key),
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Selects an artifact entry from a verified manifest by platform key
+/// (e.g. `"darwin-aarch64-app-tar"`, `"darwin-aarch64-dmg"`, `"windows-x86_64-nsis"`).
+pub fn select_manifest_artifact<'a>(
+    manifest: &'a ReleaseManifestV1,
+    platform_key: &str,
+) -> Option<&'a ReleaseArtifactV1> {
+    manifest.artifacts.get(platform_key)
+}
+
+/// Verifies a downloaded file's exact byte size and SHA-256 digest against a
+/// verified `ReleaseArtifactV1` entry.
+pub fn verify_downloaded_artifact(
+    file_path: &Path,
+    expected: &ReleaseArtifactV1,
+) -> Result<String, UpdateTrustError> {
+    let metadata = std::fs::metadata(file_path).map_err(|err| {
+        UpdateTrustError::new(
+            ERR_UPDATE_ARTIFACT_HASH_MISMATCH,
+            format!("Failed to stat downloaded artifact: {err}"),
+        )
+    })?;
+
+    if metadata.len() != expected.size {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_ARTIFACT_HASH_MISMATCH,
+            format!(
+                "Artifact size mismatch for '{}': expected {} bytes, got {} bytes.",
+                expected.filename,
+                expected.size,
+                metadata.len()
+            ),
+        ));
+    }
+
+    let file = File::open(file_path).map_err(|err| {
+        UpdateTrustError::new(
+            ERR_UPDATE_ARTIFACT_HASH_MISMATCH,
+            format!("Failed to open downloaded artifact: {err}"),
+        )
+    })?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+
+    loop {
+        let n = reader.read(&mut buf).map_err(|err| {
+            UpdateTrustError::new(
+                ERR_UPDATE_ARTIFACT_HASH_MISMATCH,
+                format!("Failed to read downloaded artifact: {err}"),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    let computed = format!("{:x}", hasher.finalize());
+    let expected_lower = expected.sha256.trim().to_ascii_lowercase();
+    if computed != expected_lower {
+        return Err(UpdateTrustError::new(
+            ERR_UPDATE_ARTIFACT_HASH_MISMATCH,
+            format!(
+                "Artifact SHA-256 mismatch for '{}': expected {}, got {}.",
+                expected.filename, expected_lower, computed
+            ),
+        ));
+    }
+
+    Ok(computed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Test-only deterministic Ed25519 keypair (NEVER used in production).
+    fn test_keypair(seed_byte: u8) -> (Ed25519KeyPair, [u8; 32]) {
+        let seed = [seed_byte; 32];
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("valid test ed25519 seed");
+        let mut pub_bytes = [0u8; 32];
+        pub_bytes.copy_from_slice(kp.public_key().as_ref());
+        (kp, pub_bytes)
+    }
+
+    fn sign_bytes(kp: &Ed25519KeyPair, payload: &[u8]) -> String {
+        let sig = kp.sign(payload);
+        BASE64_STANDARD.encode(sig.as_ref())
+    }
+
+    fn sample_manifest_bytes(key_id: &str, version: &str) -> Vec<u8> {
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "darwin-aarch64-app-tar".to_string(),
+            ReleaseArtifactV1 {
+                filename: format!("EOStage_{version}_aarch64.app.tar.gz"),
+                sha256: "a".repeat(64),
+                size: 42_000_000,
+                install_kind: "macos_app_tar_gz".to_string(),
+            },
+        );
+        artifacts.insert(
+            "darwin-aarch64-dmg".to_string(),
+            ReleaseArtifactV1 {
+                filename: format!("EOStage_{version}_aarch64.dmg"),
+                sha256: "b".repeat(64),
+                size: 44_000_000,
+                install_kind: "macos_dmg".to_string(),
+            },
+        );
+
+        let manifest = ReleaseManifestV1 {
+            schema_version: RELEASE_MANIFEST_SCHEMA_VERSION,
+            key_id: key_id.to_string(),
+            version: version.to_string(),
+            tag: format!("v{version}"),
+            published_at: "2026-04-20T00:00:00Z".to_string(),
+            min_supported_version: Some("0.1.2".to_string()),
+            notes_summary_zh: Some("Release test notes".to_string()),
+            artifacts,
+        };
+        serde_json::to_vec_pretty(&manifest).expect("serialize sample manifest")
+    }
+
+    #[test]
+    fn valid_ed25519_signature_and_newer_version_passes() {
+        let (kp_primary, pub_primary) = test_keypair(0x11);
+        let (_kp_standby, pub_standby) = test_keypair(0x22);
+        let keys = [
+            TrustedUpdateKey {
+                key_id: "eostage-test-primary",
+                public_key_bytes: pub_primary,
+                active: true,
+            },
+            TrustedUpdateKey {
+                key_id: "eostage-test-standby",
+                public_key_bytes: pub_standby,
+                active: true,
+            },
+        ];
+
+        let payload = sample_manifest_bytes("eostage-test-primary", "0.1.4");
+        let sig = sign_bytes(&kp_primary, &payload);
+
+        let verified = verify_release_manifest_with_keys(&payload, &sig, "0.1.3", &keys)
+            .expect("valid manifest signature should pass");
+        assert_eq!(verified.version, "0.1.4");
+        assert_eq!(verified.key_id, "eostage-test-primary");
+        assert!(select_manifest_artifact(&verified, "darwin-aarch64-app-tar").is_some());
+    }
+
+    #[test]
+    fn dual_slot_standby_key_rotation_verifies_cleanly() {
+        let (_kp_primary, pub_primary) = test_keypair(0x11);
+        let (kp_standby, pub_standby) = test_keypair(0x22);
+        let keys = [
+            TrustedUpdateKey {
+                key_id: "eostage-test-primary",
+                public_key_bytes: pub_primary,
+                active: true,
+            },
+            TrustedUpdateKey {
+                key_id: "eostage-test-standby",
+                public_key_bytes: pub_standby,
+                active: true,
+            },
+        ];
+
+        let payload = sample_manifest_bytes("eostage-test-standby", "0.1.5");
+        let sig = sign_bytes(&kp_standby, &payload);
+
+        let verified = verify_release_manifest_with_keys(&payload, &sig, "0.1.4", &keys)
+            .expect("standby key should verify cleanly");
+        assert_eq!(verified.version, "0.1.5");
+    }
+
+    #[test]
+    fn single_byte_tampered_manifest_fails_closed() {
+        let (kp, pub_bytes) = test_keypair(0x33);
+        let keys = [TrustedUpdateKey {
+            key_id: "eostage-test-primary",
+            public_key_bytes: pub_bytes,
+            active: true,
+        }];
+
+        let mut payload = sample_manifest_bytes("eostage-test-primary", "0.1.4");
+        let sig = sign_bytes(&kp, &payload);
+
+        // Flip 1 byte in the notes string so JSON remains valid but bytes differ.
+        let idx = payload
+            .windows(4)
+            .position(|w| w == b"test")
+            .expect("find test substring");
+        payload[idx] = b'T';
+
+        let err = verify_release_manifest_with_keys(&payload, &sig, "0.1.3", &keys)
+            .expect_err("tampered manifest must fail closed");
+        assert_eq!(err.code, ERR_UPDATE_SIGNATURE_INVALID);
+    }
+
+    #[test]
+    fn tampered_signature_fails_closed() {
+        let (kp, pub_bytes) = test_keypair(0x44);
+        let keys = [TrustedUpdateKey {
+            key_id: "eostage-test-primary",
+            public_key_bytes: pub_bytes,
+            active: true,
+        }];
+
+        let payload = sample_manifest_bytes("eostage-test-primary", "0.1.4");
+        let mut raw_sig = kp.sign(&payload).as_ref().to_vec();
+        raw_sig[0] ^= 0x01;
+        let bad_sig = BASE64_STANDARD.encode(&raw_sig);
+
+        let err = verify_release_manifest_with_keys(&payload, &bad_sig, "0.1.3", &keys)
+            .expect_err("tampered signature must fail closed");
+        assert_eq!(err.code, ERR_UPDATE_SIGNATURE_INVALID);
+
+        let err_short = verify_release_manifest_with_keys(
+            &payload,
+            &BASE64_STANDARD.encode([1u8; 32]),
+            "0.1.3",
+            &keys,
+        )
+        .expect_err("truncated signature must fail closed");
+        assert_eq!(err_short.code, ERR_UPDATE_SIGNATURE_INVALID);
+    }
+
+    #[test]
+    fn unknown_key_id_and_placeholder_keys_fail_closed() {
+        let (kp, pub_bytes) = test_keypair(0x55);
+        let keys = [TrustedUpdateKey {
+            key_id: "eostage-test-primary",
+            public_key_bytes: pub_bytes,
+            active: true,
+        }];
+
+        let payload = sample_manifest_bytes("eostage-unknown-key", "0.1.4");
+        let sig = sign_bytes(&kp, &payload);
+
+        let err = verify_release_manifest_with_keys(&payload, &sig, "0.1.3", &keys)
+            .expect_err("unknown key_id must fail closed");
+        assert_eq!(err.code, ERR_UPDATE_SIGNATURE_INVALID);
+
+        // Default embedded placeholder keys must also fail closed.
+        let placeholder_payload = sample_manifest_bytes("eostage-release-2026-primary", "0.1.4");
+        let placeholder_sig = sign_bytes(&kp, &placeholder_payload);
+        let err_default = verify_release_manifest(&placeholder_payload, &placeholder_sig, "0.1.3")
+            .expect_err("placeholder keys must fail closed");
+        assert_eq!(err_default.code, ERR_UPDATE_SIGNATURE_INVALID);
+    }
+
+    #[test]
+    fn downgrade_and_same_version_replay_attack_blocked() {
+        let (kp, pub_bytes) = test_keypair(0x66);
+        let keys = [TrustedUpdateKey {
+            key_id: "eostage-test-primary",
+            public_key_bytes: pub_bytes,
+            active: true,
+        }];
+
+        // Valid signature for older version 0.1.2 when running 0.1.4
+        let older_payload = sample_manifest_bytes("eostage-test-primary", "0.1.2");
+        let older_sig = sign_bytes(&kp, &older_payload);
+        let err_older =
+            verify_release_manifest_with_keys(&older_payload, &older_sig, "0.1.4", &keys)
+                .expect_err("older signed manifest must be rejected");
+        assert_eq!(err_older.code, ERR_UPDATE_DOWNGRADE_BLOCKED);
+
+        // Valid signature for equal version 0.1.4 when running 0.1.4
+        let same_payload = sample_manifest_bytes("eostage-test-primary", "0.1.4");
+        let same_sig = sign_bytes(&kp, &same_payload);
+        let err_same = verify_release_manifest_with_keys(&same_payload, &same_sig, "0.1.4", &keys)
+            .expect_err("same-version replay must be rejected");
+        assert_eq!(err_same.code, ERR_UPDATE_DOWNGRADE_BLOCKED);
+    }
+
+    #[test]
+    fn downloaded_artifact_size_and_sha256_verification() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_file = std::env::temp_dir().join(format!("eostage-trust-artifact-{nanos}.bin"));
+        let content = b"eostage-signed-artifact-payload";
+        {
+            let mut f = File::create(&tmp_file).expect("create temp artifact");
+            f.write_all(content).expect("write temp artifact");
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(content);
+        let good_hash = format!("{:x}", hasher.finalize());
+
+        let expected = ReleaseArtifactV1 {
+            filename: "EOStage_0.1.4_aarch64.app.tar.gz".to_string(),
+            sha256: good_hash.clone(),
+            size: content.len() as u64,
+            install_kind: "macos_app_tar_gz".to_string(),
+        };
+
+        let verified_hash =
+            verify_downloaded_artifact(&tmp_file, &expected).expect("matching artifact passes");
+        assert_eq!(verified_hash, good_hash);
+
+        let bad_size = ReleaseArtifactV1 {
+            size: expected.size + 1,
+            ..expected.clone()
+        };
+        assert_eq!(
+            verify_downloaded_artifact(&tmp_file, &bad_size)
+                .expect_err("wrong size must fail")
+                .code,
+            ERR_UPDATE_ARTIFACT_HASH_MISMATCH
+        );
+
+        let bad_hash = ReleaseArtifactV1 {
+            sha256: "0".repeat(64),
+            ..expected
+        };
+        assert_eq!(
+            verify_downloaded_artifact(&tmp_file, &bad_hash)
+                .expect_err("wrong sha256 must fail")
+                .code,
+            ERR_UPDATE_ARTIFACT_HASH_MISMATCH
+        );
+
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+}

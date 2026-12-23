@@ -1,6 +1,7 @@
 mod agent;
 mod app_info;
 mod app_update;
+pub mod app_update_trust;
 mod application;
 mod cli_console;
 mod commands;
@@ -20,6 +21,7 @@ mod local_gis_drop;
 pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
 mod macos_cdp_bridge;
+pub mod macos_self_update;
 pub mod mcp_client;
 mod oauth_login;
 pub mod pmtiles_writer;
@@ -1768,6 +1770,10 @@ pub fn smoke_test_payload() -> Result<serde_json::Value, String> {
 }
 
 pub fn run() -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = macos_self_update::cleanup_stale_macos_update_artifacts();
+    }
     application::recover_interrupted_runtime_swaps(&insar_gis::default_user_runtime_root());
     let native_gis = insar_gis::LazyNativeGisEngine::discover_product();
     let capability_observations = application::native_gis_capability_observations(&native_gis);
