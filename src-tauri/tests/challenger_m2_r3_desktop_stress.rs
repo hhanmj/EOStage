@@ -106,6 +106,9 @@ fn test_modis_large_raster_streaming_and_byte_integrity() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     )
     .expect("execute MODIS HDF query");
@@ -203,6 +206,9 @@ fn test_sentinel5p_stac_search_and_netcdf_asset_selection() {
             output_crs: None,
             overlay_source: None,
             custom_headers: None,
+            session_id: None,
+            origin_event_seq: None,
+            origin_run_id: None,
         },
     )
     .expect("execute S5P search");
@@ -403,6 +409,9 @@ fn test_gee_high_concurrency_multi_threaded_stress() {
                         output_crs: None,
                         overlay_source: None,
                         custom_headers: None,
+                        session_id: None,
+                        origin_event_seq: None,
+                        origin_run_id: None,
                     },
                 )
                 .expect("gee_map_tiles in concurrent thread");
@@ -440,6 +449,9 @@ fn test_gee_high_concurrency_multi_threaded_stress() {
                         output_crs: None,
                         overlay_source: None,
                         custom_headers: None,
+                        session_id: None,
+                        origin_event_seq: None,
+                        origin_run_id: None,
                     },
                 )
                 .expect("gee_catalog in concurrent thread");

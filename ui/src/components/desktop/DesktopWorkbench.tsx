@@ -105,6 +105,7 @@ import {
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
+import { resetWorkspaceLayers } from "@/lib/mapLayerStore";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import {
   getWorkbenchToolOptions,
@@ -154,6 +155,7 @@ import {
   cacheImportedAgentWorkbenchBatch,
   getAgentSessionWorkspaceState,
   importAgentWorkbenchBatch,
+  dropAgentSessionWorkspaceCache,
   peekAgentSessionWorkspaceState,
   projectAgentSessionBatchCollection,
   reconcileAgentSessionWorkspaceAfterTruncate,
@@ -664,6 +666,7 @@ import {
   migrateWorkspaceGeeLayers,
   pushGeeArtifactToMap,
   resetWorkspaceGeeLayers,
+  truncateWorkspaceGeeLayersFromSeq,
   type GeeArtifactRecord,
 } from "@/lib/geeCloudSuiteClient";
 import type { GeeSyncedResultsPayload } from "@/components/desktop/GeeCatalogAutocomplete";
@@ -4415,6 +4418,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleAgentSessionTruncated = useCallback(
     async (info: {
       sessionId: string;
+      beforeSeq?: number;
       keptBatchIds: string[];
       restoreWorkspace: boolean;
       aoiRestored: boolean;
@@ -4423,6 +4427,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }) => {
       const sid = info.sessionId;
       if (info.restoreWorkspace) {
+        if (typeof info.beforeSeq === "number" && info.beforeSeq > 0) {
+          truncateWorkspaceGeeLayersFromSeq(`agent:${sid}`, info.beforeSeq);
+        }
         agentSessionClearGenerationsRef.current.bump(sid);
         const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
         const reconciled = reconcileAgentSessionWorkspaceAfterTruncate(sid, {
@@ -14346,6 +14353,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     agentSessionMemory.clear();
                     setHasActiveAgentSession(false);
                   }
+                  // Release mapLayerStore and per-session caches for the deleted session.
+                  resetWorkspaceGeeLayers(`agent:${deletedId}`);
+                  resetWorkspaceLayers(`agent:${deletedId}`);
+                  dropAgentSessionWorkspaceCache(deletedId);
+                  if (activeAgentSessionIdRef.current === deletedId) {
+                    setAgentSessionWorkspace(null);
+                  }
                 }}
               />
             </div>
@@ -14684,7 +14698,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               syncedAgentLayers={syncedAgentLayers}
-              mapWorkspaceId={agentIsIsolated ? `agent:${activeAgentSessionId}` : "manual"}
+              mapWorkspaceId="manual"
               onClearGeodataOverlay={() => setGeodataRasterOverlay(null)}
               onToggleSyncedAgentLayer={handleToggleSyncedAgentLayer}
               onRemoveSyncedAgentLayer={handleRemoveSyncedAgentLayer}

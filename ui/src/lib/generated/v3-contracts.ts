@@ -1716,10 +1716,11 @@ export type AgentQuestionCardPayload = {
   answer_summary_zh?: string | null;
 };
 
-export type AgentWorkspaceSyncAction = "select_scene" | "toggle_preview" | "set_basemap" | "fit_bounds" | "open_panel" | "aoi_changed" | "search_updated";
+export type AgentWorkspaceSyncAction = "select_scene" | "toggle_preview" | "set_basemap" | "fit_bounds" | "open_panel" | "aoi_changed" | "search_updated" | "artifact_registered";
 
 export type AgentWorkspaceSyncPayload = {
   run_id: string;
+  session_id?: string | null;
   action: AgentWorkspaceSyncAction;
   scene_id?: string | null;
   enabled?: boolean | null;
@@ -1732,6 +1733,10 @@ export type AgentWorkspaceSyncPayload = {
   resource_id?: string | null;
   loaded_count?: number | null;
   total_count?: number | null;
+  artifact_id?: string | null;
+  artifact_kind?: string | null;
+  auto_focus?: boolean | null;
+  default_panel_tab?: string | null;
 };
 
 export type AgentExportCard = {

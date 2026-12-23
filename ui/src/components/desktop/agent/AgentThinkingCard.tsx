@@ -564,6 +564,8 @@ export interface UnifiedTurnProcessHeaderProps {
   toolStepCount: number;
   runningToolHint?: string | null;
   liveSummaryPreview?: string | null;
+  /** True when resuming after an inline question card within the same turn. */
+  isContinuation?: boolean;
   className?: string;
 }
 
@@ -589,6 +591,7 @@ export function UnifiedTurnProcessHeader({
   toolStepCount,
   runningToolHint,
   liveSummaryPreview,
+  isContinuation = false,
   className,
 }: UnifiedTurnProcessHeaderProps) {
   const { t } = useI18n();
@@ -676,9 +679,14 @@ export function UnifiedTurnProcessHeader({
       : null;
 
   const liveFullLabel = effectiveActive
-    ? t("agent.thinking.workingLiveDuration", {
-        duration: formattedDuration ?? formatThinkingElapsed(0, t, true),
-      })
+    ? t(
+        isContinuation
+          ? "agent.thinking.continuingLiveDuration"
+          : "agent.thinking.workingLiveDuration",
+        {
+          duration: formattedDuration ?? formatThinkingElapsed(0, t, true),
+        }
+      )
     : "";
   const dotSepIdx = effectiveActive ? liveFullLabel.indexOf(" · ") : -1;
   const waveHead = dotSepIdx > 0 ? liveFullLabel.slice(0, dotSepIdx) : null;
@@ -687,14 +695,29 @@ export function UnifiedTurnProcessHeader({
   const settledLabel = !effectiveActive
     ? toolStepCount > 0
       ? formattedDuration
-        ? t("agent.thinking.workedDurationWithSteps", {
-            duration: formattedDuration,
-            count: toolStepCount,
-          })
-        : t("agent.thinking.workedStepsOnly", { count: toolStepCount })
-      : t("agent.thinking.workedDuration", {
-          duration: formattedDuration ?? formatThinkingElapsed(100, t, false),
-        })
+        ? t(
+            isContinuation
+              ? "agent.thinking.continuedDurationWithSteps"
+              : "agent.thinking.workedDurationWithSteps",
+            {
+              duration: formattedDuration,
+              count: toolStepCount,
+            }
+          )
+        : t(
+            isContinuation
+              ? "agent.thinking.continuedStepsOnly"
+              : "agent.thinking.workedStepsOnly",
+            { count: toolStepCount }
+          )
+      : t(
+          isContinuation
+            ? "agent.thinking.continuedDuration"
+            : "agent.thinking.workedDuration",
+          {
+            duration: formattedDuration ?? formatThinkingElapsed(100, t, false),
+          }
+        )
     : "";
 
   return (
@@ -706,6 +729,7 @@ export function UnifiedTurnProcessHeader({
         data-turn-active={effectiveActive ? "true" : "false"}
         data-turn-paused={isPaused ? "true" : "false"}
         data-turn-cancelling={isCancelling ? "true" : "false"}
+        data-turn-continuation={isContinuation ? "true" : "false"}
         data-work-ms={Math.round(resolvedMs)}
         aria-expanded={isExpanded}
         onClick={onToggle}

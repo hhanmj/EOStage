@@ -16,6 +16,7 @@ import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
+import { resolve } from "node:path";
 import {
   clearTestDesktopShellBridge,
   registerTestDesktopShellBridge,
@@ -23,15 +24,18 @@ import {
 import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
 import {
   copyWorkspaceGeeLayersToManual,
+  formatCompactGeeDateRangeTag,
   getGeeLayerStoreSnapshot,
   migrateWorkspaceGeeLayers,
   pushGeeArtifactToMap,
   resetGeeLayerStoreForTest,
   resetWorkspaceGeeLayers,
   setGeeQueryInvokerForTest,
+  setGeeSwipeState,
   type GeeArtifactRecord,
 } from "@/lib/geeCloudSuiteClient";
-import { resetMapLayerStoreForTest } from "@/lib/mapLayerStore";
+import { getMapLayerStoreSnapshot, resetMapLayerStoreForTest } from "@/lib/mapLayerStore";
+import { GeeLayerStackHud } from "../GeeLayerStackAndSwipe";
 import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
 import type { AgentChannelView, AgentStreamEvent } from "@/lib/generated/v3-contracts";
 
@@ -396,4 +400,114 @@ test("F01: draft workspace migration and reset preserve strict multi-session & m
   assert.equal(getGeeLayerStoreSnapshot("agent:draft").layers.length, 0);
   assert.equal(getGeeLayerStoreSnapshot("agent:sess-created-1").layers.length, 2);
   assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 1);
+});
+
+test("PR148-E2E: ManualWorkbench stays pinned to manual workspace, union zoomTarget syncs on handoff, and HUD prevents wrap/collision", () => {
+  // 1. Guard against DesktopWorkbench.tsx:14686 workspace leak regression
+  const dwSource = readFileSync(
+    resolve(process.cwd(), "src/components/desktop/DesktopWorkbench.tsx"),
+    "utf8"
+  );
+  const mwIdx = dwSource.indexOf("<ManualWorkbench");
+  assert.ok(mwIdx > 0, "DesktopWorkbench.tsx must mount <ManualWorkbench>");
+  const mwEnd = dwSource.indexOf("onSuccessInlineLogin=", mwIdx);
+  assert.ok(mwEnd > mwIdx, "Could not locate end of <ManualWorkbench> props");
+  const mwBlock = dwSource.slice(mwIdx, mwEnd);
+  assert.ok(
+    mwBlock.includes('mapWorkspaceId="manual"'),
+    'ManualWorkbench must always receive mapWorkspaceId="manual"'
+  );
+  assert.ok(
+    !mwBlock.includes("mapWorkspaceId={agentIsIsolated"),
+    "ManualWorkbench must never bind to agent:<sessionId> while an Agent session is active"
+  );
+
+  // 2. Seasonal date tags disambiguate identical NDVI (median) titles
+  resetGeeLayerStoreForTest();
+  assert.equal(formatCompactGeeDateRangeTag("2025-06-01", "2025-08-31"), "2025-06~08");
+  assert.equal(formatCompactGeeDateRangeTag("2025-09-01", "2025-11-30"), "2025-09~11");
+  assert.equal(formatCompactGeeDateRangeTag("2025-11-01", "2026-02-28"), "2025-11~2026-02");
+
+  const summerNdvi: GeeArtifactRecord = {
+    artifact_id: "art-hefei-summer",
+    title: "NDVI (median)",
+    dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+    operation: "index_composite",
+    bbox: [117.15, 31.78, 117.35, 31.93],
+    start_date: "2025-06-01",
+    end_date: "2025-08-31",
+    tile_url_template: "https://earthengine.googleapis.com/summer/{z}/{x}/{y}",
+    vis_min: -0.2,
+    vis_max: 0.85,
+    palette: ["#d73027", "#fee08b", "#1a9850"],
+    unit: "NDVI",
+    created_at: 1798008800,
+  };
+  const autumnNdvi: GeeArtifactRecord = {
+    artifact_id: "art-hefei-autumn",
+    title: "NDVI (median)",
+    dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+    operation: "index_composite",
+    bbox: [117.2, 31.8, 117.45, 31.98],
+    tile_url_template: "https://earthengine.googleapis.com/autumn/{z}/{x}/{y}",
+    vis_min: -0.2,
+    vis_max: 0.85,
+    palette: ["#d73027", "#fee08b", "#1a9850"],
+    unit: "NDVI",
+    data_layer_record: {
+      dataset_source: "official",
+      dataset_id: "COPERNICUS/S2_SR_HARMONIZED",
+      time_range: { start_date: "2025-09-01", end_date: "2025-11-30" },
+    },
+    created_at: 1798008900,
+  };
+
+  pushGeeArtifactToMap(summerNdvi, "single", "agent:sess-hefei");
+  pushGeeArtifactToMap(autumnNdvi, "single", "agent:sess-hefei");
+  setGeeSwipeState(
+    {
+      enabled: true,
+      leftLayerId: "art-hefei-summer",
+      rightLayerId: "art-hefei-autumn",
+      positionPct: 35,
+    },
+    "agent:sess-hefei"
+  );
+
+  const agentSnap = getGeeLayerStoreSnapshot("agent:sess-hefei");
+  assert.equal(agentSnap.layers.find((l) => l.id === "art-hefei-summer")?.title, "NDVI (median · 2025-06~08)");
+  assert.equal(agentSnap.layers.find((l) => l.id === "art-hefei-autumn")?.title, "NDVI (median · 2025-09~11)");
+
+  // Manual workspace remains completely empty before explicit sync
+  assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 0);
+  assert.equal(getGeeLayerStoreSnapshot("manual").swipe.enabled, false);
+
+  // Explicit sync copies layers, swipe, AND union zoomTarget + viewportCommand to manual
+  const copied = copyWorkspaceGeeLayersToManual("agent:sess-hefei");
+  assert.equal(copied, 2);
+  const manualCloud = getGeeLayerStoreSnapshot("manual");
+  assert.equal(manualCloud.layers.length, 2);
+  assert.equal(manualCloud.swipe.enabled, true);
+  assert.equal(manualCloud.swipe.positionPct, 35);
+  assert.deepEqual(manualCloud.zoomTarget?.bbox, [117.15, 31.78, 117.45, 31.98]);
+  const manualWs = getMapLayerStoreSnapshot().workspaces.manual;
+  assert.deepEqual(manualWs?.viewportCommand?.bbox, {
+    west: 117.15,
+    south: 31.78,
+    east: 117.45,
+    north: 31.98,
+    crs: "EPSG:4326",
+  });
+
+  // 3. GeeLayerStackHud respects bottomOffsetPx and prevents 卷帘对比 wrap
+  const hudView = render(
+    <GeeLayerStackHud workspaceId="agent:sess-hefei" bottomOffsetPx={160} />
+  );
+  const container = hudView.getByTestId("gee-layer-stack-container") as HTMLElement;
+  assert.equal(container.style.bottom, "160px");
+  const swipeToggle = hudView.getByTestId("gee-toggle-swipe-btn") as HTMLElement;
+  assert.ok(swipeToggle.className.includes("whitespace-nowrap"));
+  assert.ok(swipeToggle.className.includes("shrink-0"));
+  assert.ok(hudView.getByTestId("gee-swipe-left-badge").textContent?.includes("2025-06~08"));
+  assert.ok(hudView.getByTestId("gee-swipe-right-badge").textContent?.includes("2025-09~11"));
 });
