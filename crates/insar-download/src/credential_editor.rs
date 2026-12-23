@@ -134,8 +134,13 @@ pub fn update_desktop_credential_field(
         platform_keyring::set,
         platform_keyring::delete,
     )?;
-    if changed && bhoonidhi {
-        mark_bhoonidhi_credential_revision()?;
+    if changed {
+        // Readiness caches the presence-only credential snapshot for the
+        // process; a field save/clear must be visible on the next poll.
+        invalidate_credential_presence_cache();
+        if bhoonidhi {
+            mark_bhoonidhi_credential_revision()?;
+        }
     }
     Ok(())
 }

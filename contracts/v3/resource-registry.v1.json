@@ -7,7 +7,7 @@
       "resource_kind": "science_dataset",
       "common": {
         "resource_id": "science.nisar.l.rslc.provisional.v1",
-        "display_name": "NISAR L-band RSLC (Provisional)",
+        "display_name": "NISAR L-band RSLC (Validated + Provisional)",
         "descriptor_version": 2,
         "lifecycle": "implemented",
         "implementation_binding_id": "asf.nisar.l.rslc.provisional.v1",

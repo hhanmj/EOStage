@@ -5593,6 +5593,11 @@ export function createTauriDesktopShellBridge(
           sessionId,
           attachmentId,
         }) as Promise<AgentSessionAttachmentData>,
+      readSessionArtifact: (sessionId: string, artifactId: string) =>
+        dependencies.invoke("agent_read_session_artifact", {
+          sessionId,
+          artifactId,
+        }) as Promise<Record<string, unknown>>,
       planApprove: (planId: string, snapshot: unknown, outputDir?: string | null) =>
         dependencies.invoke("agent_plan_approve", { planId, snapshot, outputDir: outputDir ?? null }) as Promise<void>,
       planReject: (planId: string) =>

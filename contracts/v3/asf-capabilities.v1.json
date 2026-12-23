@@ -165,7 +165,7 @@
     },
     {
       "selector": "NISAR",
-      "display_name": "NISAR L-band RSLC (Provisional)",
+      "display_name": "NISAR L-band RSLC (Validated + Provisional)",
       "search_kind": "typed_catalog_profile",
       "logical_dataset": "sar.nisar.l.rslc.provisional.v1",
       "provider_id": "asf.nasa.earthdata",
