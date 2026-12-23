@@ -2327,6 +2327,103 @@ pub fn update_project_recipe(
     Ok(build_inspection(data_dir, ifg_state, manifest))
 }
 
+/// Counts real interferogram pairs inside `input_root` (or `input_root/clipped`
+/// when present) without conflating multiple GeoTIFF layers per pair into the
+/// pair count.
+///
+/// 1. Prefer distinct immediate subdirectories (or flat stems) containing a
+///    `*_unw_phase.tif` / `*_unw_phase.tiff` file (case-insensitive).
+/// 2. If none match, fall back to distinct immediate subdirectories containing
+///    at least one `.tif` / `.tiff` file (never raw total GeoTIFF file count).
+/// 3. Return `None` when no pairs exist.
+fn count_interferogram_pairs(input_root: &Path) -> Option<usize> {
+    let effective_dir = if input_root.join("clipped").is_dir() {
+        input_root.join("clipped")
+    } else {
+        input_root.to_path_buf()
+    };
+    let read_dir = fs::read_dir(&effective_dir).ok()?;
+
+    let mut unw_pairs: BTreeSet<String> = BTreeSet::new();
+    let mut tif_subdirs: BTreeSet<String> = BTreeSet::new();
+
+    for entry in read_dir.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || name.starts_with("._") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+
+        if meta.is_dir() {
+            let Ok(children) = fs::read_dir(&path) else {
+                continue;
+            };
+            let mut has_any_tif = false;
+            let mut has_unw_phase = false;
+            for child in children.flatten() {
+                let cname_os = child.file_name();
+                let Some(cname) = cname_os.to_str() else {
+                    continue;
+                };
+                if cname.starts_with('.') || cname.starts_with("._") {
+                    continue;
+                }
+                let Ok(cmeta) = fs::symlink_metadata(child.path()) else {
+                    continue;
+                };
+                if cmeta.file_type().is_symlink() || !cmeta.is_file() {
+                    continue;
+                }
+                let lower = cname.to_ascii_lowercase();
+                if lower.ends_with("_unw_phase.tif") || lower.ends_with("_unw_phase.tiff") {
+                    has_unw_phase = true;
+                    has_any_tif = true;
+                    break;
+                }
+                if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+                    has_any_tif = true;
+                }
+            }
+            if has_unw_phase {
+                unw_pairs.insert(name.to_owned());
+            }
+            if has_any_tif {
+                tif_subdirs.insert(name.to_owned());
+            }
+        } else if meta.is_file() {
+            let lower = name.to_ascii_lowercase();
+            if let Some(stem) = lower
+                .strip_suffix("_unw_phase.tiff")
+                .or_else(|| lower.strip_suffix("_unw_phase.tif"))
+            {
+                if !stem.is_empty() {
+                    unw_pairs.insert(stem.to_owned());
+                }
+            }
+        }
+    }
+
+    let count = if !unw_pairs.is_empty() {
+        unw_pairs.len()
+    } else {
+        tif_subdirs.len()
+    };
+    if count > 0 {
+        Some(count)
+    } else {
+        None
+    }
+}
+
 pub fn record_project_run(
     state: &InsarProjectRuntimeState,
     data_dir: &Path,
@@ -2380,10 +2477,7 @@ pub fn record_project_run(
         {
             if let Some(canon_ws) = validate_managed_external_dir(ws_raw, cfg!(test)) {
                 let input_root = locate_effective_input_root(&canon_ws, &canon_ws);
-                let pair_sig = collect_relative_pair_signature(&input_root);
-                if !pair_sig.is_empty() {
-                    run.metrics.pair_count = Some(pair_sig.len());
-                }
+                run.metrics.pair_count = count_interferogram_pairs(&input_root);
             }
         }
     }
@@ -3636,5 +3730,98 @@ mod tests {
             .unwrap();
         assert_eq!(runs_bucket.items.len(), 1);
         assert_eq!(runs_bucket.items[0].asset_id, "run:run_dedup_1");
+    }
+
+    #[test]
+    fn count_interferogram_pairs_counts_pairs_not_geotiff_layers() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ws = _tmp.path().join("ws_pairs");
+        let clipped = ws.join("clipped");
+        fs::create_dir_all(&clipped).unwrap();
+
+        let suffixes = [
+            "unw_phase.tif",
+            "corr.tif",
+            "conncomp.tif",
+            "dem.tif",
+            "lv_theta.tif",
+            "lv_phi.tif",
+            "water_mask.tif",
+        ];
+        for pair in [
+            "20260101_20260113",
+            "20260113_20260125",
+            "20260125_20260206",
+        ] {
+            let pdir = clipped.join(pair);
+            fs::create_dir_all(&pdir).unwrap();
+            for suffix in suffixes {
+                fs::write(pdir.join(format!("{pair}_{suffix}")), b"tif").unwrap();
+            }
+        }
+        // 3 pairs * 7 GeoTIFFs = 21 files, must report Some(3).
+        assert_eq!(count_interferogram_pairs(&ws), Some(3));
+        assert_eq!(count_interferogram_pairs(&clipped), Some(3));
+
+        // Fallback when no *_unw_phase files exist: count pair subdirs containing .tif/.tiff.
+        let generic = _tmp.path().join("ws_generic");
+        fs::create_dir_all(generic.join("p1")).unwrap();
+        fs::create_dir_all(generic.join("p2")).unwrap();
+        fs::write(generic.join("p1").join("phase.tif"), b"tif").unwrap();
+        fs::write(generic.join("p1").join("coherence.tiff"), b"tif").unwrap();
+        fs::write(generic.join("p2").join("phase.tif"), b"tif").unwrap();
+        assert_eq!(count_interferogram_pairs(&generic), Some(2));
+
+        // Empty directory returns None.
+        let empty = _tmp.path().join("ws_empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(count_interferogram_pairs(&empty), None);
+
+        // End-to-end record_project_run backfills pair_count = Some(3), never 21.
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "PairCountCase".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop03Hyp3MintpySbas),
+                active_l2_engine: Some(InsarL2EngineKind::Hyp3Cloud),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(ws.to_string_lossy().into_owned()),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let saved = record_project_run(
+            &state,
+            &app_data,
+            &InsarProjectRecordRunRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                run: InsarProjectRunEntry {
+                    run_id: "run_pairs_3".to_owned(),
+                    recipe_id: InsarSopRecipeId::Sop03Hyp3MintpySbas,
+                    l2_engine: InsarL2EngineKind::Hyp3Cloud,
+                    created_at: "2026-12-23T01:00:00Z".to_owned(),
+                    finished_at: Some("2026-12-23T01:01:00Z".to_owned()),
+                    final_state: "completed".to_owned(),
+                    workspace_dir: Some(ws.to_string_lossy().into_owned()),
+                    mintpy_dir: None,
+                    snapshot_dir: None,
+                    param_overrides_snapshot: BTreeMap::new(),
+                    metrics: InsarRunMetricsSnapshot::default(),
+                    mode_quality_status: None,
+                    mode_quality_verdict_id: None,
+                    preview_png_path: None,
+                    preview_png_data_url: None,
+                    map_overlay_png_path: None,
+                    map_overlay_bounds_latlon: None,
+                    timeseries_base_sha256: None,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.runs[0].metrics.pair_count, Some(3));
     }
 }

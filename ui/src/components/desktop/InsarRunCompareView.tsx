@@ -133,7 +133,10 @@ export function InsarRunCompareView({
             src={imgSrc}
             data-testid={`insar-run-compare-img-${run.run_id}`}
             alt={run.run_id}
-            className="w-full max-h-[260px] object-contain rounded-sp-sm border border-sp-line bg-sp-canvas"
+            className={cn(
+              "w-full object-contain rounded-sp-sm border border-sp-line bg-sp-canvas",
+              previewLayout === "side_by_side" ? "max-h-[210px]" : "max-h-[260px]",
+            )}
           />
         ) : (
           <div className="flex h-[180px] flex-col items-center justify-center gap-1 rounded-sp-sm border border-dashed border-sp-line bg-sp-canvas px-4 text-center text-xs text-sp-text-muted">
@@ -152,7 +155,7 @@ export function InsarRunCompareView({
   return (
     <div
       data-testid="insar-run-compare-view"
-      className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5 bg-sp-surface"
+      className="flex-1 min-h-0 overflow-y-auto p-4 pb-10 space-y-4 bg-sp-surface"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-divider pb-2">
         <div className="flex items-center gap-2 min-w-0">

@@ -225,7 +225,10 @@ export function InsarStructuredPipeline({
       <div
         role="tablist"
         aria-label={t(recipe.label_key as MessageKey)}
-        className="grid grid-cols-2 sm:grid-cols-3 @[760px]:grid-cols-5 @[1060px]:flex @[1060px]:items-stretch divide-x divide-sp-divider/60 -mx-4 px-4 overflow-x-auto"
+        className={cn(
+          "grid grid-cols-2 sm:grid-cols-3 @[760px]:grid-cols-5 @[1060px]:flex @[1060px]:items-stretch -mx-4 px-4 overflow-x-auto",
+          isPlannedEngine ? "gap-1.5 py-1.5" : "divide-x divide-sp-divider/60",
+        )}
       >
         {recipe.nodes.map((node) => {
           const report = qcByNodeId.get(node.node_id);
@@ -248,17 +251,26 @@ export function InsarStructuredPipeline({
               data-stale={isStale ? "true" : "false"}
               onClick={() => onSelectNode(node.node_id)}
               className={cn(
-                "group flex-1 min-w-[110px] px-2.5 py-2 text-left transition-colors cursor-pointer border-b-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-sp-accent",
-                isSelected
-                  ? "border-b-sp-accent-fill bg-sp-selected/70"
-                  : rawStatus === "running"
-                    ? "border-b-sp-accent bg-sp-selected/40"
-                    : rawStatus === "block"
-                      ? "border-b-sp-danger-text bg-sp-danger-bg/40"
-                      : isStale
-                        ? "border-b-sp-warning-text bg-sp-warning-bg/25"
-                        : "border-b-transparent hover:bg-sp-hover",
-                isDashedPlanned && "border-t border-t-dashed border-t-sp-text-muted/40",
+                "group flex-1 min-w-[110px] px-2.5 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-sp-accent",
+                isDashedPlanned
+                  ? cn(
+                      "rounded-sp-sm border border-dashed",
+                      isSelected
+                        ? "border-sp-accent-fill bg-sp-selected/60"
+                        : "border-sp-text-muted/45 bg-sp-card/40 hover:bg-sp-hover",
+                    )
+                  : cn(
+                      "border-b-2",
+                      isSelected
+                        ? "border-b-sp-accent-fill bg-sp-selected/70"
+                        : rawStatus === "running"
+                          ? "border-b-sp-accent bg-sp-selected/40"
+                          : rawStatus === "block"
+                            ? "border-b-sp-danger-text bg-sp-danger-bg/40"
+                            : isStale
+                              ? "border-b-sp-warning-text bg-sp-warning-bg/25"
+                              : "border-b-transparent hover:bg-sp-hover",
+                    ),
                 isMuted && !isSelected && "opacity-70",
               )}
             >
