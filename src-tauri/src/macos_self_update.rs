@@ -31,7 +31,7 @@
 //!    and with no live `helper.pid`, preventing races against an active swap helper.
 
 use flate2::read::GzDecoder;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -901,101 +901,136 @@ pub fn extract_and_verify_app_tar_gz_from_file_with_options(
 }
 
 #[cfg(unix)]
+fn push_relative_components_front(
+    queue: &mut VecDeque<std::ffi::OsString>,
+    rel_target: &Path,
+) -> Result<(), MacosUpdateError> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel_target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
+            Component::Normal(p) => parts.push(p.to_os_string()),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(MacosUpdateError::new(
+                    ERR_MACOS_TAR_UNSAFE,
+                    "Rejected rooted symlink target inside extracted bundle.",
+                ));
+            }
+        }
+    }
+    for part in parts.into_iter().rev() {
+        queue.push_front(part);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn verify_resolved_symlink_stays_inside(
     canonical_app_root: &Path,
     start_path: &Path,
 ) -> Result<(), MacosUpdateError> {
-    let mut current = start_path.to_path_buf();
+    let start_parent = start_path.parent().ok_or_else(|| {
+        MacosUpdateError::new(ERR_MACOS_TAR_UNSAFE, "Symlink has no parent directory.")
+    })?;
+    let canonical_start_parent = fs::canonicalize(start_parent).map_err(|err| {
+        MacosUpdateError::new(
+            ERR_MACOS_TAR_UNSAFE,
+            format!("Failed to canonicalize symlink parent directory: {err}"),
+        )
+    })?;
+    if !canonical_start_parent.starts_with(canonical_app_root) {
+        return Err(MacosUpdateError::new(
+            ERR_MACOS_TAR_UNSAFE,
+            format!(
+                "Rejected symlink whose parent escapes extracted bundle: '{}'.",
+                start_path.display()
+            ),
+        ));
+    }
+
+    let start_name = start_path
+        .file_name()
+        .ok_or_else(|| MacosUpdateError::new(ERR_MACOS_TAR_UNSAFE, "Symlink has no file name."))?;
+
+    let mut cur = canonical_start_parent;
+    let mut queue: VecDeque<std::ffi::OsString> = VecDeque::new();
+    queue.push_back(start_name.to_os_string());
     let mut remaining_depth = MAX_SYMLINK_CHAIN_DEPTH;
 
-    loop {
-        if remaining_depth == 0 {
+    // Resolve one path component at a time from disk, dereferencing every symlink
+    // component BEFORE applying any subsequent `..` hop and enforcing containment
+    // inside `canonical_app_root` at every single step (even for non-existent paths).
+    while let Some(part) = queue.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            if !cur.pop() || !cur.starts_with(canonical_app_root) {
+                return Err(MacosUpdateError::new(
+                    ERR_MACOS_TAR_UNSAFE,
+                    format!(
+                        "Rejected chained symlink escaping extracted bundle at '{}'.",
+                        start_path.display()
+                    ),
+                ));
+            }
+            continue;
+        }
+
+        cur.push(&part);
+        if !cur.starts_with(canonical_app_root) {
             return Err(MacosUpdateError::new(
                 ERR_MACOS_TAR_UNSAFE,
                 format!(
-                    "Rejected symlink chain exceeding max depth ({MAX_SYMLINK_CHAIN_DEPTH}) at '{}'.",
+                    "Rejected symlink resolving outside extracted bundle at '{}'.",
                     start_path.display()
                 ),
             ));
         }
-        remaining_depth -= 1;
 
-        let link_target = fs::read_link(&current).map_err(|err| {
-            MacosUpdateError::new(
-                ERR_MACOS_TAR_UNSAFE,
-                format!("Failed to inspect extracted symlink: {err}"),
-            )
-        })?;
-        if link_target.is_absolute() {
-            return Err(MacosUpdateError::new(
-                ERR_MACOS_TAR_UNSAFE,
-                "Rejected absolute symlink inside extracted bundle.",
-            ));
-        }
-
-        let base_dir = current.parent().ok_or_else(|| {
-            MacosUpdateError::new(ERR_MACOS_TAR_UNSAFE, "Symlink has no parent directory.")
-        })?;
-        let canonical_base_dir = fs::canonicalize(base_dir).map_err(|err| {
-            MacosUpdateError::new(
-                ERR_MACOS_TAR_UNSAFE,
-                format!("Failed to canonicalize symlink parent directory: {err}"),
-            )
-        })?;
-        let candidate = normalize_lexical_path(&canonical_base_dir.join(&link_target))?;
-        if !candidate.starts_with(canonical_app_root) {
-            return Err(MacosUpdateError::new(
-                ERR_MACOS_TAR_UNSAFE,
-                format!(
-                    "Rejected symlink resolving outside extracted bundle: '{}'.",
-                    link_target.display()
-                ),
-            ));
-        }
-
-        // Also check each existing prefix along candidate for intermediate symlinks.
-        if let Ok(resolved) = fs::canonicalize(&candidate) {
-            if !resolved.starts_with(canonical_app_root) {
-                return Err(MacosUpdateError::new(
-                    ERR_MACOS_TAR_UNSAFE,
-                    format!(
-                        "Rejected chained symlink escaping extracted bundle: '{}'.",
-                        link_target.display()
-                    ),
-                ));
-            }
-            return Ok(());
-        }
-
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                current = candidate;
-            }
-            _ => return Ok(()),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn normalize_lexical_path(path: &Path) -> Result<PathBuf, MacosUpdateError> {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::Normal(part) => out.push(part),
-            Component::ParentDir => {
-                if !out.pop() {
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                if remaining_depth == 0 {
                     return Err(MacosUpdateError::new(
                         ERR_MACOS_TAR_UNSAFE,
-                        "Path escapes filesystem root during symlink resolution.",
+                        format!(
+                            "Rejected symlink chain exceeding max depth ({MAX_SYMLINK_CHAIN_DEPTH}) at '{}'.",
+                            start_path.display()
+                        ),
                     ));
                 }
+                remaining_depth -= 1;
+
+                let link_target = fs::read_link(&cur).map_err(|err| {
+                    MacosUpdateError::new(
+                        ERR_MACOS_TAR_UNSAFE,
+                        format!("Failed to inspect extracted symlink: {err}"),
+                    )
+                })?;
+                if link_target.is_absolute() {
+                    return Err(MacosUpdateError::new(
+                        ERR_MACOS_TAR_UNSAFE,
+                        "Rejected absolute symlink inside extracted bundle.",
+                    ));
+                }
+
+                cur.pop();
+                if !cur.starts_with(canonical_app_root) {
+                    return Err(MacosUpdateError::new(
+                        ERR_MACOS_TAR_UNSAFE,
+                        format!(
+                            "Rejected symlink parent escaping extracted bundle at '{}'.",
+                            start_path.display()
+                        ),
+                    ));
+                }
+                push_relative_components_front(&mut queue, &link_target)?;
             }
         }
     }
-    Ok(out)
+
+    Ok(())
 }
 
 fn verify_bundle_executable(app_bundle: &Path, executable: &str) -> Result<(), MacosUpdateError> {
@@ -1274,6 +1309,8 @@ if ! mv "$TARGET_APP" "$BACKUP_APP"; then
     rm -rf "$NEW_SIBLING"
     exit 1
 fi
+# Refresh backup mtime so startup cleanup age thresholds never mistake a fresh swap for stale.
+touch "$BACKUP_APP" || true
 
 if ! mv "$NEW_SIBLING" "$TARGET_APP"; then
     log "Failed to move new bundle into place; rolling back backup."
@@ -1465,23 +1502,59 @@ fn is_older_than(path: &Path, min_age: Duration) -> bool {
     let Ok(modified) = meta.modified() else {
         return false;
     };
-    SystemTime::now()
-        .duration_since(modified)
-        .is_ok_and(|age| age >= min_age)
+    let now = SystemTime::now();
+    let mtime_old = now.duration_since(modified).is_ok_and(|age| age >= min_age);
+    if !mtime_old {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_secs = meta.ctime();
+        if ctime_secs > 0 {
+            let ctime_nanos = meta.ctime_nsec().max(0) as u32;
+            let ctime = UNIX_EPOCH + Duration::new(ctime_secs as u64, ctime_nanos);
+            if !now.duration_since(ctime).is_ok_and(|age| age >= min_age) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Cleans up stale `.eostage-update.bak`, `.eostage-new`, and temporary staging
 /// directories older than `STALE_ARTIFACT_MIN_AGE` with no live swap helper PID.
 /// Best-effort and non-fatal so startup never races an active swap or blocks launch.
 pub fn cleanup_stale_macos_update_artifacts() -> usize {
-    cleanup_stale_macos_update_artifacts_with_age(STALE_ARTIFACT_MIN_AGE)
+    cleanup_stale_macos_update_artifacts_in(None, STALE_ARTIFACT_MIN_AGE)
 }
 
 pub fn cleanup_stale_macos_update_artifacts_with_age(min_age: Duration) -> usize {
+    cleanup_stale_macos_update_artifacts_in(None, min_age)
+}
+
+/// Cleans up stale staging directories in `staging_parent` (typically
+/// `<app_data_dir>/macos-update-staging`) and `std::env::temp_dir()`, skipping
+/// backup/new sibling cleanup whenever any live swap helper PID is detected.
+pub fn cleanup_stale_macos_update_artifacts_in(
+    staging_parent: Option<&Path>,
+    min_age: Duration,
+) -> usize {
     let mut removed = 0;
+    let mut has_live_helper = false;
+
+    if let Some(parent) = staging_parent {
+        let (stage_removed, live) = cleanup_stale_staging_dirs_in_dir(parent, min_age);
+        removed += stage_removed;
+        has_live_helper |= live;
+    }
+
     let tmp_dir = std::env::temp_dir();
-    let (staging_removed, has_live_helper) = cleanup_stale_staging_dirs_in_dir(&tmp_dir, min_age);
-    removed += staging_removed;
+    if staging_parent != Some(tmp_dir.as_path()) {
+        let (tmp_removed, live) = cleanup_stale_staging_dirs_in_dir(&tmp_dir, min_age);
+        removed += tmp_removed;
+        has_live_helper |= live;
+    }
 
     if !has_live_helper {
         if let Some(app_bundle) = detect_current_app_bundle() {
@@ -2069,6 +2142,143 @@ mod tests {
         assert_eq!(removed, 2);
         assert!(!bak.exists());
         assert!(!new_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_rejects_two_symlink_chain_to_existing_and_nonexistent_outside_paths() {
+        let root = unique_test_dir("extract-two-symlink-chain");
+        let plist = sample_info_plist(EOSTAGE_MACOS_BUNDLE_ID, "0.1.4");
+
+        // Place an existing file outside EOStage.app inside the staging root sibling path.
+        let stage_existing = root.join("stage-existing");
+        let outside_existing = stage_existing.join("outside_existing.txt");
+        fs::create_dir_all(&stage_existing).expect("create stage-existing");
+        fs::write(&outside_existing, b"secret-outside").expect("write outside existing fixture");
+
+        // Symlink 1: EOStage.app/Contents/a/b/c -> ../../.. (valid internal dir symlink to EOStage.app)
+        // Symlink 2: EOStage.app/Contents/escape_existing -> a/b/c/../outside_existing.txt
+        //   Lexical `..` collapse would yield EOStage.app/Contents/a/b/outside_existing.txt (fake safe),
+        //   whereas component-by-component resolution yields <stage_existing>/outside_existing.txt (ESCAPE!).
+        let chain_existing_tar = root.join("chain-existing.tar.gz");
+        write_tar_gz(&chain_existing_tar, |b| {
+            append_file(b, "EOStage.app/Contents/Info.plist", plist.as_bytes());
+            append_file_with_mode(b, "EOStage.app/Contents/MacOS/EOStage", b"binary", 0o755);
+            append_raw_path_entry(
+                b,
+                b"EOStage.app/Contents/a/b/c",
+                EntryType::Symlink,
+                Some(b"../../.."),
+                &[],
+            );
+            append_raw_path_entry(
+                b,
+                b"EOStage.app/Contents/escape_existing",
+                EntryType::Symlink,
+                Some(b"a/b/c/../outside_existing.txt"),
+                &[],
+            );
+        });
+        let err_existing = extract_no_codesign(
+            &chain_existing_tar,
+            &stage_existing,
+            "0.1.4",
+            MAX_EXTRACTED_BUNDLE_BYTES,
+        )
+        .expect_err("two-symlink chain to existing outside file must be rejected");
+        assert_eq!(err_existing.code, ERR_MACOS_TAR_UNSAFE);
+
+        // Same two-symlink chain pointing to a NON-EXISTENT outside path must ALSO be rejected.
+        let stage_missing = root.join("stage-missing");
+        let chain_missing_tar = root.join("chain-missing.tar.gz");
+        write_tar_gz(&chain_missing_tar, |b| {
+            append_file(b, "EOStage.app/Contents/Info.plist", plist.as_bytes());
+            append_file_with_mode(b, "EOStage.app/Contents/MacOS/EOStage", b"binary", 0o755);
+            append_raw_path_entry(
+                b,
+                b"EOStage.app/Contents/a/b/c",
+                EntryType::Symlink,
+                Some(b"../../.."),
+                &[],
+            );
+            append_raw_path_entry(
+                b,
+                b"EOStage.app/Contents/escape_missing",
+                EntryType::Symlink,
+                Some(b"a/b/c/../outside_missing.txt"),
+                &[],
+            );
+        });
+        let err_missing = extract_no_codesign(
+            &chain_missing_tar,
+            &stage_missing,
+            "0.1.4",
+            MAX_EXTRACTED_BUNDLE_BYTES,
+        )
+        .expect_err("two-symlink chain to non-existent outside path must be rejected");
+        assert_eq!(err_missing.code, ERR_MACOS_TAR_UNSAFE);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_cleanup_scans_configured_staging_parent_and_protects_recent_ctime_backup() {
+        let root = unique_test_dir("cleanup-configured-parent");
+        let configured_staging_parent = root.join("macos-update-staging");
+        fs::create_dir_all(&configured_staging_parent).expect("create staging parent");
+
+        // Swap helper must refresh backup mtime immediately after mv.
+        assert!(
+            build_atomic_swap_helper_script().contains("touch \"$BACKUP_APP\""),
+            "atomic swap helper must touch BACKUP_APP right after mv"
+        );
+
+        // Live helper.pid inside configured staging_parent must be preserved and reported.
+        let live_stage = configured_staging_parent.join(format!("{STAGING_DIR_PREFIX}live"));
+        let stale_stage = configured_staging_parent.join(format!("{STAGING_DIR_PREFIX}dead"));
+        fs::create_dir_all(&live_stage).expect("create live stage");
+        fs::create_dir_all(&stale_stage).expect("create stale stage");
+        fs::write(
+            live_stage.join(HELPER_PID_FILENAME),
+            format!("{}\n", std::process::id()),
+        )
+        .expect("write live helper.pid");
+
+        let removed = cleanup_stale_macos_update_artifacts_in(
+            Some(&configured_staging_parent),
+            Duration::ZERO,
+        );
+        assert!(
+            removed >= 1,
+            "stale stage dir inside configured parent must be removed"
+        );
+        assert!(live_stage.exists(), "live stage dir must not be deleted");
+        assert!(!stale_stage.exists(), "stale stage dir must be deleted");
+
+        // Backdated mtime on a freshly created BACKUP_APP must still be protected by Unix ctime.
+        let bak = root.join(format!("{EOSTAGE_MACOS_APP_NAME}{BACKUP_SUFFIX}"));
+        fs::create_dir_all(&bak).expect("create backup dir");
+        #[cfg(unix)]
+        {
+            let status = Command::new("/usr/bin/touch")
+                .args(["-mt", "202001010000"])
+                .arg(&bak)
+                .status()
+                .expect("run touch -mt on backup dir");
+            assert!(status.success(), "touch -mt must succeed");
+            assert!(
+                !is_older_than(&bak, STALE_ARTIFACT_MIN_AGE),
+                "freshly created backup with backdated mtime must be protected by recent ctime"
+            );
+            let kept = cleanup_stale_artifacts_in_dir_with_age(
+                &root,
+                EOSTAGE_MACOS_APP_NAME,
+                STALE_ARTIFACT_MIN_AGE,
+            );
+            assert_eq!(kept, 0);
+            assert!(bak.exists());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
