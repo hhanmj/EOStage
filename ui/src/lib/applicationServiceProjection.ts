@@ -21,6 +21,7 @@ import {
 } from "./asfAlos2Catalog.ts";
 import {
   NISAR_LOGICAL_DATASET,
+  NISAR_VALIDATED_LOGICAL_DATASET,
   nisarProductFromFrozenItem,
 } from "./asfNisarCatalog.ts";
 import { projectSarProductToScene } from "./sarProduct.ts";
@@ -1138,7 +1139,10 @@ function productFromFrozenItem(value: unknown): SarProduct | null {
   if (metadata.logical_dataset === BHOONIDHI_LOGICAL_DATASET) {
     return bhoonidhiProductFromFrozenItem(item, metadata, payload);
   }
-  if (metadata.logical_dataset === NISAR_LOGICAL_DATASET) {
+  if (
+    metadata.logical_dataset === NISAR_LOGICAL_DATASET
+    || metadata.logical_dataset === NISAR_VALIDATED_LOGICAL_DATASET
+  ) {
     const deliveryKind = metadata.delivery_kind;
     const sourceItemId = metadata.source_item_id;
     const preparedIntent = metadata.nisar_subset_prepared_intent_v2_envelope;

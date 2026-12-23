@@ -10,9 +10,12 @@ use crate::catalog::{
     NISAR_BAND, NISAR_COLLECTION_SHORT_NAME, NISAR_COLLECTION_VERSION, NISAR_FILENAME_RULE_ID,
     NISAR_FLIGHT_DIRECTIONS, NISAR_FRAME_COVERAGES, NISAR_FREQUENCY_A_POLARIZATIONS,
     NISAR_FREQUENCY_B_POLARIZATIONS, NISAR_IDENTITY_RULE_ID, NISAR_LOGICAL_DATASET,
-    NISAR_LOOK_DIRECTIONS, NISAR_NATIVE_COLLECTION_ID, NISAR_PRODUCTION_CONFIGURATION,
-    NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_RANGE_BANDWIDTHS,
-    NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID, NISAR_SCIENCE_LEVEL,
+    NISAR_LOOK_DIRECTIONS, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05036_CRID,
+    NISAR_PRODUCTION_CONFIGURATION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS,
+    NISAR_RANGE_BANDWIDTHS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
+    NISAR_SCIENCE_LEVEL, NISAR_VALIDATED_COLLECTION_SHORT_NAME, NISAR_VALIDATED_COLLECTION_VERSION,
+    NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
 };
 
 use super::query::{
@@ -34,9 +37,79 @@ use super::umm::CmrGranuleEnvelope;
 const NISAR_BETA_COLLECTION_ID: &str = "C2850225585-ASF";
 const NISAR_BETA_COLLECTION_SHORT_NAME: &str = "NISAR_L1_RSLC_BETA_V1";
 
+#[derive(Clone, Copy)]
+struct NisarRslcTierSpec {
+    logical_dataset: &'static str,
+    collection_id: &'static str,
+    collection_short_name: &'static str,
+    collection_version: &'static str,
+    profile_id: &'static str,
+    quality_status: &'static str,
+    disallowed_crid: &'static str,
+}
+
+const NISAR_PROVISIONAL_TIER_SPEC: NisarRslcTierSpec = NisarRslcTierSpec {
+    logical_dataset: NISAR_LOGICAL_DATASET,
+    collection_id: NISAR_NATIVE_COLLECTION_ID,
+    collection_short_name: NISAR_COLLECTION_SHORT_NAME,
+    collection_version: NISAR_COLLECTION_VERSION,
+    profile_id: NISAR_PROFILE_ID,
+    quality_status: NISAR_QUALITY_STATUS,
+    disallowed_crid: NISAR_P05036_CRID,
+};
+
+const NISAR_VALIDATED_TIER_SPEC: NisarRslcTierSpec = NisarRslcTierSpec {
+    logical_dataset: NISAR_VALIDATED_LOGICAL_DATASET,
+    collection_id: NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    collection_short_name: NISAR_VALIDATED_COLLECTION_SHORT_NAME,
+    collection_version: NISAR_VALIDATED_COLLECTION_VERSION,
+    profile_id: NISAR_VALIDATED_PROFILE_ID,
+    quality_status: NISAR_VALIDATED_QUALITY_STATUS,
+    disallowed_crid: NISAR_P05023_CRID,
+};
+
 pub fn map_nisar_rslc_umm_granule(
     envelope: &CmrGranuleEnvelope,
     profile: &CollectionProfile,
+) -> ProviderResult<ProviderProduct> {
+    map_nisar_rslc_umm_granule_with_tier(envelope, profile, NISAR_PROVISIONAL_TIER_SPEC)
+}
+
+/// Map either a Validated (`NISAR_L1_RSLC_V1` / `C3622236985-ASF`) or Provisional
+/// (`NISAR_L1_RSLC_PROVISIONAL_V1` / `C2853145197-ASF`) L-band RSLC UMM-G granule,
+/// preserving exact per-granule collection, profile, quality, and CRID provenance
+/// while rejecting Beta and cross-tier mismatches fail-closed.
+pub fn map_nisar_rslc_umm_granule_any_tier(
+    envelope: &CmrGranuleEnvelope,
+    profile: &CollectionProfile,
+) -> ProviderResult<ProviderProduct> {
+    let concept_id = envelope
+        .collection
+        .get("concept_id")
+        .and_then(Value::as_str);
+    let short_name = envelope
+        .collection
+        .get("short_name")
+        .and_then(Value::as_str);
+    let quality = envelope
+        .granule
+        .get("quality_status")
+        .and_then(Value::as_str);
+    let is_validated = concept_id == Some(NISAR_VALIDATED_NATIVE_COLLECTION_ID)
+        || short_name == Some(NISAR_VALIDATED_COLLECTION_SHORT_NAME)
+        || quality == Some(NISAR_VALIDATED_QUALITY_STATUS);
+    let tier = if is_validated {
+        NISAR_VALIDATED_TIER_SPEC
+    } else {
+        NISAR_PROVISIONAL_TIER_SPEC
+    };
+    map_nisar_rslc_umm_granule_with_tier(envelope, profile, tier)
+}
+
+fn map_nisar_rslc_umm_granule_with_tier(
+    envelope: &CmrGranuleEnvelope,
+    profile: &CollectionProfile,
+    tier: NisarRslcTierSpec,
 ) -> ProviderResult<ProviderProduct> {
     validate_nisar_profile(profile)?;
     if envelope
@@ -57,7 +130,7 @@ pub fn map_nisar_rslc_umm_granule(
     {
         return Err(quality_error("beta"));
     }
-    validate_nisar_collection(&envelope.collection)?;
+    validate_nisar_collection_for_tier(&envelope.collection, tier)?;
 
     let concept_id = required_product_text(&envelope.granule, "concept_id")?;
     if !valid_cmr_granule_concept_id(&concept_id) {
@@ -67,7 +140,7 @@ pub fn map_nisar_rslc_umm_granule(
     let processing_level = required_scope_text(&envelope.granule, "processing_level")?;
     let science_level = required_scope_text(&envelope.granule, "science_level")?;
     let quality_status = required_scope_text(&envelope.granule, "quality_status")?;
-    if quality_status != NISAR_QUALITY_STATUS {
+    if quality_status != tier.quality_status {
         return Err(quality_error("quality_status"));
     }
     let production_configuration =
@@ -81,6 +154,9 @@ pub fn map_nisar_rslc_umm_granule(
         return Err(scope_error("product_scope"));
     }
     let crid = required_scope_text(&envelope.granule, "crid")?;
+    if crid == tier.disallowed_crid {
+        return Err(scope_error("crid"));
+    }
     let product_specification_profile = NisarRslcProductSpecificationProfileRegistry
         .for_crid(&crid)
         .ok_or_else(|| scope_error("crid"))?;
@@ -140,9 +216,8 @@ pub fn map_nisar_rslc_umm_granule(
         .cloned()
         .ok_or_else(|| scope_error("footprint"))?;
 
-    let product_key =
-        provider_product_key(NISAR_PROVIDER_ID, NISAR_NATIVE_COLLECTION_ID, &concept_id)
-            .map_err(|_| product_identity_error("provider_product_key"))?;
+    let product_key = provider_product_key(NISAR_PROVIDER_ID, tier.collection_id, &concept_id)
+        .map_err(|_| product_identity_error("provider_product_key"))?;
     let graph = classify_nisar_assets(
         envelope.granule.get("assets").unwrap_or(&Value::Null),
         &product_key,
@@ -176,23 +251,23 @@ pub fn map_nisar_rslc_umm_granule(
         ),
         (
             "logical_dataset".to_owned(),
-            Value::String(NISAR_LOGICAL_DATASET.to_owned()),
+            Value::String(tier.logical_dataset.to_owned()),
         ),
         (
             "collection_concept_id".to_owned(),
-            Value::String(NISAR_NATIVE_COLLECTION_ID.to_owned()),
+            Value::String(tier.collection_id.to_owned()),
         ),
         (
             "collection_short_name".to_owned(),
-            Value::String(NISAR_COLLECTION_SHORT_NAME.to_owned()),
+            Value::String(tier.collection_short_name.to_owned()),
         ),
         (
             "collection_version".to_owned(),
-            Value::String(NISAR_COLLECTION_VERSION.to_owned()),
+            Value::String(tier.collection_version.to_owned()),
         ),
         (
             "collection_profile_id".to_owned(),
-            Value::String(NISAR_PROFILE_ID.to_owned()),
+            Value::String(tier.profile_id.to_owned()),
         ),
         (
             "identity_rule_id".to_owned(),
@@ -302,6 +377,23 @@ pub fn build_nisar_rslc_query(
     query: &CatalogSearchQuery,
     profile: &CollectionProfile,
 ) -> ProviderResult<AsfCmrQuery> {
+    build_nisar_rslc_query_for_collection(query, profile, NISAR_NATIVE_COLLECTION_ID)
+}
+
+/// Translate the closed NISAR L-band RSLC query against the Validated collection
+/// (`C3622236985-ASF` / `NISAR_L1_RSLC_V1`).
+pub fn build_nisar_rslc_validated_query(
+    query: &CatalogSearchQuery,
+    profile: &CollectionProfile,
+) -> ProviderResult<AsfCmrQuery> {
+    build_nisar_rslc_query_for_collection(query, profile, NISAR_VALIDATED_NATIVE_COLLECTION_ID)
+}
+
+fn build_nisar_rslc_query_for_collection(
+    query: &CatalogSearchQuery,
+    profile: &CollectionProfile,
+    collection_concept_id: &str,
+) -> ProviderResult<AsfCmrQuery> {
     let query = &insar_core::clamp_catalogue_search_query(query);
     query
         .validate()
@@ -359,7 +451,7 @@ pub fn build_nisar_rslc_query(
 
     let mut params = vec![(
         "collection_concept_id".to_owned(),
-        NISAR_NATIVE_COLLECTION_ID.to_owned(),
+        collection_concept_id.to_owned(),
     )];
     if let Some(value) = query.filters.get("datetime") {
         params.push(("temporal".to_owned(), catalogue_temporal(value)?));
@@ -532,12 +624,13 @@ fn validate_nisar_profile(profile: &CollectionProfile) -> ProviderResult<()> {
     Ok(())
 }
 
-fn validate_nisar_collection(collection: &Map<String, Value>) -> ProviderResult<()> {
-    let matches = collection.get("concept_id").and_then(Value::as_str)
-        == Some(NISAR_NATIVE_COLLECTION_ID)
-        && collection.get("short_name").and_then(Value::as_str)
-            == Some(NISAR_COLLECTION_SHORT_NAME)
-        && collection.get("version").and_then(Value::as_str) == Some(NISAR_COLLECTION_VERSION)
+fn validate_nisar_collection_for_tier(
+    collection: &Map<String, Value>,
+    tier: NisarRslcTierSpec,
+) -> ProviderResult<()> {
+    let matches = collection.get("concept_id").and_then(Value::as_str) == Some(tier.collection_id)
+        && collection.get("short_name").and_then(Value::as_str) == Some(tier.collection_short_name)
+        && collection.get("version").and_then(Value::as_str) == Some(tier.collection_version)
         && collection.get("cmr_provider_id").and_then(Value::as_str) == Some("ASF");
     if matches {
         Ok(())
