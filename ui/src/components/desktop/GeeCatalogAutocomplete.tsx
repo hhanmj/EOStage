@@ -1617,7 +1617,7 @@ export function GeeWorkbenchPanel({
           <span>{t("mapWorkbench.gee.preflightBtn")}</span>
         </button>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="flex flex-col gap-2">
           <button
             type="button"
             data-testid="gee-workbench-analyze-btn"
@@ -1633,14 +1633,14 @@ export function GeeWorkbenchPanel({
                 : undefined
             }
             onClick={() => void handleCloudAnalyze()}
-            className="min-w-0 overflow-hidden h-8 px-2 rounded-sp-md bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+            className="w-full min-w-0 h-8 px-3 rounded-sp-md bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
           >
             {busyMode === "analyze" && showGeeActionSpinner ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
             ) : (
               <Layers className="h-3.5 w-3.5 shrink-0" />
             )}
-            <span className="truncate">{t("mapWorkbench.gee.analyzeToMapBtn")}</span>
+            <span>{t("mapWorkbench.gee.analyzeToMapBtn")}</span>
           </button>
 
           <button
@@ -1658,14 +1658,14 @@ export function GeeWorkbenchPanel({
                 : undefined
             }
             onClick={() => void handleChunkedDownload()}
-            className="min-w-0 overflow-hidden h-8 px-2 rounded-sp-md bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+            className="w-full min-w-0 h-8 px-3 rounded-sp-md bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
           >
             {busyMode === "download" && showGeeActionSpinner ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
             ) : (
               <Download className="h-3.5 w-3.5 shrink-0" />
             )}
-            <span className="truncate">{t("mapWorkbench.gee.chunkedDownloadBtn")}</span>
+            <span>{t("mapWorkbench.gee.chunkedDownloadBtn")}</span>
           </button>
         </div>
 

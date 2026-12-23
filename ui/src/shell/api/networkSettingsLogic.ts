@@ -582,6 +582,7 @@ function matchChannelByToken(raw?: string | null): SourceChannelId | null {
     token === "asf_nisar" ||
     token === "dem.nisar-dem.v1" ||
     token === "dem.aster-gdem.v3" ||
+    token === "science.nisar.l.rslc.validated.v1" ||
     token === "science.nisar.l.rslc.provisional.v1" ||
     token === "science.sentinel-1.standard.v1" ||
     token === "science.sentinel-1.slc-burst.v1" ||

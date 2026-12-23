@@ -330,6 +330,8 @@ pub async fn application_service_readiness(
 ) -> Result<insar_application_service::ServiceReadiness, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
+    // Readiness may read the platform credential store on a cold or
+    // invalidated presence cache; never block the Tauri UI thread on it.
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<ApplicationServiceState>()
             .readiness()
@@ -1803,45 +1805,57 @@ pub async fn application_usgs_session_status(
 }
 
 #[tauri::command]
-pub fn application_usgs_login(
+pub async fn application_usgs_login(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: UsgsM2mLoginRequest,
 ) -> Result<UsgsM2mDesktopSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    let UsgsM2mLoginRequest {
-        username,
-        application_token,
-    } = request;
-    let request = if username.trim().is_empty() && application_token.is_empty() {
-        let (username, application_token) =
-            resolve_desktop_usgs_login().map_err(credential_error)?;
-        UsgsM2mLoginRequest {
-            username: username.to_string(),
-            application_token: application_token.to_string(),
-        }
-    } else {
-        UsgsM2mLoginRequest {
+    let app = window.app_handle().clone();
+    // Login performs network I/O and a USGS failure can run the bounded
+    // on-failure probe; keep it off the Tauri UI thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        let UsgsM2mLoginRequest {
             username,
             application_token,
-        }
-    };
-    invalidate_credential_status_cache();
-    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
-    let status = state.usgs_m2m_login(request).map_err(application_error)?;
-    Ok(status)
+        } = request;
+        let request = if username.trim().is_empty() && application_token.is_empty() {
+            let (username, application_token) =
+                resolve_desktop_usgs_login().map_err(credential_error)?;
+            UsgsM2mLoginRequest {
+                username: username.to_string(),
+                application_token: application_token.to_string(),
+            }
+        } else {
+            UsgsM2mLoginRequest {
+                username,
+                application_token,
+            }
+        };
+        invalidate_credential_status_cache();
+        let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
+        app.state::<ApplicationServiceState>()
+            .usgs_m2m_login(request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
-pub fn application_usgs_logout(
+pub async fn application_usgs_logout(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<UsgsM2mDesktopSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    invalidate_credential_status_cache();
-    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
-    let status = state.usgs_m2m_logout().map_err(application_error)?;
-    Ok(status)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        invalidate_credential_status_cache();
+        let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
+        app.state::<ApplicationServiceState>()
+            .usgs_m2m_logout()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -3989,7 +4003,41 @@ fn validate_application_window(window: &tauri::WebviewWindow) -> Result<(), Shel
     Ok(())
 }
 
+/// Provider outage diagnostic attached additively to a production error
+/// response. `DiagnosticContractError` keeps the legacy `ContractError`
+/// serialization byte-identical when no confirmed outage is cached.
+fn provider_error_diagnostic_context(
+    error: &insar_application_service::ApplicationServiceError,
+) -> Option<insar_core::ErrorDiagnosticContext> {
+    match error {
+        insar_application_service::ApplicationServiceError::Provider(source) => {
+            insar_provider::diagnostics::diagnostic_contract_error(source.clone()).diagnostic
+        }
+        insar_application_service::ApplicationServiceError::UsgsM2m(_)
+        | insar_application_service::ApplicationServiceError::Cdse(_)
+        | insar_application_service::ApplicationServiceError::CdseQuicklook(_)
+        | insar_application_service::ApplicationServiceError::PlanetaryComputer(_) => {
+            insar_provider::diagnostics::provider_id_for_error_code(error.code())
+                .and_then(insar_provider::diagnostics::upstream_outage_report_for)
+                .map(|report| insar_core::ErrorDiagnosticContext {
+                    upstream_outage: Some(report),
+                    credential_presence: None,
+                })
+        }
+        _ => None,
+    }
+}
+
 fn application_error(error: insar_application_service::ApplicationServiceError) -> ShellError {
+    let diagnostic_context = provider_error_diagnostic_context(&error);
+    let shell = application_error_base(error);
+    match diagnostic_context {
+        Some(context) => shell.with_diagnostic_context(context),
+        None => shell,
+    }
+}
+
+fn application_error_base(error: insar_application_service::ApplicationServiceError) -> ShellError {
     let code = error.code();
     if let insar_application_service::ApplicationServiceError::DemRangeLimitExceeded {
         width,
@@ -4066,6 +4114,7 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
                 message_key: "application_service.dem_native_gis_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                diagnostic_context: None,
             };
         }
         if *capability == "formal_dem_credential" {
@@ -4074,6 +4123,7 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
                 message_key: "application_service.dem_credential_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                diagnostic_context: None,
             };
         }
         return ShellError::application_service_with_unavailable_context(
@@ -4186,7 +4236,11 @@ fn application_sar_error(
         },
         max_results: query.max_results,
     };
-    ShellError::application_sar_search(code, context, diagnostic)
+    let shell = ShellError::application_sar_search(code, context, diagnostic);
+    match provider_error_diagnostic_context(&error) {
+        Some(diagnostic_context) => shell.with_diagnostic_context(diagnostic_context),
+        None => shell,
+    }
 }
 
 fn sanitize_optional_diagnostic_scalar(value: Option<&str>) -> Option<String> {
@@ -4484,8 +4538,129 @@ mod tests {
     use insar_application_service::{
         ApplicationSarSearchAndFreezeRequest, ApplicationServiceError,
     };
-    use insar_core::ContractError;
+    use insar_core::{ContractError, ServiceHealth, UpstreamOutageReport};
     use serde_json::{json, Map, Value};
+
+    static UPSTREAM_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn provider_outage_diagnostic_context_is_attached_additively() {
+        let _guard = UPSTREAM_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let provider_failure = || {
+            ApplicationServiceError::Provider(
+                ContractError::new("ASF_SERVER_ERROR", "upstream unavailable", Map::new())
+                    .expect("bounded fixture error"),
+            )
+        };
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let plain = application_error(provider_failure());
+        assert!(plain.diagnostic_context.is_none());
+        let legacy_json = serde_json::to_value(&plain).expect("error serializes");
+        assert!(legacy_json.get("diagnostic_context").is_none());
+
+        insar_provider::diagnostics::global_upstream_status_cache().insert(UpstreamOutageReport {
+            provider_id: "asf_earthdata".to_owned(),
+            status: ServiceHealth::Outage,
+            banner_summary: Some("Scheduled maintenance".to_owned()),
+            status_page_url: "https://search.asf.alaska.edu/".to_owned(),
+            checked_at_utc: "2026-12-23T00:00:00Z".to_owned(),
+            probe_error: Some("HTTP 503".to_owned()),
+        });
+        let with_diagnostic = application_error(provider_failure());
+        let context = with_diagnostic
+            .diagnostic_context
+            .as_ref()
+            .expect("confirmed outage attaches diagnostic context");
+        assert_eq!(
+            context
+                .upstream_outage
+                .as_ref()
+                .and_then(|report| report.banner_summary.as_deref()),
+            Some("Scheduled maintenance")
+        );
+        let serialized = serde_json::to_value(&with_diagnostic).expect("error serializes");
+        assert_eq!(serialized["code"], legacy_json["code"]);
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["provider_id"],
+            "asf_earthdata"
+        );
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["status"],
+            "outage"
+        );
+
+        // A confirmed outage for another provider never attaches to this error,
+        // and clearing the cache restores the byte-identical legacy shape.
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let cleared = application_error(provider_failure());
+        assert!(cleared.diagnostic_context.is_none());
+        assert_eq!(
+            serde_json::to_value(&cleared).expect("error serializes"),
+            legacy_json
+        );
+    }
+
+    #[test]
+    fn usgs_m2m_error_diagnostic_context_is_attached_additively() {
+        use insar_provider::usgs_m2m::{UsgsM2mEndpointClass, UsgsM2mError, UsgsM2mErrorCode};
+
+        let _guard = UPSTREAM_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let usgs_failure = || {
+            ApplicationServiceError::UsgsM2m(UsgsM2mError::new(
+                UsgsM2mErrorCode::Timeout,
+                UsgsM2mEndpointClass::LoginToken,
+            ))
+        };
+
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let plain = application_error(usgs_failure());
+        assert!(plain.diagnostic_context.is_none());
+        let legacy_json = serde_json::to_value(&plain).expect("error serializes");
+        assert!(legacy_json.get("diagnostic_context").is_none());
+
+        insar_provider::diagnostics::global_upstream_status_cache().insert(UpstreamOutageReport {
+            provider_id: "usgs_m2m".to_owned(),
+            status: ServiceHealth::Outage,
+            banner_summary: Some("USGS M2M maintenance".to_owned()),
+            status_page_url: "https://earthexplorer.usgs.gov/".to_owned(),
+            checked_at_utc: "2026-12-23T00:00:00Z".to_owned(),
+            probe_error: Some("HTTP 503".to_owned()),
+        });
+        let with_diagnostic = application_error(usgs_failure());
+        let context = with_diagnostic
+            .diagnostic_context
+            .as_ref()
+            .expect("confirmed usgs_m2m outage attaches diagnostic context");
+        assert_eq!(
+            context
+                .upstream_outage
+                .as_ref()
+                .and_then(|report| report.banner_summary.as_deref()),
+            Some("USGS M2M maintenance")
+        );
+        let serialized = serde_json::to_value(&with_diagnostic).expect("error serializes");
+        assert_eq!(serialized["code"], legacy_json["code"]);
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["provider_id"],
+            "usgs_m2m"
+        );
+        assert_eq!(
+            serialized["diagnostic_context"]["upstream_outage"]["status"],
+            "outage"
+        );
+
+        insar_provider::diagnostics::global_upstream_status_cache().clear();
+        let cleared = application_error(usgs_failure());
+        assert!(cleared.diagnostic_context.is_none());
+        assert_eq!(
+            serde_json::to_value(&cleared).expect("error serializes"),
+            legacy_json
+        );
+    }
 
     #[test]
     fn application_error_preserves_localized_aoi_parser_diagnostics() {
@@ -4897,7 +5072,9 @@ pub async fn agent_sessions_delete(
         app.state::<AgentHostState>()
             .host()?
             .session_delete(&session_id)
-            .map_err(agent_error)
+            .map_err(agent_error)?;
+        crate::gee_cloud_suite::clear_session_artifact_cache(&session_id);
+        Ok(())
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -5151,6 +5328,41 @@ pub async fn agent_read_session_attachment(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+#[tauri::command]
+pub async fn agent_read_session_artifact(
+    window: tauri::WebviewWindow,
+    session_id: String,
+    artifact_id: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let host_state = app.state::<AgentHostState>();
+        let Some(app_data_dir) = host_state.application().data_root() else {
+            return Err(ShellError::application_service(
+                "V3_APPLICATION_UNAVAILABLE",
+            ));
+        };
+        let record = crate::gee_cloud_suite::load_session_gee_artifact(
+            &app_data_dir,
+            &session_id,
+            &artifact_id,
+        )
+        .map_err(|err| {
+            if err.contains("INVALID") || err.contains("UNSAFE_PATH") {
+                insar_agent::session::HostError::Invalid
+            } else {
+                insar_agent::session::HostError::NotFound
+            }
+        })
+        .map_err(agent_error)?;
+        serde_json::to_value(record)
+            .map_err(|_| ShellError::application_service("GEE_ARTIFACT_SERDE"))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
 /// Desktop confirm card only: `snapshot` must equal the card the host showed.
 /// `output_dir` is a directory the user chose on a create_task card; the
 /// plan is rewritten to write there before it is approved.
@@ -5280,6 +5492,7 @@ pub async fn agent_session_truncate(
             .host()?
             .session_truncate(&session_id, before_seq, restore)
             .map_err(agent_error)?;
+        crate::gee_cloud_suite::clear_session_artifact_cache(&session_id);
         if out.aoi_restored || out.workspace_restored {
             crate::emit_host_event(
                 &app,
@@ -7229,14 +7442,53 @@ pub async fn application_open_geodata_query(
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
         let app_for_emit = app.clone();
-        let mut result = crate::geodata_tools::execute_open_geodata_query_with_progress(
-            &app_data,
-            &request,
-            &move |progress_ev| {
-                let _ = app_for_emit.emit("geodata:xyz-tiles-progress", progress_ev);
-            },
-        )
-        .map_err(|err| {
+        let session_scope = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty())
+            .map(str::to_owned);
+        let origin_event_seq = request.origin_event_seq;
+        let origin_run_id = request.origin_run_id.clone();
+        let card_host = session_scope.as_deref().and_then(|sid| {
+            app.try_state::<AgentHostState>()
+                .and_then(|state| state.host().ok())
+                .map(|host| (host, sid.to_owned()))
+        });
+        let origin_truncate_epoch = card_host
+            .as_ref()
+            .and_then(|(host, sid)| host.session_truncate_epoch(sid).ok());
+        let query_res = if request
+            .dataset
+            .trim()
+            .eq_ignore_ascii_case("gee_restyle_layer")
+        {
+            let restyle_guard = || {
+                if session_scope.is_none() {
+                    return true;
+                }
+                match (card_host.as_ref(), origin_truncate_epoch) {
+                    (Some((host, host_sid)), Some(before)) => {
+                        host.session_truncate_epoch(host_sid).ok() == Some(before)
+                    }
+                    _ => false,
+                }
+            };
+            crate::geodata_tools::execute_gee_restyle_query_with_guard(
+                &app_data,
+                &request,
+                &restyle_guard,
+            )
+        } else {
+            crate::geodata_tools::execute_open_geodata_query_with_progress(
+                &app_data,
+                &request,
+                &move |progress_ev| {
+                    let _ = app_for_emit.emit("geodata:xyz-tiles-progress", progress_ev);
+                },
+            )
+        };
+        let mut result = query_res.map_err(|err| {
             ShellError::application_service_with_context("V3_OPEN_GEODATA_QUERY_FAILED", err)
         })?;
         crate::geodata_tools::maybe_record_geodata_download_task(
@@ -7245,6 +7497,58 @@ pub async fn application_open_geodata_query(
             &mut result,
             started.elapsed(),
         );
+        let creates_session_artifact = matches!(
+            request.dataset.as_str(),
+            "gee_cloud_analyze"
+                | "gee_map_tiles"
+                | "gee_chunked_download"
+                | "gee_download"
+                | "gee_script_execute"
+        );
+        if creates_session_artifact {
+            if let Some(sid) = session_scope.as_deref() {
+                if let Some(art_id) = result
+                    .get("artifact_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| crate::gee_cloud_suite::is_safe_artifact_segment(id))
+                {
+                    let artifact_kind = result
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                        .unwrap_or(request.dataset.as_str());
+                    let mut registered = false;
+                    if let Some((host, host_sid)) = card_host.as_ref() {
+                        let epoch_current =
+                            match (origin_truncate_epoch, host.session_truncate_epoch(host_sid)) {
+                                (Some(before), Ok(after)) => before == after,
+                                _ => false,
+                            };
+                        if epoch_current
+                            && host
+                                .register_session_artifact_event(
+                                    host_sid,
+                                    art_id,
+                                    artifact_kind,
+                                    origin_event_seq,
+                                    origin_run_id.as_deref(),
+                                )
+                                .is_ok()
+                        {
+                            registered = true;
+                        }
+                    }
+                    if !registered {
+                        // The originating turn was reverted/deleted while the card
+                        // execution ran: never emit workspace_sync for it and remove
+                        // the artifact already written under sessions/{sid}/artifacts.
+                        crate::gee_cloud_suite::remove_session_gee_artifact(&app_data, sid, art_id);
+                    }
+                }
+            }
+        }
         Ok(result)
     })
     .await
@@ -8773,11 +9077,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_usgs_login" => {
             let arg_request: UsgsM2mLoginRequest = extract_cdp_arg(args, "request", "request")?;
-            match application_usgs_login(
+            match tauri::async_runtime::block_on(application_usgs_login(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8787,7 +9090,7 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_usgs_logout" => {
-            match application_usgs_logout(window.clone(), app.state::<ApplicationServiceState>()) {
+            match tauri::async_runtime::block_on(application_usgs_logout(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -10363,6 +10666,20 @@ pub fn dispatch_macos_cdp_command(
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_read_session_artifact" => {
+            let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
+            let arg_artifact_id: String = extract_cdp_arg(args, "artifact_id", "artifactId")?;
+            match tauri::async_runtime::block_on(agent_read_session_artifact(
+                window.clone(),
+                arg_session_id,
+                arg_artifact_id,
+            )) {
+                Ok(val) => Ok(val),
                 Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 )),

@@ -761,7 +761,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "解释 NISAR RSLC HDF5 HTTP Range 裁剪产物与原始整景归档在元数据与科学血缘上的区别"
     ],
     "fileCount": 4,
-    "totalBytes": 2733,
+    "totalBytes": 4297,
     "files": [
       {
         "path": "LICENSE.txt",
@@ -770,7 +770,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "SKILL.md",
-        "sizeBytes": 1495,
+        "sizeBytes": 3059,
         "kind": "skill_md"
       },
       {
@@ -1027,7 +1027,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "按照 Olofsson (2014) 分层误差矩阵计算各土地覆盖类型的无偏真实面积与 95% 置信区间"
     ],
     "fileCount": 16,
-    "totalBytes": 61681,
+    "totalBytes": 61765,
     "files": [
       {
         "path": "SKILL.md",
@@ -1066,7 +1066,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "references/gee-workflow-review-and-routing.md",
-        "sizeBytes": 4978,
+        "sizeBytes": 5062,
         "kind": "reference"
       },
       {

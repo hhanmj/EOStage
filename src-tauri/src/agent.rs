@@ -44,7 +44,7 @@ const GEE_AGENT_SYSTEM_PROMPT: &str = "\
 GEE 云端计算与分块下载套件（内置算子免 Python；若已设置工作区 AOI 可省略 `bbox`，勿输出本机路径或内部编号）：\n\
 - 目录配数：`gee_catalog_search`（检索官方/社区目录）、`gee_dataset_advisor`（recommend 配数 / compare / verify）\n\
 - 预检与计算：`gee_check_availability`（景数与分块）、`gee_export_preflight`（离线预算/可分块判定，PCA/RSEI 禁止独立分块）、`gee_cloud_analyze`（composite / index / zonal_stats / change_detect / time_series，自动生成主地图预览）、`gee_quota_status`\n\
-- 分块导出与脚本：`gee_chunked_download`（<=9 块直接导出 Float32 GeoTIFF，10..=64 块需用户确认，>64 块拒绝且禁止静默降采样）、`gee_script_inspect`（自定义 `ee` 脚本审查与批准运行）\n\
+- 分块导出与脚本：`gee_chunked_download`（<=9 块直接导出 Float32 GeoTIFF，10..=64 块需用户确认，>64 块拒绝且禁止静默降采样）、`gee_script_inspect`（生成只读云端分析方案与确认卡，预检安全性与量纲，由用户批准运行）\n\
 - 本地 GIS 工具链：`gis_toolchains_status` / `gis_external_execute`（开启 GDAL 插件模块后还将解锁 `gis_local_process`）";
 
 #[derive(Clone)]
@@ -105,6 +105,15 @@ impl DesktopGeeAgentService {
             }))),
         }
     }
+}
+
+fn host_session_scope_from_input(input: &Value) -> Option<String> {
+    input
+        .get("_eostage_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sid| crate::gee_cloud_suite::is_safe_artifact_segment(sid))
+        .map(str::to_owned)
 }
 
 fn collect_lon_lat_points(val: &Value, pts: &mut Vec<(f64, f64)>) {
@@ -723,7 +732,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "properties": {
                         "asset_id": { "type": "string", "description": "GEE 数据集 ID，如 COPERNICUS/S2_SR_HARMONIZED" },
                         "operation": { "type": "string", "enum": ["composite", "index", "zonal_stats", "change_detect", "time_series"], "description": "计算类型" },
-                        "index_name": { "type": "string", "enum": ["NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI", "SAR_DIFF"], "description": "内置物理定标指数名称（index / change_detect / time_series / zonal_stats 可用）" },
+                        "index_name": { "type": "string", "enum": ["NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI", "SAR_DIFF", "LST_C", "dNBR", "RdNBR", "FVC", "S1_FLOOD"], "description": "内置物理定标指数名称（LST_C 仅 Landsat C2 L2 / MODIS MOD11A1 / MYD11A1；dNBR / RdNBR / S1_FLOOD 仅用于 change_detect 前后两期对比；FVC 支持光学与 MODIS MOD13Q1）" },
+                        "cloud_mask_mode": { "type": "string", "enum": ["auto", "cs_plus", "scl", "qa_pixel", "none"], "description": "像元级去云模式：auto（默认，按传感器自动选 Cloud Score+ / QA_PIXEL / 早期景 SCL 回退）、cs_plus、scl、qa_pixel 或 none" },
+                        "sar_linear_power": { "type": "boolean", "description": "Sentinel-1 GRD 时间合成时是否先将 dB 转为线性功率（10^(dB/10)）再合成并转回 dB，默认 true" },
                         "reducer": { "type": "string", "enum": ["median", "mean", "min", "max", "mosaic"], "description": "时间合成方式，默认 median" },
                         "bbox": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "[west, south, east, north]；若已有 AOI 可省略" },
                         "start_date": { "type": "string", "description": "起始日期 YYYY-MM-DD（单期计算起点；若未提供 before_start_date，则亦作为 change_detect 前一期起点）" },
@@ -766,7 +777,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             },
             ToolDescription {
                 name: "gee_script_inspect".into(),
-                description: "检查自定义 Python Earth Engine (`ee`) 脚本的安全性与遥感物理量纲，并在界面生成待用户确认运行的脚本卡片".into(),
+                description: "依据自然语言目标生成云端 Earth Engine 分析方案，预检安全性与遥感物理量纲，并在界面生成只读方案与配额确认卡供用户批准运行".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -1283,9 +1294,12 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tools
     }
     fn application_validate_extension_tool(&self, tool_id: &str, input: &Value) -> Option<Value> {
+        let host_session_id = host_session_scope_from_input(input);
         let mut clean = input.clone();
         if let Some(obj) = clean.as_object_mut() {
             obj.remove("_eostage_approval_plan_id");
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
         }
         match tool_id {
             "geo_vector_prepare" => {
@@ -1296,6 +1310,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         &app_data_dir,
                         configured_root.as_deref(),
                         &clean,
+                        host_session_id.as_deref(),
                     )
                 {
                     return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -1399,9 +1414,12 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if tool_id != "geo_vector_prepare" {
             return Ok(None);
         }
+        let host_session_id = host_session_scope_from_input(host_input);
         let mut clean = host_input.clone();
         if let Some(obj) = clean.as_object_mut() {
             obj.remove("_eostage_approval_plan_id");
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
         }
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -1416,6 +1434,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             &app_data_dir,
             configured_root.as_deref(),
             &clean,
+            host_session_id.as_deref(),
         ) {
             Ok(sha256) => {
                 let mut ann = serde_json::Map::new();
@@ -1541,6 +1560,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             tool_id,
             "geo_vector_prepare" | "geo_vector_inspect_tile" | "geo_vector_vectorize"
         ) {
+            let host_session_id = host_session_scope_from_input(input);
             let clean_input = if matches!(tool_id, "geo_vector_prepare" | "geo_vector_vectorize") {
                 match self.verify_persisted_extension_approval(tool_id, input) {
                     Ok(v) => v,
@@ -1549,6 +1569,11 @@ impl UnifiedApplication for DesktopGeeAgentService {
             } else {
                 input.clone()
             };
+            let mut handler_input = clean_input;
+            if let Some(obj) = handler_input.as_object_mut() {
+                obj.remove("_eostage_session_id");
+                obj.remove("_eostage_run_id");
+            }
             let Some(app_data_dir) = self.inner.data_root() else {
                 return Some(Err(ErrorClass::Internal));
             };
@@ -1559,18 +1584,19 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     crate::geodata_tools::geo_vector_agent::handle_geo_vector_prepare(
                         &app_data_dir,
                         configured_root.as_deref(),
-                        &clean_input,
+                        &handler_input,
+                        host_session_id.as_deref(),
                     )
                 }
                 "geo_vector_inspect_tile" => {
                     crate::geodata_tools::geo_vector_agent::handle_geo_vector_inspect_tile(
                         &app_data_dir,
-                        &clean_input,
+                        &handler_input,
                     )
                 }
                 _ => crate::geodata_tools::geo_vector_agent::handle_geo_vector_vectorize(
                     &app_data_dir,
-                    &clean_input,
+                    &handler_input,
                 ),
             };
             return Some(Ok(result));
@@ -1638,8 +1664,14 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 "message": "Google Earth Engine 插件尚未安装或已停用，请在「插件与技能 -> 功能模块」中安装并启用 eostage-gee-plugin 后重试。",
             })));
         }
+        let host_session_id = input
+            .get("_eostage_session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| crate::gee_cloud_suite::is_safe_artifact_segment(s))
+            .map(str::to_owned);
         let is_download_tool = matches!(tool_id, "gee_chunked_download" | "gee_download");
-        let sanitized_input = if is_download_tool {
+        let mut sanitized_input = if is_download_tool {
             let approved_input = match self.verify_persisted_extension_approval(tool_id, input) {
                 Ok(v) => v,
                 Err(denied) => return Some(Ok(denied)),
@@ -1652,6 +1684,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
             }
             clean
         };
+        if let Some(obj) = sanitized_input.as_object_mut() {
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
+        }
         let host_output_path = if is_download_tool {
             let configured_root = self.inner.application_default_output_root().ok().flatten();
             if let Some(cfg_root) = configured_root
@@ -1718,7 +1754,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         let end_date = sanitized_input.get("end_date").and_then(Value::as_str);
 
         let started = std::time::Instant::now();
-        let raw_outcome = crate::gee_cloud_suite::dispatch_gee_geodata_query(
+        let raw_outcome = crate::gee_cloud_suite::dispatch_gee_geodata_query_scoped(
             &app_data_dir,
             tool_id,
             None,
@@ -1727,6 +1763,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             end_date,
             host_output_path_str.as_deref(),
             Some(&sanitized_input),
+            host_session_id.as_deref(),
         );
 
         let trace_safe = match raw_outcome {
@@ -9445,6 +9482,28 @@ data: [DONE]
         assert!(analyze_props.get("after_start_date").is_some());
         assert!(analyze_props.get("after_end_date").is_some());
         assert!(analyze_props.get("step_days").is_some());
+        assert!(analyze_props.get("cloud_mask_mode").is_some());
+        assert!(analyze_props.get("sar_linear_power").is_some());
+        let mask_enum = analyze_props["cloud_mask_mode"]["enum"]
+            .as_array()
+            .expect("cloud_mask_mode enum present");
+        assert!(mask_enum.iter().any(|v| v == "auto"));
+        assert!(mask_enum.iter().any(|v| v == "cs_plus"));
+        assert!(mask_enum.iter().any(|v| v == "scl"));
+        assert!(mask_enum.iter().any(|v| v == "qa_pixel"));
+        assert!(mask_enum.iter().any(|v| v == "none"));
+        let idx_enum = analyze_props["index_name"]["enum"]
+            .as_array()
+            .expect("index_name enum present");
+        for expected_idx in [
+            "NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI", "SAR_DIFF", "LST_C", "dNBR",
+            "RdNBR", "FVC", "S1_FLOOD",
+        ] {
+            assert!(
+                idx_enum.iter().any(|v| v == expected_idx),
+                "missing index_name enum value {expected_idx}"
+            );
+        }
 
         let script_tool = tools
             .iter()

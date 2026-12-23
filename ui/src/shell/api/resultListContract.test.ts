@@ -31,11 +31,11 @@ function makeScene(overrides: Partial<SceneRow> = {}): SceneRow {
   };
 }
 
-test("all 76 entries in dataSourceCatalogRegistry.json map without bogus Path/Frame/Same-Frame leaks", () => {
+test("all 77 entries in dataSourceCatalogRegistry.json map without bogus Path/Frame/Same-Frame leaks", () => {
   const registryPath = new URL("../../lib/dataSourceCatalogRegistry.json", import.meta.url);
   const registry = JSON.parse(readFileSync(registryPath, "utf8")) as Record<string, { family?: string }>;
   const resourceIds = Object.keys(registry);
-  assert.equal(resourceIds.length, 76);
+  assert.equal(resourceIds.length, 77);
 
   for (const rid of resourceIds) {
     const family = registry[rid]?.family ?? null;

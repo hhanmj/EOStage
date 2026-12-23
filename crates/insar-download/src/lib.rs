@@ -94,6 +94,7 @@ mod safe_promotion_qualification_tests;
 mod scheduler;
 mod segment_planner;
 mod stream_health;
+pub mod swot_nc_preview;
 #[cfg(test)]
 mod test_suites;
 #[cfg(test)]
@@ -105,6 +106,10 @@ pub mod transfer_engine_prefs;
 pub mod transfer_tuning;
 // Downloader enhancement D1d: one bounded retry policy for transient requests.
 mod transient_retry;
+
+pub use swot_nc_preview::{
+    read_swot_netcdf4_raster_sample, NetcdfCoordGrid, SwotNetcdfRasterSample,
+};
 
 pub(crate) use artifact_validation::ArtifactValidatorRegistry;
 #[cfg(test)]
@@ -190,10 +195,14 @@ pub use credentials::{
 pub use credentials::{
     clear_desktop_bhoonidhi, clear_desktop_cdse, clear_desktop_earthdata,
     clear_desktop_gacos_email, clear_desktop_opentopography_key, clear_desktop_usgs,
-    default_netrc_paths, desktop_bhoonidhi_status, desktop_cdse_status,
-    desktop_earthdata_readiness, desktop_earthdata_status, desktop_gacos_status,
-    desktop_opentopography_status, desktop_usgs_status, netrc_paths_from_env,
-    read_desktop_credential_for_edit, resolve_desktop_bhoonidhi_login, resolve_desktop_cdse_login,
+    credential_presence_probe_count, default_netrc_paths, desktop_bhoonidhi_status,
+    desktop_cdse_status, desktop_earthdata_readiness, desktop_earthdata_status,
+    desktop_gacos_status, desktop_opentopography_status, desktop_usgs_status,
+    invalidate_credential_presence_cache, netrc_paths_from_env, probe_all_credential_presence,
+    probe_bhoonidhi_credential_presence, probe_cdse_credential_presence,
+    probe_earthdata_credential_presence, probe_gacos_credential_presence,
+    probe_usgs_m2m_credential_presence, read_desktop_credential_for_edit,
+    resolve_desktop_bhoonidhi_login, resolve_desktop_cdse_login,
     resolve_desktop_opentopography_key, resolve_desktop_usgs_login,
     resolve_earthdata_burst_credential, resolve_earthdata_burst_credential_with,
     resolve_earthdata_credential, resolve_earthdata_credential_profile_with,
@@ -244,9 +253,10 @@ pub use execution_policy_registry::{
     USGS_LANDSAT_C2_L2_RESOLVER_ID_V2,
 };
 pub use file_core::{
-    finalize_part, inspect_destination, inspect_resolved_destination, open_part_for_transfer,
-    part_completed_bytes, part_path, plan_download_target, plan_sar_catalog_target, read_exact_at,
-    DownloadFileError, FilePreparation, ResolvedPartContext,
+    finalize_part, inspect_destination, inspect_destination_verified, inspect_resolved_destination,
+    open_part_for_transfer, part_completed_bytes, part_path, plan_download_target,
+    plan_sar_catalog_target, read_exact_at, DownloadFileError, FilePreparation,
+    PartVerificationContext, ResolvedPartContext,
 };
 // The canonical read-only structural probe (local-reuse D3), reused by the
 // application-service download precheck so integrity has one source of truth.

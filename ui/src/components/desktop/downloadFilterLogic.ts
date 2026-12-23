@@ -158,7 +158,7 @@ function isNisarSubsetTaskIndicators(
 }
 
 const NON_NISAR_PLATFORM_TOKEN_RE =
-  /(?:^|[^a-z0-9])(sentinel[-_\s]?[1235]p?|s1[abc]|alos[-_\s]?[12]?|palsar|landsat|hls|modis|viirs|copernicus[-_\s]?dem|cop[-_\s]?dem|cop30|srtm|nasadem|ecostress|emit|enmap|opera|eos[-_\s]?04|resourcesat|irs[-_\s]?1a|black[-_\s]?marble|worldcover|jrc[-_\s]?gsw|whu[-_\s]?clcd|tum[-_\s]?eot20|era5|gacos|noaa)(?:[^a-z0-9]|$)/i;
+  /(?:^|[^a-z0-9])(sentinel[-_\s]?[1235]p?|s1[abc]|alos[-_\s]?[12]?|palsar|landsat|hls|modis|viirs|copernicus[-_\s]?dem|cop[-_\s]?dem|cop30|srtm|nasadem|ecostress|emit|enmap|opera|swot|eos[-_\s]?04|resourcesat|irs[-_\s]?1a|black[-_\s]?marble|worldcover|jrc[-_\s]?gsw|whu[-_\s]?clcd|tum[-_\s]?eot20|era5|gacos|noaa)(?:[^a-z0-9]|$)/i;
 
 /**
  * 判断任务是否属于 NISAR 雷达影像任务（排除 NISAR_DEM 高程任务与明确的非 NISAR 卫星平台如 S1A/S1B/Sentinel-1）。
@@ -646,6 +646,18 @@ export function taskDataTypeKey(
   const dsLower = dataset.toLowerCase();
   const dsUpper = dataset.toUpperCase();
   const nameUpper = name.toUpperCase();
+
+  // SWOT L2 Terrestrial Hydrology runs through NASA PO.DAAC / full-scene pipeline (source_provider may be asf.catalog).
+  // Classify as unified "SWOT" BEFORE the asf.catalog Sentinel-1 fallback.
+  if (
+    dsLower.includes("swot") ||
+    sourceProviderLower.includes("swot") ||
+    providerLower.includes("swot") ||
+    providerLower.includes("podaac") ||
+    nameUpper.includes("SWOT")
+  ) {
+    return "SWOT";
+  }
 
   if (
     taskType.startsWith("sentinel1") ||
@@ -1380,6 +1392,9 @@ const CANONICAL_TASK_DISPLAY_NAME_MAP: Record<string, string> = {
   get SENTINEL_5P() { return t("downloads.datasetNames.SENTINEL_5P"); },
   get NASA_ECOSTRESS() { return t("downloads.datasetNames.NASA_ECOSTRESS"); },
   get NASA_EMIT() { return t("downloads.datasetNames.NASA_EMIT"); },
+  get SWOT_L2_HYDROLOGY() { return t("downloads.datasetNames.SWOT_L2_HYDROLOGY"); },
+  get SWOT_L2_HR() { return t("downloads.datasetNames.SWOT_L2_HYDROLOGY"); },
+  get "SCIENCE.SWOT.L2-HR.HYDROLOGY.V1"() { return t("downloads.datasetNames.SWOT_L2_HYDROLOGY"); },
   get NASA_BLACK_MARBLE() { return t("downloads.datasetNames.NASA_BLACK_MARBLE"); },
   get DLR_ENMAP() { return t("downloads.datasetNames.DLR_ENMAP"); },
   get WHU_CLCD() { return t("downloads.datasetNames.WHU_CLCD"); },
@@ -1449,6 +1464,9 @@ const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
   BHOONIDHI: "ISRO Bhoonidhi",
   get NISAR_SUBSET() { return t("downloads.row.asfClip"); },
   get GACOS() { return t("downloads.row.gacosRequest"); },
+  NASA_PODAAC_CMR: "NASA PO.DAAC",
+  "nasa.podaac.earthdata": "NASA PO.DAAC / Earthdata",
+  "podaac.swot.l2-hr.hydrology.v1": "NASA PO.DAAC",
   "asf.nasa.earthdata": "NASA ASF DAAC / Earthdata",
   "microsoft.planetary-computer": "Microsoft Planetary Computer",
   "element84.earth-search": "Earth Search",
@@ -1481,6 +1499,9 @@ export function normalizeTaskDisplayName(
   if (isNisarRadarTask(task)) {
     return "NISAR";
   }
+  if (taskDataTypeKey(task) === "SWOT") {
+    return "SWOT L2";
+  }
   if (isSentinel1BurstTask(task, extraItems)) {
     return "Sentinel-1";
   }
@@ -1504,7 +1525,13 @@ export function normalizeTaskDisplayName(
 /**
  * 规范化任务卡片来源提供方标签，隐藏 compat.* 等内部路由代号。
  */
-export function normalizeTaskProviderLabel(provider: string | null | undefined): string {
+export function normalizeTaskProviderLabel(
+  provider: string | null | undefined,
+  task?: NisarTaskClassificationInput | null,
+): string {
+  if (task && taskDataTypeKey(task) === "SWOT") {
+    return "NASA PO.DAAC";
+  }
   const raw = (provider || "").trim();
   if (!raw) return "";
   const mapped = CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toLowerCase()];
@@ -1762,6 +1789,15 @@ function summarizeFromCardSummary(
     } else if (!isBandDeliveryTask && cs.optical_has_full_product) {
       parts.push(t("downloads.row.scienceFullBands"));
     }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  if (typeKey === "SWOT") {
+    const parts: string[] = [];
+    const modeSummary = compactJoinValueList(cs.sar_modes, 3, "/");
+    if (modeSummary) parts.push(modeSummary);
+    const passSummary = compactJoinValueList(cs.relative_orbits, 3, "/");
+    if (passSummary) parts.push(t("downloads.row.sciencePass", { value: passSummary }));
     return parts.length > 0 ? parts.join(" · ") : null;
   }
 
@@ -2935,6 +2971,103 @@ function summarizeAtmosphere(
  * and multi-scene tasks. Extracts ONLY real attributes present in task/item metadata
  * or official canonical scene filenames — never fabricates defaults.
  */
+function summarizeSwotFallback(
+  task: NisarTaskClassificationInput,
+  items: readonly NisarHierarchyItemInput[],
+): string | null {
+  const modes: string[] = [];
+  const passes: string[] = [];
+
+  const processItem = (
+    meta: Record<string, unknown> | null,
+    texts: readonly string[],
+  ) => {
+    const props = isRecord(meta?.properties) ? meta.properties : null;
+    const explicit =
+      stringValue(meta?.product_type) ??
+      stringValue(meta?.product_family) ??
+      stringValue(meta?.swot_subproduct) ??
+      stringValue(meta?.subproduct) ??
+      stringValue(props?.product_type) ??
+      stringValue(props?.subproduct);
+    const explicitRes =
+      stringValue(meta?.resolution) ?? stringValue(props?.resolution);
+    const candidates = explicit ? [explicit, ...texts] : texts;
+    let badge: string | null = null;
+    for (const candidate of candidates) {
+      const up = candidate.toUpperCase();
+      if (
+        up.includes("RASTER_100M") ||
+        up === "RASTER 100M" ||
+        (up.includes("RASTER") && explicitRes === "100m")
+      ) {
+        badge = "Raster 100m";
+        break;
+      }
+      if (
+        up.includes("RASTER_250M") ||
+        up === "RASTER 250M" ||
+        (up.includes("RASTER") && explicitRes === "250m")
+      ) {
+        badge = "Raster 250m";
+        break;
+      }
+      if (up.includes("LAKESP")) {
+        badge = "LakeSP";
+        break;
+      }
+      if (up.includes("RIVERSP")) {
+        badge = "RiverSP";
+        break;
+      }
+      if (up.includes("RASTER")) {
+        badge = "Raster";
+      }
+    }
+    if (badge) modes.push(badge);
+
+    let pass =
+      positiveIntString(meta?.pass) ??
+      positiveIntString(meta?.relative_orbit) ??
+      positiveIntString(props?.pass) ??
+      positiveIntString(props?.relative_orbit);
+    if (!pass) {
+      for (const candidate of texts) {
+        const match =
+          /SWOT_L2_HR_(?:LakeSP|RiverSP)_[^_]+_\d{3}_(\d{3})(?:_|$)/i.exec(candidate) ??
+          /SWOT_L2_HR_Raster_\d+m_.*_\d{3}_(\d{3})_\d{3}[A-Z](?:_|$)/i.exec(candidate);
+        if (match?.[1]) {
+          const parsed = Number.parseInt(match[1], 10);
+          if (Number.isInteger(parsed) && parsed > 0) {
+            pass = String(parsed);
+            break;
+          }
+        }
+      }
+    }
+    if (pass) passes.push(pass);
+  };
+
+  for (const item of items) {
+    processItem(isRecord(item.metadata) ? item.metadata : null, itemTextCandidates(item));
+  }
+  for (const sceneId of task.scene_ids ?? []) {
+    if (sceneId && sceneId.trim()) {
+      processItem(null, [sceneId.trim()]);
+    }
+  }
+  if (modes.length === 0 && passes.length === 0 && task.name) {
+    processItem(null, [task.name]);
+  }
+
+  const parts: string[] = [];
+  const modeSummary = compactJoinValues(modes, 3, "/");
+  if (modeSummary) parts.push(modeSummary);
+  const passSummary = compactJoinValues(passes, 3, "/");
+  if (passSummary) parts.push(t("downloads.row.sciencePass", { value: passSummary }));
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function taskScienceParamSummary(
   task: NisarTaskClassificationInput | null | undefined,
   loadedContext?: unknown,
@@ -3003,6 +3136,10 @@ export function taskScienceParamSummary(
     typeKey === "JRC 地表水"
   ) {
     return summarizeOptical(task, items);
+  }
+
+  if (typeKey === "SWOT") {
+    return summarizeSwotFallback(task, items);
   }
 
   if (
