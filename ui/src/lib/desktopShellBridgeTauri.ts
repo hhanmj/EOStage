@@ -97,6 +97,10 @@ import type {
   DesktopBurstCreateAssetTaskRequest,
   DesktopS1BurstSafePlanReport,
   DesktopS1BurstSafePlanRequest,
+  DesktopLocalBurstSafePlanReport,
+  DesktopLocalBurstSafePlanRequest,
+  DesktopLocalBurstSafeReconstructReport,
+  DesktopLocalBurstSafeReconstructRequest,
   DesktopBurstCreateHistoricalAssetTaskRequest,
   DesktopCreateTaskFromHistoricalSourceBatchRequest,
   DesktopCreateLandsatBundleTaskRequest,
@@ -2544,6 +2548,8 @@ export function createTauriDesktopShellBridge(
       createTaskFromHistoricalSourceBatch: async () => applicationFailed(),
       createBurstAssetTask: async () => applicationFailed(),
       planS1BurstSafe: async () => applicationFailed(),
+      planLocalS1BurstSafe: async () => applicationFailed(),
+      reconstructLocalS1BurstSafe: async () => applicationFailed(),
       appendBurstAssetTask: async () => applicationFailed(),
       createHistoricalBurstAssetTask: async () => applicationFailed(),
         workspacePrepareLocation: async () => applicationFailed(),
@@ -3518,6 +3524,265 @@ export function createTauriDesktopShellBridge(
     }
   };
 
+  // --- Local Burst -> .SAFE IPC payload validation -------------------------
+  // The Rust reports use structured entries (`FailedSafeGroupEntry`,
+  // `SkippedSafeEntry`); validating them here keeps a schema drift from
+  // reaching React as an object child (the round-1 crash) and instead surfaces
+  // an explicit application error.
+  const parseLocalBurstSafeOrphans = (
+    raw: unknown,
+  ): import("./desktopShellBridge").DesktopLocalBurstSafeOrphanFile[] | null => {
+    if (!Array.isArray(raw)) return null;
+    const out: import("./desktopShellBridge").DesktopLocalBurstSafeOrphanFile[] = [];
+    for (const item of raw) {
+      const record = asRecord(item);
+      if (
+        !record ||
+        typeof record.path !== "string" ||
+        typeof record.kind !== "string" ||
+        typeof record.reason !== "string"
+      ) {
+        return null;
+      }
+      out.push({ path: record.path, kind: record.kind, reason: record.reason });
+    }
+    return out;
+  };
+
+  const parseLocalBurstSafeFailedGroups = (
+    raw: unknown,
+  ): import("./desktopShellBridge").DesktopLocalBurstSafeFailedGroup[] | null => {
+    if (!Array.isArray(raw)) return null;
+    const out: import("./desktopShellBridge").DesktopLocalBurstSafeFailedGroup[] = [];
+    for (const item of raw) {
+      const record = asRecord(item);
+      if (!record || typeof record.group_key !== "string" || typeof record.error !== "string") {
+        return null;
+      }
+      out.push({
+        group_key: record.group_key,
+        error: record.error,
+        ...(typeof record.platform === "string" ? { platform: record.platform } : {}),
+        ...(typeof record.mission_data_take_id === "number"
+          ? { mission_data_take_id: record.mission_data_take_id }
+          : {}),
+        ...(typeof record.burst_count === "number" ? { burst_count: record.burst_count } : {}),
+      });
+    }
+    return out;
+  };
+
+  const parseLocalBurstSafeSkippedEntries = (
+    raw: unknown,
+  ): import("./desktopShellBridge").DesktopLocalBurstSafeSkippedEntry[] | null => {
+    if (!Array.isArray(raw)) return null;
+    const out: import("./desktopShellBridge").DesktopLocalBurstSafeSkippedEntry[] = [];
+    for (const item of raw) {
+      const record = asRecord(item);
+      if (
+        !record ||
+        typeof record.group_key !== "string" ||
+        typeof record.safe_name !== "string" ||
+        typeof record.existing_safe_dir !== "string" ||
+        typeof record.reason !== "string"
+      ) {
+        return null;
+      }
+      out.push({
+        group_key: record.group_key,
+        safe_name: record.safe_name,
+        existing_safe_dir: record.existing_safe_dir,
+        reason: record.reason,
+      });
+    }
+    return out;
+  };
+
+  const parsePlannedSafeGroups = (
+    raw: unknown,
+  ): import("./desktopShellBridge").DesktopPlannedSafeGroupSummary[] | null => {
+    if (!Array.isArray(raw)) return null;
+    const out: import("./desktopShellBridge").DesktopPlannedSafeGroupSummary[] = [];
+    for (const item of raw) {
+      const record = asRecord(item);
+      if (
+        !record ||
+        typeof record.group_key !== "string" ||
+        typeof record.planned_safe_name !== "string" ||
+        typeof record.platform !== "string" ||
+        typeof record.mission_data_take_id !== "number" ||
+        typeof record.absolute_orbit !== "number" ||
+        typeof record.acquisition_date !== "string" ||
+        typeof record.start_time_utc !== "string" ||
+        typeof record.stop_time_utc !== "string" ||
+        typeof record.burst_count !== "number" ||
+        typeof record.esd_ok !== "boolean" ||
+        typeof record.already_exists !== "boolean" ||
+        !Array.isArray(record.swaths) ||
+        !Array.isArray(record.polarizations) ||
+        !Array.isArray(record.esd_warnings) ||
+        !record.swaths.every((value) => typeof value === "string") ||
+        !record.polarizations.every((value) => typeof value === "string") ||
+        !record.esd_warnings.every((value) => typeof value === "string")
+      ) {
+        return null;
+      }
+      out.push({
+        group_key: record.group_key,
+        planned_safe_name: record.planned_safe_name,
+        platform: record.platform,
+        mission_data_take_id: record.mission_data_take_id,
+        absolute_orbit: record.absolute_orbit,
+        acquisition_date: record.acquisition_date,
+        start_time_utc: record.start_time_utc,
+        stop_time_utc: record.stop_time_utc,
+        swaths: record.swaths as string[],
+        polarizations: record.polarizations as string[],
+        burst_count: record.burst_count,
+        esd_ok: record.esd_ok,
+        esd_warnings: record.esd_warnings as string[],
+        already_exists: record.already_exists,
+        existing_safe_path:
+          typeof record.existing_safe_path === "string" ? record.existing_safe_path : null,
+      });
+    }
+    return out;
+  };
+
+  const parseReconstructedSafeDeliverables = (
+    raw: unknown,
+  ): import("./desktopShellBridge").DesktopReconstructedSafeDeliverable[] | null => {
+    if (!Array.isArray(raw)) return null;
+    const out: import("./desktopShellBridge").DesktopReconstructedSafeDeliverable[] = [];
+    for (const item of raw) {
+      const record = asRecord(item);
+      if (
+        !record ||
+        typeof record.group_key !== "string" ||
+        typeof record.safe_name !== "string" ||
+        typeof record.safe_dir !== "string" ||
+        typeof record.platform !== "string" ||
+        typeof record.mission_data_take_id !== "number" ||
+        typeof record.acquisition_date !== "string" ||
+        typeof record.burst_count !== "number" ||
+        typeof record.stream_count !== "number" ||
+        typeof record.manifest_md5_hex !== "string" ||
+        typeof record.esd_ok !== "boolean" ||
+        typeof record.overwritten_existing !== "boolean" ||
+        !Array.isArray(record.swaths) ||
+        !Array.isArray(record.polarizations) ||
+        !Array.isArray(record.esd_warnings) ||
+        !record.swaths.every((value) => typeof value === "string") ||
+        !record.polarizations.every((value) => typeof value === "string") ||
+        !record.esd_warnings.every((value) => typeof value === "string")
+      ) {
+        return null;
+      }
+      out.push({
+        group_key: record.group_key,
+        safe_name: record.safe_name,
+        safe_dir: record.safe_dir,
+        platform: record.platform,
+        mission_data_take_id: record.mission_data_take_id,
+        acquisition_date: record.acquisition_date,
+        swaths: record.swaths as string[],
+        polarizations: record.polarizations as string[],
+        burst_count: record.burst_count,
+        stream_count: record.stream_count,
+        manifest_md5_hex: record.manifest_md5_hex,
+        esd_ok: record.esd_ok,
+        esd_warnings: record.esd_warnings as string[],
+        overwritten_existing: record.overwritten_existing,
+      });
+    }
+    return out;
+  };
+
+  const parseLocalBurstSafePlanReport = (
+    raw: unknown,
+  ): import("./desktopShellBridge").DesktopLocalBurstSafePlanReport | null => {
+    const record = asRecord(raw);
+    if (!record) return null;
+    if (record.ok === false) return null;
+    const orphanFiles = parseLocalBurstSafeOrphans(record.orphan_files);
+    const groups = parsePlannedSafeGroups(record.groups);
+    const planningErrors = parseLocalBurstSafeFailedGroups(record.planning_errors);
+    const discoveredPairs = nonNegativeSafeInteger(record.discovered_pair_count);
+    const validBursts = nonNegativeSafeInteger(record.valid_burst_count);
+    const plannedCount = nonNegativeSafeInteger(record.planned_safe_count);
+    const existingCount = nonNegativeSafeInteger(record.existing_safe_count);
+    const orphanTruncated = nonNegativeSafeInteger(record.orphan_files_truncated ?? 0);
+    if (
+      !orphanFiles ||
+      !groups ||
+      !planningErrors ||
+      discoveredPairs === null ||
+      validBursts === null ||
+      plannedCount === null ||
+      existingCount === null ||
+      orphanTruncated === null ||
+      typeof record.input_dir !== "string" ||
+      typeof record.output_dir !== "string" ||
+      typeof record.source_files_preserved !== "boolean"
+    ) {
+      return null;
+    }
+    return {
+      input_dir: record.input_dir,
+      output_dir: record.output_dir,
+      discovered_pair_count: discoveredPairs,
+      valid_burst_count: validBursts,
+      orphan_files: orphanFiles,
+      orphan_files_truncated: orphanTruncated,
+      planned_safe_count: plannedCount,
+      existing_safe_count: existingCount,
+      groups,
+      planning_errors: planningErrors,
+      source_files_preserved: record.source_files_preserved,
+    };
+  };
+
+  const parseLocalBurstSafeReconstructReport = (
+    raw: unknown,
+  ): import("./desktopShellBridge").DesktopLocalBurstSafeReconstructReport | null => {
+    const record = asRecord(raw);
+    if (!record) return null;
+    if (record.ok === false) return null;
+    const orphanFiles = parseLocalBurstSafeOrphans(record.orphan_files);
+    const created = parseReconstructedSafeDeliverables(record.created_safe_dirs);
+    const skipped = parseLocalBurstSafeSkippedEntries(record.skipped_existing);
+    const failed = parseLocalBurstSafeFailedGroups(record.failed_groups);
+    const discoveredPairs = nonNegativeSafeInteger(record.discovered_pair_count);
+    const elapsedMs = nonNegativeSafeInteger(record.elapsed_ms);
+    const orphanTruncated = nonNegativeSafeInteger(record.orphan_files_truncated ?? 0);
+    if (
+      !orphanFiles ||
+      !created ||
+      !skipped ||
+      !failed ||
+      discoveredPairs === null ||
+      elapsedMs === null ||
+      orphanTruncated === null ||
+      typeof record.input_dir !== "string" ||
+      typeof record.output_dir !== "string" ||
+      typeof record.source_files_preserved !== "boolean"
+    ) {
+      return null;
+    }
+    return {
+      input_dir: record.input_dir,
+      output_dir: record.output_dir,
+      discovered_pair_count: discoveredPairs,
+      orphan_files: orphanFiles,
+      orphan_files_truncated: orphanTruncated,
+      created_safe_dirs: created,
+      skipped_existing: skipped,
+      failed_groups: failed,
+      elapsed_ms: elapsedMs,
+      source_files_preserved: record.source_files_preserved,
+    };
+  };
+
   const openLocalFile = async (path: string) => {
     try {
       const record = asRecord(await dependencies.invoke("application_open_local_file", { path }));
@@ -3535,6 +3800,19 @@ export function createTauriDesktopShellBridge(
   const revealLocalFile = async (path: string) => {
     try {
       const record = asRecord(await dependencies.invoke("application_reveal_local_file", { path }));
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? { ok: true as const, path: record.path }
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const revealLocalDirectory = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_reveal_local_directory", { path }),
+      );
       return record?.ok === true && typeof record.path === "string" && record.path.length > 0
         ? { ok: true as const, path: record.path }
         : applicationFailed();
@@ -4508,6 +4786,48 @@ export function createTauriDesktopShellBridge(
           };
         }
       },
+      planLocalS1BurstSafe: async (
+        request: DesktopLocalBurstSafePlanRequest,
+      ): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError> => {
+        try {
+          const parsed = parseLocalBurstSafePlanReport(
+            await dependencies.invoke("application_plan_local_s1_burst_safe", { request }),
+          );
+          if (parsed) return parsed;
+          return {
+            ok: false,
+            code: "LOCAL_S1_BURST_SAFE_PLAN_FAILED",
+            error: "LOCAL_S1_BURST_SAFE_PLAN_SCHEMA_MISMATCH: desktop host returned an unexpected plan payload",
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            code: "LOCAL_S1_BURST_SAFE_PLAN_FAILED",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+      reconstructLocalS1BurstSafe: async (
+        request: DesktopLocalBurstSafeReconstructRequest,
+      ): Promise<DesktopLocalBurstSafeReconstructReport | DesktopApplicationError> => {
+        try {
+          const parsed = parseLocalBurstSafeReconstructReport(
+            await dependencies.invoke("application_reconstruct_local_s1_burst_safe", { request }),
+          );
+          if (parsed) return parsed;
+          return {
+            ok: false,
+            code: "LOCAL_S1_BURST_SAFE_RECONSTRUCT_FAILED",
+            error: "LOCAL_S1_BURST_SAFE_RECONSTRUCT_SCHEMA_MISMATCH: desktop host returned an unexpected reconstruction payload",
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            code: "LOCAL_S1_BURST_SAFE_RECONSTRUCT_FAILED",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
       appendBurstAssetTask: (request: DesktopBurstAppendAssetTaskRequest) =>
         boundedCoreRestore("application_append_burst_asset_task", { request }),
       createHistoricalBurstAssetTask: (
@@ -4620,6 +4940,7 @@ export function createTauriDesktopShellBridge(
       readLocalFilePreview,
       openLocalFile,
       revealLocalFile,
+      revealLocalDirectory,
       standaloneDem,
       createStandaloneDemTask,
       importScenes,

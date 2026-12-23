@@ -48,6 +48,7 @@ import {
 } from "@/lib/dataSourceFilterContract";
 import { openExternalUrl, type AoiPreviewOk, type Bbox } from "@/lib/bridge";
 import type { GacosSentinel1ImportInfo } from "./GacosBatchPreviewPanel";
+import { LocalBurstSafePanel } from "./LocalBurstSafePanel";
 import type { SourceDescriptor, SourceView } from "@/shell/api/types";
 import {
   initialGroupState,
@@ -2273,6 +2274,7 @@ export function ManualConditionsPanel({
   const headerCategoryBadge = (() => {
     const B = WORKBENCH_LOCALE_TEXT[locale].categoryBadge;
     if (scientificMode === "gee") return "GEE";
+    if (scientificMode === "burst_safe") return "SAFE";
     if (scientificMode === "dem") return "DEM";
     if (scientificMode === "orbit") {
       return B.orbit;
@@ -2316,6 +2318,7 @@ export function ManualConditionsPanel({
 
   const topModeSelectValue = (() => {
     if (scientificMode === "gee") return "gee";
+    if (scientificMode === "burst_safe") return "burst_safe";
     if (scientificMode === "convert") return "convert";
     return "sar";
   })();
@@ -2323,6 +2326,10 @@ export function ManualConditionsPanel({
   const handleTopModeSelectChange = (val: string) => {
     if (val === "gee") {
       onScientificModeChange("gee");
+      return;
+    }
+    if (val === "burst_safe") {
+      onScientificModeChange("burst_safe");
       return;
     }
     if (val === "convert" || val === "convert:sarscape" || val === "convert:ellipsoid") {
@@ -2398,6 +2405,10 @@ export function ManualConditionsPanel({
             {
               value: "convert",
               label: WORKBENCH_LOCALE_TEXT[locale].modes.demConvert,
+            },
+            {
+              value: "burst_safe",
+              label: WORKBENCH_LOCALE_TEXT[locale].modes.burstSafe,
             },
             {
               value: "gee",
@@ -6402,7 +6413,10 @@ export function ManualConditionsPanel({
           );
         })()}
 
-        {/* ================= 模式 5: Google Earth Engine 云端计算与分块下载 ================= */}
+        {/* ================= 模式 5: 本地 Burst 重构标准 ESA .SAFE ================= */}
+        {scientificMode === "burst_safe" && <LocalBurstSafePanel />}
+
+        {/* ================= 模式 6: Google Earth Engine 云端计算与分块下载 ================= */}
         {scientificMode === "gee" && (
           <GeeWorkbenchPanel
             workingAoi={workingAoi}
@@ -6418,7 +6432,7 @@ export function ManualConditionsPanel({
       </div>
 
       {/* 底部检索按钮与内联结果摘要（EOStage Concentric Shell 检索动作栏） */}
-      {scientificMode !== "gee" && (
+      {scientificMode !== "gee" && scientificMode !== "burst_safe" && (
       <div className="p-2.5 border-t border-sp-line bg-[#fafafa] dark:bg-[#141416] flex flex-col gap-2 shrink-0">
         {/* SAR 模式显示检索错误 (Item 1) */}
         {scientificMode === "sar" && searchError && (
