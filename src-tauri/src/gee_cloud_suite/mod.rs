@@ -1,6 +1,8 @@
 pub mod catalog;
 pub mod quota;
 pub mod raster_mosaic;
+pub mod recipes;
+pub mod reproduce_script;
 pub mod script_runner;
 
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
