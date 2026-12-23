@@ -60,7 +60,10 @@ pub(super) static ASF_NISAR_COMPLETE_HDF5_POLICY_V2: AssetExecutionPolicyDefinit
         policy_id: NISAR_RESOLVER_POLICY_ID_V2,
         collection_profile_id: NISAR_PROFILE_ID,
         delivery_model: ExecutionDeliveryModel::NisarArchiveFirst,
-        approved_product_families: &[NISAR_COLLECTION_SHORT_NAME],
+        approved_product_families: &[
+            NISAR_COLLECTION_SHORT_NAME,
+            NISAR_VALIDATED_COLLECTION_SHORT_NAME,
+        ],
         approved_processing_levels: &[NISAR_REQUIRED_PRODUCT_TYPE],
         approved_resolver_ids: &["earthdata_https"],
         approved_credential_profiles: &["earthdata-default"],

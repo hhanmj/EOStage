@@ -1077,8 +1077,10 @@ export function ManualWorkbench({
       && (
         activeResourceId === "science.nisar.l.v1"
         || activeResourceId === "science.nisar.s.v1"
+        || activeResourceId === "science.nisar.l.rslc.validated.v1"
         || activeResourceId === "science.nisar.l.rslc.provisional.v1"
         || activeResourceId === "science.nisar.s.ssar.rslc.v1"
+        || activeResourceId === "sar.nisar.l.rslc.validated.v1"
         || activeResourceId === "sar.nisar.l.rslc.provisional.v1"
         || activeResourceId === "sar.nisar.s.rslc.provisional.v1"
         || activeResourceId === "sar.nisar.s.ssar.rslc.v1"

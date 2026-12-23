@@ -458,12 +458,9 @@ impl AsfCatalogClient {
             cancelled,
             progress,
         )?;
-        let val_satisfied_limit = query
-            .result_limit
-            .is_some_and(|limit| validated_resp.products.len() as u64 >= limit);
-        if val_satisfied_limit {
-            return Ok(validated_resp);
-        }
+        // Always query Provisional as well because CMR sorts ascending by start_date:
+        // Validated reaching result_limit can omit older Provisional-only acquisitions
+        // and would otherwise freeze a Validated-only response into sar_cache.
         let provisional_resp = self.search_complete(
             profile,
             &provisional_plan,
@@ -1011,7 +1008,9 @@ fn merge_nisar_validated_and_provisional_responses(
         validated.stats.matched_count,
         provisional.stats.matched_count,
     ) {
-        (Some(a), Some(b)) => a.checked_add(b),
+        (Some(a), Some(b)) => a
+            .checked_add(b)
+            .map(|sum| sum.saturating_sub(cross_tier_dups)),
         _ => None,
     };
 

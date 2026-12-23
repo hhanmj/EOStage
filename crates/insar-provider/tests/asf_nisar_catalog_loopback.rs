@@ -1761,6 +1761,7 @@ fn combined_nisar_search_merges_validated_and_provisional_with_validated_preferr
     assert_eq!(response.products[2].properties["crid"], "P05036");
 
     let stats = &response.stats;
+    assert_eq!(stats.matched_count, Some(3));
     assert_eq!(stats.fetched_record_count, 4);
     assert_eq!(stats.mapped_record_count, 4);
     assert_eq!(stats.exact_duplicate_record_count, 1);
@@ -1771,4 +1772,111 @@ fn combined_nisar_search_merges_validated_and_provisional_with_validated_preferr
     assert!(stats.working_set_satisfied);
     assert!(!stats.truncated);
     assert!(response.item_errors.is_empty());
+}
+
+#[test]
+fn combined_nisar_search_queries_provisional_even_when_validated_hits_result_limit() {
+    let make_tiered = |concept_id: &str,
+                       producer: &str,
+                       start: &str,
+                       end: &str,
+                       collection_id: &str,
+                       short_name: &str,
+                       quality: &str,
+                       crid: &str| {
+        let mut value = fixture();
+        let file_name = format!("{producer}.h5");
+        value["collection"]["concept_id"] = json!(collection_id);
+        value["collection"]["short_name"] = json!(short_name);
+        value["collection"]["version"] = json!("1");
+        value["granule"]["concept_id"] = json!(concept_id);
+        value["granule"]["producer_granule_id"] = json!(producer);
+        value["granule"]["asf_product_id"] = json!(producer);
+        value["granule"]["look_direction"] = json!("LEFT");
+        value["granule"]["quality_status"] = json!(quality);
+        value["granule"]["crid"] = json!(crid);
+        value["granule"]["acquisition_start_utc"] = json!(start);
+        value["granule"]["acquisition_end_utc"] = json!(end);
+        let records = value["granule"]["assets"]["records"]
+            .as_array_mut()
+            .expect("asset records");
+        for asset in records.iter_mut() {
+            if asset["normalized_role"] == "primary" {
+                asset["file_name"] = json!(file_name);
+                asset["native_evidence"]["archive_name"] = json!(file_name);
+                asset["routes"] = json!([
+                    {
+                        "scheme": "https",
+                        "locator": format!("https://example.invalid/nisar/{file_name}")
+                    },
+                    {
+                        "scheme": "s3",
+                        "locator": format!("s3://example-invalid/nisar/{file_name}")
+                    }
+                ]);
+            }
+        }
+        value
+    };
+
+    let val_1 = make_tiered(
+        "G2100000001-ASF",
+        "NISAR_L1_PR_RSLC_034_141_A_017_4005_DHDH_A_20261102T231453_20261102T231528_P05036_N_F_J_001",
+        "2026-11-02T23:14:53Z",
+        "2026-11-02T23:15:28Z",
+        "C3622236985-ASF",
+        "NISAR_L1_RSLC_V1",
+        "Validated",
+        "P05036",
+    );
+    let val_2 = make_tiered(
+        "G2100000002-ASF",
+        "NISAR_L1_PR_RSLC_035_141_A_017_4005_DHDH_A_20261114T231453_20261114T231528_P05036_N_F_J_001",
+        "2026-11-14T23:14:53Z",
+        "2026-11-14T23:15:28Z",
+        "C3622236985-ASF",
+        "NISAR_L1_RSLC_V1",
+        "Validated",
+        "P05036",
+    );
+    let prov_older = make_tiered(
+        "G1100000001-ASF",
+        "NISAR_L1_PR_RSLC_020_141_A_017_4005_DHDH_A_20260501T231453_20260501T231528_P05023_N_F_J_001",
+        "2026-05-01T23:14:53Z",
+        "2026-05-01T23:15:28Z",
+        "C2853145197-ASF",
+        "NISAR_L1_RSLC_PROVISIONAL_V1",
+        "Provisional",
+        "P05023",
+    );
+
+    // Validated hits == result_limit (2), which previously caused an early return that
+    // dropped prov_older and poisoned sar_cache with matched_count == returned_count.
+    let server = LoopbackServer::start(vec![
+        Reply::page(2, vec![val_1, val_2]),
+        Reply::page(1, vec![prov_older]),
+    ]);
+    let mut query = polygon_query();
+    query.result_limit = Some(2);
+    let profile = CollectionProfileRegistry
+        .get(NISAR_PROFILE_ID)
+        .expect("NISAR profile exists");
+    let response = client(&server, CatalogSearchLimits::default())
+        .search_nisar_combined_for_tests(&query, profile, &|| false)
+        .expect("combined search with tight limit succeeds");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("collection_concept_id=C3622236985-ASF"));
+    assert!(requests[1].contains("collection_concept_id=C2853145197-ASF"));
+
+    assert_eq!(response.products.len(), 2);
+    assert_eq!(response.products[0].product_id, "G1100000001-ASF");
+    assert_eq!(response.products[1].product_id, "G2100000001-ASF");
+
+    assert_eq!(response.stats.matched_count, Some(3));
+    assert_eq!(response.stats.exact_matched_count, 3);
+    assert_eq!(response.stats.returned_count, 2);
+    assert!(!response.stats.remote_exhausted);
+    assert!(response.stats.working_set_satisfied);
 }

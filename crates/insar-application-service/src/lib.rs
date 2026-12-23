@@ -19885,7 +19885,7 @@ fn map_nisar_rslc_catalogue_product(
     if !scope_matches {
         return Err(catalogue_provider_error(
             "ASF_PRODUCT_SCOPE_MISMATCH",
-            "NISAR 产品超出 Provisional L-band RSLC 范围",
+            "NISAR 产品超出受支持的 L-band RSLC 范围（Validated / Provisional）",
             "nisar_scope",
         ));
     }
