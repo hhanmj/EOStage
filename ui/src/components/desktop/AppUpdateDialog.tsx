@@ -1,5 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Calendar, Check, CheckCircle2, ExternalLink, Loader2, X } from "lucide-react";
+import {
+  Calendar,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  ExternalLink,
+  Loader2,
+  X,
+} from "lucide-react";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import {
   cancelAppUpdateDownload,
@@ -11,19 +21,21 @@ import { useI18n } from "@/i18n";
 import {
   type AppUpdateCheckResultView,
   type AppUpdateDownloadProgress,
+  type AppUpdateStructuredError,
   canInstallInApp,
   computeUpdateDownloadPercent,
   createUpdateAttemptId,
+  formatAppUpdateDiagnosticText,
   formatReleaseDate,
   formatUpdateMirrorLabel,
   formatUpdateProgressParts,
   formatUpdateSwitchNotice,
   formatVersionDisplay,
   isUpdateCancelledError,
-  isUpdateStalledError,
   mergeUpdateProgressEvent,
   normalizeVersionTag,
   readAutoUpdateEnabled,
+  resolveAppUpdateErrorDisplay,
   resolveInstallSuccessMessage,
   resolveManualDownloadLinks,
   shouldAcceptUpdateProgressEvent,
@@ -35,6 +47,7 @@ export interface AppUpdateDialogStatusMessage {
   kind: "success" | "error" | "info";
   text: string;
   version?: string;
+  diagnostic?: AppUpdateStructuredError;
 }
 
 export interface AppUpdateDialogProps {
@@ -179,6 +192,45 @@ export function AppUpdateDialog({
   const effectiveStatusMessage = isControlledDownload
     ? matchingControlledStatus
     : scopedStandaloneStatus;
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false);
+  const [diagnosticsCopied, setDiagnosticsCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setDiagnosticsExpanded(false);
+    setDiagnosticsCopied(false);
+    if (copiedTimerRef.current) {
+      clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+  }, [open, effectiveStatusMessage?.text, effectiveStatusMessage?.diagnostic?.code]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyDiagnostics = async (diag: AppUpdateStructuredError) => {
+    const text = formatAppUpdateDiagnosticText(diag);
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      }
+      setDiagnosticsCopied(true);
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        setDiagnosticsCopied(false);
+        copiedTimerRef.current = null;
+      }, 2000);
+    } catch {
+      // Ignore clipboard write errors in restricted webviews
+    }
+  };
 
   useEffect(() => {
     if (!open || typeof document === "undefined") return;
@@ -365,7 +417,6 @@ export function AppUpdateDialog({
         return;
       }
       const msgFailed = t("shell.appUpdate.downloadFailed");
-      const msgStalled = t("shell.appUpdate.downloadStalled");
       const myGen = ++standaloneDownloadGen;
       const attemptId = createUpdateAttemptId();
       standaloneDownloadingVersion = targetVersionKey;
@@ -422,10 +473,12 @@ export function AppUpdateDialog({
             text: t("shell.appUpdate.downloadCancelled"),
           };
         } else {
+          const resolved = resolveAppUpdateErrorDisplay(err, t);
           standaloneStatusByVersion[targetVersionKey] = {
             kind: "error",
             version: targetVersionKey,
-            text: isUpdateStalledError(err) ? msgStalled : msgFailed,
+            text: resolved.text,
+            diagnostic: resolved.diagnostic,
           };
         }
       } finally {
@@ -617,6 +670,85 @@ export function AppUpdateDialog({
               )}
               <span className="leading-relaxed">{effectiveStatusMessage.text}</span>
             </div>
+            {effectiveStatusMessage.kind === "error" && effectiveStatusMessage.diagnostic && (
+              <div className="flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  data-testid="update-dialog-diagnostics-toggle"
+                  aria-expanded={diagnosticsExpanded}
+                  onClick={() => setDiagnosticsExpanded((prev) => !prev)}
+                  className="inline-flex w-fit items-center gap-1 text-xs font-medium opacity-90 hover:opacity-100 underline underline-offset-2 cursor-pointer"
+                >
+                  {diagnosticsExpanded ? (
+                    <ChevronUp className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <ChevronDown className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>
+                    {diagnosticsExpanded
+                      ? t("shell.appUpdate.diagnosticsToggleHide")
+                      : t("shell.appUpdate.diagnosticsToggleShow")}
+                  </span>
+                </button>
+                {diagnosticsExpanded && (
+                  <div
+                    data-testid="update-dialog-diagnostics-panel"
+                    className="rounded-sp-sm border border-sp-line/70 bg-sp-surface/80 p-2 text-xs text-sp-text-secondary space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-medium text-sp-text">
+                        {t("shell.appUpdate.diagnosticsCodeLabel")}: {effectiveStatusMessage.diagnostic.code}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="update-dialog-diagnostics-copy"
+                        onClick={() => void handleCopyDiagnostics(effectiveStatusMessage.diagnostic!)}
+                        className="inline-flex items-center gap-1 rounded border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                      >
+                        {diagnosticsCopied ? (
+                          <Check className="h-3 w-3 shrink-0" />
+                        ) : (
+                          <Copy className="h-3 w-3 shrink-0" />
+                        )}
+                        <span>
+                          {diagnosticsCopied
+                            ? t("shell.appUpdate.diagnosticsCopied")
+                            : t("shell.appUpdate.diagnosticsCopyBtn")}
+                        </span>
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs">
+                      {effectiveStatusMessage.diagnostic.stage && (
+                        <span>
+                          {t("shell.appUpdate.diagnosticsStageLabel")}:{" "}
+                          <span className="font-mono">{effectiveStatusMessage.diagnostic.stage}</span>
+                        </span>
+                      )}
+                      {effectiveStatusMessage.diagnostic.mirror && (
+                        <span>
+                          {t("shell.appUpdate.diagnosticsMirrorLabel")}:{" "}
+                          <span className="font-mono">{effectiveStatusMessage.diagnostic.mirror}</span>
+                        </span>
+                      )}
+                      {effectiveStatusMessage.diagnostic.proxyMode && (
+                        <span>
+                          {t("shell.appUpdate.diagnosticsProxyModeLabel")}:{" "}
+                          <span className="font-mono">{effectiveStatusMessage.diagnostic.proxyMode}</span>
+                        </span>
+                      )}
+                    </div>
+                    {effectiveStatusMessage.diagnostic.technicalDetail && (
+                      <pre
+                        data-testid="update-dialog-diagnostics-detail"
+                        className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-xs leading-snug text-sp-text-muted"
+                      >
+                        {effectiveStatusMessage.diagnostic.technicalDetail}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
             {effectiveStatusMessage.kind === "error" &&
               (manualLinks.gitcodeUrl || manualLinks.githubUrl) && (
                 <div className="flex flex-wrap items-center gap-3">

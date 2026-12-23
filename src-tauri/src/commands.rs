@@ -3806,6 +3806,7 @@ fn application_error_base(error: insar_application_service::ApplicationServiceEr
                 message_key: "application_service.dem_native_gis_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                update_error: None,
                 diagnostic_context: None,
             };
         }
@@ -3815,6 +3816,7 @@ fn application_error_base(error: insar_application_service::ApplicationServiceEr
                 message_key: "application_service.dem_credential_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                update_error: None,
                 diagnostic_context: None,
             };
         }
@@ -6272,7 +6274,8 @@ pub async fn shell_download_and_apply_app_update(
             Some(on_progress),
         )
         .map_err(|msg| {
-            ShellError::application_service_with_context("APP_UPDATE_INSTALL_FAILED", msg)
+            let structured = crate::app_update::build_structured_update_error(&application, &msg);
+            ShellError::app_update_error(structured)
         })
     })
     .await
