@@ -758,7 +758,9 @@ fn policy_bound_validator_runs_once_after_integrity_on_every_completion_path() {
     assert_eq!(checksum_validator.calls.load(Ordering::SeqCst), 0);
     assert!(checksum_validator.paths.lock().unwrap().is_empty());
     assert!(!checksum_destination.exists());
-    assert_eq!(fs::read(part_path(&checksum_destination)).unwrap(), body());
+    // The checksum-mismatched `.part` is removed immediately: it is never
+    // promoted and a retry downloads cleanly from zero.
+    assert!(!part_path(&checksum_destination).exists());
     assert_eq!(checksum_server.finish().len(), 1);
 }
 

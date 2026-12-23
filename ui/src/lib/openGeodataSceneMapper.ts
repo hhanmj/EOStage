@@ -185,6 +185,7 @@ export function mapOpenGeodataResponseToScenes(
     resourceId === "science.nasa.emit.l2a.v1" ||
     resourceId === "science.nasa.ecostress.l2t.v1" ||
     resourceId === "science.dlr.enmap.l2a.v1" ||
+    resourceId === "science.swot.l2-hr.hydrology.v1" ||
     resourceId.startsWith("science.isro.") ||
     resourceId.startsWith("science.gee.") ||
     Array.isArray(res?.items)

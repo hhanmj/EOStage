@@ -262,6 +262,7 @@ export const downloads = {
     OPTICAL_SENTINEL_2_L2A: "Sentinel-2 L2A 光学影像",
     OPTICAL_SENTINEL_2_L1C: "Sentinel-2 L1C 光学影像",
     OPTICAL_SENTINEL_3_STANDARD: "Sentinel-3 标准光学产品",
+    SWOT_L2_HYDROLOGY: "SWOT L2 陆地水文",
   },
   row: {
     failed: "失败",
@@ -327,6 +328,7 @@ export const downloads = {
     scienceOrbitAsc: "升轨",
     scienceOrbitDesc: "降轨",
     scienceTrack: "Track {value}",
+    sciencePass: "Pass {value}",
     scienceBands: "波段 {value}",
     scienceFullBands: "全波段",
     sciencePlatform: "平台 {value}",
@@ -365,6 +367,10 @@ export const downloads = {
     retrySceneTooltip: "重试此景下载",
     cancelSceneAria: "取消 {scene}",
     cancelSceneTooltip: "取消此景下载",
+    loadToMap: "加载至地图",
+    loadToMapAria: "加载 {scene} 至地图图层",
+    loadToMapTooltip: "将已落盘科学文件直接加载至地图图层栈",
+    loadedToMapNotice: "已加载至地图图层：{name}",
   },
   conflictCleanup: {
     summary: "{amount} 个旧临时文件 · {size}",

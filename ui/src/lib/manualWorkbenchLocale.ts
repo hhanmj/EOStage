@@ -413,6 +413,38 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ecoLst: string;
       ecoEmis: string;
       ecoEt: string;
+      swotSubproductLabel: string;
+      swotSubproductAria: string;
+      swotAll: string;
+      swotLakeSp: string;
+      swotRiverSp: string;
+      swotRaster: string;
+      swotSubtypeLabel: string;
+      swotSubtypeAria: string;
+      swotSubtypeAll: string;
+      swotLakeObs: string;
+      swotLakePrior: string;
+      swotLakeUnassigned: string;
+      swotRiverReach: string;
+      swotRiverNode: string;
+      swotRaster100m: string;
+      swotRaster250m: string;
+      swotContinentLabel: string;
+      swotContinentAria: string;
+      swotContinentAll: string;
+      swotContinentAs: string;
+      swotContinentEu: string;
+      swotContinentNa: string;
+      swotContinentSa: string;
+      swotContinentAf: string;
+      swotContinentAu: string;
+      swotContinentSi: string;
+      swotContinentGr: string;
+      swotContinentAr: string;
+      swotCycleLabel: string;
+      swotCyclePlaceholder: string;
+      swotPassLabel: string;
+      swotPassPlaceholder: string;
       enmapNotePrefix: string;
       enmapNoteSuffix: string;
       s1GrdLabel: string;
@@ -936,6 +968,38 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ecoLst: "ECO_L2T_LSTE · L2T 地表温度 LST (_LST.tif · 推荐)",
       ecoEmis: "ECO_L2T_LSTE · L2T 宽波段地表发射率 (_EmisWB.tif)",
       ecoEt: "ECO_L3T_JET · L3T JPL 日蒸散发量 (_ETdaily.tif)",
+      swotSubproductLabel: "SWOT L2 陆地水文子产品 (Version D)",
+      swotSubproductAria: "SWOT L2 子产品类型",
+      swotAll: "ALL · 全部水文产品 (LakeSP / RiverSP / Raster)",
+      swotLakeSp: "LakeSP · 湖泊水位与库容矢量 (.zip Shapefile)",
+      swotRiverSp: "RiverSP · 河道河段与节点矢量 (.zip Shapefile)",
+      swotRaster: "Raster · 100m / 250m 水面高程栅格 (.nc NetCDF-4)",
+      swotSubtypeLabel: "产品细分 / 分辨率",
+      swotSubtypeAria: "SWOT L2 产品细分",
+      swotSubtypeAll: "全部细分",
+      swotLakeObs: "Obs · 实测独立湖泊多边形",
+      swotLakePrior: "Prior · 先验湖泊数据库 (PLD)",
+      swotLakeUnassigned: "Unassigned · 未归类水体要素",
+      swotRiverReach: "Reach · 河段中心线与坡度流量",
+      swotRiverNode: "Node · 200m 间距河道节点",
+      swotRaster100m: "100m · 高分辨率水面高程栅格",
+      swotRaster250m: "250m · 标准分辨率水面高程栅格",
+      swotContinentLabel: "流域大洲分区 (可选)",
+      swotContinentAria: "SWOT 流域大洲代码",
+      swotContinentAll: "不限大洲",
+      swotContinentAs: "AS · 亚洲",
+      swotContinentEu: "EU · 欧洲",
+      swotContinentNa: "NA · 北美洲",
+      swotContinentSa: "SA · 南美洲",
+      swotContinentAf: "AF · 非洲",
+      swotContinentAu: "AU · 澳大利亚 / 大洋洲",
+      swotContinentSi: "SI · 西伯利亚",
+      swotContinentGr: "GR · 格陵兰",
+      swotContinentAr: "AR · 北极",
+      swotCycleLabel: "Cycle (1–999)",
+      swotCyclePlaceholder: "如 12",
+      swotPassLabel: "Pass (1–584)",
+      swotPassPlaceholder: "如 245",
       enmapNotePrefix: "德国宇航中心 EnMAP L2A 公开 STAC 目录支持免账号检索空间足迹与云量；原始 224 波段归档受 DLR EOC CAS 网页单点登录保护，检索确认景号后请前往",
       enmapNoteSuffix: "门户登录下载。",
       s1GrdLabel: "优先极化通道 (AWS COG)",
@@ -1458,6 +1522,38 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ecoLst: "ECO_L2T_LSTE · Land Surface Temp LST (Recommended)",
       ecoEmis: "ECO_L2T_LSTE · Wideband Emissivity (_EmisWB.tif)",
       ecoEt: "ECO_L3T_JET · JPL Daily Evapotranspiration (_ETdaily.tif)",
+      swotSubproductLabel: "SWOT L2 Hydrology Product (Version D)",
+      swotSubproductAria: "SWOT L2 Sub-product",
+      swotAll: "ALL · All Hydrology Products (LakeSP / RiverSP / Raster)",
+      swotLakeSp: "LakeSP · Lake WSE & Storage Polygons (.zip Shapefile)",
+      swotRiverSp: "RiverSP · River Reach & Node Vectors (.zip Shapefile)",
+      swotRaster: "Raster · 100m / 250m WSE Raster (.nc NetCDF-4)",
+      swotSubtypeLabel: "Subtype / Resolution",
+      swotSubtypeAria: "SWOT L2 Subtype",
+      swotSubtypeAll: "All Subtypes",
+      swotLakeObs: "Obs · Observed Lake Features",
+      swotLakePrior: "Prior · Prior Lake Database (PLD)",
+      swotLakeUnassigned: "Unassigned · Unassigned Water Features",
+      swotRiverReach: "Reach · River Reach Centerlines & Discharge",
+      swotRiverNode: "Node · 200m Spaced River Nodes",
+      swotRaster100m: "100m · High-Resolution WSE Raster",
+      swotRaster250m: "250m · Standard-Resolution WSE Raster",
+      swotContinentLabel: "Continent Pass Region (Optional)",
+      swotContinentAria: "SWOT Continent Code",
+      swotContinentAll: "Any Continent",
+      swotContinentAs: "AS · Asia",
+      swotContinentEu: "EU · Europe",
+      swotContinentNa: "NA · North America",
+      swotContinentSa: "SA · South America",
+      swotContinentAf: "AF · Africa",
+      swotContinentAu: "AU · Australia / Oceania",
+      swotContinentSi: "SI · Siberia",
+      swotContinentGr: "GR · Greenland",
+      swotContinentAr: "AR · Arctic",
+      swotCycleLabel: "Cycle (1–999)",
+      swotCyclePlaceholder: "e.g. 12",
+      swotPassLabel: "Pass (1–584)",
+      swotPassPlaceholder: "e.g. 245",
       enmapNotePrefix: "DLR EnMAP L2A open STAC allows account-free footprint and cloud search. Raw 224-band archives require DLR EOC CAS SSO at",
       enmapNoteSuffix: ".",
       s1GrdLabel: "Preferred Polarization (AWS COG)",
@@ -1980,6 +2076,38 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ecoLst: "ECO_L2T_LSTE · L2T 地表面温度 LST（推奨）",
       ecoEmis: "ECO_L2T_LSTE · 広帯域射出率 (_EmisWB.tif)",
       ecoEt: "ECO_L3T_JET · JPL 日蒸発散量 (_ETdaily.tif)",
+      swotSubproductLabel: "SWOT L2 陸域水文プロダクト (Version D)",
+      swotSubproductAria: "SWOT L2 サブプロダクト",
+      swotAll: "ALL · 全水文プロダクト (LakeSP / RiverSP / Raster)",
+      swotLakeSp: "LakeSP · 湖沼水位・貯水量ベクタ (.zip Shapefile)",
+      swotRiverSp: "RiverSP · 河川リーチ・ノードベクタ (.zip Shapefile)",
+      swotRaster: "Raster · 100m / 250m 水面標高ラスタ (.nc NetCDF-4)",
+      swotSubtypeLabel: "サブタイプ / 解像度",
+      swotSubtypeAria: "SWOT L2 サブタイプ",
+      swotSubtypeAll: "すべて",
+      swotLakeObs: "Obs · 観測湖沼ポリゴン",
+      swotLakePrior: "Prior · 事前湖沼データベース (PLD)",
+      swotLakeUnassigned: "Unassigned · 未分類水域",
+      swotRiverReach: "Reach · 河川リーチ中心線・流量",
+      swotRiverNode: "Node · 200m 間隔河川ノード",
+      swotRaster100m: "100m · 高解像度水面標高ラスタ",
+      swotRaster250m: "250m · 標準解像度水面標高ラスタ",
+      swotContinentLabel: "大陸パス区分（任意）",
+      swotContinentAria: "SWOT 大陸コード",
+      swotContinentAll: "指定なし",
+      swotContinentAs: "AS · アジア",
+      swotContinentEu: "EU · ヨーロッパ",
+      swotContinentNa: "NA · 北アメリカ",
+      swotContinentSa: "SA · 南アメリカ",
+      swotContinentAf: "AF · アフリカ",
+      swotContinentAu: "AU · オーストラリア / オセアニア",
+      swotContinentSi: "SI · シベリア",
+      swotContinentGr: "GR · グリーンランド",
+      swotContinentAr: "AR · 北極",
+      swotCycleLabel: "Cycle (1–999)",
+      swotCyclePlaceholder: "例: 12",
+      swotPassLabel: "Pass (1–584)",
+      swotPassPlaceholder: "例: 245",
       enmapNotePrefix: "DLR EnMAP L2A 公開 STAC ではアカウント不要でフットプリントと雲量を検索可能。原本 224 バンドの取得は",
       enmapNoteSuffix: "より DLR SSO ログインで行ってください。",
       s1GrdLabel: "優先偏波チャネル (AWS COG)",
