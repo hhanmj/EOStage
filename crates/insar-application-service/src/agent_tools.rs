@@ -786,11 +786,13 @@ impl AgentApplication {
                 ..Default::default()
             }
         } else if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
-            AdminBoundarySearchRequest {
-                provider_object_id: Some(code.to_owned()),
-                limit: Some(1),
-                ..Default::default()
-            }
+            return self
+                .0
+                .admin_boundary_resolve(&AdminBoundaryResolveRequest {
+                    provider: "datav".to_owned(),
+                    provider_object_id: code.to_owned(),
+                })
+                .map_err(service_error);
         } else {
             AdminBoundarySearchRequest {
                 query: code.to_owned(),

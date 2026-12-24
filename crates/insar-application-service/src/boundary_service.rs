@@ -491,8 +491,12 @@ impl BoundaryService {
                                 .search(province, city, district, query, limit)
                         },
                         |adcode| {
+                            let parent_adcode = china_gazetteer_entry(adcode)
+                                .ok()
+                                .flatten()
+                                .and_then(|entry| entry.parent_adcode);
                             self.china_provider()
-                                .resolve_exact_adcode(adcode)
+                                .resolve_adcode_with_fallback(adcode, parent_adcode.as_deref())
                                 .map(|feature| vec![feature])
                         },
                     )
@@ -506,24 +510,56 @@ impl BoundaryService {
                         ("datav", None, results)
                     }
                     Err(err) if is_taiwan_selector(province) => return Err(err),
-                    Err(_) => {
-                        self.wait_for_nominatim()?;
-                        let fallback_query = china_fallback_query(province, city, district, query);
-                        let candidates = normalize_candidates(
-                            "nominatim",
-                            self.global_provider()
-                                .discover_china(&fallback_query, limit)
-                                .map_err(ApplicationServiceError::Provider)?,
-                            "miss",
-                        )?;
-                        (
-                            "nominatim",
-                            Some(
-                                "DataV 未返回可用的真实边界，已切换到 OSM 候选；请选择并预览后再设置为 AOI。"
-                                    .to_owned(),
-                            ),
-                            candidates,
-                        )
+                    Err(err) => {
+                        let is_transport_failure = matches!(
+                            &err,
+                            ApplicationServiceError::Provider(contract)
+                                if matches!(
+                                    contract.code.as_str(),
+                                    "BOUNDARY_PROVIDER_UNAVAILABLE"
+                                        | "BOUNDARY_PROVIDER_HTTP_ERROR"
+                                        | "BOUNDARY_PROVIDER_RATE_LIMITED"
+                                )
+                        );
+                        let local_fallback =
+                            if selected_datav_adcode.is_none() && is_transport_failure {
+                                let mut parts = Vec::new();
+                                for value in [province, city, district, query] {
+                                    let trimmed = value.trim();
+                                    if !is_unrestricted(trimmed) && !parts.contains(&trimmed) {
+                                        parts.push(trimmed);
+                                    }
+                                }
+                                if parts.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    search_china_gazetteer(&parts.join(" "), limit)?
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                        if !local_fallback.is_empty() {
+                            ("datav", None, local_fallback)
+                        } else {
+                            self.wait_for_nominatim()?;
+                            let fallback_query =
+                                china_fallback_query(province, city, district, query);
+                            let candidates = normalize_candidates(
+                                "nominatim",
+                                self.global_provider()
+                                    .discover_china(&fallback_query, limit)
+                                    .map_err(ApplicationServiceError::Provider)?,
+                                "miss",
+                            )?;
+                            (
+                                "nominatim",
+                                Some(
+                                    "DataV 未返回可用的真实边界，已切换到 OSM 候选；请选择并预览后再设置为 AOI。"
+                                        .to_owned(),
+                                ),
+                                candidates,
+                            )
+                        }
                     }
                 }
             }

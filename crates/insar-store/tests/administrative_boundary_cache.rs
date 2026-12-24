@@ -261,3 +261,114 @@ fn cached_densified_asymmetric_bowtie_is_rejected_on_load() {
         "corrupted >2,048-vertex asymmetric bow-tie row must be rejected on cache load"
     );
 }
+
+#[test]
+fn linzhi_scale_2200_vertex_multipolygon_preserves_exact_bbox_bits_across_store_roundtrip() {
+    // Models Linzhi (540400): >2,048 vertices with non-integer decimal coords
+    // where a redundant Boolean union (i_overlay fixed-point snap) shifts bbox
+    // bits by ~1e-9 deg and previously triggered V3_STORE_INVALID_SNAPSHOT.
+    let steps = 2_199usize; // 2,200 positions including closing vertex
+    let mut ring = Vec::with_capacity(steps + 1);
+    for i in 0..steps {
+        let angle = (i as f64) * std::f64::consts::TAU / (steps as f64);
+        let radius_x = 3.294_144_780_536_495;
+        let radius_y = 1.554_869_008_069_312;
+        ring.push(json!([
+            95.458_939_043_068_45 + radius_x * angle.cos(),
+            29.113_790_195_597_082 + radius_y * angle.sin()
+        ]));
+    }
+    ring.push(ring[0].clone());
+    assert_eq!(ring.len(), 2_200);
+
+    let multipolygon = json!({
+        "type": "MultiPolygon",
+        "coordinates": [[ring]]
+    })
+    .as_object()
+    .expect("multipolygon object")
+    .clone();
+
+    let fast = insar_core::validated_already_canonical_polygonal_geojson(&multipolygon)
+        .expect("fast validator accepts clean 2,200-vertex MultiPolygon");
+    let auth = insar_core::validated_authoritative_polygonal_geojson(&multipolygon)
+        .expect("authoritative validator accepts clean 2,200-vertex MultiPolygon");
+    for i in 0..4 {
+        assert_eq!(
+            fast.bbox[i].to_bits(),
+            auth.bbox[i].to_bits(),
+            "bbox[{i}] must stay bit-identical between provider and store validators"
+        );
+    }
+
+    let mut linzhi = entry("datav", "540400");
+    linzhi.name = "林芝市".to_owned();
+    linzhi.display_name = "西藏自治区 / 林芝市".to_owned();
+    linzhi.admin_level = Some("city".to_owned());
+    linzhi.geometry = multipolygon;
+    linzhi.bbox = fast.bbox;
+
+    let database = TempDatabase::new("linzhi-2200");
+    {
+        let mut store = TaskStore::open(database.path()).expect("open store");
+        store
+            .upsert_administrative_boundary(&linzhi)
+            .expect("upsert 2,200-vertex Linzhi MultiPolygon without InvalidSnapshot");
+    }
+    let reopened = TaskStore::open_existing(database.path()).expect("reopen store");
+    let loaded = reopened
+        .load_administrative_boundary("datav", "540400")
+        .expect("load 2,200-vertex boundary")
+        .expect("cached 540400 row present");
+    assert_eq!(loaded.bbox, fast.bbox);
+    assert_eq!(loaded.geometry, linzhi.geometry);
+
+    // Self-intersecting bowtie (>2,048 vertices) must still be strictly rejected.
+    let corners = [
+        [110.0, 30.0],
+        [120.0, 40.0],
+        [120.0, 30.0],
+        [110.0, 35.0],
+        [110.0, 30.0],
+    ];
+    let subdivisions = 550usize;
+    let mut bow = Vec::with_capacity((corners.len() - 1) * subdivisions + 1);
+    for pair in corners.windows(2) {
+        for step in 0..subdivisions {
+            let t = step as f64 / subdivisions as f64;
+            bow.push(json!([
+                pair[0][0] + (pair[1][0] - pair[0][0]) * t,
+                pair[0][1] + (pair[1][1] - pair[0][1]) * t
+            ]));
+        }
+    }
+    bow.push(json!(corners[0]));
+    let bow_geom = json!({"type": "Polygon", "coordinates": [bow]})
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(insar_core::validated_authoritative_polygonal_geojson(&bow_geom).is_none());
+
+    // Out-of-range longitude must still be strictly rejected.
+    let bad_range = json!({
+        "type": "Polygon",
+        "coordinates": [[[181.0, 30.0], [182.0, 30.0], [182.0, 31.0], [181.0, 31.0], [181.0, 30.0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    assert!(insar_core::validated_authoritative_polygonal_geojson(&bad_range).is_none());
+
+    // Oversized JSON payload (>8 MiB DoS ceiling) must still be strictly rejected.
+    let mut bomb = Vec::with_capacity(450_000);
+    for i in 0..450_000usize {
+        let a = (i as f64) * std::f64::consts::TAU / 450_000.0;
+        bomb.push(json!([114.0 + 0.1 * a.cos(), 30.0 + 0.1 * a.sin()]));
+    }
+    bomb.push(bomb[0].clone());
+    let bomb_geom = json!({"type": "Polygon", "coordinates": [bomb]})
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(insar_core::validated_authoritative_polygonal_geojson(&bomb_geom).is_none());
+}

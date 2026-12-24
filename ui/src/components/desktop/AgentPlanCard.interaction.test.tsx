@@ -4,6 +4,7 @@ import test from "node:test";
 import React from "react";
 import { render, cleanup } from "../../test-utils/render-harness";
 import { AgentPlanCard } from "./AgentPlanCard";
+import { projectPlanStepStatuses } from "../../shell/api/agentConversationLogic";
 import type { StreamPlanCardItem } from "../../shell/api/agentStreamLogic";
 
 test.afterEach(() => {
@@ -259,4 +260,49 @@ test("AgentPlanCard 交互测试套件", async (suite) => {
     );
     assert.ok(!text.includes("run-plan-6"), "计划卡不得显示运行 ID");
   });
+
+  await suite.test(
+    "8. P1-1: 按 step_index 独立投影步骤状态，防止提前全绿假完成及前序成功步骤被误标失败",
+    async () => {
+      const plan: StreamPlanCardItem = {
+        kind: "plan_card",
+        seq: 10,
+        run_id: "run-step-idx",
+        plan_id: "plan-step-idx",
+        plan_hash: "h-step-idx",
+        steps: [
+          { tool_id: "working_aoi_set", label_zh: "设置林芝市工作区", tier: 1, status: "pending" },
+          { tool_id: "search_start", label_zh: "检索 NISAR 数据", tier: 1, status: "pending" },
+        ],
+      };
+
+      const inFlightEvents = [
+        { kind: "progress_card", plan_id: "plan-step-idx", step_index: 0, status: "done", code: null },
+        { kind: "progress_card", plan_id: "plan-step-idx", step_index: 1, status: "running", code: null },
+      ];
+      const inFlightStatuses = projectPlanStepStatuses(plan.steps, plan.plan_id, inFlightEvents);
+      assert.deepStrictEqual(inFlightStatuses, ["done", "running"]);
+      const inFlightView = render(
+        <AgentPlanCard item={plan} sourceNames={sourceNames} stepStatuses={inFlightStatuses} />
+      );
+      assert.ok(inFlightView.getByText("已完成"));
+      assert.ok(inFlightView.getByText("执行中"));
+      assert.ok(inFlightView.getByTestId("plan-step-quiet-dots"));
+      inFlightView.unmount();
+
+      const partialFailEvents = [
+        { kind: "progress_card", plan_id: "plan-step-idx", step_index: 0, status: "done", code: null },
+        { kind: "progress_card", plan_id: "plan-step-idx", step_index: 1, status: "failed", code: null },
+      ];
+      const partialFailStatuses = projectPlanStepStatuses(plan.steps, plan.plan_id, partialFailEvents);
+      assert.deepStrictEqual(partialFailStatuses, ["done", "failed"]);
+      const partialFailView = render(
+        <AgentPlanCard item={plan} sourceNames={sourceNames} stepStatuses={partialFailStatuses} />
+      );
+      assert.ok(partialFailView.getByText("已完成"));
+      assert.ok(partialFailView.getByText("失败"));
+      assert.strictEqual(partialFailView.queryByText("执行中"), null);
+      partialFailView.unmount();
+    }
+  );
 });

@@ -826,6 +826,85 @@ export function projectPlanStepStatus(
   return stepStatus || "pending";
 }
 
+export interface PlanProgressEventLike {
+  kind?: string;
+  plan_id?: string | null;
+  step_index?: number | null;
+  status?: string | null;
+  code?: string | null;
+}
+
+/**
+ * 按步骤索引 `step_index` 聚合指定 `plan_id` 的各步最新状态：
+ * - 每个步骤优先读取匹配其 `step_index` 的最新 `progress_card`；
+ * - 计划级（`step_index == null`）终态卡仅覆盖尚未完成的步骤，绝不将已 `"done"` 的前序步骤误覆写为 `"failed"`；
+ * - 仅当 `cleanTurnCompleted` 为真时才将未上报进展的遗留步骤兜底为 `"done"`（取消/报错结束时保持 `"pending"`）。
+ */
+export function projectPlanStepStatuses(
+  steps: ReadonlyArray<{ status?: string | null }>,
+  planId: string,
+  subsequentItems: ReadonlyArray<PlanProgressEventLike>,
+  options?: {
+    fallbackProgressStatus?: string | null;
+    fallbackProgressCode?: string | null;
+    cleanTurnCompleted?: boolean;
+  }
+): string[] {
+  const stepProgressByIndex = new Map<number, PlanProgressEventLike>();
+  let planLevelTerminal: PlanProgressEventLike | null = null;
+  let planLevelLatest: PlanProgressEventLike | null = null;
+
+  if (Array.isArray(subsequentItems) && planId) {
+    for (const it of subsequentItems) {
+      if (!it || (it.kind && it.kind !== "progress_card") || it.plan_id !== planId) {
+        continue;
+      }
+      if (typeof it.step_index === "number" && Number.isInteger(it.step_index) && it.step_index >= 0) {
+        stepProgressByIndex.set(it.step_index, it);
+      } else {
+        planLevelLatest = it;
+        if (
+          (it.code && TERMINAL_PROGRESS_CODES.has(it.code)) ||
+          (it.status && TERMINAL_PROGRESS_STATUSES.has(it.status))
+        ) {
+          planLevelTerminal = it;
+        }
+      }
+    }
+  }
+
+  const effectivePlanEvent = planLevelTerminal ?? planLevelLatest;
+
+  return steps.map((st, idx) => {
+    const baseStatus = st.status || "pending";
+    const stepProg = stepProgressByIndex.get(idx);
+    if (stepProg) {
+      return projectPlanStepStatus(baseStatus, stepProg.status, stepProg.code);
+    }
+    if (baseStatus === "done") {
+      return "done";
+    }
+    if (effectivePlanEvent) {
+      return projectPlanStepStatus(
+        baseStatus,
+        effectivePlanEvent.status,
+        effectivePlanEvent.code
+      );
+    }
+    if (options?.fallbackProgressStatus || options?.fallbackProgressCode) {
+      return projectPlanStepStatus(
+        baseStatus,
+        options.fallbackProgressStatus,
+        options.fallbackProgressCode
+      );
+    }
+    if (options?.cleanTurnCompleted) {
+      return "done";
+    }
+    return baseStatus;
+  });
+}
+
 /**
  * 计划步骤状态中文文案映射（已完成/待执行/执行中/失败/已取消/已中断/已批准/已拒绝/已失效；
  * done 与进度卡、检索步骤一致写「已完成」）
