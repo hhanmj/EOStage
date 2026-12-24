@@ -9,6 +9,7 @@ export const panels = {
     globeUnavailable: "无法初始化三维地球，请切回二维地图。",
     toggle3dView: "倾斜视图",
     topDownView: "垂直俯视",
+    resetNorth: "回正北方向",
     resetNorthPitch: "重置北向与俯仰",
     terrain3d: "3D 地形",
     providerTokenReady: "应用凭据已就绪，可在设置中覆盖",

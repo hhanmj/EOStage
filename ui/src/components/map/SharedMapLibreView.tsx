@@ -19,6 +19,7 @@ import {
   GLOBE_ZOOM_CONFIG,
 } from "@/lib/spatial/globeCamera";
 import {
+  absNormalizedAngleDeg,
   applyProjectionGuardrails,
   computeSceneFocusCamera,
 } from "@/lib/spatial/maplibreGuardrails";
@@ -82,6 +83,7 @@ export function SharedMapLibreView({
   const appliedStyleRef = useRef("");
   const styleReadyRef = useRef(false);
   const projectionRef = useRef<MapLibreProjectionType>(projection);
+  const prevProjectionRef = useRef<MapLibreProjectionType>(projection);
   const terrainRef = useRef(terrainEnabled);
   const minTerrainZoomRef = useRef(minTerrainZoom);
   const basemapVisibleRef = useRef(basemapVisible);
@@ -132,8 +134,10 @@ export function SharedMapLibreView({
         if (terrainRef.current && projectionRef.current === "globe") {
           ensureTerrainSource(map);
         }
+        const previousProjection = prevProjectionRef.current;
         applyProjectionGuardrails(map, {
           projection: projectionRef.current,
+          previousProjection,
           terrainRequested: terrainRef.current,
           terrainSourceId: TERRAIN_SOURCE_ID,
           hillshadeLayerId: "globe-hillshade",
@@ -141,6 +145,9 @@ export function SharedMapLibreView({
           reducedMotion,
           minTerrainZoom: minTerrainZoomRef.current,
         });
+        if (switchProjection) {
+          prevProjectionRef.current = projectionRef.current;
+        }
         if (projectionRef.current === "globe" && typeof map.setSky === "function") {
           map.setSky(GLOBE_SKY);
         }
@@ -235,6 +242,17 @@ export function SharedMapLibreView({
           map.on("zoomend", () => {
             if (disposed || !styleReadyRef.current) return;
             syncGuardrails(map, false);
+          });
+
+          map.on("moveend", () => {
+            if (disposed || !styleReadyRef.current) return;
+            if (projectionRef.current !== "mercator") return;
+            if (
+              absNormalizedAngleDeg(map.getBearing()) > 0.001
+              || Math.abs(map.getPitch()) > 0.001
+            ) {
+              syncGuardrails(map, false);
+            }
           });
 
           onMapReadyRef.current?.(map);
