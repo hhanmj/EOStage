@@ -2192,12 +2192,16 @@ fn unwrap_synthetic_ramp_and_gaussian_bowl_with_hole_and_mintpy_sign() {
 
     let ref_true = true_phase[10 * w + 10];
     let mut max_err = 0.0f64;
-    for i in 0..total {
-        let u = prod.unwrapped_phase[i];
+    for (&u, &true_val) in prod
+        .unwrapped_phase
+        .iter()
+        .zip(true_phase.iter())
+        .take(total)
+    {
         if !u.is_finite() {
             continue;
         }
-        let err = (u as f64 - (true_phase[i] - ref_true)).abs();
+        let err = (u as f64 - (true_val - ref_true)).abs();
         if err > max_err {
             max_err = err;
         }
