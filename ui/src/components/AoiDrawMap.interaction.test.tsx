@@ -25,6 +25,9 @@ function createFakeMapLibreRuntime() {
     fits: [] as any[],
     flies: [] as any[],
     styles: [] as any[],
+    eases: [] as any[],
+    jumps: [] as any[],
+    stops: 0,
     dragPan: true,
     doubleClickZoom: true,
     queryResult: [] as any[],
@@ -90,10 +93,33 @@ function createFakeMapLibreRuntime() {
     addLayer(layer: any) { layers.set(layer.id, layer); }
     removeLayer(id: string) { layers.delete(id); }
     moveLayer() {}
-    fitBounds(bounds: any, opts: any) { state.fits.push({ bounds, opts }); }
-    flyTo(opts: any) { state.flies.push(opts); }
-    jumpTo() {}
-    easeTo(opts: any) { state.pitch = opts.pitch ?? state.pitch; }
+    fitBounds(bounds: any, opts: any) {
+      state.fits.push({ bounds, opts });
+      state.bearing = opts?.bearing ?? 0;
+      if (opts?.pitch !== undefined) state.pitch = opts.pitch;
+    }
+    flyTo(opts: any) {
+      state.flies.push(opts);
+      state.bearing = opts?.bearing ?? state.bearing;
+      if (opts?.pitch !== undefined) state.pitch = opts.pitch;
+    }
+    stop() { state.stops += 1; }
+    jumpTo(opts: any) {
+      state.jumps.push(opts);
+      state.pitch = opts?.pitch ?? state.pitch;
+      state.bearing = opts?.bearing ?? state.bearing;
+      this.emit("move");
+      this.emit("rotate");
+      this.emit("pitch");
+    }
+    easeTo(opts: any) {
+      state.eases.push(opts);
+      state.pitch = opts?.pitch ?? state.pitch;
+      state.bearing = opts?.bearing ?? state.bearing;
+      this.emit("move");
+      this.emit("rotate");
+      this.emit("pitch");
+    }
     zoomIn() { state.zoom += 1; }
     zoomOut() { state.zoom -= 1; }
     getZoom() { return state.zoom; }
@@ -398,5 +424,63 @@ test("AoiDrawMap syncs external requestedGeometry/bbox without boundBbox and cle
     "requested AOI overlay fill must be hollow",
   );
 
+  view.unmount();
+});
+
+test("AoiDrawMap shares 3D compass reset button and locks 2D focusBbox north", async () => {
+  const fake = createFakeMapLibreRuntime();
+  const view = render(
+    <AoiDrawMap
+      bbox={{ west: 114, south: 30, east: 115, north: 31 }}
+      mode="rect"
+      drawActive
+      loadRuntime={async () => fake.runtime}
+    />,
+  );
+  await waitFor(() => assert.equal(fake.sources.has("aoi"), true));
+  // 2D mode: compass hidden
+  assert.equal(view.queryByTestId("aoi-draw-map-compass"), null);
+
+  // Switch to 3D globe: hidden at north-up flat view
+  fireEvent.click(view.getByTestId("aoi-draw-map-projection-toggle"));
+  await waitFor(() => assert.equal(fake.state.projections.at(-1)?.type, "globe"));
+  assert.equal(view.queryByTestId("aoi-draw-map-compass"), null);
+
+  // Rotate in 3D: compass appears with live needle rotation
+  act(() => {
+    fake.state.bearing = 33;
+    fake.getMap().emit("rotate");
+  });
+  const compass = view.getByTestId("aoi-draw-map-compass");
+  assert.equal(compass.getAttribute("aria-label"), "回正北方向");
+  assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-33deg)");
+
+  // Click compass: resets bearing+pitch to 0 (250ms) and hides once settled
+  fireEvent.click(compass);
+  assert.deepEqual(fake.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 250 });
+  assert.equal(fake.state.bearing, 0);
+  assert.equal(fake.state.pitch, 0);
+  assert.equal(view.queryByTestId("aoi-draw-map-compass"), null);
+
+  // Rotate again, switch back to 2D, and change bbox -> 2D focusBbox locks bearing=0, pitch=0
+  act(() => {
+    fake.state.bearing = 42;
+    fake.state.pitch = 35;
+    fake.getMap().emit("rotate");
+  });
+  fireEvent.click(view.getByTestId("aoi-draw-map-projection-toggle"));
+  await waitFor(() => assert.equal(fake.state.projections.at(-1)?.type, "mercator"));
+  assert.equal(view.queryByTestId("aoi-draw-map-compass"), null);
+  view.rerender(
+    <AoiDrawMap
+      bbox={{ west: 112, south: 28, east: 113, north: 29 }}
+      mode="rect"
+      drawActive
+      loadRuntime={async () => fake.runtime}
+    />,
+  );
+  await waitFor(() => assert.deepEqual(fake.state.fits.at(-1)?.bounds, [[112, 28], [113, 29]]));
+  assert.equal(fake.state.fits.at(-1)?.opts?.bearing, 0);
+  assert.equal(fake.state.fits.at(-1)?.opts?.pitch, 0);
   view.unmount();
 });
