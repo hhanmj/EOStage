@@ -11,6 +11,8 @@ use crate::error::BurstL2Error;
 const DEFAULT_CACHE_CAPACITY: usize = 64;
 const MAX_IFD_ENTRIES: usize = 1024;
 const MAX_TAG_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum allowed compressed or decompressed byte size for a single DEM strip or tile (32 MiB).
+pub const MAX_DEM_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ByteOrder {
@@ -185,25 +187,46 @@ impl BlockCache {
 }
 
 enum DemBacking {
-    File(Mutex<File>),
+    File { file: Mutex<File>, file_len: u64 },
     Memory(Vec<u8>),
 }
 
 impl DemBacking {
+    fn file_len(&self) -> u64 {
+        match self {
+            Self::File { file_len, .. } => *file_len,
+            Self::Memory(buf) => buf.len() as u64,
+        }
+    }
+
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, BurstL2Error> {
+        if len > MAX_DEM_BLOCK_BYTES {
+            return Err(BurstL2Error::DemDecode(format!(
+                "DEM block length {len} exceeds MAX_DEM_BLOCK_BYTES ({MAX_DEM_BLOCK_BYTES})"
+            )));
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| BurstL2Error::DemDecode("block offset + length overflow".to_string()))?;
+        if end > self.file_len() {
+            return Err(BurstL2Error::DemDecode(format!(
+                "block range [{offset}, {end}) extends past EOF ({})",
+                self.file_len()
+            )));
+        }
         match self {
             Self::Memory(buf) => {
                 let start = usize::try_from(offset)
                     .map_err(|_| BurstL2Error::DemDecode("block offset overflow".to_string()))?;
-                let end = start
+                let end_u = start
                     .checked_add(len)
                     .ok_or_else(|| BurstL2Error::DemDecode("block length overflow".to_string()))?;
-                buf.get(start..end)
+                buf.get(start..end_u)
                     .map(|s| s.to_vec())
                     .ok_or_else(|| BurstL2Error::DemDecode("block extends past EOF".to_string()))
             }
-            Self::File(file_mutex) => {
-                let mut f = file_mutex
+            Self::File { file, .. } => {
+                let mut f = file
                     .lock()
                     .map_err(|_| BurstL2Error::DemDecode("DEM file lock poisoned".to_string()))?;
                 f.seek(SeekFrom::Start(offset))
@@ -241,14 +264,25 @@ impl GeoTiffDem {
     pub fn open(path: &Path) -> Result<Self, BurstL2Error> {
         let mut f = File::open(path)
             .map_err(|e| BurstL2Error::io(format!("open DEM '{}'", path.display()), e))?;
-        let parsed = parse_dem_header(&mut f)?;
-        Ok(Self::from_parsed(parsed, DemBacking::File(Mutex::new(f))))
+        let file_len = f
+            .metadata()
+            .map_err(|e| BurstL2Error::io(format!("stat DEM '{}'", path.display()), e))?
+            .len();
+        let parsed = parse_dem_header(&mut f, file_len)?;
+        Ok(Self::from_parsed(
+            parsed,
+            DemBacking::File {
+                file: Mutex::new(f),
+                file_len,
+            },
+        ))
     }
 
     /// Parses a WGS84 GeoTIFF DEM directly from in-memory bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, BurstL2Error> {
+        let file_len = bytes.len() as u64;
         let mut cur = Cursor::new(&bytes);
-        let parsed = parse_dem_header(&mut cur)?;
+        let parsed = parse_dem_header(&mut cur, file_len)?;
         Ok(Self::from_parsed(parsed, DemBacking::Memory(bytes)))
     }
 
@@ -298,15 +332,15 @@ impl GeoTiffDem {
     }
 
     /// Samples WGS84 elevation at `(lat_deg, lon_deg)` using bilinear interpolation.
-    /// Falls back to nearest valid neighbor when any of the 4 neighbors is NoData/NaN.
-    pub fn sample_bilinear(&self, lat_deg: f64, lon_deg: f64) -> Option<f64> {
+    /// Returns `Ok(None)` only for out-of-bounds or NoData pixels; propagates decode/I/O errors.
+    pub fn sample_bilinear(&self, lat_deg: f64, lon_deg: f64) -> Result<Option<f64>, BurstL2Error> {
         let (col, row) = self.geotransform.geo_to_pixel_center(lon_deg, lat_deg);
         if col < -0.5
             || row < -0.5
             || col > (self.width as f64) - 0.5
             || row > (self.height as f64) - 0.5
         {
-            return None;
+            return Ok(None);
         }
         let col_c = col.clamp(0.0, (self.width.saturating_sub(1)) as f64);
         let row_c = row.clamp(0.0, (self.height.saturating_sub(1)) as f64);
@@ -317,17 +351,17 @@ impl GeoTiffDem {
         let fx = col_c - c0 as f64;
         let fy = row_c - r0 as f64;
 
-        let v00 = self.read_pixel(r0, c0);
-        let v01 = self.read_pixel(r0, c1);
-        let v10 = self.read_pixel(r1, c0);
-        let v11 = self.read_pixel(r1, c1);
+        let v00 = self.read_pixel(r0, c0)?;
+        let v01 = self.read_pixel(r0, c1)?;
+        let v10 = self.read_pixel(r1, c0)?;
+        let v11 = self.read_pixel(r1, c1)?;
 
         if let (Some(a), Some(b), Some(c), Some(d)) = (v00, v01, v10, v11) {
             let w00 = (1.0 - fy) * (1.0 - fx);
             let w01 = (1.0 - fy) * fx;
             let w10 = fy * (1.0 - fx);
             let w11 = fy * fx;
-            return Some(w00 * a + w01 * b + w10 * c + w11 * d);
+            return Ok(Some(w00 * a + w01 * b + w10 * c + w11 * d));
         }
 
         // Fallback to nearest valid neighbor among the 4 corners.
@@ -337,26 +371,28 @@ impl GeoTiffDem {
             (v10, fx * fx + (1.0 - fy) * (1.0 - fy)),
             (v11, (1.0 - fx) * (1.0 - fx) + (1.0 - fy) * (1.0 - fy)),
         ];
-        candidates
+        Ok(candidates
             .into_iter()
             .filter_map(|(v, dist)| v.map(|val| (val, dist)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(val, _)| val)
+            .map(|(val, _)| val))
     }
 
     /// Estimates fraction of valid DEM coverage over a burst geolocation grid.
-    pub fn estimate_coverage_ratio(&self, points: &[(f64, f64)]) -> f64 {
+    pub fn estimate_coverage_ratio(&self, points: &[(f64, f64)]) -> Result<f64, BurstL2Error> {
         if points.is_empty() {
-            return 0.0;
+            return Ok(0.0);
         }
-        let valid = points
-            .iter()
-            .filter(|&&(lat, lon)| self.sample_bilinear(lat, lon).is_some())
-            .count();
-        valid as f64 / points.len() as f64
+        let mut valid = 0usize;
+        for &(lat, lon) in points {
+            if self.sample_bilinear(lat, lon)?.is_some() {
+                valid += 1;
+            }
+        }
+        Ok(valid as f64 / points.len() as f64)
     }
 
-    fn read_pixel(&self, row: usize, col: usize) -> Option<f64> {
+    fn read_pixel(&self, row: usize, col: usize) -> Result<Option<f64>, BurstL2Error> {
         let (block_idx, local_r, local_c, block_w) = match self.layout {
             BlockLayout::Strips { rows_per_strip } => {
                 let bi = row / rows_per_strip;
@@ -369,25 +405,33 @@ impl GeoTiffDem {
             } => {
                 let tr = row / tile_height;
                 let tc = col / tile_width;
-                (
-                    tr * tiles_across + tc,
-                    row % tile_height,
-                    col % tile_width,
-                    tile_width,
-                )
+                let bi = tr
+                    .checked_mul(tiles_across)
+                    .and_then(|v| v.checked_add(tc))
+                    .ok_or_else(|| BurstL2Error::DemDecode("tile index overflow".to_string()))?;
+                (bi, row % tile_height, col % tile_width, tile_width)
             }
         };
-        let block = self.get_or_decode_block(block_idx).ok()?;
-        let val = *block.get(local_r * block_w + local_c)? as f64;
+        let block = self.get_or_decode_block(block_idx)?;
+        let pixel_idx = local_r
+            .checked_mul(block_w)
+            .and_then(|v| v.checked_add(local_c))
+            .ok_or_else(|| BurstL2Error::DemDecode("block pixel index overflow".to_string()))?;
+        let Some(&raw_val) = block.get(pixel_idx) else {
+            return Err(BurstL2Error::DemDecode(format!(
+                "pixel index {pixel_idx} out of bounds in decoded block {block_idx}"
+            )));
+        };
+        let val = raw_val as f64;
         if !val.is_finite() {
-            return None;
+            return Ok(None);
         }
         if let Some(nd) = self.nodata {
-            if (val - nd).abs() <= 1e-6 * nd.abs().max(1.0) {
-                return None;
+            if nd.is_finite() && (val - nd).abs() <= 1e-6 * nd.abs().max(1.0) {
+                return Ok(None);
             }
         }
-        Some(val)
+        Ok(Some(val))
     }
 
     fn get_or_decode_block(&self, block_idx: usize) -> Result<Arc<Vec<f32>>, BurstL2Error> {
@@ -412,7 +456,9 @@ impl GeoTiffDem {
 
         let (block_w, block_h) = match self.layout {
             BlockLayout::Strips { rows_per_strip } => {
-                let row_start = block_idx * rows_per_strip;
+                let row_start = block_idx.checked_mul(rows_per_strip).ok_or_else(|| {
+                    BurstL2Error::DemDecode("strip row_start overflow".to_string())
+                })?;
                 let h = rows_per_strip.min(self.height.saturating_sub(row_start));
                 (self.width, h)
             }
@@ -423,28 +469,46 @@ impl GeoTiffDem {
             } => (tile_width, tile_height),
         };
         let bps = self.sample_kind.bytes_per_sample();
-        let expected_bytes = block_w
+        let pixel_count = block_w
             .checked_mul(block_h)
-            .and_then(|n| n.checked_mul(bps))
+            .ok_or_else(|| BurstL2Error::DemDecode("block pixel count overflow".to_string()))?;
+        let expected_bytes = pixel_count
+            .checked_mul(bps)
             .ok_or_else(|| BurstL2Error::DemDecode("block byte size overflow".to_string()))?;
+        if expected_bytes > MAX_DEM_BLOCK_BYTES {
+            return Err(BurstL2Error::DemDecode(format!(
+                "decoded block size {expected_bytes} exceeds MAX_DEM_BLOCK_BYTES ({MAX_DEM_BLOCK_BYTES})"
+            )));
+        }
 
         let decoded_arc = if byte_count == 0 {
-            Arc::new(vec![f32::NAN; block_w * block_h])
+            Arc::new(vec![f32::NAN; pixel_count])
         } else {
-            let compressed = self.backing.read_at(
-                offset,
-                usize::try_from(byte_count).map_err(|_| {
-                    BurstL2Error::DemDecode("block byte count exceeds usize".to_string())
-                })?,
-            )?;
+            let bc_usize = usize::try_from(byte_count).map_err(|_| {
+                BurstL2Error::DemDecode("block byte count exceeds usize".to_string())
+            })?;
+            if bc_usize > MAX_DEM_BLOCK_BYTES {
+                return Err(BurstL2Error::DemDecode(format!(
+                    "compressed block size {bc_usize} exceeds MAX_DEM_BLOCK_BYTES ({MAX_DEM_BLOCK_BYTES})"
+                )));
+            }
+            let compressed = self.backing.read_at(offset, bc_usize)?;
             let mut raw = match self.compression {
                 1 => compressed,
                 8 | 32_946 => {
-                    let mut dec = ZlibDecoder::new(compressed.as_slice());
-                    let mut out = Vec::with_capacity(expected_bytes);
-                    dec.read_to_end(&mut out).map_err(|e| {
+                    let dec = ZlibDecoder::new(compressed.as_slice());
+                    // Bound decompression stream to expected_bytes + 1 to defeat Zlib bombs.
+                    let limit = (expected_bytes as u64).saturating_add(1);
+                    let mut bounded = dec.take(limit);
+                    let mut out = Vec::with_capacity(expected_bytes.min(MAX_DEM_BLOCK_BYTES));
+                    bounded.read_to_end(&mut out).map_err(|e| {
                         BurstL2Error::DemDecode(format!("deflate decode failed: {e}"))
                     })?;
+                    if out.len() > expected_bytes {
+                        return Err(BurstL2Error::DemDecode(format!(
+                            "deflate block expanded beyond expected {expected_bytes} bytes"
+                        )));
+                    }
                     out
                 }
                 other => {
@@ -629,7 +693,10 @@ struct RawIfdEntry {
     is_bigtiff: bool,
 }
 
-fn parse_dem_header<R: Read + Seek>(r: &mut R) -> Result<ParsedDemHeader, BurstL2Error> {
+fn parse_dem_header<R: Read + Seek>(
+    r: &mut R,
+    file_len: u64,
+) -> Result<ParsedDemHeader, BurstL2Error> {
     r.seek(SeekFrom::Start(0))
         .map_err(|e| BurstL2Error::io("seek DEM header", e))?;
     let mut magic_buf = [0u8; 8];
@@ -806,7 +873,18 @@ fn parse_dem_header<R: Read + Seek>(r: &mut R) -> Result<ParsedDemHeader, BurstL
             .ok_or_else(|| BurstL2Error::DemDecode("missing TileByteCounts".to_string()))?;
         let tiles_across = width.div_ceil(tile_width);
         let tiles_down = height.div_ceil(tile_height);
-        let expected = tiles_across * tiles_down;
+        let expected = tiles_across
+            .checked_mul(tiles_down)
+            .ok_or_else(|| BurstL2Error::DemDecode("tile grid count overflow".to_string()))?;
+        let tile_bytes = tile_width
+            .checked_mul(tile_height)
+            .and_then(|n| n.checked_mul(sample_kind.bytes_per_sample()))
+            .ok_or_else(|| BurstL2Error::DemDecode("tile byte size overflow".to_string()))?;
+        if tile_bytes > MAX_DEM_BLOCK_BYTES {
+            return Err(BurstL2Error::DemDecode(format!(
+                "tile byte size {tile_bytes} exceeds MAX_DEM_BLOCK_BYTES ({MAX_DEM_BLOCK_BYTES})"
+            )));
+        }
         if offsets.len() != expected || counts.len() != expected {
             return Err(BurstL2Error::DemDecode(format!(
                 "tile table length mismatch (expected {expected}, got {}/{})",
@@ -814,6 +892,7 @@ fn parse_dem_header<R: Read + Seek>(r: &mut R) -> Result<ParsedDemHeader, BurstL
                 counts.len()
             )));
         }
+        validate_block_ranges(&offsets, &counts, file_len)?;
         (
             BlockLayout::Tiles {
                 tile_width,
@@ -836,11 +915,29 @@ fn parse_dem_header<R: Read + Seek>(r: &mut R) -> Result<ParsedDemHeader, BurstL
             .ok_or_else(|| BurstL2Error::DemDecode("missing StripOffsets".to_string()))?;
         let counts = read_u64_tag(r, &entries, 279, order)?
             .ok_or_else(|| BurstL2Error::DemDecode("missing StripByteCounts".to_string()))?;
+        let expected_strips = height.div_ceil(rps);
         if offsets.len() != counts.len() {
             return Err(BurstL2Error::DemDecode(
                 "StripOffsets and StripByteCounts length mismatch".to_string(),
             ));
         }
+        if offsets.len() < expected_strips {
+            return Err(BurstL2Error::DemDecode(format!(
+                "StripOffsets length {} is fewer than expected {expected_strips} strips",
+                offsets.len()
+            )));
+        }
+        let max_strip_rows = rps.min(height);
+        let strip_bytes = width
+            .checked_mul(max_strip_rows)
+            .and_then(|n| n.checked_mul(sample_kind.bytes_per_sample()))
+            .ok_or_else(|| BurstL2Error::DemDecode("strip byte size overflow".to_string()))?;
+        if strip_bytes > MAX_DEM_BLOCK_BYTES {
+            return Err(BurstL2Error::DemDecode(format!(
+                "strip byte size {strip_bytes} exceeds MAX_DEM_BLOCK_BYTES ({MAX_DEM_BLOCK_BYTES})"
+            )));
+        }
+        validate_block_ranges(&offsets, &counts, file_len)?;
         (
             BlockLayout::Strips {
                 rows_per_strip: rps,
@@ -912,11 +1009,21 @@ fn parse_dem_header<R: Read + Seek>(r: &mut R) -> Result<ParsedDemHeader, BurstL
     };
 
     let nodata = if let Some(raw_nd) = read_ascii_tag(r, &entries, 42_113, order)? {
-        let trimmed = raw_nd.trim_end_matches('\0').trim();
-        if trimmed.eq_ignore_ascii_case("nan") {
+        let trimmed = raw_nd.split('\0').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.eq_ignore_ascii_case("nan") {
             Some(f64::NAN)
         } else {
-            trimmed.parse::<f64>().ok()
+            let parsed = trimmed.parse::<f64>().map_err(|_| {
+                BurstL2Error::DemDecode(format!("invalid GDAL_NODATA value '{trimmed}'"))
+            })?;
+            if !parsed.is_finite() {
+                return Err(BurstL2Error::DemDecode(format!(
+                    "non-finite GDAL_NODATA value '{trimmed}'"
+                )));
+            }
+            Some(parsed)
         }
     } else {
         None
@@ -953,6 +1060,32 @@ fn parse_dem_header<R: Read + Seek>(r: &mut R) -> Result<ParsedDemHeader, BurstL
         geotransform,
         bbox_wgs84: [min_lon, min_lat, max_lon, max_lat],
     })
+}
+
+fn validate_block_ranges(
+    offsets: &[u64],
+    counts: &[u64],
+    file_len: u64,
+) -> Result<(), BurstL2Error> {
+    for (idx, (&off, &cnt)) in offsets.iter().zip(counts.iter()).enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        if cnt > MAX_DEM_BLOCK_BYTES as u64 {
+            return Err(BurstL2Error::DemDecode(format!(
+                "block {idx} byte count {cnt} exceeds MAX_DEM_BLOCK_BYTES ({MAX_DEM_BLOCK_BYTES})"
+            )));
+        }
+        let end = off.checked_add(cnt).ok_or_else(|| {
+            BurstL2Error::DemDecode(format!("block {idx} offset + byte count overflow"))
+        })?;
+        if end > file_len {
+            return Err(BurstL2Error::DemDecode(format!(
+                "block {idx} range [{off}, {end}) exceeds file length {file_len}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn type_size(field_type: u16) -> Option<u64> {

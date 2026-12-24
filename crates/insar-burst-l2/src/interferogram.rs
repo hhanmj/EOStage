@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use crate::dem::GeoTiffDem;
 use crate::error::BurstL2Error;
-use crate::geometry::{solve_pixel_exact, TwoStageGeometryLut, C_LIGHT};
+use crate::geometry::{solve_pixel_exact, PixelGeometry, TwoStageGeometryLut, C_LIGHT};
 use crate::orbit::OrbitInterpolator;
 use crate::resample::{compute_cint16_scale, quantize_cint16, SincKernelLut, CINT16_NODATA};
 use crate::tops_ramp::TopsRampParams;
@@ -29,7 +29,7 @@ pub struct InterferogramProduct {
     pub mean_azimuth_offset_px: f64,
     pub dem_coverage_ratio: f64,
     pub coreg_lut_max_residual_px: f64,
-    /// Optional flattened coregistered secondary RSLC (only populated when `capture_rslc` is true).
+    /// Optional full-resolution flattened coregistered secondary RSLC (`m_lines * m_samples`).
     pub rslc_flat: Option<Vec<Complex32>>,
     pub rslc_amplitude_scale: f64,
 }
@@ -82,6 +82,41 @@ pub fn read_cint16_burst_tiff(
         )));
     }
     Ok(data)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_pixel_geometry(
+    master_meta: &BurstPhysicsMeta,
+    master_orbit: &OrbitInterpolator,
+    secondary_meta: &BurstPhysicsMeta,
+    secondary_orbit: &OrbitInterpolator,
+    lut: &TwoStageGeometryLut,
+    dem: Option<&GeoTiffDem>,
+    mode: GeometryMode,
+    line: usize,
+    sample: usize,
+) -> Result<(PixelGeometry, bool), BurstL2Error> {
+    let sampler = |lat: f64, lon: f64| -> Result<Option<f64>, BurstL2Error> {
+        match dem {
+            Some(d) => d.sample_bilinear(lat, lon),
+            None => Ok(None),
+        }
+    };
+    match mode {
+        GeometryMode::TwoStageLut => {
+            let (_, _, h_gg, _) = master_meta.geogrid.interpolate(line as f64, sample as f64);
+            lut.solve_pixel_with_dem(line as f64, sample as f64, h_gg, sampler)
+        }
+        GeometryMode::ExactPerPixel => solve_pixel_exact(
+            master_meta,
+            master_orbit,
+            secondary_meta,
+            secondary_orbit,
+            line as f64,
+            sample as f64,
+            sampler,
+        ),
+    }
 }
 
 /// Runs TOPS deramp -> 2D sinc coregistration -> reramp -> reference flattening -> multilook.
@@ -139,15 +174,89 @@ pub fn compute_interferogram(
         secondary_orbit,
         lut,
         dem,
-    );
+    )?;
 
-    // 3. Process output multilook rows in parallel.
+    // 3. When full-resolution RSLC output is requested, compute EVERY master pixel
+    // (including trailing border rows/columns outside integer multilook blocks).
+    let (rslc_flat, rslc_amplitude_scale) = if cfg.capture_rslc {
+        let rows: Result<Vec<Vec<Complex32>>, BurstL2Error> = (0..m_lines)
+            .into_par_iter()
+            .map(|l| {
+                let mut row = vec![Complex32::new(f32::NAN, f32::NAN); m_samples];
+                let fv = master_meta.first_valid_sample[l];
+                let lv = master_meta.last_valid_sample[l];
+                if fv < 0 || lv < fv {
+                    return Ok(row);
+                }
+                let c_start = (fv as usize).min(m_samples);
+                let c_end = ((lv as usize) + 1).min(m_samples);
+                for s in c_start..c_end {
+                    let [mr, mi] = master_slc[l * m_samples + s];
+                    if (mr == 0 && mi == 0) || (mr == CINT16_NODATA.0 && mi == CINT16_NODATA.1) {
+                        continue;
+                    }
+                    let (geom, _) = resolve_pixel_geometry(
+                        master_meta,
+                        master_orbit,
+                        secondary_meta,
+                        secondary_orbit,
+                        lut,
+                        dem,
+                        cfg.geometry_mode,
+                        l,
+                        s,
+                    )?;
+                    let Some(s_deramp_interp) = kernel.interpolate_2d(
+                        &s_deramped,
+                        s_samples,
+                        s_lines,
+                        &secondary_meta.first_valid_sample,
+                        &secondary_meta.last_valid_sample,
+                        geom.slave_line,
+                        geom.slave_sample,
+                    ) else {
+                        continue;
+                    };
+                    let s_coreg = s_ramp.reramp_sample(
+                        s_deramp_interp,
+                        geom.slave_line,
+                        geom.slave_sample,
+                    )?;
+                    let phi_ref = k_phase * geom.delta_r_m;
+                    let (sin_r, cos_r) = phi_ref.sin_cos();
+                    row[s] = s_coreg * Complex32::new(cos_r as f32, sin_r as f32);
+                }
+                Ok(row)
+            })
+            .collect();
+        let rows = rows?;
+        let mut full = Vec::with_capacity(m_lines * m_samples);
+        let mut max_abs_comp = 0.0f32;
+        for row in rows {
+            for v in &row {
+                if v.re.is_finite() {
+                    max_abs_comp = max_abs_comp.max(v.re.abs());
+                }
+                if v.im.is_finite() {
+                    max_abs_comp = max_abs_comp.max(v.im.abs());
+                }
+            }
+            full.extend(row);
+        }
+        (Some(full), compute_cint16_scale(max_abs_comp))
+    } else {
+        (None, 1.0)
+    };
+
+    // 4. Process output multilook rows in parallel.
     let ml_az = cfg.multilook_azimuth;
     let ml_rg = cfg.multilook_range;
     let out_h = m_lines / ml_az;
     let out_w = m_samples / ml_rg;
     let block_total = ml_az * ml_rg;
     let same_coh_win = cfg.coherence_window_azimuth == ml_az && cfg.coherence_window_range == ml_rg;
+    let coh_az = cfg.coherence_window_azimuth;
+    let coh_rg = cfg.coherence_window_range;
 
     struct RowOut {
         phase: Vec<f32>,
@@ -158,11 +267,7 @@ pub fn compute_interferogram(
         off_count: u64,
         dem_used: u64,
         dem_checked: u64,
-        rslc_rows: Option<Vec<Vec<Complex32>>>,
     }
-
-    let coh_az = cfg.coherence_window_azimuth;
-    let coh_rg = cfg.coherence_window_range;
 
     let row_results: Result<Vec<RowOut>, BurstL2Error> = (0..out_h)
         .into_par_iter()
@@ -176,14 +281,6 @@ pub fn compute_interferogram(
             let mut off_count = 0u64;
             let mut dem_used = 0u64;
             let mut dem_checked = 0u64;
-            let mut rslc_rows = if cfg.capture_rslc {
-                Some(vec![
-                    vec![Complex32::new(f32::NAN, f32::NAN); m_samples];
-                    ml_az
-                ])
-            } else {
-                None
-            };
 
             for os in 0..out_w {
                 let s0 = os * ml_rg;
@@ -211,55 +308,49 @@ pub fn compute_interferogram(
                             continue;
                         }
 
-                        let (geom, used_dem) = match cfg.geometry_mode {
-                            GeometryMode::TwoStageLut => {
-                                let (_, _, h_gg, _) =
-                                    master_meta.geogrid.interpolate(l as f64, s as f64);
-                                lut.solve_pixel_with_dem(l as f64, s as f64, h_gg, |lat, lon| {
-                                    dem.and_then(|d| d.sample_bilinear(lat, lon))
-                                })
-                            }
-                            GeometryMode::ExactPerPixel => solve_pixel_exact(
-                                master_meta,
-                                master_orbit,
-                                secondary_meta,
-                                secondary_orbit,
-                                l as f64,
-                                s as f64,
-                                |lat, lon| dem.and_then(|d| d.sample_bilinear(lat, lon)),
-                            )?,
-                        };
+                        let (geom, used_dem) = resolve_pixel_geometry(
+                            master_meta,
+                            master_orbit,
+                            secondary_meta,
+                            secondary_orbit,
+                            lut,
+                            dem,
+                            cfg.geometry_mode,
+                            l,
+                            s,
+                        )?;
                         dem_checked += 1;
                         if used_dem {
                             dem_used += 1;
                         }
 
-                        let Some(s_deramp_interp) = kernel.interpolate_2d(
-                            &s_deramped,
-                            s_samples,
-                            s_lines,
-                            &secondary_meta.first_valid_sample,
-                            &secondary_meta.last_valid_sample,
-                            geom.slave_line,
-                            geom.slave_sample,
-                        ) else {
-                            continue;
+                        let s_flat = if let Some(ref full_rslc) = rslc_flat {
+                            let v = full_rslc[l * m_samples + s];
+                            if !v.re.is_finite() || !v.im.is_finite() {
+                                continue;
+                            }
+                            v
+                        } else {
+                            let Some(s_deramp_interp) = kernel.interpolate_2d(
+                                &s_deramped,
+                                s_samples,
+                                s_lines,
+                                &secondary_meta.first_valid_sample,
+                                &secondary_meta.last_valid_sample,
+                                geom.slave_line,
+                                geom.slave_sample,
+                            ) else {
+                                continue;
+                            };
+                            let s_coreg = s_ramp.reramp_sample(
+                                s_deramp_interp,
+                                geom.slave_line,
+                                geom.slave_sample,
+                            )?;
+                            let phi_ref = k_phase * geom.delta_r_m;
+                            let (sin_r, cos_r) = phi_ref.sin_cos();
+                            s_coreg * Complex32::new(cos_r as f32, sin_r as f32)
                         };
-
-                        // Reramp using secondary's own ramp evaluated at mapped (eta_s, tau_s).
-                        let s_coreg = s_ramp.reramp_sample(
-                            s_deramp_interp,
-                            geom.slave_line,
-                            geom.slave_sample,
-                        );
-                        // Flatten secondary with +j * phi_ref where phi_ref = 4*pi/lambda * (R_s - R_m).
-                        let phi_ref = k_phase * geom.delta_r_m;
-                        let (sin_r, cos_r) = phi_ref.sin_cos();
-                        let s_flat = s_coreg * Complex32::new(cos_r as f32, sin_r as f32);
-
-                        if let Some(ref mut rows) = rslc_rows {
-                            rows[dl][s] = s_flat;
-                        }
 
                         let m_c = Complex64::new(mr as f64, mi as f64);
                         let sf_c = Complex64::new(s_flat.re as f64, s_flat.im as f64);
@@ -282,7 +373,7 @@ pub fn compute_interferogram(
                         let denom = (sum_m2 * sum_s2).sqrt();
                         coh[os] = (sum_ifg.norm() / denom).clamp(0.0, 1.0) as f32;
                     } else {
-                        // Independent coherence window centered on this multilook cell.
+                        // Independent coherence window honoring cfg.geometry_mode.
                         let lc = (l0 + ml_az / 2) as isize;
                         let sc = (s0 + ml_rg / 2) as isize;
                         let half_az = (coh_az / 2) as isize;
@@ -314,29 +405,41 @@ pub fn compute_interferogram(
                                 {
                                     continue;
                                 }
-                                let (_, _, h_gg, _) =
-                                    master_meta.geogrid.interpolate(ru as f64, cu as f64);
-                                let (g, _) = lut.solve_pixel_with_dem(
-                                    ru as f64,
-                                    cu as f64,
-                                    h_gg,
-                                    |lat, lon| dem.and_then(|d| d.sample_bilinear(lat, lon)),
-                                );
-                                let Some(sd) = kernel.interpolate_2d(
-                                    &s_deramped,
-                                    s_samples,
-                                    s_lines,
-                                    &secondary_meta.first_valid_sample,
-                                    &secondary_meta.last_valid_sample,
-                                    g.slave_line,
-                                    g.slave_sample,
-                                ) else {
-                                    continue;
+                                let sf = if let Some(ref full_rslc) = rslc_flat {
+                                    let v = full_rslc[ru * m_samples + cu];
+                                    if !v.re.is_finite() || !v.im.is_finite() {
+                                        continue;
+                                    }
+                                    v
+                                } else {
+                                    let (g, _) = resolve_pixel_geometry(
+                                        master_meta,
+                                        master_orbit,
+                                        secondary_meta,
+                                        secondary_orbit,
+                                        lut,
+                                        dem,
+                                        cfg.geometry_mode,
+                                        ru,
+                                        cu,
+                                    )?;
+                                    let Some(sd) = kernel.interpolate_2d(
+                                        &s_deramped,
+                                        s_samples,
+                                        s_lines,
+                                        &secondary_meta.first_valid_sample,
+                                        &secondary_meta.last_valid_sample,
+                                        g.slave_line,
+                                        g.slave_sample,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let sc_z =
+                                        s_ramp.reramp_sample(sd, g.slave_line, g.slave_sample)?;
+                                    let phi_r = k_phase * g.delta_r_m;
+                                    let (sr, cr) = phi_r.sin_cos();
+                                    sc_z * Complex32::new(cr as f32, sr as f32)
                                 };
-                                let sc_z = s_ramp.reramp_sample(sd, g.slave_line, g.slave_sample);
-                                let phi_r = k_phase * g.delta_r_m;
-                                let (sr, cr) = phi_r.sin_cos();
-                                let sf = sc_z * Complex32::new(cr as f32, sr as f32);
                                 let mc = Complex64::new(mr as f64, mi as f64);
                                 let sfc = Complex64::new(sf.re as f64, sf.im as f64);
                                 c_ifg += mc * sfc.conj();
@@ -361,7 +464,6 @@ pub fn compute_interferogram(
                 off_count,
                 dem_used,
                 dem_checked,
-                rslc_rows,
             })
         })
         .collect();
@@ -376,17 +478,8 @@ pub fn compute_interferogram(
     let mut off_count = 0u64;
     let mut dem_used = 0u64;
     let mut dem_checked = 0u64;
-    let mut rslc_flat = if cfg.capture_rslc {
-        Some(vec![
-            Complex32::new(f32::NAN, f32::NAN);
-            m_lines * m_samples
-        ])
-    } else {
-        None
-    };
-    let mut max_abs_comp = 0.0f32;
 
-    for (ol, r) in rows.into_iter().enumerate() {
+    for r in rows {
         wrapped_phase.extend(r.phase);
         coherence.extend(r.coh);
         amplitude_db.extend(r.amp_db);
@@ -395,21 +488,6 @@ pub fn compute_interferogram(
         off_count += r.off_count;
         dem_used += r.dem_used;
         dem_checked += r.dem_checked;
-        if let (Some(ref mut full), Some(rrows)) = (&mut rslc_flat, r.rslc_rows) {
-            let l0 = ol * ml_az;
-            for (dl, row_vals) in rrows.into_iter().enumerate() {
-                for v in &row_vals {
-                    if v.re.is_finite() {
-                        max_abs_comp = max_abs_comp.max(v.re.abs());
-                    }
-                    if v.im.is_finite() {
-                        max_abs_comp = max_abs_comp.max(v.im.abs());
-                    }
-                }
-                let dst = (l0 + dl) * m_samples;
-                full[dst..dst + m_samples].copy_from_slice(&row_vals);
-            }
-        }
     }
 
     let mut coh_valid: Vec<f32> = coherence
@@ -446,7 +524,6 @@ pub fn compute_interferogram(
     } else {
         0.0
     };
-    let rslc_amplitude_scale = compute_cint16_scale(max_abs_comp);
 
     Ok(InterferogramProduct {
         width: out_w,
@@ -490,7 +567,13 @@ fn measure_lut_max_residual(
     secondary_orbit: &OrbitInterpolator,
     lut: &TwoStageGeometryLut,
     dem: Option<&GeoTiffDem>,
-) -> f64 {
+) -> Result<f64, BurstL2Error> {
+    let sampler = |lat: f64, lon: f64| -> Result<Option<f64>, BurstL2Error> {
+        match dem {
+            Some(d) => d.sample_bilinear(lat, lon),
+            None => Ok(None),
+        }
+    };
     let mut max_err = 0.0f64;
     let l_max = master_meta.lines_per_burst.saturating_sub(1) as f64;
     let s_max = master_meta.samples_per_burst.saturating_sub(1) as f64;
@@ -508,9 +591,7 @@ fn measure_lut_max_residual(
                 continue;
             }
             let (_, _, h_gg, _) = master_meta.geogrid.interpolate(l, s);
-            let (g_lut, _) = lut.solve_pixel_with_dem(l, s, h_gg, |lat, lon| {
-                dem.and_then(|d| d.sample_bilinear(lat, lon))
-            });
+            let (g_lut, _) = lut.solve_pixel_with_dem(l, s, h_gg, sampler)?;
             if let Ok((g_ex, _)) = solve_pixel_exact(
                 master_meta,
                 master_orbit,
@@ -518,7 +599,7 @@ fn measure_lut_max_residual(
                 secondary_orbit,
                 l,
                 s,
-                |lat, lon| dem.and_then(|d| d.sample_bilinear(lat, lon)),
+                sampler,
             ) {
                 let dl = (g_lut.slave_line - g_ex.slave_line).abs();
                 let ds = (g_lut.slave_sample - g_ex.slave_sample).abs();
@@ -526,7 +607,7 @@ fn measure_lut_max_residual(
             }
         }
     }
-    max_err
+    Ok(max_err)
 }
 
 fn percentile(sorted: &[f32], q: f64) -> f64 {

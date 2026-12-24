@@ -27,9 +27,12 @@ const WGS84_EP2: f64 = (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_B * WGS8
 
 const LUT_STEP_AZ: usize = 16;
 const LUT_STEP_RG: usize = 64;
-const DEM_MAX_FIXED_POINT_ITERS: usize = 8;
+const DEM_MAX_FIXED_POINT_ITERS: usize = 12;
 const DEM_CONVERGENCE_M: f64 = 0.05;
-const DEM_DAMPING_ALPHA: f64 = 0.7;
+const DEM_INITIAL_DAMPING: f64 = 0.7;
+const DEM_MIN_DAMPING: f64 = 0.2;
+const DEM_HEIGHT_CLAMP_MIN_M: f64 = -500.0;
+const DEM_HEIGHT_CLAMP_MAX_M: f64 = 9_500.0;
 
 /// Converts WGS84 geodetic coordinates `(lat_deg, lon_deg, height_m)` to ECEF `(x, y, z)` in meters.
 pub fn llh_to_ecef(lat_deg: f64, lon_deg: f64, height_m: f64) -> [f64; 3] {
@@ -249,9 +252,9 @@ pub fn compute_baselines(
         x_c[1] - sv_m.pos[1],
         x_c[2] - sv_m.pos[2],
     ];
-    let u_los = normalize(los);
-    let u_v = normalize(sv_m.vel);
-    let u_perp = normalize(cross(u_v, u_los));
+    let u_los = normalize_checked(los, "line-of-sight vector")?;
+    let u_v = normalize_checked(sv_m.vel, "velocity vector")?;
+    let u_perp = normalize_checked(cross(u_v, u_los), "perpendicular baseline axis")?;
 
     let parallel_baseline_m = dot(b, u_los);
     let perp_baseline_m = dot(b, u_perp);
@@ -280,24 +283,32 @@ pub fn solve_pixel_exact<F>(
     mut dem_sampler: F,
 ) -> Result<(PixelGeometry, bool), BurstL2Error>
 where
-    F: FnMut(f64, f64) -> Option<f64>,
+    F: FnMut(f64, f64) -> Result<Option<f64>, BurstL2Error>,
 {
     let (lat0, lon0, h_geogrid, _) = master_meta.geogrid.interpolate(line, sample);
-    let mut h = h_geogrid;
+    let mut h = h_geogrid.clamp(DEM_HEIGHT_CLAMP_MIN_M, DEM_HEIGHT_CLAMP_MAX_M);
     let mut x = llh_to_ecef(lat0, lon0, h);
     let mut used_dem = false;
     let r_m = master_meta.slant_range_m_at_sample(sample);
+    let mut alpha = DEM_INITIAL_DAMPING;
+    let mut prev_step = f64::INFINITY;
 
     for _ in 0..DEM_MAX_FIXED_POINT_ITERS {
         x = radar_to_ground_ecef(master_meta, master_orbit, line, sample, h, x)?;
         let (lat, lon, _) = ecef_to_llh(x);
-        let h_target = if let Some(hd) = dem_sampler(lat, lon) {
+        let h_target = if let Some(hd) = dem_sampler(lat, lon)? {
             used_dem = true;
-            hd
+            hd.clamp(DEM_HEIGHT_CLAMP_MIN_M, DEM_HEIGHT_CLAMP_MAX_M)
         } else {
-            h_geogrid
+            h_geogrid.clamp(DEM_HEIGHT_CLAMP_MIN_M, DEM_HEIGHT_CLAMP_MAX_M)
         };
-        let h_next = DEM_DAMPING_ALPHA * h_target + (1.0 - DEM_DAMPING_ALPHA) * h;
+        let raw_step = (h_target - h).abs();
+        if raw_step > prev_step {
+            alpha = (alpha * 0.5).max(DEM_MIN_DAMPING);
+        }
+        prev_step = raw_step;
+        let h_next = (alpha * h_target + (1.0 - alpha) * h)
+            .clamp(DEM_HEIGHT_CLAMP_MIN_M, DEM_HEIGHT_CLAMP_MAX_M);
         if (h_next - h).abs() < DEM_CONVERGENCE_M {
             h = h_next;
             break;
@@ -483,35 +494,44 @@ impl TwoStageGeometryLut {
     }
 
     /// Level-2 per-pixel DEM-coupled damped fixed-point solver.
-    /// Returns `(PixelGeometry, used_external_dem)`.
+    /// Propagates DEM decode/I/O errors immediately; returns `(PixelGeometry, used_external_dem)`.
     pub fn solve_pixel_with_dem<F>(
         &self,
         line: f64,
         sample: f64,
         h_geogrid: f64,
         mut dem_sampler: F,
-    ) -> (PixelGeometry, bool)
+    ) -> Result<(PixelGeometry, bool), BurstL2Error>
     where
-        F: FnMut(f64, f64) -> Option<f64>,
+        F: FnMut(f64, f64) -> Result<Option<f64>, BurstL2Error>,
     {
-        let mut h = h_geogrid;
+        let h_min_clamp = self.heights[0].min(DEM_HEIGHT_CLAMP_MIN_M);
+        let h_max_clamp = self.heights[2].max(DEM_HEIGHT_CLAMP_MAX_M);
+        let mut h = h_geogrid.clamp(h_min_clamp, h_max_clamp);
         let mut used_dem = false;
+        let mut alpha = DEM_INITIAL_DAMPING;
+        let mut prev_step = f64::INFINITY;
         for _ in 0..DEM_MAX_FIXED_POINT_ITERS {
             let (lat, lon) = self.evaluate_lat_lon(line, sample, h);
-            let h_target = if let Some(hd) = dem_sampler(lat, lon) {
+            let h_target = if let Some(hd) = dem_sampler(lat, lon)? {
                 used_dem = true;
-                hd
+                hd.clamp(h_min_clamp, h_max_clamp)
             } else {
-                h_geogrid
+                h_geogrid.clamp(h_min_clamp, h_max_clamp)
             };
-            let h_next = DEM_DAMPING_ALPHA * h_target + (1.0 - DEM_DAMPING_ALPHA) * h;
+            let raw_step = (h_target - h).abs();
+            if raw_step > prev_step {
+                alpha = (alpha * 0.5).max(DEM_MIN_DAMPING);
+            }
+            prev_step = raw_step;
+            let h_next = (alpha * h_target + (1.0 - alpha) * h).clamp(h_min_clamp, h_max_clamp);
             if (h_next - h).abs() < DEM_CONVERGENCE_M {
                 h = h_next;
                 break;
             }
             h = h_next;
         }
-        (self.evaluate(line, sample, h), used_dem)
+        Ok((self.evaluate(line, sample, h), used_dem))
     }
 }
 
@@ -580,13 +600,14 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
-fn normalize(v: [f64; 3]) -> [f64; 3] {
+fn normalize_checked(v: [f64; 3], label: &str) -> Result<[f64; 3], BurstL2Error> {
     let n = dot(v, v).sqrt();
-    if n > 0.0 {
-        [v[0] / n, v[1] / n, v[2] / n]
-    } else {
-        [0.0, 0.0, 0.0]
+    if !n.is_finite() || n < 1e-12 {
+        return Err(BurstL2Error::GeometryDidNotConverge {
+            reason: format!("degenerate {label} norm ({n}) in baseline calculation"),
+        });
     }
+    Ok([v[0] / n, v[1] / n, v[2] / n])
 }
 
 fn solve_3x3(m: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {

@@ -24,7 +24,7 @@ use std::time::Instant;
 use insar_s1_safe::tiff_io::{MeasurementTiffSpec, MeasurementTiffWriter};
 
 pub use atomic_io::preflight_burst_pair;
-pub use dem::GeoTiffDem;
+pub use dem::{GeoTiffDem, MAX_DEM_BLOCK_BYTES};
 pub use error::BurstL2Error;
 pub use geometry::{
     compute_baselines, ecef_to_llh, ground_ecef_to_radar, llh_to_ecef, radar_to_ground_ecef,
@@ -34,15 +34,16 @@ pub use interferogram::{compute_interferogram, read_cint16_burst_tiff, IfgKernel
 pub use orbit::{OrbitInterpolator, OrbitSample, OrbitStateVector, ORBIT_INTERP_ORDER};
 pub use preview::{write_coherence_preview, write_wrapped_phase_preview};
 pub use resample::{compute_cint16_scale, quantize_cint16, SincKernelLut, CINT16_NODATA};
-pub use tiff_out::write_float32_geotiff;
+pub use tiff_out::{write_float32_geotiff, GeoGcp};
 pub use tops_ramp::TopsRampParams;
 pub use types::{
     ArtifactEntry, BurstIfgQcReport, BurstIfgRequest, BurstIfgResult, BurstSelector, GeometryMode,
     PreflightPlan, RslcMeta, SincWindow, StageProgress,
 };
 pub use xml_meta::{
-    parse_burst_xml_file, parse_burst_xml_str, parse_esa_pod_eof_file, parse_esa_pod_eof_str,
-    BurstPhysicsMeta, GeoGridPoint, GeoGridTable,
+    parse_burst_xml_file, parse_burst_xml_str, parse_esa_pod_eof_file, parse_esa_pod_eof_full_file,
+    parse_esa_pod_eof_full_str, parse_esa_pod_eof_str, BurstPhysicsMeta, GeoGridPoint,
+    GeoGridTable, ParsedPodEof,
 };
 
 /// Runs the complete single-burst TOPS D-InSAR pipeline with zero-side-effect preflight
@@ -91,7 +92,7 @@ pub fn run_single_burst_dinsar(
         .geogrid
         .burst_bounds(master_meta.lines_per_burst, master_meta.samples_per_burst);
 
-    // 3. Build 3-height quadratic geometry LUT.
+    // 3. Build 3-height quadratic geometry LUT with denser 24x24 DEM extrema scan.
     emit(
         "geometry_lut",
         0.12,
@@ -103,12 +104,12 @@ pub fn run_single_burst_dinsar(
         let mut hi = gg_hmax;
         let l_max = master_meta.lines_per_burst.saturating_sub(1) as f64;
         let s_max = master_meta.samples_per_burst.saturating_sub(1) as f64;
-        for il in 0..=8 {
-            let l = l_max * (il as f64 / 8.0);
-            for is in 0..=8 {
-                let s = s_max * (is as f64 / 8.0);
+        for il in 0..=24 {
+            let l = l_max * (il as f64 / 24.0);
+            for is in 0..=24 {
+                let s = s_max * (is as f64 / 24.0);
                 let (lat, lon, _, _) = master_meta.geogrid.interpolate(l, s);
-                if let Some(h) = d.sample_bilinear(lat, lon) {
+                if let Some(h) = d.sample_bilinear(lat, lon)? {
                     lo = lo.min(h);
                     hi = hi.max(h);
                 }
@@ -211,26 +212,47 @@ pub fn run_single_burst_dinsar(
     let coh_png_name = "coherence_preview.png";
     let qc_name = "burst_ifg_qc.json";
 
+    // Build accurate radar-grid GCPs (multi-point ModelTiepointTag, no bogus North-up scale).
+    let mut gcps = Vec::with_capacity(25);
+    let ml_az = req.multilook_azimuth as f64;
+    let ml_rg = req.multilook_range as f64;
+    for il in 0..=4 {
+        let out_l = (ifg.height.saturating_sub(1) as f64) * (il as f64 / 4.0);
+        let src_l = (out_l + 0.5) * ml_az - 0.5;
+        for is in 0..=4 {
+            let out_s = (ifg.width.saturating_sub(1) as f64) * (is as f64 / 4.0);
+            let src_s = (out_s + 0.5) * ml_rg - 0.5;
+            let (lat_deg, lon_deg, height_m, _) = master_meta.geogrid.interpolate(src_l, src_s);
+            gcps.push(GeoGcp {
+                pixel: out_s,
+                line: out_l,
+                lon_deg,
+                lat_deg,
+                height_m,
+            });
+        }
+    }
+
     write_float32_geotiff(
         &sdir.join(wrapped_name),
         ifg.width,
         ifg.height,
         &ifg.wrapped_phase,
-        Some(footprint_bbox),
+        Some(&gcps),
     )?;
     write_float32_geotiff(
         &sdir.join(coh_name),
         ifg.width,
         ifg.height,
         &ifg.coherence,
-        Some(footprint_bbox),
+        Some(&gcps),
     )?;
     write_float32_geotiff(
         &sdir.join(amp_name),
         ifg.width,
         ifg.height,
         &ifg.amplitude_db,
-        Some(footprint_bbox),
+        Some(&gcps),
     )?;
 
     let wavelength_m = master_meta.wavelength_m();

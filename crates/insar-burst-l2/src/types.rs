@@ -29,9 +29,11 @@ impl Default for SincWindow {
     }
 }
 
-/// Optional burst selection criteria when an XML file describes multiple bursts.
+/// Optional burst selection criteria when an XML file describes multiple products or bursts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BurstSelector {
+    pub subswath: Option<Subswath>,
+    pub polarization: Option<Polarization>,
     pub relative_burst_id: Option<u32>,
     pub burst_index: Option<usize>,
     pub azimuth_time: Option<UtcTimestamp>,

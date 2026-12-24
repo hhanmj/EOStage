@@ -4,14 +4,28 @@ use std::path::Path;
 
 use crate::error::BurstL2Error;
 
-/// Classic GeoTIFF Float32 single-band writer emitting WGS84 GeoKeys,
-/// optional ModelPixelScale/ModelTiepoint tags, and `GDAL_NODATA=NaN`.
+/// Exact Ground Control Point mapping a radar-grid `(pixel, line)` coordinate to WGS84 `(lon, lat, height_m)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeoGcp {
+    pub pixel: f64,
+    pub line: f64,
+    pub lon_deg: f64,
+    pub lat_deg: f64,
+    pub height_m: f64,
+}
+
+/// Classic GeoTIFF Float32 single-band writer for un-geocoded radar-grid products.
+///
+/// When `gcps` is `Some(points)` with non-empty GCPs, emits exact multi-point
+/// `ModelTiepointTag` (33922) + WGS84 `GeoKeyDirectoryTag` (34735) + `GeoAsciiParamsTag` (34737)
+/// with NO north-up axis-aligned `ModelPixelScaleTag` (avoiding Ascending/Descending flip).
+/// When `gcps` is `None` or empty, writes a pure radar-grid Float32 TIFF with `GDAL_NODATA=NaN`.
 pub fn write_float32_geotiff(
     path: &Path,
     width: usize,
     height: usize,
     data: &[f32],
-    bbox_wgs84: Option<[f64; 4]>,
+    gcps: Option<&[GeoGcp]>,
 ) -> Result<(), BurstL2Error> {
     if width == 0 || height == 0 {
         return Err(BurstL2Error::TiffEncode(
@@ -34,8 +48,12 @@ pub fn write_float32_geotiff(
         .map_err(|_| BurstL2Error::TiffEncode("height exceeds u32".to_string()))?;
     let rows_per_strip = 16usize.min(height);
     let strip_count = height.div_ceil(rows_per_strip);
-    let bytes_per_row = width * 4;
-    let total_pixel_bytes = height * bytes_per_row;
+    let bytes_per_row = width
+        .checked_mul(4)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("GeoTIFF row bytes".to_string()))?;
+    let total_pixel_bytes = height
+        .checked_mul(bytes_per_row)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("GeoTIFF pixel bytes".to_string()))?;
 
     let nodata_ascii = b"NaN\0";
     let geo_ascii = b"WGS 84|\0";
@@ -47,46 +65,46 @@ pub fn write_float32_geotiff(
         2049, 34737, 7, 0, // GeogCitationGeoKey -> "WGS 84|"
     ];
 
-    let has_geo = bbox_wgs84.is_some();
-    // 10 base tags + GDAL_NODATA (42113), plus 4 GeoTIFF tags when bbox is provided.
-    let num_entries: u16 = if has_geo { 15 } else { 11 };
+    let active_gcps = gcps.filter(|pts| !pts.is_empty());
+    let has_geo = active_gcps.is_some();
+    // 10 base tags + GDAL_NODATA (42113) = 11; with GCPs add 33922, 34735, 34737 = 14.
+    let num_entries: u16 = if has_geo { 14 } else { 11 };
 
     let ifd_offset: u64 = 8;
     let ifd_size: u64 = 2 + (num_entries as u64) * 12 + 4;
     let mut cursor = ifd_offset + ifd_size;
 
     let strip_offsets_pos = cursor;
-    let strip_offsets_bytes = (strip_count as u64) * 4;
     let strip_offsets_inline = strip_count == 1;
     if !strip_offsets_inline {
-        cursor += strip_offsets_bytes;
+        cursor += (strip_count as u64) * 4;
     }
 
     let strip_counts_pos = cursor;
-    let strip_counts_bytes = (strip_count as u64) * 4;
     let strip_counts_inline = strip_count == 1;
     if !strip_counts_inline {
-        cursor += strip_counts_bytes;
+        cursor += (strip_count as u64) * 4;
     }
 
-    let pixel_scale_pos = cursor;
-    if has_geo {
-        cursor += 3 * 8;
-    }
     let tiepoint_pos = cursor;
-    if has_geo {
-        cursor += 6 * 8;
+    let mut geokeys_pos = cursor;
+    let mut geo_ascii_pos = cursor;
+    if let Some(pts) = active_gcps {
+        cursor += (pts.len() as u64) * 6 * 8;
+        geokeys_pos = cursor;
+        cursor += (geo_keys.len() as u64) * 2;
+        geo_ascii_pos = cursor;
+        cursor += geo_ascii.len() as u64;
     }
-    let geokeys_pos = cursor;
-    cursor += (geo_keys.len() as u64) * 2;
-    let geo_ascii_pos = cursor;
-    cursor += geo_ascii.len() as u64;
+
     // Align pixel payload to 4-byte boundary.
     let pad = (4 - (cursor % 4)) % 4;
     cursor += pad;
     let pixel_data_start = cursor;
 
-    let total_file_bytes = pixel_data_start + total_pixel_bytes as u64;
+    let total_file_bytes = pixel_data_start
+        .checked_add(total_pixel_bytes as u64)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("GeoTIFF file bytes".to_string()))?;
     if total_file_bytes > u32::MAX as u64 {
         return Err(BurstL2Error::TiffEncode(
             "Float32 Classic GeoTIFF exceeds 4 GiB limit".to_string(),
@@ -109,14 +127,12 @@ pub fn write_float32_geotiff(
         .map_err(|e| BurstL2Error::io(format!("create GeoTIFF '{}'", path.display()), e))?;
     let mut w = BufWriter::new(file);
 
-    // Classic TIFF little-endian header.
     w.write_all(b"II")
         .map_err(|e| BurstL2Error::io("write TIFF magic", e))?;
     w.write_all(&42u16.to_le_bytes())
         .map_err(|e| BurstL2Error::io("write TIFF version", e))?;
     w.write_all(&(ifd_offset as u32).to_le_bytes())
         .map_err(|e| BurstL2Error::io("write IFD offset", e))?;
-
     w.write_all(&num_entries.to_le_bytes())
         .map_err(|e| BurstL2Error::io("write IFD count", e))?;
 
@@ -169,15 +185,16 @@ pub fn write_float32_geotiff(
     }
     write_entry(&mut w, 339, 3, 1, [3, 0, 0, 0])?; // SampleFormat = IEEEFP
 
-    if has_geo {
+    if let Some(pts) = active_gcps {
+        let tie_count = u32::try_from(pts.len() * 6)
+            .map_err(|_| BurstL2Error::ArithmeticOverflow("GCP tiepoint count".to_string()))?;
         write_entry(
             &mut w,
-            33_550,
+            33_922,
             12,
-            3,
-            (pixel_scale_pos as u32).to_le_bytes(),
+            tie_count,
+            (tiepoint_pos as u32).to_le_bytes(),
         )?;
-        write_entry(&mut w, 33_922, 12, 6, (tiepoint_pos as u32).to_le_bytes())?;
         write_entry(
             &mut w,
             34_735,
@@ -210,16 +227,19 @@ pub fn write_float32_geotiff(
         }
     }
 
-    if let Some([min_lon, min_lat, max_lon, max_lat]) = bbox_wgs84 {
-        let sx = (max_lon - min_lon) / (width as f64);
-        let sy = (max_lat - min_lat) / (height as f64);
-        for v in [sx, sy, 0.0] {
-            w.write_all(&v.to_le_bytes())
-                .map_err(|e| BurstL2Error::io("write pixel scale", e))?;
-        }
-        for v in [0.0, 0.0, 0.0, min_lon, max_lat, 0.0] {
-            w.write_all(&v.to_le_bytes())
-                .map_err(|e| BurstL2Error::io("write tiepoint", e))?;
+    if let Some(pts) = active_gcps {
+        for gcp in pts {
+            for v in [
+                gcp.pixel,
+                gcp.line,
+                0.0,
+                gcp.lon_deg,
+                gcp.lat_deg,
+                gcp.height_m,
+            ] {
+                w.write_all(&v.to_le_bytes())
+                    .map_err(|e| BurstL2Error::io("write GCP tiepoint", e))?;
+            }
         }
         for k in &geo_keys {
             w.write_all(&k.to_le_bytes())
@@ -234,7 +254,6 @@ pub fn write_float32_geotiff(
             .map_err(|e| BurstL2Error::io("write padding", e))?;
     }
 
-    // Write pixel data as little-endian IEEE-754 Float32.
     let mut row_bytes = Vec::with_capacity(bytes_per_row);
     for row in data.chunks_exact(width) {
         row_bytes.clear();

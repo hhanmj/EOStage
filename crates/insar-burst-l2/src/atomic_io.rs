@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::dem::GeoTiffDem;
 use crate::error::BurstL2Error;
-use crate::types::{ArtifactEntry, BurstIfgRequest, PreflightPlan};
-use crate::xml_meta::{parse_burst_xml_file, parse_esa_pod_eof_file, BurstPhysicsMeta};
+use crate::types::{ArtifactEntry, BurstIfgRequest, PreflightPlan, SincWindow};
+use crate::xml_meta::{parse_burst_xml_file, parse_esa_pod_eof_full_file, BurstPhysicsMeta};
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -44,6 +44,25 @@ pub(crate) fn validate_inputs(req: &BurstIfgRequest) -> Result<ValidatedInputs, 
             "coherence window dimensions must be >= 1".to_string(),
         ));
     }
+    validate_sinc_window(req.sinc_window)?;
+
+    if req.output_dir.as_os_str().is_empty() {
+        return Err(BurstL2Error::InvalidRequest(
+            "output_dir must not be empty".to_string(),
+        ));
+    }
+    if req.write_rslc && req.rslc_output_dir.is_none() {
+        return Err(BurstL2Error::InvalidRequest(
+            "write_rslc=true requires rslc_output_dir to be specified".to_string(),
+        ));
+    }
+    if let Some(ref rslc_dir) = req.rslc_output_dir {
+        if rslc_dir.as_os_str().is_empty() {
+            return Err(BurstL2Error::InvalidRequest(
+                "rslc_output_dir must not be empty".to_string(),
+            ));
+        }
+    }
 
     // Ensure all required inputs exist, are regular files, and are non-empty.
     for (label, path) in [
@@ -64,61 +83,50 @@ pub(crate) fn validate_inputs(req: &BurstIfgRequest) -> Result<ValidatedInputs, 
         ensure_nonempty_file(p, "dem_path")?;
     }
 
-    // Prevent output directory from colliding with existing output (unless overwrite=true)
-    // or pointing directly at an input file path.
-    if req.output_dir.exists() {
-        if !req.overwrite {
-            return Err(BurstL2Error::OutputAlreadyExists {
-                path: req.output_dir.display().to_string(),
-            });
-        }
-        if req.output_dir.is_file() {
-            return Err(BurstL2Error::InvalidRequest(format!(
-                "output_dir '{}' is an existing file",
-                req.output_dir.display()
-            )));
-        }
-    }
+    // Check existing targets using symlink_metadata so dangling symlinks are always detected.
+    check_output_target(&req.output_dir, "output_dir", req.overwrite)?;
     if let Some(ref rslc_dir) = req.rslc_output_dir {
-        if rslc_dir.exists() && !req.overwrite {
-            return Err(BurstL2Error::OutputAlreadyExists {
-                path: rslc_dir.display().to_string(),
-            });
-        }
+        check_output_target(rslc_dir, "rslc_output_dir", req.overwrite)?;
     }
 
-    let input_canon: Vec<PathBuf> = [
-        &req.master_tiff,
-        &req.master_xml,
-        &req.secondary_tiff,
-        &req.secondary_xml,
-    ]
-    .iter()
-    .filter_map(|p| fs::canonicalize(p).ok())
-    .collect();
-    if let Ok(out_canon) = fs::canonicalize(&req.output_dir) {
-        if input_canon
-            .iter()
-            .any(|ip| ip.starts_with(&out_canon) || out_canon == *ip)
+    // Build canonical list of ALL input files (including DEM and EOF orbits).
+    let mut input_paths = vec![
+        req.master_tiff.as_path(),
+        req.master_xml.as_path(),
+        req.secondary_tiff.as_path(),
+        req.secondary_xml.as_path(),
+    ];
+    if let Some(ref p) = req.master_eof {
+        input_paths.push(p.as_path());
+    }
+    if let Some(ref p) = req.secondary_eof {
+        input_paths.push(p.as_path());
+    }
+    if let Some(ref p) = req.dem_path {
+        input_paths.push(p.as_path());
+    }
+    let input_canon: Vec<PathBuf> = input_paths
+        .into_iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+
+    let out_norm = normalize_target_path(&req.output_dir);
+    check_no_overlap_with_inputs(&out_norm, "output_dir", &input_canon)?;
+
+    if let Some(ref rslc_dir) = req.rslc_output_dir {
+        let rslc_norm = normalize_target_path(rslc_dir);
+        check_no_overlap_with_inputs(&rslc_norm, "rslc_output_dir", &input_canon)?;
+        if out_norm == rslc_norm
+            || out_norm.starts_with(&rslc_norm)
+            || rslc_norm.starts_with(&out_norm)
         {
             return Err(BurstL2Error::InvalidRequest(
-                "output_dir must not contain or equal input files".to_string(),
+                "rslc_output_dir and output_dir must be disjoint directories".to_string(),
             ));
-        }
-    } else if let Some(parent) = req.output_dir.parent() {
-        if let Ok(parent_canon) = fs::canonicalize(parent) {
-            if let Some(name) = req.output_dir.file_name() {
-                let candidate = parent_canon.join(name);
-                if input_canon.iter().any(|ip| ip == &candidate) {
-                    return Err(BurstL2Error::InvalidRequest(
-                        "output_dir must not equal input file".to_string(),
-                    ));
-                }
-            }
         }
     }
 
-    // Parse XML metadata and apply optional ESA POD .EOF orbit overrides.
+    // Parse XML metadata and apply optional ESA POD .EOF orbit overrides with platform check.
     let mut master_meta = parse_burst_xml_file(
         &req.master_xml,
         Some(&req.master_tiff),
@@ -131,12 +139,30 @@ pub(crate) fn validate_inputs(req: &BurstIfgRequest) -> Result<ValidatedInputs, 
     )?;
 
     if let Some(ref eof_path) = req.master_eof {
-        let osvs = parse_esa_pod_eof_file(eof_path)?;
-        master_meta = master_meta.with_orbit_vectors(osvs, "esa_pod_eof");
+        let eof = parse_esa_pod_eof_full_file(eof_path)?;
+        if let Some(mission) = eof.mission {
+            if mission != master_meta.platform {
+                return Err(BurstL2Error::IncompatiblePair {
+                    field: "master_eof_mission".to_string(),
+                    master: master_meta.platform.to_string(),
+                    secondary: mission.to_string(),
+                });
+            }
+        }
+        master_meta = master_meta.with_orbit_vectors(eof.vectors, "esa_pod_eof");
     }
     if let Some(ref eof_path) = req.secondary_eof {
-        let osvs = parse_esa_pod_eof_file(eof_path)?;
-        secondary_meta = secondary_meta.with_orbit_vectors(osvs, "esa_pod_eof");
+        let eof = parse_esa_pod_eof_full_file(eof_path)?;
+        if let Some(mission) = eof.mission {
+            if mission != secondary_meta.platform {
+                return Err(BurstL2Error::IncompatiblePair {
+                    field: "secondary_eof_mission".to_string(),
+                    master: secondary_meta.platform.to_string(),
+                    secondary: mission.to_string(),
+                });
+            }
+        }
+        secondary_meta = secondary_meta.with_orbit_vectors(eof.vectors, "esa_pod_eof");
     }
 
     // Validate TIFF headers match XML linesPerBurst x samplesPerBurst.
@@ -163,6 +189,32 @@ pub(crate) fn validate_inputs(req: &BurstIfgRequest) -> Result<ValidatedInputs, 
             field: "pass_direction".to_string(),
             master: master_meta.pass_direction.to_string(),
             secondary: secondary_meta.pass_direction.to_string(),
+        });
+    }
+    if let (Some(m_rid), Some(s_rid)) = (
+        master_meta.relative_burst_id,
+        secondary_meta.relative_burst_id,
+    ) {
+        if m_rid != s_rid {
+            return Err(BurstL2Error::IncompatiblePair {
+                field: "relative_burst_id".to_string(),
+                master: m_rid.to_string(),
+                secondary: s_rid.to_string(),
+            });
+        }
+    }
+    let (m_bbox, _) = master_meta
+        .geogrid
+        .burst_bounds(master_meta.lines_per_burst, master_meta.samples_per_burst);
+    let (s_bbox, _) = secondary_meta.geogrid.burst_bounds(
+        secondary_meta.lines_per_burst,
+        secondary_meta.samples_per_burst,
+    );
+    if !bboxes_overlap(m_bbox, s_bbox) {
+        return Err(BurstL2Error::IncompatiblePair {
+            field: "geographic_overlap".to_string(),
+            master: format!("{m_bbox:?}"),
+            secondary: format!("{s_bbox:?}"),
         });
     }
 
@@ -214,7 +266,7 @@ pub(crate) fn validate_inputs(req: &BurstIfgRequest) -> Result<ValidatedInputs, 
                 sample_pts.push((lat, lon));
             }
         }
-        let cov = dem.estimate_coverage_ratio(&sample_pts);
+        let cov = dem.estimate_coverage_ratio(&sample_pts)?;
         if cov < 0.01 {
             return Err(BurstL2Error::DemNoOverlap {
                 coverage_ratio: cov,
@@ -258,6 +310,106 @@ pub(crate) fn validate_inputs(req: &BurstIfgRequest) -> Result<ValidatedInputs, 
         coh_win_rg,
         coh_win_az,
     })
+}
+
+fn validate_sinc_window(window: SincWindow) -> Result<(), BurstL2Error> {
+    match window {
+        SincWindow::Knab { nu } => {
+            if !nu.is_finite() || !(0.0..=10.0).contains(&nu) {
+                return Err(BurstL2Error::InvalidRequest(format!(
+                    "Knab window parameter nu must be finite and in [0.0, 10.0], got {nu}"
+                )));
+            }
+        }
+        SincWindow::RaisedCosine { alpha } => {
+            if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+                return Err(BurstL2Error::InvalidRequest(format!(
+                    "RaisedCosine roll-off alpha must be finite and in [0.0, 1.0], got {alpha}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_output_target(path: &Path, label: &str, overwrite: bool) -> Result<(), BurstL2Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(BurstL2Error::InvalidRequest(format!(
+                    "{label} '{}' must not be a symlink",
+                    path.display()
+                )));
+            }
+            if !overwrite {
+                return Err(BurstL2Error::OutputAlreadyExists {
+                    path: path.display().to_string(),
+                });
+            }
+            if !ft.is_dir() {
+                return Err(BurstL2Error::InvalidRequest(format!(
+                    "{label} '{}' is an existing non-directory path",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(BurstL2Error::io(
+            format!("stat {label} '{}'", path.display()),
+            e,
+        )),
+    }
+}
+
+fn normalize_target_path(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) if parent != cur => {
+                suffix.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => {
+                return path.to_path_buf();
+            }
+        }
+    }
+}
+
+fn check_no_overlap_with_inputs(
+    target_norm: &Path,
+    label: &str,
+    input_canon: &[PathBuf],
+) -> Result<(), BurstL2Error> {
+    for ip in input_canon {
+        if ip.starts_with(target_norm) || target_norm.starts_with(ip) {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "{label} '{}' overlaps with input path '{}'",
+                target_norm.display(),
+                ip.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn bboxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    let lon_overlap = a[0].max(b[0]) < a[2].min(b[2]);
+    let lat_overlap = a[1].max(b[1]) < a[3].min(b[3]);
+    lon_overlap && lat_overlap
 }
 
 fn ensure_nonempty_file(path: &Path, label: &str) -> Result<(), BurstL2Error> {
@@ -351,32 +503,47 @@ impl StagingDir {
 
     /// Atomically promotes staging directory into `target` (safe backup swap if `overwrite=true`).
     pub fn commit_to(mut self, target: &Path, overwrite: bool) -> Result<(), BurstL2Error> {
-        if target.exists() {
-            if !overwrite {
-                return Err(BurstL2Error::OutputAlreadyExists {
-                    path: target.display().to_string(),
-                });
+        match fs::symlink_metadata(target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BurstL2Error::InvalidRequest(format!(
+                        "refusing to overwrite symlink '{}'",
+                        target.display()
+                    )));
+                }
+                if !overwrite {
+                    return Err(BurstL2Error::OutputAlreadyExists {
+                        path: target.display().to_string(),
+                    });
+                }
+                let parent = target
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let backup_name = format!(
+                    ".tmp_eostage_bak_{}_{}",
+                    std::process::id(),
+                    STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+                );
+                let backup = parent.join(backup_name);
+                fs::rename(target, &backup)
+                    .map_err(|e| BurstL2Error::io("move existing output to backup", e))?;
+                if let Err(err) = fs::rename(&self.path, target) {
+                    let _ = fs::rename(&backup, target);
+                    return Err(BurstL2Error::io("rename staging dir to target", err));
+                }
+                let _ = fs::remove_dir_all(&backup);
             }
-            let parent = target
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let backup_name = format!(
-                ".tmp_eostage_bak_{}_{}",
-                std::process::id(),
-                STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
-            );
-            let backup = parent.join(backup_name);
-            fs::rename(target, &backup)
-                .map_err(|e| BurstL2Error::io("move existing output to backup", e))?;
-            if let Err(err) = fs::rename(&self.path, target) {
-                let _ = fs::rename(&backup, target);
-                return Err(BurstL2Error::io("rename staging dir to target", err));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(&self.path, target)
+                    .map_err(|e| BurstL2Error::io("rename staging dir to target", e))?;
             }
-            let _ = fs::remove_dir_all(&backup);
-        } else {
-            fs::rename(&self.path, target)
-                .map_err(|e| BurstL2Error::io("rename staging dir to target", e))?;
+            Err(e) => {
+                return Err(BurstL2Error::io(
+                    format!("stat target '{}'", target.display()),
+                    e,
+                ));
+            }
         }
         self.committed = true;
         Ok(())

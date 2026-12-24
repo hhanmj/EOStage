@@ -321,15 +321,20 @@ fn parse_burst_xml_element(
     selector: Option<&BurstSelector>,
     inferred_id: Option<&ParsedBurstId>,
 ) -> Result<BurstPhysicsMeta, BurstL2Error> {
-    let target_subswath = inferred_id.map(|p| p.subswath);
-    let target_pol = inferred_id.map(|p| p.polarization);
-    let target_rel_id = selector
-        .and_then(|s| s.relative_burst_id)
-        .or_else(|| inferred_id.map(|p| p.relative_burst_id));
-    let target_idx = selector.and_then(|s| s.burst_index);
-    let target_time = selector
-        .and_then(|s| s.azimuth_time)
-        .or_else(|| inferred_id.map(|p| p.acquisition_timestamp));
+    let target_subswath = selector
+        .and_then(|s| s.subswath)
+        .or_else(|| inferred_id.map(|p| p.subswath));
+    let target_pol = selector
+        .and_then(|s| s.polarization)
+        .or_else(|| inferred_id.map(|p| p.polarization));
+    let explicit_rel_id = selector.and_then(|s| s.relative_burst_id);
+    let explicit_idx = selector.and_then(|s| s.burst_index);
+    let explicit_time = selector.and_then(|s| s.azimuth_time);
+    let target_rel_id = explicit_rel_id.or_else(|| inferred_id.map(|p| p.relative_burst_id));
+    let target_idx = explicit_idx;
+    let target_time = explicit_time.or_else(|| inferred_id.map(|p| p.acquisition_timestamp));
+    let has_explicit_selector =
+        explicit_rel_id.is_some() || explicit_idx.is_some() || explicit_time.is_some();
 
     let product = select_product_element(root, target_subswath, target_pol)?;
 
@@ -376,6 +381,11 @@ fn parse_burst_xml_element(
     let samples_per_burst: usize = req_text(swath_timing, "samplesPerBurst")?
         .parse()
         .map_err(|_| BurstL2Error::XmlParse("invalid samplesPerBurst".to_string()))?;
+    if lines_per_burst == 0 || samples_per_burst == 0 {
+        return Err(BurstL2Error::XmlParse(format!(
+            "linesPerBurst and samplesPerBurst must be positive (got {lines_per_burst}x{samples_per_burst})"
+        )));
+    }
 
     let burst_list = req_child(swath_timing, "burstList")?;
     let bursts: Vec<&XmlElement> = burst_list.children_named("burst").collect();
@@ -385,7 +395,13 @@ fn parse_burst_xml_element(
         ));
     }
 
-    let (burst_index, burst_el) = select_burst(&bursts, target_rel_id, target_idx, target_time)?;
+    let (burst_index, burst_el) = select_burst(
+        &bursts,
+        target_rel_id,
+        target_idx,
+        target_time,
+        has_explicit_selector,
+    )?;
     let burst_start_time = UtcTimestamp::parse(&req_text(burst_el, "azimuthTime")?)?;
     let rel_burst_id = opt_text(burst_el, "burstId").and_then(|s| s.parse::<u32>().ok());
     let first_valid_sample = parse_i32_list(&req_text(burst_el, "firstValidSample")?)?;
@@ -480,10 +496,10 @@ fn parse_burst_xml_element(
         ));
     }
 
-    // Geolocation grid mapped to burst-local line numbers
+    // Geolocation grid mapped to burst-local line numbers.
+    // For single-burst cropped XMLs that retain product-level line numbers, normalize to 0-based.
     let gg_root = req_child(product, "geolocationGrid")?;
     let gg_list = req_child(gg_root, "geolocationGridPointList")?;
-    let burst_line_offset = (burst_index * lines_per_burst) as f64;
     let mut gg_pts = Vec::new();
     for pt in gg_list.children_named("geolocationGridPoint") {
         let product_line = req_f64(pt, "line")?;
@@ -499,7 +515,7 @@ fn parse_burst_xml_element(
             .unwrap_or(34.0);
         gg_pts.push(GeoGridPoint {
             product_line,
-            local_line: product_line - burst_line_offset,
+            local_line: product_line,
             pixel,
             azimuth_time,
             slant_range_time,
@@ -508,6 +524,29 @@ fn parse_burst_xml_element(
             height_m,
             incidence_angle_deg,
         });
+    }
+    let burst_line_offset = if bursts.len() == 1 && burst_index == 0 {
+        let min_l = gg_pts
+            .iter()
+            .map(|p| p.product_line)
+            .fold(f64::INFINITY, f64::min);
+        let max_l = gg_pts
+            .iter()
+            .map(|p| p.product_line)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if min_l.is_finite()
+            && min_l >= lines_per_burst as f64
+            && max_l - min_l <= (lines_per_burst as f64) * 1.5
+        {
+            min_l
+        } else {
+            0.0
+        }
+    } else {
+        (burst_index * lines_per_burst) as f64
+    };
+    for p in &mut gg_pts {
+        p.local_line = p.product_line - burst_line_offset;
     }
     let geogrid = GeoGridTable::from_points(gg_pts)?;
 
@@ -559,19 +598,47 @@ fn parse_burst_xml_element(
     })
 }
 
+/// Parsed ESA POD `.EOF` orbit file including optional mission platform header.
+#[derive(Debug, Clone)]
+pub struct ParsedPodEof {
+    pub mission: Option<Platform>,
+    pub vectors: Vec<OrbitStateVector>,
+}
+
 /// Parses an ESA POD `.EOF` orbit file (`<Earth_Explorer_File><Data_Block><List_of_OSVs><OSV>`).
 pub fn parse_esa_pod_eof_file(path: &Path) -> Result<Vec<OrbitStateVector>, BurstL2Error> {
+    Ok(parse_esa_pod_eof_full_file(path)?.vectors)
+}
+
+/// Parses an ESA POD `.EOF` orbit file including `<Earth_Explorer_Header><Fixed_Header><Mission>`.
+pub fn parse_esa_pod_eof_full_file(path: &Path) -> Result<ParsedPodEof, BurstL2Error> {
     let root = parse_xml_file(path)?;
     parse_esa_pod_eof_element(&root)
 }
 
 /// Parses an ESA POD `.EOF` XML document from a string.
 pub fn parse_esa_pod_eof_str(xml: &str) -> Result<Vec<OrbitStateVector>, BurstL2Error> {
+    Ok(parse_esa_pod_eof_full_str(xml)?.vectors)
+}
+
+/// Parses an ESA POD `.EOF` XML string including `<Earth_Explorer_Header><Fixed_Header><Mission>`.
+pub fn parse_esa_pod_eof_full_str(xml: &str) -> Result<ParsedPodEof, BurstL2Error> {
     let root = parse_xml_str(xml, "esa_pod_eof")?;
     parse_esa_pod_eof_element(&root)
 }
 
-fn parse_esa_pod_eof_element(root: &XmlElement) -> Result<Vec<OrbitStateVector>, BurstL2Error> {
+fn parse_esa_pod_eof_element(root: &XmlElement) -> Result<ParsedPodEof, BurstL2Error> {
+    let mission = root
+        .child("Earth_Explorer_Header")
+        .and_then(|h| h.child("Fixed_Header"))
+        .and_then(|fh| opt_text(fh, "Mission"))
+        .map(|raw| {
+            Platform::parse(&raw).map_err(|_| {
+                BurstL2Error::XmlParse(format!("unsupported ESA POD EOF <Mission> '{raw}'"))
+            })
+        })
+        .transpose()?;
+
     let db = req_child(root, "Data_Block")?;
     let list = req_child(db, "List_of_OSVs")?;
     let mut vectors = Vec::new();
@@ -593,7 +660,30 @@ fn parse_esa_pod_eof_element(root: &XmlElement) -> Result<Vec<OrbitStateVector>,
         });
     }
     vectors.sort_by_key(|v| v.time);
-    Ok(vectors)
+    Ok(ParsedPodEof { mission, vectors })
+}
+
+fn unwrap_product_content(el: &XmlElement) -> &XmlElement {
+    let inner = el.child("content").unwrap_or(el);
+    if inner.child("adsHeader").is_some() {
+        return inner;
+    }
+    if let Some(nested) = inner.child("product") {
+        return nested.child("content").unwrap_or(nested);
+    }
+    inner
+}
+
+fn product_swath_pol(el: &XmlElement) -> (Option<Subswath>, Option<Polarization>) {
+    let content = unwrap_product_content(el);
+    let ads = content.child("adsHeader");
+    let sw = opt_text(el, "swath")
+        .or_else(|| ads.and_then(|a| opt_text(a, "swath")))
+        .and_then(|s| Subswath::parse(&s).ok());
+    let pol = opt_text(el, "polarisation")
+        .or_else(|| ads.and_then(|a| opt_text(a, "polarisation")))
+        .and_then(|s| Polarization::parse(&s).ok());
+    (sw, pol)
 }
 
 fn select_product_element(
@@ -602,10 +692,23 @@ fn select_product_element(
     target_pol: Option<Polarization>,
 ) -> Result<&XmlElement, BurstL2Error> {
     if root.local_name() == "product" {
-        if let Some(content) = root.child("content") {
-            return Ok(content);
+        let content = unwrap_product_content(root);
+        let (sw, pol) = product_swath_pol(root);
+        if let Some(want) = target_swath {
+            if sw.is_some_and(|got| got != want) {
+                return Err(BurstL2Error::XmlParse(format!(
+                    "product swath {sw:?} does not match requested {want:?}"
+                )));
+            }
         }
-        return Ok(root);
+        if let Some(want) = target_pol {
+            if pol.is_some_and(|got| got != want) {
+                return Err(BurstL2Error::XmlParse(format!(
+                    "product polarisation {pol:?} does not match requested {want:?}"
+                )));
+            }
+        }
+        return Ok(content);
     }
 
     let metadata = root.child("metadata").unwrap_or(root);
@@ -620,18 +723,9 @@ fn select_product_element(
         .iter()
         .copied()
         .filter(|p| {
-            let sw_ok = match target_swath {
-                None => true,
-                Some(want) => opt_text(p, "swath")
-                    .and_then(|s| Subswath::parse(&s).ok())
-                    .is_some_and(|got| got == want),
-            };
-            let pol_ok = match target_pol {
-                None => true,
-                Some(want) => opt_text(p, "polarisation")
-                    .and_then(|s| Polarization::parse(&s).ok())
-                    .is_some_and(|got| got == want),
-            };
+            let (sw, pol) = product_swath_pol(p);
+            let sw_ok = target_swath.is_none_or(|want| sw == Some(want));
+            let pol_ok = target_pol.is_none_or(|want| pol == Some(want));
             sw_ok && pol_ok
         })
         .collect();
@@ -645,7 +739,7 @@ fn select_product_element(
             "no <product> matches swath={target_swath:?} polarisation={target_pol:?}"
         )));
     };
-    Ok(chosen.child("content").unwrap_or(chosen))
+    Ok(unwrap_product_content(chosen))
 }
 
 fn select_burst<'a>(
@@ -653,6 +747,7 @@ fn select_burst<'a>(
     target_rel_id: Option<u32>,
     target_idx: Option<usize>,
     target_time: Option<UtcTimestamp>,
+    has_explicit_selector: bool,
 ) -> Result<(usize, &'a XmlElement), BurstL2Error> {
     if let Some(want_rid) = target_rel_id {
         if let Some((i, b)) = bursts.iter().enumerate().find(|(_, el)| {
@@ -661,6 +756,11 @@ fn select_burst<'a>(
                 .is_some_and(|rid| rid == want_rid)
         }) {
             return Ok((i, *b));
+        }
+        if has_explicit_selector {
+            return Err(BurstL2Error::XmlParse(format!(
+                "explicit burst selector relative_burst_id={want_rid} not found in XML"
+            )));
         }
     }
     if let Some(idx) = target_idx {
@@ -684,13 +784,19 @@ fn select_burst<'a>(
                 }
             }
         }
+        // IW burst spacing is ~2.76 s; require match within 1.5 s (half burst interval).
         if let Some((i, dt)) = best {
-            if dt <= 10.0 {
+            if dt <= 1.5 {
                 return Ok((i, bursts[i]));
             }
         }
+        if has_explicit_selector {
+            return Err(BurstL2Error::XmlParse(format!(
+                "explicit burst selector azimuth_time={want_t} did not match any burst within 1.5 s"
+            )));
+        }
     }
-    if bursts.len() == 1 {
+    if !has_explicit_selector && bursts.len() == 1 {
         return Ok((0, bursts[0]));
     }
     Err(BurstL2Error::XmlParse(format!(

@@ -152,9 +152,11 @@ fn range_doppler_roundtrip_and_two_stage_lut_accuracy() {
         (745.2, 11_321.8, 5_280.0),
         (1_320.4, 19_100.6, 5_640.0),
     ] {
-        let (g_lut, _) = lut.solve_pixel_with_dem(l, s, 5_100.0, |_, _| Some(h));
+        let (g_lut, _) = lut
+            .solve_pixel_with_dem(l, s, 5_100.0, |_, _| Ok(Some(h)))
+            .unwrap();
         let (g_ex, _) =
-            solve_pixel_exact(&m_meta, &m_orb, &s_meta, &s_orb, l, s, |_, _| Some(h)).unwrap();
+            solve_pixel_exact(&m_meta, &m_orb, &s_meta, &s_orb, l, s, |_, _| Ok(Some(h))).unwrap();
         let px_err = (g_lut.slave_line - g_ex.slave_line)
             .abs()
             .max((g_lut.slave_sample - g_ex.slave_sample).abs());
@@ -203,7 +205,7 @@ fn tops_deramp_reramp_roundtrip_and_spectrum_centering() {
         let phi = ramp.phi_ramp_grid(l, 0);
         let z = Complex32::new(phi.cos() as f32, phi.sin() as f32);
         let dr = ramp.deramp_sample(z, l, 0);
-        let rr = ramp.reramp_sample(dr, l as f64, 0.0);
+        let rr = ramp.reramp_sample(dr, l as f64, 0.0).unwrap();
         let err = ((rr.re - z.re).powi(2) + (rr.im - z.im).powi(2)).sqrt() as f64;
         max_rt_err = max_rt_err.max(err);
         sig.push(dr);
@@ -277,7 +279,7 @@ fn synthetic_subpixel_shift_phase_recovery() {
     let scene_at = |l: f64, s: f64| -> Complex64 {
         let amp = 1_000.0 * (1.0 + 0.35 * (0.12 * l).sin() * (0.15 * s).cos());
         let phi_topo = 0.08 * l + 0.05 * s;
-        let phi_r = s_ramp.phi_ramp_continuous(l, s);
+        let phi_r = s_ramp.phi_ramp_continuous(l, s).unwrap();
         let phi = phi_topo + phi_r;
         Complex64::new(amp * phi.cos(), amp * phi.sin())
     };
@@ -316,7 +318,7 @@ fn synthetic_subpixel_shift_phase_recovery() {
             let sd = kernel
                 .interpolate_2d(&secondary_deramped, samples, lines, &fv, &lv, sl, ss)
                 .unwrap();
-            let s_coreg = s_ramp.reramp_sample(sd, sl, ss);
+            let s_coreg = s_ramp.reramp_sample(sd, sl, ss).unwrap();
             let m = master[l * samples + s];
             let mc = Complex64::new(m.re as f64, m.im as f64);
             let sc = Complex64::new(s_coreg.re as f64, s_coreg.im as f64);
@@ -373,6 +375,7 @@ fn dem_reader_strip_tile_deflate_predictor_and_nodata() {
     let expected = 4_500.0 + 2.5 * 10.5 + 3.5 * 3.25;
     let got = dem1
         .sample_bilinear(34.0 - 3.0 * 0.01, 91.0 + 4.0 * 0.01)
+        .unwrap()
         .unwrap();
     assert!(
         (got - expected).abs() < 1e-4,
@@ -381,6 +384,7 @@ fn dem_reader_strip_tile_deflate_predictor_and_nodata() {
     // Corner (0, 0) is NoData; nearby sample falls back to valid neighbor rather than -9999.
     let near_nd = dem1
         .sample_bilinear(34.0 - 0.5 * 0.01, 91.0 + 0.5 * 0.01)
+        .unwrap()
         .unwrap();
     assert!(near_nd > 4_400.0, "NoData leaked: {near_nd}");
 
@@ -406,6 +410,7 @@ fn dem_reader_strip_tile_deflate_predictor_and_nodata() {
     let dem2 = GeoTiffDem::from_bytes(tif2).unwrap();
     let got2 = dem2
         .sample_bilinear(34.0 - 3.0 * 0.01, 91.0 + 4.0 * 0.01)
+        .unwrap()
         .unwrap();
     assert!(
         (got2 - expected).abs() < 1e-4,
@@ -434,6 +439,7 @@ fn dem_reader_strip_tile_deflate_predictor_and_nodata() {
     let dem3 = GeoTiffDem::from_bytes(tif3).unwrap();
     let got3 = dem3
         .sample_bilinear(34.0 - 2.5 * 0.01, 91.0 + 3.5 * 0.01)
+        .unwrap()
         .unwrap();
     let expected_i16 = vals_i16[2 * w + 3] as f64;
     assert!(
@@ -463,6 +469,7 @@ fn dem_reader_strip_tile_deflate_predictor_and_nodata() {
     let dem4 = GeoTiffDem::from_bytes(tif4).unwrap();
     let got4 = dem4
         .sample_bilinear(34.0 - 2.5 * 0.01, 91.0 + 3.5 * 0.01)
+        .unwrap()
         .unwrap();
     assert!(
         (got4 - expected_i16).abs() < 1e-4,
@@ -1113,4 +1120,888 @@ fn build_synthetic_dem_tiff(
         buf.extend_from_slice(&b);
     }
     buf
+}
+
+#[test]
+fn tops_ramp_esa_tn14_0025_nonconstant_polynomial_benchmark() {
+    // Independent check with non-constant quadratic K_a(tau) and quadratic f_dc(tau)
+    // featuring a large 40 Hz Doppler centroid variation across the swath.
+    let samples = 2001usize;
+    let lines = 100usize;
+    let dt_az = 2.0e-3;
+    let eta_c = 0.5 * ((lines - 1) as f64) * dt_az;
+    let tau0 = 5.33e-3;
+    let fs = 5.0e7;
+    let k_s = 7_600.0;
+    let fm_t0 = 5.33e-3;
+    let dc_t0 = 5.34e-3;
+    // Negative ESA XML FM rate polynomial K_a(tau) < 0.
+    let fm_coeffs = [-2_300.0, 4.0e5, -5.0e7];
+    // Steep Doppler centroid slope across swath (~40 Hz from near to far).
+    let dc_coeffs = [-20.0, 1.0e6, 2.0e8];
+
+    let ramp = TopsRampParams::from_polynomials(
+        k_s,
+        eta_c,
+        dt_az,
+        tau0,
+        fs,
+        samples,
+        fm_t0,
+        fm_coeffs.to_vec(),
+        dc_t0,
+        dc_coeffs.to_vec(),
+    )
+    .unwrap();
+
+    let eval_p = |c: &[f64], x: f64| c[0] + c[1] * x + c[2] * x * x;
+    let tau_ref = tau0 + 0.5 * ((samples - 1) as f64) / fs;
+    assert!((ramp.tau_ref - tau_ref).abs() < 1e-15);
+
+    let ka_ref_signed = eval_p(&fm_coeffs, tau_ref - fm_t0);
+    assert!(ka_ref_signed < 0.0);
+    let fdc_ref = eval_p(&dc_coeffs, tau_ref - dc_t0);
+
+    for &s in &[0usize, 333, 1000, 1777, 2000] {
+        let tau = tau0 + (s as f64) / fs;
+        let ka_signed = eval_p(&fm_coeffs, tau - fm_t0);
+        let fdc = eval_p(&dc_coeffs, tau - dc_t0);
+        // Independently derived from signed K_a < 0:
+        // eta_ref(tau) = eta_c + (-f_dc(tau)/K_a(tau) - (-f_dc(tau_ref)/K_a(tau_ref)))
+        let eta_ref_exp = eta_c + (-fdc / ka_signed + fdc_ref / ka_ref_signed);
+        let kt_exp = (ka_signed * k_s) / (ka_signed - k_s);
+        assert!(kt_exp > 0.0);
+
+        assert!(
+            (ramp.eta_ref_per_sample[s] - eta_ref_exp).abs() < 1e-14,
+            "eta_ref sign/value mismatch at s={s}: got {}, expected {eta_ref_exp}",
+            ramp.eta_ref_per_sample[s]
+        );
+        assert!((ramp.k_t_per_sample[s] - kt_exp).abs() < 1e-10);
+        assert!((ramp.f_dc_per_sample[s] - fdc).abs() < 1e-12);
+
+        let line = 42.3;
+        let d_eta = line * dt_az - eta_ref_exp;
+        let phi_exp = PI * kt_exp * d_eta * d_eta + 2.0 * PI * fdc * d_eta;
+        let phi_got = ramp.phi_ramp_continuous(line, s as f64).unwrap();
+        assert!((phi_got - phi_exp).abs() < 1e-11);
+        let phi_grid_exp = {
+            let de = 42.0 * dt_az - eta_ref_exp;
+            PI * kt_exp * de * de + 2.0 * PI * fdc * de
+        };
+        assert!((ramp.phi_ramp_grid(42, s) - phi_grid_exp).abs() < 1e-11);
+    }
+
+    // Also verify zero-FM-rate fails closed without panic.
+    assert!(TopsRampParams::from_polynomials(
+        k_s,
+        eta_c,
+        dt_az,
+        tau0,
+        fs,
+        samples,
+        fm_t0,
+        vec![0.0],
+        dc_t0,
+        vec![0.0],
+    )
+    .is_err());
+}
+
+#[test]
+fn tiff_out_roundtrip_none_and_gcps_exact() {
+    let dir = make_temp_dir("tiff_out");
+    let width = 11usize;
+    let height = 20usize; // > 16 rows so multiple strips are written
+    let pixels: Vec<f32> = (0..height * width)
+        .map(|i| {
+            if i == 5 {
+                f32::NAN
+            } else {
+                (i as f32) * 0.25 - 10.0
+            }
+        })
+        .collect();
+
+    // 1. None (pure radar-grid Float32 TIFF; verifies B-3 StripOffsets fix).
+    let p_none = dir.join("radar_only.tif");
+    insar_burst_l2::write_float32_geotiff(&p_none, width, height, &pixels, None).unwrap();
+    let b_none = fs::read(&p_none).unwrap();
+    let (tags_none, read_none) = read_back_f32_tiff(&b_none);
+    assert!(!tags_none.contains(&33_550));
+    assert!(!tags_none.contains(&33_922));
+    assert!(tags_none.contains(&42_113));
+    assert_eq!(read_none.len(), pixels.len());
+    for (i, (&got, &exp)) in read_none.iter().zip(pixels.iter()).enumerate() {
+        if exp.is_nan() {
+            assert!(got.is_nan(), "expected NaN at {i}");
+        } else {
+            assert_eq!(got.to_bits(), exp.to_bits(), "pixel mismatch at {i}");
+        }
+    }
+
+    // 2. Some(&gcps) (verifies M-5: multi-point ModelTiepointTag, NO bogus tag 33550).
+    let gcps = [
+        insar_burst_l2::GeoGcp {
+            pixel: 0.0,
+            line: 0.0,
+            lon_deg: 91.2,
+            lat_deg: 33.5,
+            height_m: 5000.0,
+        },
+        insar_burst_l2::GeoGcp {
+            pixel: 10.0,
+            line: 19.0,
+            lon_deg: 92.1,
+            lat_deg: 33.8,
+            height_m: 5100.0,
+        },
+    ];
+    let p_gcp = dir.join("radar_gcps.tif");
+    insar_burst_l2::write_float32_geotiff(&p_gcp, width, height, &pixels, Some(&gcps)).unwrap();
+    let b_gcp = fs::read(&p_gcp).unwrap();
+    let (tags_gcp, read_gcp) = read_back_f32_tiff(&b_gcp);
+    assert!(
+        !tags_gcp.contains(&33_550),
+        "must not emit bogus North-up scale tag"
+    );
+    assert!(tags_gcp.contains(&33_922));
+    assert!(tags_gcp.contains(&34_735));
+    assert!(tags_gcp.contains(&34_737));
+    assert_eq!(read_gcp.len(), pixels.len());
+    for (&got, &exp) in read_gcp.iter().zip(pixels.iter()) {
+        if exp.is_nan() {
+            assert!(got.is_nan());
+        } else {
+            assert_eq!(got.to_bits(), exp.to_bits());
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dem_reader_hardening_endian_pixelispoint_bomb_and_corrupt_error() {
+    // 1. BigEndian (MM) + non-4-byte-aligned width (5x5) + PixelIsPoint + NUL-terminated GDAL_NODATA
+    let w = 5usize;
+    let h = 5usize;
+    let vals: Vec<f32> = (0..h)
+        .flat_map(|r| (0..w).map(move |c| 4800.0 + (r as f32) * 2.0 + (c as f32) * 0.5))
+        .collect();
+    let be_tif = build_dem_tiff_custom(w, h, true, 2, false, None, Some("-9999\0GARBAGE"), &vals);
+    let dem_be = GeoTiffDem::from_bytes(be_tif).unwrap();
+    // PixelIsPoint: pixel (2, 3) center is at (lon0 + 2*step, lat0 - 3*step).
+    let got = dem_be
+        .sample_bilinear(34.0 - 3.0 * 0.01, 91.0 + 2.0 * 0.01)
+        .unwrap()
+        .unwrap();
+    let exp = 4800.0 + 3.0 * 2.0 + 2.0 * 0.5;
+    assert!(
+        (got - exp).abs() < 1e-4,
+        "BE PixelIsPoint: got {got}, expected {exp}"
+    );
+
+    // 2. Zlib bomb: tiny compressed stream that expands beyond expected_bytes.
+    let mut bomb_raw = vec![0u8; 256 * 1024];
+    bomb_raw[0] = 42;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&bomb_raw).unwrap();
+    let bomb_comp = enc.finish().unwrap();
+    let bomb_tif = build_dem_tiff_custom(4, 4, false, 1, true, Some(&bomb_comp), None, &vals[..16]);
+    let dem_bomb = GeoTiffDem::from_bytes(bomb_tif).unwrap();
+    assert!(
+        matches!(
+            dem_bomb.sample_bilinear(34.0 - 0.01, 91.0 + 0.01),
+            Err(BurstL2Error::DemDecode(_))
+        ),
+        "Zlib bomb must fail with DemDecode, not Ok(None)"
+    );
+
+    // 3. Corrupt Deflate block must propagate Err(DemDecode), never Ok(None).
+    let corrupt_tif = build_dem_tiff_custom(
+        4,
+        4,
+        false,
+        1,
+        true,
+        Some(&[0xDE, 0xAD, 0xBE, 0xEF]),
+        None,
+        &vals[..16],
+    );
+    let dem_corrupt = GeoTiffDem::from_bytes(corrupt_tif).unwrap();
+    assert!(
+        matches!(
+            dem_corrupt.sample_bilinear(34.0 - 0.01, 91.0 + 0.01),
+            Err(BurstL2Error::DemDecode(_))
+        ),
+        "corrupt Deflate block must propagate DemDecode error"
+    );
+
+    // 4. Oversized tile dimension (> MAX_DEM_BLOCK_BYTES) rejected at header open.
+    let mut huge_hdr = build_dem_tiff_custom(4, 4, false, 1, false, None, None, &vals[..16]);
+    // Overwrite ImageWidth=16384 and ImageLength=16384 (16384*16384*4 = 1 GiB >> 32 MiB).
+    let ifd_pos = 8usize;
+    let cnt = u16::from_le_bytes([huge_hdr[ifd_pos], huge_hdr[ifd_pos + 1]]) as usize;
+    for i in 0..cnt {
+        let base = ifd_pos + 2 + i * 12;
+        let tag = u16::from_le_bytes([huge_hdr[base], huge_hdr[base + 1]]);
+        if tag == 256 || tag == 257 {
+            huge_hdr[base + 8..base + 12].copy_from_slice(&16_384u32.to_le_bytes());
+        }
+    }
+    assert!(matches!(
+        GeoTiffDem::from_bytes(huge_hdr),
+        Err(BurstL2Error::DemDecode(_))
+    ));
+}
+
+#[test]
+fn end_to_end_synthetic_burst_flattening_and_full_res_rslc() {
+    let root = make_temp_dir("e2e_synth");
+    // Odd dimensions with multilook (10 rg x 2 az) leave 1 trailing row & 7 trailing cols!
+    let lines = 35usize;
+    let samples = 37usize;
+    let (m_meta, s_meta) = make_synthetic_pair_meta(0.0, 0.0, lines, samples);
+    let m_orb = m_meta.build_orbit_interpolator().unwrap();
+    let s_orb = s_meta.build_orbit_interpolator().unwrap();
+
+    // Write valid constant-phase synthetic CInt16 master & secondary bursts (same zero-baseline
+    // orbit with a known uniform phase offset of +0.8 rad so M * conj(S) = +0.8 rad).
+    let m_dir = root.join("m");
+    let s_dir = root.join("s");
+    fs::create_dir_all(&m_dir).unwrap();
+    fs::create_dir_all(&s_dir).unwrap();
+    let m_tiff = m_dir.join("master.tiff");
+    let s_tiff = s_dir.join("secondary.tiff");
+    let m_xml = m_dir.join("master.xml");
+    let s_xml = s_dir.join("secondary.xml");
+    let phase_off = 0.8f64;
+
+    let write_slc = |p: &Path, amp: f64, ph: f64| {
+        let spec = MeasurementTiffSpec::new(samples as u32, lines as u32);
+        let f = File::create(p).unwrap();
+        let mut w = MeasurementTiffWriter::new(BufWriter::new(f), &spec).unwrap();
+        let re = (amp * ph.cos()).round() as i16;
+        let im = (amp * ph.sin()).round() as i16;
+        let mut row = Vec::with_capacity(samples * 4);
+        for _ in 0..samples {
+            row.extend_from_slice(&re.to_le_bytes());
+            row.extend_from_slice(&im.to_le_bytes());
+        }
+        for _ in 0..lines {
+            w.write_row(&row).unwrap();
+        }
+        let _ = w.finish().unwrap();
+    };
+    let s_ramp = TopsRampParams::from_meta(&s_meta, &s_orb).unwrap();
+    // Both master and secondary carry the TOPS ramp; secondary also carries -phase_off so
+    // M * conj(S_flat) = +phase_off across every valid pixel.
+    let write_ramped_slc = |p: &Path, amp: f64, ph_offset: f64| {
+        let spec = MeasurementTiffSpec::new(samples as u32, lines as u32);
+        let f = File::create(p).unwrap();
+        let mut w = MeasurementTiffWriter::new(BufWriter::new(f), &spec).unwrap();
+        for l in 0..lines {
+            let mut row = Vec::with_capacity(samples * 4);
+            for s in 0..samples {
+                let phi = s_ramp.phi_ramp_grid(l, s) + ph_offset;
+                let re = (amp * phi.cos()).round() as i16;
+                let im = (amp * phi.sin()).round() as i16;
+                row.extend_from_slice(&re.to_le_bytes());
+                row.extend_from_slice(&im.to_le_bytes());
+            }
+            w.write_row(&row).unwrap();
+        }
+        let _ = w.finish().unwrap();
+    };
+    write_ramped_slc(&m_tiff, 1000.0, 0.0);
+    write_ramped_slc(&s_tiff, 1000.0, -phase_off);
+    let _ = (&m_orb, write_slc);
+
+    // Build XML files from our synthetic geogrid & orbits.
+    write_meta_xml(&m_xml, &m_meta);
+    write_meta_xml(&s_xml, &s_meta);
+
+    let out_dir = root.join("ifg_out");
+    let rslc_dir = root.join("rslc_out");
+    let mut req = BurstIfgRequest::new(m_tiff, m_xml, s_tiff, s_xml, out_dir.clone());
+    req.rslc_output_dir = Some(rslc_dir.clone());
+    req.write_rslc = true;
+    req.allow_zero_temporal_baseline = true;
+    req.multilook_range = 10;
+    req.multilook_azimuth = 2;
+
+    let res = run_single_burst_dinsar(&req, None).unwrap();
+    assert!(
+        res.qc_report.mean_coherence > 0.999,
+        "mean_coherence={} valid_ratio={} off=({}, {})",
+        res.qc_report.mean_coherence,
+        res.qc_report.valid_pixel_ratio,
+        res.qc_report.mean_range_offset_px,
+        res.qc_report.mean_azimuth_offset_px
+    );
+    assert_eq!(res.qc_report.output_shape, [17, 3]);
+
+    // Check wrapped phase recovers +0.8 rad cleanly.
+    let wp_bytes = fs::read(&res.wrapped_phase_tif).unwrap();
+    let (wp_tags, wp_vals) = read_back_f32_tiff(&wp_bytes);
+    assert!(!wp_tags.contains(&33_550));
+    assert!(wp_tags.contains(&33_922));
+    for v in wp_vals {
+        if v.is_finite() {
+            assert!((v as f64 - phase_off).abs() < 0.02, "unexpected phase {v}");
+        }
+    }
+
+    // Verify full-res RSLC includes trailing row (l=30) and trailing cols (s=30..32) inside 8-tap stencil margin!
+    let rslc_path = res.rslc_tif.unwrap();
+    let mut rdr = insar_s1_safe::tiff_io::TiffReader::open(&rslc_path).unwrap();
+    let mut buf = vec![0u8; rdr.row_byte_len()];
+    let mut row_idx = 0usize;
+    let mut saw_trailing_col_valid = false;
+    let mut saw_trailing_row_valid = false;
+    while rdr.read_next_row(&mut buf).unwrap() {
+        for col in 0..samples {
+            let re = i16::from_le_bytes([buf[col * 4], buf[col * 4 + 1]]);
+            let im = i16::from_le_bytes([buf[col * 4 + 2], buf[col * 4 + 3]]);
+            let valid = !(re == -32768 && im == -32768);
+            if valid && col >= 30 && (10..=25).contains(&row_idx) {
+                saw_trailing_col_valid = true;
+            }
+            if valid && row_idx >= 30 && (10..=25).contains(&col) {
+                saw_trailing_row_valid = true;
+            }
+        }
+        row_idx += 1;
+    }
+    assert_eq!(row_idx, lines);
+    assert!(
+        saw_trailing_col_valid,
+        "trailing columns beyond multilook width must be valid in rslc.tif"
+    );
+    assert!(
+        saw_trailing_row_valid,
+        "trailing rows beyond multilook height must be valid in rslc.tif"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn extra_security_and_validation_guards() {
+    let root = make_temp_dir("extra_guards");
+    let m_dir = root.join("m");
+    let s_dir = root.join("s");
+    fs::create_dir_all(&m_dir).unwrap();
+    fs::create_dir_all(&s_dir).unwrap();
+    let (m_tiff, m_xml) = write_synthetic_burst_files(
+        &m_dir,
+        "S1D",
+        "IW1",
+        "VV",
+        "2026-10-19T11:50:24.000000",
+        32,
+        32,
+        12,
+    );
+    let (s_tiff, s_xml) = write_synthetic_burst_files(
+        &s_dir,
+        "S1D",
+        "IW1",
+        "VV",
+        "2026-10-31T11:50:24.000000",
+        32,
+        32,
+        12,
+    );
+
+    // 1. Cross-platform .EOF mismatch (S1A EOF applied to S1D burst).
+    let eof_path = root.join("s1a.EOF");
+    let t0 = UtcTimestamp::parse("2026-10-19T11:50:24.000000").unwrap();
+    let mut osv_xml = String::new();
+    for i in -5..=5 {
+        let t = t0.add_seconds((i as f64) * 10.0).unwrap();
+        osv_xml.push_str(&format!(
+            "<OSV><UTC>UTC={}</UTC><X>168800</X><Y>6243100</Y><Z>3318600</Z><VX>1570</VX><VY>-3530</VY><VZ>6540</VZ></OSV>",
+            t.format_iso_micros()
+        ));
+    }
+    let eof_xml = format!(
+        "<Earth_Explorer_File><Earth_Explorer_Header><Fixed_Header><Mission>Sentinel-1A</Mission></Fixed_Header></Earth_Explorer_Header><Data_Block><List_of_OSVs>{osv_xml}</List_of_OSVs></Data_Block></Earth_Explorer_File>"
+    );
+    fs::write(&eof_path, eof_xml).unwrap();
+    let mut req_eof = BurstIfgRequest::new(
+        m_tiff.clone(),
+        m_xml.clone(),
+        s_tiff.clone(),
+        s_xml.clone(),
+        root.join("out_eof"),
+    );
+    req_eof.master_eof = Some(eof_path.clone());
+    assert!(
+        matches!(preflight_burst_pair(&req_eof), Err(BurstL2Error::IncompatiblePair { ref field, .. }) if field == "master_eof_mission")
+    );
+
+    // 2. output_dir overlapping input EOF/DEM directory rejected.
+    let mut req_ov = BurstIfgRequest::new(
+        m_tiff.clone(),
+        m_xml.clone(),
+        s_tiff.clone(),
+        s_xml.clone(),
+        root.clone(),
+    );
+    req_ov.overwrite = true;
+    req_ov.master_eof = Some(eof_path);
+    assert!(matches!(
+        preflight_burst_pair(&req_ov),
+        Err(BurstL2Error::InvalidRequest(_))
+    ));
+
+    // 3. rslc_output_dir == output_dir rejected.
+    let same_dir = root.join("same_out");
+    let mut req_same = BurstIfgRequest::new(
+        m_tiff.clone(),
+        m_xml.clone(),
+        s_tiff.clone(),
+        s_xml.clone(),
+        same_dir.clone(),
+    );
+    req_same.rslc_output_dir = Some(same_dir);
+    req_same.write_rslc = true;
+    assert!(matches!(
+        preflight_burst_pair(&req_same),
+        Err(BurstL2Error::InvalidRequest(_))
+    ));
+
+    // 4. write_rslc=true with rslc_output_dir=None rejected.
+    let mut req_norslc = BurstIfgRequest::new(
+        m_tiff.clone(),
+        m_xml.clone(),
+        s_tiff.clone(),
+        s_xml.clone(),
+        root.join("out_norslc"),
+    );
+    req_norslc.write_rslc = true;
+    assert!(matches!(
+        preflight_burst_pair(&req_norslc),
+        Err(BurstL2Error::InvalidRequest(_))
+    ));
+
+    // 5. Empty output_dir rejected.
+    let req_empty = BurstIfgRequest::new(
+        m_tiff.clone(),
+        m_xml.clone(),
+        s_tiff.clone(),
+        s_xml.clone(),
+        PathBuf::new(),
+    );
+    assert!(matches!(
+        preflight_burst_pair(&req_empty),
+        Err(BurstL2Error::InvalidRequest(_))
+    ));
+
+    // 6. Invalid Knab nu rejected.
+    let mut req_nu = BurstIfgRequest::new(
+        m_tiff.clone(),
+        m_xml.clone(),
+        s_tiff.clone(),
+        s_xml.clone(),
+        root.join("out_nu"),
+    );
+    req_nu.sinc_window = SincWindow::Knab { nu: 100.0 };
+    assert!(matches!(
+        preflight_burst_pair(&req_nu),
+        Err(BurstL2Error::InvalidRequest(_))
+    ));
+
+    // 7. Dangling symlink output_dir rejected even with overwrite=false.
+    #[cfg(unix)]
+    {
+        let link = root.join("dangling_out");
+        std::os::unix::fs::symlink(root.join("nonexistent_target"), &link).unwrap();
+        let req_sym = BurstIfgRequest::new(
+            m_tiff.clone(),
+            m_xml.clone(),
+            s_tiff.clone(),
+            s_xml.clone(),
+            link,
+        );
+        assert!(matches!(
+            preflight_burst_pair(&req_sym),
+            Err(BurstL2Error::InvalidRequest(_))
+        ));
+    }
+
+    // 8. Explicit BurstSelector mismatch on single-burst XML must fail-closed (no fallback to bursts[0]).
+    let mut req_sel = BurstIfgRequest::new(m_tiff, m_xml, s_tiff, s_xml, root.join("out_sel"));
+    req_sel.master_burst_selector = Some(insar_burst_l2::BurstSelector {
+        relative_burst_id: Some(999_999),
+        ..Default::default()
+    });
+    assert!(matches!(
+        preflight_burst_pair(&req_sel),
+        Err(BurstL2Error::XmlParse(_))
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn read_back_f32_tiff(bytes: &[u8]) -> (Vec<u16>, Vec<f32>) {
+    assert_eq!(&bytes[0..2], b"II");
+    assert_eq!(u16::from_le_bytes([bytes[2], bytes[3]]), 42);
+    let ifd = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let cnt = u16::from_le_bytes([bytes[ifd], bytes[ifd + 1]]) as usize;
+    let mut tags = Vec::new();
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut offs = Vec::new();
+    let mut bcs = Vec::new();
+    for i in 0..cnt {
+        let base = ifd + 2 + i * 12;
+        let tag = u16::from_le_bytes([bytes[base], bytes[base + 1]]);
+        let count = u32::from_le_bytes([
+            bytes[base + 4],
+            bytes[base + 5],
+            bytes[base + 6],
+            bytes[base + 7],
+        ]) as usize;
+        let val = u32::from_le_bytes([
+            bytes[base + 8],
+            bytes[base + 9],
+            bytes[base + 10],
+            bytes[base + 11],
+        ]);
+        tags.push(tag);
+        match tag {
+            256 => width = val as usize,
+            257 => height = val as usize,
+            273 => {
+                if count == 1 {
+                    offs.push(val as usize);
+                } else {
+                    for j in 0..count {
+                        let o = val as usize + j * 4;
+                        offs.push(u32::from_le_bytes([
+                            bytes[o],
+                            bytes[o + 1],
+                            bytes[o + 2],
+                            bytes[o + 3],
+                        ]) as usize);
+                    }
+                }
+            }
+            279 => {
+                if count == 1 {
+                    bcs.push(val as usize);
+                } else {
+                    for j in 0..count {
+                        let o = val as usize + j * 4;
+                        bcs.push(u32::from_le_bytes([
+                            bytes[o],
+                            bytes[o + 1],
+                            bytes[o + 2],
+                            bytes[o + 3],
+                        ]) as usize);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(width * height);
+    for (off, bc) in offs.into_iter().zip(bcs) {
+        assert!(
+            off + bc <= bytes.len(),
+            "strip [{off}, {}) exceeds EOF ({})",
+            off + bc,
+            bytes.len()
+        );
+        for chunk in bytes[off..off + bc].chunks_exact(4) {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+    }
+    assert_eq!(out.len(), width * height);
+    (tags, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dem_tiff_custom(
+    width: usize,
+    height: usize,
+    big_endian: bool,
+    raster_type: u16,
+    deflate: bool,
+    raw_override: Option<&[u8]>,
+    nodata: Option<&str>,
+    f32_vals: &[f32],
+) -> Vec<u8> {
+    let put_u16 = |b: &mut Vec<u8>, v: u16| {
+        if big_endian {
+            b.extend_from_slice(&v.to_be_bytes());
+        } else {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let put_u32 = |b: &mut Vec<u8>, v: u32| {
+        if big_endian {
+            b.extend_from_slice(&v.to_be_bytes());
+        } else {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let put_f64 = |b: &mut Vec<u8>, v: f64| {
+        if big_endian {
+            b.extend_from_slice(&v.to_be_bytes());
+        } else {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let u32_bytes = |v: u32| {
+        if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        }
+    };
+    let u16_inline = |v: u16| {
+        if big_endian {
+            let b = v.to_be_bytes();
+            [b[0], b[1], 0, 0]
+        } else {
+            let b = v.to_le_bytes();
+            [b[0], b[1], 0, 0]
+        }
+    };
+
+    let block_data = if let Some(ov) = raw_override {
+        ov.to_vec()
+    } else {
+        let mut raw = Vec::with_capacity(f32_vals.len() * 4);
+        for &v in f32_vals {
+            if big_endian {
+                raw.extend_from_slice(&v.to_be_bytes());
+            } else {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if deflate {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw).unwrap();
+            enc.finish().unwrap()
+        } else {
+            raw
+        }
+    };
+
+    let geokeys = [
+        1u16,
+        1,
+        0,
+        3,
+        1024,
+        0,
+        1,
+        2,
+        1025,
+        0,
+        1,
+        raster_type,
+        2048,
+        0,
+        1,
+        4326,
+    ];
+    let nd_bytes = nodata.map(|s| format!("{s}\0").into_bytes());
+    let num_entries = 13u16 + u16::from(nd_bytes.is_some());
+    let ifd_size = 2 + (num_entries as usize) * 12 + 4;
+    let payload_base = 8 + ifd_size;
+    let mut payload = Vec::new();
+    let mut scale_b = Vec::new();
+    for v in [0.01f64, 0.01, 0.0] {
+        put_f64(&mut scale_b, v);
+    }
+    let mut tie_b = Vec::new();
+    for v in [0.0f64, 0.0, 0.0, 91.0, 34.0, 0.0] {
+        put_f64(&mut tie_b, v);
+    }
+    let mut gk_b = Vec::new();
+    for k in geokeys {
+        put_u16(&mut gk_b, k);
+    }
+
+    let scale_off = (payload_base + payload.len()) as u32;
+    payload.extend_from_slice(&scale_b);
+    let tie_off = (payload_base + payload.len()) as u32;
+    payload.extend_from_slice(&tie_b);
+    let gk_off = (payload_base + payload.len()) as u32;
+    payload.extend_from_slice(&gk_b);
+    let nd_info = nd_bytes.as_ref().map(|b| {
+        let off = (payload_base + payload.len()) as u32;
+        if b.len() > 4 {
+            payload.extend_from_slice(b);
+        }
+        (b.len(), off)
+    });
+    let data_off = (payload_base + payload.len()) as u32;
+
+    let mut entries = vec![
+        (256u16, 4u16, 1u32, u32_bytes(width as u32)),
+        (257, 4, 1, u32_bytes(height as u32)),
+        (258, 3, 1, u16_inline(32)),
+        (259, 3, 1, u16_inline(if deflate { 8 } else { 1 })),
+        (273, 4, 1, u32_bytes(data_off)),
+        (277, 3, 1, u16_inline(1)),
+        (278, 4, 1, u32_bytes(height as u32)),
+        (279, 4, 1, u32_bytes(block_data.len() as u32)),
+        (317, 3, 1, u16_inline(1)),
+        (339, 3, 1, u16_inline(3)),
+        (33_550, 12, 3, u32_bytes(scale_off)),
+        (33_922, 12, 6, u32_bytes(tie_off)),
+        (34_735, 3, geokeys.len() as u32, u32_bytes(gk_off)),
+    ];
+    if let Some((len, off)) = nd_info {
+        let val = if len <= 4 {
+            let mut arr = [0u8; 4];
+            arr[..len].copy_from_slice(nd_bytes.as_ref().unwrap());
+            arr
+        } else {
+            u32_bytes(off)
+        };
+        entries.push((42_113, 2, len as u32, val));
+    }
+    entries.sort_by_key(|e| e.0);
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+    put_u16(&mut buf, 42);
+    put_u32(&mut buf, 8);
+    put_u16(&mut buf, num_entries);
+    for (tag, typ, cnt, val) in entries {
+        put_u16(&mut buf, tag);
+        put_u16(&mut buf, typ);
+        put_u32(&mut buf, cnt);
+        buf.extend_from_slice(&val);
+    }
+    put_u32(&mut buf, 0);
+    buf.extend_from_slice(&payload);
+    buf.extend_from_slice(&block_data);
+    buf
+}
+
+fn write_meta_xml(path: &Path, meta: &BurstPhysicsMeta) {
+    let mut orb_xml = String::new();
+    for sv in &meta.orbit_vectors {
+        orb_xml.push_str(&format!(
+            "<orbit><time>{}</time><position><x>{}</x><y>{}</y><z>{}</z></position><velocity><x>{}</x><y>{}</y><z>{}</z></velocity></orbit>",
+            sv.time.format_iso_micros(), sv.pos[0], sv.pos[1], sv.pos[2], sv.vel[0], sv.vel[1], sv.vel[2]
+        ));
+    }
+    let mut gg_xml = String::new();
+    for p in meta.geogrid.points() {
+        gg_xml.push_str(&format!(
+            "<geolocationGridPoint><line>{}</line><pixel>{}</pixel><azimuthTime>{}</azimuthTime><slantRangeTime>{}</slantRangeTime><latitude>{}</latitude><longitude>{}</longitude><height>{}</height><incidenceAngle>{}</incidenceAngle></geolocationGridPoint>",
+            p.product_line, p.pixel, p.azimuth_time.format_iso_micros(), p.slant_range_time, p.lat_deg, p.lon_deg, p.height_m, p.incidence_angle_deg
+        ));
+    }
+    let fvs = meta
+        .first_valid_sample
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lvs = meta
+        .last_valid_sample
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let fm = &meta.fm_rates[0];
+    let dc = &meta.dc_estimates[0];
+    let fm_poly = fm
+        .coeffs
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let dc_poly = dc
+        .data_poly
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<product>
+  <adsHeader>
+    <missionId>{}</missionId>
+    <swath>{}</swath>
+    <polarisation>{}</polarisation>
+    <absoluteOrbitNumber>{}</absoluteOrbitNumber>
+  </adsHeader>
+  <generalAnnotation>
+    <productInformation>
+      <pass>{}</pass>
+      <rangeSamplingRate>{}</rangeSamplingRate>
+      <radarFrequency>{}</radarFrequency>
+      <azimuthSteeringRate>{}</azimuthSteeringRate>
+    </productInformation>
+    <orbitList>{orb_xml}</orbitList>
+    <azimuthFmRateList>
+      <azimuthFmRate>
+        <azimuthTime>{}</azimuthTime>
+        <t0>{}</t0>
+        <azimuthFmRatePolynomial>{fm_poly}</azimuthFmRatePolynomial>
+      </azimuthFmRate>
+    </azimuthFmRateList>
+  </generalAnnotation>
+  <imageAnnotation>
+    <imageInformation>
+      <slantRangeTime>{}</slantRangeTime>
+      <azimuthTimeInterval>{}</azimuthTimeInterval>
+    </imageInformation>
+  </imageAnnotation>
+  <swathTiming>
+    <linesPerBurst>{}</linesPerBurst>
+    <samplesPerBurst>{}</samplesPerBurst>
+    <burstList count="1">
+      <burst>
+        <azimuthTime>{}</azimuthTime>
+        <burstId>305203</burstId>
+        <firstValidSample>{fvs}</firstValidSample>
+        <lastValidSample>{lvs}</lastValidSample>
+      </burst>
+    </burstList>
+  </swathTiming>
+  <dopplerCentroid>
+    <dcEstimateList>
+      <dcEstimate>
+        <azimuthTime>{}</azimuthTime>
+        <t0>{}</t0>
+        <dataDcPolynomial>{dc_poly}</dataDcPolynomial>
+        <geometryDcPolynomial>0.0</geometryDcPolynomial>
+      </dcEstimate>
+    </dcEstimateList>
+  </dopplerCentroid>
+  <geolocationGrid>
+    <geolocationGridPointList>{gg_xml}</geolocationGridPointList>
+  </geolocationGrid>
+</product>"#,
+        meta.platform,
+        meta.subswath,
+        meta.polarization,
+        meta.absolute_orbit,
+        meta.pass_direction,
+        meta.range_sampling_rate,
+        meta.radar_frequency,
+        meta.azimuth_steering_rate_deg_s,
+        fm.azimuth_time.format_iso_micros(),
+        fm.t0,
+        meta.slant_range_time,
+        meta.azimuth_time_interval,
+        meta.lines_per_burst,
+        meta.samples_per_burst,
+        meta.burst_start_time.format_iso_micros(),
+        dc.azimuth_time.format_iso_micros(),
+        dc.t0,
+    );
+    fs::write(path, xml).unwrap();
 }

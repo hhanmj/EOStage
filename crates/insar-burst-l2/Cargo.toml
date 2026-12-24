@@ -8,10 +8,8 @@ repository.workspace = true
 description = "Pure-Rust Sentinel-1 single-burst TOPS D-InSAR interferometry engine with exact Range-Doppler geometry, GeoTIFF DEM coupling, and scientific preview generation."
 
 [dependencies]
-bytemuck = "1.25"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 insar-s1-safe = { path = "../insar-s1-safe" }
-ndarray = "0.17"
 num-complex = "0.4"
 png = "0.17"
 quick-xml = "0.41"

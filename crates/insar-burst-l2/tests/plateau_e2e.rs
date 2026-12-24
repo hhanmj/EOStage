@@ -76,6 +76,16 @@ fn plateau_burst_e2e() {
         .warnings
         .iter()
         .any(|w| w == "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED"));
+    assert!(
+        nodem_res.qc_report.valid_pixel_ratio >= 0.70,
+        "no-DEM valid_pixel_ratio too low: {}",
+        nodem_res.qc_report.valid_pixel_ratio
+    );
+    assert!(
+        nodem_res.qc_report.mean_coherence >= 0.45,
+        "no-DEM mean_coherence too low: {}",
+        nodem_res.qc_report.mean_coherence
+    );
     verify_outputs(&nodem_dir, &nodem_res.qc_json_path);
 
     // 2. External DEM run (when EOSTAGE_TEST_DEM_TIF is supplied).
@@ -100,6 +110,16 @@ fn plateau_burst_e2e() {
         );
         assert_eq!(dem_res.qc_report.dem_source, "external_geotiff");
         assert!(dem_res.qc_report.dem_coverage_ratio >= 0.01);
+        assert!(
+            dem_res.qc_report.valid_pixel_ratio >= 0.70,
+            "with-DEM valid_pixel_ratio too low: {}",
+            dem_res.qc_report.valid_pixel_ratio
+        );
+        assert!(
+            dem_res.qc_report.mean_coherence >= 0.45,
+            "with-DEM mean_coherence too low: {}",
+            dem_res.qc_report.mean_coherence
+        );
         assert!(dem_res.qc_report.total_elapsed_ms < 30_000);
         verify_outputs(&dem_dir, &dem_res.qc_json_path);
     }

@@ -72,25 +72,32 @@ impl SincKernelLut {
         row: f64,
         col: f64,
     ) -> Option<Complex32> {
-        if !row.is_finite() || !col.is_finite() {
+        if !row.is_finite() || !col.is_finite() || width < SINC_TAPS || height < SINC_TAPS {
             return None;
         }
-        let iy = row.floor() as isize;
-        let ix = col.floor() as isize;
-        let r0 = iy - 3;
-        let r1 = iy + 4;
-        let c0 = ix - 3;
-        let c1 = ix + 4;
-        if r0 < 0 || c0 < 0 || (r1 as usize) >= height || (c1 as usize) >= width {
+        let expected_len = width.checked_mul(height)?;
+        if data.len() < expected_len || first_valid.len() < height || last_valid.len() < height {
             return None;
         }
-        let r0_u = r0 as usize;
-        let c0_u = c0 as usize;
-        let c1_i = c1 as i32;
-        let c0_i = c0 as i32;
+        // Guard in f64 domain before casting to isize to prevent saturation and iy +/- 4 overflow.
+        let max_row = (height - 5) as f64;
+        let max_col = (width - 5) as f64;
+        if row < 3.0 || col < 3.0 || row >= max_row + 1.0 || col >= max_col + 1.0 {
+            return None;
+        }
+        let iy = row.floor() as usize;
+        let ix = col.floor() as usize;
+        if iy < 3 || ix < 3 || iy + 4 >= height || ix + 4 >= width {
+            return None;
+        }
+        let r0_u = iy - 3;
+        let r1_u = iy + 4;
+        let c0_u = ix - 3;
+        let c0_i = c0_u as i32;
+        let c1_i = (ix + 4) as i32;
 
         // Verify entire 8x8 stencil lies strictly inside valid sample bounds on every row.
-        for r in r0_u..=r1 as usize {
+        for r in r0_u..=r1_u {
             let fv = first_valid[r];
             let lv = last_valid[r];
             if fv < 0 || c0_i < fv || c1_i > lv {
