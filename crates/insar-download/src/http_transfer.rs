@@ -1250,6 +1250,153 @@ pub struct HttpTransfer {
     dynamic_segment_splits_count: AtomicU64,
     slow_connection_shed_count: AtomicU64,
     resume_overlap_verified_count: AtomicU64,
+    /// Per-source-URL direct presigned URL caches shared across Stage 1 and
+    /// Stage 2 exact-range requests (bounded to prevent unbounded growth).
+    direct_range_urls:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<SharedDirectRangeUrl>>>,
+    /// Rolling window for transport errors so a single transient error or body
+    /// read failure never wipes healthy keep-alive connection pools.
+    transport_error_window: std::sync::Mutex<TransportErrorWindow>,
+}
+
+const MAX_SHARED_DIRECT_RANGE_URLS: usize = 64;
+const TRANSPORT_ERROR_REBUILD_WINDOW: Duration = Duration::from_secs(3);
+const TRANSPORT_ERROR_REBUILD_THRESHOLD: u32 = 3;
+
+#[derive(Debug)]
+struct TransportErrorWindow {
+    window_started: Instant,
+    consecutive_errors: u32,
+}
+
+impl Default for TransportErrorWindow {
+    fn default() -> Self {
+        Self {
+            window_started: Instant::now(),
+            consecutive_errors: 0,
+        }
+    }
+}
+
+/// Thread-safe, generation-versioned cache for a final presigned direct Range
+/// URL (e.g. S3/CloudFront) resolved from a source URL via trusted redirects.
+///
+/// Security invariant: callers using a cached direct URL MUST send through the
+/// uncredentialed client path with zero `Authorization` or `Cookie` headers.
+pub(crate) struct SharedDirectRangeUrl {
+    source_url: Url,
+    state: std::sync::RwLock<SharedDirectRangeUrlState>,
+    /// Single-flight mutex guarding cold resolution and 401/403 re-sign so
+    /// concurrent workers never stampede ASF/URS.
+    refresh_lock: std::sync::Mutex<()>,
+    /// Set once the source URL responded directly with 2xx and no redirect so
+    /// subsequent concurrent requests never serialize on `refresh_lock`.
+    no_redirect_direct: AtomicBool,
+    direct_url_hits: AtomicU64,
+    resign_count: AtomicU64,
+    redirect_hops: AtomicU64,
+}
+
+#[derive(Default)]
+struct SharedDirectRangeUrlState {
+    generation: u64,
+    direct_url: Option<Url>,
+}
+
+impl SharedDirectRangeUrl {
+    pub(crate) fn new(source_url: Url) -> Self {
+        Self {
+            source_url,
+            state: std::sync::RwLock::new(SharedDirectRangeUrlState::default()),
+            refresh_lock: std::sync::Mutex::new(()),
+            no_redirect_direct: AtomicBool::new(false),
+            direct_url_hits: AtomicU64::new(0),
+            resign_count: AtomicU64::new(0),
+            redirect_hops: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, Option<Url>) {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (state.generation, state.direct_url.clone())
+    }
+
+    fn matches_source(&self, source_url: &Url) -> bool {
+        self.source_url == *source_url
+    }
+
+    fn record_resolved(&self, source_url: &Url, direct_url: Url, is_resign: bool) {
+        if !self.matches_source(source_url) || direct_url == *source_url {
+            return;
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.direct_url = Some(direct_url);
+        state.generation = state.generation.saturating_add(1);
+        self.no_redirect_direct.store(false, Ordering::Release);
+        if is_resign {
+            self.resign_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn mark_no_redirect_direct(&self) {
+        self.no_redirect_direct.store(true, Ordering::Release);
+    }
+
+    fn is_no_redirect_direct(&self) -> bool {
+        self.no_redirect_direct.load(Ordering::Acquire)
+    }
+
+    fn invalidate_if_generation(&self, seen_generation: u64) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.generation == seen_generation {
+            state.direct_url = None;
+        }
+    }
+
+    fn record_direct_hit(&self) {
+        self.direct_url_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_redirect_hops(&self, hops: u64) {
+        if hops > 0 {
+            self.redirect_hops.fetch_add(hops, Ordering::Relaxed);
+        }
+    }
+
+    fn try_lock_refresh_interruptible(
+        &self,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<std::sync::MutexGuard<'_, ()>> {
+        loop {
+            match self.refresh_lock.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Some(poisoned.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if cancelled() {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn direct_url_hits(&self) -> u64 {
+        self.direct_url_hits.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resign_count(&self) -> u64 {
+        self.resign_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn redirect_hops(&self) -> u64 {
+        self.redirect_hops.load(Ordering::Relaxed)
+    }
 }
 
 struct HttpClientBundle {
@@ -1268,6 +1415,9 @@ fn effective_client_read_timeout(
 }
 
 fn pooled_client_builder() -> reqwest::blocking::ClientBuilder {
+    // Note: `insar-download` compiles `reqwest` without the `http2` feature
+    // (HTTP/1.1 keep-alive pool with up to 32 idle connections per host);
+    // `.http2_adaptive_window(true)` is unavailable in this build configuration.
     Client::builder()
         .redirect(Policy::none())
         .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
@@ -1772,6 +1922,8 @@ impl HttpTransfer {
             dynamic_segment_splits_count: AtomicU64::new(0),
             slow_connection_shed_count: AtomicU64::new(0),
             resume_overlap_verified_count: AtomicU64::new(0),
+            direct_range_urls: std::sync::Mutex::new(std::collections::HashMap::new()),
+            transport_error_window: std::sync::Mutex::new(TransportErrorWindow::default()),
         })
     }
 
@@ -1899,6 +2051,70 @@ impl HttpTransfer {
                 uncredentialed_client: OnceLock::new(),
             };
         }
+    }
+
+    /// Rebuilds the shared connection pools only after repeated consecutive
+    /// connect/timeout failures within a short window, preventing a single
+    /// transient hiccup or body read error from wiping healthy sibling pools.
+    pub(crate) fn record_transport_error_and_maybe_rebuild(&self, is_connect_or_timeout: bool) {
+        if !is_connect_or_timeout {
+            return;
+        }
+        let should_rebuild = {
+            let mut state = self
+                .transport_error_window
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if now.duration_since(state.window_started) > TRANSPORT_ERROR_REBUILD_WINDOW {
+                state.window_started = now;
+                state.consecutive_errors = 1;
+            } else {
+                state.consecutive_errors = state.consecutive_errors.saturating_add(1);
+            }
+            if state.consecutive_errors >= TRANSPORT_ERROR_REBUILD_THRESHOLD {
+                state.window_started = now;
+                state.consecutive_errors = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if should_rebuild {
+            self.rebuild_after_transport_error();
+        }
+    }
+
+    pub(crate) fn record_transport_success(&self) {
+        let mut state = self
+            .transport_error_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.consecutive_errors > 0 {
+            state.consecutive_errors = 0;
+        }
+    }
+
+    /// Returns the bounded per-source-URL direct presigned URL cache shared
+    /// across Stage 1 metadata bootstrap and Stage 2 science range transfers.
+    pub(crate) fn shared_direct_range_url_for(
+        &self,
+        source_url: &Url,
+    ) -> Arc<SharedDirectRangeUrl> {
+        let key = source_url.as_str();
+        let mut cache = self
+            .direct_range_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(key) {
+            return Arc::clone(existing);
+        }
+        if cache.len() >= MAX_SHARED_DIRECT_RANGE_URLS {
+            cache.clear();
+        }
+        let entry = Arc::new(SharedDirectRangeUrl::new(source_url.clone()));
+        cache.insert(key.to_owned(), Arc::clone(&entry));
+        entry
     }
 
     /// Overrides the per-file HTTP Range connection count (`1`, `2`, `4`, or `8`).
@@ -2414,6 +2630,8 @@ impl HttpTransfer {
             false,
             None,
             None,
+            None,
+            false,
         )
     }
 
@@ -2439,6 +2657,8 @@ impl HttpTransfer {
             true,
             None,
             None,
+            None,
+            false,
         )
     }
 
@@ -2465,6 +2685,8 @@ impl HttpTransfer {
             true,
             Some(ExactRangeRateLimitWait::Deadline(rate_limit_deadline)),
             None,
+            None,
+            false,
         )
     }
 
@@ -2495,6 +2717,8 @@ impl HttpTransfer {
             true,
             Some(ExactRangeRateLimitWait::Budget(rate_limit_wait_budget)),
             Some(rate_limit_waited),
+            None,
+            true,
         )
     }
 
@@ -2532,6 +2756,31 @@ impl HttpTransfer {
         cancelled: &(dyn Fn() -> bool + Sync),
         reserve_request: &dyn Fn() -> bool,
     ) -> ExactRangeSendOutcome {
+        self.send_resolved_exact_range_once_with_request_gate_bearer_and_direct_url(
+            asset,
+            start,
+            end_exclusive,
+            if_range,
+            runtime_bearer,
+            cancelled,
+            reserve_request,
+            None,
+        )
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_resolved_exact_range_once_with_request_gate_bearer_and_direct_url(
+        &self,
+        asset: &ResolvedAsset,
+        start: u64,
+        end_exclusive: u64,
+        if_range: &str,
+        runtime_bearer: Option<&SecretString>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        reserve_request: &dyn Fn() -> bool,
+        shared_direct_url: Option<&SharedDirectRangeUrl>,
+    ) -> ExactRangeSendOutcome {
         self.send_resolved_exact_range_inner(
             asset,
             start,
@@ -2545,6 +2794,8 @@ impl HttpTransfer {
             true,
             None,
             None,
+            shared_direct_url,
+            false,
         )
     }
 
@@ -2569,6 +2820,8 @@ impl HttpTransfer {
             true,
             None,
             None,
+            None,
+            false,
         )
     }
 
@@ -2598,6 +2851,8 @@ impl HttpTransfer {
             true,
             Some(ExactRangeRateLimitWait::Budget(rate_limit_wait_budget)),
             Some(rate_limit_waited),
+            None,
+            true,
         )
     }
 
@@ -2622,6 +2877,8 @@ impl HttpTransfer {
             false,
             None,
             None,
+            None,
+            false,
         )
     }
 
@@ -2648,6 +2905,8 @@ impl HttpTransfer {
             false,
             None,
             None,
+            None,
+            false,
         )
     }
 
@@ -2673,6 +2932,8 @@ impl HttpTransfer {
             false,
             None,
             None,
+            None,
+            false,
         )
     }
 
@@ -2692,6 +2953,8 @@ impl HttpTransfer {
         capture_trusted_redirect_evidence: bool,
         rate_limit_wait: Option<ExactRangeRateLimitWait>,
         mut rate_limit_waited: Option<&mut std::time::Duration>,
+        shared_direct_url: Option<&SharedDirectRangeUrl>,
+        warm_from_instance_cache: bool,
     ) -> ExactRangeSendOutcome {
         if asset.method() != ResolvedMethod::Get
             || start >= end_exclusive
@@ -2701,6 +2964,22 @@ impl HttpTransfer {
             return ExactRangeSendOutcome::ProtocolRejected { request_count: 0 };
         }
         let initial = asset.effective_url().clone();
+        let instance_direct_cache = if shared_direct_url.is_none()
+            && warm_from_instance_cache
+            && allow_redirects
+            && capture_trusted_redirect_evidence
+        {
+            Some(self.shared_direct_range_url_for(&initial))
+        } else {
+            None
+        };
+        let active_direct_cache = if allow_redirects && capture_trusted_redirect_evidence {
+            shared_direct_url
+                .or(instance_direct_cache.as_deref())
+                .filter(|cache| cache.matches_source(&initial))
+        } else {
+            None
+        };
         let mut request_count = 0_u64;
         let mut waited_within_wait_budget = std::time::Duration::ZERO;
         for attempt in 1..=maximum_attempts {
@@ -2710,6 +2989,40 @@ impl HttpTransfer {
             let mut current = initial.clone();
             let mut redirect_budget = RedirectBudget::default();
             let mut redirect_hop_index = 0_u8;
+            let mut used_cached_direct_url = false;
+            let mut seen_direct_generation = 0_u64;
+            let mut direct_auth_retried = false;
+            let mut is_resign_attempt = false;
+            let mut single_flight_refresh_guard: Option<std::sync::MutexGuard<'_, ()>> = None;
+            if let Some(cache) = active_direct_cache {
+                let (seen_gen, maybe_cached) = cache.snapshot();
+                if let Some(cached_url) = maybe_cached.filter(|url| {
+                    range_url_allowed(asset, url)
+                        && redirect_scheme_allowed(&initial, url)
+                        && !same_origin(&initial, url)
+                }) {
+                    current = cached_url;
+                    used_cached_direct_url = true;
+                    seen_direct_generation = seen_gen;
+                } else if !cache.is_no_redirect_direct() {
+                    let Some(guard) = cache.try_lock_refresh_interruptible(cancelled) else {
+                        return ExactRangeSendOutcome::Cancelled { request_count };
+                    };
+                    let (re_gen, re_cached) = cache.snapshot();
+                    if let Some(cached_url) = re_cached.filter(|url| {
+                        range_url_allowed(asset, url)
+                            && redirect_scheme_allowed(&initial, url)
+                            && !same_origin(&initial, url)
+                    }) {
+                        drop(guard);
+                        current = cached_url;
+                        used_cached_direct_url = true;
+                        seen_direct_generation = re_gen;
+                    } else if !cache.is_no_redirect_direct() {
+                        single_flight_refresh_guard = Some(guard);
+                    }
+                }
+            }
             let response = loop {
                 if cancelled() {
                     return ExactRangeSendOutcome::Cancelled { request_count };
@@ -2759,11 +3072,16 @@ impl HttpTransfer {
                 if crate::asset_resolver::bhoonidhi::pace_bhoonidhi_request(&current, cancelled) {
                     return ExactRangeSendOutcome::Cancelled { request_count };
                 }
-                let carries_asset_access = same_origin(&initial, &current)
-                    || (asset
-                        .host_policy()
-                        .is_some_and(|policy| policy.allows_authenticated_request_url(&current))
-                        && auth_allowed_redirect(&initial, &current));
+                // SECURITY INVARIANT: cached direct URLs (presigned S3/CloudFront)
+                // NEVER receive Authorization or Cookie headers.
+                let carries_asset_access = if used_cached_direct_url {
+                    false
+                } else {
+                    same_origin(&initial, &current)
+                        || (asset.host_policy().is_some_and(|policy| {
+                            policy.allows_authenticated_request_url(&current)
+                        }) && auth_allowed_redirect(&initial, &current))
+                };
                 let request_client = if carries_asset_access {
                     self.range_client()
                 } else {
@@ -2808,6 +3126,7 @@ impl HttpTransfer {
                 request_count = next_request_count;
                 let response = match builder.send() {
                     Ok(response) => {
+                        self.record_transport_success();
                         crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(
                             response.url(),
                             response.status().as_u16(),
@@ -2815,8 +3134,26 @@ impl HttpTransfer {
                         );
                         response
                     }
-                    Err(_) if attempt < maximum_attempts => break None,
+                    Err(error) if attempt < maximum_attempts => {
+                        self.record_transport_error_and_maybe_rebuild(
+                            error.is_connect() || error.is_timeout(),
+                        );
+                        if used_cached_direct_url {
+                            if let Some(cache) = active_direct_cache {
+                                cache.invalidate_if_generation(seen_direct_generation);
+                            }
+                        }
+                        break None;
+                    }
                     Err(error) => {
+                        self.record_transport_error_and_maybe_rebuild(
+                            error.is_connect() || error.is_timeout(),
+                        );
+                        if used_cached_direct_url {
+                            if let Some(cache) = active_direct_cache {
+                                cache.invalidate_if_generation(seen_direct_generation);
+                            }
+                        }
                         return ExactRangeSendOutcome::RetryableExhausted {
                             request_count,
                             diagnostic: ExactRangeTransportDiagnostic::from_request_error(&error),
@@ -2824,6 +3161,72 @@ impl HttpTransfer {
                     }
                 };
                 if !response.status().is_redirection() {
+                    if used_cached_direct_url
+                        && !direct_auth_retried
+                        && matches!(
+                            response.status(),
+                            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                        )
+                    {
+                        if let Some(cache) = active_direct_cache {
+                            drop(response);
+                            direct_auth_retried = true;
+                            let Some(guard) = cache.try_lock_refresh_interruptible(cancelled)
+                            else {
+                                return ExactRangeSendOutcome::Cancelled { request_count };
+                            };
+                            let (cur_gen, cur_url) = cache.snapshot();
+                            if cur_gen > seen_direct_generation {
+                                if let Some(refreshed_url) = cur_url.filter(|url| {
+                                    range_url_allowed(asset, url)
+                                        && redirect_scheme_allowed(&initial, url)
+                                        && !same_origin(&initial, url)
+                                }) {
+                                    drop(guard);
+                                    current = refreshed_url;
+                                    used_cached_direct_url = true;
+                                    seen_direct_generation = cur_gen;
+                                    redirect_budget = RedirectBudget::default();
+                                    redirect_hop_index = 0;
+                                    continue;
+                                }
+                            }
+                            cache.invalidate_if_generation(seen_direct_generation);
+                            single_flight_refresh_guard = Some(guard);
+                            current = initial.clone();
+                            used_cached_direct_url = false;
+                            is_resign_attempt = true;
+                            redirect_budget = RedirectBudget::default();
+                            redirect_hop_index = 0;
+                            continue;
+                        }
+                    }
+                    if let Some(cache) = active_direct_cache {
+                        if used_cached_direct_url {
+                            if response.status().is_success() {
+                                cache.record_direct_hit();
+                            }
+                        } else if redirect_hop_index > 0 {
+                            cache.record_redirect_hops(u64::from(redirect_hop_index));
+                            if response.status().is_success() {
+                                if !carries_asset_access && !same_origin(&initial, &current) {
+                                    cache.record_resolved(
+                                        &initial,
+                                        current.clone(),
+                                        is_resign_attempt,
+                                    );
+                                } else {
+                                    // Authenticated redirect targets (e.g. *.earthdatacloud.nasa.gov)
+                                    // and same-origin endpoints must NOT strip credentials and must
+                                    // NOT serialize concurrent workers behind `refresh_lock`.
+                                    cache.mark_no_redirect_direct();
+                                }
+                            }
+                        } else if response.status().is_success() {
+                            cache.mark_no_redirect_direct();
+                        }
+                    }
+                    drop(single_flight_refresh_guard.take());
                     break Some(response);
                 }
                 let response_status = response.status();
@@ -3043,11 +3446,12 @@ impl HttpTransfer {
                 }
             }
             let response = builder.send().map_err(|error| {
-                if error.is_connect() || error.is_timeout() || error.is_body() {
-                    self.rebuild_after_transport_error();
-                }
+                self.record_transport_error_and_maybe_rebuild(
+                    error.is_connect() || error.is_timeout(),
+                );
                 AttemptError::transport(error)
             })?;
+            self.record_transport_success();
             crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(
                 response.url(),
                 response.status().as_u16(),
@@ -13046,6 +13450,470 @@ mod tests {
         assert_eq!(fs::read(&destination).expect("read"), b"data");
         assert!(!saw_auth_on_target.load(Ordering::Acquire));
         assert!(!saw_cookie_on_target.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn transport_error_window_rebuilds_only_after_three_consecutive_connect_or_timeout_errors() {
+        let transfer = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 1,
+                backoff: Duration::ZERO,
+                timeout: Duration::from_secs(2),
+                ..TransferOptions::default()
+            },
+            super::ProxyPolicy::Direct,
+        )
+        .unwrap();
+
+        let _ = transfer.range_client();
+        assert!(transfer
+            .clients
+            .read()
+            .unwrap()
+            .range_client
+            .get()
+            .is_some());
+
+        // Body read errors must NEVER wipe healthy connection pools.
+        for _ in 0..5 {
+            transfer.record_transport_error_and_maybe_rebuild(false);
+        }
+        assert!(
+            transfer
+                .clients
+                .read()
+                .unwrap()
+                .range_client
+                .get()
+                .is_some(),
+            "body errors must not wipe pool"
+        );
+
+        // 1 or 2 consecutive connect/timeout errors must NOT rebuild.
+        transfer.record_transport_error_and_maybe_rebuild(true);
+        transfer.record_transport_error_and_maybe_rebuild(true);
+        assert!(
+            transfer
+                .clients
+                .read()
+                .unwrap()
+                .range_client
+                .get()
+                .is_some(),
+            "below threshold must not wipe pool"
+        );
+
+        // A single success resets the consecutive error window.
+        transfer.record_transport_success();
+        transfer.record_transport_error_and_maybe_rebuild(true);
+        transfer.record_transport_error_and_maybe_rebuild(true);
+        assert!(
+            transfer
+                .clients
+                .read()
+                .unwrap()
+                .range_client
+                .get()
+                .is_some(),
+            "reset after success must keep pool"
+        );
+
+        // The 3rd consecutive connect/timeout error within 3s triggers a rebuild.
+        transfer.record_transport_error_and_maybe_rebuild(true);
+        assert!(
+            transfer
+                .clients
+                .read()
+                .unwrap()
+                .range_client
+                .get()
+                .is_none(),
+            "3 consecutive connect/timeout errors must rebuild pool"
+        );
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn bench_nisar_v2_science_high_rtt_ab() {
+        use super::{ProxyPolicy, SecretString, SharedDirectRangeUrl, StatusCode};
+        use std::sync::atomic::AtomicU64;
+
+        fn spawn_redirect_hop(
+            delay: Duration,
+            target_url_fn: impl Fn(usize) -> String + Send + Sync + 'static,
+            hits: Arc<AtomicU64>,
+            stop: Arc<AtomicBool>,
+        ) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let mut threads = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let idx = hits.fetch_add(1, Ordering::AcqRel) as usize;
+                            let location = target_url_fn(idx);
+                            threads.push(thread::spawn(move || {
+                                let mut stream = stream;
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_nodelay(true);
+                                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                                loop {
+                                    let mut line = String::new();
+                                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                                        || line == "\r\n"
+                                    {
+                                        break;
+                                    }
+                                }
+                                thread::sleep(delay);
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.flush();
+                            }));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for t in threads {
+                    let _ = t.join();
+                }
+            });
+            (addr, handle)
+        }
+
+        let payload_len = 64_u64 * 1024;
+        let total_requests = 24_usize;
+        let s3_rtt = Duration::from_millis(60);
+        let hop_delay = Duration::from_millis(30);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let s3_hits = Arc::new(AtomicU64::new(0));
+        let s3_auth_leaks = Arc::new(AtomicU64::new(0));
+        let s3_cookie_leaks = Arc::new(AtomicU64::new(0));
+        let s3_inject_403_at = Arc::new(AtomicU64::new(u64::MAX));
+        let s3_injected_403 = Arc::new(AtomicBool::new(false));
+        let s3_inject_429 = Arc::new(AtomicBool::new(false));
+        let s3_body = Arc::new(vec![0x5a_u8; payload_len as usize]);
+
+        let s3_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        s3_listener.set_nonblocking(true).unwrap();
+        let s3_addr = s3_listener.local_addr().unwrap();
+        let s3_stop = Arc::clone(&stop);
+        let s3_hits_t = Arc::clone(&s3_hits);
+        let s3_auth_t = Arc::clone(&s3_auth_leaks);
+        let s3_cookie_t = Arc::clone(&s3_cookie_leaks);
+        let s3_403_at_t = Arc::clone(&s3_inject_403_at);
+        let s3_403_done_t = Arc::clone(&s3_injected_403);
+        let s3_429_t = Arc::clone(&s3_inject_429);
+        let s3_body_t = Arc::clone(&s3_body);
+        let s3_thread = thread::spawn(move || {
+            let mut threads = Vec::new();
+            while !s3_stop.load(Ordering::Acquire) {
+                match s3_listener.accept() {
+                    Ok((stream, _)) => {
+                        let hits = Arc::clone(&s3_hits_t);
+                        let auth_leaks = Arc::clone(&s3_auth_t);
+                        let cookie_leaks = Arc::clone(&s3_cookie_t);
+                        let inject_403_at = Arc::clone(&s3_403_at_t);
+                        let injected_403 = Arc::clone(&s3_403_done_t);
+                        let inject_429 = Arc::clone(&s3_429_t);
+                        let body = Arc::clone(&s3_body_t);
+                        threads.push(thread::spawn(move || {
+                            let mut stream = stream;
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut req_line = String::new();
+                            let _ = reader.read_line(&mut req_line);
+                            let is_v1 = req_line.contains("/s3/presigned ");
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                    break;
+                                }
+                                let lower = line.to_ascii_lowercase();
+                                if lower.starts_with("authorization:") {
+                                    auth_leaks.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if lower.starts_with("cookie:") {
+                                    cookie_leaks.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            let hit = hits.fetch_add(1, Ordering::AcqRel);
+                            if inject_429.swap(false, Ordering::AcqRel) {
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.flush();
+                                return;
+                            }
+                            let threshold = inject_403_at.load(Ordering::Acquire);
+                            if is_v1
+                                && hit >= threshold
+                                && !injected_403.swap(true, Ordering::AcqRel)
+                            {
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.flush();
+                                return;
+                            }
+                            thread::sleep(s3_rtt);
+                            let end = body.len() - 1;
+                            let total = body.len();
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: \"v2-bench\"\r\nContent-Range: bytes 0-{end}/{total}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.flush();
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for t in threads {
+                let _ = t.join();
+            }
+        });
+
+        let urs_hits = Arc::new(AtomicU64::new(0));
+        let (urs_addr, urs_thread) = spawn_redirect_hop(
+            hop_delay,
+            move |idx| {
+                if idx == 0 {
+                    format!("http://{s3_addr}/s3/presigned")
+                } else {
+                    format!("http://{s3_addr}/s3/presigned-v2")
+                }
+            },
+            Arc::clone(&urs_hits),
+            Arc::clone(&stop),
+        );
+        let asf_hits = Arc::new(AtomicU64::new(0));
+        let (asf_addr, asf_thread) = spawn_redirect_hop(
+            hop_delay,
+            move |_| format!("http://{urs_addr}/urs/auth"),
+            Arc::clone(&asf_hits),
+            Arc::clone(&stop),
+        );
+
+        let asf_url = format!("http://{asf_addr}/asf/granule.h5");
+        let transfer = Arc::new(
+            HttpTransfer::new_with_proxy_policy(
+                TransferOptions {
+                    max_attempts: 1,
+                    backoff: Duration::ZERO,
+                    timeout: Duration::from_secs(10),
+                    ..TransferOptions::default()
+                },
+                ProxyPolicy::Direct,
+            )
+            .unwrap(),
+        );
+        transfer
+            .cookie_jar
+            .add_cookie_str("asf-urs=top-secret-cookie", &Url::parse(&asf_url).unwrap());
+        let asset = Arc::new(
+            ResolvedAsset::new(&asf_url, ResolvedMethod::Get)
+                .unwrap()
+                .with_expected_size(Some(payload_len))
+                .with_host_policy(ResolvedHostPolicy::LoopbackFixture),
+        );
+        let bearer = SecretString::new("secret-earthdata-bearer".to_owned());
+
+        // Baseline A: serial, no SharedDirectRangeUrl (every request pays 302 chain + S3 RTT).
+        let serial_start = Instant::now();
+        for _ in 0..total_requests {
+            let outcome = transfer.send_resolved_exact_range_once_with_request_gate_and_bearer(
+                &asset,
+                0,
+                payload_len,
+                "\"v2-bench\"",
+                Some(&bearer),
+                &|| false,
+                &|| true,
+            );
+            match outcome {
+                ExactRangeSendOutcome::Response { mut response, .. } => {
+                    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                    let mut buf = Vec::new();
+                    response.read_to_end(&mut buf).unwrap();
+                    assert_eq!(buf.len() as u64, payload_len);
+                }
+                other => panic!("serial baseline failed: {}", outcome_kind(&other)),
+            }
+        }
+        let serial_elapsed = serial_start.elapsed();
+        let serial_asf_hits = asf_hits.load(Ordering::Acquire);
+        assert_eq!(serial_asf_hits, total_requests as u64);
+
+        // Reset counters and run Optimized B: 8 workers + SharedDirectRangeUrl + mid-transfer 403 re-sign.
+        asf_hits.store(0, Ordering::Release);
+        urs_hits.store(0, Ordering::Release);
+        s3_hits.store(0, Ordering::Release);
+        s3_inject_403_at.store(10, Ordering::Release);
+        s3_injected_403.store(false, Ordering::Release);
+        let shared_direct = Arc::new(SharedDirectRangeUrl::new(asset.effective_url().clone()));
+
+        let opt_start = Instant::now();
+        let remaining = std::sync::atomic::AtomicUsize::new(total_requests);
+        let in_flight = std::sync::atomic::AtomicUsize::new(0);
+        let max_in_flight = std::sync::atomic::AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let transfer_ref = &transfer;
+                let asset_ref = &asset;
+                let shared_ref = &shared_direct;
+                let bearer_ref = &bearer;
+                let rem_ref = &remaining;
+                let in_flight_ref = &in_flight;
+                let max_in_flight_ref = &max_in_flight;
+                handles.push(scope.spawn(move || loop {
+                    let mut cur_rem = rem_ref.load(Ordering::Acquire);
+                    let claimed = loop {
+                        if cur_rem == 0 {
+                            break false;
+                        }
+                        match rem_ref.compare_exchange_weak(
+                            cur_rem,
+                            cur_rem - 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break true,
+                            Err(actual) => cur_rem = actual,
+                        }
+                    };
+                    if !claimed {
+                        break;
+                    }
+                    let cur = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    let mut m = max_in_flight_ref.load(Ordering::Relaxed);
+                    while cur > m {
+                        match max_in_flight_ref.compare_exchange_weak(
+                            m,
+                            cur,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => m = actual,
+                        }
+                    }
+                    let outcome = transfer_ref
+                        .send_resolved_exact_range_once_with_request_gate_bearer_and_direct_url(
+                            asset_ref,
+                            0,
+                            payload_len,
+                            "\"v2-bench\"",
+                            Some(bearer_ref),
+                            &|| false,
+                            &|| true,
+                            Some(shared_ref),
+                        );
+                    in_flight_ref.fetch_sub(1, Ordering::AcqRel);
+                    match outcome {
+                        ExactRangeSendOutcome::Response { mut response, .. } => {
+                            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                            let mut buf = Vec::new();
+                            response.read_to_end(&mut buf).unwrap();
+                            assert_eq!(buf.len() as u64, payload_len);
+                        }
+                        other => panic!("optimized request failed: {}", outcome_kind(&other)),
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let opt_elapsed = opt_start.elapsed();
+        let opt_asf_hits = asf_hits.load(Ordering::Acquire);
+
+        // Verify 429 Retry-After header parsing without pool wipeout.
+        let _ = transfer.range_client();
+        s3_inject_429.store(true, Ordering::Release);
+        match transfer.send_resolved_exact_range_once_with_request_gate_bearer_and_direct_url(
+            &asset,
+            0,
+            payload_len,
+            "\"v2-bench\"",
+            Some(&bearer),
+            &|| false,
+            &|| true,
+            Some(&shared_direct),
+        ) {
+            ExactRangeSendOutcome::RetryableExhausted { diagnostic, .. } => {
+                assert_eq!(diagnostic.http_status, Some(429));
+                assert_eq!(diagnostic.retry_after, Some(Duration::from_secs(1)));
+            }
+            other => panic!(
+                "expected 429 RetryableExhausted, got {}",
+                outcome_kind(&other)
+            ),
+        }
+        assert!(
+            transfer
+                .clients
+                .read()
+                .unwrap()
+                .range_client
+                .get()
+                .is_some(),
+            "single 429 must not wipe healthy connection pool"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = asf_thread.join();
+        let _ = urs_thread.join();
+        let _ = s3_thread.join();
+
+        let speedup = serial_elapsed.as_secs_f64() / opt_elapsed.as_secs_f64().max(0.001);
+        eprintln!(
+            "item187_high_rtt_ab serial_ms={} opt_ms={} speedup={speedup:.2}x serial_asf_redirects={serial_asf_hits} opt_asf_redirects={opt_asf_hits} direct_hits={} resigns={}",
+            serial_elapsed.as_millis(),
+            opt_elapsed.as_millis(),
+            shared_direct.direct_url_hits(),
+            shared_direct.resign_count(),
+        );
+        assert_eq!(
+            s3_auth_leaks.load(Ordering::Acquire),
+            0,
+            "Authorization header leaked to S3 presigned URL"
+        );
+        assert_eq!(
+            s3_cookie_leaks.load(Ordering::Acquire),
+            0,
+            "Cookie header leaked to S3 presigned URL"
+        );
+        assert!(
+            opt_asf_hits <= 2,
+            "expected <= 2 single-flight 302 chains (initial + 1 re-sign), got {opt_asf_hits}"
+        );
+        assert_eq!(shared_direct.resign_count(), 1);
+        assert!(shared_direct.direct_url_hits() >= (total_requests as u64).saturating_sub(2));
+        assert!(
+            max_in_flight.load(Ordering::Acquire) > 1,
+            "expected concurrent direct S3 requests (> 1 in flight)"
+        );
+        assert!(
+            opt_elapsed < serial_elapsed,
+            "expected optimized run faster than serial baseline (serial={serial_elapsed:?}, opt={opt_elapsed:?}, speedup={speedup:.2}x)"
+        );
     }
 }
 
