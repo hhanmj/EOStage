@@ -110,10 +110,10 @@ NEW_SKILL_METADATA: list[dict] = [
         "badge": "内置",
         "author": "EOStage",
         "license": "Apache-2.0",
-        "version": "1.1.0",
+        "version": "1.3.0",
         "slashCommand": "/eo-analysis-recipes",
-        "shortDescriptionZh": "涵盖 83 项 GEE Python 云端算子（含 Cloud Score+、Dynamic World、LandTrendr/CCDC）与 16 项本地 GeoTIFF 统计配方。",
-        "overviewZh": "集成 83 项 Google Earth Engine 云端分析配方（Sentinel-1/2、Cloud Score+、Dynamic World、Landsat RSEI 生态指数、MODIS GPP/NPP、Sentinel-5P 大气 NO2、ERA5-Land 气候距平、TerraClimate、LandTrendr/CCDC 与服务端 Join）及 16 项本地 GeoTIFF 分块流式统计配方，共 99 项即用卡片。",
+        "shortDescriptionZh": "涵盖 83 项 GEE Python 云端算子（含 Cloud Score+、Dynamic World、LandTrendr/CCDC 与科学护栏）及 16 项本地 GeoTIFF 统计配方。",
+        "overviewZh": "集成 83 项 Google Earth Engine 云端分析配方（含与 EOStage 现有云端分析工具对接的科学定标、像元级去云、线性功率滤波与直接分块导出规范）及 16 项本地 GeoTIFF 分块流式统计配方，共 99 项即用卡片。",
         "sharedComponents": ["native-gis-runtime"],
         "sharedComponentNote": "配合内置 GEE 云端计算工具或本机 GDAL/PROJ 运行时",
         "workbenchTool": "gee_cloud_analyze",
@@ -226,9 +226,9 @@ BUNDLE_ALL_TEXT_IDS = {
 
 PARTIAL_METADATA_OVERRIDES: dict[str, dict] = {
     "gee-textbook-cookbook": {
-        "version": "1.2.0",
-        "shortDescriptionZh": "系统讲解 GEE 云端架构、Cloud Score+ 与 SCL 选型、谐波与趋势对比、Olofsson 无偏面积估计及 EECU 配额、跨传感器协调、QA 缩放与 DAG 排错 15 篇规程。",
-        "overviewZh": "面向 Google Earth Engine Python 开发与遥感科学方法学的统一手册（5 章方法学教材 + 10 张工程实战守则卡）：覆盖光学去云与基线对齐、谐波回归与趋势/断点选型、空间独立交叉验证与 Olofsson (2014) 无偏面积、水文地形与预演分块导出，以及 EECU 配额控制、多传感器 QA/定标矩阵、S1 线性功率边界、数据血缘台账与服务端 DAG 性能调优；与 99 项即用配方库 eo-analysis-recipes 互补。",
+        "version": "1.4.0",
+        "shortDescriptionZh": "系统讲解 GEE 云端架构、Cloud Score+ 与 SCL 选型、谐波与趋势对比、Olofsson 无偏面积估计及 EECU 配额、自愈重试、论文制图与五大科学护栏 17 篇规程。",
+        "overviewZh": "面向 Google Earth Engine Python 与云端分析的统一手册（5 章方法学教材 + 12 张工程实战守则卡）：覆盖光学去云与基线对齐、谐波回归与趋势/断点选型、空间独立交叉验证与 Olofsson (2014) 无偏面积、水文地形与预演分块导出，以及 EECU 150h 配额与 tileScale/空集合/429 恢复原则、论文级制图规范与五大负向科学护栏；与 99 项即用配方库 eo-analysis-recipes 互补。",
     },
     "sar-insar-textbook": {
         "version": "1.2.0",

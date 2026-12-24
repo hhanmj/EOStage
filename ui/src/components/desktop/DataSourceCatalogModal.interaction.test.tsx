@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { render, cleanup, fireEvent } from "../../test-utils/render-harness";
-import { within } from "@testing-library/react";
+import { within, waitFor } from "@testing-library/react";
 import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
 import { ManualWorkbench, type ManualWorkbenchProps } from "./ManualWorkbench";
 import type { SourceDescriptor } from "@/shell/api/types";
@@ -358,7 +358,7 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
   });
 
   // 8. 工作台集成：数据源卡片展示、点击打开弹窗及 Ctrl+K 全局快捷键唤起
-  await suite.test("8. ManualWorkbench 数据源卡片展示快捷键提示，点击或按下 Ctrl+K 唤起弹窗", () => {
+  await suite.test("8. ManualWorkbench 数据源卡片展示快捷键提示，点击或按下 Ctrl+K 唤起弹窗", async () => {
     let selectedSource: string | null = null;
 
     const props: ManualWorkbenchProps = {
@@ -446,9 +446,9 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
     // 默认弹窗未打开
     assert.strictEqual(queryByTestId("data-source-catalog-modal"), null);
 
-    // 点击卡片打开弹窗
+    // 点击卡片打开弹窗（DataSourceCatalogModal 已转为 React.lazy 异步加载）
     fireEvent.click(card);
-    assert.ok(getByTestId("data-source-catalog-modal"));
+    await waitFor(() => assert.ok(getByTestId("data-source-catalog-modal")));
 
     // 按 Escape 关闭
     fireEvent.keyDown(window, { key: "Escape" });
@@ -456,7 +456,7 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
 
     // 按 Ctrl+K 全局快捷键打开
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    assert.ok(getByTestId("data-source-catalog-modal"));
+    await waitFor(() => assert.ok(getByTestId("data-source-catalog-modal")));
   });
 
   // 9. 提升后的 GACOS/精密轨道在「全部主数据」中可选，且 GEE 公共数据集双向同步至工作台

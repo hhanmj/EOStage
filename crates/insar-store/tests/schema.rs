@@ -62,7 +62,10 @@ fn new_database_migrates_atomically_and_sets_durable_pragmas() {
     assert_eq!(health.journal_mode.to_ascii_lowercase(), "wal");
     assert!(health.foreign_keys);
     assert!(health.busy_timeout_millis >= 5_000);
-    assert_eq!(health.synchronous, 2, "SQLite FULL synchronous is required");
+    assert_eq!(
+        health.synchronous, 1,
+        "SQLite NORMAL synchronous is required in WAL mode"
+    );
 
     let expected = [
         "administrative_boundary_cache",
@@ -963,8 +966,8 @@ fn schema_42_and_43_verify_triggers_and_protocol_and_fail_closed_on_incomplete_s
     let database = TempDatabase::new("schema-42-43");
     {
         let store = TaskStore::open(database.path()).unwrap();
-        assert_eq!(STORE_SCHEMA_VERSION, 45);
-        assert_eq!(store.health().unwrap().schema_version, 45);
+        assert_eq!(STORE_SCHEMA_VERSION, 46);
+        assert_eq!(store.health().unwrap().schema_version, 46);
     }
 
     let connection = Connection::open(database.path()).unwrap();
@@ -989,7 +992,7 @@ fn schema_42_and_43_verify_triggers_and_protocol_and_fail_closed_on_incomplete_s
     connection.pragma_update(None, "user_version", 41).unwrap();
     drop(connection);
     let reopened = TaskStore::open_existing(database.path()).unwrap();
-    assert_eq!(reopened.health().unwrap().schema_version, 45);
+    assert_eq!(reopened.health().unwrap().schema_version, 46);
     drop(reopened);
 
     // Experimental schema 43 missing a reservation trigger fails closed on both open_existing and open_verification_read_only.
@@ -1056,7 +1059,7 @@ fn schema_42_and_43_verify_triggers_and_protocol_and_fail_closed_on_incomplete_s
     connection.pragma_update(None, "user_version", 42).unwrap();
     drop(connection);
     let repaired = TaskStore::open_existing(altered_trigger.path()).unwrap();
-    assert_eq!(repaired.health().unwrap().schema_version, 45);
+    assert_eq!(repaired.health().unwrap().schema_version, 46);
     drop(repaired);
 
     // A schema 42 database missing task_events fails closed instead of silently recreating the authority table.

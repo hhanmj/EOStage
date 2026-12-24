@@ -1795,6 +1795,8 @@ mod tests {
             unit: "NDVI".to_owned(),
             stats: json!({"mean": 0.4}),
             data_layer_record: None,
+            reproducible_script: None,
+            reproducible_script_sha256: None,
             healing_log: Vec::new(),
             estimated_eecu_seconds: None,
             expression_dag: None,

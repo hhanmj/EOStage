@@ -7226,3 +7226,66 @@ fn real_f015_write_and_validate_v2_on_output_dir() {
         }
     }
 }
+
+#[test]
+fn bounded_band_pipeline_preserves_order_and_propagates_cancellation() {
+    let in_flight = std::sync::atomic::AtomicUsize::new(0);
+    let peak_in_flight = std::sync::atomic::AtomicUsize::new(0);
+    let mut written: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let writer_thread_id = std::thread::current().id();
+    super::run_bounded_band_pipeline(
+        10,
+        3,
+        &|| false,
+        |start, end| {
+            let current = in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            peak_in_flight.fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+            Ok((start..end).collect::<Vec<usize>>())
+        },
+        |start, end, band| {
+            assert_eq!(
+                std::thread::current().id(),
+                writer_thread_id,
+                "HDF5 write callback must stay on the single writer thread"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            written.push((start, end, band));
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .expect("bounded band pipeline should succeed");
+    assert!(
+        peak_in_flight.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+        "rendezvous pipeline must never buffer more than 2 bands in flight"
+    );
+
+    assert_eq!(
+        written,
+        vec![
+            (0, 3, vec![0, 1, 2]),
+            (3, 6, vec![3, 4, 5]),
+            (6, 9, vec![6, 7, 8]),
+            (9, 10, vec![9]),
+        ]
+    );
+
+    let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+    let mut seen_before_cancel = 0usize;
+    let err = super::run_bounded_band_pipeline(
+        20,
+        2,
+        &|| cancel_flag.load(std::sync::atomic::Ordering::SeqCst),
+        |start, end| Ok((start..end).collect::<Vec<usize>>()),
+        |_start, _end, _band| {
+            seen_before_cancel += 1;
+            if seen_before_cancel == 2 {
+                cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        },
+    )
+    .expect_err("cancellation should stop streaming band pipeline");
+    assert_eq!(err, super::NisarSubsetWriteError::Cancelled);
+    assert!(seen_before_cancel < 10);
+}

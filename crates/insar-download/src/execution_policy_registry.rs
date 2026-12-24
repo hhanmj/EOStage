@@ -336,7 +336,16 @@ impl CatalogExecutionPolicyRegistry {
         if definition.policy_id == NISAR_RESOLVER_POLICY_ID_V1
             || definition.policy_id == NISAR_RESOLVER_POLICY_ID_V2
         {
-            let expected_short_name = if definition.policy_id == NISAR_RESOLVER_POLICY_ID_V2
+            let overlay_short_name =
+                insar_provider::asf::nisar_catalog::nisar_product_catalog_active()
+                    .iter()
+                    .find(|record| {
+                        record.profile_id.as_deref() == Some(input.collection_profile_id)
+                    })
+                    .map(|record| record.short_name.clone());
+            let expected_short_name = if let Some(ref short_name) = overlay_short_name {
+                short_name.as_str()
+            } else if definition.policy_id == NISAR_RESOLVER_POLICY_ID_V2
                 && input.collection_profile_id == NISAR_VALIDATED_PROFILE_ID
             {
                 NISAR_VALIDATED_COLLECTION_SHORT_NAME

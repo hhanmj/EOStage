@@ -222,6 +222,10 @@ pub const HOST_VISION_PREFIX: &str = "[host-vision]";
 /// to plain text while preserving user-uploaded multimodal messages untouched.
 pub const MAX_LIVE_HOST_VISION_IMAGES: usize = 2;
 
+/// Maximum number of strictly read-only, side-effect-free tool calls executed
+/// concurrently within a single agent step batch.
+pub const MAX_PARALLEL_READ_TOOLS: usize = 6;
+
 /// W3a implements this trait: it alone checks tool catalog, tier, approval and run records.
 pub trait Dispatcher: Sync {
     fn execute<'a>(
@@ -242,6 +246,21 @@ pub trait Dispatcher: Sync {
         false
     }
 
+    /// Returns `true` only when `call` is strictly read-only, side-effect-free,
+    /// does not require user approval or workspace mutation, and is safe to
+    /// execute concurrently with other parallel-safe read-only calls in the
+    /// same step. Any call returning `false` acts as a strict safety barrier:
+    /// all preceding read-only calls finish and commit in order before this
+    /// call runs sequentially.
+    fn is_parallel_safe_read_tool(&self, _call: &ToolCall) -> bool {
+        false
+    }
+
+    /// Hook invoked after a contiguous parallel-safe read-only batch completes
+    /// (and before any subsequent barrier call starts), allowing the host to
+    /// flush or propagate batch-level state such as `web_tainted`.
+    fn on_read_batch_complete(&self, _calls: &[ToolCall]) {}
+
     /// Drains synthetic `[host-vision]` multimodal messages queued during the
     /// just-completed assistant step. Called strictly after all tool calls in
     /// the step finish so parallel `tool_result` / `functionResponse` entries
@@ -249,6 +268,38 @@ pub trait Dispatcher: Sync {
     fn take_pending_vision_messages(&self) -> Vec<Message> {
         Vec::new()
     }
+}
+
+enum ToolCallBatch<'a> {
+    ParallelRead(Vec<&'a ToolCall>),
+    Sequential(&'a ToolCall),
+}
+
+/// Partitions consecutive tool calls into contiguous parallel-safe read-only
+/// batches separated by sequential safety barriers (write/mutating/approval/
+/// workspace-mutating/download-plan calls).
+fn partition_tool_call_batches<'a, D: Dispatcher + ?Sized>(
+    calls: &'a [ToolCall],
+    dispatcher: &D,
+) -> Vec<ToolCallBatch<'a>> {
+    let mut batches: Vec<ToolCallBatch<'a>> = Vec::new();
+    let mut current_reads: Vec<&'a ToolCall> = Vec::new();
+    for call in calls {
+        if dispatcher.is_parallel_safe_read_tool(call) {
+            current_reads.push(call);
+        } else {
+            if !current_reads.is_empty() {
+                batches.push(ToolCallBatch::ParallelRead(std::mem::take(
+                    &mut current_reads,
+                )));
+            }
+            batches.push(ToolCallBatch::Sequential(call));
+        }
+    }
+    if !current_reads.is_empty() {
+        batches.push(ToolCallBatch::ParallelRead(current_reads));
+    }
+    batches
 }
 
 fn is_host_vision_multimodal(msg: &Message) -> Option<(String, usize)> {
@@ -1337,39 +1388,156 @@ impl AgentLoop {
                 role: "assistant_tool_calls".into(),
                 content: serde_json::json!({"text": clean_assistant_text, "tool_calls": normalized_calls}).to_string(),
             });
-            for call in &normalized_calls {
-                if cancel.is_cancelled() {
-                    return Err(with_checkpoint(
-                        ModelError::new(ErrorKind::Cancelled, None),
-                        checkpoint,
-                    ));
+            for batch in partition_tool_call_batches(&normalized_calls, dispatcher) {
+                match batch {
+                    ToolCallBatch::Sequential(call) => {
+                        if cancel.is_cancelled() {
+                            return Err(with_checkpoint(
+                                ModelError::new(ErrorKind::Cancelled, None),
+                                checkpoint,
+                            ));
+                        }
+                        if !tools.iter().any(|tool| tool.name == call.name)
+                            && !dispatcher.accepts_unoffered_calls()
+                        {
+                            return Err(with_checkpoint(
+                                ModelError::new(ErrorKind::ToolNotOffered, None),
+                                checkpoint,
+                            ));
+                        }
+                        checkpoint.pending_call = Some(call.clone());
+                        let mut result =
+                            dispatcher
+                                .execute(call, cancel)
+                                .await
+                                .map_err(|mut error| {
+                                    error.checkpoint = Some(Box::new(checkpoint.clone()));
+                                    error
+                                })?;
+                        if first_read_repeat_allowed {
+                            append_read_repeat_guidance(&mut result);
+                        }
+                        checkpoint.pending_call = None;
+                        checkpoint.messages.push(Message {
+                            role: "tool".into(),
+                            content: serde_json::json!({"id": call.id, "result": privacy::scrub(&result)})
+                                .to_string(),
+                        });
+                        checkpoint.tool_results.push(result);
+                    }
+                    ToolCallBatch::ParallelRead(read_batch) if read_batch.len() == 1 => {
+                        let call = read_batch[0];
+                        if cancel.is_cancelled() {
+                            return Err(with_checkpoint(
+                                ModelError::new(ErrorKind::Cancelled, None),
+                                checkpoint,
+                            ));
+                        }
+                        if !tools.iter().any(|tool| tool.name == call.name)
+                            && !dispatcher.accepts_unoffered_calls()
+                        {
+                            return Err(with_checkpoint(
+                                ModelError::new(ErrorKind::ToolNotOffered, None),
+                                checkpoint,
+                            ));
+                        }
+                        checkpoint.pending_call = Some(call.clone());
+                        let mut result =
+                            dispatcher
+                                .execute(call, cancel)
+                                .await
+                                .map_err(|mut error| {
+                                    dispatcher.on_read_batch_complete(std::slice::from_ref(call));
+                                    error.checkpoint = Some(Box::new(checkpoint.clone()));
+                                    error
+                                })?;
+                        if first_read_repeat_allowed {
+                            append_read_repeat_guidance(&mut result);
+                        }
+                        checkpoint.pending_call = None;
+                        checkpoint.messages.push(Message {
+                            role: "tool".into(),
+                            content: serde_json::json!({"id": call.id, "result": privacy::scrub(&result)})
+                                .to_string(),
+                        });
+                        checkpoint.tool_results.push(result);
+                        dispatcher.on_read_batch_complete(std::slice::from_ref(call));
+                    }
+                    ToolCallBatch::ParallelRead(read_batch) => {
+                        if cancel.is_cancelled() {
+                            return Err(with_checkpoint(
+                                ModelError::new(ErrorKind::Cancelled, None),
+                                checkpoint,
+                            ));
+                        }
+                        for call in &read_batch {
+                            if !tools.iter().any(|tool| tool.name == call.name)
+                                && !dispatcher.accepts_unoffered_calls()
+                            {
+                                return Err(with_checkpoint(
+                                    ModelError::new(ErrorKind::ToolNotOffered, None),
+                                    checkpoint,
+                                ));
+                            }
+                        }
+                        checkpoint.pending_call = read_batch.first().map(|c| (*c).clone());
+                        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
+                            MAX_PARALLEL_READ_TOOLS,
+                        ));
+                        let futures = read_batch.iter().enumerate().map(|(idx, call)| {
+                            let sem = std::sync::Arc::clone(&semaphore);
+                            async move {
+                                let _permit = match sem.acquire_owned().await {
+                                    Ok(permit) => permit,
+                                    Err(_) => {
+                                        return (
+                                            idx,
+                                            Err(ModelError::new(ErrorKind::Cancelled, None)),
+                                        )
+                                    }
+                                };
+                                if cancel.is_cancelled() {
+                                    return (idx, Err(ModelError::new(ErrorKind::Cancelled, None)));
+                                }
+                                let res = dispatcher.execute(call, cancel).await;
+                                (idx, res)
+                            }
+                        });
+                        let mut outcomes = futures_util::future::join_all(futures).await;
+                        outcomes.sort_by_key(|(idx, _)| *idx);
+                        let batch_owned: Vec<ToolCall> =
+                            read_batch.iter().map(|c| (*c).clone()).collect();
+                        let mut first_error: Option<(usize, ModelError)> = None;
+                        for (idx, outcome) in outcomes {
+                            let call = read_batch[idx];
+                            match outcome {
+                                Ok(mut result) => {
+                                    if first_read_repeat_allowed {
+                                        append_read_repeat_guidance(&mut result);
+                                    }
+                                    checkpoint.messages.push(Message {
+                                        role: "tool".into(),
+                                        content: serde_json::json!({"id": call.id, "result": privacy::scrub(&result)})
+                                            .to_string(),
+                                    });
+                                    checkpoint.tool_results.push(result);
+                                }
+                                Err(error) => {
+                                    if first_error.is_none() {
+                                        first_error = Some((idx, error));
+                                    }
+                                }
+                            }
+                        }
+                        dispatcher.on_read_batch_complete(&batch_owned);
+                        if let Some((idx, mut error)) = first_error {
+                            checkpoint.pending_call = Some(read_batch[idx].clone());
+                            error.checkpoint = Some(Box::new(checkpoint.clone()));
+                            return Err(error);
+                        }
+                        checkpoint.pending_call = None;
+                    }
                 }
-                if !tools.iter().any(|tool| tool.name == call.name)
-                    && !dispatcher.accepts_unoffered_calls()
-                {
-                    return Err(with_checkpoint(
-                        ModelError::new(ErrorKind::ToolNotOffered, None),
-                        checkpoint,
-                    ));
-                }
-                checkpoint.pending_call = Some(call.clone());
-                let mut result = dispatcher
-                    .execute(call, cancel)
-                    .await
-                    .map_err(|mut error| {
-                        error.checkpoint = Some(Box::new(checkpoint.clone()));
-                        error
-                    })?;
-                if first_read_repeat_allowed {
-                    append_read_repeat_guidance(&mut result);
-                }
-                checkpoint.pending_call = None;
-                checkpoint.messages.push(Message {
-                    role: "tool".into(),
-                    content: serde_json::json!({"id": call.id, "result": privacy::scrub(&result)})
-                        .to_string(),
-                });
-                checkpoint.tool_results.push(result);
             }
             let pending_vision = dispatcher.take_pending_vision_messages();
             if !pending_vision.is_empty() {
@@ -1384,5 +1552,462 @@ impl AgentLoop {
             ModelError::new(ErrorKind::StepLimit, None),
             checkpoint,
         ))
+    }
+}
+
+#[cfg(test)]
+mod parallel_fanout_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct ScriptedModel {
+        turns: Mutex<Vec<Completion>>,
+    }
+
+    impl ScriptedModel {
+        fn new(turns: Vec<Completion>) -> Self {
+            Self {
+                turns: Mutex::new(turns),
+            }
+        }
+    }
+
+    impl Model for ScriptedModel {
+        fn complete<'a>(
+            &'a self,
+            _messages: &'a [Message],
+            _tools: &'a [ToolDescription],
+            _cancel: &'a CancellationToken,
+            _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+        ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>> {
+            let next = self.turns.lock().unwrap().remove(0);
+            Box::pin(async move { Ok(next) })
+        }
+
+        fn request_body(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDescription],
+        ) -> Option<Result<Value, ModelError>> {
+            None
+        }
+    }
+
+    struct TimedParallelDispatcher {
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
+        web_tainted: AtomicBool,
+        batch_complete_calls: AtomicUsize,
+        read_completions_before_write: AtomicUsize,
+        write_saw_web_taint: AtomicBool,
+        write_completed: AtomicBool,
+        post_write_reads_saw_write_done: AtomicUsize,
+        completed_reads: AtomicUsize,
+    }
+
+    impl TimedParallelDispatcher {
+        fn new() -> Self {
+            Self {
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
+                web_tainted: AtomicBool::new(false),
+                batch_complete_calls: AtomicUsize::new(0),
+                read_completions_before_write: AtomicUsize::new(0),
+                write_saw_web_taint: AtomicBool::new(false),
+                write_completed: AtomicBool::new(false),
+                post_write_reads_saw_write_done: AtomicUsize::new(0),
+                completed_reads: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Dispatcher for TimedParallelDispatcher {
+        fn is_parallel_safe_read_tool(&self, call: &ToolCall) -> bool {
+            matches!(call.name.as_str(), "read_tool" | "web_search" | "web_fetch")
+        }
+
+        fn on_read_batch_complete(&self, calls: &[ToolCall]) {
+            self.batch_complete_calls.fetch_add(1, Ordering::AcqRel);
+            if calls
+                .iter()
+                .any(|c| matches!(c.name.as_str(), "web_search" | "web_fetch"))
+            {
+                self.web_tainted.store(true, Ordering::Release);
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
+            let name = call.name.clone();
+            let id = call.id.clone();
+            let delay_ms = call
+                .arguments
+                .get("delay_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let seq = call
+                .arguments
+                .get("seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            Box::pin(async move {
+                let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak_in_flight.fetch_max(cur, Ordering::AcqRel);
+                if name == "write_tool" {
+                    self.read_completions_before_write.store(
+                        self.completed_reads.load(Ordering::Acquire),
+                        Ordering::Release,
+                    );
+                    self.write_saw_web_taint
+                        .store(self.web_tainted.load(Ordering::Acquire), Ordering::Release);
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    self.write_completed.store(true, Ordering::Release);
+                } else {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    if matches!(name.as_str(), "web_search" | "web_fetch") {
+                        self.web_tainted.store(true, Ordering::Release);
+                    }
+                    if self.write_completed.load(Ordering::Acquire) {
+                        self.post_write_reads_saw_write_done
+                            .fetch_add(1, Ordering::AcqRel);
+                    }
+                    self.completed_reads.fetch_add(1, Ordering::AcqRel);
+                }
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                Ok(serde_json::json!({"ok": true, "id": id, "name": name, "seq": seq}))
+            })
+        }
+    }
+
+    fn make_tool(name: &str) -> ToolDescription {
+        ToolDescription {
+            name: name.into(),
+            description: name.into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    fn initial_checkpoint(user_text: &str) -> Checkpoint {
+        Checkpoint::new(vec![Message {
+            role: "user".into(),
+            content: user_text.into(),
+        }])
+    }
+
+    #[tokio::test]
+    async fn parallel_read_only_tools_fan_out_under_500ms_and_preserve_order() {
+        let calls: Vec<ToolCall> = (0..5)
+            .map(|i| ToolCall {
+                id: format!("call_{i}"),
+                name: "read_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 300 - i * 5, "seq": i}),
+            })
+            .collect();
+        let model = ScriptedModel::new(vec![
+            Completion {
+                tool_calls: calls,
+                ..Completion::default()
+            },
+            Completion {
+                text: "all done".into(),
+                ..Completion::default()
+            },
+        ]);
+        let dispatcher = Arc::new(TimedParallelDispatcher::new());
+        let agent = AgentLoop { max_steps: 4 };
+        let cancel = CancellationToken::new();
+        let tools = vec![make_tool("read_tool")];
+
+        let started = Instant::now();
+        let outcome = agent
+            .run(
+                &model,
+                dispatcher.as_ref(),
+                &tools,
+                initial_checkpoint("run 5 reads"),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .expect("parallel fan-out run should succeed");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "5 x 300ms parallel read-only tools should finish in <500ms, got {:?}",
+            elapsed
+        );
+        assert_eq!(dispatcher.peak_in_flight.load(Ordering::Acquire), 5);
+        assert_eq!(outcome.checkpoint.tool_results.len(), 5);
+        for (i, res) in outcome.checkpoint.tool_results.iter().enumerate() {
+            assert_eq!(res["seq"], serde_json::json!(i));
+            assert_eq!(res["id"], serde_json::json!(format!("call_{i}")));
+        }
+        let tool_msg_ids: Vec<String> = outcome
+            .checkpoint
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| {
+                serde_json::from_str::<Value>(&m.content).unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            tool_msg_ids,
+            vec!["call_0", "call_1", "call_2", "call_3", "call_4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_read_only_tools_respect_concurrency_cap_of_6() {
+        let calls: Vec<ToolCall> = (0..10)
+            .map(|i| ToolCall {
+                id: format!("cap_{i}"),
+                name: "read_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 40, "seq": i}),
+            })
+            .collect();
+        let model = ScriptedModel::new(vec![
+            Completion {
+                tool_calls: calls,
+                ..Completion::default()
+            },
+            Completion {
+                text: "capped done".into(),
+                ..Completion::default()
+            },
+        ]);
+        let dispatcher = Arc::new(TimedParallelDispatcher::new());
+        let agent = AgentLoop { max_steps: 4 };
+        let cancel = CancellationToken::new();
+        let tools = vec![make_tool("read_tool")];
+
+        let outcome = agent
+            .run(
+                &model,
+                dispatcher.as_ref(),
+                &tools,
+                initial_checkpoint("run 10 reads"),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .expect("capped parallel run should succeed");
+        let peak = dispatcher.peak_in_flight.load(Ordering::Acquire);
+        assert!(
+            peak <= MAX_PARALLEL_READ_TOOLS,
+            "peak concurrency {peak} exceeded cap {MAX_PARALLEL_READ_TOOLS}"
+        );
+        assert!(peak >= 2, "expected concurrent execution, peak was {peak}");
+        assert_eq!(outcome.checkpoint.tool_results.len(), 10);
+        for (i, res) in outcome.checkpoint.tool_results.iter().enumerate() {
+            assert_eq!(res["seq"], serde_json::json!(i));
+        }
+    }
+
+    #[tokio::test]
+    async fn write_barrier_and_web_taint_propagation_safety() {
+        let calls = vec![
+            ToolCall {
+                id: "c0".into(),
+                name: "read_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 40, "seq": 0}),
+            },
+            ToolCall {
+                id: "c1".into(),
+                name: "web_search".into(),
+                arguments: serde_json::json!({"delay_ms": 60, "seq": 1}),
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "write_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 30, "seq": 2}),
+            },
+            ToolCall {
+                id: "c3".into(),
+                name: "read_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 20, "seq": 3}),
+            },
+            ToolCall {
+                id: "c4".into(),
+                name: "read_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 20, "seq": 4}),
+            },
+        ];
+        let model = ScriptedModel::new(vec![
+            Completion {
+                tool_calls: calls,
+                ..Completion::default()
+            },
+            Completion {
+                text: "barrier verified".into(),
+                ..Completion::default()
+            },
+        ]);
+        let dispatcher = Arc::new(TimedParallelDispatcher::new());
+        let agent = AgentLoop { max_steps: 4 };
+        let cancel = CancellationToken::new();
+        let tools = vec![
+            make_tool("read_tool"),
+            make_tool("web_search"),
+            make_tool("write_tool"),
+        ];
+
+        let outcome = agent
+            .run(
+                &model,
+                dispatcher.as_ref(),
+                &tools,
+                initial_checkpoint("verify barrier"),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .expect("barrier run should succeed");
+
+        assert_eq!(
+            dispatcher
+                .read_completions_before_write
+                .load(Ordering::Acquire),
+            2,
+            "both preceding read/web tools must finish before write barrier starts"
+        );
+        assert!(
+            dispatcher.write_saw_web_taint.load(Ordering::Acquire),
+            "write barrier must observe web_tainted propagated from preceding web_search"
+        );
+        assert_eq!(
+            dispatcher
+                .post_write_reads_saw_write_done
+                .load(Ordering::Acquire),
+            2,
+            "post-barrier reads must only run after write barrier completes"
+        );
+        assert_eq!(
+            dispatcher.batch_complete_calls.load(Ordering::Acquire),
+            2,
+            "expected on_read_batch_complete for pre-write and post-write read batches"
+        );
+        let seqs: Vec<u64> = outcome
+            .checkpoint
+            .tool_results
+            .iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4]);
+    }
+
+    struct FailingFirstReadDispatcher {
+        batch_complete_calls: AtomicUsize,
+    }
+
+    impl Dispatcher for FailingFirstReadDispatcher {
+        fn is_parallel_safe_read_tool(&self, call: &ToolCall) -> bool {
+            call.name == "read_tool" || call.name == "web_search"
+        }
+
+        fn on_read_batch_complete(&self, _calls: &[ToolCall]) {
+            self.batch_complete_calls.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
+            let seq = call.arguments["seq"].as_u64().unwrap_or(0);
+            let fail = call.arguments["fail"].as_bool().unwrap_or(false);
+            let delay_ms = call.arguments["delay_ms"].as_u64().unwrap_or(0);
+            Box::pin(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if fail {
+                    Err(ModelError::new(ErrorKind::Cancelled, None))
+                } else {
+                    Ok(serde_json::json!({"ok": true, "seq": seq}))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_batch_error_preserves_completed_sibling_results_in_checkpoint() {
+        let calls = vec![
+            ToolCall {
+                id: "c0".into(),
+                name: "read_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 40, "seq": 0, "fail": true}),
+            },
+            ToolCall {
+                id: "c1".into(),
+                name: "read_tool".into(),
+                arguments: serde_json::json!({"delay_ms": 10, "seq": 1}),
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "web_search".into(),
+                arguments: serde_json::json!({"delay_ms": 15, "seq": 2}),
+            },
+        ];
+        let model = ScriptedModel::new(vec![Completion {
+            tool_calls: calls,
+            ..Completion::default()
+        }]);
+        let dispatcher = FailingFirstReadDispatcher {
+            batch_complete_calls: AtomicUsize::new(0),
+        };
+        let agent = AgentLoop { max_steps: 4 };
+        let cancel = CancellationToken::new();
+        let tools = vec![make_tool("read_tool"), make_tool("web_search")];
+
+        let err = agent
+            .run(
+                &model,
+                &dispatcher,
+                &tools,
+                initial_checkpoint("mid-batch cancel"),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .expect_err("first failing sibling must fail the run");
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert_eq!(dispatcher.batch_complete_calls.load(Ordering::Acquire), 1);
+
+        let cp = err.checkpoint.expect("checkpoint must be attached");
+        assert_eq!(
+            cp.pending_call.as_ref().map(|c| c.id.as_str()),
+            Some("c0"),
+            "pending_call should point to the first failing call"
+        );
+        let saved_seqs: Vec<u64> = cp
+            .tool_results
+            .iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(saved_seqs, vec![1, 2]);
+        let tool_msg_ids: Vec<String> = cp
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| {
+                let parsed: Value = serde_json::from_str(&m.content).unwrap();
+                parsed["id"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(tool_msg_ids, vec!["c1", "c2"]);
     }
 }

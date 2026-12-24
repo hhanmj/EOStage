@@ -1,6 +1,8 @@
 import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
 import { emitTopToast } from "../ui/TopCenterToast.tsx";
-import React, { useState, useEffect, useId, useMemo, useRef } from "react";
+import React, { useCallback, useState, useEffect, useId, useMemo, useRef } from "react";
+import { useVirtualList } from "../../lib/useVirtualList.ts";
+import { useSharedSecondNow } from "../../lib/sharedSecondTicker.ts";
 import {
   ChevronRight,
   HardDrive,
@@ -417,7 +419,7 @@ function sceneProgressBarFill(status: TaskLifecycleStatus): string {
   }
 }
 
-export function DownloadTaskRow({
+export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   task,
   compact = false,
   canRetryFallback,
@@ -1227,7 +1229,7 @@ export function DownloadTaskRow({
   });
   const liveSynthSeqRef = useRef(1_000_000_000);
   const [cooldownUntilMs, setCooldownUntilMs] = useState<number>(0);
-  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
+  const cooldownNowMs = useSharedSecondNow(isActiveTaskForLiveRefresh && cooldownUntilMs > 0);
   const isBhoonidhiTask = useMemo(() => {
     const providerText = `${task.provider ?? ""} ${task.source_provider_id ?? ""} ${task.dataset ?? ""}`.toLowerCase();
     if (providerText.includes("bhoonidhi") || providerText.includes("isro")) return true;
@@ -1301,24 +1303,18 @@ export function DownloadTaskRow({
           typeof payload.cooldown_until_ms === "number" && payload.cooldown_until_ms > 0
             ? payload.cooldown_until_ms
             : Date.now() + remSecs * 1000;
-        setCooldownNowMs(Date.now());
         setCooldownUntilMs(untilMs);
       },
     );
   }, [isActiveTaskForLiveRefresh, isBhoonidhiTask, task.task_id]);
   useEffect(() => {
-    if (!isActiveTaskForLiveRefresh || cooldownUntilMs <= Date.now()) {
+    if (!isActiveTaskForLiveRefresh || cooldownUntilMs <= 0) {
       return;
     }
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      setCooldownNowMs(now);
-      if (cooldownUntilMs <= now) {
-        setCooldownUntilMs(0);
-      }
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [isActiveTaskForLiveRefresh, cooldownUntilMs]);
+    if (cooldownUntilMs <= cooldownNowMs) {
+      setCooldownUntilMs(0);
+    }
+  }, [isActiveTaskForLiveRefresh, cooldownUntilMs, cooldownNowMs]);
   const cooldownRemainingSecs =
     isActiveTaskForLiveRefresh && cooldownUntilMs > cooldownNowMs
       ? Math.max(1, Math.ceil((cooldownUntilMs - cooldownNowMs) / 1000))
@@ -1760,6 +1756,64 @@ export function DownloadTaskRow({
       : null;
 
   const pauseLine = pauseReasonLine(task.pause_reason);
+
+  const expandedPanelRef = useRef<HTMLDivElement | null>(null);
+  const [expandedPanelEl, setExpandedPanelEl] = useState<HTMLDivElement | null>(null);
+  const setExpandedPanelRef = useCallback((el: HTMLDivElement | null) => {
+    expandedPanelRef.current = el;
+    setExpandedPanelEl((prev) => (prev === el ? prev : el));
+  }, []);
+  const expandedSceneItemsCount = detailExpanded && sceneItems ? sceneItems.length : 0;
+  const expandedSceneIdsCount =
+    detailExpanded && (!sceneItems || sceneItems.length === 0) && task.scene_ids
+      ? task.scene_ids.length
+      : 0;
+  const estimateExpandedSceneItemSize = useCallback(
+    (index: number) => {
+      const item = sceneItems?.[index];
+      if (!item) return 32;
+      return item.failure?.reason_zh ? 52 : 32;
+    },
+    [sceneItems],
+  );
+  const getExpandedSceneItemKey = useCallback(
+    (index: number) => {
+      const item = sceneItems?.[index];
+      if (!item) return index;
+      return item.is_burst_asset && item.burst_group_key
+        ? `scene:burst:${item.burst_group_key}`
+        : `scene:${item.item_id ?? item.scene_id}`;
+    },
+    [sceneItems],
+  );
+  const expandedSceneVirtualList = useVirtualList({
+    count: expandedSceneItemsCount,
+    getScrollElement: () => expandedPanelRef.current,
+    scrollElement: expandedPanelEl,
+    estimateSize: estimateExpandedSceneItemSize,
+    getItemKey: getExpandedSceneItemKey,
+    overscan: 6,
+    gap: 2,
+    fallbackViewportHeight: 256,
+  });
+  const estimateExpandedSceneIdSize = useCallback(() => 28, []);
+  const getExpandedSceneIdKey = useCallback(
+    (index: number) => {
+      const id = task.scene_ids?.[index];
+      return id ? `${id}-${index}` : index;
+    },
+    [task.scene_ids],
+  );
+  const expandedSceneIdsVirtualList = useVirtualList({
+    count: expandedSceneIdsCount,
+    getScrollElement: () => expandedPanelRef.current,
+    scrollElement: expandedPanelEl,
+    estimateSize: estimateExpandedSceneIdSize,
+    getItemKey: getExpandedSceneIdKey,
+    overscan: 6,
+    gap: 2,
+    fallbackViewportHeight: 256,
+  });
 
   return (
     <div
@@ -2258,7 +2312,7 @@ export function DownloadTaskRow({
 
       {/* 展开的分景进度面板 */}
       {detailExpanded && (
-        <div id={panelId} role="list" aria-label={t(orbitTasks.length > 0 ? "downloads.row.orbitList" : "downloads.row.sceneList")} className="mt-1 mb-2 ml-6 rounded-[10px] bg-sp-surface-muted/70 p-1.5 max-h-64 overflow-y-auto overflow-x-hidden space-y-0.5">
+        <div id={panelId} ref={setExpandedPanelRef} role="list" aria-label={t(orbitTasks.length > 0 ? "downloads.row.orbitList" : "downloads.row.sceneList")} className="mt-1 mb-2 ml-6 rounded-[10px] bg-sp-surface-muted/70 p-1.5 max-h-64 overflow-y-auto overflow-x-hidden space-y-0.5">
           <TaskConflictCleanup task={task} expanded={detailExpanded} />
           {isCurrentScenePageError && scenePageError && (
             <div
@@ -2292,7 +2346,16 @@ export function DownloadTaskRow({
             </div>
           ) : sceneItems && sceneItems.length > 0 ? (
             <>
-              {sceneItems.map((sourceItem) => {
+              <div
+                style={{
+                  height: expandedSceneVirtualList.totalSize,
+                  position: "relative",
+                  width: "100%",
+                }}
+              >
+              {expandedSceneVirtualList.virtualItems.map((vItem) => {
+                const sourceItem = sceneItems[vItem.index];
+                if (!sourceItem) return null;
                 const parentPausedTask = task.status === "paused";
                 const parentPaused = parentPausedTask && ["queued", "running", "paused"].includes(sourceItem.status);
                 const item = parentPaused ? { ...sourceItem, status: "paused" as const } : sourceItem;
@@ -2328,7 +2391,17 @@ export function DownloadTaskRow({
                     ? `scene:burst:${item.burst_group_key}`
                     : `scene:${item.item_id ?? item.scene_id}`;
                 return (
-                  <React.Fragment key={rowKey}>
+                  <div
+                    key={rowKey}
+                    ref={(el) => expandedSceneVirtualList.measureElement(vItem.index, el)}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      transform: `translateY(${vItem.start}px)`,
+                    }}
+                  >
                     <div
                       role="listitem"
                       className="sp-row-compact flex flex-col gap-0.5 rounded-sp-sm px-2 py-1 text-xs transition-colors duration-fast ease-sp hover:bg-sp-hover"
@@ -2614,9 +2687,10 @@ export function DownloadTaskRow({
                       })()}
                     </div>
                     {orbitRowsForScene(item.scene_id)}
-                  </React.Fragment>
+                  </div>
                 );
               })}
+              </div>
               {orbitPageMessages()}
               {currentScenePage && currentScenePage.hiddenCount > 0 && (
                 <div className="pt-1 px-2 text-xs text-sp-text-muted">
@@ -2635,18 +2709,38 @@ export function DownloadTaskRow({
                   total: task.items_count || task.scene_ids.length,
                 })}
               </div>
-              {task.scene_ids.map((id) => {
-                const readableId = formatReadableSceneId(id) || id;
-                return (
-                <div key={id} className="flex h-7 items-center gap-2.5 rounded-sp-sm px-2 text-xs hover:bg-sp-hover transition-colors duration-fast ease-sp">
-                  <span className="h-1.5 w-1.5 rounded-full bg-sp-text-disabled shrink-0" />
-                  <MiddleTruncateText
-                    text={readableId}
-                    className="font-mono text-xs flex-1 text-sp-text"
-                  />
-                </div>
-                );
-              })}
+              <div
+                style={{
+                  height: expandedSceneIdsVirtualList.totalSize,
+                  position: "relative",
+                  width: "100%",
+                }}
+              >
+                {expandedSceneIdsVirtualList.virtualItems.map((vItem) => {
+                  const id = task.scene_ids![vItem.index];
+                  if (!id) return null;
+                  const readableId = formatReadableSceneId(id) || id;
+                  return (
+                    <div
+                      key={vItem.key}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${vItem.start}px)`,
+                      }}
+                      className="flex h-7 items-center gap-2.5 rounded-sp-sm px-2 text-xs hover:bg-sp-hover transition-colors duration-fast ease-sp"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-sp-text-disabled shrink-0" />
+                      <MiddleTruncateText
+                        text={readableId}
+                        className="font-mono text-xs flex-1 text-sp-text"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
               {orbitPageMessages()}
             </>
           ) : detailExpanded &&
@@ -2676,4 +2770,4 @@ export function DownloadTaskRow({
       )}
     </div>
   );
-}
+});

@@ -2034,6 +2034,10 @@ fn throttled_pause_longer_than_stall_window_resumes_without_false_stall() {
     let expected_sha = sha256_hex(&payload);
     let server = RangeHttpServer::start(Arc::clone(&payload), "etag-tpause", true, None);
 
+    // Use a stall window well above Windows 15.6 ms timer ticks and hold the
+    // pause for > 2.5x stall_window after workers deterministically park.
+    let stall_window = Duration::from_millis(250);
+    let pause_hold = Duration::from_millis(650);
     let limiter = Arc::new(BandwidthLimiter::new(16 * 1024));
     let transfer = HttpTransfer::new(TransferOptions {
         max_attempts: 1,
@@ -2046,7 +2050,7 @@ fn throttled_pause_longer_than_stall_window_resumes_without_false_stall() {
     .with_per_file_segments(2)
     .with_segment_threshold_bytes(16 * 1024)
     .with_bandwidth_limiter(Arc::clone(&limiter))
-    .with_stall_watchdog(true, 128 * 1024, Duration::from_millis(80), 2)
+    .with_stall_watchdog(true, 128 * 1024, stall_window, 2)
     .with_ssd_staging(false, false, None);
 
     let req = TransferRequest::new(
@@ -2061,16 +2065,33 @@ fn throttled_pause_longer_than_stall_window_resumes_without_false_stall() {
     let paused_flag = Arc::new(AtomicBool::new(false));
     let paused_cb = Arc::clone(&paused_flag);
     let triggered = Arc::new(AtomicBool::new(false));
-    let triggered_cb = Arc::clone(&triggered);
+    let (pause_tx, pause_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let limiter_resume = Arc::clone(&limiter);
-    let unpauser = thread::spawn(move || {
-        while !triggered_cb.load(Ordering::Acquire) {
+    let unpauser = thread::spawn(move || -> bool {
+        if pause_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+            return false;
+        }
+        // Deterministically wait until all active segment workers have observed
+        // paused() and dropped their stream guards to park in the pause loop.
+        let parked_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut parked = false;
+        while std::time::Instant::now() < parked_deadline {
+            if limiter_resume.active_streams() == 0 {
+                parked = true;
+                break;
+            }
             thread::sleep(Duration::from_millis(5));
         }
-        // Hold paused for > 2.5x stall_window while workers wait inside rate limiter.
-        thread::sleep(Duration::from_millis(220));
+        if !parked {
+            limiter_resume.set_limit_bps(0);
+            paused_cb.store(false, Ordering::Release);
+            return false;
+        }
+        // Hold paused for > 2.5x stall_window while workers stay parked.
+        thread::sleep(pause_hold);
         limiter_resume.set_limit_bps(0);
         paused_cb.store(false, Ordering::Release);
+        true
     });
 
     let res = transfer.download(
@@ -2081,13 +2102,19 @@ fn throttled_pause_longer_than_stall_window_resumes_without_false_stall() {
             if let insar_download::TransferUpdate::Progress(p) = upd {
                 if p.bytes_completed >= 8 * 1024 && !triggered.swap(true, Ordering::AcqRel) {
                     paused_flag.store(true, Ordering::Release);
+                    let _ = pause_tx.try_send(());
                 }
             }
         },
     );
-    unpauser.join().unwrap();
+    drop(pause_tx);
+    let paused_and_held = unpauser.join().unwrap();
     let _ = server.finish();
 
+    assert!(
+        paused_and_held,
+        "download must reach pause state and park active workers before resuming"
+    );
     assert_eq!(
         res.outcome,
         DownloadOutcome::Completed,

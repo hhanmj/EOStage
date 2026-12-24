@@ -1436,26 +1436,36 @@ pub async fn application_record_source_view_batch(
 }
 
 #[tauri::command]
-pub fn application_provider_capabilities(
+pub async fn application_provider_capabilities(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<ProviderCapabilitiesResponse, ShellError> {
     validate_application_window(&window)?;
-    state.provider_capabilities().map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .provider_capabilities()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 /// Read-only typed capability projection. It does not search, authenticate,
 /// download, mutate Store state, or alter product policy.
 #[tauri::command]
-pub fn application_effective_capability(
+pub async fn application_effective_capability(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     capability_id: String,
 ) -> Result<Option<EffectiveCapabilityStatus>, ShellError> {
     validate_application_window(&window)?;
-    state
-        .effective_capability(&capability_id)
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .effective_capability(&capability_id)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1630,12 +1640,18 @@ pub async fn application_account_session_statuses(
 }
 
 #[tauri::command]
-pub fn application_cdse_session_status(
+pub async fn application_cdse_session_status(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<CdseSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    state.cdse_session_status().map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .cdse_session_status()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1664,7 +1680,10 @@ pub fn application_cdse_login(
             totp,
         }
     };
-    state.cdse_login(request).map_err(application_error)
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
+    let status = state.cdse_login(request).map_err(application_error)?;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1673,7 +1692,10 @@ pub fn application_cdse_logout(
     state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<CdseSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    state.cdse_logout().map_err(application_error)
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
+    let status = state.cdse_logout().map_err(application_error)?;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1768,12 +1790,18 @@ pub async fn application_sentinel2_map_preview(
 }
 
 #[tauri::command]
-pub fn application_usgs_session_status(
+pub async fn application_usgs_session_status(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<UsgsM2mDesktopSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    state.usgs_m2m_session_status().map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .usgs_m2m_session_status()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1803,6 +1831,8 @@ pub async fn application_usgs_login(
                 application_token,
             }
         };
+        invalidate_credential_status_cache();
+        let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
         app.state::<ApplicationServiceState>()
             .usgs_m2m_login(request)
             .map_err(application_error)
@@ -1818,6 +1848,8 @@ pub async fn application_usgs_logout(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        invalidate_credential_status_cache();
+        let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
         app.state::<ApplicationServiceState>()
             .usgs_m2m_logout()
             .map_err(application_error)
@@ -1925,8 +1957,239 @@ pub struct DesktopEarthdataAuth {
     pub message: &'static str,
 }
 
-fn credential_status_payload() -> DesktopCredentialStatus {
-    let earthdata = desktop_earthdata_status();
+use crate::application::{current_netrc_metadata_fingerprint, NetrcFingerprintEntry};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CredentialEnvKey {
+    vault_path: Option<String>,
+    local_app_data: Option<String>,
+    home: Option<String>,
+    isolate_empty_keychain: Option<String>,
+    earthdata_env_digest: [u8; 32],
+    netrc_fingerprint: Vec<NetrcFingerprintEntry>,
+}
+
+fn current_credential_env_key() -> CredentialEnvKey {
+    use sha2::Digest as _;
+    let env_opt = |name: &str| std::env::var(name).ok();
+    let vault_path = env_opt("EOSTAGE_MAC_CREDENTIAL_VAULT_PATH");
+    let local_app_data = env_opt("LOCALAPPDATA");
+    let home = env_opt("HOME");
+    let isolate_empty_keychain = env_opt("EOSTAGE_ISOLATE_EMPTY_KEYCHAIN");
+
+    let mut hasher = sha2::Sha256::new();
+    let token_present = env_opt("EARTHDATA_TOKEN").is_some_and(|v| !v.trim().is_empty());
+    hasher.update([u8::from(token_present)]);
+    let username = env_opt("INSAR_EARTHDATA_USERNAME")
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_default();
+    hasher.update((username.len() as u64).to_le_bytes());
+    hasher.update(username.as_bytes());
+    let password_present = env_opt("INSAR_EARTHDATA_PASSWORD").is_some_and(|v| !v.is_empty());
+    hasher.update([u8::from(password_present)]);
+    let earthdata_env_digest: [u8; 32] = hasher.finalize().into();
+
+    let netrc_fingerprint = current_netrc_metadata_fingerprint();
+
+    CredentialEnvKey {
+        vault_path,
+        local_app_data,
+        home,
+        isolate_empty_keychain,
+        earthdata_env_digest,
+        netrc_fingerprint,
+    }
+}
+
+fn credential_status_is_cacheable(status: &DesktopCredentialStatus) -> bool {
+    ![
+        status.earthdata.as_str(),
+        status.cdse.as_str(),
+        status.usgs.as_str(),
+        status.bhoonidhi.as_str(),
+        status.opentopography.as_str(),
+        status.gacos.as_str(),
+    ]
+    .contains(&"unavailable")
+}
+
+struct CachedCredentialSnapshot {
+    generation: u64,
+    env_key: CredentialEnvKey,
+    status: DesktopCredentialStatus,
+}
+
+struct SingleflightResetGuard<'a> {
+    loading: &'a std::sync::Mutex<bool>,
+    load_done: &'a std::sync::Condvar,
+}
+
+impl Drop for SingleflightResetGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .loading
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = false;
+        self.load_done.notify_all();
+    }
+}
+
+struct CredentialStatusCache {
+    generation: std::sync::atomic::AtomicU64,
+    snapshot: std::sync::RwLock<Option<CachedCredentialSnapshot>>,
+    loading: std::sync::Mutex<bool>,
+    load_done: std::sync::Condvar,
+}
+
+impl CredentialStatusCache {
+    const fn new() -> Self {
+        Self {
+            generation: std::sync::atomic::AtomicU64::new(0),
+            snapshot: std::sync::RwLock::new(None),
+            loading: std::sync::Mutex::new(false),
+            load_done: std::sync::Condvar::new(),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    fn try_get_cached(
+        &self,
+        gen: u64,
+        env_key: &CredentialEnvKey,
+    ) -> Option<DesktopCredentialStatus> {
+        let guard = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_ref().and_then(|cached| {
+            (cached.generation == gen && &cached.env_key == env_key).then(|| cached.status.clone())
+        })
+    }
+
+    fn get_or_load(
+        &self,
+        env_key_fn: impl Fn() -> CredentialEnvKey,
+        loader: impl FnOnce() -> DesktopCredentialStatus,
+    ) -> DesktopCredentialStatus {
+        let env_key = env_key_fn();
+        let gen = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(status) = self.try_get_cached(gen, &env_key) {
+            return status;
+        }
+
+        // Singleflight coordination: concurrent cold misses share one parallel
+        // 6-way OS Keychain load instead of spawning 6 * N threads.
+        let mut loading_guard = self
+            .loading
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *loading_guard {
+            loading_guard = self
+                .load_done
+                .wait(loading_guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next_env_key = env_key_fn();
+            let next_gen = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(status) = self.try_get_cached(next_gen, &next_env_key) {
+                return status;
+            }
+        }
+
+        let load_env_key = env_key_fn();
+        let load_gen = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(status) = self.try_get_cached(load_gen, &load_env_key) {
+            return status;
+        }
+        *loading_guard = true;
+        drop(loading_guard);
+        let _reset = SingleflightResetGuard {
+            loading: &self.loading,
+            load_done: &self.load_done,
+        };
+
+        let fresh = loader();
+        if credential_status_is_cacheable(&fresh)
+            && self.generation.load(std::sync::atomic::Ordering::SeqCst) == load_gen
+            && env_key_fn() == load_env_key
+        {
+            let mut guard = self
+                .snapshot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.generation.load(std::sync::atomic::Ordering::SeqCst) == load_gen {
+                *guard = Some(CachedCredentialSnapshot {
+                    generation: load_gen,
+                    env_key: load_env_key,
+                    status: fresh.clone(),
+                });
+            }
+        }
+        fresh
+    }
+}
+
+struct InvalidateCredentialCacheOnDrop;
+
+impl Drop for InvalidateCredentialCacheOnDrop {
+    fn drop(&mut self) {
+        invalidate_credential_status_cache();
+    }
+}
+
+static CREDENTIAL_STATUS_CACHE: CredentialStatusCache = CredentialStatusCache::new();
+
+pub(crate) fn invalidate_credential_status_cache() {
+    CREDENTIAL_STATUS_CACHE.invalidate();
+}
+
+fn load_credential_status_parallel<F1, F2, F3, F4, F5, F6>(
+    earthdata_fn: F1,
+    cdse_fn: F2,
+    usgs_fn: F3,
+    bhoonidhi_fn: F4,
+    opentopography_fn: F5,
+    gacos_fn: F6,
+) -> DesktopCredentialStatus
+where
+    F1: FnOnce() -> String + Send,
+    F2: FnOnce() -> String + Send,
+    F3: FnOnce() -> String + Send,
+    F4: FnOnce() -> String + Send,
+    F5: FnOnce() -> String + Send,
+    F6: FnOnce() -> String + Send,
+{
+    let (earthdata, cdse, usgs, bhoonidhi, opentopography, gacos) = std::thread::scope(|scope| {
+        let h_earthdata = scope.spawn(earthdata_fn);
+        let h_cdse = scope.spawn(cdse_fn);
+        let h_usgs = scope.spawn(usgs_fn);
+        let h_bhoonidhi = scope.spawn(bhoonidhi_fn);
+        let h_opentopography = scope.spawn(opentopography_fn);
+        let h_gacos = scope.spawn(gacos_fn);
+        (
+            h_earthdata
+                .join()
+                .unwrap_or_else(|_| "unavailable".to_owned()),
+            h_cdse.join().unwrap_or_else(|_| "unavailable".to_owned()),
+            h_usgs.join().unwrap_or_else(|_| "unavailable".to_owned()),
+            h_bhoonidhi
+                .join()
+                .unwrap_or_else(|_| "unavailable".to_owned()),
+            h_opentopography
+                .join()
+                .unwrap_or_else(|_| "unavailable".to_owned()),
+            h_gacos.join().unwrap_or_else(|_| "unavailable".to_owned()),
+        )
+    });
     let mode = if earthdata == "token" || earthdata == "env-token" {
         "token"
     } else if earthdata.starts_with("login:") {
@@ -1938,8 +2201,8 @@ fn credential_status_payload() -> DesktopCredentialStatus {
     };
     DesktopCredentialStatus {
         ok: true,
-        cdse: desktop_cdse_status(),
-        usgs: desktop_usgs_status(),
+        cdse,
+        usgs,
         earthdata,
         earthdata_input: DesktopEarthdataInput {
             mode,
@@ -1947,10 +2210,23 @@ fn credential_status_payload() -> DesktopCredentialStatus {
             username: "",
             password: "",
         },
-        bhoonidhi: desktop_bhoonidhi_status(),
-        opentopography: desktop_opentopography_status(),
-        gacos: desktop_gacos_status(),
+        bhoonidhi,
+        opentopography,
+        gacos,
     }
+}
+
+fn credential_status_payload() -> DesktopCredentialStatus {
+    CREDENTIAL_STATUS_CACHE.get_or_load(current_credential_env_key, || {
+        load_credential_status_parallel(
+            desktop_earthdata_status,
+            desktop_cdse_status,
+            desktop_usgs_status,
+            desktop_bhoonidhi_status,
+            desktop_opentopography_status,
+            desktop_gacos_status,
+        )
+    })
 }
 
 fn credential_error(error: DesktopCredentialError) -> ShellError {
@@ -1958,6 +2234,7 @@ fn credential_error(error: DesktopCredentialError) -> ShellError {
 }
 
 fn credential_mutation(removed: bool) -> DesktopCredentialMutation {
+    invalidate_credential_status_cache();
     DesktopCredentialMutation {
         ok: true,
         status: credential_status_payload(),
@@ -1989,15 +2266,18 @@ pub async fn credential_bhoonidhi_auth(window: tauri::WebviewWindow) -> Result<V
 }
 
 #[tauri::command]
-pub fn credential_bhoonidhi_session_status(
+pub async fn credential_bhoonidhi_session_status(
     window: tauri::WebviewWindow,
 ) -> Result<BhoonidhiDesktopSessionStatus, ShellError> {
     validate_application_window(&window)?;
-    window
-        .app_handle()
-        .state::<ApplicationServiceState>()
-        .bhoonidhi_session_status()
-        .map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .bhoonidhi_session_status()
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[cfg(feature = "bhoonidhi-auth-revoke-acceptance")]
@@ -2130,6 +2410,8 @@ pub async fn credential_update_field(
 ) -> Result<DesktopCredentialEditAcknowledgement, ShellError> {
     validate_application_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
+        invalidate_credential_status_cache();
+        let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
         insar_download::update_desktop_credential_field(field, value).map_err(credential_error)?;
         Ok(DesktopCredentialEditAcknowledgement { ok: true })
     })
@@ -2253,6 +2535,8 @@ pub fn credential_save_cdse_login(
     password: String,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     store_desktop_cdse_login(&username, &password).map_err(credential_error)?;
     Ok(credential_mutation(false))
 }
@@ -2262,6 +2546,8 @@ pub fn credential_clear_cdse(
     window: tauri::WebviewWindow,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     let removed = clear_desktop_cdse().map_err(credential_error)?;
     Ok(credential_mutation(removed))
 }
@@ -2273,6 +2559,8 @@ pub fn credential_save_usgs_login(
     application_token: String,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     store_desktop_usgs_login(&username, &application_token).map_err(credential_error)?;
     Ok(credential_mutation(false))
 }
@@ -2282,6 +2570,8 @@ pub fn credential_clear_usgs(
     window: tauri::WebviewWindow,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     let removed = clear_desktop_usgs().map_err(credential_error)?;
     Ok(credential_mutation(removed))
 }
@@ -2293,6 +2583,8 @@ pub fn credential_save_earthdata_token(
     token: String,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     store_desktop_earthdata_token(&token).map_err(credential_error)?;
     state.earthdata_credentials_changed();
     Ok(credential_mutation(false))
@@ -2306,6 +2598,8 @@ pub fn credential_save_earthdata_login(
     password: String,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     store_desktop_earthdata_login(&username, &password).map_err(credential_error)?;
     state.earthdata_credentials_changed();
     Ok(credential_mutation(false))
@@ -2317,6 +2611,8 @@ pub fn credential_clear_earthdata(
     state: tauri::State<'_, ApplicationServiceState>,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     let removed = clear_desktop_earthdata().map_err(credential_error)?;
     state.earthdata_credentials_changed();
     Ok(credential_mutation(removed))
@@ -2329,6 +2625,8 @@ pub fn credential_save_bhoonidhi_login(
     password: String,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     store_desktop_bhoonidhi_login(&username, &password).map_err(credential_error)?;
     Ok(credential_mutation(false))
 }
@@ -2338,6 +2636,8 @@ pub fn credential_clear_bhoonidhi(
     window: tauri::WebviewWindow,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     let removed = clear_desktop_bhoonidhi().map_err(credential_error)?;
     Ok(credential_mutation(removed))
 }
@@ -2348,6 +2648,8 @@ pub fn credential_save_opentopography_key(
     api_key: String,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     store_desktop_opentopography_key(&api_key).map_err(credential_error)?;
     Ok(credential_mutation(false))
 }
@@ -2357,6 +2659,8 @@ pub fn credential_clear_opentopography_key(
     window: tauri::WebviewWindow,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     let removed = clear_desktop_opentopography_key().map_err(credential_error)?;
     Ok(credential_mutation(removed))
 }
@@ -2367,6 +2671,8 @@ pub fn credential_save_gacos_email(
     email: String,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     store_desktop_gacos_email(&email).map_err(credential_error)?;
     Ok(credential_mutation(false))
 }
@@ -2376,6 +2682,8 @@ pub fn credential_clear_gacos_email(
     window: tauri::WebviewWindow,
 ) -> Result<DesktopCredentialMutation, ShellError> {
     validate_application_window(&window)?;
+    invalidate_credential_status_cache();
+    let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     let removed = clear_desktop_gacos_email().map_err(credential_error)?;
     Ok(credential_mutation(removed))
 }
@@ -3806,6 +4114,7 @@ fn application_error_base(error: insar_application_service::ApplicationServiceEr
                 message_key: "application_service.dem_native_gis_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                update_error: None,
                 diagnostic_context: None,
             };
         }
@@ -3815,6 +4124,7 @@ fn application_error_base(error: insar_application_service::ApplicationServiceEr
                 message_key: "application_service.dem_credential_unavailable".to_owned(),
                 context: Some((*capability).to_owned()),
                 diagnostic: None,
+                update_error: None,
                 diagnostic_context: None,
             };
         }
@@ -5829,11 +6139,15 @@ pub async fn eostage_account_logout(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        invalidate_credential_status_cache();
+        let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
         let host_state = app.state::<AgentHostState>();
         let application = host_state.application().clone();
-        crate::eostage_account::account_logout(&application, &host_state).map_err(|msg| {
-            ShellError::application_service_with_context("EOSTAGE_LOGOUT_FAILED", msg)
-        })
+        let status =
+            crate::eostage_account::account_logout(&application, &host_state).map_err(|msg| {
+                ShellError::application_service_with_context("EOSTAGE_LOGOUT_FAILED", msg)
+            })?;
+        Ok(status)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -6199,6 +6513,42 @@ pub async fn shell_diagnostics_upload(
 }
 
 #[tauri::command]
+pub async fn shell_get_control_plane_status(
+    window: tauri::WebviewWindow,
+) -> Result<crate::control_plane::ControlPlaneStatus, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || Ok(crate::control_plane::current_status()))
+        .await
+        .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn shell_refresh_control_plane(
+    window: tauri::WebviewWindow,
+) -> Result<crate::control_plane::ControlPlaneRefreshResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data_dir = crate::application::resolve_app_data_dir(&state);
+        let result = crate::control_plane::refresh_now(&app_data_dir);
+        if result.outcome == "updated"
+            || (result.outcome == "fallback_embedded" && result.previous_revision > 0)
+        {
+            crate::control_plane::emit_updated_event(
+                &app,
+                &result.status,
+                result.previous_revision,
+                result.upgraded,
+            );
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn shell_check_app_update(
     window: tauri::WebviewWindow,
 ) -> Result<crate::app_update::AppUpdateCheckResult, ShellError> {
@@ -6272,7 +6622,8 @@ pub async fn shell_download_and_apply_app_update(
             Some(on_progress),
         )
         .map_err(|msg| {
-            ShellError::application_service_with_context("APP_UPDATE_INSTALL_FAILED", msg)
+            let structured = crate::app_update::build_structured_update_error(&application, &msg);
+            ShellError::app_update_error(structured)
         })
     })
     .await
@@ -6298,7 +6649,9 @@ pub async fn application_runtime_components_inspect(
     window: tauri::WebviewWindow,
 ) -> Result<crate::application::RuntimeComponentsReport, ShellError> {
     validate_application_window(&window)?;
+    let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>().wait_startup_warmup();
         crate::application::inspect_runtime_components()
             .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))
     })
@@ -6329,6 +6682,7 @@ pub async fn application_runtime_component_install(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>().wait_startup_warmup();
         let result = crate::application::install_runtime_component(&request).map_err(|err| {
             ShellError::application_service_with_context("V3_RUNTIME_COMPONENT_INSTALL_FAILED", err)
         })?;
@@ -6354,6 +6708,7 @@ pub async fn application_runtime_component_uninstall(
     let app = window.app_handle().clone();
     let trimmed_id = component_id.trim().to_string();
     tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>().wait_startup_warmup();
         let result =
             crate::application::uninstall_runtime_component(&trimmed_id).map_err(|err| {
                 ShellError::application_service_with_context(
@@ -7234,6 +7589,24 @@ pub async fn application_open_geodata_query(
             }
         }
         Ok(result)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_open_geodata_submit_download_batch(
+    window: tauri::WebviewWindow,
+    request: crate::geodata_tools::SubmitExternalDownloadBatchRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let service = app.state::<ApplicationServiceState>().agent_application().0;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::submit_external_download_batch_background(&app, &service, &request)
+            .map_err(|err| {
+                ShellError::application_service_with_context("V3_OPEN_GEODATA_QUERY_FAILED", err)
+            })
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -8427,10 +8800,8 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_provider_capabilities" => {
-            match application_provider_capabilities(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-            ) {
+            match tauri::async_runtime::block_on(application_provider_capabilities(window.clone()))
+            {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8441,11 +8812,10 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_effective_capability" => {
             let arg_capability_id: String = extract_cdp_arg(args, "capability_id", "capabilityId")?;
-            match application_effective_capability(
+            match tauri::async_runtime::block_on(application_effective_capability(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_capability_id,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8617,10 +8987,7 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_cdse_session_status" => {
-            match application_cdse_session_status(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-            ) {
+            match tauri::async_runtime::block_on(application_cdse_session_status(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8756,10 +9123,7 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_usgs_session_status" => {
-            match application_usgs_session_status(
-                window.clone(),
-                app.state::<ApplicationServiceState>(),
-            ) {
+            match tauri::async_runtime::block_on(application_usgs_session_status(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8872,7 +9236,9 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "credential_bhoonidhi_session_status" => {
-            match credential_bhoonidhi_session_status(window.clone()) {
+            match tauri::async_runtime::block_on(credential_bhoonidhi_session_status(
+                window.clone(),
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -11639,6 +12005,21 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "application_open_geodata_submit_download_batch" => {
+            let arg_request: crate::geodata_tools::SubmitExternalDownloadBatchRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_open_geodata_submit_download_batch(
+                window.clone(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "geodata_fetch_preview_data_url" => {
             let arg_url: String = extract_cdp_arg(args, "url", "url")?;
             match tauri::async_runtime::block_on(geodata_fetch_preview_data_url(
@@ -11798,6 +12179,26 @@ pub fn dispatch_macos_cdp_command(
         }
         "shell_diagnostics_upload" => {
             match tauri::async_runtime::block_on(shell_diagnostics_upload(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "shell_get_control_plane_status" => {
+            match tauri::async_runtime::block_on(shell_get_control_plane_status(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "shell_refresh_control_plane" => {
+            match tauri::async_runtime::block_on(shell_refresh_control_plane(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -12138,4 +12539,558 @@ pub async fn application_reveal_local_directory(
         "ok": true,
         "path": path_for_ack.to_string_lossy().to_string(),
     }))
+}
+
+#[cfg(test)]
+mod perf_w1a_credential_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn credential_status_parallel_runs_6_lookups_concurrently() {
+        let start = Instant::now();
+        let status = load_credential_status_parallel(
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "token".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "login:cdse".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "login:usgs".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "none".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "key".to_owned()
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "email".to_owned()
+            },
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(status.earthdata, "token");
+        assert_eq!(status.earthdata_input.mode, "token");
+        assert_eq!(status.cdse, "login:cdse");
+        assert_eq!(status.usgs, "login:usgs");
+        assert_eq!(status.bhoonidhi, "none");
+        assert_eq!(status.opentopography, "key");
+        assert_eq!(status.gacos, "email");
+        assert!(
+            elapsed < Duration::from_millis(160),
+            "6x40ms parallel keyring lookups took {elapsed:?} (expected <160ms vs 240ms serial)"
+        );
+    }
+
+    #[test]
+    fn credential_status_cache_hit_is_sub_200us_and_invalidation_is_strict() {
+        let cache = CredentialStatusCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let test_key = || CredentialEnvKey {
+            vault_path: Some("/vault-a".to_owned()),
+            local_app_data: None,
+            home: Some("test-home-a".to_owned()),
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: Vec::new(),
+        };
+        let make_status = |tag: String| DesktopCredentialStatus {
+            ok: true,
+            cdse: tag,
+            usgs: "none".to_owned(),
+            earthdata: "none".to_owned(),
+            earthdata_input: DesktopEarthdataInput {
+                mode: "none",
+                token: "",
+                username: "",
+                password: "",
+            },
+            bhoonidhi: "none".to_owned(),
+            opentopography: "none".to_owned(),
+            gacos: "none".to_owned(),
+        };
+
+        let first = cache.get_or_load(test_key, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            make_status(format!("v{n}"))
+        });
+        assert_eq!(first.cdse, "v1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let hit_start = Instant::now();
+        for _ in 0..20 {
+            let cached = cache.get_or_load(test_key, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                make_status("stale".to_owned())
+            });
+            assert_eq!(cached.cdse, "v1");
+        }
+        let avg_hit_ms = (hit_start.elapsed().as_secs_f64() * 1000.0) / 20.0;
+        println!("PERF_W1A_CREDENTIAL_CACHE_HIT_AVG_MS={avg_hit_ms:.4}");
+        assert!(
+            avg_hit_ms < 0.2,
+            "average cache hit latency {avg_hit_ms:.4}ms exceeded 0.2ms"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Live env key check latency remains well under 0.2ms as well.
+        let _ = cache.get_or_load(current_credential_env_key, || make_status("env".to_owned()));
+        let live_hit_start = Instant::now();
+        for _ in 0..20 {
+            let _ = cache.get_or_load(current_credential_env_key, || {
+                make_status("stale".to_owned())
+            });
+        }
+        let live_avg_ms = (live_hit_start.elapsed().as_secs_f64() * 1000.0) / 20.0;
+        println!("PERF_W1A_CREDENTIAL_CACHE_LIVE_KEY_HIT_AVG_MS={live_avg_ms:.4}");
+        assert!(
+            live_avg_ms < 0.2,
+            "average live-env-key cache hit latency {live_avg_ms:.4}ms exceeded 0.2ms"
+        );
+
+        cache.invalidate();
+        let refreshed = cache.get_or_load(test_key, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            make_status(format!("v{n}"))
+        });
+        assert_eq!(refreshed.cdse, "v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn credential_status_cache_refuses_stale_inflight_population_after_invalidate() {
+        let cache = Arc::new(CredentialStatusCache::new());
+        let entered = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let test_key = || CredentialEnvKey {
+            vault_path: Some("/vault-race".to_owned()),
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: Vec::new(),
+        };
+
+        let cache_bg = Arc::clone(&cache);
+        let entered_bg = Arc::clone(&entered);
+        let release_bg = Arc::clone(&release);
+        let reader = std::thread::spawn(move || {
+            cache_bg.get_or_load(test_key, || {
+                {
+                    let (lock, cvar) = &*entered_bg;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                {
+                    let (lock, cvar) = &*release_bg;
+                    let guard = lock.lock().unwrap();
+                    drop(cvar.wait_while(guard, |go| !*go).unwrap());
+                }
+                DesktopCredentialStatus {
+                    ok: true,
+                    cdse: "old-before-save".to_owned(),
+                    usgs: "none".to_owned(),
+                    earthdata: "none".to_owned(),
+                    earthdata_input: DesktopEarthdataInput {
+                        mode: "none",
+                        token: "",
+                        username: "",
+                        password: "",
+                    },
+                    bhoonidhi: "none".to_owned(),
+                    opentopography: "none".to_owned(),
+                    gacos: "none".to_owned(),
+                }
+            })
+        });
+
+        {
+            let (lock, cvar) = &*entered;
+            let guard = lock.lock().unwrap();
+            drop(cvar.wait_while(guard, |flag| !*flag).unwrap());
+        }
+        cache.invalidate();
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let _ = reader.join().unwrap();
+
+        let next = cache.get_or_load(test_key, || DesktopCredentialStatus {
+            ok: true,
+            cdse: "new-after-save".to_owned(),
+            usgs: "none".to_owned(),
+            earthdata: "none".to_owned(),
+            earthdata_input: DesktopEarthdataInput {
+                mode: "none",
+                token: "",
+                username: "",
+                password: "",
+            },
+            bhoonidhi: "none".to_owned(),
+            opentopography: "none".to_owned(),
+            gacos: "none".to_owned(),
+        });
+        assert_eq!(next.cdse, "new-after-save");
+    }
+
+    #[test]
+    fn credential_status_cache_isolates_vault_env_and_netrc_edits_and_invalidates_on_err() {
+        let cache = CredentialStatusCache::new();
+        let make_status = |tag: &str| DesktopCredentialStatus {
+            ok: true,
+            cdse: tag.to_owned(),
+            usgs: "none".to_owned(),
+            earthdata: "none".to_owned(),
+            earthdata_input: DesktopEarthdataInput {
+                mode: "none",
+                token: "",
+                username: "",
+                password: "",
+            },
+            bhoonidhi: "none".to_owned(),
+            opentopography: "none".to_owned(),
+            gacos: "none".to_owned(),
+        };
+
+        let vault_a = || CredentialEnvKey {
+            vault_path: Some("/vault-a".to_owned()),
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: Vec::new(),
+        };
+        let vault_b = || CredentialEnvKey {
+            vault_path: Some("/vault-b".to_owned()),
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: Vec::new(),
+        };
+
+        assert_eq!(cache.get_or_load(vault_a, || make_status("a")).cdse, "a");
+        assert_eq!(
+            cache.get_or_load(vault_b, || make_status("b")).cdse,
+            "b",
+            "vault switch must never leak cached status across vaults"
+        );
+
+        let dir = crate::application::create_temp_netrc_test_dir("eostage-netrc-fp");
+        let netrc_path = dir.join(".netrc");
+        let netrc_key = || CredentialEnvKey {
+            vault_path: None,
+            local_app_data: None,
+            home: Some(dir.to_string_lossy().into_owned()),
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: crate::application::netrc_metadata_fingerprint_from_env(
+                false,
+                |k| (k == "HOME").then(|| dir.as_os_str().to_os_string()),
+            ),
+        };
+        assert_eq!(
+            cache
+                .get_or_load(netrc_key, || make_status("before-netrc"))
+                .cdse,
+            "before-netrc"
+        );
+        crate::application::write_temp_netrc_test_file(
+            &netrc_path,
+            "machine urs.earthdata.nasa.gov login u password p\n",
+        );
+        assert_eq!(
+            cache
+                .get_or_load(netrc_key, || make_status("after-netrc"))
+                .cdse,
+            "after-netrc",
+            "creating/editing ~/.netrc must invalidate cached status immediately"
+        );
+
+        // Windows-style _netrc, HOMEDRIVE+HOMEPATH, and trimmed NETRC candidates.
+        let win_underscore_path = dir.join("_netrc");
+        let win_underscore_key = || CredentialEnvKey {
+            vault_path: None,
+            local_app_data: None,
+            home: Some(dir.to_string_lossy().into_owned()),
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: crate::application::netrc_metadata_fingerprint_from_env(true, |k| {
+                (k == "HOME").then(|| dir.as_os_str().to_os_string())
+            }),
+        };
+        assert_eq!(
+            cache
+                .get_or_load(win_underscore_key, || make_status("before-underscore"))
+                .cdse,
+            "before-underscore"
+        );
+        crate::application::write_temp_netrc_test_file(
+            &win_underscore_path,
+            "machine urs.earthdata.nasa.gov login u password p\n",
+        );
+        assert_eq!(
+            cache
+                .get_or_load(win_underscore_key, || make_status("after-underscore"))
+                .cdse,
+            "after-underscore",
+            "creating/editing _netrc must invalidate cached status immediately"
+        );
+
+        let drive_dir = crate::application::create_temp_netrc_test_dir("eostage-netrc-hd");
+        let hd_str = drive_dir.to_string_lossy().into_owned();
+        let split_at = hd_str
+            .char_indices()
+            .nth(hd_str.chars().count() / 2)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let hd_part = hd_str[..split_at].to_owned();
+        let hp_part = hd_str[split_at..].to_owned();
+        let homedrive_key = || CredentialEnvKey {
+            vault_path: None,
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: crate::application::netrc_metadata_fingerprint_from_env(true, |k| {
+                match k {
+                    "HOMEDRIVE" => Some(std::ffi::OsString::from(&hd_part)),
+                    "HOMEPATH" => Some(std::ffi::OsString::from(&hp_part)),
+                    _ => None,
+                }
+            }),
+        };
+        assert_eq!(
+            cache
+                .get_or_load(homedrive_key, || make_status("before-hd"))
+                .cdse,
+            "before-hd"
+        );
+        crate::application::write_temp_netrc_test_file(
+            &drive_dir.join("_netrc"),
+            "machine urs.earthdata.nasa.gov login u password p\n",
+        );
+        assert_eq!(
+            cache
+                .get_or_load(homedrive_key, || make_status("after-hd"))
+                .cdse,
+            "after-hd",
+            "creating/editing HOMEDRIVE+HOMEPATH/_netrc must invalidate cached status"
+        );
+
+        let trimmed_netrc_path = dir.join("custom.netrc");
+        let padded_netrc = format!("  {}  ", trimmed_netrc_path.to_string_lossy());
+        let trimmed_netrc_key = || CredentialEnvKey {
+            vault_path: None,
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: crate::application::netrc_metadata_fingerprint_from_env(
+                false,
+                |k| (k == "NETRC").then(|| std::ffi::OsString::from(&padded_netrc)),
+            ),
+        };
+        assert_eq!(
+            cache
+                .get_or_load(trimmed_netrc_key, || make_status("before-trimmed"))
+                .cdse,
+            "before-trimmed"
+        );
+        crate::application::write_temp_netrc_test_file(
+            &trimmed_netrc_path,
+            "machine urs.earthdata.nasa.gov login u password p\n",
+        );
+        assert_eq!(
+            cache
+                .get_or_load(trimmed_netrc_key, || make_status("after-trimmed"))
+                .cdse,
+            "after-trimmed",
+            "trimmed NETRC env path must invalidate cached status when modified"
+        );
+
+        crate::application::remove_temp_netrc_test_dir(&drive_dir);
+        crate::application::remove_temp_netrc_test_dir(&dir);
+
+        // RAII guard invalidates even when a multi-key mutation returns Err partway through.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let failing_mutation = || -> Result<(), &'static str> {
+            invalidate_credential_status_cache();
+            let _guard = InvalidateCredentialCacheOnDrop;
+            Err("partial_keyring_failure")
+        };
+        let _ = CREDENTIAL_STATUS_CACHE.get_or_load(vault_a, || make_status("pre-err"));
+        let _ = failing_mutation();
+        let after_err = CREDENTIAL_STATUS_CACHE.get_or_load(vault_a, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            make_status("post-err")
+        });
+        assert_eq!(after_err.cdse, "post-err");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn credential_status_cache_singleflights_concurrent_cold_misses() {
+        let cache = Arc::new(CredentialStatusCache::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = || CredentialEnvKey {
+            vault_path: Some("/vault-sf".to_owned()),
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: Vec::new(),
+        };
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let n = Arc::clone(&calls);
+            handles.push(std::thread::spawn(move || {
+                c.get_or_load(key, || {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    DesktopCredentialStatus {
+                        ok: true,
+                        cdse: "shared".to_owned(),
+                        usgs: "none".to_owned(),
+                        earthdata: "none".to_owned(),
+                        earthdata_input: DesktopEarthdataInput {
+                            mode: "none",
+                            token: "",
+                            username: "",
+                            password: "",
+                        },
+                        bhoonidhi: "none".to_owned(),
+                        opentopography: "none".to_owned(),
+                        gacos: "none".to_owned(),
+                    }
+                })
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap().cdse, "shared");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "8 concurrent cold misses must trigger exactly 1 keyring load"
+        );
+    }
+
+    #[test]
+    fn credential_status_cache_does_not_cache_unavailable_entries() {
+        let cache = CredentialStatusCache::new();
+        let key = || CredentialEnvKey {
+            vault_path: Some("vault-unavail".to_owned()),
+            local_app_data: None,
+            home: None,
+            isolate_empty_keychain: None,
+            earthdata_env_digest: [0_u8; 32],
+            netrc_fingerprint: Vec::new(),
+        };
+        let make = |field_idx: usize, val: &str| {
+            let mut fields = ["none", "none", "none", "none", "none", "none"];
+            fields[field_idx] = val;
+            DesktopCredentialStatus {
+                ok: true,
+                earthdata: fields[0].to_owned(),
+                cdse: fields[1].to_owned(),
+                usgs: fields[2].to_owned(),
+                bhoonidhi: fields[3].to_owned(),
+                opentopography: fields[4].to_owned(),
+                gacos: fields[5].to_owned(),
+                earthdata_input: DesktopEarthdataInput {
+                    mode: "none",
+                    token: "",
+                    username: "",
+                    password: "",
+                },
+            }
+        };
+
+        for field_idx in 0..6 {
+            let unavailable_res = cache.get_or_load(key, || make(field_idx, "unavailable"));
+            let vals = [
+                unavailable_res.earthdata.as_str(),
+                unavailable_res.cdse.as_str(),
+                unavailable_res.usgs.as_str(),
+                unavailable_res.bhoonidhi.as_str(),
+                unavailable_res.opentopography.as_str(),
+                unavailable_res.gacos.as_str(),
+            ];
+            assert_eq!(
+                vals[field_idx], "unavailable",
+                "caller must still receive the fresh unavailable status"
+            );
+
+            let calls = AtomicUsize::new(0);
+            let recovered = cache.get_or_load(key, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                make(field_idx, "ready")
+            });
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "field {field_idx} unavailable status must not populate the cache"
+            );
+            let rec_vals = [
+                recovered.earthdata.as_str(),
+                recovered.cdse.as_str(),
+                recovered.usgs.as_str(),
+                recovered.bhoonidhi.as_str(),
+                recovered.opentopography.as_str(),
+                recovered.gacos.as_str(),
+            ];
+            assert_eq!(rec_vals[field_idx], "ready");
+
+            // Healthy entry must now be cached cleanly.
+            let hit_calls = AtomicUsize::new(0);
+            let cached = cache.get_or_load(key, || {
+                hit_calls.fetch_add(1, Ordering::SeqCst);
+                make(field_idx, "should-not-load")
+            });
+            assert_eq!(hit_calls.load(Ordering::SeqCst), 0);
+            let cached_vals = [
+                cached.earthdata.as_str(),
+                cached.cdse.as_str(),
+                cached.usgs.as_str(),
+                cached.bhoonidhi.as_str(),
+                cached.opentopography.as_str(),
+                cached.gacos.as_str(),
+            ];
+            assert_eq!(cached_vals[field_idx], "ready");
+            cache.invalidate();
+        }
+    }
+
+    #[test]
+    fn startup_runtime_warmup_waits_cleanly_without_silent_timeout() {
+        let warmup = crate::StartupRuntimeWarmup::pending();
+        let w = warmup.clone();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            w.wait_ready();
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!warmup.is_ready());
+        warmup.mark_ready();
+        let waited = waiter.join().unwrap();
+        assert!(warmup.is_ready());
+        assert!(
+            waited >= Duration::from_millis(30),
+            "waiter returned prematurely after {waited:?}"
+        );
+    }
 }

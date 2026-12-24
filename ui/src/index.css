@@ -1434,7 +1434,7 @@ select optgroup {
   border: 1px solid var(--sp-line);
   background: var(--sp-surface-muted);
   padding: 1px 6px;
-  font-size: calc(11.5px * var(--sp-font-scale, 1));
+  font-size: calc(12px * var(--sp-font-scale, 1));
   line-height: 16px;
   color: var(--sp-text-secondary);
   font-weight: 500;

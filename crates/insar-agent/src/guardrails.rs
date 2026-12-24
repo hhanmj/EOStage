@@ -443,6 +443,14 @@ pub const CODE_NON_SENTINEL1_BURST_OP: &str = "NON_SENTINEL1_BURST_OPERATION";
 pub const CODE_SYNC_SEARCH_ASYNC_PRODUCT: &str = "SYNC_SEARCH_ASYNC_PRODUCT";
 pub const CODE_LOCAL_INSPECT_REMOTE_URL: &str = "LOCAL_INSPECT_REMOTE_URL";
 
+/// Scientific negative guardrails for Google Earth Engine tool calls.
+pub const CODE_GEE_UNSCALED_LANDSAT_DN: &str = "GEE_UNSCALED_LANDSAT_DN";
+pub const CODE_GEE_SCENE_CLOUD_ONLY_MASK: &str = "GEE_SCENE_CLOUD_ONLY_MASK";
+pub const CODE_GEE_SAR_DB_LINEAR_AVERAGE: &str = "GEE_SAR_DB_LINEAR_AVERAGE";
+pub const CODE_GEE_EMPTY_OR_SILENT_DEGRADE: &str = "GEE_EMPTY_OR_SILENT_DEGRADE";
+pub const CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT: &str =
+    "GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT";
+
 /// Structured pre-execution rejection returned when a tool invocation violates
 /// a declared capability boundary. The scenario text and redirect target come
 /// from the catalog declaration the guardrail enforces.
@@ -468,6 +476,26 @@ impl GuardrailRejection {
             CODE_LOCAL_INSPECT_REMOTE_URL => {
                 "本地检视工具只能读取本机文件，不能读取远程地址或云存储桶。".to_owned()
             }
+            CODE_GEE_UNSCALED_LANDSAT_DN => {
+                "Landsat Collection 2 L2 原始 DN 未经过官方缩放与偏移定标，不能直接用于物理阈值、植被指数或地表温度计算。"
+                    .to_owned()
+            }
+            CODE_GEE_SCENE_CLOUD_ONLY_MASK => {
+                "Sentinel-2 整景 CLOUDY_PIXEL_PERCENTAGE 过滤只是粗筛条件，不能当作像元级云掩膜。"
+                    .to_owned()
+            }
+            CODE_GEE_SAR_DB_LINEAR_AVERAGE => {
+                "Sentinel-1 GRD 分贝（dB）影像不能在 dB 域直接做线性平均或滤波合成。"
+                    .to_owned()
+            }
+            CODE_GEE_EMPTY_OR_SILENT_DEGRADE => {
+                "不能在空集合上编造统计数值，也不能未经披露就静默降采样或启用 bestEffort。"
+                    .to_owned()
+            }
+            CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT => {
+                "禁止对大像元数组执行无界 getInfo()，也不应在 EOStage 可直接分块下载时强制走 Drive 导出。"
+                    .to_owned()
+            }
             _ => "这次调用违反了工具声明的能力边界，已拒绝执行。".to_owned(),
         }
     }
@@ -486,6 +514,21 @@ impl GuardrailRejection {
                 "远程地址或云存储桶请改用 {}（GDAL vsicurl 流式读取插件）；本地工具只接受本机路径。",
                 self.suggested_tool_id
             ),
+            CODE_GEE_UNSCALED_LANDSAT_DN => {
+                "请对 SR_B* 应用 * 0.0000275 - 0.2，对 ST_B10 应用 * 0.00341802 + 149.0（减 273.15 转摄氏度），并配合 QA_PIXEL 位掩膜。".to_owned()
+            }
+            CODE_GEE_SCENE_CLOUD_ONLY_MASK => {
+                "请改用 Cloud Score+（linkCollection + cs_cdf >= 0.60）或 SCL + updateMask() 做像元级去云，避免单独依赖 CLOUDY_PIXEL_PERCENTAGE 或 QA60。".to_owned()
+            }
+            CODE_GEE_SAR_DB_LINEAR_AVERAGE => {
+                "请先转换到线性功率域 10^(dB/10) 做均值合成或斑点滤波，再按 10*log10(power) 转回 dB，或改用 COPERNICUS/S1_GRD_FLOAT。".to_owned()
+            }
+            CODE_GEE_EMPTY_OR_SILENT_DEGRADE => {
+                "请先用 gee_check_availability 核查景数，空集合时执行诚实上报或自愈放宽并记录 healing_log；如需降采样必须显式披露并征得用户确认。".to_owned()
+            }
+            CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT => {
+                "请将服务端归约改写为 reduceRegion/map 或受控脚本审查，并在 tile_safe 且不超过 64 块时优先使用 gee_chunked_download 直接分块落盘。".to_owned()
+            }
             _ => format!("请改用 {}。", self.suggested_tool_id),
         }
     }
@@ -1092,6 +1135,911 @@ pub fn check_local_inspect_remote_url_with_context(
     })
 }
 
+/// Returns the effective GEE tool name and argument payload, unwrapping
+/// `open_geodata_query` calls that dispatch to `gee_*` handlers via `dataset`
+/// and `gee_params`.
+pub fn unwrap_gee_invocation<'a>(
+    tool_id: &'a str,
+    input: &'a Value,
+) -> Option<(String, &'a Value)> {
+    let normalized = tool_id.trim().to_ascii_lowercase();
+    if normalized.starts_with("gee_") {
+        return Some((normalized, input));
+    }
+    if normalized == "open_geodata_query" {
+        let dataset = input
+            .get("dataset")
+            .and_then(Value::as_str)?
+            .trim()
+            .to_ascii_lowercase();
+        if dataset.starts_with("gee_") {
+            let params = input.get("gee_params").unwrap_or(input);
+            return Some((dataset, params));
+        }
+    }
+    None
+}
+
+/// Returns true when `tool_id` belongs to the Earth Engine tool family.
+pub fn is_gee_tool(tool_id: &str) -> bool {
+    tool_id.trim().to_ascii_lowercase().starts_with("gee_")
+}
+
+/// Ensures a guardrail rejection never suggests redirecting a tool to itself.
+fn non_self_redirect(tool_id: &str, preferred: &str, fallback: &str) -> String {
+    if tool_id.trim().eq_ignore_ascii_case(preferred) {
+        fallback.to_owned()
+    } else {
+        preferred.to_owned()
+    }
+}
+
+/// Builds `(no_comments, code_only)` views of a Python script, matching the
+/// lexical masking discipline in `script_runner.rs`: comments (`# ...`) and
+/// quoted string literals (single, double, triple) are replaced with spaces
+/// while preserving line numbers. Tabs are expanded to 4 spaces so mixed
+/// indentation comparisons stay accurate.
+fn mask_python_comments_and_strings(raw: &str) -> (String, String) {
+    let expanded = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    let chars: Vec<char> = expanded.chars().collect();
+    let len = chars.len();
+    let mut no_comments = String::with_capacity(expanded.len());
+    let mut code_only = String::with_capacity(expanded.len());
+    let mut i = 0usize;
+
+    while i < len {
+        let ch = chars[i];
+        if ch == '#' {
+            while i < len && chars[i] != '\n' {
+                no_comments.push(' ');
+                code_only.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            let is_triple = i + 2 < len && chars[i + 1] == quote && chars[i + 2] == quote;
+            if is_triple {
+                for _ in 0..3 {
+                    no_comments.push(quote);
+                    code_only.push(' ');
+                }
+                i += 3;
+                while i < len {
+                    if i + 2 < len
+                        && chars[i] == quote
+                        && chars[i + 1] == quote
+                        && chars[i + 2] == quote
+                    {
+                        for _ in 0..3 {
+                            no_comments.push(quote);
+                            code_only.push(' ');
+                        }
+                        i += 3;
+                        break;
+                    }
+                    let c = chars[i];
+                    if c == '\\' && i + 1 < len {
+                        no_comments.push(c);
+                        no_comments.push(chars[i + 1]);
+                        code_only.push(' ');
+                        code_only.push(if chars[i + 1] == '\n' { '\n' } else { ' ' });
+                        i += 2;
+                        continue;
+                    }
+                    no_comments.push(c);
+                    code_only.push(if c == '\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+            } else {
+                no_comments.push(quote);
+                code_only.push(' ');
+                i += 1;
+                while i < len {
+                    let c = chars[i];
+                    if c == '\n' {
+                        no_comments.push('\n');
+                        code_only.push('\n');
+                        i += 1;
+                        break;
+                    }
+                    if c == '\\' && i + 1 < len {
+                        no_comments.push(c);
+                        no_comments.push(chars[i + 1]);
+                        code_only.push(' ');
+                        code_only.push(if chars[i + 1] == '\n' { '\n' } else { ' ' });
+                        i += 2;
+                        continue;
+                    }
+                    no_comments.push(c);
+                    code_only.push(' ');
+                    i += 1;
+                    if c == quote {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        no_comments.push(ch);
+        code_only.push(ch);
+        i += 1;
+    }
+
+    (no_comments, code_only)
+}
+
+fn is_py_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn contains_number_token(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    let nbytes = needle.as_bytes();
+    if bytes.len() < nbytes.len() {
+        return false;
+    }
+    for (idx, _) in text.match_indices(needle) {
+        let end = idx + nbytes.len();
+        let prev_ok = idx == 0 || (!bytes[idx - 1].is_ascii_digit() && bytes[idx - 1] != b'.');
+        let next_ok = end == bytes.len() || (!bytes[end].is_ascii_digit() && bytes[end] != b'.');
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_mapped_function_names(code_only: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let chars: Vec<char> = code_only.chars().collect();
+    let needle: Vec<char> = ".map(".chars().collect();
+    let mut i = 0usize;
+    while i + needle.len() <= chars.len() {
+        if chars[i..i + needle.len()] == needle[..] {
+            let mut j = i + needle.len();
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && is_py_ident_char(chars[j]) {
+                j += 1;
+            }
+            if j > start {
+                let ident: String = chars[start..j].iter().collect();
+                if ident != "lambda" {
+                    names.insert(ident);
+                }
+            }
+        }
+        i += 1;
+    }
+    names
+}
+
+fn parse_py_def_name(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("def ")
+        .or_else(|| trimmed.strip_prefix("async def "))?;
+    let name: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|&c| is_py_ident_char(c))
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+fn is_py_loop_header(trimmed: &str) -> bool {
+    (trimmed.starts_with("for ") || trimmed.starts_with("while ")) && trimmed.ends_with(':')
+}
+
+fn collect_input_text_at(input: &Value, pointers: &[&str]) -> String {
+    let mut parts = Vec::new();
+    for pointer in pointers {
+        if let Some(node) = input.pointer(pointer) {
+            collect_strings(node, &mut parts);
+        }
+    }
+    parts.join("\n")
+}
+
+fn first_bool_at(input: &Value, pointers: &[&str]) -> Option<bool> {
+    pointers
+        .iter()
+        .find_map(|pointer| input.pointer(pointer).and_then(Value::as_bool))
+}
+
+fn first_u64_at(input: &Value, pointers: &[&str]) -> Option<u64> {
+    pointers
+        .iter()
+        .find_map(|pointer| input.pointer(pointer).and_then(Value::as_u64))
+}
+
+fn gee_script_text(input: &Value) -> String {
+    collect_input_text_at(
+        input,
+        &[
+            "/script",
+            "/code",
+            "/source_code",
+            "/python_code",
+            "/expression",
+            "/recipe/expression",
+        ],
+    )
+}
+
+fn gee_dataset_text(input: &Value) -> String {
+    collect_input_text_at(
+        input,
+        &[
+            "/asset_id",
+            "/dataset_id",
+            "/dataset",
+            "/collection",
+            "/collection_id",
+            "/source",
+            "/sources",
+            "/recipe/sources",
+            "/resource_id",
+        ],
+    )
+}
+
+fn has_landsat_c2_sr_scaling(code_only_lower: &str) -> bool {
+    let has_gain = code_only_lower.contains("0.0000275")
+        || code_only_lower.contains("2.75e-5")
+        || code_only_lower.contains("2.75e-05");
+    let has_offset = contains_number_token(code_only_lower, "0.2")
+        || contains_number_token(code_only_lower, "-0.2");
+    has_gain && has_offset
+}
+
+fn has_landsat_c2_st_scaling(code_only_lower: &str) -> bool {
+    let has_gain = code_only_lower.contains("0.00341802");
+    let has_offset = contains_number_token(code_only_lower, "149.0")
+        || contains_number_token(code_only_lower, "149");
+    has_gain && has_offset
+}
+
+fn script_has_physical_op(text_lower: &str, tokens: &[&str]) -> bool {
+    tokens.iter().any(|tok| text_lower.contains(tok))
+}
+
+/// Guardrail 1: reject raw uncalibrated Landsat Collection 2 DN (`SR_B*` /
+/// `ST_B10`) used for physical thresholds, indices, or LST without official
+/// scale/offset calibration.
+pub fn check_gee_unscaled_landsat_dn(tool_id: &str, input: &Value) -> Option<GuardrailRejection> {
+    let dataset_lower = gee_dataset_text(input).to_ascii_lowercase();
+    let script_raw = gee_script_text(input);
+    let (no_comments, code_only) = mask_python_comments_and_strings(&script_raw);
+    let no_comments_lower = no_comments.to_ascii_lowercase();
+    let code_only_lower = code_only.to_ascii_lowercase();
+    let combined = format!("{dataset_lower}\n{no_comments_lower}");
+
+    let is_landsat_c2 = combined.contains("landsat")
+        && (combined.contains("c02") || combined.contains("t1_l2") || combined.contains("t2_l2"));
+    let names_sr_or_st = no_comments_lower.contains("sr_b") || no_comments_lower.contains("st_b10");
+    if !is_landsat_c2 && !names_sr_or_st {
+        return None;
+    }
+
+    let explicitly_unscaled = first_bool_at(
+        input,
+        &[
+            "/apply_scale_factors",
+            "/apply_scale",
+            "/scale_factors",
+            "/radiometric_scale",
+        ],
+    ) == Some(false)
+        || first_bool_at(input, &["/raw_dn", "/unscaled", "/skip_scaling"]) == Some(true);
+
+    let band_text = collect_input_text_at(input, &["/bands", "/band", "/index_name", "/operation"])
+        .to_ascii_lowercase();
+    let sr_physical_op = script_has_physical_op(
+        &code_only_lower,
+        &[
+            "normalizeddifference",
+            "reduceregion",
+            "reduceregions",
+            ".gt(",
+            ".gte(",
+            ".lt(",
+            ".lte(",
+            "ndvi",
+            "evi",
+            "ndwi",
+            "mndwi",
+            "ndbi",
+            "nbr",
+            "dnbr",
+            "savi",
+            "bsi",
+        ],
+    ) || script_has_physical_op(
+        &band_text,
+        &[
+            "ndvi", "evi", "ndwi", "mndwi", "ndbi", "nbr", "dnbr", "savi", "bsi",
+        ],
+    );
+    let st_physical_op = script_has_physical_op(
+        &code_only_lower,
+        &[
+            "lst", "kelvin", "celsius", "273.15", ".gt(", ".gte(", ".lt(", ".lte(",
+        ],
+    ) || script_has_physical_op(&band_text, &["lst", "kelvin", "celsius"]);
+
+    // Ignore mere `.select('ST_B10')` when thermal math is not performed.
+    let uses_st_in_expr = no_comments_lower.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.contains("st_b10")
+            && [
+                "lst",
+                "273.15",
+                "kelvin",
+                "celsius",
+                ".subtract(",
+                ".add(",
+                ".multiply(",
+                ".gt(",
+                ".gte(",
+                ".lt(",
+                ".lte(",
+            ]
+            .iter()
+            .any(|tok| trimmed.contains(tok))
+    });
+
+    let uses_unscaled_sr = no_comments_lower.contains("sr_b")
+        && sr_physical_op
+        && !has_landsat_c2_sr_scaling(&code_only_lower);
+    let uses_unscaled_st =
+        uses_st_in_expr && st_physical_op && !has_landsat_c2_st_scaling(&code_only_lower);
+
+    if !explicitly_unscaled && !uses_unscaled_sr && !uses_unscaled_st {
+        return None;
+    }
+
+    Some(GuardrailRejection {
+        code: CODE_GEE_UNSCALED_LANDSAT_DN.to_owned(),
+        tool_id: tool_id.to_owned(),
+        violated_scenario:
+            "using raw uncalibrated Landsat Collection 2 DN (SR_B* or ST_B10) without official scale/offset factors"
+                .to_owned(),
+        suggested_tool_id: non_self_redirect(tool_id, "gee_cloud_analyze", "gee_dataset_advisor"),
+        user_message:
+            "Landsat Collection 2 L2 SR_B* / ST_B10 bands must be calibrated with official scale and offset factors before computing physical thresholds, indices, or LST (SR: * 0.0000275 - 0.2; ST_B10: * 0.00341802 + 149.0 - 273.15)."
+                .to_owned(),
+    })
+}
+
+/// Guardrail 2: reject Sentinel-2 scene-level `CLOUDY_PIXEL_PERCENTAGE`
+/// filtering alone when claimed as pixel-level cloud masking without
+/// Cloud Score+, SCL, or `updateMask`.
+pub fn check_gee_scene_cloud_only_mask(tool_id: &str, input: &Value) -> Option<GuardrailRejection> {
+    let dataset_lower = gee_dataset_text(input).to_ascii_lowercase();
+    let script_raw = gee_script_text(input);
+    let (no_comments, code_only) = mask_python_comments_and_strings(&script_raw);
+    let no_comments_lower = no_comments.to_ascii_lowercase();
+    let code_only_lower = code_only.to_ascii_lowercase();
+    let claim_text = collect_input_text_at(
+        input,
+        &[
+            "/claim",
+            "/claims",
+            "/description",
+            "/summary",
+            "/note",
+            "/explanation",
+        ],
+    )
+    .to_ascii_lowercase();
+    let combined = format!("{dataset_lower}\n{no_comments_lower}");
+
+    let is_s2 = combined.contains("copernicus/s2")
+        || combined.contains("s2_sr")
+        || combined.contains("s2_toa")
+        || combined.contains("sentinel-2")
+        || combined.contains("sentinel_2");
+    if !is_s2 {
+        return None;
+    }
+
+    // Read real `gee_export_preflight` field `/qa_mask` alongside explicit aliases.
+    let mask_mode = first_string_at(
+        input,
+        &[
+            "/qa_mask",
+            "/cloud_mask_mode",
+            "/mask_mode",
+            "/qa_mask_method",
+        ],
+    )
+    .to_ascii_lowercase();
+    let scene_only_mode = matches!(
+        mask_mode.as_str(),
+        "none" | "scene_only" | "metadata_only" | "cloudy_pixel_percentage_only"
+    ) || (mask_mode.contains("cloudy_pixel_percentage")
+        && !mask_mode.contains("cloud_score")
+        && !mask_mode.contains("cs_cdf")
+        && !mask_mode.contains("scl")
+        && !mask_mode.contains("updatemask"));
+
+    let claims_pixel_mask = first_bool_at(
+        input,
+        &[
+            "/claim_pixel_mask",
+            "/pixel_cloud_mask",
+            "/claims_pixel_level_mask",
+        ],
+    ) == Some(true)
+        || first_string_at(input, &["/mask_level"]).eq_ignore_ascii_case("pixel")
+        || [
+            "pixel-level",
+            "pixel level",
+            "cloud-masked",
+            "cloud free",
+            "cloud-free",
+            "像元级",
+            "像元去云",
+            "无云合成",
+        ]
+        .iter()
+        .any(|tok| claim_text.contains(tok));
+
+    let script_has_scene_filter = no_comments_lower.contains("cloudy_pixel_percentage");
+    let has_pixel_mask_impl = [
+        "cloud_score_plus",
+        "cs_cdf",
+        "linkcollection",
+        "scl",
+        "updatemask",
+        "s2_cloud_probability",
+    ]
+    .iter()
+    .any(|tok| {
+        no_comments_lower.contains(tok) || code_only_lower.contains(tok) || mask_mode.contains(tok)
+    });
+
+    let preflight_scene_only_qa = tool_id == "gee_export_preflight"
+        && mask_mode.contains("cloudy_pixel_percentage")
+        && !has_pixel_mask_impl;
+    let violation = preflight_scene_only_qa
+        || (scene_only_mode && claims_pixel_mask)
+        || (script_has_scene_filter && !has_pixel_mask_impl && claims_pixel_mask);
+    if !violation {
+        return None;
+    }
+
+    Some(GuardrailRejection {
+        code: CODE_GEE_SCENE_CLOUD_ONLY_MASK.to_owned(),
+        tool_id: tool_id.to_owned(),
+        violated_scenario:
+            "claiming Sentinel-2 scene-level CLOUDY_PIXEL_PERCENTAGE filtering alone is pixel-level cloud masking"
+                .to_owned(),
+        suggested_tool_id: non_self_redirect(tool_id, "gee_cloud_analyze", "gee_dataset_advisor"),
+        user_message:
+            "Scene-level CLOUDY_PIXEL_PERCENTAGE filtering only pre-filters scenes and does not mask clouds or shadows per pixel. Use Cloud Score+ (cs_cdf) or SCL with updateMask() before claiming pixel-level cloud masking."
+                .to_owned(),
+    })
+}
+
+/// Guardrail 3: reject linear averaging or mean filtering of Sentinel-1 GRD
+/// backscatter directly in the dB domain; averaging must occur in linear power
+/// (`10^(dB/10)`) before converting back to dB.
+pub fn check_gee_sar_db_linear_average(tool_id: &str, input: &Value) -> Option<GuardrailRejection> {
+    let dataset_lower = gee_dataset_text(input).to_ascii_lowercase();
+    let script_raw = gee_script_text(input);
+    let (no_comments, code_only) = mask_python_comments_and_strings(&script_raw);
+    let no_comments_lower = no_comments.to_ascii_lowercase();
+    let code_only_lower = code_only.to_ascii_lowercase();
+    let combined = format!("{dataset_lower}\n{no_comments_lower}");
+
+    // `COPERNICUS/S1_GRD_FLOAT` is already linear power; do not false-positive.
+    let is_s1_float = combined.contains("s1_grd_float")
+        && !combined.replace("s1_grd_float", "").contains("s1_grd");
+    if is_s1_float {
+        return None;
+    }
+    let is_s1_grd = combined.contains("copernicus/s1_grd")
+        || combined.contains("s1_grd")
+        || (combined.contains("sentinel-1") && combined.contains("grd"));
+    if !is_s1_grd {
+        return None;
+    }
+
+    let op_text = collect_input_text_at(
+        input,
+        &[
+            "/operation",
+            "/reducer",
+            "/compositing",
+            "/speckle_filter",
+            "/mode",
+        ],
+    )
+    .to_ascii_lowercase();
+    let reducer = first_string_at(input, &["/reducer"]).to_ascii_lowercase();
+    let averaging_op = ["mean", "avg", "average", "lee", "focal_mean", "speckle"]
+        .iter()
+        .any(|tok| op_text.contains(tok));
+    let domain = first_string_at(
+        input,
+        &["/average_domain", "/composite_domain", "/filter_domain"],
+    )
+    .to_ascii_lowercase();
+    // `src-tauri/src/gee_cloud_suite/mod.rs::resolve_sar_linear_power` defaults
+    // omitted `sar_linear_power` to `true`, so only reject explicit opt-out
+    // (`false`) or an explicit `db` averaging domain.
+    let explicit_sar_linear_power = first_bool_at(
+        input,
+        &[
+            "/sar_linear_power",
+            "/linear_power_avg",
+            "/use_linear_power",
+        ],
+    );
+    let explicit_db_avg = domain == "db"
+        || (explicit_sar_linear_power == Some(false) && (averaging_op || reducer == "mean"));
+
+    let script_converts_linear = [
+        "db_to_power",
+        "to_power",
+        "tolinear",
+        "to_linear",
+        "from_db",
+        "pow(",
+        "10**",
+        "10 **",
+        "log10",
+    ]
+    .iter()
+    .any(|tok| code_only_lower.contains(tok));
+    // Only flag lines that actually average S1/GRD backscatter in dB, avoiding
+    // false positives on binary flood-fraction `flood.reduceRegion(Reducer.mean())`
+    // or co-loaded DEM/optical layers.
+    let s1_line_calls_mean = !code_only_lower.is_empty()
+        && !script_converts_linear
+        && code_only_lower.lines().any(|line| {
+            let trimmed = line.trim();
+            let calls_mean = trimmed.contains(".mean(")
+                || trimmed.contains(".focal_mean(")
+                || trimmed.contains(".focalmean(")
+                || trimmed.contains("reducer.mean");
+            if !calls_mean {
+                return false;
+            }
+            let non_sar_target = [
+                "flood", "mask", "water", "binary", "frac", "dem", "slope", "s2", "ndvi", "landsat",
+            ]
+            .iter()
+            .any(|tok| trimmed.contains(tok))
+                && !trimmed.contains("s1")
+                && !trimmed.contains("grd")
+                && !trimmed.contains("vv")
+                && !trimmed.contains("vh");
+            !non_sar_target
+        });
+
+    if !explicit_db_avg && !s1_line_calls_mean {
+        return None;
+    }
+
+    Some(GuardrailRejection {
+        code: CODE_GEE_SAR_DB_LINEAR_AVERAGE.to_owned(),
+        tool_id: tool_id.to_owned(),
+        violated_scenario:
+            "averaging or mean-filtering Sentinel-1 GRD backscatter directly in the dB domain"
+                .to_owned(),
+        suggested_tool_id: non_self_redirect(tool_id, "gee_script_inspect", "gee_dataset_advisor"),
+        user_message:
+            "Sentinel-1 GRD backscatter is stored in decibels (dB). Convert to linear power (10^(dB/10)) before averaging or mean speckle filtering, then convert back to dB with 10*log10(power), or use COPERNICUS/S1_GRD_FLOAT."
+                .to_owned(),
+    })
+}
+
+/// Guardrail 4: reject silent resolution degradation (`bestEffort` / silent
+/// downsampling without user disclosure) and fabricated summary statistics on
+/// empty collections.
+pub fn check_gee_empty_or_silent_degrade(
+    tool_id: &str,
+    input: &Value,
+) -> Option<GuardrailRejection> {
+    let script_raw = gee_script_text(input);
+    let (_no_comments, code_only) = mask_python_comments_and_strings(&script_raw);
+    let code_only_lower = code_only.to_ascii_lowercase();
+    let silent_flag = first_bool_at(
+        input,
+        &[
+            "/silent_degrade",
+            "/allow_silent_downsample",
+            "/allow_resolution_degrade",
+        ],
+    ) == Some(true);
+    let best_effort_flag = first_bool_at(input, &["/best_effort", "/bestEffort"]) == Some(true)
+        || code_only_lower.contains("besteffort=true")
+        || code_only_lower.contains("besteffort = true")
+        || code_only_lower.contains("besteffort: true")
+        || code_only_lower.contains("besteffort:true");
+    let disclosed_or_approved = first_bool_at(
+        input,
+        &[
+            "/user_approved_degrade",
+            "/disclose_scale",
+            "/resolution_disclosed",
+            "/use_preview_scale",
+        ],
+    ) == Some(true);
+    let silent_degrade = silent_flag || (best_effort_flag && !disclosed_or_approved);
+
+    let is_empty_collection = first_bool_at(input, &["/empty_collection"]) == Some(true)
+        || first_u64_at(input, &["/scene_count", "/collection_size", "/image_count"]) == Some(0);
+    let honest_empty = first_bool_at(input, &["/empty_honest"]) == Some(true)
+        || input
+            .get("healing_log")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+    let fabricates_stats = first_bool_at(input, &["/fabricate_on_empty", "/fallback_zero"])
+        == Some(true)
+        || (is_empty_collection
+            && !honest_empty
+            && [
+                "stats",
+                "mean",
+                "area_km2",
+                "ndvi",
+                "lst_c",
+                "summary_value",
+            ]
+            .iter()
+            .any(|key| input.get(*key).is_some_and(|v| !v.is_null())));
+
+    if !silent_degrade && !fabricates_stats {
+        return None;
+    }
+
+    let detail = if fabricates_stats {
+        "Cannot fabricate or zero-fill statistics when scene_count is 0. Report an honest empty result or run self-healing with a recorded healing_log."
+    } else {
+        "Silent resolution degradation (bestEffort or unapproved downsampling) is prohibited. Preserve requested scale_m via tileScale or quadtree chunking, or explicitly disclose scale changes for approval."
+    };
+
+    Some(GuardrailRejection {
+        code: CODE_GEE_EMPTY_OR_SILENT_DEGRADE.to_owned(),
+        tool_id: tool_id.to_owned(),
+        violated_scenario:
+            "silent resolution degradation or fabricating statistics on an empty Earth Engine collection"
+                .to_owned(),
+        suggested_tool_id: non_self_redirect(
+            tool_id,
+            "gee_check_availability",
+            "gee_dataset_advisor",
+        ),
+        user_message: detail.to_owned(),
+    })
+}
+
+fn script_has_mapped_or_loop_getinfo(code_only: &str) -> bool {
+    if !code_only.to_ascii_lowercase().contains("getinfo(") {
+        return false;
+    }
+    let mapped_fns = collect_mapped_function_names(code_only);
+    let mut loop_stack: Vec<usize> = Vec::new();
+    let mut active_mapped_fn: Option<(String, usize)> = None;
+
+    for line in code_only.lines() {
+        let trimmed_raw = line.trim();
+        if trimmed_raw.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let trimmed_lower = trimmed_raw.to_ascii_lowercase();
+
+        while let Some(&top) = loop_stack.last() {
+            if indent <= top
+                && !trimmed_lower.starts_with("elif ")
+                && !trimmed_lower.starts_with("else:")
+            {
+                loop_stack.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some((_, def_indent)) = &active_mapped_fn {
+            if indent <= *def_indent
+                && !trimmed_raw.starts_with("def ")
+                && !trimmed_raw.starts_with("async def ")
+            {
+                active_mapped_fn = None;
+            }
+        }
+
+        if trimmed_lower.contains(".map(") && trimmed_lower.contains("getinfo(") {
+            return true;
+        }
+        if let Some(def_name) = parse_py_def_name(trimmed_raw) {
+            active_mapped_fn = mapped_fns.contains(&def_name).then_some((def_name, indent));
+        }
+        if is_py_loop_header(&trimmed_lower) {
+            loop_stack.push(indent);
+        }
+        if (!loop_stack.is_empty() || active_mapped_fn.is_some())
+            && trimmed_lower.contains("getinfo(")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Matches `CHUNK_TILE_MAX_PX` in `src-tauri/src/gee_cloud_suite/raster_mosaic.rs`.
+const GEE_CHUNK_TILE_MAX_PX: f64 = 512.0;
+
+fn estimate_small_tile_safe_preflight(input: &Value) -> bool {
+    // Mirror `classify_algorithm_tile_safety` in `src-tauri/src/gee_cloud_suite/mod.rs`.
+    let algo = first_string_at(input, &["/algorithm_kind"]).to_ascii_lowercase();
+    let tile_unsafe = matches!(
+        algo.as_str(),
+        "pca_rsei"
+            | "pca"
+            | "rsei"
+            | "global_zonal_stats"
+            | "whole_aoi_stats"
+            | "segmentation"
+            | "connected_components"
+            | "watershed"
+            | "region_growing"
+            | "ml_training"
+            | "classification_training"
+    );
+    if tile_unsafe {
+        return false;
+    }
+    let Some(arr) = input.get("bbox").and_then(Value::as_array) else {
+        return false;
+    };
+    if arr.len() != 4 {
+        return false;
+    }
+    let (Some(a), Some(b), Some(c), Some(d)) = (
+        arr[0].as_f64(),
+        arr[1].as_f64(),
+        arr[2].as_f64(),
+        arr[3].as_f64(),
+    ) else {
+        return false;
+    };
+    if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
+        return false;
+    }
+    let (w, e) = (a.min(c), a.max(c));
+    let (s, n) = (b.min(d), b.max(d));
+    if !(e > w && n > s) {
+        return false;
+    }
+    let scale_m = input
+        .get("scale_m")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .unwrap_or(30.0);
+    let mid_lat = (0.5 * (s + n)).to_radians();
+    let width_m = (e - w) * 111_320.0 * mid_lat.cos().abs().max(0.1);
+    let height_m = (n - s) * 110_540.0;
+    let px_w = (width_m / scale_m).ceil();
+    let px_h = (height_m / scale_m).ceil();
+    let chunks_x = (px_w / GEE_CHUNK_TILE_MAX_PX).ceil();
+    let chunks_y = (px_h / GEE_CHUNK_TILE_MAX_PX).ceil();
+    (chunks_x * chunks_y) <= 64.0
+}
+
+/// Guardrail 5: reject unbounded `getInfo()` on large pixel arrays or loops,
+/// and reject Drive-required exports when EOStage direct chunked download can
+/// fulfill a `tile_safe`, <= 64-chunk request directly.
+pub fn check_gee_unbounded_getinfo_or_drive_export(
+    tool_id: &str,
+    input: &Value,
+) -> Option<GuardrailRejection> {
+    let script_raw = gee_script_text(input);
+    let (_no_comments, code_only) = mask_python_comments_and_strings(&script_raw);
+    let code_only_lower = code_only.to_ascii_lowercase();
+    let explicit_unbounded =
+        first_bool_at(input, &["/allow_unbounded_getinfo", "/unbounded_getinfo"]) == Some(true);
+    let large_array_getinfo = code_only_lower.contains("getinfo(")
+        && ["samplerectangle", "toarray", "getregion", "computepixels"]
+            .iter()
+            .any(|tok| code_only_lower.contains(tok))
+        && !code_only_lower.contains(".limit(")
+        && !code_only_lower.contains(".first(");
+    let loop_or_mapped_getinfo = script_has_mapped_or_loop_getinfo(&code_only);
+
+    // Support both the real `gee_export_preflight` field `/destination` and
+    // normalized helper fields used in tests/probes.
+    let export_target = first_string_at(
+        input,
+        &[
+            "/destination",
+            "/export_target",
+            "/route",
+            "/export_channel",
+        ],
+    )
+    .to_ascii_lowercase();
+    let requests_drive = export_target == "drive"
+        || first_bool_at(input, &["/require_drive"]) == Some(true)
+        || code_only_lower.contains("export.image.todrive");
+    let tile_safe = first_bool_at(input, &["/tile_safe"]);
+    let chunk_count = first_u64_at(input, &["/chunk_count", "/estimated_chunks"]);
+    let direct_chunked_eligible = first_bool_at(input, &["/direct_chunked_eligible"]) == Some(true)
+        || (tile_safe == Some(true) && chunk_count.is_some_and(|n| n <= 64))
+        || (tile_safe.is_none()
+            && chunk_count.is_none()
+            && estimate_small_tile_safe_preflight(input));
+    let unnecessary_drive = requests_drive && direct_chunked_eligible;
+
+    if !explicit_unbounded && !large_array_getinfo && !loop_or_mapped_getinfo && !unnecessary_drive
+    {
+        return None;
+    }
+
+    let detail = if unnecessary_drive {
+        "This export is tile_safe and within 64 chunks, so EOStage direct chunked GeoTIFF download handles it without requiring Google Drive. Use gee_chunked_download instead."
+    } else {
+        "Unbounded getInfo() calls inside map()/loops or on large pixel arrays risk timeouts, memory limits, and HTTP 429 rate limiting. Keep reductions server-side or export bounded chunks via gee_chunked_download."
+    };
+
+    Some(GuardrailRejection {
+        code: CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT.to_owned(),
+        tool_id: tool_id.to_owned(),
+        violated_scenario:
+            "calling unbounded getInfo() on large pixel arrays/loops or forcing Drive export when direct chunked download applies"
+                .to_owned(),
+        suggested_tool_id: non_self_redirect(
+            tool_id,
+            "gee_chunked_download",
+            "gee_export_preflight",
+        ),
+        user_message: detail.to_owned(),
+    })
+}
+
+/// Evaluates all 5 GEE scientific negative guardrails and returns every
+/// violation detected in deterministic order.
+pub fn evaluate_gee_scientific_guardrails(tool_id: &str, input: &Value) -> Vec<GuardrailRejection> {
+    let mut out = Vec::new();
+    for check in [
+        check_gee_unscaled_landsat_dn,
+        check_gee_scene_cloud_only_mask,
+        check_gee_sar_db_linear_average,
+        check_gee_empty_or_silent_degrade,
+        check_gee_unbounded_getinfo_or_drive_export,
+    ] {
+        if let Some(rejection) = check(tool_id, input) {
+            out.push(rejection);
+        }
+    }
+    out
+}
+
+/// First GEE scientific guardrail violation for pre-execution enforcement on
+/// `gee_*` tools and `open_geodata_query` calls dispatching into `gee_*`.
+/// Read-only `gee_script_inspect` is intentionally allowed through so its
+/// static security and scientific linter can report all findings (including
+/// forbidden imports such as `subprocess`) in one pass.
+pub fn check_gee_scientific_guardrails(tool_id: &str, input: &Value) -> Option<GuardrailRejection> {
+    let (effective_tool, effective_input) = unwrap_gee_invocation(tool_id, input)?;
+    if effective_tool == "gee_script_inspect" {
+        return None;
+    }
+    evaluate_gee_scientific_guardrails(&effective_tool, effective_input)
+        .into_iter()
+        .next()
+}
+
 /// Evaluates every declared pre-execution boundary guardrail for a tool call,
 /// without host-only context.
 pub fn evaluate_pre_execution_guardrails(
@@ -1111,6 +2059,7 @@ pub fn evaluate_pre_execution_guardrails_with_context(
     check_sentinel1_burst_resource(tool_id, input)
         .or_else(|| check_sync_search_async_product(tool_id, input))
         .or_else(|| check_local_inspect_remote_url_with_context(tool_id, input, context))
+        .or_else(|| check_gee_scientific_guardrails(tool_id, input))
 }
 
 #[cfg(test)]
@@ -1768,5 +2717,360 @@ mod tests {
             .check_before_search(&k2)
             .expect("tripped on 3rd search");
         assert_eq!(tripped["status"], "circuit_breaker_tripped");
+    }
+
+    #[test]
+    fn gee_guardrail_rejects_unscaled_landsat_c2_dn_and_allows_calibrated() {
+        let raw_flag = json!({
+            "asset_id": "LANDSAT/LC09/C02/T1_L2",
+            "index_name": "LST_C",
+            "apply_scale_factors": false
+        });
+        let rej = evaluate_pre_execution_guardrails("gee_cloud_analyze", &raw_flag)
+            .expect("explicitly unscaled Landsat C2 DN must be rejected");
+        assert_eq!(rej.code, CODE_GEE_UNSCALED_LANDSAT_DN);
+        assert_ne!(rej.suggested_tool_id, rej.tool_id);
+        assert!(rej.message_zh().contains("Landsat"));
+
+        let open_geodata_bypass = json!({
+            "dataset": "gee_cloud_analyze",
+            "gee_params": raw_flag
+        });
+        assert_eq!(
+            evaluate_pre_execution_guardrails("open_geodata_query", &open_geodata_bypass)
+                .expect("open_geodata_query must not bypass GEE guardrails")
+                .code,
+            CODE_GEE_UNSCALED_LANDSAT_DN
+        );
+
+        let unscaled_script = json!({
+            "asset_id": "LANDSAT/LC08/C02/T1_L2",
+            "script": "lst = img.select('ST_B10').subtract(273.15).rename('LST_C')"
+        });
+        // Read-only linter `gee_script_inspect` passes through pre-execution so
+        // it can report all lint & security findings, while `gee_script_execute`
+        // and direct evaluator calls reject.
+        assert!(
+            evaluate_pre_execution_guardrails("gee_script_inspect", &unscaled_script).is_none()
+        );
+        let rej2 = evaluate_pre_execution_guardrails("gee_script_execute", &unscaled_script)
+            .expect("unscaled ST_B10 LST conversion must be rejected before execute");
+        assert_eq!(rej2.code, CODE_GEE_UNSCALED_LANDSAT_DN);
+        assert_eq!(
+            evaluate_gee_scientific_guardrails("gee_script_inspect", &unscaled_script)[0].code,
+            CODE_GEE_UNSCALED_LANDSAT_DN
+        );
+
+        // Comments mentioning unscaled ST_B10 must not trigger false positives.
+        let comment_only = json!({
+            "asset_id": "LANDSAT/LC09/C02/T1_L2",
+            "script": "# Do not use ST_B10 unscaled for LST\nx = 1"
+        });
+        assert!(evaluate_gee_scientific_guardrails("gee_script_inspect", &comment_only).is_empty());
+
+        // Python str(0.0000275) => "2.75e-05" must be accepted, and mere
+        // selection of ST_B10 alongside scaled SR NDVI must pass.
+        let scaled_sr_py_sci = json!({
+            "asset_id": "LANDSAT/LC08/C02/T1_L2",
+            "script": "sr = img.select('SR_B4').multiply(2.75e-05).add(-0.2)\nndvi = img.normalizedDifference(['SR_B5', 'SR_B4'])\nst_band = img.select('ST_B10')"
+        });
+        assert!(
+            evaluate_gee_scientific_guardrails("gee_script_inspect", &scaled_sr_py_sci).is_empty()
+        );
+
+        // Unrelated coordinates containing `.2` or `149.1` must not spoof offsets.
+        let spoofed_offset = json!({
+            "asset_id": "LANDSAT/LC09/C02/T1_L2",
+            "script": "roi = [117.1, 31.2, 149.1, 32.0]\nsr = img.select('SR_B4').multiply(2.75e-05)\nndvi = sr.gt(0.1)"
+        });
+        assert_eq!(
+            evaluate_gee_scientific_guardrails("gee_script_inspect", &spoofed_offset)[0].code,
+            CODE_GEE_UNSCALED_LANDSAT_DN
+        );
+    }
+
+    #[test]
+    fn gee_guardrail_rejects_scene_level_cloud_claimed_as_pixel_mask() {
+        let bad_mode = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "cloud_mask_mode": "scene_only",
+            "claim_pixel_mask": true
+        });
+        let rej = evaluate_pre_execution_guardrails("gee_cloud_analyze", &bad_mode)
+            .expect("scene-only cloud mask claimed as pixel-level must be rejected");
+        assert_eq!(rej.code, CODE_GEE_SCENE_CLOUD_ONLY_MASK);
+        assert_ne!(rej.suggested_tool_id, rej.tool_id);
+        assert!(rej.hint_zh().contains("Cloud Score+"));
+
+        let preflight_scene_only = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "qa_mask": "CLOUDY_PIXEL_PERCENTAGE < 20"
+        });
+        assert_eq!(
+            evaluate_pre_execution_guardrails("gee_export_preflight", &preflight_scene_only)
+                .expect("preflight qa_mask using only scene cloud pct must be rejected")
+                .code,
+            CODE_GEE_SCENE_CLOUD_ONLY_MASK
+        );
+
+        let comment_only = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "script": "# 无云合成: never rely on CLOUDY_PIXEL_PERCENTAGE alone\nx = 1"
+        });
+        assert!(evaluate_gee_scientific_guardrails("gee_script_inspect", &comment_only).is_empty());
+
+        let bad_script = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "note": "pixel-level cloud-free NDVI composite",
+            "script": "s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20))"
+        });
+        assert_eq!(
+            evaluate_pre_execution_guardrails("gee_script_execute", &bad_script)
+                .expect("scene-only script claimed as pixel-level must be rejected")
+                .code,
+            CODE_GEE_SCENE_CLOUD_ONLY_MASK
+        );
+
+        let good_cs_plus = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "cloud_mask_mode": "cs_plus",
+            "claim_pixel_mask": true
+        });
+        assert!(evaluate_pre_execution_guardrails("gee_cloud_analyze", &good_cs_plus).is_none());
+
+        let pure_availability_filter = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "script": "col = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20))"
+        });
+        assert!(evaluate_pre_execution_guardrails(
+            "gee_check_availability",
+            &pure_availability_filter
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn gee_guardrail_rejects_s1_db_domain_linear_averaging() {
+        // Omitted `sar_linear_power` defaults to `true` in `resolve_sar_linear_power`.
+        let omitted_default = json!({
+            "asset_id": "COPERNICUS/S1_GRD",
+            "operation": "composite",
+            "reducer": "mean"
+        });
+        assert!(
+            evaluate_pre_execution_guardrails("gee_cloud_analyze", &omitted_default).is_none(),
+            "omitted sar_linear_power defaults to true on backend"
+        );
+
+        let explicit_false = json!({
+            "asset_id": "COPERNICUS/S1_GRD",
+            "operation": "composite",
+            "reducer": "mean",
+            "sar_linear_power": false
+        });
+        let rej = evaluate_pre_execution_guardrails("gee_cloud_analyze", &explicit_false)
+            .expect("explicit sar_linear_power=false reducer=mean must be rejected");
+        assert_eq!(rej.code, CODE_GEE_SAR_DB_LINEAR_AVERAGE);
+        assert_ne!(rej.suggested_tool_id, rej.tool_id);
+        assert!(rej.hint_zh().contains("10^(dB/10)"));
+
+        let explicit_db_domain = json!({
+            "asset_id": "COPERNICUS/S1_GRD",
+            "operation": "composite",
+            "average_domain": "db"
+        });
+        assert_eq!(
+            evaluate_pre_execution_guardrails("gee_cloud_analyze", &explicit_db_domain)
+                .expect("explicit average_domain=db must be rejected")
+                .code,
+            CODE_GEE_SAR_DB_LINEAR_AVERAGE
+        );
+
+        let bad_script = json!({
+            "asset_id": "COPERNICUS/S1_GRD",
+            "script": "vv_mean = ee.ImageCollection('COPERNICUS/S1_GRD').select('VV').mean()"
+        });
+        assert_eq!(
+            evaluate_pre_execution_guardrails("gee_script_execute", &bad_script)
+                .expect("S1 GRD dB .mean() without power conversion must be rejected")
+                .code,
+            CODE_GEE_SAR_DB_LINEAR_AVERAGE
+        );
+
+        // Valid binary flood-fraction reduction on thresholded S1 scene passes.
+        let flood_fraction = json!({
+            "asset_id": "COPERNICUS/S1_GRD",
+            "script": "pre = col.median()\nflood = pre.lt(-16)\nfrac = flood.reduceRegion(ee.Reducer.mean(), aoi, 10)"
+        });
+        assert!(
+            evaluate_gee_scientific_guardrails("gee_script_inspect", &flood_fraction).is_empty()
+        );
+
+        let good_power = json!({
+            "asset_id": "COPERNICUS/S1_GRD",
+            "script": "pwr = col.map(lambda img: ee.Image(10).pow(img.divide(10))); out = pwr.mean().log10().multiply(10)"
+        });
+        assert!(evaluate_gee_scientific_guardrails("gee_script_inspect", &good_power).is_empty());
+
+        let good_float = json!({
+            "asset_id": "COPERNICUS/S1_GRD_FLOAT",
+            "operation": "composite",
+            "reducer": "mean"
+        });
+        assert!(evaluate_pre_execution_guardrails("gee_cloud_analyze", &good_float).is_none());
+
+        let good_db_diff = json!({
+            "asset_id": "COPERNICUS/S1_GRD",
+            "script": "delta_db = post.median().subtract(pre.median())"
+        });
+        assert!(evaluate_gee_scientific_guardrails("gee_script_inspect", &good_db_diff).is_empty());
+    }
+
+    #[test]
+    fn gee_guardrail_rejects_silent_degrade_and_fabricated_empty_stats() {
+        let silent_degrade = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "best_effort": true
+        });
+        let rej = evaluate_pre_execution_guardrails("gee_cloud_analyze", &silent_degrade)
+            .expect("undisclosed best_effort must be rejected");
+        assert_eq!(rej.code, CODE_GEE_EMPTY_OR_SILENT_DEGRADE);
+        assert_ne!(rej.suggested_tool_id, rej.tool_id);
+
+        let fabricated = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "scene_count": 0,
+            "mean": 0.42
+        });
+        let rej2 = evaluate_pre_execution_guardrails("gee_check_availability", &fabricated)
+            .expect("fabricated stat on empty collection must be rejected");
+        assert_eq!(rej2.code, CODE_GEE_EMPTY_OR_SILENT_DEGRADE);
+        assert_ne!(rej2.suggested_tool_id, rej2.tool_id);
+
+        let honest_empty = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "scene_count": 0,
+            "empty_honest": true
+        });
+        assert!(
+            evaluate_pre_execution_guardrails("gee_check_availability", &honest_empty).is_none()
+        );
+
+        let disclosed_best_effort = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "best_effort": true,
+            "disclose_scale": true
+        });
+        assert!(
+            evaluate_pre_execution_guardrails("gee_cloud_analyze", &disclosed_best_effort)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn gee_guardrail_rejects_unbounded_getinfo_and_unnecessary_drive_export() {
+        // Read-only linter passes pre-execution even on subprocess + mapped getInfo.
+        let lint_input = json!({
+            "script": "import subprocess\nvals = col.map(lambda img: img.reduceRegion(ee.Reducer.mean(), aoi, 10).getInfo())"
+        });
+        assert!(evaluate_pre_execution_guardrails("gee_script_inspect", &lint_input).is_none());
+        assert_eq!(
+            evaluate_pre_execution_guardrails("gee_script_execute", &lint_input)
+                .expect("mapped getInfo must be rejected on execute")
+                .code,
+            CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT
+        );
+
+        // Named helper passed to `.map(fetch)` with `image` arg and tab indent.
+        let mapped_named_fn = json!({
+            "script": "def fetch(image):\n\treturn image.reduceRegion(ee.Reducer.mean(), aoi, 10).getInfo()\nout = col.map(fetch)"
+        });
+        assert_eq!(
+            evaluate_gee_scientific_guardrails("gee_script_inspect", &mapped_named_fn)[0].code,
+            CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT
+        );
+
+        // Unrelated top-level helper containing `img` in name must NOT false-positive.
+        let unrelated_helper = json!({
+            "script": "def inspect_first_img(first):\n    return first.reduceRegion(ee.Reducer.mean(), aoi, 10).getInfo()\nclean = col.map(mask_clouds)"
+        });
+        assert!(
+            evaluate_gee_scientific_guardrails("gee_script_inspect", &unrelated_helper).is_empty()
+        );
+
+        // Comment mentioning sampleRectangle().getInfo() must NOT false-positive.
+        let comment_only = json!({
+            "script": "# Never call sampleRectangle().getInfo() on huge regions\nx = 1"
+        });
+        assert!(evaluate_gee_scientific_guardrails("gee_script_inspect", &comment_only).is_empty());
+
+        // Real schema-valid `gee_export_preflight` with `destination: "drive"` on small AOI.
+        let schema_drive = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "destination": "drive",
+            "bbox": [117.20, 31.78, 117.28, 31.85],
+            "scale_m": 10
+        });
+        let rej = evaluate_pre_execution_guardrails("gee_export_preflight", &schema_drive)
+            .expect("small tile_safe Drive export must redirect to gee_chunked_download");
+        assert_eq!(rej.code, CODE_GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT);
+        assert_ne!(rej.suggested_tool_id, rej.tool_id);
+
+        // At CHUNK_TILE_MAX_PX=512, [117.2, 31.78, 117.7, 32.28] at 10 m is
+        // ~10x11 = 110 chunks (>64), so Drive export must be allowed.
+        let boundary_512_drive = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "destination": "drive",
+            "bbox": [117.2, 31.78, 117.7, 32.28],
+            "scale_m": 10
+        });
+        assert!(
+            evaluate_pre_execution_guardrails("gee_export_preflight", &boundary_512_drive)
+                .is_none(),
+            "bbox [117.2, 31.78, 117.7, 32.28] at 10 m exceeds 64 chunks with 512px tiles"
+        );
+
+        // Large province Drive export stays allowed.
+        let large_drive = json!({
+            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+            "destination": "drive",
+            "bbox": [114.8, 29.4, 119.6, 34.7],
+            "scale_m": 10
+        });
+        assert!(evaluate_pre_execution_guardrails("gee_export_preflight", &large_drive).is_none());
+
+        // Mirror every tile-unsafe classification in `classify_algorithm_tile_safety`.
+        for algo in [
+            "pca_rsei",
+            "pca",
+            "rsei",
+            "global_zonal_stats",
+            "whole_aoi_stats",
+            "segmentation",
+            "connected_components",
+            "watershed",
+            "region_growing",
+            "ml_training",
+            "classification_training",
+        ] {
+            let allowed_tile_unsafe_drive = json!({
+                "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                "destination": "drive",
+                "algorithm_kind": algo,
+                "bbox": [117.20, 31.78, 117.28, 31.85],
+                "scale_m": 10
+            });
+            assert!(
+                evaluate_pre_execution_guardrails(
+                    "gee_export_preflight",
+                    &allowed_tile_unsafe_drive
+                )
+                .is_none(),
+                "tile_unsafe algorithm '{algo}' must allow Drive export"
+            );
+        }
+
+        let non_gee_tool = json!({ "best_effort": true, "scene_count": 0, "mean": 0.5 });
+        assert!(evaluate_pre_execution_guardrails("service_readiness", &non_gee_tool).is_none());
     }
 }

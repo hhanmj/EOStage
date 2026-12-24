@@ -2,8 +2,10 @@ mod asf;
 mod burst_assets;
 mod cache;
 mod catalog_identity;
+pub mod control_plane_overlay;
 mod coordinate;
 mod dataset_presentation;
+pub mod ed25519_trust;
 mod error;
 mod frozen_task_graph;
 #[rustfmt::skip]
@@ -99,10 +101,13 @@ pub use query::{
 pub use registry::ProviderRegistry;
 pub use resource_registry::*;
 pub use sar_cache::{
-    catalog_query_superset_contains, catalog_search_cache_key, decide_sar_search_cache,
-    filter_catalog_batch_for_subset, filter_sar_batch_for_subset,
-    filter_sar_batch_for_subset_with_limit, is_complete_catalog_superset, is_complete_sar_superset,
-    sar_query_superset_contains, sar_search_cache_key, SarSearchCacheDecision,
+    active_control_plane_overlay_revision, catalog_query_superset_contains,
+    catalog_search_cache_key, catalog_search_cache_key_with_overlay_revision,
+    decide_sar_search_cache, filter_catalog_batch_for_subset, filter_sar_batch_for_subset,
+    filter_sar_batch_for_subset_with_limit, is_complete_catalog_superset,
+    is_complete_catalog_superset_with_overlay_revision, is_complete_sar_superset,
+    sar_query_superset_contains, sar_search_cache_key, set_active_control_plane_overlay_revision,
+    SarSearchCacheDecision,
 };
 pub use sar_capabilities::{
     asf_catalog_archive_window, asf_catalog_capabilities, AsfCatalogArchiveWindow,

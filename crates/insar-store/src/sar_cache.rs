@@ -1,11 +1,13 @@
 use std::cmp::Reverse;
 
 use insar_core::{
-    catalog_query_superset_contains, catalog_search_cache_key, decide_sar_search_cache,
+    active_control_plane_overlay_revision, catalog_query_superset_contains,
+    catalog_search_cache_key_with_overlay_revision, decide_sar_search_cache,
     filter_catalog_batch_for_subset, filter_sar_batch_for_subset_with_limit,
-    is_complete_catalog_superset, is_complete_sar_superset, sar_query_superset_contains,
-    sar_search_cache_key, CatalogSearchQuery, FrozenSearchBatch, FrozenSearchStats,
-    SarSearchCacheDecision, SarSearchQuery, SearchWorkbenchState, StoreSearchBatchRequest,
+    is_complete_catalog_superset_with_overlay_revision, is_complete_sar_superset,
+    sar_query_superset_contains, sar_search_cache_key, CatalogSearchQuery, FrozenSearchBatch,
+    FrozenSearchStats, SarSearchCacheDecision, SarSearchQuery, SearchWorkbenchState,
+    StoreSearchBatchRequest,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -74,7 +76,22 @@ impl TaskStore {
         now_epoch: u64,
         max_age_seconds: u64,
     ) -> Result<Option<StoreCatalogCacheHit>, StoreError> {
-        let cache_key = catalog_search_cache_key(query)
+        self.load_catalog_cache_hit_with_overlay_revision(
+            query,
+            now_epoch,
+            max_age_seconds,
+            active_control_plane_overlay_revision(),
+        )
+    }
+
+    pub fn load_catalog_cache_hit_with_overlay_revision(
+        &self,
+        query: &CatalogSearchQuery,
+        now_epoch: u64,
+        max_age_seconds: u64,
+        overlay_revision: u64,
+    ) -> Result<Option<StoreCatalogCacheHit>, StoreError> {
+        let cache_key = catalog_search_cache_key_with_overlay_revision(query, overlay_revision)
             .map_err(|error| StoreError::invalid(error.user_message))?;
         let cutoff = sqlite_epoch(
             now_epoch.saturating_sub(max_age_seconds),
@@ -99,8 +116,9 @@ impl TaskStore {
             let frozen_query: CatalogSearchQuery =
                 serde_json::from_value(Value::Object(batch.query.clone()))
                     .map_err(StoreError::Corrupt)?;
-            let frozen_key = catalog_search_cache_key(&frozen_query)
-                .map_err(|error| StoreError::invalid(error.user_message))?;
+            let frozen_key =
+                catalog_search_cache_key_with_overlay_revision(&frozen_query, overlay_revision)
+                    .map_err(|error| StoreError::invalid(error.user_message))?;
             if frozen_key != cache_key {
                 return Err(StoreError::invalid(
                     "catalogue cache pointer query identity differs",
@@ -117,7 +135,7 @@ impl TaskStore {
         if query.cursor.is_some() {
             return Ok(None);
         }
-        self.load_catalog_superset_hit(query, cutoff)
+        self.load_catalog_superset_hit(query, cutoff, overlay_revision)
     }
 
     fn scan_fresh_complete_cache_rows(
@@ -171,6 +189,7 @@ impl TaskStore {
         &self,
         query: &CatalogSearchQuery,
         cutoff: i64,
+        overlay_revision: u64,
     ) -> Result<Option<StoreCatalogCacheHit>, StoreError> {
         let rows = self.scan_fresh_complete_cache_rows(cutoff)?;
         let mut candidates = Vec::new();
@@ -189,12 +208,13 @@ impl TaskStore {
             let Ok(stats) = serde_json::from_str::<FrozenSearchStats>(stats_json) else {
                 continue;
             };
-            if !is_complete_catalog_superset(
+            if !is_complete_catalog_superset_with_overlay_revision(
                 &cached_query,
                 &row.cache_key,
                 Some(&stats),
                 candidates_len,
                 true,
+                overlay_revision,
             ) {
                 continue;
             }
@@ -239,12 +259,13 @@ impl TaskStore {
             else {
                 continue;
             };
-            if !is_complete_catalog_superset(
+            if !is_complete_catalog_superset_with_overlay_revision(
                 &frozen_query,
                 &candidate.cache_key,
                 batch.search_stats.as_ref(),
                 batch.candidates.len(),
                 true,
+                overlay_revision,
             ) {
                 continue;
             }
@@ -270,7 +291,29 @@ impl TaskStore {
         cache_key: &str,
         now_epoch: u64,
     ) -> Result<(), StoreError> {
-        let expected_key = catalog_search_cache_key(query)
+        self.seal_catalog_search_batch_staging_with_cache_with_overlay_revision(
+            request_id,
+            search_stats,
+            activate_workbench,
+            query,
+            cache_key,
+            now_epoch,
+            active_control_plane_overlay_revision(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_catalog_search_batch_staging_with_cache_with_overlay_revision(
+        &mut self,
+        request_id: &str,
+        search_stats: Option<FrozenSearchStats>,
+        activate_workbench: bool,
+        query: &CatalogSearchQuery,
+        cache_key: &str,
+        now_epoch: u64,
+        overlay_revision: u64,
+    ) -> Result<(), StoreError> {
+        let expected_key = catalog_search_cache_key_with_overlay_revision(query, overlay_revision)
             .map_err(|error| StoreError::invalid(error.user_message))?;
         if cache_key != expected_key {
             return Err(StoreError::invalid(
@@ -282,7 +325,7 @@ impl TaskStore {
             request_id,
             search_stats,
             activate_workbench,
-            Some((cache_key, updated_at_epoch)),
+            Some((cache_key, updated_at_epoch, overlay_revision)),
         )
     }
 
@@ -300,7 +343,29 @@ impl TaskStore {
         cache_key: &str,
         now_epoch: u64,
     ) -> Result<(), StoreError> {
-        let expected_key = catalog_search_cache_key(query)
+        self.seal_catalog_search_batch_staging_with_cache_streaming_with_overlay_revision(
+            request_id,
+            search_stats,
+            activate_workbench,
+            query,
+            cache_key,
+            now_epoch,
+            active_control_plane_overlay_revision(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_catalog_search_batch_staging_with_cache_streaming_with_overlay_revision(
+        &mut self,
+        request_id: &str,
+        search_stats: Option<FrozenSearchStats>,
+        activate_workbench: bool,
+        query: &CatalogSearchQuery,
+        cache_key: &str,
+        now_epoch: u64,
+        overlay_revision: u64,
+    ) -> Result<(), StoreError> {
+        let expected_key = catalog_search_cache_key_with_overlay_revision(query, overlay_revision)
             .map_err(|error| StoreError::invalid(error.user_message))?;
         if cache_key != expected_key {
             return Err(StoreError::invalid(
@@ -312,7 +377,7 @@ impl TaskStore {
             request_id,
             search_stats,
             activate_workbench,
-            Some((cache_key, updated_at_epoch)),
+            Some((cache_key, updated_at_epoch, overlay_revision)),
         )
     }
 

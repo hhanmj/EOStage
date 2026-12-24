@@ -1,7 +1,7 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
-import React from "react";
+import React, { act } from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
 import { registerHooks } from "node:module";
@@ -141,18 +141,39 @@ test("load more reaches the second batch page (250/page) and select-all covers e
   const rail = view.container.querySelector("nav") as HTMLElement;
   assert.equal(rail.dataset.sidebarState, "collapsed", "entering map workbench auto-collapses the left sidebar");
 
-  const sourceSelect = await waitFor(() => view.getByTestId("manual-workbench").querySelector(`select:has(option[value="${resourceId}"])`) as HTMLSelectElement);
+  const sourceSelect = await waitFor(() => {
+    const el = view.getByTestId("manual-workbench").querySelector(`select:has(option[value="${resourceId}"])`);
+    assert.ok(el);
+    return el as HTMLSelectElement;
+  });
   fireEvent.change(sourceSelect, { target: { value: resourceId } });
   await waitFor(() => assert.ok(view.getByText("250 / 288 景", { exact: true })));
   await waitFor(() => assert.ok(calls.some((call) => call.page === 0 && call.pageSize === 250)));
   assert.ok(view.container.querySelector('[data-scene-id="s2-item-001"]'));
-  assert.ok(view.container.querySelector('[data-scene-id="s2-item-250"]'));
   assert.equal(view.container.querySelector('[data-scene-id="s2-item-251"]'), null);
   assert.equal(view.queryByText(/第 .* 页/), null, "accumulated view removes bottom page switcher");
   assert.ok(view.getByRole("button", { name: "加载全部", exact: true }));
   assert.match(view.container.querySelector('[data-scene-id="s2-item-001"]')?.textContent ?? "", /Sentinel-2A/);
   assert.match(view.container.querySelector('[data-scene-id="s2-item-001"]')?.textContent ?? "", /Tile T48RXQ/);
   assert.doesNotMatch(view.container.querySelector('[data-scene-id="s2-item-001"]')?.textContent ?? "", /Path --|未知/);
+
+  const scrollResults = async (top: number) => {
+    const scroller = view.getByTestId("results-scroll-container") as HTMLDivElement;
+    await act(async () => {
+      scroller.scrollTop = top;
+      fireEvent.scroll(scroller);
+      await new Promise<void>((resolve) => {
+        if (typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
+    });
+  };
+  await scrollResults(250 * 96);
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s2-item-250"]')));
+  await scrollResults(0);
 
   fireEvent.click(view.getByRole("button", { name: "全选已加载", exact: true }));
   assert.ok(view.getByText(/^已勾选 250/));
@@ -164,7 +185,8 @@ test("load more reaches the second batch page (250/page) and select-all covers e
   assert.equal(view.queryByRole("button", { name: "加载全部", exact: true }), null);
 
   assert.ok(view.container.querySelector('[data-scene-id="s2-item-001"]'), "earlier page stays mounted after loading next page");
-  assert.ok(view.container.querySelector('[data-scene-id="s2-item-251"]'));
+  await scrollResults(252 * 96);
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s2-item-251"]')));
 
   fireEvent.click(view.getByRole("button", { name: "全选已加载", exact: true }));
   assert.ok(view.getByText(/^已勾选 288/));
@@ -251,7 +273,19 @@ test("load all appends every remaining page into the list and updates displayed/
   assert.ok(calls.some((call) => call.page === 1 && call.pageSize === 250));
   assert.ok(calls.some((call) => call.page === 2 && call.pageSize === 250));
   assert.ok(view.container.querySelector('[data-scene-id="s2-item-001"]'));
-  assert.ok(view.container.querySelector('[data-scene-id="s2-item-560"]'));
+  const scroller = view.getByTestId("results-scroll-container") as HTMLDivElement;
+  await act(async () => {
+    scroller.scrollTop = 560 * 96;
+    fireEvent.scroll(scroller);
+    await new Promise<void>((resolve) => {
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
+  });
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s2-item-560"]')));
   assert.equal(view.queryByTestId("btn-load-all-results"), null);
 });
 
@@ -268,4 +302,55 @@ test("left sidebar auto-collapses on map workbench and restores when returning t
 
   fireEvent.click(view.getByRole("button", { name: "新对话" }));
   await waitFor(() => assert.equal(rail().dataset.sidebarState, "expanded"));
+});
+
+test("ManualWorkbench Codex P2 regression: Load more preserves scroll position when a scene is already selected", async () => {
+  const calls = installBridge();
+  window.location.hash = "#/workbench";
+  const view = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+
+  const sourceSelect = await waitFor(() => {
+    const el = view.getByTestId("manual-workbench").querySelector(`select:has(option[value="${resourceId}"])`);
+    assert.ok(el);
+    return el as HTMLSelectElement;
+  });
+  fireEvent.change(sourceSelect, { target: { value: resourceId } });
+  await waitFor(() => assert.ok(view.getByText("250 / 288 景", { exact: true })));
+
+  // Select the first scene (top of the list).
+  const firstRow = view.container.querySelector('[data-scene-id="s2-item-001"]') as HTMLElement;
+  assert.ok(firstRow);
+  fireEvent.click(firstRow);
+
+  // Scroll down to near the bottom of the 250-row virtualized list.
+  const scroller = view.getByTestId("results-scroll-container") as HTMLDivElement;
+  await act(async () => {
+    scroller.scrollTop = 240 * 96;
+    fireEvent.scroll(scroller);
+    await new Promise<void>((resolve) => {
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
+  });
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s2-item-250"]')));
+  const scrollBeforeLoadMore = scroller.scrollTop;
+  assert.ok(scrollBeforeLoadMore > 1000, `expected scrolled down position, got ${scrollBeforeLoadMore}`);
+
+  // Appending page 2 must NOT yank scroll back to the already-selected first scene.
+  fireEvent.click(view.getByRole("button", { name: "加载下一页", exact: true }));
+  await waitFor(() => assert.ok(calls.some((call) => call.page === 1 && call.pageSize === 250)));
+  await waitFor(() => assert.ok(view.getByText("288 / 288 景", { exact: true })));
+
+  await act(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+  });
+  assert.equal(
+    scroller.scrollTop,
+    scrollBeforeLoadMore,
+    "appending results via Load more must preserve scroll position instead of jumping back to selected s2-item-001",
+  );
+  assert.equal(view.container.querySelector('[data-scene-id="s2-item-001"]'), null);
 });

@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::StoreError;
 
-pub const STORE_SCHEMA_VERSION: i64 = 45;
+pub const STORE_SCHEMA_VERSION: i64 = 46;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_V1: &str = r#"
@@ -751,6 +751,186 @@ BEGIN
 END;
 "#;
 
+const SCHEMA_V46_MATERIALIZED_SUMMARY_TRIGGERS: &str = r#"
+CREATE INDEX IF NOT EXISTS task_events_task_type_item_seq_idx
+    ON task_events(task_id, event_type, item_id, sequence);
+
+CREATE TRIGGER IF NOT EXISTS task_snapshots_invalidate_telemetry
+AFTER UPDATE OF snapshot_json ON task_snapshots
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS task_runtime_invalidate_summaries
+AFTER UPDATE OF status, revision, state_json ON task_runtime
+WHEN NEW.telemetry_summary_json IS NOT NULL OR NEW.failure_codes_summary_json IS NOT NULL
+  OR OLD.telemetry_summary_json IS NOT NULL OR OLD.failure_codes_summary_json IS NOT NULL
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL,
+        failure_codes_summary_json = NULL
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
+      AND (telemetry_summary_json IS NOT NULL OR failure_codes_summary_json IS NOT NULL);
+END;
+
+CREATE TRIGGER IF NOT EXISTS download_progress_invalidate_telemetry_ins
+AFTER INSERT ON download_progress
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE task_id = NEW.task_id
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS download_progress_invalidate_telemetry_upd
+AFTER UPDATE ON download_progress
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS download_progress_invalidate_telemetry_del
+AFTER DELETE ON download_progress
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE task_id = OLD.task_id
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS download_results_invalidate_summaries_ins
+AFTER INSERT ON download_results
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL,
+        failure_codes_summary_json = NULL
+    WHERE task_id = NEW.task_id
+      AND (telemetry_summary_json IS NOT NULL OR failure_codes_summary_json IS NOT NULL);
+END;
+
+CREATE TRIGGER IF NOT EXISTS download_results_invalidate_summaries_upd
+AFTER UPDATE ON download_results
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL,
+        failure_codes_summary_json = NULL
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
+      AND (telemetry_summary_json IS NOT NULL OR failure_codes_summary_json IS NOT NULL);
+END;
+
+CREATE TRIGGER IF NOT EXISTS download_results_invalidate_summaries_del
+AFTER DELETE ON download_results
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL,
+        failure_codes_summary_json = NULL
+    WHERE task_id = OLD.task_id
+      AND (telemetry_summary_json IS NOT NULL OR failure_codes_summary_json IS NOT NULL);
+END;
+
+CREATE TRIGGER IF NOT EXISTS task_transfer_telemetry_invalidate_ins
+AFTER INSERT ON task_transfer_telemetry
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE task_id = NEW.task_id
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS task_transfer_telemetry_invalidate_upd
+AFTER UPDATE ON task_transfer_telemetry
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS task_transfer_telemetry_invalidate_del
+AFTER DELETE ON task_transfer_telemetry
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE task_id = OLD.task_id
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS task_membership_additions_invalidate_ins
+AFTER INSERT ON task_membership_additions
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE task_id = NEW.task_id
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS task_membership_additions_invalidate_del
+AFTER DELETE ON task_membership_additions
+BEGIN
+    UPDATE task_runtime
+    SET telemetry_summary_json = NULL
+    WHERE task_id = OLD.task_id
+      AND telemetry_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS task_events_invalidate_failure_codes_ins
+AFTER INSERT ON task_events
+WHEN NEW.event_type = 'mark_failed'
+BEGIN
+    UPDATE task_runtime
+    SET failure_codes_summary_json = NULL
+    WHERE task_id = NEW.task_id
+      AND failure_codes_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS task_events_invalidate_failure_codes_upd
+AFTER UPDATE ON task_events
+WHEN OLD.event_type = 'mark_failed' OR NEW.event_type = 'mark_failed'
+BEGIN
+    UPDATE task_runtime
+    SET failure_codes_summary_json = NULL
+    WHERE (task_id = NEW.task_id OR task_id = OLD.task_id)
+      AND failure_codes_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS task_events_invalidate_failure_codes_del
+AFTER DELETE ON task_events
+WHEN OLD.event_type = 'mark_failed'
+BEGIN
+    UPDATE task_runtime
+    SET failure_codes_summary_json = NULL
+    WHERE task_id = OLD.task_id
+      AND failure_codes_summary_json IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS nisar_anchor_invalidate_recovery_summary
+AFTER UPDATE OF lineage_key_sha256, record_sha256, canonical_json
+ON nisar_subset_execution_anchors_v2
+WHEN (
+    NEW.verified_record_sha256 IS OLD.verified_record_sha256
+    AND NEW.recovery_telemetry_json IS OLD.recovery_telemetry_json
+)
+  AND (
+    NEW.verified_record_sha256 IS NOT NULL OR NEW.recovery_telemetry_json IS NOT NULL
+    OR OLD.verified_record_sha256 IS NOT NULL OR OLD.recovery_telemetry_json IS NOT NULL
+  )
+BEGIN
+    UPDATE nisar_subset_execution_anchors_v2
+    SET verified_record_sha256 = NULL,
+        recovery_telemetry_json = NULL
+    WHERE (
+        (task_id = NEW.task_id AND item_id = NEW.item_id AND anchor_kind = NEW.anchor_kind)
+        OR (task_id = OLD.task_id AND item_id = OLD.item_id AND anchor_kind = OLD.anchor_kind)
+    )
+      AND (verified_record_sha256 IS NOT NULL OR recovery_telemetry_json IS NOT NULL);
+END;
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreHealth {
     pub schema_version: i64,
@@ -874,6 +1054,10 @@ impl TaskStore {
                 .pragma_update(None, "foreign_keys", "ON")
                 .map_err(StoreError::from)
         })?;
+        // Production read cache/mmap tuning without altering journal/synchronous/readonly mode.
+        let _ = connection.pragma_update(None, "cache_size", -65_536_i64);
+        let _ = connection.pragma_update(None, "mmap_size", 268_435_456_i64);
+        let _ = connection.pragma_update(None, "temp_store", "MEMORY");
         let current_version: i64 = retry_while_busy(|| {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -980,7 +1164,23 @@ impl TaskStore {
         }
 
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
+        let effective_journal_mode: String = retry_while_busy(|| {
+            connection
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .map_err(StoreError::from)
+        })?;
+        let synchronous_mode = if effective_journal_mode.eq_ignore_ascii_case("wal") {
+            // WAL mode guarantees crash/corruption safety under NORMAL while
+            // avoiding double F_FULLFSYNC on every commit.
+            "NORMAL"
+        } else {
+            "FULL"
+        };
+        connection.pragma_update(None, "synchronous", synchronous_mode)?;
+        let _ = connection.pragma_update(None, "cache_size", -65_536_i64);
+        let _ = connection.pragma_update(None, "mmap_size", 268_435_456_i64);
+        let _ = connection.pragma_update(None, "temp_store", "MEMORY");
+        let _ = connection.pragma_update(None, "wal_autocheckpoint", 2_000_i64);
         // Bound WAL file growth to 16 MiB after checkpoints so WAL never bloats disk unboundedly.
         let _ = connection.pragma_update(None, "journal_size_limit", 16 * 1024 * 1024_i64);
         verify_source_receipt_schema(&connection)?;
@@ -1558,6 +1758,56 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         }
         transaction.execute_batch(SCHEMA_V45_SNAPSHOT_FREEZE_AND_CARD_SUMMARY)?;
         transaction.pragma_update(None, "user_version", 45)?;
+    }
+    if current_version < 46 {
+        // Materialized summary projection columns + invalidation triggers so
+        // cold core_restore avoids full-table json_each scans and 40 MiB NISAR
+        // canonical JSON re-hashing on every launch. All ALTER TABLE statements
+        // are nullable O(1) metadata updates with zero full-table rewrites.
+        if table_exists(&transaction, "task_runtime")? {
+            if !column_exists(&transaction, "task_runtime", "telemetry_summary_json")? {
+                transaction.execute_batch(
+                    "ALTER TABLE task_runtime ADD COLUMN telemetry_summary_json TEXT;",
+                )?;
+            }
+            if !column_exists(&transaction, "task_runtime", "failure_codes_summary_json")? {
+                transaction.execute_batch(
+                    "ALTER TABLE task_runtime ADD COLUMN failure_codes_summary_json TEXT;",
+                )?;
+            }
+        }
+        if table_exists(&transaction, "nisar_subset_execution_anchors_v2")? {
+            if !column_exists(
+                &transaction,
+                "nisar_subset_execution_anchors_v2",
+                "verified_record_sha256",
+            )? {
+                transaction.execute_batch(
+                    "ALTER TABLE nisar_subset_execution_anchors_v2 ADD COLUMN verified_record_sha256 TEXT;",
+                )?;
+            }
+            if !column_exists(
+                &transaction,
+                "nisar_subset_execution_anchors_v2",
+                "recovery_telemetry_json",
+            )? {
+                transaction.execute_batch(
+                    "ALTER TABLE nisar_subset_execution_anchors_v2 ADD COLUMN recovery_telemetry_json TEXT;",
+                )?;
+            }
+        }
+        if table_exists(&transaction, "task_runtime")?
+            && table_exists(&transaction, "task_snapshots")?
+            && table_exists(&transaction, "download_progress")?
+            && table_exists(&transaction, "download_results")?
+            && table_exists(&transaction, "task_transfer_telemetry")?
+            && table_exists(&transaction, "task_membership_additions")?
+            && table_exists(&transaction, "task_events")?
+            && table_exists(&transaction, "nisar_subset_execution_anchors_v2")?
+        {
+            transaction.execute_batch(SCHEMA_V46_MATERIALIZED_SUMMARY_TRIGGERS)?;
+        }
+        transaction.pragma_update(None, "user_version", 46)?;
     }
     verify_source_receipt_schema(&transaction)?;
     transaction.commit()?;
@@ -2183,4 +2433,54 @@ fn migrate_legacy_aoi_context(transaction: &rusqlite::Transaction<'_>) -> Result
         [context],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod pragma_tests {
+    use super::*;
+
+    #[test]
+    fn wal_store_sets_production_pragmas() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "insar-pragma-check-{}-{nonce}.sqlite3",
+            std::process::id()
+        ));
+        let store = TaskStore::open(&path).unwrap();
+        let sync_mode: i64 = store
+            .connection
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let cache_size: i64 = store
+            .connection
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .unwrap();
+        let temp_store: i64 = store
+            .connection
+            .pragma_query_value(None, "temp_store", |r| r.get(0))
+            .unwrap();
+        let wal_autocheckpoint: i64 = store
+            .connection
+            .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))
+            .unwrap();
+        let mmap_size: i64 = store
+            .connection
+            .pragma_query_value(None, "mmap_size", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 1, "WAL synchronous must be NORMAL");
+        assert_eq!(cache_size, -65_536, "cache_size must be 64 MiB");
+        assert_eq!(temp_store, 2, "temp_store must be MEMORY");
+        assert_eq!(wal_autocheckpoint, 2_000, "wal_autocheckpoint must be 2000");
+        assert!(
+            mmap_size == 268_435_456 || mmap_size == 0,
+            "mmap_size must be 256 MiB (or 0 when unsupported by build), got {mmap_size}"
+        );
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
 }

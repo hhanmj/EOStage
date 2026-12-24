@@ -138,6 +138,7 @@ import {
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, rasterSourceId, unwrapDatelineGeometry, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import { useIsSceneHovered, type SceneHoverStore } from "@/lib/sceneHoverStore";
 
 function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boolean {
   if (!geometry || typeof geometry !== "object") return false;
@@ -1660,6 +1661,7 @@ export interface WorkbenchMapProps {
   scenes?: SceneRow[];
   selectedSceneId?: string | null;
   hoveredSceneId?: string | null;
+  hoverStore?: SceneHoverStore | null;
   stackSizeFor?: (sceneId: string) => number;
   stackScenesFor?: (sceneId: string) => SceneRow[];
   preview?: PreviewRuntimeState;
@@ -1786,6 +1788,90 @@ export interface WorkbenchMapProps {
   onClearGeodataOverlay?: () => void;
 }
 
+function StackPopoverItemRow({
+  itemKey,
+  isItemSelected,
+  fallbackHovered,
+  hoverStore,
+  onHover,
+  onSelect,
+  title,
+  dateStr,
+  hasOrbitDir,
+  orbitDir,
+  stackShortTag,
+  rawCloud,
+  displayName,
+  cloudLabel,
+  selectedBadge,
+}: {
+  itemKey: string;
+  isItemSelected: boolean;
+  fallbackHovered: boolean;
+  hoverStore: SceneHoverStore | null;
+  onHover: (sceneId: string) => void;
+  onSelect: () => void;
+  title: string;
+  dateStr: string;
+  hasOrbitDir: boolean;
+  orbitDir: string;
+  stackShortTag: string;
+  rawCloud: number | null;
+  displayName: string;
+  cloudLabel: string | null;
+  selectedBadge: string;
+}) {
+  const storeHovered = useIsSceneHovered(hoverStore, itemKey);
+  const isItemHovered = hoverStore ? storeHovered : fallbackHovered;
+  return (
+    <button
+      type="button"
+      onMouseEnter={() => onHover(itemKey)}
+      onFocus={() => onHover(itemKey)}
+      onClick={onSelect}
+      title={title}
+      className={cn(
+        "w-full text-left px-3 py-1.5 flex items-center justify-between gap-2 border-b last:border-b-0 border-sp-line text-[13px] hover:bg-sp-hover cursor-pointer transition-colors",
+        isItemSelected && "bg-sp-selected font-medium",
+        isItemHovered && !isItemSelected && "bg-amber-500/10",
+      )}
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <span
+          className={cn(
+            "w-2 h-2 rounded-full shrink-0 transition-transform",
+            isItemSelected
+              ? "bg-sp-accent scale-125"
+              : isItemHovered
+                ? "bg-amber-400 scale-125"
+                : "bg-sp-line",
+          )}
+        />
+        <span className="tabular-nums text-sp-text font-medium shrink-0">{dateStr}</span>
+        {hasOrbitDir && orbitDir && (
+          <span className="text-sp-text-secondary shrink-0">{orbitDir}</span>
+        )}
+        {stackShortTag && (
+          <span className="text-[11px] font-mono text-sp-text-secondary shrink-0">
+            {stackShortTag}
+          </span>
+        )}
+        {rawCloud !== null && cloudLabel && (
+          <span className="text-[11px] text-sp-text-secondary shrink-0 tabular-nums">
+            {cloudLabel}
+          </span>
+        )}
+        <span className="font-mono text-sp-text-muted truncate">
+          {displayName}
+        </span>
+      </div>
+      {isItemSelected && (
+        <span className="text-[11px] font-semibold text-sp-accent shrink-0">{selectedBadge}</span>
+      )}
+    </button>
+  );
+}
+
 /** Newer Zoom-to-Layer request always wins, whether it came from the panel, the parent or the store. */
 export function resolveEffectiveFocusRequest(
   requests: { bbox: Bbox; nonce: number }[],
@@ -1808,6 +1894,7 @@ function WorkbenchMapComponent({
   scenes = [],
   selectedSceneId = null,
   hoveredSceneId = null,
+  hoverStore = null,
   stackSizeFor,
   stackScenesFor,
   preview,
@@ -3192,7 +3279,17 @@ function WorkbenchMapComponent({
   ) : null;
   const [sceneTooltip, setSceneTooltip] = useState<SceneTooltipState | null>(null);
   const [mapHoveredSceneId, setMapHoveredSceneId] = useState<string | null>(null);
-  const effectiveHoveredSceneId = mapHoveredSceneId ?? hoveredSceneId ?? null;
+  const setLocalHoveredSceneId = useCallback(
+    (next: string | null) => {
+      if (hoverStore) {
+        hoverStore.setHoveredSceneId(next);
+      } else {
+        setMapHoveredSceneId(next);
+      }
+    },
+    [hoverStore],
+  );
+  const effectiveHoveredSceneId = hoverStore ? null : (mapHoveredSceneId ?? hoveredSceneId ?? null);
   const [aoiTooltip, setAoiTooltip] = useState<AoiTooltipState | null>(null);
   const sceneTooltipFrameRef = useRef<number | null>(null);
   const pendingSceneTooltipRef = useRef<SceneTooltipState | null>(null);
@@ -3276,7 +3373,7 @@ function WorkbenchMapComponent({
   useEffect(() => {
     if (scenes.length === 0) {
       setActiveStackScenes(null);
-      setMapHoveredSceneId(null);
+      setLocalHoveredSceneId(null);
       hideSceneTooltip();
       return;
     }
@@ -3285,7 +3382,7 @@ function WorkbenchMapComponent({
       const filtered = prev.filter((s) => renderedSceneIdentitySet.has(sceneIdentity(s)));
       return filtered.length >= 2 ? filtered : null;
     });
-  }, [hideSceneTooltip, renderedSceneIdentitySet, scenes]);
+  }, [hideSceneTooltip, renderedSceneIdentitySet, scenes, setLocalHoveredSceneId]);
   const stackPopoverRef = useRef<HTMLDivElement | null>(null);
   const layersOpenRef = useRef(layersOpen);
   layersOpenRef.current = layersOpen;
@@ -3296,19 +3393,19 @@ function WorkbenchMapComponent({
     setLayersOpen(next);
     if (next) {
       setActiveStackScenes(null);
-      setMapHoveredSceneId(null);
+      setLocalHoveredSceneId(null);
       setLegendOpen(false);
     }
-  }, []);
+  }, [setLocalHoveredSceneId]);
   const toggleLegend = useCallback(() => {
     const next = !legendOpenRef.current;
     setLegendOpen(next);
     if (next) {
       setActiveStackScenes(null);
-      setMapHoveredSceneId(null);
+      setLocalHoveredSceneId(null);
       setLayersOpen(false);
     }
-  }, []);
+  }, [setLocalHoveredSceneId]);
 
   useEffect(() => {
     if (!layersOpen) return;
@@ -3327,7 +3424,7 @@ function WorkbenchMapComponent({
     if (!activeStackScenes) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setMapHoveredSceneId(null);
+        setLocalHoveredSceneId(null);
         setActiveStackScenes(null);
       }
     };
@@ -3339,7 +3436,7 @@ function WorkbenchMapComponent({
       if (typeof target?.closest === "function" && target.closest(".scene-footprint")) {
         return;
       }
-      setMapHoveredSceneId(null);
+      setLocalHoveredSceneId(null);
       setActiveStackScenes(null);
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -3348,7 +3445,7 @@ function WorkbenchMapComponent({
       window.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("pointerdown", handlePointerDown, true);
     };
-  }, [activeStackScenes]);
+  }, [activeStackScenes, setLocalHoveredSceneId]);
 
   const handleSceneSelect = useCallback(
     (sceneId: string) => {
@@ -3367,15 +3464,21 @@ function WorkbenchMapComponent({
   const handleSceneDoubleClick = useCallback(
     (sceneId: string) => {
       setActiveStackScenes(null);
-      setMapHoveredSceneId(null);
+      setLocalHoveredSceneId(null);
       hideSceneTooltip();
       onSceneSelectRef.current?.(sceneId);
     },
-    [hideSceneTooltip],
+    [hideSceneTooltip, setLocalHoveredSceneId],
   );
   const layerBackdropRef = useRef<HTMLDivElement | null>(null);
   const layerPanelRef = useRef<HTMLDivElement | null>(null);
   const activeHoveredSceneKey = effectiveHoveredSceneId ?? hoveredSceneId;
+  const hasContinentalSwot = useMemo(
+    () => admittedSceneEntries.some((entry) => isContinentalPassSwotFootprint(entry.scene)),
+    [admittedSceneEntries],
+  );
+  const swotSelectedSceneId = hasContinentalSwot ? selectedSceneId : null;
+  const swotHoveredSceneId = hasContinentalSwot ? activeHoveredSceneKey : null;
   const visibleScenes = useMemo(() => {
     const nonContinental = admittedSceneEntries.filter(
       (entry) => !isContinentalPassSwotFootprint(entry.scene),
@@ -3395,25 +3498,14 @@ function WorkbenchMapComponent({
       ...extras,
     ];
   }, [activeHoveredSceneKey, admittedSceneEntries, selectedSceneId]);
-  const orderedSceneEntries = useMemo(() => {
-    const entries = visibleScenes;
-    const activeHover = effectiveHoveredSceneId ?? hoveredSceneId;
-    if (!selectedSceneId && !activeHover) return entries;
-    return [
-      ...entries.filter(
-        (entry) =>
-          sceneIdentity(entry.scene) !== selectedSceneId &&
-          sceneIdentity(entry.scene) !== activeHover
-      ),
-      ...entries.filter(
-        (entry) =>
-          activeHover &&
-          sceneIdentity(entry.scene) === activeHover &&
-          sceneIdentity(entry.scene) !== selectedSceneId
-      ),
-      ...entries.filter((entry) => sceneIdentity(entry.scene) === selectedSceneId),
-    ];
-  }, [effectiveHoveredSceneId, hoveredSceneId, selectedSceneId, visibleScenes]);
+  // O(1) lookup table for map hover tooltips without 3x array filtering on hover/select.
+  const visibleSceneByIdMap = useMemo(() => {
+    const lookup = new Map<string, (typeof visibleScenes)[number]>();
+    for (const entry of visibleScenes) {
+      lookup.set(sceneIdentity(entry.scene), entry);
+    }
+    return lookup;
+  }, [visibleScenes]);
   const aoiPolygons = useMemo(() => geometryPolygons(renderedAoi), [renderedAoi]);
   const aoiOverlayBbox = aoiGeometry && !renderedAoi
     ? null
@@ -4462,8 +4554,10 @@ function WorkbenchMapComponent({
                 ...scene, footprint_geojson: displayGeometry, footprint_bbox: displayFootprint.bbox,
               }),
             ),
-      selectedSceneId,
-      hoveredSceneId: effectiveHoveredSceneId ?? hoveredSceneId,
+      // Hover/select/swipe interaction states are decoupled from GeoJSON rebuilds
+      // and applied in O(1) via MapLibre setFeatureState + isolated swipe effect.
+      selectedSceneId: null,
+      hoveredSceneId: null,
       images,
       externalVectors,
       geeRasterLayers,
@@ -4486,7 +4580,7 @@ function WorkbenchMapComponent({
             enabled: true,
             leftLayer: resolvedSwipeLeft,
             rightLayer: resolvedSwipeRight,
-            positionPct: hasControlledPair ? swipePosition : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50),
+            positionPct: 50,
           }
         : null,
       aoiVisible,
@@ -4497,12 +4591,14 @@ function WorkbenchMapComponent({
   }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileStatus, previewTileLayer, displayPreviewBbox, previewMapVisible, preview?.url,
-    globeMode, displayAoi, admittedSceneEntries, visibleScenes, activeHoveredSceneKey,
-    aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes, selectedSceneId, effectiveHoveredSceneId, hoveredSceneId,
-    adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, geeLayerSnap.swipe,
+    globeMode, displayAoi, admittedSceneEntries, visibleScenes,
+    swotSelectedSceneId, swotHoveredSceneId,
+    aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes,
+    adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers,
+    geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
     renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
-    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition]);
+    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer]);
 
   return (
     <div
@@ -4587,16 +4683,23 @@ function WorkbenchMapComponent({
         fitBbox={displayFitBbox}
         fitResetEpoch={cameraFitResetEpoch}
         layers={globeLayers}
+        selectedSceneId={selectedSceneId}
+        hoveredSceneId={effectiveHoveredSceneId}
+        hoverStore={hoverStore}
+        swipePosition={
+          swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id
+            ? swipePosition
+            : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50)
+        }
         onSceneSelect={handleSceneSelect}
         onSceneDoubleClick={handleSceneDoubleClick}
         onSceneHover={(sceneId, point) => {
-          setMapHoveredSceneId(sceneId);
+          setLocalHoveredSceneId(sceneId);
           if (!sceneId || !point || disableSceneHoverCard) {
             hideSceneTooltip();
             return;
           }
-          const foundIdx = orderedSceneEntries.findIndex((e) => sceneIdentity(e.scene) === sceneId);
-          const found = foundIdx >= 0 ? orderedSceneEntries[foundIdx] : null;
+          const found = visibleSceneByIdMap.get(sceneId) ?? null;
           if (found) {
             hideAoiTooltip();
             scheduleSceneTooltip({ scene: found.scene, index: found.index, anchor: point });
@@ -4825,7 +4928,7 @@ function WorkbenchMapComponent({
                 <button
                   type="button"
                   onClick={() => {
-                    setMapHoveredSceneId(null);
+                    setLocalHoveredSceneId(null);
                     setActiveStackScenes(null);
                   }}
                   aria-label={t("panels.map.close")}
@@ -4837,67 +4940,39 @@ function WorkbenchMapComponent({
               </div>
               <div
                 className="min-h-0 flex-1 max-h-[220px] overflow-y-auto"
-                onMouseLeave={() => setMapHoveredSceneId(null)}
+                onMouseLeave={() => setLocalHoveredSceneId(null)}
               >
                 {activeStackScenes.map((item) => {
                   const itemKey = sceneIdentity(item);
                   const isItemSelected = itemKey === selectedSceneId;
-                  const isItemHovered = itemKey === effectiveHoveredSceneId;
+                  const fallbackHovered = itemKey === effectiveHoveredSceneId;
                   const dateStr = item.acquisition_datetime?.slice(0, 10) || "-";
                   const hasOrbitDir = Boolean(item.orbit_direction?.trim());
                   const orbitDir = hasOrbitDir ? formatOrbitDirection(item.orbit_direction) : "";
                   const stackShortTag = describeSceneStack(item).shortTag;
                   const rawCloud = extractCloudCover(item);
                   return (
-                    <button
+                    <StackPopoverItemRow
                       key={item.scene_id}
-                      type="button"
-                      onMouseEnter={() => setMapHoveredSceneId(itemKey)}
-                      onFocus={() => setMapHoveredSceneId(itemKey)}
-                      onClick={() => {
-                        setMapHoveredSceneId(null);
+                      itemKey={itemKey}
+                      isItemSelected={isItemSelected}
+                      fallbackHovered={fallbackHovered}
+                      hoverStore={hoverStore}
+                      onHover={setLocalHoveredSceneId}
+                      onSelect={() => {
+                        setLocalHoveredSceneId(null);
                         onSceneSelectRef.current?.(itemKey);
                       }}
                       title={sceneListLabel(item)}
-                      className={cn(
-                        "w-full text-left px-3 py-1.5 flex items-center justify-between gap-2 border-b last:border-b-0 border-sp-line text-[13px] hover:bg-sp-hover cursor-pointer transition-colors",
-                        isItemSelected && "bg-sp-selected font-medium",
-                        isItemHovered && !isItemSelected && "bg-amber-500/10",
-                      )}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={cn(
-                            "w-2 h-2 rounded-full shrink-0 transition-transform",
-                            isItemSelected
-                              ? "bg-sp-accent scale-125"
-                              : isItemHovered
-                                ? "bg-amber-400 scale-125"
-                                : "bg-sp-line",
-                          )}
-                        />
-                        <span className="tabular-nums text-sp-text font-medium shrink-0">{dateStr}</span>
-                        {hasOrbitDir && orbitDir && (
-                          <span className="text-sp-text-secondary shrink-0">{orbitDir}</span>
-                        )}
-                        {stackShortTag && (
-                          <span className="text-[11px] font-mono text-sp-text-secondary shrink-0">
-                            {stackShortTag}
-                          </span>
-                        )}
-                        {rawCloud !== null && (
-                          <span className="text-[11px] text-sp-text-secondary shrink-0 tabular-nums">
-                            {t("panels.map.cloudPctShort", { cloud: rawCloud.toFixed(0) })}
-                          </span>
-                        )}
-                        <span className="font-mono text-sp-text-muted truncate">
-                          {truncateMiddle(sceneListLabel(item), 24)}
-                        </span>
-                      </div>
-                      {isItemSelected && (
-                        <span className="text-[11px] font-semibold text-sp-accent shrink-0">{t("panels.map.selectedBadge")}</span>
-                      )}
-                    </button>
+                      dateStr={dateStr}
+                      hasOrbitDir={hasOrbitDir}
+                      orbitDir={orbitDir}
+                      stackShortTag={stackShortTag}
+                      rawCloud={rawCloud}
+                      displayName={truncateMiddle(sceneListLabel(item), 24)}
+                      cloudLabel={rawCloud !== null ? t("panels.map.cloudPctShort", { cloud: rawCloud.toFixed(0) }) : null}
+                      selectedBadge={t("panels.map.selectedBadge")}
+                    />
                   );
                 })}
               </div>

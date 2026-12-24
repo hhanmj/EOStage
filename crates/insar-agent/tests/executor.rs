@@ -746,3 +746,52 @@ fn authorize_extension_step_rejects_remote_paths() {
         }
     }
 }
+
+#[test]
+fn distinct_queries_returning_identical_empty_payloads_do_not_stall() {
+    struct EmptySearchPort;
+    impl ToolPort for EmptySearchPort {
+        fn read(&mut self, _: &str, _: &Value) -> Result<ToolResult, ErrorClass> {
+            Ok(ToolResult {
+                summary: json!({"items": [], "total": 0}),
+                observed_at: "2026-12-23T00:00:00Z".into(),
+                source: "fixture".into(),
+                local_summary: None,
+            })
+        }
+        fn submit(&mut self, _: &str, _: &Value) -> Result<ToolResult, ErrorClass> {
+            unreachable!()
+        }
+        fn task_state(&mut self, _: &str, _: &str) -> Result<Option<Value>, ErrorClass> {
+            Ok(None)
+        }
+    }
+
+    let (_, _, mut writer) = setup("distinct-empty-reads-no-stall");
+    let mut executor = Executor::new(EmptySearchPort);
+
+    // Three distinct queries returning identical empty payloads must NOT trigger Stalled.
+    for query in ["AlphaCity", "BetaCounty", "GammaDistrict"] {
+        let out = executor
+            .call_read(
+                "admin_boundary_search",
+                &json!({"query": query}),
+                &mut writer,
+            )
+            .expect("distinct empty query must not falsely trigger Stalled");
+        assert_eq!(out["total"], 0);
+    }
+
+    // Three identical queries with the same input & result MUST still trigger Stalled on the 3rd.
+    let same = json!({"query": "AlphaCity"});
+    assert!(executor
+        .call_read("admin_boundary_search", &same, &mut writer)
+        .is_ok());
+    assert!(executor
+        .call_read("admin_boundary_search", &same, &mut writer)
+        .is_ok());
+    assert!(matches!(
+        executor.call_read("admin_boundary_search", &same, &mut writer),
+        Err(ExecutionError::Stalled)
+    ));
+}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
+import React, { Suspense, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import { cn } from "@/lib/utils";
 import {
   getCurrentLocale,
@@ -53,6 +53,10 @@ import {
 } from "@/lib/searchFilterSchema";
 import { getDataSourceFilterSpec } from "@/lib/dataSourceFilterContract";
 import {
+  buildOpenGeodataDownloadBatchRequest,
+  canUseExternalDirectBatch,
+} from "@/lib/externalDirectDownload";
+import {
   bboxToGeoJsonPolygon,
   mapOpenGeodataResponseToScenes,
 } from "@/lib/openGeodataSceneMapper";
@@ -67,6 +71,7 @@ import {
   demStartResultLine,
 } from "@/shell/api/manualConditionsLogic";
 import {
+  isRowSelectable,
   selectableIds,
   createTaskErrorText,
   createTaskOutcomeNotice,
@@ -98,7 +103,11 @@ import {
   createSessionClearGenerations,
   hydrateAgentSessionBatchIfCurrent,
 } from "@/shell/api/agentSessionHydration";
-import { AgentHistoryPage } from "./AgentHistoryPage";
+import { LazyChunkErrorBoundary, lazyWithRetry } from "./LazyChunkErrorBoundary";
+const importAgentHistoryPage = () => import("./AgentHistoryPage");
+const AgentHistoryPage = lazyWithRetry(() =>
+  importAgentHistoryPage().then((m) => ({ default: m.AgentHistoryPage })),
+);
 import { ManualWorkbench } from "./ManualWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
 import { resetWorkspaceLayers } from "@/lib/mapLayerStore";
@@ -115,7 +124,10 @@ import {
   resolveEffectiveDemSourceDatum,
   type WorkbenchToolOptionsSnapshot,
 } from "./ManualConditionsPanel";
-import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
+const importDataSourceCatalogModal = () => import("./DataSourceCatalogModal");
+const DataSourceCatalogModal = lazyWithRetry(() =>
+  importDataSourceCatalogModal().then((m) => ({ default: m.DataSourceCatalogModal })),
+);
 import {
   canonicalSourceDisplayName,
   CATALOG_METADATA_REGISTRY,
@@ -222,7 +234,17 @@ import {
   notifyAccountAuthInvalidated,
   prewarmAccountsMonitoringOnStartup,
 } from "@/shell/components/settings/AccountsSettingsTab";
-import { DesktopDownloadDrawer, reconcilePendingPreparations, upsertFailedPendingPreparation, type DesktopPendingDownloadPreparation, type DownloadTaskItem, type TaskOutputRef } from "./DesktopDownloadDrawer";
+import {
+  reconcilePendingPreparations,
+  upsertFailedPendingPreparation,
+  type DesktopPendingDownloadPreparation,
+  type DownloadTaskItem,
+  type TaskOutputRef,
+} from "@/lib/pendingDownloadPreparations";
+const importDesktopDownloadDrawer = () => import("./DesktopDownloadDrawer");
+const DesktopDownloadDrawer = lazyWithRetry(() =>
+  importDesktopDownloadDrawer().then((m) => ({ default: m.DesktopDownloadDrawer })),
+);
 import { GlobalCommandPalette } from "./GlobalCommandPalette";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
 import { defaultUnifiedClient } from "@/shell/api/unifiedClient";
@@ -230,8 +252,25 @@ import type {
   ExistingDownloadCheckItem,
 } from "@/shell/api/types";
 import { useDownloadPrecheck } from "@/components/desktop/useDownloadPrecheck";
-import { DownloadCenterPage } from "./DownloadCenterPage";
-import { PluginsAndSkillsPage } from "./PluginsAndSkillsPage";
+const importDownloadCenterPage = () => import("./DownloadCenterPage");
+const DownloadCenterPage = lazyWithRetry(() =>
+  importDownloadCenterPage().then((m) => ({ default: m.DownloadCenterPage })),
+);
+const importPluginsAndSkillsPage = () => import("./PluginsAndSkillsPage");
+const PluginsAndSkillsPage = lazyWithRetry(() =>
+  importPluginsAndSkillsPage().then((m) => ({ default: m.PluginsAndSkillsPage })),
+);
+
+function LazySurfaceFallback() {
+  return (
+    <div
+      data-testid="lazy-surface-loading"
+      className="flex flex-1 min-w-0 h-full items-center justify-center bg-sp-canvas text-xs text-sp-text-muted"
+    >
+      <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-sp-line border-t-sp-accent" />
+    </div>
+  );
+}
 import {
   deriveTaskEvents,
   readNotificationState,
@@ -282,8 +321,8 @@ import {
   computeNextUpdateCheckDelayMs,
   createUpdateAttemptId,
   isUpdateCancelledError,
-  isUpdateStalledError,
   isVersionSkipped,
+  resolveAppUpdateErrorDisplay,
   normalizeVersionTag,
   readAutoCheckEnabled,
   readAutoUpdateEnabled,
@@ -425,6 +464,7 @@ import {
   getRuntimeComponents,
   openApplicationTaskOutput,
   queryOpenGeodata,
+  submitOpenGeodataDownloadBatch,
   createApplicationAsfFullSceneTask,
   createNisarSubsetTaskFromScenesV2,
   submitNisarSubsetDownloadBatch,
@@ -789,6 +829,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const h = initialHashToWrite(window.location.hash, route);
     if (h) window.location.hash = h;
   }, [route]);
+
+  // Idle-prefetch non-initial heavy workbench surfaces after first paint.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let cancelled = false;
+    const prefetch = () => {
+      if (cancelled) return;
+      void importDesktopDownloadDrawer().catch(() => {});
+      void importDataSourceCatalogModal().catch(() => {});
+      void importAgentHistoryPage().catch(() => {});
+      void importPluginsAndSkillsPage().catch(() => {});
+      void importDownloadCenterPage().catch(() => {});
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === "function") {
+      const idleId = w.requestIdleCallback(prefetch, { timeout: 2500 });
+      return () => {
+        cancelled = true;
+        w.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timerId = window.setTimeout(prefetch, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, []);
 
   const lastNonSettingsRouteRef = React.useRef<ShellRoute>(
     route === "settings" ? "agent" : route
@@ -1364,21 +1434,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           return;
         }
-        const failMsg = isUpdateStalledError(err)
-          ? translate("shell.appUpdate.downloadStalled")
-          : translate("shell.appUpdate.downloadFailed");
+        const resolvedErr = resolveAppUpdateErrorDisplay(err, translate);
         if (targetVersion) {
           setUpdateInstallStatuses((prev) => ({
             ...prev,
             [targetVersion]: {
               version: targetVersion,
               kind: "error",
-              text: failMsg,
+              text: resolvedErr.text,
+              diagnostic: resolvedErr.diagnostic,
             },
           }));
         }
         if ((isAuto || !updateDialogOpenRef.current) && statusMatchesDisplayed) {
-          emitTopToast({ tone: "danger", text: failMsg });
+          emitTopToast({ tone: "danger", text: resolvedErr.text });
         }
       } finally {
         if (myGen === updateDownloadGenRef.current) {
@@ -2236,7 +2305,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       h.includes("clear-history")
     );
   });
+  const [hasOpenedDownloadDrawer, setHasOpenedDownloadDrawer] = useState(() => downloadDrawerOpen);
+  useEffect(() => {
+    if (downloadDrawerOpen) setHasOpenedDownloadDrawer(true);
+  }, [downloadDrawerOpen]);
   const [drawerFocusTask, setDrawerFocusTask] = useState<{ taskId: string; nonce: number } | null>(null);
+  const handleConsumeDrawerFocusTask = useCallback((nonce: number) => {
+    setDrawerFocusTask((prev) => (prev && prev.nonce === nonce ? null : prev));
+  }, []);
   const downloadDrawerOpenRef = React.useRef(downloadDrawerOpen);
   downloadDrawerOpenRef.current = downloadDrawerOpen;
   const [downloadBusy, setDownloadBusy] = useState(false);
@@ -4742,6 +4818,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   handleAgentSyncWorkingAoiRef.current = handleAgentSyncWorkingAoi;
 
   useEffect(() => {
+    let active = true;
     const unsubAoi = subscribeDesktopHostEvent<{ session_id?: string }>(
       "workbench:aoi-changed",
       (payload) => {
@@ -4788,9 +4865,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         void handleAgentSearchSettledRef.current({ resourceId: null }).catch(() => {});
       }
     );
+    const unsubControlPlane = subscribeDesktopHostEvent(
+      "eostage:control-plane-updated",
+      () => {
+        // Silent SSOT refresh: keep available source descriptors synced with
+        // the active signed control-plane overlay without showing any toast.
+        void listSources()
+          .then((nextSources) => {
+            if (active && Array.isArray(nextSources) && nextSources.length > 0) {
+              setAvailableSources(nextSources);
+            }
+          })
+          .catch(() => {});
+      }
+    );
     return () => {
+      active = false;
       unsubAoi();
       unsubSearch();
+      unsubControlPlane();
     };
   }, []);
 
@@ -12199,6 +12292,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const ws = peekAgentSessionWorkspaceState(sid);
       const owner = findAgentSceneBatchOwner(ws, sceneId);
       if (!owner) return;
+      if (!isRowSelectable(ws?.rowStates?.get(sceneId), owner.scene)) return;
       agentCheckedScenesRef.current.set(sceneId, owner.scene);
       setAgentCheckedSceneIds((prev) => {
         const next = new Set(prev);
@@ -12243,7 +12337,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     for (const scene of scenes) {
       if (
         pageSet.has(scene.scene_id) &&
-        (scene.native_metadata as Record<string, unknown> | undefined)?.downloadable !== false
+        isRowSelectable(rowStates.get(scene.scene_id), scene)
       ) {
         checkedScenesRef.current.set(scene.scene_id, scene);
         selectablePageIds.push(scene.scene_id);
@@ -12255,7 +12349,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       syncWaybackPeriodsFromChecked(next, scenes);
       return next;
     });
-  }, [batchFor, allMatchingSelected, scenes, syncWaybackPeriodsFromChecked]);
+  }, [batchFor, allMatchingSelected, scenes, rowStates, syncWaybackPeriodsFromChecked]);
 
   const handleToggleSelectAllMatching = useCallback(() => {
     const batch = batchFor(activeResourceIdRef.current);
@@ -14380,55 +14474,63 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           {effectivePageRoute === "history" && (
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
-              <AgentHistoryPage
-                onOpenSession={(sessionId) => {
-                  setAgentOpenSessionId(sessionId);
-                  agentSessionMemory.remember(sessionId);
-                  setHasActiveAgentSession(true);
-                  handleAgentActiveSessionChangeIsolated(sessionId);
-                  navigate("agent");
-                }}
-                onSessionDeleted={(deletedId) => {
-                  if (agentOpenSessionId === deletedId) {
-                    setAgentOpenSessionId(null);
-                  }
-                  if (agentSessionMemory.recall() === deletedId) {
-                    agentSessionMemory.clear();
-                    setHasActiveAgentSession(false);
-                  }
-                  // Release mapLayerStore and per-session caches for the deleted session.
-                  resetWorkspaceGeeLayers(`agent:${deletedId}`);
-                  resetWorkspaceLayers(`agent:${deletedId}`);
-                  dropAgentSessionWorkspaceCache(deletedId);
-                  if (activeAgentSessionIdRef.current === deletedId) {
-                    setAgentSessionWorkspace(null);
-                  }
-                }}
-              />
+              <LazyChunkErrorBoundary>
+                <Suspense fallback={<LazySurfaceFallback />}>
+                  <AgentHistoryPage
+                    onOpenSession={(sessionId) => {
+                      setAgentOpenSessionId(sessionId);
+                      agentSessionMemory.remember(sessionId);
+                      setHasActiveAgentSession(true);
+                      handleAgentActiveSessionChangeIsolated(sessionId);
+                      navigate("agent");
+                    }}
+                    onSessionDeleted={(deletedId) => {
+                      if (agentOpenSessionId === deletedId) {
+                        setAgentOpenSessionId(null);
+                      }
+                      if (agentSessionMemory.recall() === deletedId) {
+                        agentSessionMemory.clear();
+                        setHasActiveAgentSession(false);
+                      }
+                      // Release mapLayerStore and per-session caches for the deleted session.
+                      resetWorkspaceGeeLayers(`agent:${deletedId}`);
+                      resetWorkspaceLayers(`agent:${deletedId}`);
+                      dropAgentSessionWorkspaceCache(deletedId);
+                      if (activeAgentSessionIdRef.current === deletedId) {
+                        setAgentSessionWorkspace(null);
+                      }
+                    }}
+                  />
+                </Suspense>
+              </LazyChunkErrorBoundary>
             </div>
           )}
 
           {effectivePageRoute === "downloads" && (
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
-              <DownloadCenterPage
-                tasks={c1Tasks}
-                onOpenFolder={handleOpenTaskOutput}
-                onHistoricalMutationApplied={() => taskOverviewSource.refreshNow()}
-                newTaskPolicy={sarDownloadPolicy ? { concurrency: sarDownloadPolicy.max_concurrent_items,
-                  layout: sarDownloadPolicy.organize_by_product ? "sar_dataset_processing" : "direct" } : null}
-                defaultOutputRoot={
-                  nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-                  nonTemporaryOutputDir(storageRootPath)
-                }
-                pendingPreparations={pendingDownloadPreparations}
-                onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
-                onConfigureAccount={(accountId) => {
-                  dispatchPendingAccountCardFocus(accountId);
-                  setSettingsCategory("auth");
-                  navigate("settings");
-                }}
-                onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
-              />
+              <LazyChunkErrorBoundary>
+                <Suspense fallback={<LazySurfaceFallback />}>
+                  <DownloadCenterPage
+                    tasks={c1Tasks}
+                    onOpenFolder={handleOpenTaskOutput}
+                    onHistoricalMutationApplied={() => taskOverviewSource.refreshNow()}
+                    newTaskPolicy={sarDownloadPolicy ? { concurrency: sarDownloadPolicy.max_concurrent_items,
+                      layout: sarDownloadPolicy.organize_by_product ? "sar_dataset_processing" : "direct" } : null}
+                    defaultOutputRoot={
+                      nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+                      nonTemporaryOutputDir(storageRootPath)
+                    }
+                    pendingPreparations={pendingDownloadPreparations}
+                    onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
+                    onConfigureAccount={(accountId) => {
+                      dispatchPendingAccountCardFocus(accountId);
+                      setSettingsCategory("auth");
+                      navigate("settings");
+                    }}
+                    onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
+                  />
+                </Suspense>
+              </LazyChunkErrorBoundary>
             </div>
           )}
 
@@ -14818,13 +14920,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           {effectivePageRoute === "plugins" && (
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
-              <PluginsAndSkillsPage
-                onNavigate={navigate}
-                onOpenRuntimeSettings={() => {
-                  setSettingsCategory("runtime_tools");
-                  navigate("settings");
-                }}
-              />
+              <LazyChunkErrorBoundary>
+                <Suspense fallback={<LazySurfaceFallback />}>
+                  <PluginsAndSkillsPage
+                    onNavigate={navigate}
+                    onOpenRuntimeSettings={() => {
+                      setSettingsCategory("runtime_tools");
+                      navigate("settings");
+                    }}
+                  />
+                </Suspense>
+              </LazyChunkErrorBoundary>
             </div>
           )}
 
@@ -14910,28 +15016,34 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           />
 
           {/* 全局数据清单模态对话框（支持从左侧栏「数据清单」、顶栏菜单或 Ctrl+K 直接打开） */}
-          <DataSourceCatalogModal
-            isOpen={dataCatalogOpen}
-            lockedToGee={dataCatalogGeeOnly}
-            onClose={() => {
-              setDataCatalogOpen(false);
-              setDataCatalogGeeOnly(false);
-            }}
-            availableSources={availableSources}
-            activeResourceId={activeResourceId}
-            onSelectSource={(resourceId) => {
-              void handleSelectSource(resourceId).catch(() => {});
-              if (effectivePageRoute !== "workbench") {
-                navigate("workbench");
-              }
-            }}
-            workingBbox={workingAoi}
-            onOpenAccountSettings={() => {
-              setDataCatalogOpen(false);
-              setSettingsCategory("auth");
-              navigate("settings");
-            }}
-          />
+          {dataCatalogOpen && (
+            <LazyChunkErrorBoundary compact>
+              <Suspense fallback={null}>
+                <DataSourceCatalogModal
+                  isOpen={dataCatalogOpen}
+                  lockedToGee={dataCatalogGeeOnly}
+                  onClose={() => {
+                    setDataCatalogOpen(false);
+                    setDataCatalogGeeOnly(false);
+                  }}
+                  availableSources={availableSources}
+                  activeResourceId={activeResourceId}
+                  onSelectSource={(resourceId) => {
+                    void handleSelectSource(resourceId).catch(() => {});
+                    if (effectivePageRoute !== "workbench") {
+                      navigate("workbench");
+                    }
+                  }}
+                  workingBbox={workingAoi}
+                  onOpenAccountSettings={() => {
+                    setDataCatalogOpen(false);
+                    setSettingsCategory("auth");
+                    navigate("settings");
+                  }}
+                />
+              </Suspense>
+            </LazyChunkErrorBoundary>
+          )}
 
           <GlobalCommandPalette
             open={commandPaletteOpen}
@@ -15465,6 +15577,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const frozenResourceId =
                 frozenGeoSnapshot?.resourceId ||
                 (typeof frozen?.resource_id === "string" ? frozen.resource_id : activeResourceIdRef.current);
+              const frozenSelectedScenesSnapshot = downloadConfirmationDraft?.frozenSelectedScenes
+                ? [...downloadConfirmationDraft.frozenSelectedScenes]
+                : [];
               const runGeodataPreparation = async () => {
                 let prepSettledAsFailed = false;
                 const geodataBaselineTaskIds = snapshotBaselineTaskIds();
@@ -15488,61 +15603,133 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setDownloadDrawerOpen(true);
                 setDownloadBusy(true);
                 try {
-                  const succeededIds: string[] = [];
-                  const failedIds: string[] = [];
-                  const failureReasons: string[] = [];
-                  for (const id of targetIds) {
-                    if (!frozenGeoSnapshot && batchSourceGen !== sourceSwitchGenerationRef.current) break;
-                    lastTriggerErrorRef.current = null;
-                    const itemOk = await handleTriggerSearch({
-                      forceDownload: true,
-                      targetItemId: id,
-                      overrideOutputDir: cleanOut,
-                      frozenGeodataSnapshot: frozenGeoSnapshot,
+                  const batchDataset = OPEN_GEODATA_RESOURCE_TO_DATASET[frozenResourceId];
+                  let handledByBackgroundBatch = false;
+                  if (
+                    batchDataset &&
+                    canUseExternalDirectBatch(frozenResourceId, OPEN_GEODATA_RESOURCE_TO_DATASET)
+                  ) {
+                    const resolvedAoi = frozenGeoSnapshot?.workingAoi ?? workingAoi ?? {
+                      west: -180,
+                      south: -90,
+                      east: 180,
+                      north: 90,
+                    };
+                    const batchReq = buildOpenGeodataDownloadBatchRequest({
+                      resourceId: frozenResourceId,
+                      dataset: batchDataset,
+                      targetIds,
+                      outputRoot: cleanOut,
+                      aoi: resolvedAoi,
+                      aoiGeometry: (frozenGeoSnapshot?.workingGeometry ?? workingGeometry ?? null) as Json | null,
+                      startDate: frozenGeoSnapshot?.startDate ?? startDate,
+                      endDate: frozenGeoSnapshot?.endDate ?? endDate,
+                      aoiLabel: frozenGeoSnapshot?.aoiLabel ?? aoiLabel,
+                      orbitDirection: frozenGeoSnapshot?.orbitDirection ?? orbitDirection,
+                      toolOptions: frozenGeoSnapshot?.toolOptions ?? getWorkbenchToolOptions(),
+                      datasetAliases: frozenGeoSnapshot?.datasetAliases,
+                      rawItemIds: frozenGeoSnapshot?.rawItemIds,
+                      sceneLookup: (id) =>
+                        frozenSelectedScenesSnapshot.find(
+                          (s) => s.scene_id === id || s.product_key === id,
+                        ) ??
+                        scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
+                        checkedScenesRef.current.get(id),
                     });
-                    if (itemOk) {
-                      succeededIds.push(id);
-                    } else {
-                      failedIds.push(id);
-                      const concreteErr = (lastTriggerErrorRef.current as string | null)?.trim();
-                      if (concreteErr && !failureReasons.includes(concreteErr)) {
-                        failureReasons.push(concreteErr);
+                    const batchRes: any = await submitOpenGeodataDownloadBatch(batchReq);
+                    if (batchRes !== null) {
+                      handledByBackgroundBatch = true;
+                      if (batchRes.ok) {
+                        rememberLastDownloadDir(cleanOut);
+                        if (
+                          searchRunTokenRef.current === confirmSearchToken &&
+                          batchSourceGen === sourceSwitchGenerationRef.current &&
+                          confirmModeGen === modeSwitchGenerationRef.current
+                        ) {
+                          setCheckedSceneIds((prev) => {
+                            const next = new Set(prev);
+                            for (const id of targetIds) next.delete(id);
+                            return next;
+                          });
+                        }
+                        setPendingDownloadPreparations((prev) =>
+                          prev.filter((item) => item.id !== prepId),
+                        );
+                        void taskOverviewSource.refreshNow().catch(() => {});
+                      } else {
+                        const errMsg =
+                          typeof batchRes.error === "string" && batchRes.error.trim()
+                            ? batchRes.error.trim()
+                            : translate("mapWorkbench.desktop.actionFailed");
+                        const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
+                        prepSettledAsFailed = true;
+                        setPendingDownloadPreparations((prev) =>
+                          upsertFailedPendingPreparation(prev, geodataPreparation, {
+                            error: errMsg,
+                            actionAccountId: accountAction.actionAccountId,
+                            actionLabel: accountAction.actionLabel,
+                          }),
+                        );
                       }
                     }
                   }
-                  if (succeededIds.length > 0) {
-                    rememberLastDownloadDir(cleanOut);
+                  if (!handledByBackgroundBatch) {
+                    const succeededIds: string[] = [];
+                    const failedIds: string[] = [];
+                    const failureReasons: string[] = [];
+                    for (const id of targetIds) {
+                      if (!frozenGeoSnapshot && batchSourceGen !== sourceSwitchGenerationRef.current) break;
+                      lastTriggerErrorRef.current = null;
+                      const itemOk = await handleTriggerSearch({
+                        forceDownload: true,
+                        targetItemId: id,
+                        overrideOutputDir: cleanOut,
+                        frozenGeodataSnapshot: frozenGeoSnapshot,
+                      });
+                      if (itemOk) {
+                        succeededIds.push(id);
+                      } else {
+                        failedIds.push(id);
+                        const concreteErr = (lastTriggerErrorRef.current as string | null)?.trim();
+                        if (concreteErr && !failureReasons.includes(concreteErr)) {
+                          failureReasons.push(concreteErr);
+                        }
+                      }
+                    }
+                    if (succeededIds.length > 0) {
+                      rememberLastDownloadDir(cleanOut);
+                    }
+                    if (
+                      searchRunTokenRef.current === confirmSearchToken &&
+                      batchSourceGen === sourceSwitchGenerationRef.current &&
+                      confirmModeGen === modeSwitchGenerationRef.current &&
+                      succeededIds.length > 0
+                    ) {
+                      setCheckedSceneIds((prev) => {
+                        const next = new Set(prev);
+                        for (const id of succeededIds) next.delete(id);
+                        return next;
+                      });
+                    }
+                    if (failedIds.length > 0) {
+                      const errMsg =
+                        failureReasons.length > 0
+                          ? failureReasons.join("；")
+                          : translate("mapWorkbench.desktop.actionFailed");
+                      const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
+                      prepSettledAsFailed = true;
+                      setPendingDownloadPreparations((prev) =>
+                        upsertFailedPendingPreparation(prev, geodataPreparation, {
+                          error: errMsg,
+                          actionAccountId: accountAction.actionAccountId,
+                          actionLabel: accountAction.actionLabel,
+                        }),
+                      );
+                    } else {
+                      setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+                    }
+                    void taskOverviewSource.refreshNow().catch(() => {});
                   }
-                  if (
-                    searchRunTokenRef.current === confirmSearchToken &&
-                    batchSourceGen === sourceSwitchGenerationRef.current &&
-                    confirmModeGen === modeSwitchGenerationRef.current &&
-                    succeededIds.length > 0
-                  ) {
-                    setCheckedSceneIds((prev) => {
-                      const next = new Set(prev);
-                      for (const id of succeededIds) next.delete(id);
-                      return next;
-                    });
-                  }
-                  if (failedIds.length > 0) {
-                    const errMsg =
-                      failureReasons.length > 0
-                        ? failureReasons.join("；")
-                        : translate("mapWorkbench.desktop.actionFailed");
-                    const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
-                    prepSettledAsFailed = true;
-                    setPendingDownloadPreparations((prev) =>
-                      upsertFailedPendingPreparation(prev, geodataPreparation, {
-                        error: errMsg,
-                        actionAccountId: accountAction.actionAccountId,
-                        actionLabel: accountAction.actionLabel,
-                      }),
-                    );
-                  } else {
-                    setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
-                  }
-                  void taskOverviewSource.refreshNow().catch(() => {});
                 } catch (cause) {
                   const message = cause instanceof Error && cause.message.trim()
                     ? cause.message
@@ -16590,34 +16777,41 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       />
 
       {/* 3. 抽屉式任务与下载中心 */}
-      <DesktopDownloadDrawer
-        open={downloadDrawerOpen}
-        onClose={() => setDownloadDrawerOpen(false)}
-        mapWorkspaceId={agentIsIsolated ? `agent:${activeAgentSessionId}` : "manual"}
-        tasks={c1Tasks}
-        onOpenFolder={handleOpenTaskOutput}
-        focusTaskRequest={drawerFocusTask}
-        onHistoricalMutationApplied={() => taskOverviewSource.refreshNow()}
-        newTaskPolicy={sarDownloadPolicy ? { concurrency: sarDownloadPolicy.max_concurrent_items,
-          layout: sarDownloadPolicy.organize_by_product ? "sar_dataset_processing" : "direct" } : null}
-        defaultOutputRoot={
-          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-          nonTemporaryOutputDir(storageRootPath)
-        }
-        pendingPreparations={pendingDownloadPreparations}
-        onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
-        onConfigureAccount={(accountId) => {
-          dispatchPendingAccountCardFocus(accountId);
-          setDownloadDrawerOpen(false);
-          setSettingsCategory("auth");
-          navigate("settings");
-        }}
-        onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
-        onOpenFullPage={() => {
-          setDownloadDrawerOpen(false);
-          navigate("downloads");
-        }}
-      />
+      {(hasOpenedDownloadDrawer || downloadDrawerOpen) && (
+        <LazyChunkErrorBoundary compact>
+          <Suspense fallback={null}>
+            <DesktopDownloadDrawer
+              open={downloadDrawerOpen}
+              onClose={() => setDownloadDrawerOpen(false)}
+              mapWorkspaceId={agentIsIsolated ? `agent:${activeAgentSessionId}` : "manual"}
+              tasks={c1Tasks}
+              onOpenFolder={handleOpenTaskOutput}
+              focusTaskRequest={drawerFocusTask}
+              onConsumeFocusTask={handleConsumeDrawerFocusTask}
+              onHistoricalMutationApplied={() => taskOverviewSource.refreshNow()}
+              newTaskPolicy={sarDownloadPolicy ? { concurrency: sarDownloadPolicy.max_concurrent_items,
+                layout: sarDownloadPolicy.organize_by_product ? "sar_dataset_processing" : "direct" } : null}
+              defaultOutputRoot={
+                nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+                nonTemporaryOutputDir(storageRootPath)
+              }
+              pendingPreparations={pendingDownloadPreparations}
+              onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
+              onConfigureAccount={(accountId) => {
+                dispatchPendingAccountCardFocus(accountId);
+                setDownloadDrawerOpen(false);
+                setSettingsCategory("auth");
+                navigate("settings");
+              }}
+              onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
+              onOpenFullPage={() => {
+                setDownloadDrawerOpen(false);
+                navigate("downloads");
+              }}
+            />
+          </Suspense>
+        </LazyChunkErrorBoundary>
+      )}
 
       {/* 4. 首次启动欢迎引导页（真实多源遥感影像方格 + 真实应用图标 + 语言自动识别与缓存目录设置） */}
       {!onboardingResolved && isTauriDesktopHost() && (

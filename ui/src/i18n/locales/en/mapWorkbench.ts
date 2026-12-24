@@ -209,6 +209,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     unselectGroup: "Deselect group",
     frameGroupCount: "{count} in frame",
     trackGroupCount: "{count} scenes",
+    mgrsTileGroup: "MGRS Tile {tile}",
+    wrsPathRowGroup: "WRS-2 Path/Row {path} / {row}",
     unconfirmedStack: "Unconfirmed same-frame",
     unconfirmedTrack: "Unconfirmed track",
     hideGroupOnMap: "Hide this group's footprints on map",

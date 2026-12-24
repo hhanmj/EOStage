@@ -1,6 +1,8 @@
 use super::runtime::NativeGisRuntime;
 use super::{DemVerticalPolicy, NativeGisError, NativeGisErrorCode};
+use rayon::prelude::*;
 use serde_json::json;
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -22,6 +24,9 @@ const MAX_NATIVE_MOSAIC_PIXELS: u64 = 512 * 1024 * 1024;
 const MAX_ANTIMERIDIAN_MERGE_WIDTH: u64 = 64 * 1024;
 const MAX_ANTIMERIDIAN_MERGE_HEIGHT: u64 = 32 * 1024;
 const MAX_ANTIMERIDIAN_MERGE_PIXELS: u64 = 512 * 1024 * 1024;
+const RASTER_STRIP_TARGET_BYTES: usize = 16 * 1024 * 1024;
+const RASTER_PARALLEL_PIXEL_THRESHOLD: usize = 4096;
+const RASTER_MAX_WORKER_THREADS: usize = 8;
 const PJ_FWD: c_int = 1;
 #[cfg(test)]
 const PJ_INV: c_int = -1;
@@ -599,6 +604,91 @@ impl Drop for ProjOperationGuard {
     }
 }
 
+/// Owns a single-threaded PROJ operation paired with its owning context.
+///
+/// Field declaration order is load-bearing (Rust RFC 1857 drops fields in
+/// declaration order): `operation` (`proj_destroy`) MUST be destroyed strictly
+/// before `_context` (`proj_context_destroy`), because PROJ 9 `PJ*` objects
+/// retain a raw non-owning pointer to their owning `PJ_CONTEXT*` and
+/// dereference it during teardown (including vgridshift cache cleanup).
+struct ProjWorkerHandle {
+    operation: ProjOperationGuard,
+    _context: super::runtime::ProjContextGuard,
+}
+
+impl ProjWorkerHandle {
+    fn new(operation: ProjOperationGuard, context: super::runtime::ProjContextGuard) -> Self {
+        Self {
+            operation,
+            _context: context,
+        }
+    }
+
+    fn raw_operation(&self) -> ProjObject {
+        self.operation.raw()
+    }
+}
+
+std::thread_local! {
+    static RESAMPLE_PROJ_WORKER: RefCell<Option<ProjWorkerHandle>> = const { RefCell::new(None) };
+    static VERTICAL_PROJ_WORKER: RefCell<Option<ProjWorkerHandle>> = const { RefCell::new(None) };
+}
+
+fn clear_resample_proj_worker() {
+    RESAMPLE_PROJ_WORKER.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn clear_vertical_proj_worker() {
+    VERTICAL_PROJ_WORKER.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+struct PoolProjCleanupGuard<'a> {
+    pool: &'a rayon::ThreadPool,
+    clear_fn: fn(),
+}
+
+impl Drop for PoolProjCleanupGuard<'_> {
+    fn drop(&mut self) {
+        let clear_fn = self.clear_fn;
+        self.pool.broadcast(|_| clear_fn());
+    }
+}
+
+fn raster_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, RASTER_MAX_WORKER_THREADS)
+}
+
+fn build_raster_thread_pool(worker_count: usize) -> Result<rayon::ThreadPool, NativeGisError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_count.max(1))
+        .build()
+        .map_err(|_| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "无法创建受限栅格并行线程池",
+            )
+        })
+}
+
+#[inline]
+fn is_vertical_passthrough_pixel(value: f32, nodata: Option<f64>) -> bool {
+    !value.is_finite()
+        || nodata.is_some_and(|candidate| {
+            if candidate.is_nan() {
+                false
+            } else {
+                f64::from(value) == candidate || value == candidate as f32
+            }
+        })
+}
+
 #[cfg(test)]
 pub(crate) fn vertical_reference_round_trip(
     runtime: &NativeGisRuntime,
@@ -959,7 +1049,13 @@ pub(crate) fn convert_dem(
                 .to_string()
         });
 
-        let operation = if let Some(grid_path) = grid_path {
+        let (operation, vertical_pipeline) = if let Some(grid_path) = grid_path {
+            let grid_dir = grid_path.parent().ok_or_else(|| {
+                error(
+                    NativeGisErrorCode::VerticalTransformFailed,
+                    "垂直网格目录不可解析",
+                )
+            })?;
             let grid_name = grid_path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -994,7 +1090,10 @@ pub(crate) fn convert_dem(
                     "PROJ 无法建立垂直网格转换 pipeline",
                 ));
             }
-            Some((ProjOperationGuard::new(operation, destroy), transform))
+            (
+                Some((ProjOperationGuard::new(operation, destroy), transform)),
+                Some((pipeline, grid_dir)),
+            )
         } else {
             if vertical_policy == DemVerticalPolicy::GridTransform
                 && source_model != "WGS84_ELLIPSOID"
@@ -1004,7 +1103,7 @@ pub(crate) fn convert_dem(
                     "DEM 垂直基准没有对应的已审查网格",
                 ));
             }
-            None
+            (None, None)
         };
         // ENVI Create must not run while the source dataset is still open.
         // Reopen the bounded source only after each output dataset exists;
@@ -1015,6 +1114,19 @@ pub(crate) fn convert_dem(
         // export keeps the source datum (EGM2008/EGM96 orthometric heights
         // stay orthometric, and an already-ellipsoidal source stays
         // ellipsoidal).
+
+        // Share a single bounded Rayon thread pool across all strips and both
+        // output writers so each worker thread opens proj.db and the vertical
+        // grid at most once for the entire DEM conversion.
+        let proj_pool = if vertical_pipeline.is_some() {
+            Some(build_raster_thread_pool(raster_worker_count())?)
+        } else {
+            None
+        };
+        let _vertical_cleanup = proj_pool.as_ref().map(|pool| PoolProjCleanupGuard {
+            pool,
+            clear_fn: clear_vertical_proj_worker,
+        });
 
         if let (Some(_), Some(part)) = (sarscape_output, sarscape_part.as_ref()) {
             write_raster_output(RasterOutputRequest {
@@ -1027,6 +1139,10 @@ pub(crate) fn convert_dem(
                 nodata,
                 area_or_point: source_area_or_point.as_deref(),
                 operation: operation.as_ref(),
+                vertical_pipeline: vertical_pipeline
+                    .as_ref()
+                    .map(|(pipeline, dir)| (pipeline.as_c_str(), *dir)),
+                proj_pool: proj_pool.as_ref(),
                 output: part,
                 driver_name: "ENVI",
             })?;
@@ -1058,6 +1174,10 @@ pub(crate) fn convert_dem(
                 nodata,
                 area_or_point: source_area_or_point.as_deref(),
                 operation: operation.as_ref(),
+                vertical_pipeline: vertical_pipeline
+                    .as_ref()
+                    .map(|(pipeline, dir)| (pipeline.as_c_str(), *dir)),
+                proj_pool: proj_pool.as_ref(),
                 output: part,
                 driver_name: "GTiff",
             })?;
@@ -1449,51 +1569,157 @@ pub(crate) fn crop_reproject_resample_dem(
                 ));
             }
         }
-        let mut output_row = vec![missing_sample(nodata); width as usize];
-        for row in 0..height as usize {
-            for (column, output_value) in output_row.iter_mut().enumerate() {
-                let target_x = crop_bbox[0]
-                    + (column as f64 + 0.5) * output_transform[1]
-                    + (row as f64 + 0.5) * output_transform[2];
-                let target_y = crop_bbox[3]
-                    + (column as f64 + 0.5) * output_transform[4]
-                    + (row as f64 + 0.5) * output_transform[5];
-                let transformed = transform_point(
-                    operation.raw(),
-                    PJ_FWD,
-                    ProjCoord {
-                        x: target_x,
-                        y: target_y,
-                        z: 0.0,
-                        t: 0.0,
-                    },
-                );
-                let Some((source_x, source_y)) =
-                    world_to_pixel(&source_transform, transformed.x, transformed.y)
-                else {
-                    *output_value = missing_sample(nodata);
-                    continue;
-                };
-                *output_value = sample_raster(
-                    &source_values,
-                    source_width as usize,
-                    source_height as usize,
-                    source_x,
-                    source_y,
-                    nodata,
-                    &resampling,
-                );
+        let width_usize = width as usize;
+        let height_usize = height as usize;
+        let strip_rows = strip_row_count(width_usize, height_usize, std::mem::size_of::<f32>());
+        let mut output_strip = vec![missing_sample(nodata); strip_rows * width_usize];
+        let normalize_fn = *normalize;
+        // Initialize one bounded Rayon pool and reuse one thread-local
+        // ProjWorkerHandle per worker across every strip (never reopening
+        // proj.db per strip or per work-stealing split).
+        let resample_pool = if width_usize.saturating_mul(height_usize)
+            >= RASTER_PARALLEL_PIXEL_THRESHOLD
+            && height_usize > 1
+        {
+            Some(build_raster_thread_pool(raster_worker_count())?)
+        } else {
+            None
+        };
+        let _resample_cleanup = resample_pool.as_ref().map(|pool| PoolProjCleanupGuard {
+            pool,
+            clear_fn: clear_resample_proj_worker,
+        });
+        for row_start in (0..height_usize).step_by(strip_rows) {
+            let current_rows = (height_usize - row_start).min(strip_rows);
+            let strip_slice = &mut output_strip[..current_rows * width_usize];
+            if let Some(pool) = resample_pool.as_ref().filter(|_| {
+                strip_slice.len() >= RASTER_PARALLEL_PIXEL_THRESHOLD && current_rows > 1
+            }) {
+                // PROJ PJ* handles are not thread-safe: reuse one thread-local
+                // ProjWorkerHandle per bounded-pool worker thread while keeping
+                // all GDAL writes strictly single-threaded below.
+                pool.install(|| {
+                    strip_slice
+                        .par_chunks_mut(width_usize)
+                        .enumerate()
+                        .try_for_each(|(local_row, row_buf)| -> Result<(), NativeGisError> {
+                            RESAMPLE_PROJ_WORKER.with(|slot| {
+                                let mut borrow = slot.borrow_mut();
+                                if borrow.is_none() {
+                                    let worker_ctx = runtime.create_proj_context()?;
+                                    let raw_op = create_crs_to_crs(
+                                        worker_ctx.raw(),
+                                        target_crs_c.as_ptr(),
+                                        source_projection_c.as_ptr(),
+                                        std::ptr::null(),
+                                    );
+                                    if raw_op.is_null() {
+                                        return Err(error(
+                                            NativeGisErrorCode::DemReprojectionFailed,
+                                            "PROJ 无法建立目标 CRS 到 DEM source CRS 的转换",
+                                        ));
+                                    }
+                                    let norm_op = normalize_fn(worker_ctx.raw(), raw_op);
+                                    let op = if norm_op.is_null() {
+                                        raw_op
+                                    } else {
+                                        destroy(raw_op);
+                                        norm_op
+                                    };
+                                    *borrow = Some(ProjWorkerHandle::new(
+                                        ProjOperationGuard::new(op, destroy),
+                                        worker_ctx,
+                                    ));
+                                }
+                                let worker = borrow.as_ref().expect("PROJ worker initialized");
+                                let row = row_start + local_row;
+                                for (column, output_value) in row_buf.iter_mut().enumerate() {
+                                    let target_x = crop_bbox[0]
+                                        + (column as f64 + 0.5) * output_transform[1]
+                                        + (row as f64 + 0.5) * output_transform[2];
+                                    let target_y = crop_bbox[3]
+                                        + (column as f64 + 0.5) * output_transform[4]
+                                        + (row as f64 + 0.5) * output_transform[5];
+                                    let transformed = transform_point(
+                                        worker.raw_operation(),
+                                        PJ_FWD,
+                                        ProjCoord {
+                                            x: target_x,
+                                            y: target_y,
+                                            z: 0.0,
+                                            t: 0.0,
+                                        },
+                                    );
+                                    let Some((source_x, source_y)) = world_to_pixel(
+                                        &source_transform,
+                                        transformed.x,
+                                        transformed.y,
+                                    ) else {
+                                        *output_value = missing_sample(nodata);
+                                        continue;
+                                    };
+                                    *output_value = sample_raster(
+                                        &source_values,
+                                        source_width as usize,
+                                        source_height as usize,
+                                        source_x,
+                                        source_y,
+                                        nodata,
+                                        &resampling,
+                                    );
+                                }
+                                Ok(())
+                            })
+                        })
+                })?;
+            } else {
+                for (local_row, row_buf) in strip_slice.chunks_mut(width_usize).enumerate() {
+                    let row = row_start + local_row;
+                    for (column, output_value) in row_buf.iter_mut().enumerate() {
+                        let target_x = crop_bbox[0]
+                            + (column as f64 + 0.5) * output_transform[1]
+                            + (row as f64 + 0.5) * output_transform[2];
+                        let target_y = crop_bbox[3]
+                            + (column as f64 + 0.5) * output_transform[4]
+                            + (row as f64 + 0.5) * output_transform[5];
+                        let transformed = transform_point(
+                            operation.raw(),
+                            PJ_FWD,
+                            ProjCoord {
+                                x: target_x,
+                                y: target_y,
+                                z: 0.0,
+                                t: 0.0,
+                            },
+                        );
+                        let Some((source_x, source_y)) =
+                            world_to_pixel(&source_transform, transformed.x, transformed.y)
+                        else {
+                            *output_value = missing_sample(nodata);
+                            continue;
+                        };
+                        *output_value = sample_raster(
+                            &source_values,
+                            source_width as usize,
+                            source_height as usize,
+                            source_x,
+                            source_y,
+                            nodata,
+                            &resampling,
+                        );
+                    }
+                }
             }
             if raster_io(
                 output_band,
                 GDAL_WRITE,
                 0,
-                row as c_int,
+                row_start as c_int,
                 output_width,
-                1,
-                output_row.as_mut_ptr().cast(),
+                current_rows as c_int,
+                strip_slice.as_mut_ptr().cast(),
                 output_width,
-                1,
+                current_rows as c_int,
                 GDAL_FLOAT32,
                 0,
                 0,
@@ -2643,23 +2869,36 @@ pub(crate) fn merge_antimeridian_dem(
             }
         }
         let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
-        let mut west_row = vec![0.0f32; west_width as usize];
-        let mut east_row = vec![0.0f32; east_width as usize];
-        for row in 0..west_height {
+        let strip_rows = strip_row_count(
+            (west_width.max(east_width)) as usize,
+            west_height as usize,
+            std::mem::size_of::<f32>(),
+        );
+        let mut west_strip = vec![0.0f32; strip_rows * west_width as usize];
+        let mut east_strip = vec![0.0f32; strip_rows * east_width as usize];
+        for row_start in (0..west_height as usize).step_by(strip_rows) {
+            let current_rows = (west_height as usize - row_start).min(strip_rows) as c_int;
+            let row_start_i32 = row_start as c_int;
             for (source_band, source_width, output_width, x_offset, buffer) in [
-                (west_band, west_width, west_width, 0, &mut west_row),
-                (east_band, east_width, east_width, west_width, &mut east_row),
+                (west_band, west_width, west_width, 0, &mut west_strip),
+                (
+                    east_band,
+                    east_width,
+                    east_width,
+                    west_width,
+                    &mut east_strip,
+                ),
             ] {
                 if raster_io(
                     source_band,
                     GDAL_READ,
                     0,
-                    row,
+                    row_start_i32,
                     source_width,
-                    1,
+                    current_rows,
                     buffer.as_mut_ptr().cast(),
                     output_width,
-                    1,
+                    current_rows,
                     GDAL_FLOAT32,
                     0,
                     0,
@@ -2668,12 +2907,12 @@ pub(crate) fn merge_antimeridian_dem(
                         output_band,
                         GDAL_WRITE,
                         x_offset,
-                        row,
+                        row_start_i32,
                         output_width,
-                        1,
+                        current_rows,
                         buffer.as_mut_ptr().cast(),
                         output_width,
-                        1,
+                        current_rows,
                         GDAL_FLOAT32,
                         0,
                         0,
@@ -2829,7 +3068,7 @@ fn sample_raster(
                 if candidate.is_nan() {
                     value.is_nan()
                 } else {
-                    f64::from(value) == candidate
+                    f64::from(value) == candidate || value == candidate as f32
                 }
             })
     };
@@ -2864,6 +3103,259 @@ fn sample_raster(
     (top * (1.0 - wy) + bottom * wy) as f32
 }
 
+fn strip_row_count(width: usize, height: usize, bytes_per_pixel: usize) -> usize {
+    let row_bytes = width.max(1).saturating_mul(bytes_per_pixel.max(1));
+    (RASTER_STRIP_TARGET_BYTES / row_bytes)
+        .max(1)
+        .min(height.max(1))
+}
+
+/// Pure stateless row-level parallel resampling kernel over a precomputed
+/// target-to-source coordinate mapping. Preserves bit-exact output relative
+/// to sequential row iteration.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn resample_strip_rows_from_coords(
+    output_strip: &mut [f32],
+    width: usize,
+    row_start: usize,
+    source_values: &[f32],
+    source_width: usize,
+    source_height: usize,
+    source_transform: &[f64; 6],
+    nodata: Option<f64>,
+    resampling: &str,
+    coords_for_row_col: impl Fn(usize, usize) -> (f64, f64) + Sync,
+) {
+    if width == 0 || output_strip.is_empty() {
+        return;
+    }
+    let fill_row = |local_row: usize, row_buf: &mut [f32]| {
+        let row = row_start + local_row;
+        for (column, output_value) in row_buf.iter_mut().enumerate() {
+            let (wx, wy) = coords_for_row_col(row, column);
+            let Some((source_x, source_y)) = world_to_pixel(source_transform, wx, wy) else {
+                *output_value = missing_sample(nodata);
+                continue;
+            };
+            *output_value = sample_raster(
+                source_values,
+                source_width,
+                source_height,
+                source_x,
+                source_y,
+                nodata,
+                resampling,
+            );
+        }
+    };
+    let rows = output_strip.len() / width;
+    if output_strip.len() >= RASTER_PARALLEL_PIXEL_THRESHOLD && rows > 1 {
+        output_strip
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(local_row, row_buf)| fill_row(local_row, row_buf));
+    } else {
+        output_strip
+            .chunks_mut(width)
+            .enumerate()
+            .for_each(|(local_row, row_buf)| fill_row(local_row, row_buf));
+    }
+}
+
+/// Pure stateless row-level parallel vertical datum transform kernel.
+#[cfg(test)]
+fn transform_vertical_strip_with_fn(
+    source_strip: &[f32],
+    output_strip: &mut [f32],
+    width: usize,
+    row_start: usize,
+    transform: &[f64; 6],
+    nodata: Option<f64>,
+    transform_point: impl Fn(f64, f64, f64) -> Result<f64, NativeGisError> + Sync,
+) -> Result<(), NativeGisError> {
+    if width == 0 || output_strip.is_empty() {
+        return Ok(());
+    }
+    let process_row = |local_row: usize, row_buf: &mut [f32]| -> Result<(), NativeGisError> {
+        let row = row_start + local_row;
+        let src_row = &source_strip[local_row * width..(local_row + 1) * width];
+        for (column, (out_val, &value)) in row_buf.iter_mut().zip(src_row.iter()).enumerate() {
+            if is_vertical_passthrough_pixel(value, nodata) {
+                *out_val = value;
+                continue;
+            }
+            let x = transform[0]
+                + transform[1] * (column as f64 + 0.5)
+                + transform[2] * (row as f64 + 0.5);
+            let y = transform[3]
+                + transform[4] * (column as f64 + 0.5)
+                + transform[5] * (row as f64 + 0.5);
+            let z = transform_point(x, y, f64::from(value))?;
+            if !z.is_finite() {
+                return Err(error(
+                    NativeGisErrorCode::VerticalTransformFailed,
+                    "PROJ 垂直转换返回无效高程",
+                ));
+            }
+            *out_val = z as f32;
+        }
+        Ok(())
+    };
+    let rows = output_strip.len() / width;
+    if output_strip.len() >= RASTER_PARALLEL_PIXEL_THRESHOLD && rows > 1 {
+        output_strip
+            .par_chunks_mut(width)
+            .enumerate()
+            .try_for_each(|(local_row, row_buf)| process_row(local_row, row_buf))
+    } else {
+        output_strip
+            .chunks_mut(width)
+            .enumerate()
+            .try_for_each(|(local_row, row_buf)| process_row(local_row, row_buf))
+    }
+}
+
+/// Row-level parallel little-endian f32 encoder for ENVI raster strips.
+fn encode_f32_strip_to_le_bytes(values: &[f32], out_bytes: &mut [u8], width: usize) {
+    debug_assert_eq!(std::mem::size_of_val(values), out_bytes.len());
+    if width == 0 || values.is_empty() {
+        return;
+    }
+    let row_byte_len = width * std::mem::size_of::<f32>();
+    let rows = values.len() / width;
+    let encode_row = |local_row: usize, dst_row: &mut [u8]| {
+        let src_row = &values[local_row * width..(local_row + 1) * width];
+        for (index, value) in src_row.iter().enumerate() {
+            dst_row[index * 4..(index + 1) * 4].copy_from_slice(&value.to_le_bytes());
+        }
+    };
+    if values.len() >= RASTER_PARALLEL_PIXEL_THRESHOLD && rows > 1 {
+        out_bytes
+            .par_chunks_mut(row_byte_len)
+            .enumerate()
+            .for_each(|(local_row, dst_row)| encode_row(local_row, dst_row));
+    } else {
+        out_bytes
+            .chunks_mut(row_byte_len)
+            .enumerate()
+            .for_each(|(local_row, dst_row)| encode_row(local_row, dst_row));
+    }
+}
+
+/// Applies optional PROJ vertical datum transform across a strip of rows,
+/// reusing one thread-local `ProjWorkerHandle` per bounded-pool worker thread.
+#[allow(clippy::too_many_arguments)]
+unsafe fn transform_vertical_strip_proj(
+    runtime: &NativeGisRuntime,
+    source_strip: &[f32],
+    output_strip: &mut [f32],
+    width: usize,
+    row_start: usize,
+    transform: &[f64; 6],
+    nodata: Option<f64>,
+    operation: Option<&(ProjOperationGuard, ProjTrans)>,
+    vertical_pipeline: Option<(&CStr, &Path)>,
+    proj_pool: Option<&rayon::ThreadPool>,
+) -> Result<(), NativeGisError> {
+    let Some((operation, transform_point)) = operation else {
+        output_strip.copy_from_slice(source_strip);
+        return Ok(());
+    };
+    let rows = output_strip.len() / width.max(1);
+    if let (Some((pipeline, grid_dir)), Some(pool)) = (vertical_pipeline, proj_pool) {
+        if output_strip.len() >= RASTER_PARALLEL_PIXEL_THRESHOLD && rows > 1 {
+            let create = *runtime.proj_symbol::<ProjCreate>(b"proj_create\0")?;
+            let destroy = *runtime.proj_symbol::<ProjDestroy>(b"proj_destroy\0")?;
+            let transform_fn = *transform_point;
+            return pool.install(|| {
+                output_strip.par_chunks_mut(width).enumerate().try_for_each(
+                    |(local_row, row_buf)| -> Result<(), NativeGisError> {
+                        VERTICAL_PROJ_WORKER.with(|slot| {
+                            let mut borrow = slot.borrow_mut();
+                            if borrow.is_none() {
+                                let worker_ctx =
+                                    runtime.create_proj_context_with_search_paths(&[grid_dir])?;
+                                let raw_op = create(worker_ctx.raw(), pipeline.as_ptr());
+                                if raw_op.is_null() {
+                                    return Err(error(
+                                        NativeGisErrorCode::VerticalTransformFailed,
+                                        "PROJ 无法建立垂直网格转换 pipeline",
+                                    ));
+                                }
+                                *borrow = Some(ProjWorkerHandle::new(
+                                    ProjOperationGuard::new(raw_op, destroy),
+                                    worker_ctx,
+                                ));
+                            }
+                            let worker = borrow.as_ref().expect("PROJ worker initialized");
+                            let row = row_start + local_row;
+                            let src_row = &source_strip[local_row * width..(local_row + 1) * width];
+                            for (column, (out_val, &value)) in
+                                row_buf.iter_mut().zip(src_row.iter()).enumerate()
+                            {
+                                if is_vertical_passthrough_pixel(value, nodata) {
+                                    *out_val = value;
+                                    continue;
+                                }
+                                let coord = ProjCoord {
+                                    x: transform[0]
+                                        + transform[1] * (column as f64 + 0.5)
+                                        + transform[2] * (row as f64 + 0.5),
+                                    y: transform[3]
+                                        + transform[4] * (column as f64 + 0.5)
+                                        + transform[5] * (row as f64 + 0.5),
+                                    z: f64::from(value),
+                                    t: 0.0,
+                                };
+                                let transformed =
+                                    transform_fn(worker.raw_operation(), PJ_FWD, coord);
+                                if !transformed.z.is_finite() {
+                                    return Err(error(
+                                        NativeGisErrorCode::VerticalTransformFailed,
+                                        "PROJ 垂直转换返回无效高程",
+                                    ));
+                                }
+                                *out_val = transformed.z as f32;
+                            }
+                            Ok(())
+                        })
+                    },
+                )
+            });
+        }
+    }
+    for (local_row, row_buf) in output_strip.chunks_mut(width).enumerate() {
+        let row = row_start + local_row;
+        let src_row = &source_strip[local_row * width..(local_row + 1) * width];
+        for (column, (out_val, &value)) in row_buf.iter_mut().zip(src_row.iter()).enumerate() {
+            if is_vertical_passthrough_pixel(value, nodata) {
+                *out_val = value;
+                continue;
+            }
+            let coord = ProjCoord {
+                x: transform[0]
+                    + transform[1] * (column as f64 + 0.5)
+                    + transform[2] * (row as f64 + 0.5),
+                y: transform[3]
+                    + transform[4] * (column as f64 + 0.5)
+                    + transform[5] * (row as f64 + 0.5),
+                z: f64::from(value),
+                t: 0.0,
+            };
+            let transformed = transform_point(operation.raw(), PJ_FWD, coord);
+            if !transformed.z.is_finite() {
+                return Err(error(
+                    NativeGisErrorCode::VerticalTransformFailed,
+                    "PROJ 垂直转换返回无效高程",
+                ));
+            }
+            *out_val = transformed.z as f32;
+        }
+    }
+    Ok(())
+}
+
 struct RasterOutputRequest<'a> {
     runtime: &'a NativeGisRuntime,
     input: &'a Path,
@@ -2874,6 +3366,8 @@ struct RasterOutputRequest<'a> {
     nodata: Option<f64>,
     area_or_point: Option<&'a str>,
     operation: Option<&'a (ProjOperationGuard, ProjTrans)>,
+    vertical_pipeline: Option<(&'a CStr, &'a Path)>,
+    proj_pool: Option<&'a rayon::ThreadPool>,
     output: &'a Path,
     driver_name: &'a str,
 }
@@ -2892,6 +3386,8 @@ unsafe fn write_raster_output(request: RasterOutputRequest<'_>) -> Result<(), Na
         nodata,
         area_or_point,
         operation,
+        vertical_pipeline,
+        proj_pool,
         output,
         driver_name,
     } = request;
@@ -3026,19 +3522,26 @@ unsafe fn write_raster_output(request: RasterOutputRequest<'_>) -> Result<(), Na
     }
     let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
     let flush = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
-    let mut source_row = vec![0.0f32; width as usize];
-    let mut output_row = vec![0.0f32; width as usize];
-    for row in 0..height {
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let strip_rows = strip_row_count(width_usize, height_usize, std::mem::size_of::<f32>());
+    let mut source_strip = vec![0.0f32; strip_rows * width_usize];
+    let mut output_strip = vec![0.0f32; strip_rows * width_usize];
+    for row_start in (0..height_usize).step_by(strip_rows) {
+        let current_rows = (height_usize - row_start).min(strip_rows);
+        let strip_len = current_rows * width_usize;
+        let src_slice = &mut source_strip[..strip_len];
+        let dst_slice = &mut output_strip[..strip_len];
         if raster_io(
             input_band,
             GDAL_READ,
             0,
-            row,
+            row_start as c_int,
             width,
-            1,
-            source_row.as_mut_ptr().cast(),
+            current_rows as c_int,
+            src_slice.as_mut_ptr().cast(),
             width,
-            1,
+            current_rows as c_int,
             GDAL_FLOAT32,
             0,
             0,
@@ -3049,45 +3552,28 @@ unsafe fn write_raster_output(request: RasterOutputRequest<'_>) -> Result<(), Na
                 "DEM 像元读取失败",
             ));
         }
-        for column in 0..width as usize {
-            let value = source_row[column];
-            if nodata.is_some_and(|candidate| f64::from(value) == candidate) {
-                output_row[column] = value;
-                continue;
-            }
-            let Some((operation, transform_point)) = operation else {
-                output_row[column] = value;
-                continue;
-            };
-            let coord = ProjCoord {
-                x: transform[0]
-                    + transform[1] * (column as f64 + 0.5)
-                    + transform[2] * (row as f64 + 0.5),
-                y: transform[3]
-                    + transform[4] * (column as f64 + 0.5)
-                    + transform[5] * (row as f64 + 0.5),
-                z: f64::from(value),
-                t: 0.0,
-            };
-            let transformed = transform_point(operation.raw(), PJ_FWD, coord);
-            if !transformed.z.is_finite() {
-                return Err(error(
-                    NativeGisErrorCode::VerticalTransformFailed,
-                    "PROJ 垂直转换返回无效高程",
-                ));
-            }
-            output_row[column] = transformed.z as f32;
-        }
+        transform_vertical_strip_proj(
+            runtime,
+            src_slice,
+            dst_slice,
+            width_usize,
+            row_start,
+            transform,
+            nodata,
+            operation,
+            vertical_pipeline,
+            proj_pool,
+        )?;
         if raster_io(
             output_band,
             GDAL_WRITE,
             0,
-            row,
+            row_start as c_int,
             width,
-            1,
-            output_row.as_mut_ptr().cast(),
+            current_rows as c_int,
+            dst_slice.as_mut_ptr().cast(),
             width,
-            1,
+            current_rows as c_int,
             GDAL_FLOAT32,
             0,
             0,
@@ -3114,6 +3600,8 @@ unsafe fn write_envi_output(request: RasterOutputRequest<'_>) -> Result<(), Nati
         nodata,
         area_or_point: _,
         operation,
+        vertical_pipeline,
+        proj_pool,
         output,
         driver_name: _,
     } = request;
@@ -3169,20 +3657,28 @@ unsafe fn write_envi_output(request: RasterOutputRequest<'_>) -> Result<(), Nati
         ));
     }
     let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
-    let mut source_row = vec![0.0f32; width as usize];
-    let mut output_row = vec![0.0f32; width as usize];
-    let mut row_bytes = vec![0u8; width as usize * std::mem::size_of::<f32>()];
-    for row in 0..height {
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let strip_rows = strip_row_count(width_usize, height_usize, std::mem::size_of::<f32>());
+    let mut source_strip = vec![0.0f32; strip_rows * width_usize];
+    let mut output_strip = vec![0.0f32; strip_rows * width_usize];
+    let mut strip_bytes = vec![0u8; strip_rows * width_usize * std::mem::size_of::<f32>()];
+    for row_start in (0..height_usize).step_by(strip_rows) {
+        let current_rows = (height_usize - row_start).min(strip_rows);
+        let strip_len = current_rows * width_usize;
+        let src_slice = &mut source_strip[..strip_len];
+        let dst_slice = &mut output_strip[..strip_len];
+        let bytes_slice = &mut strip_bytes[..strip_len * std::mem::size_of::<f32>()];
         if raster_io(
             input_band,
             GDAL_READ,
             0,
-            row,
+            row_start as c_int,
             width,
-            1,
-            source_row.as_mut_ptr().cast(),
+            current_rows as c_int,
+            src_slice.as_mut_ptr().cast(),
             width,
-            1,
+            current_rows as c_int,
             GDAL_FLOAT32,
             0,
             0,
@@ -3193,39 +3689,24 @@ unsafe fn write_envi_output(request: RasterOutputRequest<'_>) -> Result<(), Nati
                 "DEM 像元读取失败",
             ));
         }
-        for column in 0..width as usize {
-            let value = source_row[column];
-            if nodata.is_some_and(|candidate| f64::from(value) == candidate) {
-                output_row[column] = value;
-                continue;
-            }
-            let Some((operation, transform_point)) = operation else {
-                output_row[column] = value;
-                continue;
-            };
-            let coord = ProjCoord {
-                x: transform[0]
-                    + transform[1] * (column as f64 + 0.5)
-                    + transform[2] * (row as f64 + 0.5),
-                y: transform[3]
-                    + transform[4] * (column as f64 + 0.5)
-                    + transform[5] * (row as f64 + 0.5),
-                z: f64::from(value),
-                t: 0.0,
-            };
-            let transformed = transform_point(operation.raw(), PJ_FWD, coord);
-            if !transformed.z.is_finite() {
-                return Err(error(
-                    NativeGisErrorCode::VerticalTransformFailed,
-                    "PROJ 垂直转换返回无效高程",
-                ));
-            }
-            output_row[column] = transformed.z as f32;
+        transform_vertical_strip_proj(
+            runtime,
+            src_slice,
+            dst_slice,
+            width_usize,
+            row_start,
+            transform,
+            nodata,
+            operation,
+            vertical_pipeline,
+            proj_pool,
+        )?;
+        if let Some(pool) = proj_pool {
+            pool.install(|| encode_f32_strip_to_le_bytes(dst_slice, bytes_slice, width_usize));
+        } else {
+            encode_f32_strip_to_le_bytes(dst_slice, bytes_slice, width_usize);
         }
-        for (index, value) in output_row.iter().enumerate() {
-            row_bytes[index * 4..(index + 1) * 4].copy_from_slice(&value.to_le_bytes());
-        }
-        data.write_all(&row_bytes).map_err(|_| {
+        data.write_all(bytes_slice).map_err(|_| {
             error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "ENVI DEM 像元写入失败",
@@ -4302,6 +4783,405 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rayon_row_resampling_is_bit_exact_with_sequential_baseline() {
+        let src_w = 128usize;
+        let src_h = 96usize;
+        let nodata = Some(-9999.0f64);
+        let mut source = vec![0.0f32; src_w * src_h];
+        for r in 0..src_h {
+            for c in 0..src_w {
+                source[r * src_w + c] = if (r + c) % 37 == 0 {
+                    -9999.0
+                } else {
+                    (r as f32) * 1.25 + (c as f32) * 0.375 - 42.5
+                };
+            }
+        }
+        let source_transform = [100.0, 0.01, 0.0, 40.0, 0.0, -0.01];
+        let dst_w = 128usize;
+        let dst_h = 64usize; // 8192 pixels >= RASTER_PARALLEL_PIXEL_THRESHOLD
+        let coords = |row: usize, col: usize| {
+            (
+                100.0 + (col as f64 + 0.33) * 0.0097,
+                40.0 - (row as f64 + 0.67) * 0.0145,
+            )
+        };
+
+        for resampling in ["nearest", "bilinear"] {
+            let mut parallel_out = vec![0.0f32; dst_w * dst_h];
+            resample_strip_rows_from_coords(
+                &mut parallel_out,
+                dst_w,
+                0,
+                &source,
+                src_w,
+                src_h,
+                &source_transform,
+                nodata,
+                resampling,
+                coords,
+            );
+
+            let mut sequential_out = vec![0.0f32; dst_w * dst_h];
+            for row in 0..dst_h {
+                for col in 0..dst_w {
+                    let (wx, wy) = coords(row, col);
+                    let (sx, sy) = world_to_pixel(&source_transform, wx, wy).unwrap();
+                    sequential_out[row * dst_w + col] =
+                        sample_raster(&source, src_w, src_h, sx, sy, nodata, resampling);
+                }
+            }
+
+            for idx in 0..parallel_out.len() {
+                assert_eq!(
+                    parallel_out[idx].to_bits(),
+                    sequential_out[idx].to_bits(),
+                    "bit-exact mismatch at idx={idx} for resampling={resampling}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rayon_vertical_transform_and_le_encoding_are_bit_exact() {
+        let width = 128usize;
+        let height = 64usize; // 8192 pixels >= RASTER_PARALLEL_PIXEL_THRESHOLD
+        let nodata = Some(-32768.0f64);
+        let transform = [120.0, 0.0002777777778, 0.0, 35.0, 0.0, -0.0002777777778];
+        let mut source = vec![0.0f32; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                source[row * width + col] = if (row * 7 + col) % 29 == 0 {
+                    -32768.0
+                } else {
+                    150.0 + (row as f32) * 0.5 - (col as f32) * 0.125
+                };
+            }
+        }
+        let offset_fn = |x: f64, y: f64, z: f64| -> Result<f64, NativeGisError> {
+            Ok(z + (x * 0.01).sin() * 2.5 + (y * 0.02).cos() * 1.25)
+        };
+
+        let mut parallel_out = vec![0.0f32; width * height];
+        transform_vertical_strip_with_fn(
+            &source,
+            &mut parallel_out,
+            width,
+            0,
+            &transform,
+            nodata,
+            offset_fn,
+        )
+        .expect("parallel vertical transform");
+
+        let mut sequential_out = vec![0.0f32; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                let idx = row * width + col;
+                let v = source[idx];
+                if nodata.is_some_and(|candidate| f64::from(v) == candidate) {
+                    sequential_out[idx] = v;
+                } else {
+                    let x = transform[0] + transform[1] * (col as f64 + 0.5);
+                    let y = transform[3] + transform[5] * (row as f64 + 0.5);
+                    sequential_out[idx] = offset_fn(x, y, f64::from(v)).unwrap() as f32;
+                }
+            }
+        }
+        for idx in 0..parallel_out.len() {
+            assert_eq!(parallel_out[idx].to_bits(), sequential_out[idx].to_bits());
+        }
+
+        let mut parallel_bytes = vec![0u8; width * height * 4];
+        encode_f32_strip_to_le_bytes(&parallel_out, &mut parallel_bytes, width);
+        let mut sequential_bytes = vec![0u8; width * height * 4];
+        for (i, v) in sequential_out.iter().enumerate() {
+            sequential_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(parallel_bytes, sequential_bytes);
+
+        // Verify non-finite elevation propagates VerticalTransformFailed.
+        let mut err_out = vec![0.0f32; width * height];
+        let err = transform_vertical_strip_with_fn(
+            &source,
+            &mut err_out,
+            width,
+            0,
+            &transform,
+            nodata,
+            |_x, _y, _z| Ok(f64::NAN),
+        )
+        .expect_err("non-finite height must fail");
+        assert_eq!(err.code(), NativeGisErrorCode::VerticalTransformFailed);
+    }
+
+    #[test]
+    fn proj_worker_handle_drops_operation_before_context() {
+        std::thread_local! {
+            static DROP_ORDER: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn record_op_destroy(_op: ProjObject) -> ProjObject {
+            DROP_ORDER.with(|log| log.borrow_mut().push("proj_destroy"));
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn record_ctx_destroy(_ctx: *mut c_void) {
+            DROP_ORDER.with(|log| log.borrow_mut().push("proj_context_destroy"));
+        }
+        DROP_ORDER.with(|log| log.borrow_mut().clear());
+        let op = ProjOperationGuard::new(1usize as ProjObject, record_op_destroy);
+        let ctx = super::super::runtime::ProjContextGuard::for_test(
+            2usize as *mut c_void,
+            record_ctx_destroy,
+        );
+        let handle = ProjWorkerHandle::new(op, ctx);
+        drop(handle);
+        let order = DROP_ORDER.with(|log| log.borrow().clone());
+        assert_eq!(order, vec!["proj_destroy", "proj_context_destroy"]);
+    }
+
+    #[test]
+    fn vertical_transform_passes_through_nan_and_f32_rounded_nodata() {
+        let width = 64usize;
+        let height = 64usize;
+        let transform = [120.0, 0.001, 0.0, 35.0, 0.0, -0.001];
+
+        // 1) nodata = Some(f64::NAN) passes through NaN without failing.
+        let mut src = vec![100.0f32; width * height];
+        src[0] = f32::NAN;
+        src[500] = f32::NAN;
+        let mut out = vec![0.0f32; width * height];
+        transform_vertical_strip_with_fn(
+            &src,
+            &mut out,
+            width,
+            0,
+            &transform,
+            Some(f64::NAN),
+            |_x, _y, z| Ok(z + 10.0),
+        )
+        .expect("NaN nodata must pass through");
+        assert!(out[0].is_nan());
+        assert!(out[500].is_nan());
+        assert_eq!(out[1], 110.0);
+
+        // 2) non-dyadic f64 nodata (-3.4e38) matches its f32-rounded pixel value.
+        let f64_nodata = -3.4e38_f64;
+        let f32_nodata = f64_nodata as f32;
+        assert_ne!(f64::from(f32_nodata), f64_nodata);
+        let mut src2 = vec![200.0f32; width * height];
+        src2[3] = f32_nodata;
+        src2[7] = f32::NAN; // unflagged NaN pixel
+        let mut out2 = vec![0.0f32; width * height];
+        transform_vertical_strip_with_fn(
+            &src2,
+            &mut out2,
+            width,
+            0,
+            &transform,
+            Some(f64_nodata),
+            |_x, _y, z| Ok(z + 5.0),
+        )
+        .expect("f32-rounded nodata and unflagged NaN must pass through");
+        assert_eq!(out2[3].to_bits(), f32_nodata.to_bits());
+        assert!(out2[7].is_nan());
+        assert_eq!(out2[0], 205.0);
+
+        // 3) Valid pixel producing non-finite output still fails strictly.
+        let err = transform_vertical_strip_with_fn(
+            &src2,
+            &mut out2,
+            width,
+            0,
+            &transform,
+            Some(f64_nodata),
+            |_x, _y, _z| Ok(f64::INFINITY),
+        )
+        .expect_err("valid pixel with non-finite transform must fail");
+        assert_eq!(err.code(), NativeGisErrorCode::VerticalTransformFailed);
+    }
+
+    #[test]
+    #[ignore = "requires INSAR_GIS_RUNTIME_ROOT pointing to a packaged product runtime"]
+    fn native_proj_rayon_crop_reproject_and_vertical_transform_stress() {
+        let runtime_root = std::env::var_os("INSAR_GIS_RUNTIME_ROOT")
+            .map(PathBuf::from)
+            .expect("INSAR_GIS_RUNTIME_ROOT must point to runtime/gis");
+        let identity = NativeGisRuntimeIdentity::from_product_root(&runtime_root)
+            .expect("discover product runtime identity");
+        let runtime = NativeGisRuntime::load_identity(&identity).expect("load product runtime");
+        verify_runtime_capabilities(&runtime).expect("verify product runtime exports");
+        let grid_path = runtime_root.join("vertical-grids/egm2008/us_nga_egm08_25.tif");
+        assert!(
+            grid_path.is_file(),
+            "missing vertical grid fixture at {}",
+            grid_path.display()
+        );
+        let dir =
+            std::env::temp_dir().join(format!("insar-gis-proj-pool-stress-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.tif");
+        let crop_out = dir.join("crop.tif");
+        let vert_out = dir.join("vert.tif");
+        let env_out = dir.join("vert.dem");
+
+        // Build a 128x128 Float32 GeoTIFF with NaN + f32-rounded nodata pixels.
+        let width = 128i32;
+        let height = 128i32;
+        let nodata = -3.4e38_f64;
+        let mut pixels = vec![123.5f32; (width * height) as usize];
+        pixels[0] = nodata as f32;
+        pixels[1] = f32::NAN;
+        pixels[1024] = f32::NAN;
+        unsafe {
+            runtime.ensure_gdal_registered().expect("GDALAllRegister");
+            let driver_c = CString::new("GTiff").unwrap();
+            let get_driver = *runtime
+                .gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")
+                .unwrap();
+            let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0").unwrap();
+            let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0").unwrap();
+            let set_proj = *runtime
+                .gdal_symbol::<GdalSetProjection>(b"GDALSetProjection\0")
+                .unwrap();
+            let set_gt = *runtime
+                .gdal_symbol::<GdalSetGeoTransform>(b"GDALSetGeoTransform\0")
+                .unwrap();
+            let get_band = *runtime
+                .gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")
+                .unwrap();
+            let set_nd = *runtime
+                .gdal_symbol::<GdalSetRasterNoDataValue>(b"GDALSetRasterNoDataValue\0")
+                .unwrap();
+            let rio = *runtime
+                .gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")
+                .unwrap();
+            let flush = *runtime
+                .gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")
+                .unwrap();
+            let driver = get_driver(driver_c.as_ptr());
+            let src_c = c_path(&src_path, NativeGisErrorCode::DemInvalidRaster, "src").unwrap();
+            let ds = create(
+                driver,
+                src_c.as_ptr(),
+                width,
+                height,
+                1,
+                GDAL_FLOAT32,
+                std::ptr::null(),
+            );
+            assert!(!ds.is_null());
+            let ds = GdalDatasetGuard::new(ds, close);
+            let wgs84 = CString::new(
+                r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#,
+            )
+            .unwrap();
+            assert_eq!(set_proj(ds.raw(), wgs84.as_ptr()), 0);
+            let mut gt = [110.0, 0.001, 0.0, 30.0, 0.0, -0.001];
+            assert_eq!(set_gt(ds.raw(), gt.as_mut_ptr()), 0);
+            let band = get_band(ds.raw(), 1);
+            assert_eq!(set_nd(band, nodata), 0);
+            assert_eq!(
+                rio(
+                    band,
+                    GDAL_WRITE,
+                    0,
+                    0,
+                    width,
+                    height,
+                    pixels.as_mut_ptr().cast(),
+                    width,
+                    height,
+                    GDAL_FLOAT32,
+                    0,
+                    0,
+                ),
+                0
+            );
+            flush(ds.raw());
+        }
+
+        // Run crop_reproject_resample_dem multiple times to stress ProjWorkerHandle teardown.
+        for _ in 0..3 {
+            crop_reproject_resample_dem(
+                &runtime,
+                &src_path,
+                &crop_out,
+                "EPSG:4326",
+                [110.01, 29.88, 110.12, 29.99],
+                96,
+                96,
+                "bilinear",
+            )
+            .expect("crop_reproject_resample_dem should succeed cleanly on bounded PROJ pool");
+        }
+
+        // Run real EGM2008 vertical datum transform to both GTiff + ENVI outputs.
+        let mut transform = [110.0, 0.001, 0.0, 30.0, 0.0, -0.001];
+        let projection_c = CString::new(
+            r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#,
+        )
+        .unwrap();
+        let grid_dir = grid_path.parent().unwrap();
+        let grid_name = grid_path.file_name().unwrap().to_str().unwrap();
+        let pipeline = CString::new(format!(
+            "+proj=pipeline +step +proj=unitconvert +xy_in=deg +xy_out=rad +step +proj=vgridshift +grids={grid_name} +multiplier=1"
+        ))
+        .unwrap();
+        let proj_pool = build_raster_thread_pool(raster_worker_count()).unwrap();
+        let _cleanup = PoolProjCleanupGuard {
+            pool: &proj_pool,
+            clear_fn: clear_vertical_proj_worker,
+        };
+        let proj_ctx = runtime
+            .create_proj_context_with_search_paths(&[grid_dir])
+            .unwrap();
+        unsafe {
+            let create = *runtime.proj_symbol::<ProjCreate>(b"proj_create\0").unwrap();
+            let destroy = *runtime
+                .proj_symbol::<ProjDestroy>(b"proj_destroy\0")
+                .unwrap();
+            let trans = *runtime.proj_symbol::<ProjTrans>(b"proj_trans\0").unwrap();
+            let op_raw = create(proj_ctx.raw(), pipeline.as_ptr());
+            assert!(!op_raw.is_null());
+            let op = (ProjOperationGuard::new(op_raw, destroy), trans);
+            write_raster_output(RasterOutputRequest {
+                runtime: &runtime,
+                input: &src_path,
+                width,
+                height,
+                projection: &projection_c,
+                transform: &mut transform,
+                nodata: Some(nodata),
+                area_or_point: None,
+                operation: Some(&op),
+                vertical_pipeline: Some((pipeline.as_c_str(), grid_dir)),
+                proj_pool: Some(&proj_pool),
+                output: &vert_out,
+                driver_name: "GTiff",
+            })
+            .expect("vertical GTiff transform should pass through NaN/f32-nodata");
+            write_raster_output(RasterOutputRequest {
+                runtime: &runtime,
+                input: &src_path,
+                width,
+                height,
+                projection: &projection_c,
+                transform: &mut transform,
+                nodata: Some(nodata),
+                area_or_point: None,
+                operation: Some(&op),
+                vertical_pipeline: Some((pipeline.as_c_str(), grid_dir)),
+                proj_pool: Some(&proj_pool),
+                output: &env_out,
+                driver_name: "ENVI",
+            })
+            .expect("vertical ENVI transform should reuse bounded PROJ pool cleanly");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

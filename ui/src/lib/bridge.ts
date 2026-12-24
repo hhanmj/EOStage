@@ -12175,6 +12175,53 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
   return null;
 }
 
+export interface OpenGeodataDownloadBatchItemRequest {
+  item_id: string;
+  display_name: string;
+  estimated_bytes?: number;
+  acquisition_datetime?: string | null;
+  request: OpenGeodataQueryRequest;
+}
+
+export interface SubmitOpenGeodataDownloadBatchRequest {
+  dataset: string;
+  provider_label?: string | null;
+  output_root: string;
+  bbox?: [number, number, number, number] | null;
+  items: OpenGeodataDownloadBatchItemRequest[];
+}
+
+/**
+ * Non-blocking background submission for open_geodata / external direct-download
+ * datasets (AWS Sentinel-1 GRD, MPC Sentinel-1 RTC COG, etc.). Creates 1 managed
+ * multi-scene task in SQLite immediately and streams live progress/speed/pause/cancel.
+ */
+export async function submitOpenGeodataDownloadBatch(
+  request: SubmitOpenGeodataDownloadBatchRequest,
+): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (
+      bridge?.application &&
+      typeof (bridge.application as any).openGeodataSubmitDownloadBatch === "function"
+    ) {
+      try {
+        return await (bridge.application as any).openGeodataSubmitDownloadBatch(request);
+      } catch (error) {
+        const record = error && typeof error === "object"
+          ? error as Record<string, unknown>
+          : null;
+        return {
+          ok: false,
+          code: typeof record?.code === "string" ? record.code : "V3_OPEN_GEODATA_BATCH_SUBMIT_FAILED",
+          error: formatBridgeErrorValue(error),
+        };
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Non-blocking NISAR AOI subset download submission. Returns immediately
  * ({queued: true}) after the background job is armed; all remote HDF5 HTTP
@@ -12501,6 +12548,57 @@ export async function uploadDiagnosticReports() {
     failed: 0,
     message_zh: "当前运行环境不支持上报诊断记录。",
   };
+}
+
+export interface ControlPlaneReleaseNoticeView {
+  channel: string;
+  latest_version: string;
+  recommended_version: string;
+  min_supported_version: string;
+  published_at: string;
+  severity: string | null;
+  summary_en: string | null;
+  summary_zh_cn: string | null;
+  summary_ja: string | null;
+  github_releases_url: string | null;
+  cn_mirror_url: string | null;
+  release_manifest_url: string | null;
+}
+
+export interface ControlPlaneStatusView {
+  source: string;
+  applied_revision: number;
+  last_checked_at: string | null;
+  last_updated_at: string | null;
+  source_host: string | null;
+  last_http_status: number | null;
+  last_error_code: string | null;
+  refresh_hint_seconds: number;
+  release_notice: ControlPlaneReleaseNoticeView | null;
+}
+
+export interface ControlPlaneRefreshResultView {
+  outcome: string;
+  previous_revision?: number;
+  upgraded?: boolean;
+  status: ControlPlaneStatusView;
+  error_code: string | null;
+}
+
+export async function getControlPlaneStatus(): Promise<ControlPlaneStatusView | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.getControlPlaneStatus === "function") {
+    return await bridge.application.getControlPlaneStatus();
+  }
+  return null;
+}
+
+export async function refreshControlPlane(): Promise<ControlPlaneRefreshResultView | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.refreshControlPlane === "function") {
+    return await bridge.application.refreshControlPlane();
+  }
+  return null;
 }
 
 export async function checkAppUpdate() {

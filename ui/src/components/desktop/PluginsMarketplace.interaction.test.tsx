@@ -439,7 +439,7 @@ test("真实厂商商标图标与超长模型名省略号回归测试", async (t
       "runtime_tools"
     );
     assert.ok(view.getByTestId("runtime-tools-settings-tab"));
-    assert.ok(view.getByTestId("runtime-panel"));
+    assert.ok(await view.findByTestId("runtime-panel"));
   });
 
   await t.test("6. AgentModelPicker 在模型下拉列表和当前触发按钮上均显示免费模型 Free 绿色角标", async () => {

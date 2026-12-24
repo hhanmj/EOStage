@@ -509,15 +509,31 @@ fn test_builds_default_to_a_probe_with_plenty_of_space() {
     assert!(space.free_bytes >= 1 << 50, "{space:?}");
 }
 
-/// Answers after 300 ms with plenty of space, like a slow network volume.
+/// Signals entry on a channel and waits until the test thread finishes reading
+/// the Store (or 300 ms elapses, so a regression that holds the Store lock
+/// across probing never deadlocks and still measures >= 300 ms wait).
 struct SlowVolume {
     probes: AtomicUsize,
+    entered_tx: Mutex<std::sync::mpsc::Sender<usize>>,
+    release: Arc<(Mutex<usize>, std::sync::Condvar)>,
 }
 
 impl FreeSpaceProbe for SlowVolume {
     fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
-        self.probes.fetch_add(1, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(300));
+        let n = self.probes.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.entered_tx.lock().unwrap().send(n);
+        let (lock, cvar) = &*self.release;
+        let started = Instant::now();
+        let max_wait = Duration::from_millis(300);
+        let mut released_up_to = lock.lock().unwrap();
+        while *released_up_to < n {
+            let remaining = max_wait.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = cvar.wait_timeout(released_up_to, remaining).unwrap();
+            released_up_to = next;
+        }
         Some(VolumeSpace {
             free_bytes: 10 * GIB,
             total_bytes: TOTAL,
@@ -530,16 +546,21 @@ impl FreeSpaceProbe for SlowVolume {
 }
 
 /// Both measuring points (before opening an item and while writing) run
-/// outside the shared Store lock: with a probe that takes 300 ms, an
-/// unrelated Store read never waits anywhere near that long.
+/// outside the shared Store lock: synchronize deterministically with each
+/// probe entry so an unrelated Store read always runs while the probe is
+/// blocked and never waits anywhere near 300 ms.
 #[test]
 fn a_slow_probe_never_blocks_store_readers() {
     let dir = TempDir::new("slow-probe");
     let mut store = TaskStore::open(dir.0.join("store.sqlite3")).unwrap();
     seed(&mut store, &dir.0.join("out"));
     let store = Arc::new(Mutex::new(store));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let release = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
     let volume = Arc::new(SlowVolume {
         probes: AtomicUsize::new(0),
+        entered_tx: Mutex::new(entered_tx),
+        release: Arc::clone(&release),
     });
     let worker = ChunkWorker::new(GIB, 1 << 20);
     let scheduler = DownloadScheduler::start_with_store_and_free_space_probe(
@@ -550,20 +571,44 @@ fn a_slow_probe_never_blocks_store_readers() {
     );
     scheduler.wake();
     let mut slowest = Duration::ZERO;
-    let deadline = Instant::now() + Duration::from_millis(3500);
-    while Instant::now() < deadline {
+    let mut observed_probes = 0usize;
+    while observed_probes < 3 {
+        let probe_num = entered_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("timed out waiting for slow free-space probe to enter");
         let started = Instant::now();
         {
             let store = store.lock().unwrap();
             let _ = store.load_task(TASK).unwrap();
         }
         slowest = slowest.max(started.elapsed());
-        thread::sleep(Duration::from_millis(5));
+        {
+            let (lock, cvar) = &*release;
+            let mut released_up_to = lock.lock().unwrap();
+            if *released_up_to < probe_num {
+                *released_up_to = probe_num;
+                cvar.notify_all();
+            }
+        }
+        observed_probes = observed_probes.max(probe_num);
+    }
+    let start_deadline = Instant::now() + Duration::from_secs(15);
+    while worker.starts.load(Ordering::SeqCst) < 1 {
+        assert!(
+            Instant::now() < start_deadline,
+            "timed out waiting for worker to open the item"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = usize::MAX;
+        cvar.notify_all();
     }
     scheduler.shutdown();
     let probes = volume.probes.load(Ordering::SeqCst);
     assert!(probes >= 3, "both measuring points ran ({probes} probes)");
-    assert!(worker.starts.load(Ordering::SeqCst) == 1, "the item opened");
+    assert_eq!(worker.starts.load(Ordering::SeqCst), 1, "the item opened");
     assert!(
         slowest < Duration::from_millis(150),
         "a Store read waited {slowest:?} behind a 300 ms probe"

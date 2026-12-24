@@ -1526,4 +1526,100 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       cleanup();
     }
   );
+
+  await suite.test(
+    "AgentTaskProgressCard renders nothing on empty/single-step state and keeps collapsed pill visible without backdrop-blur or stale opacity",
+    () => {
+      const emptyView = render(
+        <AgentTaskProgressCard classifiedItems={[]} activeRunId={null} />
+      );
+      assert.ok(emptyView.queryByTestId("agent-task-progress-pill") === null);
+      assert.ok(emptyView.queryByTestId("agent-task-progress-card") === null);
+      emptyView.unmount();
+
+      const emptyGoalView = render(
+        <AgentTaskProgressCard
+          classifiedItems={[
+            {
+              kind: "message",
+              role: "user",
+              seq: 1,
+              run_id: "r-empty",
+              text: "hi",
+            } as any,
+            {
+              kind: "goal_manifest",
+              seq: 2,
+              run_id: "r-empty",
+              title_zh: "Empty",
+              items: [],
+            } as any,
+          ]}
+          activeRunId="r-empty"
+        />
+      );
+      assert.ok(emptyGoalView.queryByTestId("agent-task-progress-pill") === null);
+      assert.ok(emptyGoalView.queryByTestId("agent-task-progress-card") === null);
+      emptyGoalView.unmount();
+
+      const multiStepItems = [
+        {
+          kind: "message",
+          role: "user",
+          seq: 1,
+          run_id: "r-multi",
+          text: "search",
+        } as any,
+        {
+          kind: "plan_card",
+          seq: 2,
+          run_id: "r-multi",
+          plan_id: "p-multi",
+          status: "completed",
+          steps: [
+            { tool_id: "working_aoi_set", label_zh: "绑定合肥市", status: "done" },
+            { tool_id: "search_datasets", label_zh: "检索 Sentinel-1", status: "done" },
+          ],
+        } as any,
+        {
+          kind: "conclusion",
+          seq: 3,
+          run_id: "r-multi",
+          text: "done",
+        } as any,
+      ];
+
+      const view = render(
+        <AgentTaskProgressCard
+          classifiedItems={multiStepItems}
+          activeRunId="r-multi"
+          compactWhenSplit={false}
+        />
+      );
+      assert.ok(view.queryByTestId("agent-task-progress-card") !== null);
+
+      view.rerender(
+        <AgentTaskProgressCard
+          classifiedItems={multiStepItems}
+          activeRunId={null}
+          compactWhenSplit={true}
+          layoutSlot="top-bar"
+        />
+      );
+      const topbar = view.getByTestId("agent-task-progress-topbar");
+      assert.ok(topbar.className.includes("shrink-0"));
+      assert.ok(topbar.className.includes("border-b"));
+      const pill = view.getByTestId("agent-task-progress-pill");
+      assert.ok(!pill.className.includes("backdrop-blur"));
+      assert.ok(!pill.className.includes("absolute"));
+      assert.ok(pill.textContent?.includes("已完成 2/2 步"));
+      const doneIcon = view.getByTestId("agent-task-pill-icon-done");
+      assert.ok(doneIcon.getAttribute("class")?.includes("text-emerald-600"));
+      const pillInner = pill.firstElementChild as HTMLElement | null;
+      assert.ok(pillInner !== null);
+      assert.ok(pillInner.className.includes("relative") && pillInner.className.includes("z-10"));
+      assert.notEqual(pillInner.style.opacity, "0");
+      view.unmount();
+    }
+  );
 });

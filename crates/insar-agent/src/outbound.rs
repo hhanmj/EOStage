@@ -795,6 +795,31 @@ fn scheme_word(word: &str) -> bool {
     matches!(bare(word).as_str(), "bearer" | "basic")
 }
 
+/// True when `word` can initiate a multi-token redaction spanning subsequent
+/// words (credential headers, auth schemes, secret keys, netrc fields, or
+/// dangling CJK secret keys). Shared with `history::StreamingDeltaScrubber` so
+/// streaming holdback stays consistent with `redact_words`.
+pub(crate) fn is_streaming_holdback_word(word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let form = header_form(word);
+    let trimmed = bare(word);
+    scheme_word(word)
+        || secret_key(word)
+        || netrc_key(word)
+        || matches!(
+            trimmed.as_str(),
+            "login" | "account" | "machine" | "default"
+        )
+        || matches!(form.as_str(), ":" | "=")
+        || form == "authorization"
+        || LINE_HEADERS
+            .iter()
+            .any(|h| form.starts_with(h.trim_end_matches(':')))
+        || cjk_key(word).is_some_and(|(from, _)| from == word.len())
+}
+
 /// Where the credential in `word` ends (bytes), when it starts with one: an
 /// opening quote or bracket, then a run of token characters (a token or
 /// base64 text, which carries digits, symbols or mixed case) at least 8

@@ -855,7 +855,7 @@ fn auxiliary_unsupported(
     if !super::valid_catalogue_opaque_id(&request.request_id) {
         return Err(invalid("request_id must be a bounded opaque identifier"));
     }
-    let registry = ResourceRegistry::embedded_ref()
+    let registry = ResourceRegistry::active()
         .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable)?;
     let message_zh = match (
         registry.resource(&request.resource_id),
@@ -920,7 +920,7 @@ fn recognized_request(
             "aoi must be an authoritative Polygon or MultiPolygon",
         ));
     }
-    let registry = ResourceRegistry::embedded_ref()
+    let registry = ResourceRegistry::active()
         .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable)?;
     let resource = registry
         .resource(&request.resource_id)
@@ -947,7 +947,7 @@ fn recognized_request(
         let mut target = LEGACY_DEFAULT_TARGET;
         match search.projection_kind {
             SarSearchProjectionKind::TypedCatalogProfile => {
-                target = unified_default_target(registry, resource);
+                target = unified_default_target(&registry, resource);
                 let route = registry
                     .provider_route_candidates(&request.resource_id, CapabilityKind::Search)
                     .map_err(invalid)?
@@ -1032,7 +1032,7 @@ fn recognized_request(
         schema.validate_query_filters(&filters).map_err(invalid)?;
         Ok((
             SourceSearchMode::CatalogueIntent,
-            unified_default_target(registry, resource),
+            unified_default_target(&registry, resource),
         ))
     } else {
         Err(invalid("source has no reviewed search route"))
@@ -1359,9 +1359,9 @@ impl ApplicationService {
         let (mode, cap) = recognized_request(&request)?;
         let is_sar_mode = matches!(mode, SourceSearchMode::Sar);
         let is_optical_streaming = matches!(mode, SourceSearchMode::CatalogueIntent)
-            && ResourceRegistry::embedded_ref()
-                .ok()
-                .is_some_and(|reg| optical_primary_route_streams(reg, &request.resource_id));
+            && ResourceRegistry::active().ok().is_some_and(|reg| {
+                optical_primary_route_streams(reg.as_ref(), &request.resource_id)
+            });
         let is_progressive_mode = is_sar_mode || is_optical_streaming;
         let effective_cap = if is_sar_mode {
             cap.max(SAR_BACKGROUND_CONTINUATION_CAP)
@@ -1563,7 +1563,7 @@ impl ApplicationService {
                         })
                     }
                     SourceSearchMode::Sar => {
-                        let registry = ResourceRegistry::embedded_ref()
+                        let registry = ResourceRegistry::active()
                             .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable);
                         registry.and_then(|registry| {
                             let ResourceDescriptor::ScienceDataset { science, .. } = registry

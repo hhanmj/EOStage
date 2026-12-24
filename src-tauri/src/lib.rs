@@ -7,6 +7,7 @@ mod application;
 mod cli_console;
 mod commands;
 mod compat_worker;
+pub mod control_plane;
 mod desktop_ui_prefs;
 mod diagnostics;
 mod eostage_account;
@@ -1769,21 +1770,34 @@ pub fn smoke_test_payload() -> Result<serde_json::Value, String> {
     })
 }
 
+pub(crate) use application::StartupRuntimeWarmup;
+
+struct MarkWarmupReadyOnDrop(StartupRuntimeWarmup);
+
+impl Drop for MarkWarmupReadyOnDrop {
+    fn drop(&mut self) {
+        self.0.mark_ready();
+    }
+}
+
 pub fn run() -> tauri::Result<()> {
-    application::recover_interrupted_runtime_swaps(&insar_gis::default_user_runtime_root());
-    let native_gis = insar_gis::LazyNativeGisEngine::discover_product();
-    let capability_observations = application::native_gis_capability_observations(&native_gis);
+    let initial_native_gis = insar_gis::LazyNativeGisEngine::unavailable();
+    let initial_observations = application::native_gis_capability_observations(&initial_native_gis);
+    let warmup = StartupRuntimeWarmup::pending();
+    application::register_active_startup_warmup(&warmup);
     run_desktop_with_application_service(
-        application::ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis(
+        application::ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis_and_warmup(
             // Upgrading users keep their Store, credentials vault, settings,
             // custom skills and connectors under a legacy brand folder;
             // resolution must still find that data instead of starting empty.
             insar_application_service::resolve_existing_store_path(),
-            capability_observations,
-            native_gis,
+            initial_observations,
+            initial_native_gis,
+            warmup.clone(),
         ),
         None,
         ui_smoke::UiSmokeState::disabled(),
+        warmup,
     )
 }
 
@@ -1816,6 +1830,7 @@ pub fn run_ui_smoke_test(
         application_state,
         Some(compat_worker),
         ui_smoke_state.clone(),
+        StartupRuntimeWarmup::ready(),
     )
     .map_err(|error| format!("tauri_ui_smoke_runtime:{error}"))?;
     match phase {
@@ -2122,11 +2137,13 @@ fn run_desktop_with_application_service(
     state: application::ApplicationServiceState,
     compat_worker: Option<std::sync::Arc<compat_worker::CompatWorkerState>>,
     ui_smoke_state: ui_smoke::UiSmokeState,
+    startup_warmup: StartupRuntimeWarmup,
 ) -> tauri::Result<()> {
     let agent_state = agent::AgentHostState::new(state.agent_application());
     let mut builder = tauri::Builder::default()
         .manage(state)
         .manage(agent_state)
+        .manage(startup_warmup)
         .manage(commands::SavedWindowBounds::default())
         .manage(local_file_actions::VerifiedLocalOutputDirectories::default());
     if let Some(compat_worker) = compat_worker {
@@ -2186,10 +2203,19 @@ fn run_desktop_with_application_service(
                 app.handle().clone(),
                 startup_service_state.agent_application().0,
             );
+            crate::geodata_tools::install_external_download_rearm_hook(
+                app.handle().clone(),
+                startup_service_state.agent_application().0,
+            );
             let startup_data_dir = application::resolve_app_data_dir(&startup_service_state);
             crate::diagnostics::install_panic_hook(
                 startup_data_dir.clone(),
                 app.package_info().version.to_string(),
+            );
+            let _ = crate::control_plane::load_cached_overlay_on_startup(&startup_data_dir);
+            crate::control_plane::start_background_refresh_thread(
+                app.handle().clone(),
+                startup_data_dir.clone(),
             );
             if let Err(err) =
                 crate::transfer_engine_commands::reconcile_startup_transfer_prefs_with_service(
@@ -2198,6 +2224,29 @@ fn run_desktop_with_application_service(
                 )
             {
                 eprintln!("DESKTOP_TRANSFER_PREFS_LOAD_WARNING {err}");
+            }
+            if let Some(warmup_state) = app.try_state::<StartupRuntimeWarmup>() {
+                if !warmup_state.is_ready() {
+                    let warmup_handle = app.handle().clone();
+                    let warmup_signal = warmup_state.inner().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _mark_ready = MarkWarmupReadyOnDrop(warmup_signal);
+                        let started = std::time::Instant::now();
+                        let discovered = warmup_handle
+                            .state::<application::ApplicationServiceState>()
+                            .recover_and_refresh_native_gis_runtime(
+                                &insar_gis::default_user_runtime_root(),
+                            );
+                        emit_host_event(
+                            &warmup_handle,
+                            "runtime:ready",
+                            serde_json::json!({
+                                "native_gis_discovered": discovered,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }),
+                        );
+                    });
+                }
             }
             let ui_smoke_state = app.state::<ui_smoke::UiSmokeState>().inner().clone();
             if ui_smoke_state.is_enabled() {
@@ -2488,6 +2537,7 @@ fn run_desktop_with_application_service(
             commands::application_mapgis_inspect,
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,
+            commands::application_open_geodata_submit_download_batch,
             commands::application_nisar_subset_submit_background,
             commands::application_nisar_subset_submit_background_batch,
             commands::application_nisar_write_multiframe_manifest,
@@ -2772,6 +2822,8 @@ fn run_desktop_with_application_service(
             commands::shell_diagnostics_list,
             commands::shell_diagnostics_clear,
             commands::shell_diagnostics_upload,
+            commands::shell_get_control_plane_status,
+            commands::shell_refresh_control_plane,
             commands::shell_check_app_update,
             commands::shell_cancel_app_update_download,
             commands::shell_download_and_apply_app_update,

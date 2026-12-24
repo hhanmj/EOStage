@@ -1677,24 +1677,27 @@ impl ProductionDownloadWorker {
         ) {
             Ok(anchor) => anchor,
             Err(error) => {
-                let code = match error {
-                crate::scheduler::NisarExecutionAnchorAuthorityError::CoordinatorUnavailable => {
-                    "NISAR_SUBSET_V2_COORDINATOR_UNAVAILABLE"
-                }
-                crate::scheduler::NisarExecutionAnchorAuthorityError::Store(_) => {
-                    "NISAR_SUBSET_V2_ANCHOR_AUTHORITY_FAILED"
-                }
+                let (code, reason_zh) = match error {
+                crate::scheduler::NisarExecutionAnchorAuthorityError::CoordinatorUnavailable => (
+                    "NISAR_SUBSET_V2_COORDINATOR_UNAVAILABLE",
+                    "NISAR V2 Store execution-anchor authority is unavailable.",
+                ),
+                crate::scheduler::NisarExecutionAnchorAuthorityError::Store(
+                    insar_store::StoreError::NisarSubsetExecutionAnchorInvalid
+                    | insar_store::StoreError::NisarSubsetExecutionAnchorLineageConflict,
+                ) => (
+                    "NISAR_SUBSET_V2_RECOVERY_INVALID",
+                    "NISAR V2 stored science recovery anchor failed integrity verification.",
+                ),
+                crate::scheduler::NisarExecutionAnchorAuthorityError::Store(_) => (
+                    "NISAR_SUBSET_V2_ANCHOR_AUTHORITY_FAILED",
+                    "NISAR V2 Store execution-anchor authority is unavailable.",
+                ),
                 crate::scheduler::NisarExecutionAnchorAuthorityError::ExecutionStopped => {
                     return nisar_v2_stopped_result(&work, destination, &control);
                 }
             };
-                return failure_result(
-                    &work,
-                    destination,
-                    code,
-                    "NISAR V2 Store execution-anchor authority is unavailable.",
-                    false,
-                );
+                return failure_result(&work, destination, code, reason_zh, false);
             }
         };
         let prepared =

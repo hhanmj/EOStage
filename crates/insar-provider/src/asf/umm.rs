@@ -75,7 +75,12 @@ fn normalize_raw_cmr_umm(root: &Map<String, Value>) -> ProviderResult<CmrGranule
     if matches!(
         short_name.as_str(),
         NISAR_VALIDATED_SHORT_NAME | NISAR_PROVISIONAL_SHORT_NAME | NISAR_BETA_SHORT_NAME
-    ) {
+    ) || crate::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_short_name(
+        &collection_concept_id,
+        &short_name,
+    )
+    .is_some()
+    {
         return normalize_raw_nisar_cmr_umm(
             umm,
             concept_id,
@@ -234,15 +239,24 @@ fn normalize_raw_nisar_cmr_umm(
         return Err(envelope_error("native_producer_identity"));
     }
     let crid = optional_granule_identifier(umm, "CRID")?;
+    let product_specification_version =
+        attribute_optional_one(&attributes, "PRODUCT_SPECIFICATION_VERSION")?;
     let pge_version = optional_pge_version(umm)?;
     let footprint = footprint(umm)?;
     let assets = nisar_archive_assets(umm, &producer_granule_id)?;
     let quality_status = if short_name == NISAR_VALIDATED_SHORT_NAME {
-        "Validated"
+        "Validated".to_owned()
     } else if short_name == NISAR_BETA_SHORT_NAME {
-        "Beta"
+        "Beta".to_owned()
+    } else if let Some(spec) =
+        crate::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_short_name(
+            &collection_concept_id,
+            &short_name,
+        )
+    {
+        spec.quality_status
     } else {
-        "Provisional"
+        "Provisional".to_owned()
     };
 
     let collection = Map::from_iter([
@@ -271,10 +285,7 @@ fn normalize_raw_nisar_cmr_umm(
             Value::String(processing_level),
         ),
         ("science_level".to_owned(), Value::String(science_level)),
-        (
-            "quality_status".to_owned(),
-            Value::String(quality_status.to_owned()),
-        ),
+        ("quality_status".to_owned(), Value::String(quality_status)),
         (
             "production_configuration".to_owned(),
             Value::String(production_configuration),
@@ -316,6 +327,12 @@ fn normalize_raw_nisar_cmr_umm(
     }
     if let Some(value) = crid {
         granule.insert("crid".to_owned(), Value::String(value));
+    }
+    if let Some(value) = product_specification_version {
+        granule.insert(
+            "product_specification_version".to_owned(),
+            Value::String(value),
+        );
     }
     if let Some(value) = pge_version {
         granule.insert("pge_version".to_owned(), Value::String(value));
