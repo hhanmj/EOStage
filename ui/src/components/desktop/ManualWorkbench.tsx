@@ -118,6 +118,7 @@ import { buildManualConditionTags, manualConditionsChanged } from "./manualSearc
 import { shouldShowStaleBatchBanner, staleSearchBatchAgeLabel, type ManualConditionsGroup } from "@/shell/api/manualConditionsLogic";
 import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
 import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
+import { CATALOG_METADATA_REGISTRY } from "@/lib/dataSourceCatalogLogic";
 import { isNisarLogicalResourceId } from "@/shell/api/sarFilterProfile";
 import { isNisarSceneRow } from "@/shell/api/workbenchAgentHandoff";
 import { CatalogResultRow } from "./CatalogResultRow";
@@ -132,12 +133,14 @@ import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { CatalogSkeletonRows } from "@/components/ui/Skeleton";
 import {
   type CompanionState,
+  areScenesEligibleForSentinel1Orbit,
   getDefaultPreciseOrbit,
   getSavedCompanionOrbitPreference,
+  setSavedCompanionOrbitPreference,
   getSavedCompanionDemPreference,
   getSavedCompanionGacosPreference,
   getSavedCompanionExtentMode,
-  isSentinel1Resource,
+  isSentinel1OrbitScene,
   isSarCompanionResource,
   calculateOrbitMatch,
   resolveAuxiliaryExtent,
@@ -1001,7 +1004,36 @@ export function ManualWorkbench({
     () => availableSources.find((s) => s.resource_id === activeResourceId) || null,
     [availableSources, activeResourceId]
   );
-  const activeSourceFamily = activeSourceDesc?.family || "sar";
+  const activeSourceFamily = useMemo(() => {
+    if (activeSourceDesc?.family) return activeSourceDesc.family;
+    const category = CATALOG_METADATA_REGISTRY[activeResourceId]?.category;
+    if (category === "primary-optical") return "optical";
+    if (category === "primary-dem") return "dem";
+    if (
+      category === "primary-thematic" ||
+      category === "auxiliary-atmospheric" ||
+      category === "auxiliary-geodesy" ||
+      category === "auxiliary-orbit" ||
+      category === "gee-catalog"
+    ) {
+      return "open";
+    }
+    if (category === "primary-sar") return "sar";
+    const lower = activeResourceId.toLowerCase();
+    if (lower.startsWith("dem.")) return "dem";
+    if (
+      lower.startsWith("orbit.") ||
+      lower.startsWith("atmospheric.") ||
+      lower.startsWith("auxiliary.") ||
+      lower.startsWith("event.") ||
+      lower.startsWith("geodesy.") ||
+      lower.startsWith("ionospheric.") ||
+      lower.startsWith("science.gee.")
+    ) {
+      return "open";
+    }
+    return "sar";
+  }, [activeSourceDesc, activeResourceId]);
   const conditionDraft = {
     resourceId: activeResourceId,
     aoiGeometry: workingGeometry,
@@ -1081,15 +1113,9 @@ export function ManualWorkbench({
       ),
     [scientificMode, activeResourceId, scenes],
   );
-  const allScenesAreNisar = useMemo(
-    () => scenes.length > 0 && scenes.every((s) => isNisarRslcProduct(s.sar_product) || isNisarSceneRow(s)),
-    [scenes],
-  );
   const isSentinel1 =
-    scientificMode !== "gee"
-    && isSentinel1Resource(activeResourceId)
-    && !isNisarLogicalResourceId(activeResourceId)
-    && !allScenesAreNisar;
+    scientificMode !== "gee" &&
+    areScenesEligibleForSentinel1Orbit(scenes, activeResourceId);
   const isSarCompanion =
     scientificMode !== "gee" && isSarCompanionResource(activeResourceId, activeSourceFamily);
   // A newly shown batch starts on its first page, and its live batchId drives map/row quicklooks before sourceViews hydrates.
@@ -2848,7 +2874,8 @@ export function ManualWorkbench({
                             isSentinel1 &&
                             companionState.preciseOrbit &&
                             !isNisarRslcProduct(scene.sar_product) &&
-                            !isNisarSceneRow(scene);
+                            !isNisarSceneRow(scene) &&
+                            isSentinel1OrbitScene(scene);
                           if (
                             !isSarCompanion ||
                             scene.scene_id.startsWith("gee-") ||
@@ -2996,6 +3023,7 @@ export function ManualWorkbench({
                 onClose={() => setCompanionPopoverOpen(false)}
                 activeResourceId={activeResourceId}
                 selectedScenes={checkedScenesList}
+                batchScenes={scenes}
                 workingAoiBbox={workingAoi}
                 companionState={companionState}
                 onCompanionStateChange={setCompanionState}

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import type { Bbox, SceneRow } from "../../lib/bridge.ts";
 import {
+  KNOWN_WORKBENCH_RESOURCE_IDS,
   clearScopedWorkbenchHandoffForSession,
   computeBboxFromPolygonGeometry,
   computeBboxUnionForSync,
@@ -448,4 +450,71 @@ test("normalizeReverseSyncResourceId maps NISAR L/S variants, legacy aliases, an
   assert.equal(isNisarSceneRow(nisarSScene), true);
   assert.equal(isNisarSceneRow(s1Scene), false);
   assert.equal(isNisarSceneRow(null), false);
+});
+
+test("normalizeReverseSyncResourceId covers contract logical datasets, OPEN_GEODATA reverse keys, asf.nisar.*, and unknown-token scene fallback", () => {
+  const catalogJson = JSON.parse(
+    readFileSync(new URL("../../lib/dataSourceCatalogRegistry.json", import.meta.url), "utf8")
+  ) as Record<string, unknown>;
+  for (const id of Object.keys(catalogJson)) {
+    assert.ok(
+      KNOWN_WORKBENCH_RESOURCE_IDS.has(id),
+      `KNOWN_WORKBENCH_RESOURCE_IDS must stay aligned with dataSourceCatalogRegistry.json (missing: ${id})`
+    );
+  }
+
+  // Contract logical_dataset / asf.nisar.* / backend aliases
+  const cases: Array<[string, string]> = [
+    ["asf.nisar.l.rslc.provisional.v1", "science.nisar.l.rslc.provisional.v1"],
+    ["asf.nisar.s.ssar.rslc.v1", "science.nisar.s.ssar.rslc.v1"],
+    ["optical.sentinel-2.l2a", "science.sentinel-2.l2a.v1"],
+    ["optical.sentinel-2.l1c", "science.sentinel-2.l1c.v1"],
+    ["optical.landsat.c2.l2", "science.landsat.c2-l2.v1"],
+    ["optical.hls.l30.v2", "science.hls.l30.v2"],
+    ["optical.hls.s30.v2", "science.hls.s30.v2"],
+    ["optical.sentinel-3.standard", "science.sentinel-3.standard.v1"],
+    ["sar.opera.s1.disp.v1", "science.opera.disp-s1.v1"],
+    ["sar.alos-2.palsar-2.scansar.l1.1.v1", "science.alos-2.palsar-2.scansar-l1.1.v1"],
+    ["science.alos-2.scansar.v1", "science.alos-2.palsar-2.scansar-l1.1.v1"],
+    ["sar.comet.licsar.interferogram.v1", "science.comet.licsar.v1"],
+    ["orbit.sentinel1.poeorb.v1", "orbit.sentinel-1.poeorb.v1"],
+    ["auxiliary.gacos.ztd.v1", "atmospheric.gacos.ztd.v1"],
+    ["swot_l2_hydrology", "science.swot.l2-hr.hydrology.v1"],
+    ["opera_rtc_s1", "science.opera.rtc-s1.v1"],
+    ["mpc_s1_rtc", "science.mpc.sentinel-1-rtc.v1"],
+    ["bhoonidhi_irs1a_liss", "science.isro.irs1a.liss.v1"],
+  ];
+  for (const [raw, expected] of cases) {
+    assert.equal(normalizeReverseSyncResourceId(raw), expected, `alias ${raw} -> ${expected}`);
+  }
+
+  // Raw contract provider IDs & unknown unregistered tokens fall through to scene inference
+  const swotScene = makeScene(10, {
+    scene_id: "SWOT_L2_HR_RiverSP_012_345_AS_20260101T000000",
+    platform: "SWOT",
+  });
+  const s2Scene = makeScene(11, {
+    scene_id: "S2A_MSIL2A_20260101T025021_N0511_R132_T50SMA",
+    platform: "Sentinel-2A",
+  });
+  assert.equal(
+    normalizeReverseSyncResourceId("nasa.cmr.pocloud", [swotScene]),
+    "science.swot.l2-hr.hydrology.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("microsoft.planetary-computer", [s2Scene]),
+    "science.sentinel-2.l2a.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("unknown.future.alias.v9", [swotScene]),
+    "science.swot.l2-hr.hydrology.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("google.earth.engine", [s2Scene]),
+    "science.sentinel-2.l2a.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("unknown.future.alias.v9", []),
+    null
+  );
 });

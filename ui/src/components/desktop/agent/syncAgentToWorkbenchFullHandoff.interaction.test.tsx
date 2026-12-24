@@ -1693,3 +1693,230 @@ test("ManualWorkbench suppresses Sentinel-1 POEORB badges/footer when NISAR scen
   assert.equal(text.includes("尚未发布"), false, "NISAR scenes must NEVER render orbit pending status");
   assert.equal(text.includes("精密轨道"), false, "NISAR scenes footer must NEVER show 配套：精密轨道");
 });
+
+test("ManualWorkbench and CompanionDownloadPopover suppress ESA POEORB across IRS-1A, GEE S1-GRD, orbit resource, SWOT, ALOS-2, OPERA, and Sentinel-2", async () => {
+  const { ManualWorkbench } = await import("../ManualWorkbench");
+  const { CompanionDownloadPopover } = await import("../CompanionDownloadPopover");
+
+  const nonOrbitCases: Array<{ resourceId: string; scene: SceneRow }> = [
+    {
+      resourceId: "science.isro.irs1a.liss.v1",
+      scene: {
+        scene_id: "IRS1A_LISS1_19900412_001",
+        product_key: "IRS1A_LISS1_19900412_001",
+        provider: "bhoonidhi",
+        platform: "IRS-1A",
+        product_type: "LISS",
+        acquisition_datetime: "1990-04-12T05:00:00Z",
+        footprint_bbox: LINZHI_BBOX,
+      },
+    },
+    {
+      resourceId: "science.gee.s1-grd.v1",
+      scene: {
+        scene_id: "gee-s1-grd-001",
+        product_key: "gee-s1-grd-001",
+        provider: "gee",
+        platform: "Sentinel-1",
+        product_type: "GRD",
+        acquisition_datetime: "2026-02-01T00:00:00Z",
+        footprint_bbox: LINZHI_BBOX,
+      },
+    },
+    {
+      resourceId: "orbit.sentinel-1.poeorb.v1",
+      scene: {
+        scene_id: "S1A_OPER_AUX_POEORB_OPOD_20260201T000000",
+        product_key: "S1A_OPER_AUX_POEORB_OPOD_20260201T000000",
+        provider: "asf",
+        platform: "Sentinel-1A",
+        product_type: "AUX_POEORB",
+        acquisition_datetime: "2026-02-01T00:00:00Z",
+        footprint_bbox: LINZHI_BBOX,
+      },
+    },
+    {
+      resourceId: "science.sentinel-1.standard.v1",
+      scene: {
+        scene_id: "SWOT_L2_HR_RiverSP_012_345_AS_20260201",
+        product_key: "SWOT_L2_HR_RiverSP_012_345_AS_20260201",
+        provider: "podaac",
+        platform: "SWOT",
+        product_type: "RiverSP",
+        acquisition_datetime: "2026-02-01T00:00:00Z",
+        footprint_bbox: LINZHI_BBOX,
+      },
+    },
+    {
+      resourceId: "science.sentinel-1.standard.v1",
+      scene: {
+        scene_id: "ALOS2123456789-260201",
+        product_key: "ALOS2123456789-260201",
+        provider: "asf",
+        platform: "ALOS-2",
+        product_type: "L1.1",
+        acquisition_datetime: "2026-02-01T00:00:00Z",
+        footprint_bbox: LINZHI_BBOX,
+      },
+    },
+    {
+      resourceId: "science.sentinel-1.standard.v1",
+      scene: {
+        scene_id: "OPERA_L2_RTC-S1_T123_20260201",
+        product_key: "OPERA_L2_RTC-S1_T123_20260201",
+        provider: "asf",
+        platform: "Sentinel-1A",
+        product_type: "RTC-S1",
+        acquisition_datetime: "2026-02-01T00:00:00Z",
+        footprint_bbox: LINZHI_BBOX,
+        native_metadata: { logical_dataset: "science.opera.rtc-s1.v1" },
+      },
+    },
+    {
+      resourceId: "science.sentinel-1.standard.v1",
+      scene: {
+        scene_id: "S2A_MSIL2A_20260201T025021_N0511_R132_T50SMA",
+        product_key: "S2A_MSIL2A_20260201T025021_N0511_R132_T50SMA",
+        provider: "mpc",
+        platform: "Sentinel-2A",
+        product_type: "S2MSI2A",
+        acquisition_datetime: "2026-02-01T00:00:00Z",
+        footprint_bbox: LINZHI_BBOX,
+      },
+    },
+  ];
+
+  for (const tc of nonOrbitCases) {
+    cleanup();
+    const wbView = render(
+      <I18nProvider>
+        <ManualWorkbench
+          isVisible={true}
+          scientificMode="sar"
+          onScientificModeChange={() => {}}
+          onResetParams={() => {}}
+          availableSources={[
+            {
+              resource_id: "science.sentinel-1.standard.v1",
+              display_name_zh: "Sentinel-1",
+              display_name_en: "Sentinel-1",
+              family: "sar",
+              search_capable: true,
+              download_capable: true,
+              default_provider: "asf",
+              providers: ["asf"],
+            } as unknown as SourceDescriptor,
+          ]}
+          activeResourceId={tc.resourceId}
+          onSelectSource={() => {}}
+          productType="SLC"
+          onProductTypeChange={() => {}}
+          workingAoi={LINZHI_BBOX}
+          workingGeometry={LINZHI_POLYGON}
+          aoiLabel="西藏自治区林芝市"
+          onReplaceAoi={async () => {}}
+          onImportVectorSuccess={() => {}}
+          startDate="2026-01-01"
+          endDate="2026-02-20"
+          onStartDateChange={() => {}}
+          onEndDateChange={() => {}}
+          orbitDirection="all"
+          onOrbitDirectionChange={() => {}}
+          relativeOrbit=""
+          onRelativeOrbitChange={() => {}}
+          frame=""
+          onFrameChange={() => {}}
+          searching={false}
+          onTriggerSearch={() => {}}
+          scenes={[tc.scene]}
+          selectedSceneId={null}
+          onSelectScene={() => {}}
+          checkedSceneIds={new Set([tc.scene.scene_id])}
+          onToggleCheckScene={() => {}}
+          onToggleCheckAll={() => {}}
+          onDownloadChecked={() => {}}
+          downloadBusy={false}
+          drawMode="rect"
+          drawActive={false}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          mapLayerKey="cartoLight"
+          onLayerChange={() => {}}
+        />
+      </I18nProvider>
+    );
+    await waitFor(() => {
+      assert.ok((wbView.getByTestId("manual-workbench").textContent || "").includes(tc.scene.scene_id));
+    });
+    const text = wbView.getByTestId("manual-workbench").textContent || "";
+    const isOrbitResource = tc.resourceId === "orbit.sentinel-1.poeorb.v1";
+    if (!isOrbitResource) {
+      assert.equal(
+        text.includes("POEORB"),
+        false,
+        `${tc.resourceId} / ${tc.scene.scene_id} must NOT render POEORB in ManualWorkbench`
+      );
+      assert.equal(
+        text.includes("精密轨道"),
+        false,
+        `${tc.resourceId} / ${tc.scene.scene_id} must NOT render 精密轨道 footer`
+      );
+    }
+    assert.equal(
+      text.includes("尚未发布"),
+      false,
+      `${tc.resourceId} / ${tc.scene.scene_id} must NOT render orbit pending badge`
+    );
+    const companionBtnText = wbView.queryByTestId("btn-companion-download")?.textContent || "";
+    assert.equal(
+      companionBtnText.includes("POEORB") || companionBtnText.includes("精密轨道"),
+      false,
+      `${tc.resourceId} / ${tc.scene.scene_id} companion button must NOT show POEORB`
+    );
+
+    cleanup();
+    const popView = render(
+      <I18nProvider>
+        <CompanionDownloadPopover
+          isOpen={true}
+          onClose={() => {}}
+          activeResourceId={tc.resourceId}
+          selectedScenes={[tc.scene]}
+          batchScenes={[tc.scene]}
+          companionState={{ preciseOrbit: true, dem: false, gacos: false, extentMode: "study_area" }}
+          onCompanionStateChange={() => {}}
+        />
+      </I18nProvider>
+    );
+    assert.equal(
+      popView.queryByTestId("companion-item-precise-orbit"),
+      null,
+      `${tc.resourceId} / ${tc.scene.scene_id} must NOT show POEORB option inside CompanionDownloadPopover`
+    );
+  }
+
+  // Verify CompanionDownloadPopover also hides POEORB for transient S1 resourceId + NISAR scene!
+  cleanup();
+  const nisarPop = render(
+    <I18nProvider>
+      <CompanionDownloadPopover
+        isOpen={true}
+        onClose={() => {}}
+        activeResourceId="science.sentinel-1.standard.v1"
+        selectedScenes={LINZHI_NISAR_SCENES}
+        batchScenes={LINZHI_NISAR_SCENES}
+        companionState={{ preciseOrbit: true, dem: false, gacos: false, extentMode: "study_area" }}
+        onCompanionStateChange={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.equal(
+    nisarPop.queryByTestId("companion-item-precise-orbit"),
+    null,
+    "CompanionDownloadPopover must NOT show POEORB option when selectedScenes are NISAR even under transient S1 resourceId"
+  );
+});

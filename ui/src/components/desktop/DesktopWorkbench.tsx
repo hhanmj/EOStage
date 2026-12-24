@@ -1742,26 +1742,44 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [activeResourceId]);
   useEffect(() => {
     if (availableSources.length === 0) return;
-    const isRegistered = (id: string) =>
-      availableSources.some((s) => s.resource_id === id) ||
-      Boolean(CATALOG_METADATA_REGISTRY[id]) ||
-      Boolean(DEM_RESOURCE_ID_TO_CODE[id]);
-    if (isRegistered(activeResourceId)) return;
-    const normalized = normalizeReverseSyncResourceId(activeResourceId, []);
-    const fallbackId =
-      normalized && (isRegistered(normalized) || isNisarLogicalResourceId(normalized))
-        ? normalized
-        : "science.sentinel-1.standard.v1";
-    if (fallbackId === activeResourceId) return;
+    const registeredIds = new Set<string>([
+      ...availableSources.map((s) => s.resource_id),
+      ...Object.keys(CATALOG_METADATA_REGISTRY),
+      ...Object.keys(DEM_RESOURCE_ID_TO_CODE),
+    ]);
+    if (registeredIds.has(activeResourceId)) return;
+    const normalized = normalizeReverseSyncResourceId(
+      activeResourceId,
+      scenesRef.current,
+      registeredIds
+    );
+    const inferredFromScenes =
+      scenesRef.current.length > 0
+        ? normalizeReverseSyncResourceId(null, scenesRef.current, registeredIds)
+        : null;
+    if (normalized && (registeredIds.has(normalized) || isNisarLogicalResourceId(normalized))) {
+      if (normalized === activeResourceId) return;
+      activeResourceIdRef.current = normalized;
+      setActiveResourceId(normalized);
+      setSensor(normalized);
+      if (normalized === "science.sentinel-1.standard.v1") {
+        setProductType("SLC");
+        setScientificMode("sar");
+      } else if (isNisarLogicalResourceId(normalized)) {
+        setScientificMode("sar");
+      }
+      return;
+    }
+    // Never silently rewrite an active view displaying non-Sentinel-1 scenes back to Sentinel-1.
+    if (inferredFromScenes && inferredFromScenes !== "science.sentinel-1.standard.v1") {
+      return;
+    }
+    const fallbackId = "science.sentinel-1.standard.v1";
     activeResourceIdRef.current = fallbackId;
     setActiveResourceId(fallbackId);
     setSensor(fallbackId);
-    if (fallbackId === "science.sentinel-1.standard.v1") {
-      setProductType("SLC");
-      setScientificMode("sar");
-    } else if (isNisarLogicalResourceId(fallbackId)) {
-      setScientificMode("sar");
-    }
+    setProductType("SLC");
+    setScientificMode("sar");
   }, [availableSources, activeResourceId]);
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
@@ -13464,9 +13482,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       // 1. Switch dataset & scientific mode BEFORE loading scenes so results bind to the right source.
       //    Always reset spatially-coupled filters and unpinned overlays even on same-datasource sync.
       const prevResourceId = activeResourceIdRef.current;
+      const registeredIds = new Set<string>([
+        ...availableSources.map((s) => s.resource_id),
+        ...Object.keys(CATALOG_METADATA_REGISTRY),
+        ...Object.keys(DEM_RESOURCE_ID_TO_CODE),
+      ]);
       const normalizedResolvedResourceId = normalizeReverseSyncResourceId(
         resolvedResourceId,
-        syncedScenes
+        syncedScenes,
+        registeredIds
       );
       const nextResourceId = normalizedResolvedResourceId ?? prevResourceId;
       clearUnpinnedGeeMapLayers();

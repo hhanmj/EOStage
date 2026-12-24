@@ -1946,14 +1946,6 @@ export function WorkbenchGlobeMap({
     const hasPendingFit = Boolean(
       fitSig && fitSig !== lastFitSigRef.current && !(drawActiveRef.current && drawModeRef.current === "edit"),
     );
-    if (!hasPendingFocus && !hasPendingFit) {
-      prevVisibleRef.current = true;
-      return;
-    }
-
-    // Ensure a map pre-mounted inside a hidden container (`display: none`) is resized to its
-    // real viewport BEFORE computing `fitBounds` — otherwise MapLibre uses stale 400x300 or
-    // 0x0 dimensions and either fits at the wrong zoom or silently drops the fit.
     const container = map.getContainer?.();
     const rect = container?.getBoundingClientRect?.();
     const rectW = Math.round(container?.clientWidth || rect?.width || 0);
@@ -1964,6 +1956,37 @@ export function WorkbenchGlobeMap({
     const hasRealCanvas = typeof canvas?.width === "number";
     const padW = FOCUS_FIT_PADDING.left + FOCUS_FIT_PADDING.right;
     const padH = FOCUS_FIT_PADDING.top + FOCUS_FIT_PADDING.bottom;
+    if (!hasPendingFocus && !hasPendingFit) {
+      // Child-before-parent effect order: if we just flipped visible while parent focus
+      // hasn't arrived yet, resize now so the incoming fitBounds uses real viewport dims.
+      // Keep prevVisibleRef false if the real canvas is still 0x0 / smaller than padding.
+      if (becameVisible) {
+        if (hasRealCanvas && (rectW <= padW || rectH <= padH)) {
+          pendingResizeFocusRef.current = true;
+          return;
+        }
+        if (rectW > 0 && rectH > 0 && typeof map.resize === "function") {
+          const canvasCssW = parseFloat(canvas?.style?.width || "") || canvas?.clientWidth || 0;
+          const canvasCssH = parseFloat(canvas?.style?.height || "") || canvas?.clientHeight || 0;
+          if (
+            !hasRealCanvas ||
+            canvasCssW === 0 ||
+            canvasCssH === 0 ||
+            Math.abs(canvasCssW - rectW) > 2 ||
+            Math.abs(canvasCssH - rectH) > 2
+          ) {
+            pendingResizeFocusRef.current = false;
+            map.resize();
+          }
+        }
+      }
+      prevVisibleRef.current = true;
+      return;
+    }
+
+    // Ensure a map pre-mounted inside a hidden container (`display: none`) is resized to its
+    // real viewport BEFORE computing `fitBounds` — otherwise MapLibre uses stale 400x300 or
+    // 0x0 dimensions and either fits at the wrong zoom or silently drops the fit.
     if (hasRealCanvas && (rectW <= padW || rectH <= padH)) {
       pendingResizeFocusRef.current = true;
       return;
