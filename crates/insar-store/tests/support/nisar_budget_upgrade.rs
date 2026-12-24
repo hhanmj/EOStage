@@ -495,7 +495,7 @@ fn budget_upgrade_refuses_changed_admission_without_writing_proof() {
                 connection.execute("INSERT INTO download_progress(task_id,item_id,status,updated_at,progress_json) VALUES ('upgrade-stale',?1,'running','changed','{}')", [ITEM_ID]).unwrap();
             }
             "writer" => {
-                connection.execute("INSERT INTO nisar_subset_execution_anchors_v2 SELECT task_id,item_id,?1,lineage_key_sha256,record_sha256,canonical_json FROM nisar_subset_execution_anchors_v2", [NISAR_SUBSET_WRITER_RECOVERY_ANCHOR_V2_KIND]).unwrap();
+                connection.execute("INSERT INTO nisar_subset_execution_anchors_v2(task_id,item_id,anchor_kind,lineage_key_sha256,record_sha256,canonical_json) SELECT task_id,item_id,?1,lineage_key_sha256,record_sha256,canonical_json FROM nisar_subset_execution_anchors_v2", [NISAR_SUBSET_WRITER_RECOVERY_ANCHOR_V2_KIND]).unwrap();
             }
             "anchor" => {
                 connection

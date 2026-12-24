@@ -43,6 +43,27 @@ export default defineConfig(({ command, mode }) => {
       emptyOutDir: true,
       rollupOptions: {
         input: path.resolve(import.meta.dirname, "tauri.html"),
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: "vendor-react",
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: "vendor-maplibre",
+                test: /[\\/]node_modules[\\/](maplibre-gl|pmtiles)[\\/]/,
+                priority: 20,
+              },
+              {
+                name: "vendor-icons",
+                test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+                priority: 10,
+              },
+            ],
+          },
+        },
       },
     },
   };

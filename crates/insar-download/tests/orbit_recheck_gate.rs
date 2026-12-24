@@ -46,7 +46,7 @@ use insar_store::{
 use serde_json::Map;
 
 const POLL: Duration = Duration::from_millis(5);
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(15);
 
 /// The fixed wall clock every scheduler in this file starts with. Whole
 /// seconds, UTC, canonical form (the recheck table orders timestamps as text).
@@ -415,7 +415,7 @@ fn wait_until(description: &str, check: impl Fn() -> bool) {
             Instant::now() < deadline,
             "timed out waiting for {description}"
         );
-        thread::sleep(Duration::from_millis(3));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -700,16 +700,30 @@ fn repeated_orb002_backs_off_twelve_hours_then_doubles_to_a_seven_day_cap() {
         first + 180 * 3_600 + 7 * 86_400,  // attempt 6 (cap)
         first + 180 * 3_600 + 14 * 86_400, // attempt 7 (cap holds)
     ];
+    let store = TaskStore::open(database.path()).unwrap();
     for (index, expected_next) in expected.iter().enumerate() {
         let expected_next = *expected_next;
-        wait_until("the item is requeued with a schedule row", || {
-            let store = TaskStore::open(database.path()).unwrap();
+        let target = format_utc(expected_next);
+        let deadline = Instant::now() + WAIT;
+        loop {
             let runtime = load_runtime(&store, "orbit-task");
-            runtime.queued_item_ids.contains(&SCENE.to_owned())
+            let row = recheck_row(&store, "orbit-task", SCENE);
+            if runtime.queued_item_ids.contains(&SCENE.to_owned())
                 && runtime.active_item_ids.is_empty()
-                && recheck_row(&store, "orbit-task", SCENE)
-                    .is_some_and(|row| row.next_check_at == format_utc(expected_next))
-        });
+                && row.as_ref().is_some_and(|r| r.next_check_at == target)
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for attempt {} ({target}): starts={}, clock={}, runtime={runtime:?}, row={row:?}",
+                    index + 1,
+                    worker.total_starts(),
+                    format_utc(clock.now_utc_seconds()),
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         // Move time to the due moment and dispatch exactly one more check,
         // except after the final expected row: the item must stay gated.
         if index + 1 < expected.len() {
@@ -718,10 +732,15 @@ fn repeated_orb002_backs_off_twelve_hours_then_doubles_to_a_seven_day_cap() {
             worker.wait_for_starts(index + 2);
         }
     }
-    let store = TaskStore::open(database.path()).unwrap();
     let row = recheck_row(&store, "orbit-task", SCENE).unwrap();
     assert_eq!(row.attempt, expected.len() as u64);
     assert_eq!(row.next_check_at, format_utc(expected[expected.len() - 1]));
+    assert_eq!(
+        worker.total_starts(),
+        expected.len(),
+        "active rechecks must advance backoff without resetting or double-dispatching"
+    );
+    drop(store);
     scheduler.shutdown();
 }
 

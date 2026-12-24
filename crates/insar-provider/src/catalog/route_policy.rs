@@ -610,14 +610,19 @@ impl DatasetRoutePolicyRegistry {
         logical_dataset: &str,
         filter_keys: &[&str],
     ) -> Result<(), DatasetRoutePolicyError> {
-        let route = ROUTES
+        let supported_filter_keys = ROUTES
             .iter()
             .find(|route| route.logical_dataset == logical_dataset)
+            .map(|route| route.supported_filter_keys)
+            .or_else(|| {
+                crate::asf::nisar_catalog::is_active_nisar_rslc_logical_dataset(logical_dataset)
+                    .then_some(NISAR_SUPPORTED_FILTER_KEYS)
+            })
             .ok_or_else(|| {
                 DatasetRoutePolicyError::UnknownLogicalDataset(logical_dataset.to_string())
             })?;
         for filter_key in filter_keys {
-            if !route.supported_filter_keys.contains(filter_key) {
+            if !supported_filter_keys.contains(filter_key) {
                 return Err(DatasetRoutePolicyError::UnsupportedFilter(
                     (*filter_key).to_string(),
                 ));

@@ -4,18 +4,81 @@
   "title": "EOStage Agent tool catalog v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "catalog_id", "tools", "runtime_tools", "remote_mcp_default_boundaries"],
+  "required": ["schema_version", "catalog_id", "orthogonal_primitives", "tools", "runtime_tools", "remote_mcp_default_boundaries"],
   "properties": {
     "schema_version": {"const": 1},
     "catalog_id": {"const": "eostage.agent-tools.v1"},
+    "orthogonal_primitives": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spatial_context",
+        "catalog_discover",
+        "geo_inspect",
+        "geo_compute",
+        "transfer_job",
+        "workspace_fs",
+        "subagent_verify"
+      ],
+      "properties": {
+        "spatial_context": {"$ref": "#/$defs/orthogonalPrimitive"},
+        "catalog_discover": {"$ref": "#/$defs/orthogonalPrimitive"},
+        "geo_inspect": {"$ref": "#/$defs/orthogonalPrimitive"},
+        "geo_compute": {"$ref": "#/$defs/orthogonalPrimitive"},
+        "transfer_job": {"$ref": "#/$defs/orthogonalPrimitive"},
+        "workspace_fs": {"$ref": "#/$defs/orthogonalPrimitive"},
+        "subagent_verify": {"$ref": "#/$defs/orthogonalPrimitive"}
+      }
+    },
     "tools": {"type": "array", "minItems": 7, "items": {"$ref": "#/$defs/tool"}},
     "runtime_tools": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/runtimeTool"}},
     "remote_mcp_default_boundaries": {"$ref": "#/$defs/capabilityBoundaries"}
   },
   "$defs": {
+    "primitiveGroup": {
+      "enum": [
+        "spatial_context",
+        "catalog_discover",
+        "geo_inspect",
+        "geo_compute",
+        "transfer_job",
+        "workspace_fs",
+        "subagent_verify"
+      ]
+    },
+    "manifestEffect": {
+      "enum": ["read", "write"]
+    },
+    "resourceKind": {
+      "enum": ["local", "network", "heavy"]
+    },
+    "toolLifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["phase1", "phase2", "phase3"],
+      "properties": {
+        "phase1": {"enum": ["alias_kept", "frozen_alias", "active"]},
+        "phase2": {"enum": ["deprecated", "active"]},
+        "phase3": {"enum": ["remove", "demote_to_plugin", "demote_to_skill", "merge_into_geo_compute", "keep"]}
+      }
+    },
+    "orthogonalPrimitive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["description", "effect", "resource"],
+      "properties": {
+        "description": {"type": "string", "minLength": 1},
+        "effect": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/manifestEffect"}},
+        "resource": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/resourceKind"}}
+      }
+    },
+    "knownLimitations": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
     "tool": {
       "type": "object", "additionalProperties": false,
-      "required": ["tool_id", "version", "description", "target_command", "input_ref", "output_ref", "effect", "confirmation", "job", "manual_entry", "deterministic", "evidence", "mcp_annotations", "idempotency", "redaction", "error_recovery", "page_limit", "capability_boundaries"],
+      "required": ["tool_id", "version", "description", "target_command", "input_ref", "output_ref", "effect", "manifest_effect", "resource", "primitive_group", "lifecycle", "known_limitations", "confirmation", "job", "manual_entry", "deterministic", "evidence", "mcp_annotations", "idempotency", "redaction", "error_recovery", "page_limit", "capability_boundaries"],
       "properties": {
         "tool_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
         "version": {"type": "integer", "minimum": 1},
@@ -24,11 +87,16 @@
         "input_ref": {"type": "string", "minLength": 1},
         "output_ref": {"type": "string", "minLength": 1},
         "effect": {"enum": ["read", "read_external", "prepare", "commit", "external_write"]},
+        "manifest_effect": {"$ref": "#/$defs/manifestEffect"},
+        "resource": {"$ref": "#/$defs/resourceKind"},
+        "primitive_group": {"$ref": "#/$defs/primitiveGroup"},
+        "lifecycle": {"$ref": "#/$defs/toolLifecycle"},
+        "known_limitations": {"$ref": "#/$defs/knownLimitations"},
         "confirmation": {"enum": ["none", "disclose", "plan_confirm"]},
         "job": {"enum": ["area", "discover", "inspect", "obtain", "verify", "organize"]},
         "manual_entry": {"$ref": "#/$defs/manualEntry"},
         "deterministic": {"type": "boolean"},
-        "evidence": {"type": "array", "minItems": 1, "items": {"enum": ["readiness", "capability", "aoi", "search_batch_id", "task_id", "event_id", "file_sha256", "file_metadata", "coordinate_operation", "credential_readiness"]}},
+        "evidence": {"type": "array", "minItems": 1, "items": {"enum": ["readiness", "capability", "aoi", "search_batch_id", "task_id", "event_id", "file_sha256", "file_metadata", "coordinate_operation", "credential_readiness", "exported_table", "exported_document", "exported_vector"]}},
         "mcp_annotations": {"$ref": "#/$defs/mcpAnnotations"},
         "idempotency": {"enum": ["none", "task_id", "event_id", "batch_id"]},
         "redaction": {"type": "array", "items": {"enum": ["credential_category", "relative_path", "strip_url_query", "geometry_reference"]}},
@@ -39,9 +107,14 @@
     },
     "runtimeTool": {
       "type": "object", "additionalProperties": false,
-      "required": ["tool_id", "capability_boundaries"],
+      "required": ["tool_id", "primitive_group", "lifecycle", "effect", "resource", "known_limitations", "capability_boundaries"],
       "properties": {
         "tool_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "primitive_group": {"$ref": "#/$defs/primitiveGroup"},
+        "lifecycle": {"$ref": "#/$defs/toolLifecycle"},
+        "effect": {"$ref": "#/$defs/manifestEffect"},
+        "resource": {"$ref": "#/$defs/resourceKind"},
+        "known_limitations": {"$ref": "#/$defs/knownLimitations"},
         "capability_boundaries": {"$ref": "#/$defs/capabilityBoundaries"}
       }
     },

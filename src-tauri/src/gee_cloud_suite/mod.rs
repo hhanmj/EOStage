@@ -1,6 +1,8 @@
 pub mod catalog;
 pub mod quota;
 pub mod raster_mosaic;
+pub mod recipes;
+pub mod reproduce_script;
 pub mod resilience;
 pub mod script_runner;
 
@@ -83,6 +85,10 @@ pub struct GeeArtifactRecord {
     pub stats: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_layer_record: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducible_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducible_script_sha256: Option<String>,
     #[serde(default)]
     pub healing_log: Vec<resilience::HealingEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -952,7 +958,7 @@ const CLOUD_SCORE_PLUS_MIN_CDF: f64 = 0.60;
 const CLOUD_SCORE_PLUS_AUTO_START_DATE: &str = "2018-01-01";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CloudMaskStrategy {
+pub(crate) enum CloudMaskStrategy {
     S2CloudScorePlus,
     S2Scl,
     LandsatQaPixel { has_cirrus_bit: bool },
@@ -1010,7 +1016,7 @@ fn is_pre_cs_plus_date(start_date: Option<&str>) -> bool {
     date_prefix < CLOUD_SCORE_PLUS_AUTO_START_DATE
 }
 
-fn resolve_cloud_mask_strategy(
+pub(crate) fn resolve_cloud_mask_strategy(
     asset_id: &str,
     requested_mode: Option<&str>,
     start_date: Option<&str>,
@@ -3468,6 +3474,45 @@ pub(crate) fn resolve_time_series_steps(
     }
 }
 
+pub(crate) fn build_time_series_windows(
+    s_dt: chrono::NaiveDate,
+    e_dt: chrono::NaiveDate,
+    step_days: Option<u32>,
+    step_count: Option<usize>,
+) -> Vec<(String, String)> {
+    let steps = resolve_time_series_steps(s_dt, e_dt, step_days, step_count);
+    let raw_span_days = (e_dt - s_dt).num_days();
+    let use_exact_step_days = step_days
+        .filter(|&d| d > 0)
+        .map(|d| (d as i64) * ((steps as i64) - 1) < raw_span_days)
+        .unwrap_or(false);
+    let total_days = raw_span_days.max(steps as i64);
+    let stride_days = if use_exact_step_days {
+        step_days.unwrap_or(30) as i64
+    } else {
+        (total_days / (steps as i64)).max(1)
+    };
+
+    let mut windows = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let ws = s_dt + chrono::Duration::days((i as i64) * stride_days);
+        let we = if i + 1 == steps {
+            if e_dt > ws {
+                e_dt
+            } else {
+                ws + chrono::Duration::days(1)
+            }
+        } else {
+            s_dt + chrono::Duration::days(((i + 1) as i64) * stride_days)
+        };
+        windows.push((
+            ws.format("%Y-%m-%d").to_string(),
+            we.format("%Y-%m-%d").to_string(),
+        ));
+    }
+    windows
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_non_empty_collection_with_healing(
     client: &reqwest::blocking::Client,
@@ -4305,6 +4350,10 @@ pub fn execute_gee_cloud_analyze(
     let cloud_prop = profile.as_ref().and_then(|p| p.cloud_property.as_deref());
 
     let mut tracker = GeeCallTracker::new();
+    let analyze_repro = reproduce_script::render_reproducible_script_for_analyze(params).ok();
+    let repro_script_opt = analyze_repro.as_ref().map(|r| r.script.clone());
+    let repro_sha_opt = analyze_repro.as_ref().map(|r| r.script_sha256.clone());
+    let repro_filename_opt = analyze_repro.as_ref().map(|r| r.suggested_filename.clone());
     let outcome: Result<Value, String> = (|| {
         // 1. Two-Period Change Detection (with Before + After + Diff Swipe Layers!)
         if op == "change_detect" || op == "change" {
@@ -4647,6 +4696,8 @@ pub fn execute_gee_cloud_analyze(
                     unit: unit_str.clone(),
                     stats: combined_stats.clone(),
                     data_layer_record: Some(data_layer_record.clone()),
+                    reproducible_script: repro_script_opt.clone(),
+                    reproducible_script_sha256: repro_sha_opt.clone(),
                     healing_log: healing_log.clone(),
                     estimated_eecu_seconds: Some(eecu_estimate.estimated_eecu_seconds),
                     expression_dag: Some(expr_diff.clone()),
@@ -4673,6 +4724,9 @@ pub fn execute_gee_cloud_analyze(
                 "eecu_estimate": eecu_estimate,
                 "unit": unit_str,
                 "stats": combined_stats,
+                "reproducible_script": repro_script_opt,
+                "reproducible_script_sha256": repro_sha_opt,
+                "reproducible_script_filename": repro_filename_opt,
                 "preview_data_url": diff_png,
                 "before_preview_data_url": before_png,
                 "after_preview_data_url": after_png,
@@ -4697,23 +4751,24 @@ pub fn execute_gee_cloud_analyze(
             let idx_name = params.index_name.as_deref().unwrap_or("NDVI");
             let spec = resolve_index_spec(asset_id, idx_name)?;
 
-            let s_dt = chrono::NaiveDate::parse_from_str(&s_raw[..10.min(s_raw.len())], "%Y-%m-%d")
-                .map_err(|e| format!("INVALID_START_DATE: {e}"))?;
-            let e_dt = chrono::NaiveDate::parse_from_str(&e_raw[..10.min(e_raw.len())], "%Y-%m-%d")
-                .map_err(|e| format!("INVALID_END_DATE: {e}"))?;
-            let steps = resolve_time_series_steps(s_dt, e_dt, params.step_days, params.step_count);
-            let raw_span_days = (e_dt - s_dt).num_days();
-            let use_exact_step_days = params
-                .step_days
-                .filter(|&d| d > 0)
-                .map(|d| (d as i64) * ((steps as i64) - 1) < raw_span_days)
-                .unwrap_or(false);
-            let total_days = raw_span_days.max(steps as i64);
-            let stride_days = if use_exact_step_days {
-                params.step_days.unwrap_or(30) as i64
-            } else {
-                (total_days / (steps as i64)).max(1)
+            let parse_ts_date = |raw: &str, code: &str| -> Result<chrono::NaiveDate, String> {
+                let t = raw.trim();
+                if !t.is_ascii() {
+                    return Err(format!("{code}: date must be ASCII YYYY-MM-DD"));
+                }
+                let slice = if t.len() >= 10 && t.is_char_boundary(10) {
+                    &t[..10]
+                } else {
+                    t
+                };
+                chrono::NaiveDate::parse_from_str(slice, "%Y-%m-%d")
+                    .map_err(|e| format!("{code}: {e}"))
             };
+            let s_dt = parse_ts_date(s_raw, "INVALID_START_DATE")?;
+            let e_dt = parse_ts_date(e_raw, "INVALID_END_DATE")?;
+            let ts_windows =
+                build_time_series_windows(s_dt, e_dt, params.step_days, params.step_count);
+            let steps = ts_windows.len();
 
             let mut points = Vec::with_capacity(steps);
             let mut ts_qa_methods: Vec<&'static str> = Vec::new();
@@ -4727,19 +4782,7 @@ pub fn execute_gee_cloud_analyze(
                 "time_series",
                 Some(540_000.0),
             );
-            for i in 0..steps {
-                let ws = s_dt + chrono::Duration::days((i as i64) * stride_days);
-                let we = if i + 1 == steps {
-                    if e_dt > ws {
-                        e_dt
-                    } else {
-                        ws + chrono::Duration::days(1)
-                    }
-                } else {
-                    s_dt + chrono::Duration::days(((i + 1) as i64) * stride_days)
-                };
-                let ws_s = ws.format("%Y-%m-%d").to_string();
-                let we_s = we.format("%Y-%m-%d").to_string();
+            for (ws_s, we_s) in ts_windows {
                 let (step_mask_strategy, step_qa_method) = resolve_cloud_mask_strategy(
                     asset_id,
                     params.cloud_mask_mode.as_deref(),
@@ -4875,6 +4918,8 @@ pub fn execute_gee_cloud_analyze(
                     unit: spec.unit.clone(),
                     stats: ts_stats.clone(),
                     data_layer_record: Some(data_layer_record.clone()),
+                    reproducible_script: repro_script_opt.clone(),
+                    reproducible_script_sha256: repro_sha_opt.clone(),
                     healing_log: ts_healing_log.clone(),
                     estimated_eecu_seconds: Some(ts_eecu_estimate.estimated_eecu_seconds),
                     expression_dag: None,
@@ -4903,6 +4948,9 @@ pub fn execute_gee_cloud_analyze(
                 "eecu_estimate": ts_eecu_estimate,
                 "stats": ts_stats,
                 "series": points,
+                "reproducible_script": repro_script_opt,
+                "reproducible_script_sha256": repro_sha_opt,
+                "reproducible_script_filename": repro_filename_opt,
                 "data_layer_record": data_layer_record,
             });
             if is_s1_grd_asset(asset_id) {
@@ -5186,6 +5234,8 @@ pub fn execute_gee_cloud_analyze(
                 unit: unit.clone(),
                 stats: stats.clone(),
                 data_layer_record: Some(data_layer_record.clone()),
+                reproducible_script: repro_script_opt,
+                reproducible_script_sha256: repro_sha_opt.clone(),
                 healing_log: healing_log.clone(),
                 estimated_eecu_seconds: Some(eecu_estimate.estimated_eecu_seconds),
                 expression_dag: Some(expr.clone()),
@@ -5212,6 +5262,9 @@ pub fn execute_gee_cloud_analyze(
             "estimated_eecu_seconds": eecu_estimate.estimated_eecu_seconds,
             "eecu_estimate": eecu_estimate,
             "stats": stats,
+            "reproducible_script": analyze_repro.as_ref().map(|r| r.script.as_str()),
+            "reproducible_script_sha256": repro_sha_opt,
+            "reproducible_script_filename": repro_filename_opt,
             "preview_data_url": preview_png,
             "tile_url_template": tile_url,
             "vis_min": vis_min,
@@ -5942,6 +5995,8 @@ pub fn execute_gee_chunked_download(
                 unit: index_opt.unwrap_or("Float32").to_owned(),
                 stats: stats_json.clone(),
                 data_layer_record: Some(data_layer_record.clone()),
+                reproducible_script: None,
+                reproducible_script_sha256: None,
                 healing_log: Vec::new(),
                 estimated_eecu_seconds: None,
                 expression_dag: None,
@@ -6222,6 +6277,1279 @@ fn fetch_and_stitch_gee_chunks(
 // ============================================================================
 // Unified Tauri Geodata Dispatcher (`gee_*` commands) + Agent Safe Projection
 // ============================================================================
+
+struct RecipeDagBundle {
+    eb: ExprBuilder,
+    geom_node: String,
+    primary_node: String,
+    primary_band: String,
+    swipe_before_node: Option<String>,
+    swipe_after_node: Option<String>,
+    area_masks: Vec<(String, String)>,
+    qa_mask_method: String,
+}
+
+fn recipe_mask_strategy(plan: &recipes::RecipeExecutionPlan) -> CloudMaskStrategy {
+    match plan.cloud_mask_policy {
+        recipes::CloudMaskPolicy::Sentinel2CloudScorePlus => CloudMaskStrategy::S2CloudScorePlus,
+        recipes::CloudMaskPolicy::Sentinel2Scl => CloudMaskStrategy::S2Scl,
+        recipes::CloudMaskPolicy::LandsatQaPixel => CloudMaskStrategy::LandsatQaPixel {
+            has_cirrus_bit: is_landsat_l8_l9_c2_l2(&plan.primary_asset_id),
+        },
+        recipes::CloudMaskPolicy::SarLinearPowerSpeckle => CloudMaskStrategy::None,
+    }
+}
+
+fn add_const_img(eb: &mut ExprBuilder, value: f64) -> String {
+    let v = eb.constant(json!(value));
+    eb.call("Image.constant", &[("value", &v)])
+}
+
+fn add_dem_gentle_slope_mask(eb: &mut ExprBuilder, geom_node: &str, slope_lt_deg: f64) -> String {
+    let dem_id = eb.constant(json!("COPERNICUS/DEM/GLO30"));
+    let dem_col = eb.call("ImageCollection.load", &[("id", &dem_id)]);
+    let f_bounds = eb.call("Filter.bounds", &[("geometry", geom_node)]);
+    let dem_filt = eb.call(
+        "Collection.filter",
+        &[("collection", &dem_col), ("filter", &f_bounds)],
+    );
+    let dem_sel = eb.constant(json!(["DEM"]));
+    let dem_mos = eb.call("ImageCollection.mosaic", &[("collection", &dem_filt)]);
+    let dem_band = eb.call(
+        "Image.select",
+        &[("input", &dem_mos), ("bandSelectors", &dem_sel)],
+    );
+    let epsg = eb.constant(json!("EPSG:4326"));
+    let scale = eb.constant(json!(30.0_f64));
+    let dem_proj = eb.call(
+        "Image.setDefaultProjection",
+        &[("image", &dem_band), ("crs", &epsg), ("scale", &scale)],
+    );
+    let slope = eb.call("Terrain.slope", &[("input", &dem_proj)]);
+    let thr = add_const_img(eb, slope_lt_deg);
+    eb.call("Image.lt", &[("image1", &slope), ("image2", &thr)])
+}
+
+fn add_s1_flood_composite(
+    eb: &mut ExprBuilder,
+    geom_node: &str,
+    start_date: &str,
+    end_date: &str,
+    pol: &str,
+    orbit: &str,
+) -> String {
+    let cid = eb.constant(json!("COPERNICUS/S1_GRD"));
+    let mut col = eb.call("ImageCollection.load", &[("id", &cid)]);
+    let fb = eb.call("Filter.bounds", &[("geometry", geom_node)]);
+    col = eb.call(
+        "Collection.filter",
+        &[("collection", &col), ("filter", &fb)],
+    );
+    let sd = eb.constant(json!(start_date));
+    let ed = eb.constant(json!(end_date));
+    let fd = eb.call("Filter.date", &[("start", &sd), ("end", &ed)]);
+    col = eb.call(
+        "Collection.filter",
+        &[("collection", &col), ("filter", &fd)],
+    );
+    let mode_n = eb.constant(json!("instrumentMode"));
+    let mode_v = eb.constant(json!("IW"));
+    let fm = eb.call("Filter.eq", &[("name", &mode_n), ("value", &mode_v)]);
+    col = eb.call(
+        "Collection.filter",
+        &[("collection", &col), ("filter", &fm)],
+    );
+    let pol_n = eb.constant(json!("transmitterReceiverPolarisation"));
+    let pol_v = eb.constant(json!(pol));
+    let fp = eb.call(
+        "Filter.listContains",
+        &[("name", &pol_n), ("value", &pol_v)],
+    );
+    col = eb.call(
+        "Collection.filter",
+        &[("collection", &col), ("filter", &fp)],
+    );
+    let orb_n = eb.constant(json!("orbitProperties_pass"));
+    let orb_v = eb.constant(json!(orbit));
+    let fo = eb.call("Filter.eq", &[("name", &orb_n), ("value", &orb_v)]);
+    col = eb.call(
+        "Collection.filter",
+        &[("collection", &col), ("filter", &fo)],
+    );
+    let comp_db = eb.composite_s1_linear_power(&col, "median", &[pol.to_owned()]);
+    let ten_back = add_const_img(eb, 10.0);
+    let db_div_10 = eb.call(
+        "Image.divide",
+        &[("image1", &comp_db), ("image2", &ten_back)],
+    );
+    let lin = eb.call(
+        "Image.pow",
+        &[("image1", &ten_back), ("image2", &db_div_10)],
+    );
+    let r = eb.constant(json!(30.0_f64));
+    let k = eb.constant(json!("circle"));
+    let u = eb.constant(json!("meters"));
+    let lin_filt = eb.call(
+        "Image.focalMedian",
+        &[
+            ("image", &lin),
+            ("radius", &r),
+            ("kernelType", &k),
+            ("units", &u),
+        ],
+    );
+    let log_val = eb.call("Image.log10", &[("value", &lin_filt)]);
+    let log_db = eb.call(
+        "Image.multiply",
+        &[("image1", &log_val), ("image2", &ten_back)],
+    );
+    let names = eb.constant(json!([pol]));
+    eb.call("Image.rename", &[("input", &log_db), ("names", &names)])
+}
+
+fn add_calibrated_optical_composite(
+    eb: &mut ExprBuilder,
+    plan: &recipes::RecipeExecutionPlan,
+    geom_node: &str,
+    start_date: &str,
+    end_date: &str,
+    bands: &[String],
+) -> String {
+    let profile = lookup_dataset_profile(&plan.primary_asset_id);
+    let cloud_prop = profile.as_ref().and_then(|p| p.cloud_property.as_deref());
+    let strategy = recipe_mask_strategy(plan);
+    let col = eb.filtered_collection(
+        &plan.primary_asset_id,
+        geom_node,
+        Some(start_date),
+        Some(end_date),
+        cloud_prop,
+        plan.max_cloud_pct,
+    );
+    let masked = eb.apply_cloud_mask(&col, strategy);
+    eb.composite_and_select_bands(&masked, "median", bands)
+}
+
+fn build_compound_recipe_dag(
+    plan: &recipes::RecipeExecutionPlan,
+) -> Result<RecipeDagBundle, String> {
+    let mut eb = ExprBuilder::new();
+    let geom_node = eb.rectangle(plan.bbox);
+    let qa_mask_method = plan.cloud_mask_policy.as_str().to_owned();
+
+    match plan.recipe_kind {
+        recipes::RecipeKind::FloodMapping => {
+            let pre = plan
+                .date_windows
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing pre_event window".to_owned())?;
+            let post = plan
+                .date_windows
+                .get(1)
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing post_event window".to_owned())?;
+            let s0 = plan
+                .steps
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing flood step 1".to_owned())?;
+            let s3 = plan
+                .steps
+                .get(3)
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing flood step 4".to_owned())?;
+            let pol = s0.parameters["polarization"].as_str().unwrap_or("VV");
+            let orbit = s0.parameters["orbit"].as_str().unwrap_or("DESCENDING");
+            let thresh_db = s3.parameters["delta_db_lt"].as_f64().unwrap_or(-3.0);
+            let perm_water_lt = s3.parameters["permanent_water_occurrence_lt"]
+                .as_f64()
+                .unwrap_or(80.0);
+            let slope_lt = s3.parameters["slope_lt_deg"].as_f64().unwrap_or(5.0);
+
+            let pre_db = add_s1_flood_composite(
+                &mut eb,
+                &geom_node,
+                &pre.start_date,
+                &pre.end_date,
+                pol,
+                orbit,
+            );
+            let post_db = add_s1_flood_composite(
+                &mut eb,
+                &geom_node,
+                &post.start_date,
+                &post.end_date,
+                pol,
+                orbit,
+            );
+            let diff_raw = eb.call(
+                "Image.subtract",
+                &[("image1", &post_db), ("image2", &pre_db)],
+            );
+            let delta_name = eb.constant(json!(["delta_db"]));
+            let delta_db = eb.call(
+                "Image.rename",
+                &[("input", &diff_raw), ("names", &delta_name)],
+            );
+
+            let jrc_id = eb.constant(json!("JRC/GSW1_4/GlobalSurfaceWater"));
+            let jrc_img = eb.call("Image.load", &[("id", &jrc_id)]);
+            let occ_sel = eb.select_single_band(&jrc_img, "occurrence");
+            let zero_v = eb.constant(json!(0.0_f64));
+            let occ = eb.call("Image.unmask", &[("input", &occ_sel), ("value", &zero_v)]);
+            let perm_thr = add_const_img(&mut eb, perm_water_lt);
+            let not_perm = eb.call("Image.lt", &[("image1", &occ), ("image2", &perm_thr)]);
+            let perm_mask = eb.call("Image.gte", &[("image1", &occ), ("image2", &perm_thr)]);
+
+            let gentle_slope = add_dem_gentle_slope_mask(&mut eb, &geom_node, slope_lt);
+            let drop_thr = add_const_img(&mut eb, thresh_db);
+            let is_drop = eb.call("Image.lt", &[("image1", &delta_db), ("image2", &drop_thr)]);
+            let drop_no_perm = eb.call("Image.and", &[("image1", &is_drop), ("image2", &not_perm)]);
+            let flood_bin = eb.call(
+                "Image.and",
+                &[("image1", &drop_no_perm), ("image2", &gentle_slope)],
+            );
+            let flood_self = eb.call("Image.selfMask", &[("input", &flood_bin)]);
+            let flood_name = eb.constant(json!(["flood_mask"]));
+            let flood_mask = eb.call(
+                "Image.rename",
+                &[("input", &flood_self), ("names", &flood_name)],
+            );
+
+            Ok(RecipeDagBundle {
+                eb,
+                geom_node,
+                primary_node: delta_db,
+                primary_band: "delta_db".to_owned(),
+                swipe_before_node: Some(pre_db),
+                swipe_after_node: Some(post_db),
+                area_masks: vec![
+                    ("flooded_area_km2".to_owned(), flood_mask),
+                    ("permanent_water_excluded_km2".to_owned(), perm_mask),
+                ],
+                qa_mask_method,
+            })
+        }
+        recipes::RecipeKind::WildfireSeverity => {
+            let pre = plan
+                .date_windows
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing pre_fire window".to_owned())?;
+            let post = plan
+                .date_windows
+                .get(1)
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing post_fire window".to_owned())?;
+            let s0 = plan
+                .steps
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing wildfire step 1".to_owned())?;
+            let nir = s0.parameters["nir"].as_str().unwrap_or("B8");
+            let swir2 = s0.parameters["swir2"].as_str().unwrap_or("B12");
+            let use_rdnbr = plan.outputs.primary_band.eq_ignore_ascii_case("RdNBR");
+            let bands = vec![nir.to_owned(), swir2.to_owned()];
+
+            let pre_comp = add_calibrated_optical_composite(
+                &mut eb,
+                plan,
+                &geom_node,
+                &pre.start_date,
+                &pre.end_date,
+                &bands,
+            );
+            let post_comp = add_calibrated_optical_composite(
+                &mut eb,
+                plan,
+                &geom_node,
+                &post.start_date,
+                &post.end_date,
+                &bands,
+            );
+            let pre_nbr =
+                eb.normalized_diff_calibrated(&plan.primary_asset_id, &pre_comp, nir, swir2, "NBR");
+            let post_nbr = eb.normalized_diff_calibrated(
+                &plan.primary_asset_id,
+                &post_comp,
+                nir,
+                swir2,
+                "NBR",
+            );
+            let dnbr_raw = eb.call(
+                "Image.subtract",
+                &[("image1", &pre_nbr), ("image2", &post_nbr)],
+            );
+            let dnbr_name = eb.constant(json!(["dNBR"]));
+            let dnbr = eb.call(
+                "Image.rename",
+                &[("input", &dnbr_raw), ("names", &dnbr_name)],
+            );
+            let metric = if use_rdnbr {
+                let pre_abs = eb.call("Image.abs", &[("input", &pre_nbr)]);
+                let floor = add_const_img(&mut eb, 0.001);
+                let clamped = eb.call("Image.max", &[("image1", &pre_abs), ("image2", &floor)]);
+                let denom = eb.call("Image.sqrt", &[("value", &clamped)]);
+                let rdnbr_raw = eb.call("Image.divide", &[("image1", &dnbr), ("image2", &denom)]);
+                let rn = eb.constant(json!(["RdNBR"]));
+                eb.call("Image.rename", &[("input", &rdnbr_raw), ("names", &rn)])
+            } else {
+                dnbr
+            };
+            let metric_mask = eb.call("Image.mask", &[("input", &metric)]);
+            let zero_cls = add_const_img(&mut eb, 0.0);
+            let mut sev = zero_cls;
+            let thresholds: &[(f64, Option<f64>, f64)] = if use_rdnbr {
+                &[
+                    (0.069, Some(0.316), 1.0),
+                    (0.316, Some(0.641), 2.0),
+                    (0.641, None, 3.0),
+                ]
+            } else {
+                &[
+                    (0.10, Some(0.27), 1.0),
+                    (0.27, Some(0.44), 2.0),
+                    (0.44, Some(0.66), 3.0),
+                    (0.66, None, 4.0),
+                ]
+            };
+            for &(lo, hi_opt, cls_id) in thresholds {
+                let lo_img = add_const_img(&mut eb, lo);
+                let mut cond = eb.call("Image.gte", &[("image1", &metric), ("image2", &lo_img)]);
+                if let Some(hi) = hi_opt {
+                    let hi_img = add_const_img(&mut eb, hi);
+                    let lt_hi = eb.call("Image.lt", &[("image1", &metric), ("image2", &hi_img)]);
+                    cond = eb.call("Image.and", &[("image1", &cond), ("image2", &lt_hi)]);
+                }
+                let val_img = add_const_img(&mut eb, cls_id);
+                sev = eb.call(
+                    "Image.where",
+                    &[("input", &sev), ("condition", &cond), ("value", &val_img)],
+                );
+            }
+            let sev_masked = eb.call(
+                "Image.updateMask",
+                &[("image", &sev), ("mask", &metric_mask)],
+            );
+            let eq_class = |eb: &mut ExprBuilder, id: f64| {
+                let c = add_const_img(eb, id);
+                eb.call("Image.eq", &[("image1", &sev_masked), ("image2", &c)])
+            };
+            let burned_thr = add_const_img(&mut eb, 1.0);
+            let burned_mask = eb.call(
+                "Image.gte",
+                &[("image1", &sev_masked), ("image2", &burned_thr)],
+            );
+            let mut area_masks = vec![
+                ("unburned_km2".to_owned(), eq_class(&mut eb, 0.0)),
+                ("low_severity_km2".to_owned(), eq_class(&mut eb, 1.0)),
+            ];
+            if use_rdnbr {
+                area_masks.push(("moderate_severity_km2".to_owned(), eq_class(&mut eb, 2.0)));
+                area_masks.push(("high_severity_km2".to_owned(), eq_class(&mut eb, 3.0)));
+            } else {
+                area_masks.push((
+                    "moderate_low_severity_km2".to_owned(),
+                    eq_class(&mut eb, 2.0),
+                ));
+                area_masks.push((
+                    "moderate_high_severity_km2".to_owned(),
+                    eq_class(&mut eb, 3.0),
+                ));
+                area_masks.push(("high_severity_km2".to_owned(), eq_class(&mut eb, 4.0)));
+            }
+            area_masks.push(("total_burned_km2".to_owned(), burned_mask));
+
+            Ok(RecipeDagBundle {
+                eb,
+                geom_node,
+                primary_node: metric,
+                primary_band: if use_rdnbr { "RdNBR" } else { "dNBR" }.to_owned(),
+                swipe_before_node: Some(pre_nbr),
+                swipe_after_node: Some(post_nbr),
+                area_masks,
+                qa_mask_method,
+            })
+        }
+        recipes::RecipeKind::UrbanExpansion => {
+            let pre = plan
+                .date_windows
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing pre_period window".to_owned())?;
+            let post = plan
+                .date_windows
+                .get(1)
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing post_period window".to_owned())?;
+            let s0 = plan
+                .steps
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing urban step 1".to_owned())?;
+            let s2 = plan
+                .steps
+                .get(2)
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing urban step 3".to_owned())?;
+            let swir1 = s0.parameters["swir1"].as_str().unwrap_or("B11");
+            let nir = s0.parameters["nir"].as_str().unwrap_or("B8");
+            let red = s0.parameters["red"].as_str().unwrap_or("B4");
+            let ndbi_gt = s0.parameters["ndbi_gt"].as_f64().unwrap_or(0.0);
+            let ndvi_lt = s0.parameters["ndvi_lt"].as_f64().unwrap_or(0.25);
+            let delta_gt = s2.parameters["delta_ndbi_gt"].as_f64().unwrap_or(0.10);
+            let bands = vec![swir1.to_owned(), nir.to_owned(), red.to_owned()];
+
+            let pre_comp = add_calibrated_optical_composite(
+                &mut eb,
+                plan,
+                &geom_node,
+                &pre.start_date,
+                &pre.end_date,
+                &bands,
+            );
+            let post_comp = add_calibrated_optical_composite(
+                &mut eb,
+                plan,
+                &geom_node,
+                &post.start_date,
+                &post.end_date,
+                &bands,
+            );
+            let pre_ndbi = eb.normalized_diff_calibrated(
+                &plan.primary_asset_id,
+                &pre_comp,
+                swir1,
+                nir,
+                "NDBI",
+            );
+            let pre_ndvi =
+                eb.normalized_diff_calibrated(&plan.primary_asset_id, &pre_comp, nir, red, "NDVI");
+            let post_ndbi = eb.normalized_diff_calibrated(
+                &plan.primary_asset_id,
+                &post_comp,
+                swir1,
+                nir,
+                "NDBI",
+            );
+            let post_ndvi =
+                eb.normalized_diff_calibrated(&plan.primary_asset_id, &post_comp, nir, red, "NDVI");
+            let ndbi_thr = add_const_img(&mut eb, ndbi_gt);
+            let ndvi_thr = add_const_img(&mut eb, ndvi_lt);
+            let pre_b1 = eb.call("Image.gt", &[("image1", &pre_ndbi), ("image2", &ndbi_thr)]);
+            let pre_b2 = eb.call("Image.lt", &[("image1", &pre_ndvi), ("image2", &ndvi_thr)]);
+            let pre_built = eb.call("Image.and", &[("image1", &pre_b1), ("image2", &pre_b2)]);
+
+            let post_b1 = eb.call("Image.gt", &[("image1", &post_ndbi), ("image2", &ndbi_thr)]);
+            let post_b2 = eb.call("Image.lt", &[("image1", &post_ndvi), ("image2", &ndvi_thr)]);
+            let post_built = eb.call("Image.and", &[("image1", &post_b1), ("image2", &post_b2)]);
+
+            let d_raw = eb.call(
+                "Image.subtract",
+                &[("image1", &post_ndbi), ("image2", &pre_ndbi)],
+            );
+            let d_name = eb.constant(json!(["delta_NDBI"]));
+            let delta_ndbi = eb.call("Image.rename", &[("input", &d_raw), ("names", &d_name)]);
+            let one = add_const_img(&mut eb, 1.0);
+            let zero = add_const_img(&mut eb, 0.0);
+            let d_thr = add_const_img(&mut eb, delta_gt);
+            let post_eq1 = eb.call("Image.eq", &[("image1", &post_built), ("image2", &one)]);
+            let pre_eq0 = eb.call("Image.eq", &[("image1", &pre_built), ("image2", &zero)]);
+            let new_built = eb.call("Image.and", &[("image1", &post_eq1), ("image2", &pre_eq0)]);
+            let d_gt = eb.call("Image.gt", &[("image1", &delta_ndbi), ("image2", &d_thr)]);
+            let expansion = eb.call("Image.and", &[("image1", &new_built), ("image2", &d_gt)]);
+
+            Ok(RecipeDagBundle {
+                eb,
+                geom_node,
+                primary_node: delta_ndbi,
+                primary_band: "delta_NDBI".to_owned(),
+                swipe_before_node: Some(pre_ndbi),
+                swipe_after_node: Some(post_ndbi),
+                area_masks: vec![
+                    ("pre_builtup_km2".to_owned(), pre_built),
+                    ("post_builtup_km2".to_owned(), post_built),
+                    ("net_expansion_km2".to_owned(), expansion),
+                ],
+                qa_mask_method,
+            })
+        }
+        recipes::RecipeKind::DroughtNdviAnomaly => {
+            let base = plan
+                .date_windows
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing baseline window".to_owned())?;
+            let target = plan
+                .date_windows
+                .get(1)
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing target window".to_owned())?;
+            let s0 = plan
+                .steps
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing drought step 1".to_owned())?;
+            let s2 = plan
+                .steps
+                .get(2)
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing drought step 3".to_owned())?;
+            let nir = s0.parameters["nir"].as_str().unwrap_or("B8");
+            let red = s0.parameters["red"].as_str().unwrap_or("B4");
+            let mode = s2.parameters["mode"].as_str().unwrap_or("zscore");
+            let target_s_dt = chrono::NaiveDate::parse_from_str(&target.start_date, "%Y-%m-%d")
+                .map_err(|e| format!("RECIPE_INVALID_DATE: {e}"))?;
+            let target_e_dt = chrono::NaiveDate::parse_from_str(&target.end_date, "%Y-%m-%d")
+                .map_err(|e| format!("RECIPE_INVALID_DATE: {e}"))?;
+            let base_s_dt = chrono::NaiveDate::parse_from_str(&base.start_date, "%Y-%m-%d")
+                .map_err(|e| format!("RECIPE_INVALID_DATE: {e}"))?;
+            let base_e_dt = chrono::NaiveDate::parse_from_str(&base.end_date, "%Y-%m-%d")
+                .map_err(|e| format!("RECIPE_INVALID_DATE: {e}"))?;
+            let start_doy = chrono::Datelike::ordinal(&target_s_dt) as i64;
+            let end_doy = chrono::Datelike::ordinal(&target_e_dt) as i64;
+            let base_start_year = chrono::Datelike::year(&base_s_dt);
+            let base_end_year = chrono::Datelike::year(&base_e_dt);
+
+            let profile = lookup_dataset_profile(&plan.primary_asset_id);
+            let cloud_prop = profile.as_ref().and_then(|p| p.cloud_property.as_deref());
+            let strategy = recipe_mask_strategy(plan);
+            let base_raw = eb.filtered_collection(
+                &plan.primary_asset_id,
+                &geom_node,
+                Some(&base.start_date),
+                Some(&base.end_date),
+                cloud_prop,
+                plan.max_cloud_pct,
+            );
+            let base_masked = eb.apply_cloud_mask(&base_raw, strategy);
+            let doy_unit = eb.constant(json!("day_of_year"));
+            let doy_filter = if start_doy <= end_doy {
+                let s_n = eb.constant(json!(start_doy));
+                let e_n = eb.constant(json!(end_doy));
+                eb.call(
+                    "Filter.calendarRange",
+                    &[("start", &s_n), ("end", &e_n), ("field", &doy_unit)],
+                )
+            } else {
+                let s_n = eb.constant(json!(start_doy));
+                let end_yr = eb.constant(json!(366_i64));
+                let start_yr = eb.constant(json!(1_i64));
+                let e_n = eb.constant(json!(end_doy));
+                let f1 = eb.call(
+                    "Filter.calendarRange",
+                    &[("start", &s_n), ("end", &end_yr), ("field", &doy_unit)],
+                );
+                let f2 = eb.call(
+                    "Filter.calendarRange",
+                    &[("start", &start_yr), ("end", &e_n), ("field", &doy_unit)],
+                );
+                let fl = eb.constant(json!([f1, f2]));
+                eb.call("Filter.or", &[("filters", &fl)])
+            };
+            let base_doy = eb.call(
+                "Collection.filter",
+                &[("collection", &base_masked), ("filter", &doy_filter)],
+            );
+            let asset_owned = plan.primary_asset_id.clone();
+            let nir_owned = nir.to_owned();
+            let red_owned = red.to_owned();
+            let base_ndvi_all = eb.map_collection(&base_doy, |inner, img| {
+                inner.normalized_diff_calibrated(&asset_owned, img, &nir_owned, &red_owned, "NDVI")
+            });
+
+            let mut annual_images = Vec::new();
+            let yr_field = eb.constant(json!("year"));
+            let cnt_key = eb.constant(json!("scene_count"));
+            for yr in base_start_year..=base_end_year {
+                let yr_col = if start_doy <= end_doy {
+                    let yv = eb.constant(json!(yr));
+                    let yf = eb.call(
+                        "Filter.calendarRange",
+                        &[("start", &yv), ("end", &yv), ("field", &yr_field)],
+                    );
+                    eb.call(
+                        "Collection.filter",
+                        &[("collection", &base_ndvi_all), ("filter", &yf)],
+                    )
+                } else {
+                    let s_date = chrono::NaiveDate::from_yo_opt(yr, start_doy as u32)
+                        .unwrap_or(base_s_dt)
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    let e_date = chrono::NaiveDate::from_yo_opt(yr + 1, end_doy as u32)
+                        .and_then(|d| d.succ_opt())
+                        .unwrap_or(base_e_dt)
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    let sn = eb.constant(json!(s_date));
+                    let en = eb.constant(json!(e_date));
+                    let df = eb.call("Filter.date", &[("start", &sn), ("end", &en)]);
+                    eb.call(
+                        "Collection.filter",
+                        &[("collection", &base_ndvi_all), ("filter", &df)],
+                    )
+                };
+                let sz = eb.call("Collection.size", &[("collection", &yr_col)]);
+                let med = eb.composite_and_select_bands(&yr_col, "median", &[]);
+                let tagged = eb.call(
+                    "Image.set",
+                    &[("image", &med), ("key", &cnt_key), ("value", &sz)],
+                );
+                annual_images.push(tagged);
+            }
+            let img_list = eb.constant(json!(annual_images));
+            let base_yr_col = eb.call("ImageCollection.fromImages", &[("images", &img_list)]);
+            let gt_name = eb.constant(json!("scene_count"));
+            let gt_zero = eb.constant(json!(0_i64));
+            let gt_filt = eb.call("Filter.gt", &[("name", &gt_name), ("value", &gt_zero)]);
+            let base_clean = eb.call(
+                "Collection.filter",
+                &[("collection", &base_yr_col), ("filter", &gt_filt)],
+            );
+            let mean_red = eb.call("Reducer.mean", &[]);
+            let baseline_mean = eb.call(
+                "ImageCollection.reduce",
+                &[("collection", &base_clean), ("reducer", &mean_red)],
+            );
+
+            let target_comp = add_calibrated_optical_composite(
+                &mut eb,
+                plan,
+                &geom_node,
+                &target.start_date,
+                &target.end_date,
+                &[nir.to_owned(), red.to_owned()],
+            );
+            let target_ndvi = eb.normalized_diff_calibrated(
+                &plan.primary_asset_id,
+                &target_comp,
+                nir,
+                red,
+                "NDVI",
+            );
+            let diff_ndvi = eb.call(
+                "Image.subtract",
+                &[("image1", &target_ndvi), ("image2", &baseline_mean)],
+            );
+            let (anomaly, primary_band, area_masks) = if mode == "zscore" {
+                let std_red = eb.call("Reducer.stdDev", &[]);
+                let std_raw = eb.call(
+                    "ImageCollection.reduce",
+                    &[("collection", &base_clean), ("reducer", &std_red)],
+                );
+                let std_floor = add_const_img(&mut eb, 0.01);
+                let std_clamped =
+                    eb.call("Image.max", &[("image1", &std_raw), ("image2", &std_floor)]);
+                let z_raw = eb.call(
+                    "Image.divide",
+                    &[("image1", &diff_ndvi), ("image2", &std_clamped)],
+                );
+                let zn = eb.constant(json!(["NDVI_zscore"]));
+                let z_img = eb.call("Image.rename", &[("input", &z_raw), ("names", &zn)]);
+                let severe_t = add_const_img(&mut eb, -1.5);
+                let mod_t = add_const_img(&mut eb, -1.0);
+                let mild_t = add_const_img(&mut eb, -0.5);
+                let severe = eb.call("Image.lt", &[("image1", &z_img), ("image2", &severe_t)]);
+                let mod_a = eb.call("Image.gte", &[("image1", &z_img), ("image2", &severe_t)]);
+                let mod_b = eb.call("Image.lt", &[("image1", &z_img), ("image2", &mod_t)]);
+                let moderate = eb.call("Image.and", &[("image1", &mod_a), ("image2", &mod_b)]);
+                let mild_a = eb.call("Image.gte", &[("image1", &z_img), ("image2", &mod_t)]);
+                let mild_b = eb.call("Image.lt", &[("image1", &z_img), ("image2", &mild_t)]);
+                let mild = eb.call("Image.and", &[("image1", &mild_a), ("image2", &mild_b)]);
+                let total = eb.call("Image.lt", &[("image1", &z_img), ("image2", &mild_t)]);
+                (
+                    z_img,
+                    "NDVI_zscore".to_owned(),
+                    vec![
+                        ("severe_drought_km2".to_owned(), severe),
+                        ("moderate_drought_km2".to_owned(), moderate),
+                        ("mild_drought_km2".to_owned(), mild),
+                        ("total_drought_affected_km2".to_owned(), total),
+                    ],
+                )
+            } else {
+                let dn = eb.constant(json!(["NDVI_delta"]));
+                let d_img = eb.call("Image.rename", &[("input", &diff_ndvi), ("names", &dn)]);
+                let severe_t = add_const_img(&mut eb, -0.15);
+                let mod_t = add_const_img(&mut eb, -0.05);
+                let severe = eb.call("Image.lt", &[("image1", &d_img), ("image2", &severe_t)]);
+                let mod_a = eb.call("Image.gte", &[("image1", &d_img), ("image2", &severe_t)]);
+                let mod_b = eb.call("Image.lt", &[("image1", &d_img), ("image2", &mod_t)]);
+                let moderate = eb.call("Image.and", &[("image1", &mod_a), ("image2", &mod_b)]);
+                let total = eb.call("Image.lt", &[("image1", &d_img), ("image2", &mod_t)]);
+                (
+                    d_img,
+                    "NDVI_delta".to_owned(),
+                    vec![
+                        ("severe_drought_km2".to_owned(), severe),
+                        ("moderate_drought_km2".to_owned(), moderate),
+                        ("total_drought_affected_km2".to_owned(), total),
+                    ],
+                )
+            };
+
+            Ok(RecipeDagBundle {
+                eb,
+                geom_node,
+                primary_node: anomaly,
+                primary_band,
+                swipe_before_node: Some(baseline_mean),
+                swipe_after_node: Some(target_ndvi),
+                area_masks,
+                qa_mask_method,
+            })
+        }
+        recipes::RecipeKind::CropPhenologyComposite => {
+            let s0 = plan
+                .steps
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing crop step 1".to_owned())?;
+            let idx_name = s0.parameters["index"].as_str().unwrap_or("NDVI");
+            let spec = resolve_index_spec(&plan.primary_asset_id, idx_name)?;
+            let profile = lookup_dataset_profile(&plan.primary_asset_id);
+            let cloud_prop = profile.as_ref().and_then(|p| p.cloud_property.as_deref());
+            let strategy = recipe_mask_strategy(plan);
+            let cnt_key = eb.constant(json!("scene_count"));
+            let mut win_images = Vec::with_capacity(plan.date_windows.len());
+            for w in &plan.date_windows {
+                let col = eb.filtered_collection(
+                    &plan.primary_asset_id,
+                    &geom_node,
+                    Some(&w.start_date),
+                    Some(&w.end_date),
+                    cloud_prop,
+                    plan.max_cloud_pct,
+                );
+                let masked = eb.apply_cloud_mask(&col, strategy);
+                let sz = eb.call("Collection.size", &[("collection", &masked)]);
+                let comp = eb.composite_and_select_bands(&masked, "median", &spec.required_bands);
+                let idx_img = build_index_node(&mut eb, &plan.primary_asset_id, &comp, &spec);
+                let tagged = eb.call(
+                    "Image.set",
+                    &[("image", &idx_img), ("key", &cnt_key), ("value", &sz)],
+                );
+                win_images.push(tagged);
+            }
+            let list_node = eb.constant(json!(win_images));
+            let col_all = eb.call("ImageCollection.fromImages", &[("images", &list_node)]);
+            let gt_zero = eb.constant(json!(0_i64));
+            let gt_filt = eb.call("Filter.gt", &[("name", &cnt_key), ("value", &gt_zero)]);
+            let season_col = eb.call(
+                "Collection.filter",
+                &[("collection", &col_all), ("filter", &gt_filt)],
+            );
+            let r_max = eb.call("Reducer.max", &[]);
+            let peak_raw = eb.call(
+                "ImageCollection.reduce",
+                &[("collection", &season_col), ("reducer", &r_max)],
+            );
+            let pk_name = eb.constant(json!(["peak_greenness"]));
+            let peak_img = eb.call("Image.rename", &[("input", &peak_raw), ("names", &pk_name)]);
+            let active_t = add_const_img(&mut eb, if idx_name == "EVI" { 0.25 } else { 0.35 });
+            let high_t = add_const_img(&mut eb, if idx_name == "EVI" { 0.45 } else { 0.60 });
+            let active_mask = eb.call("Image.gte", &[("image1", &peak_img), ("image2", &active_t)]);
+            let high_mask = eb.call("Image.gte", &[("image1", &peak_img), ("image2", &high_t)]);
+
+            Ok(RecipeDagBundle {
+                eb,
+                geom_node,
+                primary_node: peak_img,
+                primary_band: "peak_greenness".to_owned(),
+                swipe_before_node: None,
+                swipe_after_node: None,
+                area_masks: vec![
+                    ("active_cropland_km2".to_owned(), active_mask),
+                    ("high_vigour_crop_km2".to_owned(), high_mask),
+                ],
+                qa_mask_method,
+            })
+        }
+        recipes::RecipeKind::SurfaceWaterChange => {
+            let pre = plan
+                .date_windows
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing pre_period window".to_owned())?;
+            let post = plan
+                .date_windows
+                .get(1)
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing post_period window".to_owned())?;
+            let s0 = plan
+                .steps
+                .first()
+                .ok_or_else(|| "RECIPE_INVALID_PLAN: missing water step 1".to_owned())?;
+            let water_idx = s0.parameters["index"].as_str().unwrap_or("MNDWI");
+            let band_a = s0.parameters["band_a"].as_str().unwrap_or("B3");
+            let band_b = s0.parameters["band_b"].as_str().unwrap_or("B11");
+            let thresh = s0.parameters["threshold_gt"].as_f64().unwrap_or(0.0);
+            let bands = vec![band_a.to_owned(), band_b.to_owned()];
+
+            let low_slope = add_dem_gentle_slope_mask(&mut eb, &geom_node, 15.0);
+            let pre_comp = add_calibrated_optical_composite(
+                &mut eb,
+                plan,
+                &geom_node,
+                &pre.start_date,
+                &pre.end_date,
+                &bands,
+            );
+            let post_comp = add_calibrated_optical_composite(
+                &mut eb,
+                plan,
+                &geom_node,
+                &post.start_date,
+                &post.end_date,
+                &bands,
+            );
+            let pre_idx = eb.normalized_diff_calibrated(
+                &plan.primary_asset_id,
+                &pre_comp,
+                band_a,
+                band_b,
+                water_idx,
+            );
+            let post_idx = eb.normalized_diff_calibrated(
+                &plan.primary_asset_id,
+                &post_comp,
+                band_a,
+                band_b,
+                water_idx,
+            );
+            let w_thr = add_const_img(&mut eb, thresh);
+            let pre_gt = eb.call("Image.gt", &[("image1", &pre_idx), ("image2", &w_thr)]);
+            let post_gt = eb.call("Image.gt", &[("image1", &post_idx), ("image2", &w_thr)]);
+            let pre_water = eb.call("Image.and", &[("image1", &pre_gt), ("image2", &low_slope)]);
+            let post_water = eb.call("Image.and", &[("image1", &post_gt), ("image2", &low_slope)]);
+
+            let one = add_const_img(&mut eb, 1.0);
+            let zero = add_const_img(&mut eb, 0.0);
+            let pre_1 = eb.call("Image.eq", &[("image1", &pre_water), ("image2", &one)]);
+            let pre_0 = eb.call("Image.eq", &[("image1", &pre_water), ("image2", &zero)]);
+            let post_1 = eb.call("Image.eq", &[("image1", &post_water), ("image2", &one)]);
+            let post_0 = eb.call("Image.eq", &[("image1", &post_water), ("image2", &zero)]);
+            let persistent = eb.call("Image.and", &[("image1", &pre_1), ("image2", &post_1)]);
+            let gain = eb.call("Image.and", &[("image1", &pre_0), ("image2", &post_1)]);
+            let loss = eb.call("Image.and", &[("image1", &pre_1), ("image2", &post_0)]);
+
+            let c0 = zero.clone();
+            let c1 = eb.call(
+                "Image.where",
+                &[("input", &c0), ("condition", &persistent), ("value", &one)],
+            );
+            let two = add_const_img(&mut eb, 2.0);
+            let c2 = eb.call(
+                "Image.where",
+                &[("input", &c1), ("condition", &gain), ("value", &two)],
+            );
+            let three = add_const_img(&mut eb, 3.0);
+            let c3 = eb.call(
+                "Image.where",
+                &[("input", &c2), ("condition", &loss), ("value", &three)],
+            );
+            let c_self = eb.call("Image.selfMask", &[("input", &c3)]);
+            let cn = eb.constant(json!(["water_change_class"]));
+            let cls_img = eb.call("Image.rename", &[("input", &c_self), ("names", &cn)]);
+
+            Ok(RecipeDagBundle {
+                eb,
+                geom_node,
+                primary_node: cls_img,
+                primary_band: "water_change_class".to_owned(),
+                swipe_before_node: Some(pre_idx),
+                swipe_after_node: Some(post_idx),
+                area_masks: vec![
+                    ("pre_water_km2".to_owned(), pre_water),
+                    ("post_water_km2".to_owned(), post_water),
+                    ("water_gain_km2".to_owned(), gain),
+                    ("water_loss_km2".to_owned(), loss),
+                ],
+                qa_mask_method,
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_masked_area_km2(
+    client: &reqwest::blocking::Client,
+    project_id: &str,
+    access_token: &str,
+    eb_base: &ExprBuilder,
+    mask_node: &str,
+    geom_node: &str,
+    bbox: [f64; 4],
+    scale_m: f64,
+    tracker: &mut GeeCallTracker,
+) -> Result<(Option<f64>, Vec<resilience::HealingEvent>), String> {
+    let (res, log) = resilience::run_reduce_with_tile_scale_and_quadtree(bbox, |sub_bbox, ts| {
+        let mut eb_a = eb_base.clone();
+        let target_geom = if let Some(q_bbox) = sub_bbox {
+            eb_a.rectangle(q_bbox)
+        } else {
+            geom_node.to_owned()
+        };
+        let px_area = eb_a.call("Image.pixelArea", &[]);
+        let masked_area = eb_a.call(
+            "Image.updateMask",
+            &[("image", &px_area), ("mask", mask_node)],
+        );
+        let r_sum = eb_a.call("Reducer.sum", &[]);
+        let sc = eb_a.constant(json!(scale_m));
+        let be = eb_a.constant(json!(false));
+        let mp = eb_a.constant(json!(50_000_000_i64));
+        let ts_c = eb_a.constant(json!(ts));
+        let sum_node = eb_a.call(
+            "Image.reduceRegion",
+            &[
+                ("image", &masked_area),
+                ("reducer", &r_sum),
+                ("geometry", &target_geom),
+                ("scale", &sc),
+                ("bestEffort", &be),
+                ("maxPixels", &mp),
+                ("tileScale", &ts_c),
+            ],
+        );
+        let out = compute_value(
+            client,
+            project_id,
+            access_token,
+            eb_a.build(&sum_node),
+            tracker,
+        )?;
+        let area_m2 = out
+            .as_object()
+            .and_then(|o| o.values().next())
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        Ok(resilience::QuadrantReduceResult {
+            mean: Some(area_m2),
+            min: None,
+            max: None,
+            count: 1,
+        })
+    })?;
+    let km2 = res.mean.map(|avg_q_area| {
+        let total_area_m2 = avg_q_area * (res.count.max(1) as f64);
+        (total_area_m2 / 1_000_000.0 * 10_000.0).round() / 10_000.0
+    });
+    Ok((km2, log))
+}
+
+pub fn execute_scientific_recipe(
+    app_data_dir: &Path,
+    req: &recipes::RecipeRequest,
+) -> Result<Value, String> {
+    execute_scientific_recipe_scoped(app_data_dir, req, None)
+}
+
+pub fn execute_scientific_recipe_scoped(
+    app_data_dir: &Path,
+    req: &recipes::RecipeRequest,
+    session_scope: Option<&str>,
+) -> Result<Value, String> {
+    // Fail-closed validation, deterministic script generation, and compound DAG construction
+    // before touching credentials or the network.
+    let plan = recipes::plan_scientific_recipe(req)?;
+    let repro = reproduce_script::render_reproducible_script_for_recipe(&plan)?;
+    let bundle = build_compound_recipe_dag(&plan)?;
+
+    let client = build_gee_http_client(app_data_dir, 60)?;
+    let (project_id, access_token) = resolve_gee_access_token(app_data_dir, &client, None)?;
+    let mut tracker = GeeCallTracker::new();
+
+    let outcome: Result<Value, String> = (|| {
+        let mut eb_primary = bundle.eb.clone();
+        let clipped_primary = eb_primary.call(
+            "Image.clip",
+            &[
+                ("input", &bundle.primary_node),
+                ("geometry", &bundle.geom_node),
+            ],
+        );
+        let expr_primary = eb_primary.build(&clipped_primary);
+
+        let (primary_stats, mut healing_log) = compute_single_band_stats_and_area(
+            &client,
+            &project_id,
+            &access_token,
+            &bundle.eb,
+            &bundle.primary_node,
+            &bundle.primary_band,
+            &bundle.geom_node,
+            plan.bbox,
+            plan.scale_m,
+            None,
+            &mut tracker,
+        )?;
+
+        let mut area_metrics_km2 = serde_json::Map::new();
+        for (metric_name, mask_node) in &bundle.area_masks {
+            let (km2_opt, area_log) = compute_masked_area_km2(
+                &client,
+                &project_id,
+                &access_token,
+                &bundle.eb,
+                mask_node,
+                &bundle.geom_node,
+                plan.bbox,
+                plan.scale_m,
+                &mut tracker,
+            )?;
+            healing_log.extend(area_log);
+            if let Some(km2) = km2_opt {
+                area_metrics_km2.insert(metric_name.clone(), json!(km2));
+            }
+        }
+        if plan.recipe_kind == recipes::RecipeKind::SurfaceWaterChange {
+            let gain = area_metrics_km2
+                .get("water_gain_km2")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let loss = area_metrics_km2
+                .get("water_loss_km2")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            area_metrics_km2.insert(
+                "net_water_change_km2".to_owned(),
+                json!(((gain - loss) * 10_000.0).round() / 10_000.0),
+            );
+        }
+
+        let preview_png_res = try_render_png_preview_data_url(
+            &client,
+            &project_id,
+            &access_token,
+            &expr_primary,
+            plan.bbox,
+            plan.outputs.vis_min,
+            plan.outputs.vis_max,
+            &plan.outputs.palette,
+            &mut tracker,
+        );
+        let tile_url_res = try_create_map_tile_url(
+            &client,
+            &project_id,
+            &access_token,
+            &expr_primary,
+            plan.outputs.vis_min,
+            plan.outputs.vis_max,
+            &plan.outputs.palette,
+            &mut tracker,
+        );
+        if let (Err(preview_err), Err(tile_err)) = (&preview_png_res, &tile_url_res) {
+            return Err(format!("{preview_err}; {tile_err}"));
+        }
+        let preview_png = preview_png_res.ok();
+        let tile_url = tile_url_res.ok();
+
+        let (before_png, before_tiles) = if let Some(ref b_node) = bundle.swipe_before_node {
+            let mut eb_b = bundle.eb.clone();
+            let cb = eb_b.call(
+                "Image.clip",
+                &[("input", b_node), ("geometry", &bundle.geom_node)],
+            );
+            let expr_b = eb_b.build(&cb);
+            (
+                try_render_png_preview_data_url(
+                    &client,
+                    &project_id,
+                    &access_token,
+                    &expr_b,
+                    plan.bbox,
+                    plan.outputs.vis_min,
+                    plan.outputs.vis_max,
+                    &plan.outputs.palette,
+                    &mut tracker,
+                )
+                .ok(),
+                try_create_map_tile_url(
+                    &client,
+                    &project_id,
+                    &access_token,
+                    &expr_b,
+                    plan.outputs.vis_min,
+                    plan.outputs.vis_max,
+                    &plan.outputs.palette,
+                    &mut tracker,
+                )
+                .ok(),
+            )
+        } else {
+            (None, None)
+        };
+        let (after_png, after_tiles) = if let Some(ref a_node) = bundle.swipe_after_node {
+            let mut eb_a = bundle.eb.clone();
+            let ca = eb_a.call(
+                "Image.clip",
+                &[("input", a_node), ("geometry", &bundle.geom_node)],
+            );
+            let expr_a = eb_a.build(&ca);
+            (
+                try_render_png_preview_data_url(
+                    &client,
+                    &project_id,
+                    &access_token,
+                    &expr_a,
+                    plan.bbox,
+                    plan.outputs.vis_min,
+                    plan.outputs.vis_max,
+                    &plan.outputs.palette,
+                    &mut tracker,
+                )
+                .ok(),
+                try_create_map_tile_url(
+                    &client,
+                    &project_id,
+                    &access_token,
+                    &expr_a,
+                    plan.outputs.vis_min,
+                    plan.outputs.vis_max,
+                    &plan.outputs.palette,
+                    &mut tracker,
+                )
+                .ok(),
+            )
+        } else {
+            (None, None)
+        };
+
+        let start_d = plan.date_windows.first().map(|w| w.start_date.as_str());
+        let end_d = plan.date_windows.last().map(|w| w.end_date.as_str());
+        let profile = lookup_dataset_profile(&plan.primary_asset_id);
+        let eecu_estimate = estimate_job_eecu_seconds(
+            app_data_dir,
+            plan.bbox,
+            plan.scale_m,
+            plan.required_bands.len().max(1),
+            plan.steps.len().saturating_mul(3),
+            plan.recipe_kind.as_str(),
+            Some(540_000.0),
+        );
+        let combined_stats = json!({
+            "recipe": plan.recipe_kind.as_str(),
+            "primary": primary_stats,
+            "area_metrics_km2": area_metrics_km2,
+        });
+        let art_id = new_artifact_id(&format!("rcp-{}", plan.recipe_kind.as_str()));
+        let data_layer_record = build_data_layer_record(
+            &plan.primary_asset_id,
+            profile.as_ref(),
+            Some(&plan.outputs.primary_band),
+            start_d,
+            end_d,
+            Some("recipe_compound"),
+            Some(plan.bbox),
+            "working_or_request_bbox",
+            Some(plan.scale_m),
+            Some(&plan.crs),
+            &plan.required_bands,
+            Some(&bundle.qa_mask_method),
+            "cloud_map_layer",
+            Some(&plan.outputs.unit),
+        );
+        store_artifact_for_scope(
+            app_data_dir,
+            session_scope,
+            GeeArtifactRecord {
+                artifact_id: art_id.clone(),
+                title: plan.title.clone(),
+                dataset_id: plan.primary_asset_id.clone(),
+                operation: plan.recipe_kind.as_str().to_owned(),
+                bbox: plan.bbox,
+                start_date: start_d.map(str::to_owned),
+                end_date: end_d.map(str::to_owned),
+                preview_data_url: preview_png.clone(),
+                before_preview_data_url: before_png.clone(),
+                after_preview_data_url: after_png.clone(),
+                tile_url_template: tile_url.clone(),
+                before_tile_url_template: before_tiles.clone(),
+                after_tile_url_template: after_tiles.clone(),
+                output_path: None,
+                size_bytes: None,
+                vis_min: plan.outputs.vis_min,
+                vis_max: plan.outputs.vis_max,
+                palette: plan.outputs.palette.clone(),
+                unit: plan.outputs.unit.clone(),
+                stats: combined_stats.clone(),
+                data_layer_record: Some(data_layer_record.clone()),
+                reproducible_script: Some(repro.script.clone()),
+                reproducible_script_sha256: Some(repro.script_sha256.clone()),
+                healing_log: healing_log.clone(),
+                estimated_eecu_seconds: Some(eecu_estimate.estimated_eecu_seconds),
+                expression_dag: Some(expr_primary.clone()),
+                qa_mask_method: Some(bundle.qa_mask_method.clone()),
+                scale_m: Some(plan.scale_m),
+                vector_geojson: None,
+                created_at: now_epoch_secs(),
+            },
+        );
+
+        Ok(json!({
+            "ok": true,
+            "dataset": "gee_recipe_execute",
+            "recipe_id": plan.recipe_id,
+            "recipe_plan": plan,
+            "artifact_id": art_id,
+            "title": plan.title,
+            "asset_id": plan.primary_asset_id,
+            "bbox": plan.bbox,
+            "scale_m": plan.scale_m,
+            "qa_mask_method": bundle.qa_mask_method,
+            "healing_log": healing_log,
+            "estimated_eecu_seconds": eecu_estimate.estimated_eecu_seconds,
+            "eecu_estimate": eecu_estimate,
+            "stats": combined_stats,
+            "area_metrics_km2": combined_stats["area_metrics_km2"],
+            "preview_data_url": preview_png,
+            "before_preview_data_url": before_png,
+            "after_preview_data_url": after_png,
+            "tile_url_template": tile_url,
+            "before_tile_url_template": before_tiles,
+            "after_tile_url_template": after_tiles,
+            "vis_min": plan.outputs.vis_min,
+            "vis_max": plan.outputs.vis_max,
+            "palette": plan.outputs.palette,
+            "unit": plan.outputs.unit,
+            "reproducible_script": repro.script,
+            "reproducible_script_sha256": repro.script_sha256,
+            "reproducible_script_filename": repro.suggested_filename,
+            "data_layer_record": data_layer_record,
+        }))
+    })();
+
+    finalize_gee_tracker(
+        app_data_dir,
+        Some((&client, &project_id, &access_token)),
+        GeeLedgerOpKind::AnalysisRun,
+        outcome.is_ok(),
+        tracker,
+    );
+    outcome
+}
+
+fn parse_recipe_request_from_dispatch(
+    keyword: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    p: &Value,
+) -> Result<recipes::RecipeRequest, String> {
+    let mut val = if let Some(inner) = p.get("recipe_request") {
+        inner.clone()
+    } else {
+        p.clone()
+    };
+    if let Some(obj) = val.as_object_mut() {
+        if !obj.contains_key("recipe") {
+            if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("recipe".to_owned(), json!(kw));
+            }
+        }
+        if !obj.contains_key("bbox") {
+            if let Some(b) = bbox {
+                obj.insert("bbox".to_owned(), json!(b));
+            }
+        }
+        if !obj.contains_key("start_date") {
+            if let Some(sd) = start_date {
+                obj.insert("start_date".to_owned(), json!(sd));
+            }
+        }
+        if !obj.contains_key("end_date") {
+            if let Some(ed) = end_date {
+                obj.insert("end_date".to_owned(), json!(ed));
+            }
+        }
+    }
+    serde_json::from_value(val).map_err(|e| format!("RECIPE_INVALID_REQUEST: {e}"))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_gee_geodata_query(
@@ -6524,6 +7852,63 @@ pub fn dispatch_gee_geodata_query_scoped(
             };
             serde_json::to_value(rec).map_err(|e| format!("GEE_ARTIFACT_JSON_ERR: {e}"))
         }
+        "gee_recipe_plan" => {
+            let req = parse_recipe_request_from_dispatch(keyword, bbox, start_date, end_date, &p)?;
+            let plan = recipes::plan_scientific_recipe(&req)?;
+            let repro = reproduce_script::render_reproducible_script_for_recipe(&plan)?;
+            Ok(json!({
+                "ok": true,
+                "dataset": "gee_recipe_plan",
+                "plan": plan,
+                "reproducible_script": repro.script,
+                "reproducible_script_sha256": repro.script_sha256,
+                "reproducible_script_filename": repro.suggested_filename,
+                "zero_secret_verified": repro.zero_secret_verified,
+            }))
+        }
+        "gee_recipe_execute" => {
+            let req = parse_recipe_request_from_dispatch(keyword, bbox, start_date, end_date, &p)?;
+            execute_scientific_recipe_scoped(app_data_dir, &req, session_scope)
+        }
+        "gee_reproduce_script" => {
+            let repro = if let Some(plan_val) = p.get("recipe_plan") {
+                let plan: recipes::RecipeExecutionPlan =
+                    serde_json::from_value(plan_val.clone())
+                        .map_err(|e| format!("REPRODUCE_SCRIPT_INVALID_PLAN: {e}"))?;
+                reproduce_script::render_reproducible_script_for_recipe(&plan)?
+            } else if p.get("recipe_request").is_some() || p.get("recipe").is_some() {
+                let req =
+                    parse_recipe_request_from_dispatch(keyword, bbox, start_date, end_date, &p)?;
+                let plan = recipes::plan_scientific_recipe(&req)?;
+                reproduce_script::render_reproducible_script_for_recipe(&plan)?
+            } else {
+                let mut parsed: GeeCloudAnalyzeParams = serde_json::from_value(p.clone())
+                    .map_err(|e| format!("REPRODUCE_SCRIPT_INVALID_PARAMS: {e}"))?;
+                if parsed.asset_id.is_none() {
+                    parsed.asset_id = keyword.map(str::to_owned);
+                }
+                if parsed.bbox.is_none() {
+                    parsed.bbox = bbox;
+                }
+                if parsed.start_date.is_none() {
+                    parsed.start_date = start_date.map(str::to_owned);
+                }
+                if parsed.end_date.is_none() {
+                    parsed.end_date = end_date.map(str::to_owned);
+                }
+                reproduce_script::render_reproducible_script_for_analyze(&parsed)?
+            };
+            Ok(json!({
+                "ok": true,
+                "dataset": "gee_reproduce_script",
+                "reproducible_script": repro.script,
+                "reproducible_script_sha256": repro.script_sha256,
+                "reproducible_script_filename": repro.suggested_filename,
+                "line_count": repro.line_count,
+                "summary": repro.summary,
+                "zero_secret_verified": repro.zero_secret_verified,
+            }))
+        }
         "gee_restyle_layer" => {
             let art_id = p["artifact_id"]
                 .as_str()
@@ -6648,6 +8033,8 @@ pub fn dispatch_gee_geodata_query_scoped(
                         unit: "".to_owned(),
                         stats: out["result"].clone(),
                         data_layer_record: None,
+                        reproducible_script: None,
+                        reproducible_script_sha256: None,
                         healing_log: serde_json::from_value(out["healing_log"].clone())
                             .unwrap_or_default(),
                         estimated_eecu_seconds: None,
@@ -6686,6 +8073,7 @@ pub fn sanitize_for_agent_trace(raw: &Value) -> Value {
                     "preview_data_url"
                         | "before_preview_data_url"
                         | "after_preview_data_url"
+                        | "reproducible_script"
                         | "tile_url_template"
                         | "before_tile_url_template"
                         | "after_tile_url_template"
@@ -8080,6 +9468,96 @@ mod tests {
         .expect("advisor verify");
         assert_eq!(adv_ver["catalog_found"], true);
 
+        // 9. Dispatch routes `gee_recipe_plan`, `gee_reproduce_script`, and fail-closed `gee_recipe_execute`
+        let recipe_req = json!({
+            "recipe": "flood_mapping",
+            "bbox": [117.15, 31.70, 117.45, 31.95],
+            "pre_start_date": "2025-05-01",
+            "pre_end_date": "2025-06-15",
+            "post_start_date": "2025-07-01",
+            "post_end_date": "2025-07-15"
+        });
+        let planned = dispatch_gee_geodata_query(
+            &tmp,
+            "gee_recipe_plan",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&recipe_req),
+        )
+        .expect("gee_recipe_plan dispatches");
+        assert_eq!(planned["ok"], true);
+        assert_eq!(planned["zero_secret_verified"], true);
+        assert!(planned["reproducible_script"]
+            .as_str()
+            .unwrap()
+            .contains("COPERNICUS/S1_GRD"));
+
+        let repro_from_plan = dispatch_gee_geodata_query(
+            &tmp,
+            "gee_reproduce_script",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({ "recipe_plan": planned["plan"] })),
+        )
+        .expect("gee_reproduce_script from recipe_plan");
+        assert_eq!(
+            repro_from_plan["reproducible_script_sha256"],
+            planned["reproducible_script_sha256"]
+        );
+
+        let repro_from_analyze = dispatch_gee_geodata_query(
+            &tmp,
+            "gee_reproduce_script",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({
+                "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                "operation": "index",
+                "index_name": "NDVI",
+                "bbox": [117.15, 31.70, 117.45, 31.95],
+                "start_date": "2025-05-01",
+                "end_date": "2025-09-30"
+            })),
+        )
+        .expect("gee_reproduce_script from analyze params");
+        assert_eq!(repro_from_analyze["zero_secret_verified"], true);
+
+        // `gee_recipe_execute` validates recipe fail-closed before touching credentials/network
+        let bad_exec = dispatch_gee_geodata_query(
+            &tmp,
+            "gee_recipe_execute",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({
+                "recipe": "flood_mapping",
+                "bbox": [117.15, 31.70, 117.45, 31.95],
+                "pre_start_date": "2010-05-01",
+                "pre_end_date": "2010-06-01",
+                "post_start_date": "2010-07-01",
+                "post_end_date": "2010-07-15"
+            })),
+        );
+        assert!(bad_exec
+            .unwrap_err()
+            .contains("RECIPE_DATE_BEFORE_SENSOR_LAUNCH"));
+
+        let safe_planned = sanitize_for_agent_trace(&planned);
+        assert!(safe_planned.get("reproducible_script").is_none());
+        insar_agent::run::safe_value(&safe_planned)
+            .expect("sanitized recipe plan must pass safe_value");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -8106,6 +9584,8 @@ mod tests {
             unit: "NDVI".to_owned(),
             stats: json!({"mean": 0.42}),
             data_layer_record: None,
+            reproducible_script: None,
+            reproducible_script_sha256: None,
             healing_log: Vec::new(),
             estimated_eecu_seconds: None,
             expression_dag: None,
@@ -9835,5 +11315,177 @@ mod tests {
             "deleted session directory must not be recreated by in-flight restyle"
         );
         assert!(load_session_gee_artifact(&tmp, sid_race, "art-race-1").is_err());
+    }
+
+    #[test]
+    fn unit_compound_recipe_dags_and_exact_step_days_match_runtime_and_script() {
+        let aoi = [117.15, 31.70, 117.45, 31.95];
+
+        // 1. FloodMapping compound DAG includes JRC permanent water, DEM 30m slope, focalMedian, and area masks
+        let flood_plan = recipes::plan_scientific_recipe(&recipes::RecipeRequest {
+            recipe: "flood_mapping".into(),
+            bbox: aoi,
+            pre_start_date: Some("2025-05-01".into()),
+            pre_end_date: Some("2025-06-15".into()),
+            post_start_date: Some("2025-07-01".into()),
+            post_end_date: Some("2025-07-15".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let flood_bundle = build_compound_recipe_dag(&flood_plan).unwrap();
+        let flood_json = flood_bundle
+            .eb
+            .clone()
+            .build(&flood_bundle.primary_node)
+            .to_string();
+        let flood_area_names: Vec<&str> = flood_bundle
+            .area_masks
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let flood_mask_json = flood_bundle
+            .eb
+            .clone()
+            .build(&flood_bundle.area_masks[0].1)
+            .to_string();
+        assert_eq!(
+            flood_area_names,
+            vec!["flooded_area_km2", "permanent_water_excluded_km2"]
+        );
+        assert!(flood_json.contains("Image.focalMedian"));
+        assert!(flood_json.contains("transmitterReceiverPolarisation"));
+        assert!(flood_mask_json.contains("JRC/GSW1_4/GlobalSurfaceWater"));
+        assert!(flood_mask_json.contains("COPERNICUS/DEM/GLO30"));
+        assert!(flood_mask_json.contains("Image.setDefaultProjection"));
+        assert!(flood_mask_json.contains("Terrain.slope"));
+
+        // 2. WildfireSeverity (RdNBR) masks invalid pixels and uses RdNBR area metrics
+        let fire_plan = recipes::plan_scientific_recipe(&recipes::RecipeRequest {
+            recipe: "wildfire_severity".into(),
+            bbox: aoi,
+            asset_id: Some("LANDSAT/LC09/C02/T1_L2".into()),
+            pre_start_date: Some("2024-05-01".into()),
+            pre_end_date: Some("2024-06-15".into()),
+            post_start_date: Some("2024-08-01".into()),
+            post_end_date: Some("2024-09-15".into()),
+            use_rdnbr: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        let fire_bundle = build_compound_recipe_dag(&fire_plan).unwrap();
+        let fire_mask_json = fire_bundle
+            .eb
+            .clone()
+            .build(&fire_bundle.area_masks[0].1)
+            .to_string();
+        assert_eq!(fire_bundle.primary_band, "RdNBR");
+        assert!(fire_mask_json.contains("Image.mask"));
+        assert!(fire_mask_json.contains("Image.updateMask"));
+        assert!(fire_mask_json.contains("0.069"));
+        assert!(fire_mask_json.contains("0.316"));
+        assert!(fire_mask_json.contains("0.641"));
+        assert!(fire_bundle
+            .area_masks
+            .iter()
+            .any(|(k, _)| k == "moderate_severity_km2"));
+
+        // 3. UrbanExpansion computes NDBI + NDVI built-up mask & expansion
+        let urban_plan = recipes::plan_scientific_recipe(&recipes::RecipeRequest {
+            recipe: "urban_expansion".into(),
+            bbox: aoi,
+            pre_start_date: Some("2020-05-01".into()),
+            pre_end_date: Some("2020-09-30".into()),
+            post_start_date: Some("2025-05-01".into()),
+            post_end_date: Some("2025-09-30".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let urban_bundle = build_compound_recipe_dag(&urban_plan).unwrap();
+        let urban_exp_json = urban_bundle
+            .eb
+            .clone()
+            .build(&urban_bundle.area_masks[2].1)
+            .to_string();
+        assert_eq!(urban_bundle.primary_band, "delta_NDBI");
+        assert!(urban_exp_json.contains("NDVI"));
+        assert!(urban_exp_json.contains("NDBI"));
+
+        // 4. DroughtNdviAnomaly applies DOY calendarRange + per-year seasonal median + stdDev
+        let drought_plan = recipes::plan_scientific_recipe(&recipes::RecipeRequest {
+            recipe: "drought_ndvi_anomaly".into(),
+            bbox: aoi,
+            baseline_start_date: Some("2019-06-01".into()),
+            baseline_end_date: Some("2023-08-31".into()),
+            start_date: Some("2024-06-01".into()),
+            end_date: Some("2024-08-31".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let drought_bundle = build_compound_recipe_dag(&drought_plan).unwrap();
+        let drought_json = drought_bundle
+            .eb
+            .clone()
+            .build(&drought_bundle.primary_node)
+            .to_string();
+        assert_eq!(drought_bundle.primary_band, "NDVI_zscore");
+        assert!(drought_json.contains("Filter.calendarRange"));
+        assert!(drought_json.contains("day_of_year"));
+        assert!(drought_json.contains("Reducer.stdDev"));
+        assert!(drought_json.contains("scene_count"));
+
+        // 5. CropPhenologyComposite builds multi-window collection filtered by scene_count > 0
+        let crop_plan = recipes::plan_scientific_recipe(&recipes::RecipeRequest {
+            recipe: "crop_phenology_composite".into(),
+            bbox: aoi,
+            start_date: Some("2025-03-01".into()),
+            end_date: Some("2025-09-30".into()),
+            phenology_index: Some("EVI".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let crop_bundle = build_compound_recipe_dag(&crop_plan).unwrap();
+        let crop_json = crop_bundle
+            .eb
+            .clone()
+            .build(&crop_bundle.primary_node)
+            .to_string();
+        assert!(crop_json.contains("ImageCollection.fromImages"));
+        assert!(crop_json.contains("scene_count"));
+        assert_eq!(crop_bundle.area_masks.len(), 2);
+
+        // 6. SurfaceWaterChange uses DEM 30m slope mask and tracks gain/loss
+        let water_plan = recipes::plan_scientific_recipe(&recipes::RecipeRequest {
+            recipe: "surface_water_change".into(),
+            bbox: aoi,
+            pre_start_date: Some("2020-04-01".into()),
+            pre_end_date: Some("2020-06-30".into()),
+            post_start_date: Some("2025-04-01".into()),
+            post_end_date: Some("2025-06-30".into()),
+            water_index: Some("MNDWI".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let water_bundle = build_compound_recipe_dag(&water_plan).unwrap();
+        let water_json = water_bundle
+            .eb
+            .clone()
+            .build(&water_bundle.primary_node)
+            .to_string();
+        assert!(water_json.contains("COPERNICUS/DEM/GLO30"));
+        assert!(water_json.contains("Terrain.slope"));
+        assert!(water_json.contains("Image.setDefaultProjection"));
+
+        // 7. build_time_series_windows honors exact step_days=30 on non-dividing 2025-01-01..2025-04-11
+        let s = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let e = chrono::NaiveDate::from_ymd_opt(2025, 4, 11).unwrap();
+        assert_eq!(
+            build_time_series_windows(s, e, Some(30), None),
+            vec![
+                ("2025-01-01".to_owned(), "2025-01-31".to_owned()),
+                ("2025-01-31".to_owned(), "2025-03-02".to_owned()),
+                ("2025-03-02".to_owned(), "2025-04-01".to_owned()),
+                ("2025-04-01".to_owned(), "2025-04-11".to_owned()),
+            ]
+        );
     }
 }

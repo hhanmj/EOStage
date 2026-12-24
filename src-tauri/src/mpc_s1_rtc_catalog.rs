@@ -1319,32 +1319,13 @@ pub(crate) fn execute_mpc_s1_rtc_query_with_hooks(
             }
         })?
     } else {
-        let resp = execute_ssrf_guarded_get(
+        download_ssrf_guarded_resumable_to_validated_dest(
             app_data_dir,
             &signed_url,
-            None,
             None,
             Some(is_trusted_mpc_blob_host),
             allow_debug_loopback,
             600,
-            "MPC_S1_RTC_DOWNLOAD",
-        )
-        .map_err(|e| {
-            format!(
-                "MPC_S1_RTC_DOWNLOAD_FAILED: {}",
-                sanitize_mpc_error_text(&e)
-            )
-        })?
-        .error_for_status()
-        .map_err(|e| {
-            format!(
-                "MPC_S1_RTC_HTTP_ERROR ({}): {}",
-                sanitize_url_without_query(&signed_url),
-                sanitize_mpc_error_text(&e.without_url().to_string())
-            )
-        })?;
-        stream_http_to_validated_dest(
-            resp,
             &dest,
             MAX_SCIENCE_DOWNLOAD_BYTES,
             &format!("MPC_S1_RTC_DOWNLOAD ({}/{item_id})", parsed.polarization.upper()),

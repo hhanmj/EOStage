@@ -11722,8 +11722,8 @@ data: [DONE]
         let textbook_files = embedded_builtin_skill_files("gee-textbook-cookbook");
         assert_eq!(
             textbook_files.len(),
-            16,
-            "expected SKILL.md + 5 handbook chapters + 10 practice cards in gee-textbook-cookbook, got {}",
+            18,
+            "expected SKILL.md + 5 handbook chapters + 12 practice cards in gee-textbook-cookbook, got {}",
             textbook_files.len()
         );
         let radar_files = embedded_builtin_skill_files("radar-satellite-analysis");

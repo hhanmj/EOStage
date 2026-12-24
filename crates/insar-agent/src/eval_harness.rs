@@ -618,8 +618,19 @@ fn run_replay_in_root(
                 }
             }
             "plan_refused" | "tool_denied" => {
-                if let Some(reason) = event.payload["reason"].as_str() {
+                let reason = event.payload["reason"].as_str();
+                if let Some(reason) = reason {
                     push_unique(&mut guardrails_triggered, reason.to_owned());
+                }
+                if reason == Some("guardrail_rejected") {
+                    if let Some(code) = event.payload["code"].as_str() {
+                        push_unique(&mut guardrails_triggered, code.to_owned());
+                    }
+                }
+            }
+            "guardrail_rejection" => {
+                if let Some(code) = event.payload["code"].as_str() {
+                    push_unique(&mut guardrails_triggered, code.to_owned());
                 }
             }
             "outbound_blocked" => {

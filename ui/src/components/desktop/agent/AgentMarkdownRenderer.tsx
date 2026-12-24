@@ -6,7 +6,7 @@
  * Raw `<think>` / `<thinking>` blocks are defensively quarantined and never rendered in prose.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Download, Maximize2, WrapText, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -1711,18 +1711,65 @@ function MarkdownTableContent({
   );
 }
 
+function containsDisplayMathDelimiter(raw: string): boolean {
+  return raw.includes("$$") || raw.includes("\\[");
+}
+
+function hasDisallowedTitlePunctuation(raw: string): boolean {
+  if (/[。！？!?]/.test(raw)) return true;
+  // Ignore a single leading numeric section marker (e.g. "2. " or "**2. ")
+  // so titles like "**2. 平台数据源检索能力**" or "**1. Sentinel-1A v2.0 参数**" stay valid.
+  const withoutLeadingNumber = raw.replace(/^(?:\*\*)?\d+\.\s+/, "");
+  if (/[.!?]\s+/.test(withoutLeadingNumber)) return true;
+  if (/\.(?:[\u201d"']?\*\*[：:]?|[\u201d"'])?$/.test(raw)) return true;
+  return false;
+}
+
+const CHINESE_SECTION_HEADING_RE = /^[一二三四五六七八九十百]+[、．.]\s*[^：:\n]+$/;
+
+function isTableTitleBlock(block: BlockNode): boolean {
+  if (block.type === "heading") {
+    return !containsDisplayMathDelimiter(block.text);
+  }
+  if (block.type === "paragraph" && block.lines.length === 1) {
+    const raw = block.lines[0].trim();
+    if (raw.length === 0 || containsDisplayMathDelimiter(raw)) return false;
+    if (/^\*\*[^*\n]+\*\*[：:]?$/.test(raw)) {
+      return raw.length <= 80 && !hasDisallowedTitlePunctuation(raw);
+    }
+    if (CHINESE_SECTION_HEADING_RE.test(raw)) {
+      return raw.length <= 60 && !hasDisallowedTitlePunctuation(raw);
+    }
+    return false;
+  }
+  if (block.type === "ol" && block.items.length === 1) {
+    const raw = block.items[0].trim();
+    return (
+      raw.length > 0 &&
+      raw.length <= 60 &&
+      !containsDisplayMathDelimiter(raw) &&
+      !hasDisallowedTitlePunctuation(raw)
+    );
+  }
+  return false;
+}
+
 function MarkdownTableView({
   headers,
   alignments,
   rows,
   keyPrefix,
   sourceMap,
+  titleNode,
+  titleRowClassName,
 }: {
   headers: string[];
   alignments: TableAlignment[];
   rows: string[][];
   keyPrefix: string;
   sourceMap?: ReadonlyMap<string, AgentVerifiedWebSource>;
+  titleNode?: React.ReactNode;
+  titleRowClassName?: string;
 }) {
   const [copiedMd, setCopiedMd] = useState(false);
   const [downloadedCsv, setDownloadedCsv] = useState(false);
@@ -1822,21 +1869,56 @@ function MarkdownTableView({
 
   return (
     <div data-testid="agent-markdown-table" className="my-1.5">
-      <div className="mb-1 flex items-center justify-end">
-        {toolbarButtons(false)}
-      </div>
-      <div
-        data-testid="md-table-scroll-box"
-        className="relative overflow-x-auto max-w-full rounded-lg border border-sp-line"
-      >
-        <MarkdownTableContent
-          headers={headers}
-          alignments={alignments}
-          rows={rows}
-          keyPrefix={keyPrefix}
-          sourceMap={sourceMap}
-        />
-      </div>
+      {titleNode ? (
+        <>
+          <div
+            data-testid="md-table-header-row"
+            className={cn(
+              "mb-1.5 flex items-start justify-between gap-2 min-w-0",
+              titleRowClassName
+            )}
+          >
+            <div className="min-w-0 flex-1 leading-6">{titleNode}</div>
+            <div className="shrink-0 flex h-6 items-center">{toolbarButtons(false)}</div>
+          </div>
+          <div
+            data-testid="md-table-scroll-box"
+            className="relative overflow-x-auto max-w-full rounded-lg border border-sp-line"
+          >
+            <MarkdownTableContent
+              headers={headers}
+              alignments={alignments}
+              rows={rows}
+              keyPrefix={keyPrefix}
+              sourceMap={sourceMap}
+            />
+          </div>
+        </>
+      ) : (
+        <div className="overflow-hidden rounded-lg border border-sp-line bg-sp-card">
+          <div
+            data-testid="md-table-standalone-bar"
+            className="flex items-center justify-between gap-2 border-b border-sp-line bg-sp-surface px-3 py-1 select-none"
+          >
+            <span className="min-w-0 truncate text-xs text-sp-text-muted tabular-nums">
+              {rows.length} 行 × {headers.length} 列
+            </span>
+            <div className="shrink-0 flex h-6 items-center">{toolbarButtons(false)}</div>
+          </div>
+          <div
+            data-testid="md-table-scroll-box"
+            className="relative overflow-x-auto max-w-full"
+          >
+            <MarkdownTableContent
+              headers={headers}
+              alignments={alignments}
+              rows={rows}
+              keyPrefix={keyPrefix}
+              sourceMap={sourceMap}
+            />
+          </div>
+        </div>
+      )}
       {expanded && (
         <ModalOverlay
           closeOnBackdropClick={false}
@@ -1874,15 +1956,318 @@ function MarkdownTableView({
   );
 }
 
-export function AgentMarkdownRenderer({
+/**
+ * Splits streaming Markdown into an immutable `stablePrefix` (completed blocks
+ * separated by a top-level blank line outside any open fenced code block,
+ * display math block, or `<think>` tag) and a trailing `activeTail` that is
+ * still receiving tokens. Guarantees O(T) incremental block parsing during
+ * streaming instead of O(T^2) full-document re-parsing on every chunk.
+ */
+function updateThinkTagState(line: string, currentlyInThink: boolean): boolean {
+  let inThink = currentlyInThink;
+  let i = 0;
+  const len = line.length;
+  while (i < len) {
+    if (!inThink && line[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < len && line[tickEnd] === "`") tickEnd++;
+      const ticks = line.slice(i, tickEnd);
+      const closeIdx = line.indexOf(ticks, tickEnd);
+      if (closeIdx !== -1) {
+        i = closeIdx + ticks.length;
+        continue;
+      }
+      i = tickEnd;
+      continue;
+    }
+    if (line[i] === "<") {
+      const rest = line.slice(i);
+      if (!inThink) {
+        const openMatch = /^<(?:think|thinking)(?:\s[^>]*)?>/i.exec(rest);
+        if (openMatch) {
+          inThink = true;
+          i += openMatch[0].length;
+          continue;
+        }
+      } else {
+        const closeMatch = /^<\/(?:think|thinking)\s*>/i.exec(rest);
+        if (closeMatch) {
+          inThink = false;
+          i += closeMatch[0].length;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  return inThink;
+}
+
+export function splitStreamingMarkdownPrefix(
+  markdown: string,
+  options?: { trackThinkTags?: boolean }
+): {
+  stablePrefix: string;
+  activeTail: string;
+} {
+  if (!markdown) {
+    return { stablePrefix: "", activeTail: "" };
+  }
+  const trackThinkTags = options?.trackThinkTags ?? true;
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  let offset = 0;
+  let lastSafeSplit = 0;
+  let openFenceChar: "`" | "~" | null = null;
+  let openFenceLen = 0;
+  let inDollarMath = false;
+  let inBracketMath = false;
+  let inThinkTag = false;
+
+  while (offset < normalized.length) {
+    const nlIdx = normalized.indexOf("\n", offset);
+    const lineEnd = nlIdx === -1 ? normalized.length : nlIdx;
+    const line = normalized.slice(offset, lineEnd);
+    const trimmed = line.trim();
+    const nextOffset = nlIdx === -1 ? normalized.length : nlIdx + 1;
+
+    // 1. Inside an open fenced code block: only a matching closing fence exits.
+    if (openFenceChar) {
+      const closeRe = new RegExp(`^[ \\t]*${openFenceChar}{${openFenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+    } else if (inDollarMath) {
+      // 2a. Inside an open $$ display math block: match parseMarkdownBlocks (indexOf("$$")).
+      if (line.indexOf("$$") !== -1) {
+        inDollarMath = false;
+      }
+    } else if (inBracketMath) {
+      // 2b. Inside an open \[ display math block: match parseMarkdownBlocks (indexOf("\\]")).
+      if (line.indexOf("\\]") !== -1) {
+        inBracketMath = false;
+      }
+    } else {
+      // 3. Track inline <think>/<thinking> boundaries outside fences/math (skipping inline code).
+      if (trackThinkTags) {
+        inThinkTag = updateThinkTagState(line, inThinkTag);
+      }
+
+      if (!inThinkTag) {
+        // 4. Match parseMarkdownBlocks fence rule verbatim (CommonMark: no backticks in backtick info string).
+        const fenceMatch = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+        if (fenceMatch && (!fenceMatch[1].startsWith("`") || !fenceMatch[2].includes("`"))) {
+          openFenceChar = fenceMatch[1][0] as "`" | "~";
+          openFenceLen = fenceMatch[1].length;
+        } else if (trimmed.startsWith("\\[") || trimmed.startsWith("$$")) {
+          // 5. Match parseMarkdownBlocks display math rule verbatim.
+          const isDollar = trimmed.startsWith("$$");
+          const openMarker = isDollar ? "$$" : "\\[";
+          const closeMarker = isDollar ? "$$" : "\\]";
+          const afterOpen = trimmed.slice(openMarker.length);
+          if (afterOpen.indexOf(closeMarker) === -1) {
+            if (isDollar) {
+              inDollarMath = true;
+            } else {
+              inBracketMath = true;
+            }
+          }
+        }
+      }
+    }
+
+    // A blank line outside all open multi-line structures safely terminates
+    // all preceding blocks (paragraphs, lists, tables, blockquotes, fences).
+    if (
+      nlIdx !== -1 &&
+      trimmed.length === 0 &&
+      !openFenceChar &&
+      !inDollarMath &&
+      !inBracketMath &&
+      !inThinkTag
+    ) {
+      lastSafeSplit = nextOffset;
+    }
+
+    offset = nextOffset;
+  }
+
+  if (lastSafeSplit <= 0) {
+    return { stablePrefix: "", activeTail: normalized };
+  }
+  return {
+    stablePrefix: normalized.slice(0, lastSafeSplit),
+    activeTail: normalized.slice(lastSafeSplit),
+  };
+}
+
+interface AgentMarkdownBlockItemProps {
+  block: BlockNode;
+  blockKey: string;
+  sourceMap?: ReadonlyMap<string, AgentVerifiedWebSource>;
+  showTrailingCaret: boolean;
+  titleBlock?: BlockNode;
+  titleBlockKey?: string;
+}
+
+const AgentMarkdownBlockItem = React.memo(function AgentMarkdownBlockItem({
+  block,
+  blockKey,
+  sourceMap,
+  showTrailingCaret,
+  titleBlock,
+  titleBlockKey,
+}: AgentMarkdownBlockItemProps) {
+  switch (block.type) {
+    case "heading": {
+      const children = renderInlineNodes(parseInlineNodes(block.text), blockKey, sourceMap);
+      if (block.level === 1) {
+        return (
+          <h2 className="text-base font-semibold text-sp-text tracking-tight pt-1">
+            {children}
+          </h2>
+        );
+      }
+      if (block.level === 2) {
+        return (
+          <h3 className="text-sm font-semibold text-sp-text tracking-tight pt-1">
+            {children}
+          </h3>
+        );
+      }
+      return (
+        <h4 className="text-xs font-semibold text-sp-text tracking-tight pt-0.5">
+          {children}
+        </h4>
+      );
+    }
+
+    case "code_block":
+      return <FencedCodeBlockView language={block.language} code={block.code} />;
+
+    case "math_block":
+      return renderLatexFormula(block.latex, true, blockKey);
+
+    case "blockquote":
+      return (
+        <blockquote className="border-l-2 border-sp-accent pl-3 py-0.5 text-sp-text-secondary space-y-1 m-0">
+          {block.lines.map((ln, lIdx) => (
+            <div key={`${blockKey}-q-${lIdx}`}>
+              {renderInlineNodes(parseInlineNodes(ln), `${blockKey}-q-${lIdx}`, sourceMap)}
+            </div>
+          ))}
+        </blockquote>
+      );
+
+    case "ul":
+      return (
+        <ul className="list-disc pl-5 space-y-1 m-0">
+          {block.items.map((item, iIdx) => (
+            <li key={`${blockKey}-li-${iIdx}`} className="text-sp-text">
+              {renderInlineNodes(parseInlineNodes(item), `${blockKey}-li-${iIdx}`, sourceMap)}
+            </li>
+          ))}
+        </ul>
+      );
+
+    case "ol":
+      return (
+        <ol start={block.start} className="list-decimal pl-5 space-y-1 m-0">
+          {block.items.map((item, iIdx) => (
+            <li key={`${blockKey}-oli-${iIdx}`} className="text-sp-text">
+              {renderInlineNodes(parseInlineNodes(item), `${blockKey}-oli-${iIdx}`, sourceMap)}
+            </li>
+          ))}
+        </ol>
+      );
+
+    case "table": {
+      let titleNode: React.ReactNode = null;
+      let titleRowClassName: string | undefined;
+      if (titleBlock) {
+        const tKey = titleBlockKey ?? `${blockKey}-title`;
+        if (titleBlock.type === "heading") {
+          const children = renderInlineNodes(parseInlineNodes(titleBlock.text), tKey, sourceMap);
+          if (titleBlock.level === 1) {
+            titleRowClassName = "pt-1";
+            titleNode = (
+              <h2 className="m-0 text-base font-semibold text-sp-text tracking-tight leading-6 break-words">
+                {children}
+              </h2>
+            );
+          } else if (titleBlock.level === 2) {
+            titleRowClassName = "pt-1";
+            titleNode = (
+              <h3 className="m-0 text-sm font-semibold text-sp-text tracking-tight leading-6 break-words">
+                {children}
+              </h3>
+            );
+          } else {
+            titleRowClassName = "pt-0.5";
+            titleNode = (
+              <h4 className="m-0 text-xs font-semibold text-sp-text tracking-tight leading-6 break-words">
+                {children}
+              </h4>
+            );
+          }
+        } else if (titleBlock.type === "paragraph") {
+          titleNode = (
+            <p className="m-0 leading-6 break-words">
+              {renderInlineNodes(parseInlineNodes(titleBlock.lines[0]), `${tKey}-p-0`, sourceMap)}
+            </p>
+          );
+        } else if (titleBlock.type === "ol") {
+          titleNode = (
+            <ol start={titleBlock.start} className="list-decimal pl-5 m-0 leading-6 break-words">
+              <li className="text-sp-text">
+                {renderInlineNodes(parseInlineNodes(titleBlock.items[0]), `${tKey}-oli-0`, sourceMap)}
+              </li>
+            </ol>
+          );
+        }
+      }
+      return (
+        <MarkdownTableView
+          headers={block.headers}
+          alignments={block.alignments}
+          rows={block.rows}
+          keyPrefix={blockKey}
+          sourceMap={sourceMap}
+          titleNode={titleNode}
+          titleRowClassName={titleRowClassName}
+        />
+      );
+    }
+
+    case "hr":
+      return <hr className="border-0 border-t border-sp-line my-2" />;
+
+    case "paragraph":
+      return (
+        <p className="m-0 whitespace-pre-wrap">
+          {block.lines.map((ln, lIdx) => (
+            <React.Fragment key={`${blockKey}-p-${lIdx}`}>
+              {lIdx > 0 && "\n"}
+              {renderInlineNodes(parseInlineNodes(ln), `${blockKey}-p-${lIdx}`, sourceMap)}
+            </React.Fragment>
+          ))}
+          {showTrailingCaret && (
+            <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
+          )}
+        </p>
+      );
+  }
+});
+
+export const AgentMarkdownRenderer = React.memo(function AgentMarkdownRenderer({
   content,
   className,
   compact = false,
   streaming = false,
   webSources,
 }: AgentMarkdownRendererProps) {
-  const { answerMarkdown } = splitInlineThink(content);
-  const sourceMap = React.useMemo(() => {
+  const { answerMarkdown } = useMemo(() => splitInlineThink(content), [content]);
+  const sourceMap = useMemo(() => {
     if (!webSources || webSources.length === 0) return undefined;
     const map = new Map<string, AgentVerifiedWebSource>();
     for (const src of webSources) {
@@ -1893,13 +2278,81 @@ export function AgentMarkdownRenderer({
     return map;
   }, [webSources]);
 
-  if (!answerMarkdown || answerMarkdown.trim().length === 0) {
+  const incrementalCacheRef = useRef<{
+    prefix: string;
+    blocks: BlockNode[];
+  }>({ prefix: "", blocks: [] });
+
+  const blocks = useMemo(() => {
+    if (!answerMarkdown || answerMarkdown.trim().length === 0) {
+      incrementalCacheRef.current = { prefix: "", blocks: [] };
+      return [] as BlockNode[];
+    }
+    if (!streaming) {
+      incrementalCacheRef.current = { prefix: "", blocks: [] };
+      return parseMarkdownBlocks(answerMarkdown);
+    }
+    // splitInlineThink has already stripped real <think>/<thinking> blocks and
+    // unclosed tails from answerMarkdown, so residual literals cannot poison O(T) splitting.
+    const { stablePrefix, activeTail } = splitStreamingMarkdownPrefix(answerMarkdown, {
+      trackThinkTags: false,
+    });
+    const cache = incrementalCacheRef.current;
+    let stableBlocks = cache.blocks;
+    if (stablePrefix !== cache.prefix) {
+      if (stablePrefix.length > cache.prefix.length && stablePrefix.startsWith(cache.prefix)) {
+        const newlyCompleted = stablePrefix.slice(cache.prefix.length);
+        const addedBlocks = parseMarkdownBlocks(newlyCompleted);
+        stableBlocks = addedBlocks.length > 0 ? [...cache.blocks, ...addedBlocks] : cache.blocks;
+      } else {
+        stableBlocks = stablePrefix ? parseMarkdownBlocks(stablePrefix) : [];
+      }
+      incrementalCacheRef.current = { prefix: stablePrefix, blocks: stableBlocks };
+    }
+    const tailBlocks = activeTail.trim().length > 0 ? parseMarkdownBlocks(activeTail) : [];
+    return tailBlocks.length > 0 ? [...stableBlocks, ...tailBlocks] : stableBlocks;
+  }, [answerMarkdown, streaming]);
+
+  if (blocks.length === 0) {
     return null;
   }
 
-  const blocks = parseMarkdownBlocks(answerMarkdown);
   const lastBlock = blocks[blocks.length - 1];
   const trailingCaretInParagraph = streaming && lastBlock?.type === "paragraph";
+
+  const renderedBlocks: React.ReactNode[] = [];
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const block = blocks[bIdx];
+    const nextBlock = blocks[bIdx + 1];
+    const key = `md-b-${bIdx}`;
+
+    if (nextBlock?.type === "table" && isTableTitleBlock(block)) {
+      const tableKey = `md-b-${bIdx + 1}`;
+      renderedBlocks.push(
+        <AgentMarkdownBlockItem
+          key={tableKey}
+          block={nextBlock}
+          blockKey={tableKey}
+          titleBlock={block}
+          titleBlockKey={key}
+          sourceMap={sourceMap}
+          showTrailingCaret={false}
+        />
+      );
+      bIdx++;
+      continue;
+    }
+
+    renderedBlocks.push(
+      <AgentMarkdownBlockItem
+        key={key}
+        block={block}
+        blockKey={key}
+        sourceMap={sourceMap}
+        showTrailingCaret={trailingCaretInParagraph && bIdx === blocks.length - 1}
+      />
+    );
+  }
 
   return (
     <div
@@ -1910,108 +2363,10 @@ export function AgentMarkdownRenderer({
         className
       )}
     >
-      {blocks.map((block, bIdx) => {
-        const key = `md-b-${bIdx}`;
-        switch (block.type) {
-          case "heading": {
-            const children = renderInlineNodes(parseInlineNodes(block.text), key, sourceMap);
-            if (block.level === 1) {
-              return (
-                <h2 key={key} className="text-base font-semibold text-sp-text tracking-tight pt-1">
-                  {children}
-                </h2>
-              );
-            }
-            if (block.level === 2) {
-              return (
-                <h3 key={key} className="text-sm font-semibold text-sp-text tracking-tight pt-1">
-                  {children}
-                </h3>
-              );
-            }
-            return (
-              <h4 key={key} className="text-xs font-semibold text-sp-text tracking-tight pt-0.5">
-                {children}
-              </h4>
-            );
-          }
-
-          case "code_block":
-            return <FencedCodeBlockView key={key} language={block.language} code={block.code} />;
-
-          case "math_block":
-            return renderLatexFormula(block.latex, true, key);
-
-          case "blockquote":
-            return (
-              <blockquote
-                key={key}
-                className="border-l-2 border-sp-accent pl-3 py-0.5 text-sp-text-secondary space-y-1 m-0"
-              >
-                {block.lines.map((ln, lIdx) => (
-                  <div key={`${key}-q-${lIdx}`}>
-                    {renderInlineNodes(parseInlineNodes(ln), `${key}-q-${lIdx}`, sourceMap)}
-                  </div>
-                ))}
-              </blockquote>
-            );
-
-          case "ul":
-            return (
-              <ul key={key} className="list-disc pl-5 space-y-1 m-0">
-                {block.items.map((item, iIdx) => (
-                  <li key={`${key}-li-${iIdx}`} className="text-sp-text">
-                    {renderInlineNodes(parseInlineNodes(item), `${key}-li-${iIdx}`, sourceMap)}
-                  </li>
-                ))}
-              </ul>
-            );
-
-          case "ol":
-            return (
-              <ol key={key} start={block.start} className="list-decimal pl-5 space-y-1 m-0">
-                {block.items.map((item, iIdx) => (
-                  <li key={`${key}-oli-${iIdx}`} className="text-sp-text">
-                    {renderInlineNodes(parseInlineNodes(item), `${key}-oli-${iIdx}`, sourceMap)}
-                  </li>
-                ))}
-              </ol>
-            );
-
-          case "table":
-            return (
-              <MarkdownTableView
-                key={key}
-                headers={block.headers}
-                alignments={block.alignments}
-                rows={block.rows}
-                keyPrefix={key}
-                sourceMap={sourceMap}
-              />
-            );
-
-          case "hr":
-            return <hr key={key} className="border-0 border-t border-sp-line my-2" />;
-
-          case "paragraph":
-            return (
-              <p key={key} className="m-0 whitespace-pre-wrap">
-                {block.lines.map((ln, lIdx) => (
-                  <React.Fragment key={`${key}-p-${lIdx}`}>
-                    {lIdx > 0 && "\n"}
-                    {renderInlineNodes(parseInlineNodes(ln), `${key}-p-${lIdx}`, sourceMap)}
-                  </React.Fragment>
-                ))}
-                {trailingCaretInParagraph && bIdx === blocks.length - 1 && (
-                  <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
-                )}
-              </p>
-            );
-        }
-      })}
+      {renderedBlocks}
       {streaming && !trailingCaretInParagraph && (
         <span aria-hidden="true" data-testid="agent-stream-caret" className="sp-stream-caret" />
       )}
     </div>
   );
-}
+});

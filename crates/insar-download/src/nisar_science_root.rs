@@ -29,6 +29,15 @@ impl NisarScienceRoot {
             (BHOONIDHI_PROVIDER_ID, BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID) => {
                 Some(Self::Ssar)
             }
+            (NISAR_PROVIDER_ID, collection_id, profile_id)
+                if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_by_collection_and_profile(
+                    collection_id,
+                    profile_id,
+                )
+                .is_some_and(|spec| spec.supports_client_subset_v2) =>
+            {
+                Some(Self::Lsar)
+            }
             _ => None,
         }
     }
@@ -205,5 +214,50 @@ mod tests {
         let unknown = identity("unknown.provider", "unknown.collection", "unknown.profile");
         assert_eq!(NisarScienceRoot::from_source_identity(&mixed), None);
         assert_eq!(NisarScienceRoot::from_source_identity(&unknown), None);
+    }
+
+    #[test]
+    fn active_overlay_nisar_l_band_rslc_resolves_to_lsar_when_subset_enabled() {
+        use insar_core::control_plane_overlay::{
+            AllowlistedProviderEndpointId, NisarOverlayAvailability, NisarOverlayBand,
+            NisarOverlayProductType, NisarOverlayTier, NisarProductOverlayEntry, OverlayOperation,
+        };
+        use insar_provider::asf::nisar_catalog::{
+            apply_nisar_catalog_overlay, reset_nisar_catalog_to_embedded,
+        };
+
+        let custom = identity(
+            NISAR_PROVIDER_ID,
+            "C3999999999-ASF",
+            "asf.nisar.l.rslc.future.v1",
+        );
+        assert_eq!(NisarScienceRoot::from_source_identity(&custom), None);
+
+        let entry = NisarProductOverlayEntry {
+            operation: OverlayOperation::Upsert,
+            band: NisarOverlayBand::L,
+            product_type: NisarOverlayProductType::Rslc,
+            science_level: "L1".to_owned(),
+            tier: NisarOverlayTier::Validated,
+            short_name: "NISAR_L1_RSLC_FUTURE_V1".to_owned(),
+            collection_concept_id: Some("C3999999999-ASF".to_owned()),
+            availability: NisarOverlayAvailability::Available,
+            provider_endpoint_id: AllowlistedProviderEndpointId::AsfCmrUmm,
+            supports_client_subset_v2: true,
+            crid: Some("P05036".to_owned()),
+            product_specification_version: Some("1.6.0".to_owned()),
+            profile_id: Some("asf.nisar.l.rslc.future.v1".to_owned()),
+            temporal_start: Some("2026-10-21T00:00:00Z".to_owned()),
+            temporal_end: None,
+            deprecation_notice: None,
+            notes: None,
+        };
+        apply_nisar_catalog_overlay(std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(
+            NisarScienceRoot::from_source_identity(&custom),
+            Some(NisarScienceRoot::Lsar)
+        );
+        reset_nisar_catalog_to_embedded();
+        assert_eq!(NisarScienceRoot::from_source_identity(&custom), None);
     }
 }

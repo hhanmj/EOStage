@@ -17,6 +17,31 @@ export default defineConfig(({ command, mode }) => {
         "@": path.resolve(import.meta.dirname, "src"),
       },
     },
+    build: {
+      rollupOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: "vendor-react",
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: "vendor-maplibre",
+                test: /[\\/]node_modules[\\/](maplibre-gl|pmtiles)[\\/]/,
+                priority: 20,
+              },
+              {
+                name: "vendor-icons",
+                test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+                priority: 10,
+              },
+            ],
+          },
+        },
+      },
+    },
     server: {
       port: 5173,
       strictPort: true,
