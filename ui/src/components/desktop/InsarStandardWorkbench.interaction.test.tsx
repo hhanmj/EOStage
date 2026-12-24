@@ -2184,3 +2184,246 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.ok(drawerText.includes("0 行"));
   });
 });
+
+test("SOP-01 isolates progress/run state per project, prevents completion hijack, disables MintPy cancel, and clears blank-to-blank drafts", async () => {
+  setCurrentLocale("zh-CN");
+  const sop1Recipe = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+
+  let manifests: Record<string, InsarProjectManifest> = {
+    proj_a: {
+      schema_version: 1,
+      project_id: "proj_a",
+      name: "Project A",
+      root_dir: "/tmp/proj-a",
+      created_at: "2026-12-23T00:00:00Z",
+      updated_at: "2026-12-23T00:00:00Z",
+      active_recipe_id: "sop_01_local_dinsar",
+      active_l2_engine: "rust_local",
+      local_burst_inputs: null,
+      param_overrides: {},
+      runs: [],
+    },
+    proj_b: {
+      schema_version: 1,
+      project_id: "proj_b",
+      name: "Project B",
+      root_dir: "/tmp/proj-b",
+      created_at: "2026-12-23T00:00:00Z",
+      updated_at: "2026-12-23T00:00:00Z",
+      active_recipe_id: "sop_01_local_dinsar",
+      active_l2_engine: "rust_local",
+      local_burst_inputs: null,
+      param_overrides: {},
+      runs: [],
+    },
+  };
+
+  const makeInsp = (pid: string): InsarProjectInspection => ({
+    manifest: manifests[pid],
+    recipe: sop1Recipe,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: manifests[pid].root_dir,
+      scanned_at: "2026-12-23T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop1Recipe.nodes.map((n): StageQcReport => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status:
+        n.node_id === "l2_local_unwrap" || n.node_id === "l3_dinsar_geocode_qc"
+          ? "planned"
+          : "pending",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: { multilook_range: 10, multilook_azimuth: 2, write_rslc: true },
+  });
+
+  let emitProgress:
+    | ((evt: {
+        project_id: string;
+        stage: string;
+        message: string;
+        progress_pct: number;
+        elapsed_ms: number;
+      }) => void)
+    | null = null;
+  let resolveRunA: (() => void) | null = null;
+  const runAPromise = new Promise<void>((res) => {
+    resolveRunA = res;
+  });
+  let mintpyCancelCalls = 0;
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () =>
+      Object.values(manifests).map((m) => ({
+        project_id: m.project_id,
+        name: m.name,
+        root_dir: m.root_dir,
+        updated_at: m.updated_at,
+        exists_on_disk: true,
+      })),
+    openProject: async (req) => manifests[req.project_id ?? "proj_a"],
+    inspectProject: async (req) => makeInsp(req.project_id ?? "proj_a"),
+    updateRecipe: async (req) => {
+      const pid = req.project_id ?? "proj_a";
+      if (req.local_burst_inputs !== undefined) {
+        manifests = {
+          ...manifests,
+          [pid]: { ...manifests[pid], local_burst_inputs: req.local_burst_inputs },
+        };
+      }
+      return makeInsp(pid);
+    },
+    subscribeLocalBurstProgress: async (handler) => {
+      emitProgress = handler;
+      return () => {
+        emitProgress = null;
+      };
+    },
+    runLocalBurstIfg: async (req) => {
+      await runAPromise;
+      return {
+        output_dir: `${manifests[req.project_id ?? "proj_a"].root_dir}/03_Ifg_Stacks/pair`,
+        rslc_dir: null,
+        qc_report: {
+          schema_version: 1,
+          master_burst_id: "M",
+          secondary_burst_id: "S",
+          platform: "S1D",
+          subswath: "IW1",
+          polarization: "VV",
+          pass_direction: "Ascending",
+          master_date: "20261019",
+          secondary_date: "20261031",
+          radar_wavelength_m: 0.05546576,
+          multilook: [10, 2],
+          coherence_window: [10, 2],
+          output_shape: [746, 2131],
+          footprint_wgs84_bbox: [91.1, 33.4, 92.1, 33.8],
+          temporal_baseline_days: 12.0,
+          perp_baseline_m: -31.5,
+          parallel_baseline_m: -1.7,
+          master_orbit_source: "xml_annotation",
+          secondary_orbit_source: "xml_annotation",
+          dem_source: "xml_geogrid_fallback",
+          dem_coverage_ratio: 0,
+          mean_range_offset_px: 0.7,
+          mean_azimuth_offset_px: 0.1,
+          coreg_lut_max_residual_px: 1e-6,
+          warnings: ["NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED"],
+          valid_pixel_ratio: 0.9,
+          mean_coherence: 0.52,
+          median_coherence: 0.54,
+          p90_coherence: 0.76,
+          total_elapsed_ms: 4200,
+        },
+        wrapped_phase_preview_data_url: null,
+        coherence_preview_data_url: null,
+      };
+    },
+  });
+
+  const view = render(
+    React.createElement(InsarProcessingPage, {
+      scenes: [],
+      initialViewMode: "workbench",
+      onRequestCancelPipeline: () => {
+        mintpyCancelCalls += 1;
+      },
+    }),
+  );
+
+  // [m-1] Enter unsaved draft in blank Project A, switch to blank Project B -> draft must clear.
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-burst-input-master_tiff") !== null);
+  });
+  fireEvent.change(view.getByTestId("insar-burst-input-master_tiff"), {
+    target: { value: "/draft/only-in-a.tiff" },
+  });
+  fireEvent.click(view.getByTestId("insar-project-select"));
+  fireEvent.click(await waitFor(() => view.getByRole("option", { name: "Project B" })));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-project-select").textContent?.includes("Project B"));
+    assert.equal(
+      (view.getByTestId("insar-burst-input-master_tiff") as HTMLInputElement).value,
+      "",
+    );
+  });
+
+  // Switch back to Project A, bind valid files, start in-flight local burst run.
+  fireEvent.click(view.getByTestId("insar-project-select"));
+  fireEvent.click(await waitFor(() => view.getByRole("option", { name: "Project A" })));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-project-select").textContent?.includes("Project A"));
+    assert.ok(view.getByTestId("insar-burst-input-master_tiff") !== null);
+  });
+  fireEvent.change(view.getByTestId("insar-burst-input-master_tiff"), {
+    target: { value: "/a/m.tiff" },
+  });
+  fireEvent.change(view.getByTestId("insar-burst-input-master_xml"), {
+    target: { value: "/a/m.xml" },
+  });
+  fireEvent.change(view.getByTestId("insar-burst-input-secondary_tiff"), {
+    target: { value: "/a/s.tiff" },
+  });
+  fireEvent.change(view.getByTestId("insar-burst-input-secondary_xml"), {
+    target: { value: "/a/s.xml" },
+  });
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
+  fireEvent.click(await waitFor(() => view.getByTestId("insar-burst-run-btn")));
+
+  // [M-3] While SOP-01 local run is in-flight, topbar shows disabled Running spinner (NO Cancel Run).
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-pipeline-running-status") !== null);
+    assert.equal(view.queryByTestId("insar-pipeline-quick-cancel-btn"), null);
+  });
+
+  // [M-1] Emit progress for Project A, switch to Project B, emit another event for Project A.
+  emitProgress?.({
+    project_id: "proj_a",
+    stage: "coreg",
+    message: "Coregistering A",
+    progress_pct: 50,
+    elapsed_ms: 1200,
+  });
+  fireEvent.click(view.getByTestId("insar-project-select"));
+  fireEvent.click(await waitFor(() => view.getByRole("option", { name: "Project B" })));
+  emitProgress?.({
+    project_id: "proj_a",
+    stage: "ifg",
+    message: "Still running A",
+    progress_pct: 80,
+    elapsed_ms: 2400,
+  });
+
+  await waitFor(() => {
+    assert.equal(view.getByTestId("insar-project-select").textContent?.includes("Project B"), true);
+    const drawerB = view.getByTestId("insar-log-drawer").textContent ?? "";
+    assert.equal(drawerB.includes("Coregistering A"), false);
+    assert.equal(drawerB.includes("Still running A"), false);
+    assert.equal(view.queryByTestId("insar-pipeline-running-status"), null);
+  });
+
+  // Resolve Project A run -> must NOT hijack active view back to Project A.
+  resolveRunA?.();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(view.getByTestId("insar-project-select").textContent?.includes("Project B"), true);
+  assert.equal(mintpyCancelCalls, 0);
+
+  // Switch back to Project A -> verify Project A retained its own logs & completion line.
+  fireEvent.click(view.getByTestId("insar-project-select"));
+  fireEvent.click(await waitFor(() => view.getByRole("option", { name: "Project A" })));
+  fireEvent.click(view.getByTestId("insar-log-drawer-toggle-btn"));
+  await waitFor(() => {
+    const drawerA = view.getByTestId("insar-log-drawer").textContent ?? "";
+    assert.ok(drawerA.includes("Coregistering A"));
+    assert.ok(drawerA.includes("Still running A"));
+    assert.ok(drawerA.includes("mean_coh=0.520"));
+  });
+});

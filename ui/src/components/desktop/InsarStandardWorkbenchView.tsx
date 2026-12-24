@@ -163,18 +163,25 @@ export function InsarStandardWorkbenchView({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [createProjectError, setCreateProjectError] = useState<string | null>(null);
-  const [burstPreflightBusy, setBurstPreflightBusy] = useState(false);
-  const [burstPreflightResult, setBurstPreflightResult] =
-    useState<LocalBurstPreflightResponse | null>(null);
-  const [burstPreflightError, setBurstPreflightError] = useState<string | null>(null);
-  const [burstRunning, setBurstRunning] = useState(false);
-  const [burstLogs, setBurstLogs] = useState<string[]>([]);
+  const [burstPreflightBusyByProject, setBurstPreflightBusyByProject] = useState<
+    Record<string, boolean>
+  >({});
+  const [burstPreflightResultByProject, setBurstPreflightResultByProject] = useState<
+    Record<string, LocalBurstPreflightResponse | null>
+  >({});
+  const [burstPreflightErrorByProject, setBurstPreflightErrorByProject] = useState<
+    Record<string, string | null>
+  >({});
+  const [burstRunningByProject, setBurstRunningByProject] = useState<Record<string, boolean>>({});
+  const [burstLogsByProject, setBurstLogsByProject] = useState<Record<string, string[]>>({});
+  const activeProjectIdRef = useRef<string | null>(null);
   const lastHydratedKeyRef = useRef<string | null>(null);
 
   const canCallProjectApi = isTauriDesktopHost() || hasInsarProjectTestAdapterForTests();
 
   const applyInspection = useCallback(
     (next: InsarProjectInspection | null, resetNode = false) => {
+      activeProjectIdRef.current = next?.manifest.project_id ?? null;
       setInspection(next);
       onActiveProjectChange?.(next);
       if (next) {
@@ -222,6 +229,12 @@ export function InsarStandardWorkbenchView({
           null;
         if (targetId) {
           const next = await inspectInsarProject({ project_id: targetId });
+          if (
+            activeProjectIdRef.current !== null &&
+            activeProjectIdRef.current !== targetId
+          ) {
+            return;
+          }
           applyInspection(next);
         }
       } catch {
@@ -240,8 +253,10 @@ export function InsarStandardWorkbenchView({
     async (projectId: string) => {
       if (!canCallProjectApi) return;
       try {
+        activeProjectIdRef.current = projectId;
         await openInsarProject({ project_id: projectId });
         const next = await inspectInsarProject({ project_id: projectId });
+        if (activeProjectIdRef.current !== projectId) return;
         lastHydratedKeyRef.current = null;
         setSelectedAssetId(null);
         setSelectedCompareRunIds([]);
@@ -462,39 +477,52 @@ export function InsarStandardWorkbenchView({
     });
   }, []);
 
-  // Listen for live progress events from local pure-Rust single-burst D-InSAR runs.
+  // Listen for live progress events from local pure-Rust single-burst D-InSAR runs,
+  // routed strictly into the matching project bucket with an unmount race guard.
   useEffect(() => {
-    if (!isTauriDesktopHost()) return;
+    if (!canCallProjectApi) return;
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void subscribeLocalBurstProgress((p) => {
+      const pid = p.project_id?.trim();
+      if (!pid) return;
       const line = `[${p.progress_pct.toFixed(0)}%] ${p.stage}: ${p.message}`;
-      setBurstLogs((prev) => {
+      setBurstLogsByProject((prevMap) => {
+        const prev = prevMap[pid] ?? [];
         if (
           prev.length > 0 &&
           (prev[prev.length - 1] === line ||
             (p.stage === "done" && prev[prev.length - 1].startsWith("[100%] done:")))
         ) {
-          return prev;
+          return prevMap;
         }
-        return [...prev.slice(-199), line];
+        return { ...prevMap, [pid]: [...prev.slice(-199), line] };
       });
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
-  }, []);
+  }, [canCallProjectApi]);
 
   const handleUpdateLocalBurstInputs = useCallback(
     async (inputs: LocalBurstPairInputs) => {
       if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
       try {
         const next = await updateInsarProjectRecipe({
-          project_id: inspection.manifest.project_id,
+          project_id: targetProjectId,
           local_burst_inputs: inputs,
         });
-        applyInspection(next);
+        if (activeProjectIdRef.current === targetProjectId) {
+          applyInspection(next);
+        }
       } catch (err) {
         emitTopToast({
           tone: "danger",
@@ -516,12 +544,13 @@ export function InsarStandardWorkbenchView({
       ) {
         return;
       }
-      setBurstPreflightBusy(true);
-      setBurstPreflightError(null);
-      setBurstPreflightResult(null);
+      const targetProjectId = inspection.manifest.project_id;
+      setBurstPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+      setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: null }));
       try {
         const resp = await insarPreflightLocalBurstIfg({
-          project_id: inspection.manifest.project_id,
+          project_id: targetProjectId,
           master_tiff: inputs.master_tiff.trim(),
           master_xml: inputs.master_xml.trim(),
           secondary_tiff: inputs.secondary_tiff.trim(),
@@ -533,11 +562,12 @@ export function InsarStandardWorkbenchView({
           multilook_azimuth: Number(inspection.effective_params.multilook_azimuth ?? 2),
           write_rslc: Boolean(inspection.effective_params.write_rslc ?? true),
         });
-        setBurstPreflightResult(resp);
+        setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
       } catch (err) {
-        setBurstPreflightError(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
       } finally {
-        setBurstPreflightBusy(false);
+        setBurstPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: false }));
       }
     },
     [canCallProjectApi, inspection],
@@ -554,17 +584,27 @@ export function InsarStandardWorkbenchView({
       ) {
         return;
       }
-      setBurstRunning(true);
-      setBurstPreflightError(null);
-      setBurstLogs(["[0%] start: Starting local single-burst D-InSAR"]);
+      const targetProjectId = inspection.manifest.project_id;
+      const mlRange = Number(inspection.effective_params.multilook_range ?? 10);
+      const mlAzimuth = Number(inspection.effective_params.multilook_azimuth ?? 2);
+      const writeRslc = Boolean(inspection.effective_params.write_rslc ?? true);
+      setBurstRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+      setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      setBurstLogsByProject((prev) => ({
+        ...prev,
+        [targetProjectId]: ["[0%] start: Starting local single-burst D-InSAR"],
+      }));
       try {
-        // Persist inputs first so reloading project keeps them bound.
-        await updateInsarProjectRecipe({
-          project_id: inspection.manifest.project_id,
+        // Persist inputs first so reloading project keeps them bound, and immediately sync React state.
+        const updated = await updateInsarProjectRecipe({
+          project_id: targetProjectId,
           local_burst_inputs: inputs,
         });
+        if (activeProjectIdRef.current === targetProjectId) {
+          applyInspection(updated);
+        }
         const runResp = await insarRunLocalBurstIfg({
-          project_id: inspection.manifest.project_id,
+          project_id: targetProjectId,
           master_tiff: inputs.master_tiff.trim(),
           master_xml: inputs.master_xml.trim(),
           secondary_tiff: inputs.secondary_tiff.trim(),
@@ -572,33 +612,43 @@ export function InsarStandardWorkbenchView({
           dem_path: inputs.dem_path?.trim() || null,
           master_eof: inputs.master_eof?.trim() || null,
           secondary_eof: inputs.secondary_eof?.trim() || null,
-          multilook_range: Number(inspection.effective_params.multilook_range ?? 10),
-          multilook_azimuth: Number(inspection.effective_params.multilook_azimuth ?? 2),
-          write_rslc: Boolean(inspection.effective_params.write_rslc ?? true),
+          multilook_range: mlRange,
+          multilook_azimuth: mlAzimuth,
+          write_rslc: writeRslc,
           overwrite: true,
         });
         const doneLine = `[100%] done: mean_coh=${runResp.qc_report.mean_coherence.toFixed(3)} Bperp=${runResp.qc_report.perp_baseline_m.toFixed(1)}m (${(runResp.qc_report.total_elapsed_ms / 1000).toFixed(2)}s)`;
-        setBurstLogs((prev) => {
+        setBurstLogsByProject((prevMap) => {
+          const prev = prevMap[targetProjectId] ?? [];
           const next = prev.slice();
           if (next.length > 0 && next[next.length - 1].startsWith("[100%] done:")) {
             next[next.length - 1] = doneLine;
-            return next;
+            return { ...prevMap, [targetProjectId]: next };
           }
-          return [...next, doneLine];
+          return { ...prevMap, [targetProjectId]: [...next, doneLine] };
         });
-        const refreshed = await inspectInsarProject({
-          project_id: inspection.manifest.project_id,
-        });
-        applyInspection(refreshed);
-        setSelectedNodeId("l2_local_coreg_ifg");
-        setMobilePane("viewport");
+        if (activeProjectIdRef.current === targetProjectId) {
+          const refreshed = await inspectInsarProject({
+            project_id: targetProjectId,
+          });
+          if (activeProjectIdRef.current === targetProjectId) {
+            applyInspection(refreshed);
+            setSelectedNodeId("l2_local_coreg_ifg");
+            setMobilePane("viewport");
+          }
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setBurstPreflightError(msg);
-        setBurstLogs((prev) => [...prev, `[error] ${msg}`]);
-        emitTopToast({ tone: "danger", text: msg });
+        setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+        setBurstLogsByProject((prevMap) => ({
+          ...prevMap,
+          [targetProjectId]: [...(prevMap[targetProjectId] ?? []), `[error] ${msg}`],
+        }));
+        if (activeProjectIdRef.current === targetProjectId) {
+          emitTopToast({ tone: "danger", text: msg });
+        }
       } finally {
-        setBurstRunning(false);
+        setBurstRunningByProject((prev) => ({ ...prev, [targetProjectId]: false }));
       }
     },
     [applyInspection, canCallProjectApi, inspection],
@@ -665,6 +715,19 @@ export function InsarStandardWorkbenchView({
     }
   }, [handleSelectL2Engine, handleSelectRecipe, inspection]);
 
+  const activeProjectId = inspection?.manifest.project_id ?? null;
+  const activeBurstRunning = activeProjectId ? Boolean(burstRunningByProject[activeProjectId]) : false;
+  const activeBurstPreflightBusy = activeProjectId
+    ? Boolean(burstPreflightBusyByProject[activeProjectId])
+    : false;
+  const activeBurstPreflightResult = activeProjectId
+    ? (burstPreflightResultByProject[activeProjectId] ?? null)
+    : null;
+  const activeBurstPreflightError = activeProjectId
+    ? (burstPreflightErrorByProject[activeProjectId] ?? null)
+    : null;
+  const activeBurstLogs = activeProjectId ? (burstLogsByProject[activeProjectId] ?? []) : [];
+
   const isSop01Local = inspection?.manifest.active_recipe_id === "sop_01_local_dinsar";
   const hasBoundBurstInputs = Boolean(
     inspection?.manifest.local_burst_inputs?.master_tiff?.trim() &&
@@ -679,7 +742,7 @@ export function InsarStandardWorkbenchView({
   );
 
   const canRunCurrentPipeline = isSop01Local
-    ? Boolean(inspection) && hasBoundBurstInputs && !burstRunning
+    ? Boolean(inspection) && hasBoundBurstInputs && !activeBurstRunning
     : Boolean(inspection) &&
       inspection?.manifest.active_l2_engine !== "rust_local" &&
       inspection?.recipe.engine_support_state === "executable" &&
@@ -754,7 +817,8 @@ export function InsarStandardWorkbenchView({
         staleNodeIds={staleNodeIds}
         selectedNodeId={activeNode?.node_id ?? null}
         onSelectNode={(nid) => setSelectedNodeId(nid)}
-        runningPipeline={isSop01Local ? burstRunning : pipelineState === "running"}
+        runningPipeline={isSop01Local ? activeBurstRunning : pipelineState === "running"}
+        canCancelPipeline={!isSop01Local}
         onRunPipeline={() => {
           if (!inspection) return;
           if (isSop01Local && inspection.manifest.local_burst_inputs) {
@@ -769,6 +833,7 @@ export function InsarStandardWorkbenchView({
           );
         }}
         onCancelPipeline={() => {
+          if (isSop01Local) return;
           if (!onRequestCancelPipeline) return;
           onRequestCancelPipeline(
             inspection?.manifest.linked_mintpy_workspace_dir ?? workspaceDir,
@@ -840,6 +905,7 @@ export function InsarStandardWorkbenchView({
           )}
         >
           <InsarNodeInspector
+            projectId={activeProjectId}
             recipe={activeRecipe}
             node={activeNode}
             activeL2Engine={inspection?.manifest.active_l2_engine ?? null}
@@ -874,11 +940,11 @@ export function InsarStandardWorkbenchView({
             localBurstInputs={inspection?.manifest.local_burst_inputs ?? null}
             onUpdateLocalBurstInputs={(inp) => void handleUpdateLocalBurstInputs(inp)}
             onPreflightLocalBurst={handlePreflightLocalBurst}
-            localBurstPreflightResult={burstPreflightResult}
-            localBurstPreflightError={burstPreflightError}
-            localBurstPreflightBusy={burstPreflightBusy}
+            localBurstPreflightResult={activeBurstPreflightResult}
+            localBurstPreflightError={activeBurstPreflightError}
+            localBurstPreflightBusy={activeBurstPreflightBusy}
             onRunLocalBurst={handleRunLocalBurst}
-            localBurstRunning={burstRunning}
+            localBurstRunning={activeBurstRunning}
           />
         </div>
 
@@ -907,10 +973,10 @@ export function InsarStandardWorkbenchView({
             resultMeta={resultMeta}
             overviewPreviewDataUrl={overviewPreviewDataUrl}
             overviewStats={overviewStats}
-            logs={isSop01Local ? burstLogs : isPlannedEngine ? [] : logsTail}
+            logs={isSop01Local ? activeBurstLogs : isPlannedEngine ? [] : logsTail}
             logsByStep={isSop01Local ? [] : isPlannedEngine ? [] : logsByStep}
             logEmptyLabel={
-              isPlannedEngine || (isSop01Local && burstLogs.length === 0)
+              isPlannedEngine || (isSop01Local && activeBurstLogs.length === 0)
                 ? t("panels.insarWorkbench.plannedLogEmpty")
                 : undefined
             }

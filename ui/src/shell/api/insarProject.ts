@@ -401,6 +401,9 @@ export interface InsarProjectTestAdapter {
   runLocalBurstIfg?: (
     request: LocalBurstIfgRequest,
   ) => Promise<LocalBurstIfgRunResponse>;
+  subscribeLocalBurstProgress?: (
+    handler: (event: LocalBurstProgressEvent) => void,
+  ) => Promise<() => void>;
 }
 
 let projectTestAdapter: InsarProjectTestAdapter | null = null;
@@ -513,6 +516,9 @@ export async function pickLocalBurstFilePath(
 export async function subscribeLocalBurstProgress(
   handler: (event: LocalBurstProgressEvent) => void,
 ): Promise<() => void> {
+  if (projectTestAdapter?.subscribeLocalBurstProgress) {
+    return await projectTestAdapter.subscribeLocalBurstProgress(handler);
+  }
   try {
     const { listen } = await import("@tauri-apps/api/event");
     return await listen<LocalBurstProgressEvent>("insar:l2-burst-progress", (evt) => {

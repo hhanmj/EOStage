@@ -1285,8 +1285,8 @@ fn scan_bucket_dir(
             let Some(fname) = fname_os.to_str() else {
                 continue;
             };
-            // Skip macOS AppleDouble sidecars and hidden metadata dirs like .eostage
-            if fname.starts_with("._") || fname == ".DS_Store" {
+            // Skip dotfiles, macOS AppleDouble sidecars, and hidden metadata like .eostage / .eostage_l2_run_signature.json
+            if fname.starts_with('.') || fname.starts_with("._") || fname == ".DS_Store" {
                 continue;
             }
             let path = entry.path();
@@ -1556,15 +1556,117 @@ fn params_from_effective_map(
     }
 }
 
+pub(crate) const L2_RUN_SIGNATURE_FILENAME: &str = ".eostage_l2_run_signature.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct LocalBurstRunSignature {
+    pub master_tiff: String,
+    pub master_xml: String,
+    pub secondary_tiff: String,
+    pub secondary_xml: String,
+    #[serde(default)]
+    pub dem_path: Option<String>,
+    #[serde(default)]
+    pub master_eof: Option<String>,
+    #[serde(default)]
+    pub secondary_eof: Option<String>,
+    pub multilook_range: usize,
+    pub multilook_azimuth: usize,
+    pub write_rslc: bool,
+}
+
 struct LoadedBurstIfgQc {
     qc_path: PathBuf,
     report: insar_burst_l2::BurstIfgQcReport,
+    signature: Option<LocalBurstRunSignature>,
     wrapped_phase_preview_data_url: Option<String>,
     coherence_preview_data_url: Option<String>,
 }
 
 const MAX_BURST_QC_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BURST_SIG_JSON_BYTES: u64 = 64 * 1024;
 const MAX_BURST_QC_SCAN_DIRS: usize = 256;
+
+fn load_burst_run_signature(pair_dir: &Path, canon_root: &Path) -> Option<LocalBurstRunSignature> {
+    let sig_path = pair_dir.join(L2_RUN_SIGNATURE_FILENAME);
+    let meta = fs::symlink_metadata(&sig_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    if meta.len() == 0 || meta.len() > MAX_BURST_SIG_JSON_BYTES {
+        return None;
+    }
+    let canon_sig = fs::canonicalize(&sig_path).ok()?;
+    if !canon_sig.starts_with(canon_root) {
+        return None;
+    }
+    let text = fs::read_to_string(&canon_sig).ok()?;
+    serde_json::from_str::<LocalBurstRunSignature>(&text).ok()
+}
+
+fn normalize_opt_str(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Computes honest `(l1_rslc_select, l1_dem_orbit, l2_local_coreg_ifg)` stale flags
+/// by comparing current manifest bindings and effective parameters against the latest
+/// completed run signature (or legacy QC fields when no sidecar signature exists).
+fn compute_sop01_stale_flags(
+    manifest: &InsarProjectManifest,
+    effective_params: &BTreeMap<String, serde_json::Value>,
+    bqc: &LoadedBurstIfgQc,
+) -> (bool, bool, bool) {
+    let cur_ml_rg = effective_params
+        .get("multilook_range")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10) as usize;
+    let cur_ml_az = effective_params
+        .get("multilook_azimuth")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2) as usize;
+    let cur_write_rslc = effective_params
+        .get("write_rslc")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let inputs = manifest.local_burst_inputs.as_ref();
+    let cur_mt = normalize_opt_str(inputs.and_then(|i| i.master_tiff.as_deref()));
+    let cur_mx = normalize_opt_str(inputs.and_then(|i| i.master_xml.as_deref()));
+    let cur_st = normalize_opt_str(inputs.and_then(|i| i.secondary_tiff.as_deref()));
+    let cur_sx = normalize_opt_str(inputs.and_then(|i| i.secondary_xml.as_deref()));
+    let cur_dem = normalize_opt_str(inputs.and_then(|i| i.dem_path.as_deref()));
+    let cur_meof = normalize_opt_str(inputs.and_then(|i| i.master_eof.as_deref()));
+    let cur_seof = normalize_opt_str(inputs.and_then(|i| i.secondary_eof.as_deref()));
+
+    if let Some(ref sig) = bqc.signature {
+        let rslc_stale = inputs.is_some()
+            && ((cur_mt.is_some() && cur_mt.as_deref() != Some(sig.master_tiff.trim()))
+                || (cur_mx.is_some() && cur_mx.as_deref() != Some(sig.master_xml.trim()))
+                || (cur_st.is_some() && cur_st.as_deref() != Some(sig.secondary_tiff.trim()))
+                || (cur_sx.is_some() && cur_sx.as_deref() != Some(sig.secondary_xml.trim())));
+        let dem_orbit_stale = rslc_stale
+            || (inputs.is_some()
+                && (cur_dem != normalize_opt_str(sig.dem_path.as_deref())
+                    || cur_meof != normalize_opt_str(sig.master_eof.as_deref())
+                    || cur_seof != normalize_opt_str(sig.secondary_eof.as_deref())));
+        let coreg_stale = rslc_stale
+            || dem_orbit_stale
+            || cur_ml_rg != sig.multilook_range
+            || cur_ml_az != sig.multilook_azimuth
+            || cur_write_rslc != sig.write_rslc;
+        (rslc_stale, dem_orbit_stale, coreg_stale)
+    } else {
+        // Legacy run directories without `.eostage_l2_run_signature.json`.
+        let dem_orbit_stale = inputs.is_some()
+            && (cur_dem.is_some() != (bqc.report.dem_source == "external_geotiff")
+                || cur_meof.is_some() != (bqc.report.master_orbit_source != "xml_annotation")
+                || cur_seof.is_some() != (bqc.report.secondary_orbit_source != "xml_annotation"));
+        let coreg_stale = dem_orbit_stale || [cur_ml_rg, cur_ml_az] != bqc.report.multilook;
+        (false, dem_orbit_stale, coreg_stale)
+    }
+}
 
 fn find_latest_burst_ifg_qc(canon_root: &Path) -> Option<LoadedBurstIfgQc> {
     let stacks_dir = canon_root.join("03_Ifg_Stacks");
@@ -1611,6 +1713,7 @@ fn find_latest_burst_ifg_qc(canon_root: &Path) -> Option<LoadedBurstIfgQc> {
         let Ok(report) = serde_json::from_str::<insar_burst_l2::BurstIfgQcReport>(&text) else {
             continue;
         };
+        let signature = load_burst_run_signature(&pair_dir, canon_root);
         let wp_url = encode_safe_png_data_url(
             &pair_dir.join("wrapped_phase_preview.png"),
             Some(canon_root),
@@ -1620,6 +1723,7 @@ fn find_latest_burst_ifg_qc(canon_root: &Path) -> Option<LoadedBurstIfgQc> {
         return Some(LoadedBurstIfgQc {
             qc_path,
             report,
+            signature,
             wrapped_phase_preview_data_url: wp_url,
             coherence_preview_data_url: coh_url,
         });
@@ -1737,6 +1841,16 @@ fn aggregate_stage_qc_reports(
         }
 
         if is_sop01_local {
+            let (rslc_stale, dem_orbit_stale, coreg_stale) = latest_burst_qc
+                .as_ref()
+                .map(|bqc| compute_sop01_stale_flags(manifest, effective_params, bqc))
+                .unwrap_or((false, false, false));
+            let stale_due_to_override = match node.node_id.as_str() {
+                "l1_rslc_select" => rslc_stale,
+                "l1_dem_orbit" => dem_orbit_stale,
+                "l2_local_coreg_ifg" => coreg_stale,
+                _ => false,
+            };
             let status = match node.node_id.as_str() {
                 "l1_rslc_select" => {
                     let bound_ok = manifest.local_burst_inputs.as_ref().is_some_and(|inp| {
@@ -1874,7 +1988,7 @@ fn aggregate_stage_qc_reports(
                 node_id: node.node_id.clone(),
                 layer: node.layer,
                 status,
-                stale_due_to_override: false,
+                stale_due_to_override,
                 metrics,
                 warnings,
                 blocking_error,
@@ -4366,5 +4480,233 @@ mod tests {
             .find(|r| r.node_id == "l2_local_coreg_ifg")
             .unwrap();
         assert_eq!(coreg.status, StageQcStatus::Pending);
+    }
+
+    #[test]
+    fn sop01_marks_stale_on_param_override_or_input_change_and_hides_dot_signature() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Stale SOP01".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let pair_dir = proj_root
+            .join("03_Ifg_Stacks")
+            .join("20261019_20261031_IW1_305203_VV");
+        fs::create_dir_all(&pair_dir).unwrap();
+        let qc = serde_json::json!({
+            "schema_version": 1,
+            "master_burst_id": "M_305203",
+            "secondary_burst_id": "S_305203",
+            "platform": "S1D",
+            "subswath": "IW1",
+            "polarization": "VV",
+            "pass_direction": "Ascending",
+            "master_date": "20261019",
+            "secondary_date": "20261031",
+            "radar_wavelength_m": 0.05546576,
+            "multilook": [10, 2],
+            "coherence_window": [10, 2],
+            "output_shape": [746, 2131],
+            "footprint_wgs84_bbox": [91.1, 33.4, 92.1, 33.8],
+            "temporal_baseline_days": 12.0,
+            "perp_baseline_m": -31.47,
+            "parallel_baseline_m": -1.72,
+            "master_orbit_source": "xml_annotation",
+            "secondary_orbit_source": "xml_annotation",
+            "dem_source": "xml_geogrid_fallback",
+            "dem_coverage_ratio": 0.0,
+            "mean_range_offset_px": 0.74,
+            "mean_azimuth_offset_px": 0.07,
+            "coreg_lut_max_residual_px": 3.7e-7,
+            "warnings": [],
+            "valid_pixel_ratio": 0.92,
+            "mean_coherence": 0.53,
+            "median_coherence": 0.55,
+            "p90_coherence": 0.78,
+            "elapsed_ms_by_stage": {},
+            "total_elapsed_ms": 5000,
+            "artifacts": []
+        });
+        fs::write(pair_dir.join("burst_ifg_qc.json"), qc.to_string()).unwrap();
+        let sig = LocalBurstRunSignature {
+            master_tiff: "/tmp/m/3.tiff".to_owned(),
+            master_xml: "/tmp/m/3.xml".to_owned(),
+            secondary_tiff: "/tmp/s/3.tiff".to_owned(),
+            secondary_xml: "/tmp/s/3.xml".to_owned(),
+            dem_path: None,
+            master_eof: None,
+            secondary_eof: None,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            write_rslc: true,
+        };
+        fs::write(
+            pair_dir.join(L2_RUN_SIGNATURE_FILENAME),
+            serde_json::to_vec(&sig).unwrap(),
+        )
+        .unwrap();
+
+        // Bind matching inputs and defaults -> all fresh (stale == false) and dotfile hidden.
+        let matching_inputs = LocalBurstPairInputs {
+            master_tiff: Some("/tmp/m/3.tiff".to_owned()),
+            master_xml: Some("/tmp/m/3.xml".to_owned()),
+            secondary_tiff: Some("/tmp/s/3.tiff".to_owned()),
+            secondary_xml: Some("/tmp/s/3.xml".to_owned()),
+            dem_path: None,
+            master_eof: None,
+            secondary_eof: None,
+        };
+        let fresh = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::new()),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(matching_inputs.clone())),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let ifg_bucket = fresh
+            .assets
+            .buckets
+            .iter()
+            .find(|b| b.bucket_key == "03_ifg_stacks")
+            .unwrap();
+        assert!(
+            !ifg_bucket
+                .items
+                .iter()
+                .any(|it| it.label.contains(L2_RUN_SIGNATURE_FILENAME)),
+            "hidden signature dotfile must not appear in Asset Explorer"
+        );
+        let qmap = |insp: &InsarProjectInspection| -> BTreeMap<String, bool> {
+            insp.qc_reports
+                .iter()
+                .map(|r| (r.node_id.clone(), r.stale_due_to_override))
+                .collect()
+        };
+        let m0 = qmap(&fresh);
+        assert!(!m0["l1_rslc_select"]);
+        assert!(!m0["l1_dem_orbit"]);
+        assert!(!m0["l2_local_coreg_ifg"]);
+
+        // Changing multilook_range -> only l2_local_coreg_ifg flips stale.
+        let ml_changed = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "multilook_range".to_owned(),
+                    serde_json::json!(20),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let m1 = qmap(&ml_changed);
+        assert!(!m1["l1_rslc_select"]);
+        assert!(!m1["l1_dem_orbit"]);
+        assert!(m1["l2_local_coreg_ifg"]);
+
+        // Toggling write_rslc -> l2_local_coreg_ifg stays stale even with default multilook.
+        let rslc_changed = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "write_rslc".to_owned(),
+                    serde_json::json!(false),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert!(qmap(&rslc_changed)["l2_local_coreg_ifg"]);
+
+        // Adding DEM -> l1_dem_orbit and l2_local_coreg_ifg flip stale.
+        let mut with_dem = matching_inputs.clone();
+        with_dem.dem_path = Some("/tmp/dem/cop30.tif".to_owned());
+        let dem_changed = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::new()),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(with_dem)),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let m3 = qmap(&dem_changed);
+        assert!(!m3["l1_rslc_select"]);
+        assert!(m3["l1_dem_orbit"]);
+        assert!(m3["l2_local_coreg_ifg"]);
+
+        // Changing master burst TIFF -> all 3 executable nodes flip stale.
+        let mut new_pair = matching_inputs;
+        new_pair.master_tiff = Some("/tmp/m2/3.tiff".to_owned());
+        let pair_changed = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::new()),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(new_pair)),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let m4 = qmap(&pair_changed);
+        assert!(m4["l1_rslc_select"]);
+        assert!(m4["l1_dem_orbit"]);
+        assert!(m4["l2_local_coreg_ifg"]);
     }
 }

@@ -2,6 +2,7 @@
 //! TOPS D-InSAR interferometry (`crates/insar-burst-l2`).
 
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
@@ -14,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::ShellError;
 use crate::hyp3::shell_err;
 use crate::insar_mintpy::encode_safe_png_data_url;
-use crate::insar_project::{resolve_canonical_project_root, InsarProjectRuntimeState};
+use crate::insar_project::{
+    resolve_canonical_project_root, InsarProjectRuntimeState, LocalBurstRunSignature,
+    L2_RUN_SIGNATURE_FILENAME,
+};
 
 pub const L2_BURST_PROGRESS_EVENT: &str = "insar:l2-burst-progress";
 
@@ -315,6 +319,49 @@ pub fn preflight_local_burst_ifg(
     })
 }
 
+fn write_run_signature_atomic(
+    output_dir: &Path,
+    canon_root: &Path,
+    sig: &LocalBurstRunSignature,
+) -> Result<(), ShellError> {
+    let canon_out = fs::canonicalize(output_dir).map_err(|e| {
+        shell_err(
+            "INSAR_L2_UNSAFE_PATH",
+            &format!("Failed to canonicalize burst output directory: {e}"),
+        )
+    })?;
+    if !canon_out.starts_with(canon_root) {
+        return Err(shell_err(
+            "INSAR_L2_UNSAFE_PATH",
+            "Burst output directory escapes canonical project root.",
+        ));
+    }
+    let final_path = canon_out.join(L2_RUN_SIGNATURE_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(shell_err(
+                "INSAR_L2_UNSAFE_PATH",
+                "Run signature path must not be a symlink or directory.",
+            ));
+        }
+    }
+    let tmp_path = canon_out.join(format!(".tmp_sig_{}.json", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(sig)
+        .map_err(|e| shell_err("INSAR_L2_IO_ERROR", &format!("Serialize signature: {e}")))?;
+    let mut file = fs::File::create(&tmp_path)
+        .map_err(|e| shell_err("INSAR_L2_IO_ERROR", &format!("Create temp signature: {e}")))?;
+    file.write_all(&bytes)
+        .map_err(|e| shell_err("INSAR_L2_IO_ERROR", &format!("Write temp signature: {e}")))?;
+    file.sync_all()
+        .map_err(|e| shell_err("INSAR_L2_IO_ERROR", &format!("Sync temp signature: {e}")))?;
+    drop(file);
+    fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        shell_err("INSAR_L2_IO_ERROR", &format!("Commit run signature: {e}"))
+    })?;
+    Ok(())
+}
+
 /// Runs single-burst pure-Rust TOPS D-InSAR strictly inside the project's
 /// canonical `03_Ifg_Stacks/` and `02_RSLC_Pool/` directories.
 pub fn run_local_burst_ifg(
@@ -371,6 +418,35 @@ pub fn run_local_burst_ifg(
     let result = run_single_burst_dinsar(&burst_req, Some(&progress_cb))
         .map_err(|e| shell_err("INSAR_L2_RUN_FAILED", &e.to_string()))?;
 
+    let sig = LocalBurstRunSignature {
+        master_tiff: req.master_tiff.trim().to_owned(),
+        master_xml: req.master_xml.trim().to_owned(),
+        secondary_tiff: req.secondary_tiff.trim().to_owned(),
+        secondary_xml: req.secondary_xml.trim().to_owned(),
+        dem_path: req
+            .dem_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        master_eof: req
+            .master_eof
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        secondary_eof: req
+            .secondary_eof
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        multilook_range: burst_req.multilook_range,
+        multilook_azimuth: burst_req.multilook_azimuth,
+        write_rslc: burst_req.write_rslc,
+    };
+    write_run_signature_atomic(&result.output_dir, &canon_root, &sig)?;
+
     let wrapped_phase_preview_data_url =
         encode_safe_png_data_url(&result.wrapped_phase_preview_png, Some(&canon_root));
     let coherence_preview_data_url =
@@ -408,5 +484,43 @@ mod tests {
         assert!(validate_input_file_path("master_tiff", "rel/burst.tiff").is_err());
         assert!(validate_input_file_path("master_tiff", "/tmp/../etc/passwd").is_err());
         assert!(validate_input_file_path("master_tiff", "").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_contained_output_dir_rejects_symlinked_bucket_and_child() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "eostage_l2_sym_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let root = base.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).expect("create root");
+        fs::create_dir_all(&outside).expect("create outside");
+        let canon_root = fs::canonicalize(&root).expect("canon root");
+
+        // 1. Bucket itself is a symlink pointing outside project root.
+        symlink(&outside, root.join("03_Ifg_Stacks")).expect("symlink bucket");
+        assert!(
+            resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "pair_a", false).is_err()
+        );
+        fs::remove_file(root.join("03_Ifg_Stacks")).expect("remove symlink bucket");
+
+        // 2. Real bucket, child slug is a symlink pointing outside project root.
+        let stacks = root.join("03_Ifg_Stacks");
+        fs::create_dir_all(&stacks).expect("create stacks dir");
+        symlink(&outside, stacks.join("pair_sym")).expect("symlink child");
+        assert!(
+            resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "pair_sym", false).is_err()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

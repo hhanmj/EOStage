@@ -51,6 +51,7 @@ export interface InsarStructuredPipelineProps {
   onRunPipeline: () => void;
   onCancelPipeline: () => void;
   canRunPipeline: boolean;
+  canCancelPipeline?: boolean;
   totalOverridesCount?: number;
 }
 
@@ -120,6 +121,7 @@ export function InsarStructuredPipeline({
   onRunPipeline,
   onCancelPipeline,
   canRunPipeline,
+  canCancelPipeline = true,
   totalOverridesCount = 0,
 }: InsarStructuredPipelineProps) {
   const { t } = useI18n();
@@ -227,15 +229,28 @@ export function InsarStructuredPipeline({
           </span>
 
           {runningPipeline ? (
-            <button
-              type="button"
-              data-testid="insar-pipeline-quick-cancel-btn"
-              onClick={onCancelPipeline}
-              className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
-            >
-              <Square className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-              <span>{t("panels.insarWorkbench.cancelRunBtn")}</span>
-            </button>
+            canCancelPipeline ? (
+              <button
+                type="button"
+                data-testid="insar-pipeline-quick-cancel-btn"
+                onClick={onCancelPipeline}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
+              >
+                <Square className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                <span>{t("panels.insarWorkbench.cancelRunBtn")}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="insar-pipeline-running-status"
+                disabled
+                aria-busy="true"
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap opacity-75 cursor-not-allowed"
+              >
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" strokeWidth={1.75} />
+                <span>{`${t("panels.insarPipeline.statusRunning")}…`}</span>
+              </button>
+            )
           ) : (
             <button
               type="button"

@@ -32,6 +32,7 @@ import {
 type InspectorTab = "params" | "inputs" | "qc";
 
 export interface InsarNodeInspectorProps {
+  projectId?: string | null;
   recipe: InsarSopRecipe | null;
   node: InsarSopNode | null;
   activeL2Engine: InsarL2EngineKind | null;
@@ -296,6 +297,7 @@ function formatQcMetricValue(
  * indicators and zero nested card wrappers.
  */
 export function InsarNodeInspector({
+  projectId = null,
   recipe,
   node,
   activeL2Engine,
@@ -340,7 +342,7 @@ export function InsarNodeInspector({
 
   useEffect(() => {
     setBurstDraft(localBurstInputs ?? {});
-  }, [localBurstInputs]);
+  }, [projectId, localBurstInputs]);
 
   const setBurstField = (key: keyof LocalBurstPairInputs, value: string) => {
     const next: LocalBurstPairInputs = { ...burstDraft, [key]: value.trim() ? value : null };
