@@ -1771,3 +1771,76 @@ fn china_gazetteer_search_zero_network_single_datav_resolve_and_cache_hit() {
     assert_eq!(cached.parent.as_deref(), Some("北京市"));
     assert_eq!(china_resolves.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn china_city_discovery_falls_back_to_local_gazetteer_on_datav_transport_error() {
+    use insar_core::{ContractError, ProviderResult};
+    struct TransportFailChinaProvider;
+    impl ChinaBoundaryProvider for TransportFailChinaProvider {
+        fn options(&self, _province: &str, _city: &str) -> ProviderResult<ChinaAdminOptions> {
+            Err(ContractError::new(
+                "BOUNDARY_PROVIDER_UNAVAILABLE",
+                "offline",
+                serde_json::Map::new(),
+            )
+            .expect("error"))
+        }
+        fn search(
+            &self,
+            _province: &str,
+            _city: &str,
+            _district: &str,
+            _query: &str,
+            _limit: usize,
+        ) -> ProviderResult<Vec<ProviderBoundaryFeature>> {
+            Err(ContractError::new(
+                "BOUNDARY_PROVIDER_UNAVAILABLE",
+                "cold start reset",
+                serde_json::Map::new(),
+            )
+            .expect("error"))
+        }
+    }
+    struct PanickingGlobalProvider;
+    impl GlobalBoundaryProvider for PanickingGlobalProvider {
+        fn search(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> ProviderResult<Vec<ProviderBoundaryFeature>> {
+            panic!("must not call foreign Nominatim when local China gazetteer matches")
+        }
+        fn discover(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
+            panic!("must not call foreign Nominatim when local China gazetteer matches")
+        }
+        fn resolve(&self, _provider_object_id: &str) -> ProviderResult<ProviderBoundaryFeature> {
+            panic!("must not call foreign Nominatim when local China gazetteer matches")
+        }
+        fn discover_china(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
+            panic!("must not call foreign Nominatim when local China gazetteer matches")
+        }
+    }
+    let service = ApplicationService::with_boundary_providers(
+        ApplicationServiceConfig::liveness_only(),
+        Arc::new(PanickingGlobalProvider),
+        Arc::new(TransportFailChinaProvider),
+    );
+    let result = service
+        .admin_boundary_search(&AdminBoundarySearchRequest {
+            province: "西藏自治区".to_owned(),
+            city: "林芝市".to_owned(),
+            ..Default::default()
+        })
+        .expect("local gazetteer fallback succeeds");
+    assert_eq!(result.provider, "datav");
+    assert_eq!(result.results[0].provider_object_id, "540400");
+    assert_eq!(result.results[0].name, "林芝市");
+}

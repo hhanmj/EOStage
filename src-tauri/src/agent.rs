@@ -1143,6 +1143,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
+                        "admin_code": {
+                            "type": "string",
+                            "description": "可选：admin_boundary_search 返回的精确 admin_code（如 datav:540400 或 nominatim:relation:123）；传入时将解析真实多边形面积做校验，避免大型凹多边形地市被外包框误报超限"
+                        },
                         "bbox": {
                             "type": "array",
                             "items": { "type": "number" },
@@ -1999,7 +2003,7 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     };
     prompt.push_str(&format!(
         "## Disaster Response Playbooks\n\
-         - 灾害定位：未知坐标时先用 `global_disaster_search`，过大/重名行政区先 `aoi_validate_boundary` 再 `working_aoi_set`。\n\
+         - 灾害定位：未知坐标时先用 `global_disaster_search`；仅在边界存在重名歧义或缺少官方 `admin_code` 的超大未知区域时才先 `aoi_validate_boundary`（有 `datav:`/`nominatim:` 精确编码时直接传 `admin_code` 给 `working_aoi_set` 以保留真实多边形）。\n\
          - 地震/洪涝/山火/滑坡：按场景组合 Sentinel-1/NISAR（走 Range V2）、Sentinel-2/Landsat{gee_flood_hint} 与 DEM。\n\n"
     ));
     let web_search_enabled = app_data_dir
@@ -2834,6 +2838,35 @@ impl DesktopGeeAgentService {
             .get("bbox")
             .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
             .or_else(|| self.resolve_working_bbox());
+        let resolved_geometry = input
+            .get("admin_code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| {
+                let (provider, provider_object_id) = if let Some(id) = raw.strip_prefix("datav:") {
+                    ("datav", id.trim())
+                } else if let Some(id) = raw.strip_prefix("nominatim:") {
+                    ("nominatim", id.trim())
+                } else if raw.len() == 6 && raw.bytes().all(|b| b.is_ascii_digit()) {
+                    ("datav", raw)
+                } else {
+                    return None;
+                };
+                self.inner
+                    .0
+                    .admin_boundary_resolve(
+                        &insar_application_service::AdminBoundaryResolveRequest {
+                            provider: provider.to_owned(),
+                            provider_object_id: provider_object_id.to_owned(),
+                        },
+                    )
+                    .ok()
+                    .and_then(|res| res.geometry)
+            });
+        let geom_map = resolved_geometry
+            .as_ref()
+            .and_then(insar_agent::aoi::geometry);
         let reference = match (
             input.get("reference_lat").and_then(Value::as_f64),
             input.get("reference_lon").and_then(Value::as_f64),
@@ -2856,7 +2889,8 @@ impl DesktopGeeAgentService {
         {
             config.max_centroid_drift_km = max_drift;
         }
-        let report = insar_agent::aoi::validate_place_aoi(None, candidate_bbox, reference, &config);
+        let report =
+            insar_agent::aoi::validate_place_aoi(geom_map, candidate_bbox, reference, &config);
         json!({
             "ok": true,
             "tool_id": "aoi_validate_boundary",

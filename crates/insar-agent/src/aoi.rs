@@ -236,6 +236,15 @@ pub fn bbox_centroid(bbox: [f64; 4]) -> Option<(f64, f64)> {
     Some((round4(0.5 * (south + north)), round4(0.5 * (west + east))))
 }
 
+/// Whether a WGS84 `(lat, lon)` point lies inside `[west, south, east, north]`.
+pub fn point_in_bbox(lat: f64, lon: f64, bbox: [f64; 4]) -> bool {
+    if !lat.is_finite() || !lon.is_finite() || !is_valid_bbox(bbox) {
+        return false;
+    }
+    let [west, south, east, north] = bbox;
+    (south..=north).contains(&lat) && (west..=east).contains(&lon)
+}
+
 /// Count of coordinate vertices inside a GeoJSON geometry object.
 pub fn vertex_count(geometry: Option<&Map<String, Value>>) -> usize {
     let mut all = Vec::new();
@@ -382,7 +391,15 @@ pub fn validate_place_aoi(
         };
     }
 
-    // 2. Centroid drift against reference coordinate (catches homonym place mismatch)
+    // 2. Centroid drift against reference coordinate (catches homonym place mismatch).
+    // Only flag drift when the reference coordinate lies OUTSIDE the resolved bounding box:
+    // large western prefectures (e.g. Nyingchi, Nagqu, Ngari, Bayingolin) routinely place
+    // their administrative seat >120 km from the geometric centroid while remaining squarely
+    // inside the real boundary.
+    let ref_inside_bbox = match (resolved_bbox, reference_lat_lon) {
+        (Some(b), Some((rlat, rlon))) => point_in_bbox(rlat, rlon, b),
+        _ => false,
+    };
     let drift_km = match (centroid, reference_lat_lon) {
         (Some((clat, clon)), Some((rlat, rlon))) => {
             Some((haversine_km(clat, clon, rlat, rlon) * 10.0).round() / 10.0)
@@ -390,7 +407,7 @@ pub fn validate_place_aoi(
         _ => None,
     };
     if let (Some(drift), Some(fallback)) = (drift_km, fallback_from_ref) {
-        if drift > config.max_centroid_drift_km {
+        if drift > config.max_centroid_drift_km && !ref_inside_bbox {
             return AoiValidationReport {
                 status: AoiValidationStatus::CentroidDriftFallback,
                 area_km2: bbox_area_km2(fallback),
@@ -523,5 +540,37 @@ mod tests {
         assert_eq!(report.status, AoiValidationStatus::DegenerateFallback);
         assert!(report.fallback_applied);
         assert!(report.effective_bbox.is_some());
+    }
+
+    #[test]
+    fn linzhi_city_polygon_with_seat_near_edge_stays_valid() {
+        // Real Linzhi (540400) outer bbox covers ~221k km² (>150k), and its city seat
+        // (Bayi District: 29.6547, 94.3623) sits ~122 km from the bbox centroid (29.1108, 95.4598).
+        // With a concave polygon representing ~114k km² real area and the seat inside the bbox,
+        // validation must stay Valid without falsely downgrading to a fallback box.
+        let l_shaped_linzhi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [92.166, 29.2],
+                [95.5, 29.2],
+                [95.5, 27.555],
+                [96.7, 27.555],
+                [96.7, 29.2],
+                [98.754, 29.2],
+                [98.754, 30.666],
+                [92.166, 30.666],
+                [92.166, 29.2]
+            ]]
+        });
+        let report = validate_place_aoi(
+            geometry(&l_shaped_linzhi),
+            Some([92.166, 27.555, 98.754, 30.666]),
+            Some((29.6547, 94.3623)),
+            &AoiValidationConfig::default(),
+        );
+        assert_eq!(report.status, AoiValidationStatus::Valid, "{report:?}");
+        assert!(!report.fallback_applied);
+        assert!(report.area_km2.unwrap() < DEFAULT_MAX_AOI_AREA_KM2);
+        assert!(report.centroid_drift_km.unwrap() > DEFAULT_MAX_CENTROID_DRIFT_KM);
     }
 }

@@ -7469,6 +7469,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   activeRunId={activeRunId}
                   compactWhenSplit={isPanelOpen}
                   layoutSlot="top-bar"
+                  hideWhenPlanCardInline
                 />
                 {/* 消息滚动流 */}
                 <div

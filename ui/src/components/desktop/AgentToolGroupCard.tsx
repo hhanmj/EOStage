@@ -45,6 +45,38 @@ const LOCATABLE_TOOL_IDS = new Set([
   "map_workspace_action",
 ]);
 
+function isValidLocateBbox(bbox: unknown): bbox is [number, number, number, number] {
+  if (!Array.isArray(bbox) || bbox.length !== 4) return false;
+  const [west, south, east, north] = bbox.map(Number);
+  return (
+    [west, south, east, north].every(Number.isFinite) &&
+    west >= -180 &&
+    east <= 180 &&
+    south >= -90 &&
+    north <= 90 &&
+    west < east &&
+    south < north
+  );
+}
+
+export function canLocateToolRoundOnMap(
+  round: AgentToolRoundPayload | undefined,
+  rowStatus: string
+): boolean {
+  if (!round || !round.tool_id || !LOCATABLE_TOOL_IDS.has(round.tool_id)) {
+    return false;
+  }
+  const rawRec = round as Record<string, unknown>;
+  if (rowStatus === "failed" || round.status === "failed" || rawRec.ok === false) {
+    return false;
+  }
+  if (round.tool_id === "admin_boundary_search") {
+    if (round.result_count === 0) return false;
+    return isValidLocateBbox(round.preview_bbox);
+  }
+  return true;
+}
+
 const PILL_HIGHLIGHT_TOOL_IDS = new Set([
   "working_aoi_set",
   "admin_boundary_search",
@@ -294,7 +326,9 @@ export function AgentToolGroupCard({
           {pillEntries.map(({ row, rawRound, rIdx }) => {
             const toolId = rawRound.tool_id;
             const meta = resolveToolSemanticMeta(toolId);
-            const canLocate = Boolean(onLocateOnMap && LOCATABLE_TOOL_IDS.has(toolId));
+            const canLocate = Boolean(
+              onLocateOnMap && canLocateToolRoundOnMap(rawRound, row.status)
+            );
             return (
               <div
                 key={`${rawRound.call_id || rIdx}`}
@@ -409,7 +443,7 @@ export function AgentToolGroupCard({
               );
 
               const canLocate = Boolean(
-                onLocateOnMap && rawRound && toolId && LOCATABLE_TOOL_IDS.has(toolId)
+                onLocateOnMap && canLocateToolRoundOnMap(rawRound, row.status)
               );
 
               return (

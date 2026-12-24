@@ -1620,6 +1620,93 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       assert.ok(pillInner.className.includes("relative") && pillInner.className.includes("z-10"));
       assert.notEqual(pillInner.style.opacity, "0");
       view.unmount();
+
+      // Count sync & toggle regression: per-step progress_card done events must show 2/2 (never stale 0/2),
+      // even when a different plan_id has a later progress_card, and toggling open/close keeps text visible.
+      const syncedItems = [
+        {
+          kind: "message",
+          role: "user",
+          seq: 1,
+          run_id: "r-sync",
+          text: "林芝市 NISAR",
+        } as any,
+        {
+          kind: "plan_card",
+          seq: 2,
+          run_id: "r-sync",
+          plan_id: "p-linzhi",
+          plan_hash: "h-linzhi",
+          max_tier: 1,
+          steps: [
+            { tool_id: "working_aoi_set", label_zh: "设置工作区为林芝市", status: "pending" },
+            { tool_id: "search_start", label_zh: "检索 NISAR 数据", status: "pending" },
+          ],
+        } as any,
+        {
+          kind: "progress_card",
+          seq: 3,
+          run_id: "r-sync",
+          plan_id: "p-linzhi",
+          step_index: 0,
+          tool_id: "working_aoi_set",
+          status: "done",
+          code: null,
+        } as any,
+        {
+          kind: "progress_card",
+          seq: 4,
+          run_id: "r-sync",
+          plan_id: "p-linzhi",
+          step_index: 1,
+          tool_id: "search_start",
+          status: "done",
+          code: null,
+        } as any,
+        {
+          kind: "progress_card",
+          seq: 5,
+          run_id: "r-sync",
+          plan_id: "p-other",
+          step_index: 0,
+          tool_id: "search_start",
+          status: "running",
+          code: null,
+        } as any,
+      ];
+      const syncView = render(
+        <AgentTaskProgressCard
+          classifiedItems={syncedItems}
+          activeRunId="r-sync"
+          compactWhenSplit={true}
+          layoutSlot="top-bar"
+        />
+      );
+      const syncPill = syncView.getByTestId("agent-task-progress-pill");
+      assert.ok(syncPill.textContent?.includes("已完成 2/2 步"), `expected 2/2, got: ${syncPill.textContent}`);
+      fireEvent.click(syncPill.querySelector("button")!);
+      const reopenedCard = syncView.getByTestId("agent-task-progress-card");
+      assert.ok(reopenedCard.textContent?.includes("2/2"));
+      assert.ok(reopenedCard.textContent?.includes("设置工作区为林芝市"));
+      fireEvent.click(syncView.getByLabelText("收起任务进度卡"));
+      const recollapsedPill = syncView.getByTestId("agent-task-progress-pill");
+      assert.ok(recollapsedPill.textContent?.includes("已完成 2/2 步"));
+      assert.notEqual((recollapsedPill.firstElementChild as HTMLElement | null)?.style.opacity, "0");
+      syncView.unmount();
+
+      // Suppress redundant top-bar duplicate when inline plan card renders in chat flow
+      const suppressedView = render(
+        <AgentTaskProgressCard
+          classifiedItems={syncedItems}
+          activeRunId="r-sync"
+          compactWhenSplit={true}
+          layoutSlot="top-bar"
+          hideWhenPlanCardInline
+        />
+      );
+      assert.strictEqual(suppressedView.queryByTestId("agent-task-progress-topbar"), null);
+      assert.strictEqual(suppressedView.queryByTestId("agent-task-progress-pill"), null);
+      suppressedView.unmount();
     }
   );
 });

@@ -509,6 +509,80 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
 
       cleanup();
 
+      // 6.1a 失败的 admin_boundary_search 或缺少有效 preview_bbox 的轮次绝不渲染「定位地图」按钮
+      const boundaryEdgeGroup: StreamToolGroupItem = {
+        kind: "tool_group",
+        seq: 2,
+        run_id: "run-9b",
+        status: "done",
+        rounds: [
+          {
+            run_id: "run-9b",
+            call_id: "c-fail",
+            tool_id: "admin_boundary_search",
+            status: "failed",
+            summary_zh: "检索失败",
+            preview_bbox: [92.16, 27.56, 98.75, 30.67],
+          },
+          {
+            run_id: "run-9b",
+            call_id: "c-nobbox",
+            tool_id: "admin_boundary_search",
+            status: "done",
+            result_count: 1,
+            summary_zh: "无坐标",
+          },
+          {
+            run_id: "run-9b",
+            call_id: "c-empty",
+            tool_id: "admin_boundary_search",
+            status: "done",
+            result_count: 0,
+            preview_bbox: [92.16, 27.56, 98.75, 30.67],
+            summary_zh: "0 个候选",
+          },
+          {
+            run_id: "run-9b",
+            call_id: "c-ok",
+            tool_id: "admin_boundary_search",
+            status: "done",
+            result_count: 1,
+            preview_bbox: [92.16, 27.56, 98.75, 30.67],
+            summary_zh: "西藏自治区 / 林芝市",
+          },
+        ],
+      };
+      const locatedBoundary: string[] = [];
+      const boundaryCollapsed = render(
+        <AgentToolGroupCard
+          item={boundaryEdgeGroup}
+          isExpanded={false}
+          onLocateOnMap={(r) => locatedBoundary.push(r.call_id)}
+        />
+      );
+      assert.strictEqual(
+        boundaryCollapsed.queryAllByTestId("btn-tool-locate-map").length,
+        1,
+        "折叠态仅成功的且带有效 preview_bbox 的 admin_boundary_search 才渲染定位地图按钮"
+      );
+      fireEvent.click(boundaryCollapsed.getByTestId("btn-tool-locate-map"));
+      assert.deepStrictEqual(locatedBoundary, ["c-ok"]);
+      cleanup();
+
+      const boundaryExpanded = render(
+        <AgentToolGroupCard
+          item={boundaryEdgeGroup}
+          isExpanded={true}
+          onLocateOnMap={(r) => locatedBoundary.push(r.call_id)}
+        />
+      );
+      assert.strictEqual(
+        boundaryExpanded.queryAllByTestId("btn-tool-locate-map").length,
+        1,
+        "展开态仅成功的且带有效 preview_bbox 的 admin_boundary_search 才渲染定位地图按钮"
+      );
+      cleanup();
+
       // 6.1b 详细模式下步骤详情默认展开，点击行可收起再点击可重新展开，且行尾无眼睛按钮
       const detailedView = render(
         <AgentToolGroupCard
