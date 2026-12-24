@@ -72,7 +72,7 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,BB==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, swipeRightLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode, isVisible = true }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; swipeRightLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode; isVisible?: boolean }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, aoiGeometry = aoi, focusBoundsRequest = null, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, swipeRightLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode, isVisible = true }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; aoiGeometry?: Record<string, unknown>; focusBoundsRequest?: { bbox: Bbox; nonce: number } | null; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; swipeRightLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode; isVisible?: boolean }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
@@ -80,7 +80,8 @@ function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSele
   return <div style={{ width: 1000, height: 600 }}>
     <WorkbenchMap
       isVisible={isVisible}
-      bbox={currentBbox} aoiBbox={currentBbox} aoiGeometry={aoi as any} aoiName="Test AOI"
+      bbox={currentBbox} aoiBbox={currentBbox} aoiGeometry={aoiGeometry as any} aoiName="Test AOI"
+      focusBoundsRequest={focusBoundsRequest}
       scenes={sceneList} selectedSceneId={selected}
       onSceneSelect={(id) => { setSelected(id); onSelection?.(id); }}
       geodataRasterOverlay={overlayEnabled ? overlay : null} pinnedPreviews={pinnedPreviews}
@@ -3735,4 +3736,172 @@ test("[P1-2] continuous 3D rotation updates compass needle via ref with zero ext
     assert.equal(compass.querySelector("svg")?.style.transform, `rotate(${-heading}deg)`);
   }
   assert.equal(renderCount, settledRenders, "continuous 3D rotation must cause 0 extra WorkbenchMap renders");
+});
+
+test("hidden-to-visible sync transition resizes real-canvas map BEFORE fitBounds via focusBoundsRequest and defers while 0x0 so Linzhi focus is never dropped", async () => {
+  const globe = fakeRuntime();
+  const callOrder: string[] = [];
+  const origCanvas = globe.state.canvas;
+  let canvasWidth = 0;
+  let canvasHeight = 0;
+  Object.defineProperty(origCanvas, "width", { get: () => canvasWidth, configurable: true });
+  Object.defineProperty(origCanvas, "height", { get: () => canvasHeight, configurable: true });
+  Object.defineProperty(origCanvas, "clientWidth", { get: () => canvasWidth, configurable: true });
+  Object.defineProperty(origCanvas, "clientHeight", { get: () => canvasHeight, configurable: true });
+
+  const linzhiBbox: Bbox = { west: 92.15, south: 26.86, east: 98.89, north: 30.67, crs: "EPSG:4326" };
+  const ring: number[][] = [];
+  for (let i = 0; i < 2195; i += 1) {
+    const theta = (2 * Math.PI * i) / 2195;
+    ring.push([
+      95.52 + 3.37 * Math.cos(theta),
+      28.765 + 1.905 * Math.sin(theta),
+    ]);
+  }
+  ring.push([ring[0][0], ring[0][1]]);
+  const linzhiPoly = { type: "Polygon", coordinates: [ring] };
+
+  let containerW = 0;
+  let containerH = 0;
+  const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    get() { return containerW; },
+    configurable: true,
+  });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    get() { return containerH; },
+    configurable: true,
+  });
+
+  try {
+    const view = render(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={false}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+      />
+    );
+    await waitFor(() => assert.ok(globe.state.map, "hidden map must mount"));
+    await act(async () => {});
+
+    // Verify 2196-vertex Linzhi polygon was actually wired through Harness into globe-aoi!
+    const aoiSourceData = (globe.sources.get("globe-aoi") as any)?.data;
+    assert.equal(
+      aoiSourceData?.features?.[0]?.geometry?.coordinates?.[0]?.length,
+      2196,
+      "Harness must genuinely wire 2196-vertex linzhiPoly through to WorkbenchGlobeMap"
+    );
+
+    // Instrument resize & fitBounds order on the real-canvas fake map.
+    const rawResize = globe.state.map.resize.bind(globe.state.map);
+    globe.state.map.resize = () => {
+      callOrder.push(`resize:${containerW}x${containerH}`);
+      canvasWidth = containerW;
+      canvasHeight = containerH;
+      rawResize();
+      globe.emit("resize");
+    };
+    const rawFitBounds = globe.state.map.fitBounds.bind(globe.state.map);
+    globe.state.map.fitBounds = (bounds: any, opts: any) => {
+      callOrder.push(`fit:${canvasWidth}x${canvasHeight}`);
+      return rawFitBounds(bounds, opts);
+    };
+
+    // Case 1: Become visible while layout is STILL 0x0 with focusBoundsRequest nonce=42 -> MUST defer!
+    const fitsBeforeVisible = globe.state.fits.length;
+    view.rerender(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={true}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+        focusBoundsRequest={{ bbox: linzhiBbox, nonce: 42 }}
+      />
+    );
+    await act(async () => {});
+    assert.equal(globe.state.fits.length, fitsBeforeVisible, "must NOT fire fitBounds while real canvas is still 0x0");
+
+    // Case 2: Layout settles to 1200x800 and map emits resize -> deferred focusBoundsRequest executes!
+    act(() => {
+      containerW = 1200;
+      containerH = 800;
+      globe.state.map.resize();
+    });
+    await waitFor(() => {
+      assert.ok(globe.state.fits.length > fitsBeforeVisible, "deferred Linzhi fitBounds must fire after resize to 1200x800");
+    });
+    assert.deepEqual(
+      globe.state.fits.at(-1)?.bounds,
+      [[linzhiBbox.west, linzhiBbox.south], [linzhiBbox.east, linzhiBbox.north]]
+    );
+    assert.equal(globe.state.fits.at(-1)?.options?.bearing, 0, "2D fit must stay north-up");
+    assert.equal(globe.state.fits.at(-1)?.options?.pitch, 0, "2D fit must keep pitch=0");
+    assert.ok(
+      callOrder[0]?.startsWith("resize:1200x800"),
+      `resize must run before fitBounds, got: ${callOrder.join(" -> ")}`
+    );
+    assert.ok(
+      callOrder.some((entry) => entry === "fit:1200x800"),
+      `fitBounds must compute against 1200x800 canvas, got: ${callOrder.join(" -> ")}`
+    );
+
+    // Case 3: Keep currentBbox UNCHANGED (strictly testing focusBoundsRequest + child-before-parent effect order!)
+    // Transition hidden (stale 400x300) -> visible (1200x800) with a new focusBoundsRequest (nonce=99).
+    callOrder.length = 0;
+    view.rerender(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={false}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+      />
+    );
+    await act(async () => {});
+    canvasWidth = 400;
+    canvasHeight = 300;
+    containerW = 1200;
+    containerH = 800;
+    const unionFocusBbox: Bbox = { west: 91.8, south: 26.5, east: 99.1, north: 31.0, crs: "EPSG:4326" };
+    view.rerender(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={true}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+        focusBoundsRequest={{ bbox: unionFocusBbox, nonce: 99 }}
+      />
+    );
+    await waitFor(() => {
+      assert.deepEqual(
+        globe.state.fits.at(-1)?.bounds,
+        [[unionFocusBbox.west, unionFocusBbox.south], [unionFocusBbox.east, unionFocusBbox.north]]
+      );
+    });
+    assert.equal(callOrder[0], "resize:1200x800", `expected synchronous resize before fitBounds, got: ${callOrder.join(" -> ")}`);
+    assert.equal(callOrder[1], "fit:1200x800", `expected fitBounds on resized 1200x800 canvas, got: ${callOrder.join(" -> ")}`);
+
+    // Case 4: After manual pan/zoom/resize, camera must NEVER drag back to the synced AOI.
+    const fitsAfterSync = globe.state.fits.length;
+    act(() => {
+      globe.state.center = { lng: 105.0, lat: 35.0 };
+      globe.state.zoom = 5;
+      globe.emit("moveend");
+      globe.emit("resize");
+    });
+    await act(async () => {});
+    assert.equal(globe.state.fits.length, fitsAfterSync, "manual pan/zoom/resize must NOT trigger drag-back fitBounds");
+  } finally {
+    if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+    if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+  }
 });

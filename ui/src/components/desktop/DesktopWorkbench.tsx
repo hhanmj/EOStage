@@ -46,6 +46,7 @@ import {
 } from "@/lib/waybackClient";
 
 import { DesktopActivityRail, SHELL_FONT_SIZES, MIN_SHELL_FONT_SIZE, MAX_SHELL_FONT_SIZE, DEFAULT_SHELL_FONT_SIZE } from "./DesktopActivityRail";
+import { notifyMapResizeSettledNextFrame } from "@/lib/deferredMapResize";
 import {
   SEARCH_FILTER_SCHEMA_CATALOG,
   initialSearchFilterDraft,
@@ -187,6 +188,7 @@ import {
   dismissScopedWorkbenchHandoff,
   inferSearchParamsFromSyncedScenes,
   normalizeReverseSyncPolygonGeometry,
+  normalizeReverseSyncResourceId,
   rebindScopedWorkbenchHandoffOnSessionCreated,
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentReverseSyncFromWorkspace,
@@ -1740,16 +1742,44 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [activeResourceId]);
   useEffect(() => {
     if (availableSources.length === 0) return;
-    const exists =
-      availableSources.some((s) => s.resource_id === activeResourceId) ||
-      Boolean(CATALOG_METADATA_REGISTRY[activeResourceId]) ||
-      Boolean(DEM_RESOURCE_ID_TO_CODE[activeResourceId]);
-    if (!exists) {
-      setActiveResourceId("science.sentinel-1.standard.v1");
-      setSensor("science.sentinel-1.standard.v1");
-      setProductType("SLC");
-      setScientificMode("sar");
+    const registeredIds = new Set<string>([
+      ...availableSources.map((s) => s.resource_id),
+      ...Object.keys(CATALOG_METADATA_REGISTRY),
+      ...Object.keys(DEM_RESOURCE_ID_TO_CODE),
+    ]);
+    if (registeredIds.has(activeResourceId)) return;
+    const normalized = normalizeReverseSyncResourceId(
+      activeResourceId,
+      scenesRef.current,
+      registeredIds
+    );
+    const inferredFromScenes =
+      scenesRef.current.length > 0
+        ? normalizeReverseSyncResourceId(null, scenesRef.current, registeredIds)
+        : null;
+    if (normalized && (registeredIds.has(normalized) || isNisarLogicalResourceId(normalized))) {
+      if (normalized === activeResourceId) return;
+      activeResourceIdRef.current = normalized;
+      setActiveResourceId(normalized);
+      setSensor(normalized);
+      if (normalized === "science.sentinel-1.standard.v1") {
+        setProductType("SLC");
+        setScientificMode("sar");
+      } else if (isNisarLogicalResourceId(normalized)) {
+        setScientificMode("sar");
+      }
+      return;
     }
+    // Never silently rewrite an active view displaying non-Sentinel-1 scenes back to Sentinel-1.
+    if (inferredFromScenes && inferredFromScenes !== "science.sentinel-1.standard.v1") {
+      return;
+    }
+    const fallbackId = "science.sentinel-1.standard.v1";
+    activeResourceIdRef.current = fallbackId;
+    setActiveResourceId(fallbackId);
+    setSensor(fallbackId);
+    setProductType("SLC");
+    setScientificMode("sar");
   }, [availableSources, activeResourceId]);
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
@@ -13452,10 +13482,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       // 1. Switch dataset & scientific mode BEFORE loading scenes so results bind to the right source.
       //    Always reset spatially-coupled filters and unpinned overlays even on same-datasource sync.
       const prevResourceId = activeResourceIdRef.current;
-      const nextResourceId =
-        resolvedResourceId && resolvedResourceId.trim()
-          ? resolvedResourceId.trim()
-          : prevResourceId;
+      const registeredIds = new Set<string>([
+        ...availableSources.map((s) => s.resource_id),
+        ...Object.keys(CATALOG_METADATA_REGISTRY),
+        ...Object.keys(DEM_RESOURCE_ID_TO_CODE),
+      ]);
+      const normalizedResolvedResourceId = normalizeReverseSyncResourceId(
+        resolvedResourceId,
+        syncedScenes,
+        registeredIds
+      );
+      const nextResourceId = normalizedResolvedResourceId ?? prevResourceId;
       clearUnpinnedGeeMapLayers();
       setGeodataRasterOverlay(null);
       lastCompletedGeodataSearchRef.current = null;
@@ -13734,6 +13771,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
 
       navigate("workbench");
+      notifyMapResizeSettledNextFrame();
       emitTopToast({
         tone: "success",
         text:

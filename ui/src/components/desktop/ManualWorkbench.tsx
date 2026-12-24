@@ -118,6 +118,9 @@ import { buildManualConditionTags, manualConditionsChanged } from "./manualSearc
 import { shouldShowStaleBatchBanner, staleSearchBatchAgeLabel, type ManualConditionsGroup } from "@/shell/api/manualConditionsLogic";
 import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
 import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
+import { CATALOG_METADATA_REGISTRY } from "@/lib/dataSourceCatalogLogic";
+import { isNisarLogicalResourceId } from "@/shell/api/sarFilterProfile";
+import { isNisarSceneRow } from "@/shell/api/workbenchAgentHandoff";
 import { CatalogResultRow } from "./CatalogResultRow";
 import { ManualConditionsPanel } from "./ManualConditionsPanel";
 import type { GeeSyncedResultsPayload } from "./GeeCatalogAutocomplete";
@@ -130,12 +133,14 @@ import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { CatalogSkeletonRows } from "@/components/ui/Skeleton";
 import {
   type CompanionState,
+  areScenesEligibleForSentinel1Orbit,
   getDefaultPreciseOrbit,
   getSavedCompanionOrbitPreference,
+  setSavedCompanionOrbitPreference,
   getSavedCompanionDemPreference,
   getSavedCompanionGacosPreference,
   getSavedCompanionExtentMode,
-  isSentinel1Resource,
+  isSentinel1OrbitScene,
   isSarCompanionResource,
   calculateOrbitMatch,
   resolveAuxiliaryExtent,
@@ -999,7 +1004,36 @@ export function ManualWorkbench({
     () => availableSources.find((s) => s.resource_id === activeResourceId) || null,
     [availableSources, activeResourceId]
   );
-  const activeSourceFamily = activeSourceDesc?.family || "sar";
+  const activeSourceFamily = useMemo(() => {
+    if (activeSourceDesc?.family) return activeSourceDesc.family;
+    const category = CATALOG_METADATA_REGISTRY[activeResourceId]?.category;
+    if (category === "primary-optical") return "optical";
+    if (category === "primary-dem") return "dem";
+    if (
+      category === "primary-thematic" ||
+      category === "auxiliary-atmospheric" ||
+      category === "auxiliary-geodesy" ||
+      category === "auxiliary-orbit" ||
+      category === "gee-catalog"
+    ) {
+      return "open";
+    }
+    if (category === "primary-sar") return "sar";
+    const lower = activeResourceId.toLowerCase();
+    if (lower.startsWith("dem.")) return "dem";
+    if (
+      lower.startsWith("orbit.") ||
+      lower.startsWith("atmospheric.") ||
+      lower.startsWith("auxiliary.") ||
+      lower.startsWith("event.") ||
+      lower.startsWith("geodesy.") ||
+      lower.startsWith("ionospheric.") ||
+      lower.startsWith("science.gee.")
+    ) {
+      return "open";
+    }
+    return "sar";
+  }, [activeSourceDesc, activeResourceId]);
   const conditionDraft = {
     resourceId: activeResourceId,
     aoiGeometry: workingGeometry,
@@ -1070,25 +1104,20 @@ export function ManualWorkbench({
     return estimateGacosRequests(checkedScenesList, eff);
   }, [checkedScenesList, companionState.extentMode, workingAoi]);
 
-  const isSentinel1 = scientificMode !== "gee" && isSentinel1Resource(activeResourceId);
-  const isSarCompanion = scientificMode !== "gee" && isSarCompanionResource(activeResourceId, activeSourceFamily);
   const isNisarSource = useMemo(
     () =>
       scientificMode !== "gee"
       && (
-        activeResourceId === "science.nisar.l.v1"
-        || activeResourceId === "science.nisar.s.v1"
-        || activeResourceId === "science.nisar.l.rslc.validated.v1"
-        || activeResourceId === "science.nisar.l.rslc.provisional.v1"
-        || activeResourceId === "science.nisar.s.ssar.rslc.v1"
-        || activeResourceId === "sar.nisar.l.rslc.validated.v1"
-        || activeResourceId === "sar.nisar.l.rslc.provisional.v1"
-        || activeResourceId === "sar.nisar.s.rslc.provisional.v1"
-        || activeResourceId === "sar.nisar.s.ssar.rslc.v1"
-        || scenes.some((s) => isNisarRslcProduct(s.sar_product))
+        isNisarLogicalResourceId(activeResourceId)
+        || scenes.some((s) => isNisarRslcProduct(s.sar_product) || isNisarSceneRow(s))
       ),
     [scientificMode, activeResourceId, scenes],
   );
+  const isSentinel1 =
+    scientificMode !== "gee" &&
+    areScenesEligibleForSentinel1Orbit(scenes, activeResourceId);
+  const isSarCompanion =
+    scientificMode !== "gee" && isSarCompanionResource(activeResourceId, activeSourceFamily);
   // A newly shown batch starts on its first page, and its live batchId drives map/row quicklooks before sourceViews hydrates.
   const shownBatchId = batchDelivery?.batchId ?? activeSourceView?.batch_id ?? null;
 
@@ -2840,19 +2869,32 @@ export function ManualWorkbench({
                           : togglePinPreviewScene
                       }
                       companionStatusText={
-                        isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
-                          ? [
-                              isSentinel1 && companionState.preciseOrbit
-                                ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0
-                                  ? t("panels.companionDownload.orbitMatched", { count: 1 })
-                                  : t("panels.companionDownload.orbitPending", { count: 1 })
-                                : null,
-                              companionState.dem ? "30m DEM" : null,
-                              companionState.gacos ? L.gacos.syncSubmitLabel : null,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")
-                          : undefined
+                        (() => {
+                          const sceneSupportsOrbit =
+                            isSentinel1 &&
+                            companionState.preciseOrbit &&
+                            !isNisarRslcProduct(scene.sar_product) &&
+                            !isNisarSceneRow(scene) &&
+                            isSentinel1OrbitScene(scene);
+                          if (
+                            !isSarCompanion ||
+                            scene.scene_id.startsWith("gee-") ||
+                            !(sceneSupportsOrbit || companionState.dem || companionState.gacos)
+                          ) {
+                            return undefined;
+                          }
+                          return [
+                            sceneSupportsOrbit
+                              ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0
+                                ? t("panels.companionDownload.orbitMatched", { count: 1 })
+                                : t("panels.companionDownload.orbitPending", { count: 1 })
+                              : null,
+                            companionState.dem ? "30m DEM" : null,
+                            companionState.gacos ? L.gacos.syncSubmitLabel : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ");
+                        })()
                       }
                     />
                   );
@@ -2981,6 +3023,7 @@ export function ManualWorkbench({
                 onClose={() => setCompanionPopoverOpen(false)}
                 activeResourceId={activeResourceId}
                 selectedScenes={checkedScenesList}
+                batchScenes={scenes}
                 workingAoiBbox={workingAoi}
                 companionState={companionState}
                 onCompanionStateChange={setCompanionState}

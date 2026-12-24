@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import type { Bbox, SceneRow } from "../../lib/bridge.ts";
 import {
+  KNOWN_WORKBENCH_RESOURCE_IDS,
   clearScopedWorkbenchHandoffForSession,
   computeBboxFromPolygonGeometry,
   computeBboxUnionForSync,
@@ -9,7 +11,9 @@ import {
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
   inferSearchParamsFromSyncedScenes,
+  isNisarSceneRow,
   normalizeReverseSyncPolygonGeometry,
+  normalizeReverseSyncResourceId,
   rebindScopedWorkbenchHandoffOnSessionCreated,
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentComposerTotalSceneCount,
@@ -370,4 +374,181 @@ test("reverse sync from draft preserves draft sourceBatchId and computeBboxFromP
     crs: "EPSG:4326",
   });
   assert.equal(computeBboxFromPolygonGeometry(null), null);
+});
+
+test("normalizeReverseSyncResourceId maps NISAR L/S variants, legacy aliases, and provider tokens to canonical workbench IDs", () => {
+  // L-band variants -> unified registered L-band ID
+  for (const raw of [
+    "science.nisar.l.rslc.provisional.v1",
+    "science.nisar.l.rslc.validated.v1",
+    "science.nisar.l.rslc.v1",
+    "sar.nisar.l.rslc.provisional.v1",
+    "sar.nisar.l.rslc.validated.v1",
+    "science.nisar.l.gcov.validated.v1",
+    "science.nisar.l.gslc.v1",
+    "science.nisar.l.gunw.provisional.v1",
+    "science.nisar.l.sme2.provisional.v1",
+  ]) {
+    assert.equal(
+      normalizeReverseSyncResourceId(raw),
+      "science.nisar.l.rslc.provisional.v1",
+      `expected ${raw} to normalize to registered NISAR L-band ID`
+    );
+  }
+
+  // S-band variants -> registered S-band ID
+  for (const raw of [
+    "science.nisar.s.ssar.rslc.v1",
+    "science.nisar.s.ssar.gslc.v1",
+    "science.nisar.s.rslc.provisional.v1",
+    "sar.nisar.s.ssar.rslc.v1",
+    "sar.nisar.s.rslc.provisional.v1",
+  ]) {
+    assert.equal(
+      normalizeReverseSyncResourceId(raw),
+      "science.nisar.s.ssar.rslc.v1",
+      `expected ${raw} to normalize to registered NISAR S-band ID`
+    );
+  }
+
+  // Companion DEM / orbit resources must NOT be collapsed into SAR search sources
+  assert.equal(normalizeReverseSyncResourceId("dem.nisar-dem.v1"), "dem.nisar-dem.v1");
+  assert.equal(normalizeReverseSyncResourceId("orbit.nisar.oe.v1"), "orbit.nisar.oe.v1");
+
+  // Legacy aliases
+  assert.equal(normalizeReverseSyncResourceId("sar.sentinel1.slc.v1"), "science.sentinel-1.standard.v1");
+  assert.equal(normalizeReverseSyncResourceId("optical.copernicus.s2.sr.v1"), "science.sentinel-2.l2a.v1");
+  assert.equal(normalizeReverseSyncResourceId("optical.sentinel2.l1c.v1"), "science.sentinel-2.l1c.v1");
+  assert.equal(normalizeReverseSyncResourceId("optical.landsat.c2-l2.v1"), "science.landsat.c2-l2.v1");
+  assert.equal(normalizeReverseSyncResourceId("science.hls.l30.v1"), "science.hls.l30.v2");
+  assert.equal(normalizeReverseSyncResourceId("science.hls.s30.v1"), "science.hls.s30.v2");
+  assert.equal(normalizeReverseSyncResourceId("dem.copernicus.glo30.v1"), "dem.cop30.v1");
+  assert.equal(normalizeReverseSyncResourceId("dem.copernicus.glo90.v1"), "dem.cop90.v1");
+
+  // Raw provider-only token or null falls back to scene inspection
+  const nisarLScene = makeScene(1, {
+    scene_id: "NISAR_L1_PR_RSLC_001_LINZHI",
+    platform: "NISAR",
+    native_metadata: { logical_dataset: "sar.nisar.l.rslc.provisional.v1" },
+  });
+  const nisarSScene = makeScene(2, {
+    scene_id: "NISAR_S1_PR_RSLC_001_DELHI",
+    platform: "NISAR-S",
+    native_metadata: { logical_dataset: "sar.nisar.s.ssar.rslc.v1" },
+  });
+  const s1Scene = makeScene(3, {
+    scene_id: "S1A_IW_SLC__1SDV_20260101T000000_20260101T000027_000001",
+    platform: "Sentinel-1A",
+  });
+  assert.equal(normalizeReverseSyncResourceId("asf.catalog", [nisarLScene]), "science.nisar.l.rslc.provisional.v1");
+  assert.equal(normalizeReverseSyncResourceId(null, [nisarLScene]), "science.nisar.l.rslc.provisional.v1");
+  assert.equal(normalizeReverseSyncResourceId("bhoonidhi", [nisarSScene]), "science.nisar.s.ssar.rslc.v1");
+  assert.equal(normalizeReverseSyncResourceId("asf.catalog", [s1Scene]), "science.sentinel-1.standard.v1");
+  assert.equal(normalizeReverseSyncResourceId(null, []), null);
+
+  assert.equal(isNisarSceneRow(nisarLScene), true);
+  assert.equal(isNisarSceneRow(nisarSScene), true);
+  assert.equal(isNisarSceneRow(s1Scene), false);
+  assert.equal(isNisarSceneRow(null), false);
+});
+
+test("normalizeReverseSyncResourceId covers contract logical datasets, OPEN_GEODATA reverse keys, asf.nisar.*, and unknown-token scene fallback", () => {
+  const catalogJson = JSON.parse(
+    readFileSync(new URL("../../lib/dataSourceCatalogRegistry.json", import.meta.url), "utf8")
+  ) as Record<string, unknown>;
+  for (const id of Object.keys(catalogJson)) {
+    assert.ok(
+      KNOWN_WORKBENCH_RESOURCE_IDS.has(id),
+      `KNOWN_WORKBENCH_RESOURCE_IDS must stay aligned with dataSourceCatalogRegistry.json (missing: ${id})`
+    );
+  }
+
+  // Contract logical_dataset / asf.nisar.* / backend aliases
+  const cases: Array<[string, string]> = [
+    ["asf.nisar.l.rslc.provisional.v1", "science.nisar.l.rslc.provisional.v1"],
+    ["asf.nisar.s.ssar.rslc.v1", "science.nisar.s.ssar.rslc.v1"],
+    ["optical.sentinel-2.l2a", "science.sentinel-2.l2a.v1"],
+    ["optical.sentinel-2.l1c", "science.sentinel-2.l1c.v1"],
+    ["optical.landsat.c2.l2", "science.landsat.c2-l2.v1"],
+    ["optical.hls.l30.v2", "science.hls.l30.v2"],
+    ["optical.hls.s30.v2", "science.hls.s30.v2"],
+    ["optical.sentinel-3.standard", "science.sentinel-3.standard.v1"],
+    ["sar.opera.s1.disp.v1", "science.opera.disp-s1.v1"],
+    ["sar.alos-2.palsar-2.scansar.l1.1.v1", "science.alos-2.palsar-2.scansar-l1.1.v1"],
+    ["science.alos-2.scansar.v1", "science.alos-2.palsar-2.scansar-l1.1.v1"],
+    ["sar.comet.licsar.interferogram.v1", "science.comet.licsar.v1"],
+    ["orbit.sentinel1.poeorb.v1", "orbit.sentinel-1.poeorb.v1"],
+    ["auxiliary.gacos.ztd.v1", "atmospheric.gacos.ztd.v1"],
+    ["swot_l2_hydrology", "science.swot.l2-hr.hydrology.v1"],
+    ["opera_rtc_s1", "science.opera.rtc-s1.v1"],
+    ["mpc_s1_rtc", "science.mpc.sentinel-1-rtc.v1"],
+    ["bhoonidhi_irs1a_liss", "science.isro.irs1a.liss.v1"],
+  ];
+  for (const [raw, expected] of cases) {
+    assert.equal(normalizeReverseSyncResourceId(raw), expected, `alias ${raw} -> ${expected}`);
+  }
+
+  // Raw contract provider IDs & unknown unregistered tokens fall through to scene inference
+  const swotScene = makeScene(10, {
+    scene_id: "SWOT_L2_HR_RiverSP_012_345_AS_20260101T000000",
+    platform: "SWOT",
+  });
+  const s2Scene = makeScene(11, {
+    scene_id: "S2A_MSIL2A_20260101T025021_N0511_R132_T50SMA",
+    platform: "Sentinel-2A",
+  });
+  assert.equal(
+    normalizeReverseSyncResourceId("nasa.cmr.pocloud", [swotScene]),
+    "science.swot.l2-hr.hydrology.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("microsoft.planetary-computer", [s2Scene]),
+    "science.sentinel-2.l2a.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("unknown.future.alias.v9", [swotScene]),
+    "science.swot.l2-hr.hydrology.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("google.earth.engine", [s2Scene]),
+    "science.sentinel-2.l2a.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("unknown.future.alias.v9", []),
+    null
+  );
+
+  // NISAR S-band scenes without logical_dataset metadata must still infer S-band (never L-band).
+  const sBandIdOnly = makeScene(12, {
+    scene_id: "NISAR_S1_PR_RSLC_004_099_A_011_4005_DHDH_A_20260201T000000",
+    platform: "NISAR",
+  });
+  const sBandPlatformOnly = makeScene(13, {
+    scene_id: "GRANULE_001_20260201",
+    platform: "NISAR-S",
+  });
+  const sBandBarePrefix = makeScene(14, {
+    scene_id: "NISAR_S_PR_RSLC_001_20260201",
+    platform: "NISAR",
+  });
+  const sBandTextOnly = makeScene(15, {
+    scene_id: "NISAR_001_S-BAND_RSLC_20260201",
+    platform: "NISAR",
+  });
+  assert.equal(
+    normalizeReverseSyncResourceId("bhoonidhi", [sBandIdOnly]),
+    "science.nisar.s.ssar.rslc.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("isro.nrsc.bhoonidhi", [sBandPlatformOnly]),
+    "science.nisar.s.ssar.rslc.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("bhoonidhi", [sBandBarePrefix]),
+    "science.nisar.s.ssar.rslc.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("bhoonidhi", [sBandTextOnly]),
+    "science.nisar.s.ssar.rslc.v1"
+  );
 });
