@@ -77,6 +77,285 @@ pub(crate) fn connector(c: char) -> bool {
     )
 }
 
+/// Known Unix top-level directory names accepted as single-segment rooted
+/// paths (e.g. `/data`, `/opt/x`, `下载到/home/张三/下载`).
+fn is_unix_root_segment(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "users"
+            | "home"
+            | "tmp"
+            | "var"
+            | "etc"
+            | "opt"
+            | "applications"
+            | "mnt"
+            | "media"
+            | "root"
+            | "srv"
+            | "data"
+            | "usr"
+            | "bin"
+            | "sbin"
+            | "dev"
+            | "proc"
+            | "sys"
+            | "run"
+            | "private"
+            | "library"
+            | "system"
+            | "volumes"
+            | "boot"
+            | "lib"
+            | "lib64"
+            | "snap"
+            | "nix"
+            | "workspace"
+            | "work"
+            | "scratch"
+    )
+}
+
+/// Common URL schemes whose single-slash forms (`http:/a`, `file:/tmp`,
+/// `s3:/bucket`) must not be mistaken for a rooted Unix path after `:`.
+fn is_url_scheme_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "http"
+            | "https"
+            | "ftp"
+            | "ftps"
+            | "file"
+            | "s3"
+            | "gs"
+            | "az"
+            | "ssh"
+            | "sftp"
+            | "scp"
+            | "ws"
+            | "wss"
+            | "git"
+            | "svn"
+            | "rsync"
+            | "nfs"
+            | "smb"
+            | "afp"
+            | "mailto"
+            | "data"
+            | "blob"
+            | "about"
+            | "urn"
+            | "tel"
+            | "magnet"
+            | "grpc"
+            | "ldap"
+            | "ldaps"
+            | "rtsp"
+            | "rtmp"
+            | "docker"
+            | "oci"
+            | "hf"
+    )
+}
+
+/// Returns char-index ranges `[start, end)` covering `scheme://...` URLs so
+/// slashes inside URLs (including IPv6 hosts like `https://[::1]/a/b`) are
+/// never treated as local Unix path candidates.
+fn url_char_ranges(chars: &[(usize, char)]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].1 == ':'
+            && chars.get(i + 1).is_some_and(|(_, c)| *c == '/')
+            && chars.get(i + 2).is_some_and(|(_, c)| *c == '/')
+        {
+            let mut start = i;
+            while start > 0 {
+                let c = chars[start - 1].1;
+                if c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-') {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            let valid_scheme = start < i
+                && chars[start].1.is_ascii_alphabetic()
+                && (start == 0 || !chars[start - 1].1.is_alphanumeric());
+            if valid_scheme {
+                let mut end = i + 3;
+                let mut bracket_depth: usize = 0;
+                while end < chars.len() {
+                    let c = chars[end].1;
+                    if c == '[' {
+                        bracket_depth += 1;
+                    } else if c == ']' {
+                        if bracket_depth == 0 {
+                            break;
+                        }
+                        bracket_depth -= 1;
+                    } else if c.is_whitespace()
+                        || !c.is_ascii()
+                        || matches!(c, '"' | '\'' | '<' | '>' | '|' | ')' | '}')
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                ranges.push((start, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    ranges
+}
+
+/// When a `/` is immediately preceded by an ASCII colon `:`, allow label
+/// prefixes like `目录:/data/nisar` or `dir:/data/nisar`, while still
+/// rejecting Windows forward-slash drives (`D:/data/forward`) and known
+/// single-slash URL schemes (`http:/a`, `file:/tmp`, `s3:/bucket`).
+fn colon_allows_unix_path(chars: &[(usize, char)], slash_idx: usize) -> bool {
+    let colon_idx = slash_idx - 1;
+    let mut start = colon_idx;
+    while start > 0 {
+        let c = chars[start - 1].1;
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-' | '_') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start == colon_idx {
+        return true;
+    }
+    let label: String = chars[start..colon_idx].iter().map(|(_, c)| *c).collect();
+    if label.len() == 1
+        && label.as_bytes()[0].is_ascii_alphabetic()
+        && (start == 0 || !chars[start - 1].1.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    !is_url_scheme_word(&label)
+}
+
+/// Whether the `/` at char index `k` begins a genuine Unix rooted-path
+/// candidate rather than a prose slash (`轨道/Frame`, `轨道/帧分组`,
+/// `HH/HV`, `2026/12/24`, `and/or`, `math.pi/2`) or a URL component.
+fn is_unix_candidate(chars: &[(usize, char)], k: usize, url_ranges: &[(usize, usize)]) -> bool {
+    if chars[k].1 != '/' {
+        return false;
+    }
+    if url_ranges.iter().any(|&(s, e)| k >= s && k < e) {
+        return false;
+    }
+    let Some(&(_, next)) = chars.get(k + 1) else {
+        return false;
+    };
+    if next == '/' || next.is_whitespace() || !next.is_alphabetic() {
+        return false;
+    }
+    let mut seg_end = k + 1;
+    while seg_end < chars.len() {
+        let c = chars[seg_end].1;
+        if c.is_whitespace()
+            || matches!(
+                c,
+                '/' | '\\'
+                    | '"'
+                    | '\''
+                    | '<'
+                    | '>'
+                    | '|'
+                    | ','
+                    | ';'
+                    | ':'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '。'
+                    | '，'
+                    | '；'
+                    | '：'
+                    | '）'
+                    | '】'
+                    | '”'
+                    | '’'
+                    | '」'
+                    | '』'
+            )
+        {
+            break;
+        }
+        seg_end += 1;
+    }
+    let first_seg: String = chars[k + 1..seg_end].iter().map(|(_, c)| *c).collect();
+    if first_seg.is_empty() {
+        return false;
+    }
+    let has_second_slash = chars.get(seg_end).is_some_and(|(_, c)| *c == '/');
+    let root_segment = is_unix_root_segment(&first_seg);
+
+    if k > 0 {
+        let previous = chars[k - 1].1;
+        if previous.is_ascii_alphanumeric()
+            || matches!(
+                previous,
+                '_' | '.'
+                    | '~'
+                    | '/'
+                    | '%'
+                    | '\\'
+                    | '°'
+                    | '℃'
+                    | '℉'
+                    | '′'
+                    | '″'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '>'
+                    | '$'
+                    | '^'
+                    | '+'
+                    | '-'
+                    | '*'
+                    | '±'
+                    | '×'
+                    | '÷'
+                    | '²'
+                    | '³'
+            )
+        {
+            return false;
+        }
+        if previous == ':' && !colon_allows_unix_path(chars, k) {
+            return false;
+        }
+        if previous.is_alphanumeric() {
+            // Non-ASCII letter/number right before `/`: skip prose slashes
+            // such as `轨道/Frame`, `轨道/帧分组`, `升轨/降轨`, `他/她`,
+            // while preserving glued Chinese prepositions before known Unix
+            // roots (`下载到/home/张三/下载`, `存到/media/backup 里`).
+            if !matches!(previous, '到' | '在' | '至' | '入') || !root_segment {
+                return false;
+            }
+        }
+    }
+
+    if next.is_ascii_alphabetic() {
+        root_segment
+            || (has_second_slash
+                && first_seg.len() >= 2
+                && first_seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    } else {
+        has_second_slash
+    }
+}
+
 /// The first local directory in `text` — a drive-letter path as reviewed
 /// 2026-10-27 (rulings below), or a `/...` path (review 2026-11-02) — and
 /// the text with each whole occurrence of it replaced by [`PLACEHOLDER`].
@@ -99,15 +378,21 @@ pub(crate) fn connector(c: char) -> bool {
 ///   (`FILE_EXTENSIONS`: `.geojson`, `.json`, `.shp`, `.zip`, `.tif`, …) is a
 ///   file, not a directory, and is not taken.
 ///
-/// Unix-path rulings (2026-11-02): a candidate starts at a `/` whose
-/// previous character is not an ASCII letter, digit, `.`, `~` or `:` (so
-/// `https://a/b`, `TCP/IP`, `math.pi/2` are not paths) and whose next
-/// character is neither `/` (so `//server` is not) nor whitespace (a lone
-/// `/` is not), and whose first segment starts with a letter, ASCII or
-/// not (so `1/2`, `2026/11/02`, `24/7` are not; `/home`, `/data` are).
-/// After the start the candidate follows the drive-letter rulings quoted
-/// or unquoted (it ends at whitespace, a stop character, CJK text or
-/// full-width punctuation; `下载到/data里` names `/data`,
+/// Unix-path rulings (2026-11-02): a candidate starts at a `/` outside any
+/// `scheme://...` URL span whose previous character is not an ASCII or
+/// Unicode letter/number (except glued Chinese prepositions `到`/`在`/`至`/`入`
+/// directly before a known Unix root segment), `_`, `.`, `~`, `/`, `%`, `\`,
+/// closing delimiter or math operator; an ASCII `:` before `/` is allowed for
+/// non-drive, non-URL-scheme labels (`目录:/data/nisar`, `dir:/data/nisar`)
+/// while rejecting `D:/data/forward`, `http:/a`, `file:/tmp`, `s3:/bucket`.
+/// The character after `/` must be a letter (neither `/` nor whitespace), and
+/// its first segment (read within the same token) must either be a known Unix
+/// root segment or be followed by another `/` in the same token — so prose
+/// slash phrases (`轨道/Frame`, `轨道/帧分组`, `HH/HV/VH/VV`, `2026/12/24`,
+/// `TCP/IP`, `math.pi/2`, `他/她`) and URLs are skipped and later real paths
+/// are still found. After the start the candidate follows the drive-letter
+/// rulings quoted or unquoted (it ends at whitespace, a stop character, CJK
+/// text or full-width punctuation; `下载到/data里` names `/data`,
 /// `下载到/home/张三/下载` is taken whole, `/data/S1.zip。` drops the
 /// `。`). The same `.,;:)]` is stripped, and any path
 /// `permission::valid_unix_dir` refuses (`.` or `..` segments, a
@@ -122,26 +407,17 @@ pub(crate) fn connector(c: char) -> bool {
 /// asks for one.
 pub fn extract(text: &str) -> Option<(String, String)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let url_ranges = url_char_ranges(&chars);
     let drive_start = (0..chars.len().saturating_sub(2)).find(|&k| {
         chars[k].1.is_ascii_alphabetic()
             && chars[k + 1].1 == ':'
             && chars[k + 2].1 == '\\'
             && (k == 0 || !chars[k - 1].1.is_ascii_alphanumeric())
     });
-    let unix_start = (0..chars.len()).find(|&k| {
-        chars[k].1 == '/'
-            && (k == 0 || {
-                let previous = chars[k - 1].1;
-                !previous.is_ascii_alphanumeric() && !matches!(previous, '.' | '~' | ':' | '/')
-            })
-            && !matches!(chars.get(k + 1).map(|(_, c)| *c), None | Some('/'))
-            && !chars.get(k + 1).is_some_and(|(_, c)| c.is_whitespace())
-            && (chars[k + 1].1.is_ascii_alphabetic()
-                || (chars[k + 1].1.is_alphabetic()
-                    && chars[k + 2..].iter().any(|(_, c)| *c == '/')))
-    });
+    let unix_start = (0..chars.len()).find(|&k| is_unix_candidate(&chars, k, &url_ranges));
     // The first candidate with a clean left boundary: earlier drive-letter
-    // candidates with a dirty boundary are skipped, a `/` with one is not.
+    // or `/` candidates that are not real paths (prose slashes, URLs, dirty
+    // boundaries) are skipped.
     let start = match (drive_start, unix_start) {
         (Some(drive), Some(unix)) => Some(drive.min(unix)),
         (drive, unix) => drive.or(unix),
@@ -294,6 +570,150 @@ mod tests {
         ] {
             let (found, _) = extract(text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(found, path, "{text}");
+        }
+    }
+
+    #[test]
+    fn prose_slashes_and_urls_before_real_paths_are_skipped() {
+        let vol_root = format!("/{}", "Volumes");
+        let test_dl = format!("{vol_root}/ExternalDisk/test-dl");
+        let out_dir = format!("{vol_root}/ExternalDisk/out");
+        let space_dir = format!("{vol_root}/ExternalDisk/my test dir");
+
+        for (text, expected, scrubbed) in [
+            (
+                format!("按轨道/Frame分组，下载到 {test_dl} 里"),
+                test_dl.clone(),
+                format!("按轨道/Frame分组，下载到 {PLACEHOLDER} 里"),
+            ),
+            (
+                format!("按轨道/帧分组整理，保存到 {out_dir}"),
+                out_dir.clone(),
+                format!("按轨道/帧分组整理，保存到 {PLACEHOLDER}"),
+            ),
+            (
+                format!("筛选 2026/12/24 升轨/降轨 HH/HV/VH/VV 数据，按轨道/Frame 和 轨道/帧分组（参考 https://github.com/org/repo/issues/1），保存到：{test_dl}"),
+                test_dl.clone(),
+                format!("筛选 2026/12/24 升轨/降轨 HH/HV/VH/VV 数据，按轨道/Frame 和 轨道/帧分组（参考 https://github.com/org/repo/issues/1），保存到：{PLACEHOLDER}"),
+            ),
+            (
+                format!("参考 https://example.com/a/b 与 https://[::1]/a/b，下载到 {out_dir}"),
+                out_dir.clone(),
+                format!("参考 https://example.com/a/b 与 https://[::1]/a/b，下载到 {PLACEHOLDER}"),
+            ),
+            (
+                format!("按 \"轨道/Frame\" 分组，保存到 \"{space_dir}\""),
+                space_dir.clone(),
+                format!("按 \"轨道/Frame\" 分组，保存到 \"{PLACEHOLDER}\""),
+            ),
+            (
+                format!("保存到：{out_dir}"),
+                out_dir.clone(),
+                format!("保存到：{PLACEHOLDER}"),
+            ),
+            (
+                "保存至(/Users/alice/out)".to_owned(),
+                "/Users/alice/out".to_owned(),
+                format!("保存至({PLACEHOLDER})"),
+            ),
+            (
+                "保存到 \"/tmp/out\"".to_owned(),
+                "/tmp/out".to_owned(),
+                format!("保存到 \"{PLACEHOLDER}\""),
+            ),
+            (
+                "目录:/data/nisar".to_owned(),
+                "/data/nisar".to_owned(),
+                format!("目录:{PLACEHOLDER}"),
+            ),
+            (
+                "dir:/data/nisar".to_owned(),
+                "/data/nisar".to_owned(),
+                format!("dir:{PLACEHOLDER}"),
+            ),
+            (
+                "按轨道/Frame分组，下载到 /custom_mount/nisar/out".to_owned(),
+                "/custom_mount/nisar/out".to_owned(),
+                format!("按轨道/Frame分组，下载到 {PLACEHOLDER}"),
+            ),
+            (
+                r"按轨道/Frame和轨道/帧分组，下载到 D:\EOStage-Test\out".to_owned(),
+                r"D:\EOStage-Test\out".to_owned(),
+                format!(r"按轨道/Frame和轨道/帧分组，下载到 {PLACEHOLDER}"),
+            ),
+            (
+                r#"按轨道/Frame分组，下载到 "D:\工作文件\10科研\GLL""#.to_owned(),
+                r"D:\工作文件\10科研\GLL".to_owned(),
+                format!(r#"按轨道/Frame分组，下载到 "{PLACEHOLDER}""#),
+            ),
+            (
+                format!("见 http:/example.com/a 与 file:/tmp/x 与 s3:/bucket/key，下载到 {out_dir}"),
+                out_dir.clone(),
+                format!("见 http:/example.com/a 与 file:/tmp/x 与 s3:/bucket/key，下载到 {PLACEHOLDER}"),
+            ),
+            (
+                format!("先看 track_frame/list，再下载到 {out_dir}"),
+                out_dir,
+                format!("先看 track_frame/list，再下载到 {PLACEHOLDER}"),
+            ),
+        ] {
+            let (found, replaced) = extract(&text).unwrap_or_else(|| panic!("expected path in: {text}"));
+            assert_eq!(found, expected, "{text}");
+            assert_eq!(replaced, scrubbed, "{text}");
+        }
+    }
+
+    #[test]
+    fn prose_slashes_and_urls_alone_return_none() {
+        for text in [
+            "按轨道/Frame分组",
+            "按轨道/帧分组整理",
+            "查看升轨/降轨和 HH/HV/VH/VV 数据",
+            "日期 2026/12/24",
+            "参考 https://github.com/org/repo/issues/1",
+            "参考 https://example.com/a/b",
+            "参考 http://example.com:8080/a/b",
+            "参考 https://[::1]/a/b",
+            "参考 file:///Users/alice/out",
+            "参考 s3://bucket/prefix/data",
+            "见 http:/example.com/a",
+            "见 file:/tmp/out",
+            "见 s3:/bucket/key",
+            "变量 foo_bar/baz 或 a_/b",
+            "公式 (a+b)/c 与 arr[0]/n",
+            "相对强度/home/alice",
+            "下载到 ~/Downloads/nisar",
+            "下载到 ~/Desktop/out",
+            "下载到 D:/data/forward",
+            "下载到 C:/Users/demo/out",
+            r"下载到 \\server\share\dir",
+            r"下载到 D:\工作文件\10科研\GLL",
+            "按 /Frame 或 /Burst 筛选",
+            "请输入 \"/Frame\" 选项",
+            "目录:/Frame",
+        ] {
+            assert_eq!(extract(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn windows_quoted_non_ascii_and_spaces_remain_supported() {
+        for (text, expected) in [
+            (
+                r#"保存到 "D:\工作文件\10科研\GLL""#,
+                r"D:\工作文件\10科研\GLL",
+            ),
+            (
+                r"保存到 “D:\工作文件\10科研\GLL”",
+                r"D:\工作文件\10科研\GLL",
+            ),
+            (
+                r#"保存到 "C:\Users\demo\my out dir""#,
+                r"C:\Users\demo\my out dir",
+            ),
+        ] {
+            let (found, _) = extract(text).unwrap_or_else(|| panic!("expected path in: {text}"));
+            assert_eq!(found, expected, "{text}");
         }
     }
 }
