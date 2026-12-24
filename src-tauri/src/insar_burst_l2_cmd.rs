@@ -633,7 +633,7 @@ pub fn run_local_burst_ifg(
             "adaptive".to_owned()
         },
         goldstein_alpha: burst_req.goldstein.alpha_override.unwrap_or(0.5),
-        unwrap_method: burst_req.unwrap.method.as_str().to_owned(),
+        unwrap_method: Some(burst_req.unwrap.method.as_str().to_owned()),
         unwrap_coherence_threshold: burst_req.unwrap.coherence_threshold,
         unwrap_min_component_pixels: burst_req.unwrap.min_component_pixels,
         geocode_enabled: burst_req.geocode.enabled,

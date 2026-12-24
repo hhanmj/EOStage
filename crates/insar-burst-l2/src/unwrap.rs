@@ -149,10 +149,9 @@ pub fn unwrap_phase_2d(
 }
 
 /// Quantitative quality report for the phase unwrapping stage.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct UnwrapQcReport {
     pub unwrapper: String,
-    #[serde(default)]
     pub unwrap_method: UnwrapMethod,
     pub unwrapped_valid_ratio: f64,
     pub residue_count: u64,
@@ -166,6 +165,55 @@ pub struct UnwrapQcReport {
     pub los_max_mm: f64,
     pub los_mean_mm: f64,
     pub los_p98_abs_mm: f64,
+}
+
+impl<'de> Deserialize<'de> for UnwrapQcReport {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawUnwrapQcReport {
+            unwrapper: String,
+            #[serde(default)]
+            unwrap_method: Option<UnwrapMethod>,
+            unwrapped_valid_ratio: f64,
+            residue_count: u64,
+            residue_density: f64,
+            connected_components: usize,
+            main_component_ratio: f64,
+            re_wrapped_rmse_rad: f64,
+            reference_pixel: [usize; 2],
+            reference_latlon: [f64; 2],
+            los_min_mm: f64,
+            los_max_mm: f64,
+            los_mean_mm: f64,
+            los_p98_abs_mm: f64,
+        }
+        let raw = RawUnwrapQcReport::deserialize(deserializer)?;
+        let unwrap_method = match raw.unwrap_method {
+            Some(m) => m,
+            None if raw.unwrapper == "rust_costantini_mcf" => UnwrapMethod::Mcf,
+            // Legacy pre-Slice-3A reports without `unwrap_method` were produced by QGFF.
+            None => UnwrapMethod::QualityGuided,
+        };
+        Ok(Self {
+            unwrapper: raw.unwrapper,
+            unwrap_method,
+            unwrapped_valid_ratio: raw.unwrapped_valid_ratio,
+            residue_count: raw.residue_count,
+            residue_density: raw.residue_density,
+            connected_components: raw.connected_components,
+            main_component_ratio: raw.main_component_ratio,
+            re_wrapped_rmse_rad: raw.re_wrapped_rmse_rad,
+            reference_pixel: raw.reference_pixel,
+            reference_latlon: raw.reference_latlon,
+            los_min_mm: raw.los_min_mm,
+            los_max_mm: raw.los_max_mm,
+            los_mean_mm: raw.los_mean_mm,
+            los_p98_abs_mm: raw.los_p98_abs_mm,
+        })
+    }
 }
 
 /// Output arrays and metrics produced by `PhaseUnwrapper::unwrap_2d`.

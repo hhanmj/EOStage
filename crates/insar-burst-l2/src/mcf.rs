@@ -237,7 +237,6 @@ impl McfUnwrapper {
         // Standard SSP convention: outflow - inflow = supply[u], with supply[u] = -R[u].
         let mut supply = vec![0i32; n_dual];
         let mut res_flag = vec![0u8; n_dual];
-        let mut valid_cell = vec![1u8; n_dual];
         for r in 0..dh {
             let drow = r * dw;
             let h0 = r * dw;
@@ -257,7 +256,6 @@ impl McfUnwrapper {
                 }
             }
         }
-        let _ = &mut valid_cell;
 
         // Compute per-pixel local PDV and 3x3 residue density for deterministic edge weights.
         let mut pdv_map = vec![0.0f32; total];
@@ -319,11 +317,9 @@ impl McfUnwrapper {
                 for dr in dr0..=dr1 {
                     let drow = dr * dw;
                     for dc in dc0..=dc1 {
-                        if valid_cell[drow + dc] != 0 {
-                            vc += 1;
-                            if res_flag[drow + dc] != 0 {
-                                rc += 1;
-                            }
+                        vc += 1;
+                        if res_flag[drow + dc] != 0 {
+                            rc += 1;
                         }
                     }
                 }
@@ -371,17 +367,22 @@ impl McfUnwrapper {
             }
         }
 
+        // [m-1] Free temporary edge-weight arrays before SSP to keep peak RAM low.
+        drop(work_phase);
+        drop(res_flag);
+        drop(pdv_map);
+        drop(rho_map);
+
         // Primal integer jump fields (signed cycle counts k^x, k^y).
         let initial_supply = supply.clone();
         let mut kh = vec![0i16; height * dw];
         let mut kv = vec![0i16; dh * width];
 
-        // Stage 1: Row-major local dipole pre-cancellation (d=1, then d=2 if coh < 0.35),
+        // Stage 1: Row-major local dipole pre-cancellation (d=1 and d=2 strictly on cost == 1 edges),
         // followed by linear-time neutralization strictly inside zero-coherence (cost == 1) pockets.
         stage1_dipole_cancel(
             width,
             height,
-            coherence,
             &cost_h,
             &cost_v,
             &mut supply,
@@ -496,11 +497,10 @@ impl McfUnwrapper {
             // Recompute exact global residual after Stage 1 + Stage 2 merge.
             recompute_supply_from_flows(dh, dw, width, &initial_supply, &kh, &kv, &mut supply);
 
-            // Stage 3a: Fast global dipole cancel on seam mismatches (d=1..2).
+            // Stage 3a: Fast global dipole cancel on seam mismatches (strictly on cost == 1 edges).
             stage1_dipole_cancel(
                 width,
                 height,
-                coherence,
                 &cost_h,
                 &cost_v,
                 &mut supply,
@@ -553,7 +553,7 @@ impl McfUnwrapper {
                         &mut supply,
                         &mut kh,
                         &mut kv,
-                        true,
+                        false,
                         self.mcf.max_augmentations_per_tile,
                     );
                     if !ok {
@@ -561,6 +561,13 @@ impl McfUnwrapper {
                     }
                 }
             }
+        }
+
+        // [M-2] Exact zero-curl closure guard before Stage 4 integration. Any uncancelled
+        // residual (e.g. from flow saturation) safely triggers QGFF fallback instead of a tear.
+        recompute_supply_from_flows(dh, dw, width, &initial_supply, &kh, &kv, &mut supply);
+        if supply.iter().any(|&b| b != 0) {
+            return Ok(None);
         }
 
         // Stage 4: f64 quality-priority BFS irrotational integration (uncut edges first).
@@ -753,12 +760,12 @@ fn recompute_supply_from_flows(
     }
 }
 
-/// Row-major local dipole pre-cancellation (`d=1`, then `d=2` across low-coherence `< 0.35`).
-#[allow(clippy::too_many_arguments)]
+/// Row-major local dipole pre-cancellation (`d=1`, then `d=2`) restricted strictly
+/// to minimum-cost (`cost == 1`) edges so all coherent edges (`cost > 1`) enter
+/// `solve_region_ssp` at zero flow with naturally non-negative reduced costs.
 fn stage1_dipole_cancel(
     width: usize,
     height: usize,
-    coherence: &[f32],
     cost_h: &[u32],
     cost_v: &[u32],
     supply: &mut [i32],
@@ -768,7 +775,7 @@ fn stage1_dipole_cancel(
     let dh = height - 1;
     let dw = width - 1;
 
-    // Pass 1: distance-1 adjacent opposite residues.
+    // Pass 1: distance-1 adjacent opposite residues strictly across cost == 1 edges.
     for r in 0..dh {
         let drow = r * dw;
         for c in 0..dw {
@@ -780,8 +787,8 @@ fn stage1_dipole_cancel(
             // Right neighbor (r, c+1) shares vertical primal edge kv[r, c+1].
             if c + 1 < dw {
                 let v = u + 1;
-                if supply[v] == -bu {
-                    let e = r * width + c + 1;
+                let e = r * width + c + 1;
+                if supply[v] == -bu && cost_v[e] == 1 {
                     kv[e] = kv[e].saturating_add(bu as i16);
                     supply[u] = 0;
                     supply[v] = 0;
@@ -791,8 +798,8 @@ fn stage1_dipole_cancel(
             // Bottom neighbor (r+1, c) shares horizontal primal edge kh[r+1, c].
             if r + 1 < dh {
                 let v = u + dw;
-                if supply[v] == -bu {
-                    let e = (r + 1) * dw + c;
+                let e = (r + 1) * dw + c;
+                if supply[v] == -bu && cost_h[e] == 1 {
                     kh[e] = kh[e].saturating_sub(bu as i16);
                     supply[u] = 0;
                     supply[v] = 0;
@@ -801,15 +808,7 @@ fn stage1_dipole_cancel(
         }
     }
 
-    // Pass 2: distance-2 opposite residues where bottleneck coherence < 0.35.
-    let low_coh = |r: usize, c: usize| -> f32 {
-        let v = coherence[r * width + c];
-        if v.is_finite() {
-            v
-        } else {
-            0.0
-        }
-    };
+    // Pass 2: distance-2 opposite residues strictly along two cost == 1 edges.
     for r in 0..dh {
         let drow = r * dw;
         for c in 0..dw {
@@ -821,81 +820,68 @@ fn stage1_dipole_cancel(
             // (r, c) -> (r, c+2) via kv[r,c+1] then kv[r,c+2].
             if c + 2 < dw {
                 let v = u + 2;
-                if supply[v] == -bu {
-                    let g1 = low_coh(r, c + 1).min(low_coh(r + 1, c + 1));
-                    let g2 = low_coh(r, c + 2).min(low_coh(r + 1, c + 2));
-                    if g1.min(g2) < 0.35 {
-                        let e1 = r * width + c + 1;
-                        let e2 = r * width + c + 2;
-                        kv[e1] = kv[e1].saturating_add(bu as i16);
-                        kv[e2] = kv[e2].saturating_add(bu as i16);
-                        supply[u] = 0;
-                        supply[v] = 0;
-                        continue;
-                    }
+                let e1 = r * width + c + 1;
+                let e2 = r * width + c + 2;
+                if supply[v] == -bu && cost_v[e1] == 1 && cost_v[e2] == 1 {
+                    kv[e1] = kv[e1].saturating_add(bu as i16);
+                    kv[e2] = kv[e2].saturating_add(bu as i16);
+                    supply[u] = 0;
+                    supply[v] = 0;
+                    continue;
                 }
             }
             // (r, c) -> (r+2, c) via kh[r+1,c] then kh[r+2,c].
             if r + 2 < dh {
                 let v = u + 2 * dw;
-                if supply[v] == -bu {
-                    let g1 = low_coh(r + 1, c).min(low_coh(r + 1, c + 1));
-                    let g2 = low_coh(r + 2, c).min(low_coh(r + 2, c + 1));
-                    if g1.min(g2) < 0.35 {
-                        let e1 = (r + 1) * dw + c;
-                        let e2 = (r + 2) * dw + c;
-                        kh[e1] = kh[e1].saturating_sub(bu as i16);
-                        kh[e2] = kh[e2].saturating_sub(bu as i16);
-                        supply[u] = 0;
-                        supply[v] = 0;
-                        continue;
-                    }
+                let e1 = (r + 1) * dw + c;
+                let e2 = (r + 2) * dw + c;
+                if supply[v] == -bu && cost_h[e1] == 1 && cost_h[e2] == 1 {
+                    kh[e1] = kh[e1].saturating_sub(bu as i16);
+                    kh[e2] = kh[e2].saturating_sub(bu as i16);
+                    supply[u] = 0;
+                    supply[v] = 0;
+                    continue;
                 }
             }
-            // Diagonal (r, c) -> (r+1, c+1): pick cheaper L-path if low coherence.
+            // Diagonal (r, c) -> (r+1, c+1): require a cost == 1 L-path.
             if r + 1 < dh && c + 1 < dw {
                 let v = u + dw + 1;
                 if supply[v] == -bu {
-                    let g_mid = low_coh(r + 1, c + 1);
-                    if g_mid < 0.35 {
-                        let e_r = r * width + c + 1;
-                        let e_rb = (r + 1) * dw + c + 1;
-                        let e_b = (r + 1) * dw + c;
-                        let e_br = (r + 1) * width + c + 1;
-                        let c_path1 = cost_v[e_r] as u64 + cost_h[e_rb] as u64;
-                        let c_path2 = cost_h[e_b] as u64 + cost_v[e_br] as u64;
-                        if c_path1 <= c_path2 {
-                            kv[e_r] = kv[e_r].saturating_add(bu as i16);
-                            kh[e_rb] = kh[e_rb].saturating_sub(bu as i16);
-                        } else {
-                            kh[e_b] = kh[e_b].saturating_sub(bu as i16);
-                            kv[e_br] = kv[e_br].saturating_add(bu as i16);
-                        }
+                    let e_r = r * width + c + 1;
+                    let e_rb = (r + 1) * dw + c + 1;
+                    let e_b = (r + 1) * dw + c;
+                    let e_br = (r + 1) * width + c + 1;
+                    if cost_v[e_r] == 1 && cost_h[e_rb] == 1 {
+                        kv[e_r] = kv[e_r].saturating_add(bu as i16);
+                        kh[e_rb] = kh[e_rb].saturating_sub(bu as i16);
+                        supply[u] = 0;
+                        supply[v] = 0;
+                        continue;
+                    } else if cost_h[e_b] == 1 && cost_v[e_br] == 1 {
+                        kh[e_b] = kh[e_b].saturating_sub(bu as i16);
+                        kv[e_br] = kv[e_br].saturating_add(bu as i16);
                         supply[u] = 0;
                         supply[v] = 0;
                         continue;
                     }
                 }
             }
-            // Anti-diagonal (r, c) -> (r+1, c-1): pick cheaper L-path if low coherence.
+            // Anti-diagonal (r, c) -> (r+1, c-1): require a cost == 1 L-path.
             if r + 1 < dh && c >= 1 {
                 let v = u + dw - 1;
                 if supply[v] == -bu {
-                    let g_mid = low_coh(r + 1, c);
-                    if g_mid < 0.35 {
-                        let e_l = r * width + c;
-                        let e_lb = (r + 1) * dw + c - 1;
-                        let e_b = (r + 1) * dw + c;
-                        let e_bl = (r + 1) * width + c;
-                        let c_path1 = cost_v[e_l] as u64 + cost_h[e_lb] as u64;
-                        let c_path2 = cost_h[e_b] as u64 + cost_v[e_bl] as u64;
-                        if c_path1 <= c_path2 {
-                            kv[e_l] = kv[e_l].saturating_sub(bu as i16);
-                            kh[e_lb] = kh[e_lb].saturating_sub(bu as i16);
-                        } else {
-                            kh[e_b] = kh[e_b].saturating_sub(bu as i16);
-                            kv[e_bl] = kv[e_bl].saturating_sub(bu as i16);
-                        }
+                    let e_l = r * width + c;
+                    let e_lb = (r + 1) * dw + c - 1;
+                    let e_b = (r + 1) * dw + c;
+                    let e_bl = (r + 1) * width + c;
+                    if cost_v[e_l] == 1 && cost_h[e_lb] == 1 {
+                        kv[e_l] = kv[e_l].saturating_sub(bu as i16);
+                        kh[e_lb] = kh[e_lb].saturating_sub(bu as i16);
+                        supply[u] = 0;
+                        supply[v] = 0;
+                    } else if cost_h[e_b] == 1 && cost_v[e_bl] == 1 {
+                        kh[e_b] = kh[e_b].saturating_sub(bu as i16);
+                        kv[e_bl] = kv[e_bl].saturating_sub(bu as i16);
                         supply[u] = 0;
                         supply[v] = 0;
                     }
@@ -1712,7 +1698,7 @@ fn apply_coarse_macro_balance(
         &mut m_supply,
         &mut m_kh,
         &mut m_kv,
-        true,
+        false,
         max_augmentations,
     ) {
         return false;

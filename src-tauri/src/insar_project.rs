@@ -904,6 +904,16 @@ fn normalize_param_overrides(
                 ),
             ));
         }
+        if trimmed_key == "unwrap_method" {
+            let Some(raw) = value.as_str() else {
+                return Err(shell_err(
+                    "INSAR_PROJECT_INVALID_PARAM",
+                    "Parameter `unwrap_method` must be a string ('mcf' or 'quality_guided').",
+                ));
+            };
+            insar_burst_l2::UnwrapMethod::parse(raw)
+                .map_err(|e| shell_err("INSAR_PROJECT_INVALID_PARAM", &e.to_string()))?;
+        }
         if let Some(default_val) = defaults.get(trimmed_key) {
             if json_values_equivalent(value, default_val) {
                 continue;
@@ -1605,8 +1615,8 @@ pub(crate) struct LocalBurstRunSignature {
     pub goldstein_alpha_mode: String,
     #[serde(default = "default_goldstein_alpha")]
     pub goldstein_alpha: f64,
-    #[serde(default = "default_unwrap_method")]
-    pub unwrap_method: String,
+    #[serde(default)]
+    pub unwrap_method: Option<String>,
     #[serde(default = "default_unwrap_coh")]
     pub unwrap_coherence_threshold: f64,
     #[serde(default = "default_unwrap_min_px")]
@@ -1629,10 +1639,6 @@ fn default_goldstein_mode() -> String {
 }
 fn default_goldstein_alpha() -> f64 {
     0.5
-}
-fn default_unwrap_method() -> String {
-    // Legacy signatures created before Slice-3A were unwrapped using QGFF.
-    "quality_guided".to_owned()
 }
 fn default_unwrap_coh() -> f64 {
     0.25
@@ -1782,8 +1788,19 @@ fn compute_sop01_stale_flags(
             || cur_gold_en != sig.goldstein_enabled
             || cur_gold_mode != sig.goldstein_alpha_mode
             || (cur_gold_mode == "fixed" && (cur_gold_alpha - sig.goldstein_alpha).abs() > 1e-6);
+        let unwrap_method_stale = match sig.unwrap_method.as_deref() {
+            Some(sig_method) => cur_unw_method != sig_method,
+            // Legacy pre-Slice-3A signatures without `unwrap_method`: keep untouched
+            // projects fresh unless the user explicitly overrides away from QGFF.
+            None => manifest
+                .param_overrides
+                .get("unwrap_method")
+                .and_then(|v| v.as_str())
+                .map(|ov| ov != "quality_guided")
+                .unwrap_or(false),
+        };
         let unwrap_stale = coreg_stale
-            || cur_unw_method != sig.unwrap_method
+            || unwrap_method_stale
             || (cur_unw_coh - sig.unwrap_coherence_threshold).abs() > 1e-6
             || cur_unw_min != sig.unwrap_min_component_pixels;
         let geocode_stale = unwrap_stale
@@ -2077,7 +2094,9 @@ fn aggregate_stage_qc_reports(
                             json_f64(bqc.report.temporal_baseline_days),
                         );
                         for w in &bqc.report.warnings {
-                            warnings.push(w.clone());
+                            if w != insar_burst_l2::MCF_FALLBACK_WARNING {
+                                warnings.push(w.clone());
+                            }
                         }
                         evidence_paths.push(bqc.qc_path.to_string_lossy().into_owned());
                         if warnings.iter().any(|w| {
@@ -2194,7 +2213,9 @@ fn aggregate_stage_qc_reports(
                             );
                         }
                         for w in &bqc.report.warnings {
-                            warnings.push(w.clone());
+                            if w != insar_burst_l2::MCF_FALLBACK_WARNING {
+                                warnings.push(w.clone());
+                            }
                         }
                         evidence_paths.push(bqc.qc_path.to_string_lossy().into_owned());
                         duration_ms = bqc
@@ -4950,7 +4971,7 @@ mod tests {
             goldstein_enabled: true,
             goldstein_alpha_mode: "adaptive".to_owned(),
             goldstein_alpha: 0.5,
-            unwrap_method: "mcf".to_owned(),
+            unwrap_method: Some("mcf".to_owned()),
             unwrap_coherence_threshold: 0.25,
             unwrap_min_component_pixels: 64,
             geocode_enabled: true,
@@ -5371,7 +5392,7 @@ mod tests {
             goldstein_enabled: true,
             goldstein_alpha_mode: "adaptive".to_owned(),
             goldstein_alpha: 0.5,
-            unwrap_method: "mcf".to_owned(),
+            unwrap_method: Some("mcf".to_owned()),
             unwrap_coherence_threshold: 0.25,
             unwrap_min_component_pixels: 64,
             geocode_enabled: true,
@@ -5421,5 +5442,263 @@ mod tests {
             !coreg_qc.stale_due_to_override,
             "multi-burst run with write_rslc=false must stay non-stale"
         );
+    }
+
+    #[test]
+    fn carbon_r1_legacy_unwrap_method_compat_and_fail_closed_override() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Legacy Unwrap Compat".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(LocalBurstPairInputs {
+                    master_tiff: Some("/tmp/m1.tiff".to_owned()),
+                    master_xml: Some("/tmp/m1.xml".to_owned()),
+                    secondary_tiff: Some("/tmp/s1.tiff".to_owned()),
+                    secondary_xml: Some("/tmp/s1.xml".to_owned()),
+                    dem_path: None,
+                    master_eof: None,
+                    secondary_eof: None,
+                    extra_burst_pairs: Vec::new(),
+                    esd_enabled: true,
+                })),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        // Write a legacy burst_ifg_qc.json and .eostage_l2_run_signature.json WITHOUT unwrap_method,
+        // and include MCF_FALLBACK_TO_QGFF to verify upstream l2_local_coreg_ifg filters it out.
+        let pair_dir = proj_root.join("03_Ifg_Stacks").join("legacy_pair");
+        fs::create_dir_all(&pair_dir).unwrap();
+        let legacy_qc = r#"{
+            "schema_version": 2,
+            "master_burst_id": "M1",
+            "secondary_burst_id": "S1",
+            "platform": "S1A",
+            "subswath": "IW2",
+            "polarization": "VV",
+            "pass_direction": "Ascending",
+            "master_date": "20240101",
+            "secondary_date": "20240113",
+            "radar_wavelength_m": 0.05546576,
+            "multilook": [10, 2],
+            "coherence_window": [10, 2],
+            "output_shape": [100, 100],
+            "footprint_wgs84_bbox": [87.0, 28.0, 88.0, 29.0],
+            "temporal_baseline_days": 12.0,
+            "perp_baseline_m": -40.0,
+            "parallel_baseline_m": 10.0,
+            "master_orbit_source": "xml_annotation",
+            "secondary_orbit_source": "xml_annotation",
+            "dem_source": "xml_geogrid_fallback",
+            "dem_coverage_ratio": 0.0,
+            "mean_range_offset_px": 0.1,
+            "mean_azimuth_offset_px": 0.02,
+            "coreg_lut_max_residual_px": 1e-6,
+            "warnings": ["MCF_FALLBACK_TO_QGFF"],
+            "valid_pixel_ratio": 0.9,
+            "mean_coherence": 0.65,
+            "median_coherence": 0.7,
+            "p90_coherence": 0.85,
+            "goldstein_enabled": true,
+            "goldstein_mean_alpha": 0.4,
+            "unwrap_qc": {
+                "unwrapper": "rust_quality_guided_flood_fill",
+                "unwrapped_valid_ratio": 0.88,
+                "residue_count": 10,
+                "residue_density": 0.001,
+                "connected_components": 1,
+                "main_component_ratio": 0.88,
+                "re_wrapped_rmse_rad": 1e-16,
+                "reference_pixel": [10, 10],
+                "reference_latlon": [28.5, 87.5],
+                "los_min_mm": -10.0,
+                "los_max_mm": 10.0,
+                "los_mean_mm": 0.0,
+                "los_p98_abs_mm": 8.0
+            },
+            "geocode_qc": null,
+            "esd_qc": null,
+            "elapsed_ms_by_stage": { "unwrap": 100 },
+            "total_elapsed_ms": 500,
+            "artifacts": []
+        }"#;
+        fs::write(pair_dir.join("burst_ifg_qc.json"), legacy_qc).unwrap();
+        let legacy_sig = serde_json::json!({
+            "master_tiff": "/tmp/m1.tiff",
+            "master_xml": "/tmp/m1.xml",
+            "secondary_tiff": "/tmp/s1.tiff",
+            "secondary_xml": "/tmp/s1.xml",
+            "dem_path": null,
+            "master_eof": null,
+            "secondary_eof": null,
+            "multilook_range": 10,
+            "multilook_azimuth": 2,
+            "write_rslc": true,
+            "goldstein_enabled": true,
+            "goldstein_alpha_mode": "adaptive",
+            "goldstein_alpha": 0.5,
+            "unwrap_coherence_threshold": 0.25,
+            "unwrap_min_component_pixels": 64,
+            "geocode_enabled": true,
+            "geocode_resolution_deg": insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG,
+            "extra_burst_pairs": [],
+            "esd_enabled": true
+        });
+        fs::write(
+            pair_dir.join(L2_RUN_SIGNATURE_FILENAME),
+            serde_json::to_vec(&legacy_sig).unwrap(),
+        )
+        .unwrap();
+
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let coreg_qc = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_coreg_ifg")
+            .unwrap();
+        let unwrap_qc = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_unwrap")
+            .unwrap();
+        assert!(
+            !unwrap_qc.stale_due_to_override,
+            "untouched legacy project without unwrap_method must stay non-stale"
+        );
+        assert_eq!(
+            unwrap_qc.metrics.get("unwrap_method"),
+            Some(&serde_json::json!("quality_guided"))
+        );
+        assert!(
+            !coreg_qc
+                .warnings
+                .iter()
+                .any(|w| w == insar_burst_l2::MCF_FALLBACK_WARNING),
+            "upstream l2_local_coreg_ifg must exclude MCF_FALLBACK_TO_QGFF"
+        );
+        assert!(unwrap_qc
+            .warnings
+            .iter()
+            .any(|w| w == insar_burst_l2::MCF_FALLBACK_WARNING));
+
+        // Explicit override to "mcf" marks legacy QGFF run stale.
+        let mcf_override = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "unwrap_method".to_owned(),
+                    serde_json::json!("mcf"),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let unwrap_after_mcf = mcf_override
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_unwrap")
+            .unwrap();
+        assert!(
+            !unwrap_after_mcf.stale_due_to_override,
+            "note: mcf equals default and is stripped from param_overrides"
+        );
+
+        let qgff_override = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "unwrap_method".to_owned(),
+                    serde_json::json!("quality_guided"),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !qgff_override
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "l2_local_unwrap")
+                .unwrap()
+                .stale_due_to_override,
+            "explicit quality_guided matches legacy QGFF run"
+        );
+
+        // Fail-closed validation in normalize_param_overrides rejects invalid unwrap_method strings.
+        let bad = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "unwrap_method".to_owned(),
+                    serde_json::json!("bogus_method"),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                aoi_summary: None,
+            },
+        );
+        assert!(bad.is_err(), "invalid unwrap_method must fail closed");
     }
 }

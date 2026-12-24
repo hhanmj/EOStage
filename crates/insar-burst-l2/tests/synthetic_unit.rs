@@ -3124,3 +3124,114 @@ fn mcf_unwrap_falls_back_to_qgff_on_tiny_budget() {
     assert_eq!(warn.as_deref(), Some(MCF_FALLBACK_WARNING));
     assert!(prod.re_wrapped_rmse_rad < 1e-5);
 }
+
+#[test]
+fn mcf_m1_dipole_across_narrow_coherent_bridge_not_torn() {
+    use insar_burst_l2::{unwrap_phase_2d, wrap_principal, UnwrapConfig, UnwrapMethod};
+
+    let w = 64usize;
+    let h = 64usize;
+    let mut wrapped = vec![0.0f32; w * h];
+    let mut coh = vec![0.05f32; w * h];
+
+    // Two wide coherent plateaus (left and right) connected by a 1-px-high coherent bridge
+    // across row r = 32, flanked above and below by cost==1 low-coherence corridors reaching E.
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c;
+            if ((12..=52).contains(&r) && (c <= 28 || c >= 35)) || r == 32 {
+                coh[idx] = 0.90;
+            }
+            // Place opposite vortex residues at dual cells (31, 31) and (32, 31), separated by
+            // the single horizontal coherent bridge edge (32, 31) -> (32, 32).
+            let y = r as f64;
+            let x = c as f64;
+            let p = (y - 31.5).atan2(x - 31.5) - (y - 32.5).atan2(x - 31.5);
+            wrapped[idx] = wrap_principal(p) as f32;
+        }
+    }
+
+    let cfg = UnwrapConfig {
+        coherence_threshold: 0.25,
+        min_component_pixels: 32,
+        keep_secondary_components: true,
+        reference_pixel: Some([32, 10]),
+        method: UnwrapMethod::Mcf,
+        mcf_tile_size: 512,
+        mcf_max_iters_per_tile: 250_000,
+    };
+    let (prod, name, warn) = unwrap_phase_2d(w, h, &wrapped, &coh, 0.055_465_76, &cfg).unwrap();
+    assert_eq!(name, "rust_costantini_mcf");
+    assert!(warn.is_none());
+    assert!(prod.re_wrapped_rmse_rad < 1e-12);
+
+    // M-1: bridge edge (32, 31) -> (32, 32) must NOT be torn by a 2pi cut (Stage 1 must leave it
+    // at flow 0 so SSP routes both residues cheaply into the flanking cost==1 voids).
+    let i_l = 32 * w + 31;
+    let i_r = 32 * w + 32;
+    assert!(prod.unwrapped_phase[i_l].is_finite() && prod.unwrapped_phase[i_r].is_finite());
+    let du = prod.unwrapped_phase[i_r] as f64 - prod.unwrapped_phase[i_l] as f64;
+    let dw = wrap_principal(wrapped[i_r] as f64 - wrapped[i_l] as f64);
+    assert!(
+        (du - dw).abs() < 1e-4,
+        "bridge edge was torn: du={du:.4}, dw={dw:.4}"
+    );
+}
+
+#[test]
+fn mcf_m2_tiled_negative_sum_drains_to_outer_ground_without_center_cut() {
+    use insar_burst_l2::{unwrap_phase_2d, wrap_principal, UnwrapConfig, UnwrapMethod};
+
+    let w = 160usize;
+    let h = 160usize;
+    let mut wrapped = vec![0.0f32; w * h];
+    let coh = vec![0.92f32; w * h];
+
+    // 1 positive residue near top border (y=4.5) and 2 negative residues near bottom border
+    // (y=154.5), yielding net sum(supply) < 0.
+    for r in 0..h {
+        for c in 0..w {
+            let y = r as f64;
+            let x = c as f64;
+            let p = -(y - 4.5).atan2(x - 80.5)
+                + (y - 154.5).atan2(x - 60.5)
+                + (y - 154.5).atan2(x - 100.5);
+            wrapped[r * w + c] = wrap_principal(p) as f32;
+        }
+    }
+
+    let cfg = UnwrapConfig {
+        coherence_threshold: 0.25,
+        min_component_pixels: 64,
+        keep_secondary_components: true,
+        reference_pixel: Some([80, 80]),
+        method: UnwrapMethod::Mcf,
+        mcf_tile_size: 64,
+        mcf_max_iters_per_tile: 250_000,
+    };
+    let (prod, name, warn) = unwrap_phase_2d(w, h, &wrapped, &coh, 0.055_465_76, &cfg).unwrap();
+    assert_eq!(name, "rust_costantini_mcf");
+    assert!(warn.is_none());
+    assert!(prod.re_wrapped_rmse_rad < 1e-12);
+
+    // M-2: peripheral residues must drain to outer ground E, leaving the coherent center uncut.
+    for r in 55..105 {
+        for c in 55..105 {
+            let i0 = r * w + c;
+            let i1 = i0 + 1;
+            let du = prod.unwrapped_phase[i1] as f64 - prod.unwrapped_phase[i0] as f64;
+            let dw = wrap_principal(wrapped[i1] as f64 - wrapped[i0] as f64);
+            assert!(
+                (du - dw).abs() < 1e-4,
+                "unexpected center cut at ({r},{c}): du={du:.4}, dw={dw:.4}"
+            );
+            let i2 = i0 + w;
+            let dv = prod.unwrapped_phase[i2] as f64 - prod.unwrapped_phase[i0] as f64;
+            let dy = wrap_principal(wrapped[i2] as f64 - wrapped[i0] as f64);
+            assert!(
+                (dv - dy).abs() < 1e-4,
+                "unexpected center cut at ({r},{c}) vertical: dv={dv:.4}, dy={dy:.4}"
+            );
+        }
+    }
+}
