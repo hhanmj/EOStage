@@ -3235,3 +3235,164 @@ fn mcf_m2_tiled_negative_sum_drains_to_outer_ground_without_center_cut() {
         }
     }
 }
+
+#[test]
+fn mintpy_los_enu_angles_and_target_grid_and_u8_geotiff() {
+    use insar_burst_l2::{
+        compute_los_enu_angles, compute_spacecraft_heading_deg, llh_to_ecef,
+        write_wgs84_u8_geotiff, TargetGrid,
+    };
+
+    // Place a ground target at Xiongba latitude/longitude (31.02 N, 98.98 E, 3500 m)
+    // and a right-looking descending satellite ~700 km overhead and offset East by ~680 km
+    // (off-nadir ~44 deg, typical IW3).
+    let lat = 31.02;
+    let lon = 98.98;
+    let gnd = llh_to_ecef(lat, lon, 3500.0);
+    let sat = llh_to_ecef(lat, lon + 6.8, 700_000.0);
+    let (lv_theta, lv_phi) = compute_los_enu_angles(gnd, sat, lat, lon);
+    let inc_deg = 90.0 - (lv_theta as f64).to_degrees();
+    assert!(
+        (29.0..=50.0).contains(&inc_deg),
+        "expected IW-range incidence angle, got {inc_deg:.2} deg"
+    );
+    assert!(
+        (lv_phi as f64).abs() < 0.25,
+        "expected ground-to-sat East azimuth near 0 rad, got {lv_phi:.4} rad"
+    );
+
+    // Descending spacecraft heading moving southward (-v_n) with slight west tilt (-v_e).
+    let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
+    let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
+    let e_e = [-sin_lon, cos_lon, 0.0];
+    let e_n = [-sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat];
+    let vel = [
+        -7500.0 * e_n[0] - 1600.0 * e_e[0],
+        -7500.0 * e_n[1] - 1600.0 * e_e[1],
+        -7500.0 * e_n[2] - 1600.0 * e_e[2],
+    ];
+    let heading = compute_spacecraft_heading_deg(llh_to_ecef(lat, lon, 700_000.0), vel);
+    assert!(
+        heading < -150.0 && heading > -180.0,
+        "expected descending heading in (-180, -150), got {heading:.2}"
+    );
+
+    // Shared TargetGrid intersection produces identical bbox across epochs.
+    let g = TargetGrid::from_intersection_bboxes(
+        &[[98.2, 30.9, 99.1, 31.3], [98.25, 30.95, 99.15, 31.35]],
+        0.001,
+    )
+    .expect("valid intersection");
+    assert!((g.west_deg - 98.25).abs() < 1e-12);
+    assert!((g.north_deg - 31.3).abs() < 1e-12);
+    assert_eq!(g.width, 850);
+    assert_eq!(g.height, 350);
+
+    // Disjoint bboxes must fail closed.
+    assert!(TargetGrid::from_intersection_bboxes(
+        &[[0.0, 0.0, 1.0, 1.0], [2.0, 2.0, 3.0, 3.0]],
+        0.001
+    )
+    .is_err());
+
+    // Classic UInt8 GeoTIFF writer emits valid little-endian TIFF header + BitsPerSample=8.
+    let out_tif = std::env::temp_dir().join(format!("eostage_u8_test_{}.tif", std::process::id()));
+    let data = vec![0u8, 1, 1, 2, 0, 1];
+    write_wgs84_u8_geotiff(&out_tif, 3, 2, &data, 98.25, 31.3, 0.001, 0.001)
+        .expect("write u8 geotiff");
+    let raw = std::fs::read(&out_tif).expect("read u8 geotiff");
+    let _ = std::fs::remove_file(&out_tif);
+    assert_eq!(&raw[0..4], b"II*\0");
+    assert!(raw.ends_with(&data), "pixel payload must appear verbatim");
+}
+
+#[test]
+fn hyp3_compat_stem_and_pair_export_match_mintpy_prep_hyp3() {
+    use insar_burst_l2::{
+        format_hyp3_compat_stem, write_mintpy_hyp3_compat_pair, GeocodedProduct, MintpyPairMetadata,
+    };
+    let (m_meta, s_meta) = make_synthetic_pair_meta(35.0, 0.0, 64, 64);
+    let m_orbit = m_meta.build_orbit_interpolator().expect("orbit");
+    let stem = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "xiongba_seed");
+    assert_eq!(stem.len(), 60, "unexpected stem length for {stem}");
+    assert!(
+        stem.contains("_VVP012_INT40_G_ueF_") || stem.contains("_HHP012_INT40_G_ueF_"),
+        "unexpected stem {stem}"
+    );
+    assert!(stem.starts_with("S1"), "unexpected stem {stem}");
+    let suffix = stem.rsplit('_').next().unwrap();
+    assert_eq!(suffix.len(), 4);
+    assert!(suffix
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+
+    let dir = make_temp_dir("mintpy_pair_export");
+    let n = 6usize;
+    let geo = GeocodedProduct {
+        width: 3,
+        height: 2,
+        west_deg: 98.25,
+        south_deg: 31.298,
+        east_deg: 98.253,
+        north_deg: 31.3,
+        resolution_deg: 0.001,
+        los_displacement_mm: vec![-1.0; n],
+        unwrapped_phase: vec![0.25; n],
+        wrapped_phase: vec![0.25; n],
+        coherence: vec![0.8; n],
+        conn_comp: Some(vec![0, 1, 1, 1, 2, 1]),
+        dem_hae_m: Some(vec![3500.0; n]),
+        lv_theta_rad: Some(vec![0.8; n]),
+        lv_phi_rad: Some(vec![0.05; n]),
+        valid_pixel_ratio: 1.0,
+        dem_fallback_ratio: 0.0,
+    };
+    let written = write_mintpy_hyp3_compat_pair(
+        &dir,
+        &stem,
+        &geo,
+        &MintpyPairMetadata {
+            master_meta: &m_meta,
+            master_orbit: &m_orbit,
+            secondary_meta: &s_meta,
+            perp_baseline_m: 35.0,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            unwrap_method_label: "rust_costantini_mcf",
+        },
+    )
+    .expect("export mintpy pair");
+    assert_eq!(written.len(), 7);
+    for fname in &written {
+        assert!(dir.join(fname).is_file(), "missing {fname}");
+    }
+    let txt = std::fs::read_to_string(dir.join(format!("{stem}.txt"))).expect("read txt");
+    for key in [
+        "Reference Granule:",
+        "Reference Orbit Number:",
+        "UTC time:",
+        "Azimuth looks: 2",
+        "Range looks: 10",
+        "Earth radius at nadir:",
+        "Spacecraft height:",
+        "Slant range near:",
+        "Heading:",
+        "Baseline: 35.000",
+        "Unwrapping type: rust_costantini_mcf",
+    ] {
+        assert!(txt.contains(key), "missing key '{key}' in:\n{txt}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sbas_preflight_requires_two_epochs() {
+    use insar_burst_l2::{preflight_local_sbas_stack, LocalSbasStackRequest};
+    let req = LocalSbasStackRequest {
+        epochs: Vec::new(),
+        dem_path: None,
+        output_dir: std::env::temp_dir().join("eostage_sbas_empty"),
+        network: Default::default(),
+    };
+    assert!(preflight_local_sbas_stack(&req).is_err());
+}

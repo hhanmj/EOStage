@@ -546,7 +546,8 @@ function syncExternalVectors(
             paint: {
               "text-color": vec.label.color,
               "text-halo-color": vec.label.haloColor ?? "#ffffff",
-              "text-halo-width": 1.5,
+              "text-halo-width": 2.2,
+              "text-halo-blur": 0.5,
             },
           },
           anchor,

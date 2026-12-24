@@ -4,6 +4,7 @@ import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import {
   buildBaselineNetworkFromIfgStack,
+  buildBaselineNetworkFromSbasPlan,
   formatSanitizedDirDisplay,
   summarizeStackLayerCompleteness,
   type StackLayerKey,
@@ -23,6 +24,7 @@ import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
 import type {
   InsarProjectRunEntry,
   InsarSopRecipeId,
+  SbasNetworkPlan,
   StageQcReport,
 } from "@/shell/api/insarProject";
 
@@ -55,6 +57,7 @@ export interface InsarSyncedViewportProps {
   activeNodeId: string | null;
   activeRecipeId?: InsarSopRecipeId | null;
   localBurstQcReport?: StageQcReport | null;
+  sbasNetworkPlan?: SbasNetworkPlan | null;
   isPlannedNode?: boolean;
   onSwitchToHyp3Cloud?: () => void;
   compareMode: boolean;
@@ -90,6 +93,7 @@ export function InsarSyncedViewport({
   activeNodeId,
   activeRecipeId = null,
   localBurstQcReport = null,
+  sbasNetworkPlan = null,
   isPlannedNode = false,
   onSwitchToHyp3Cloud,
   compareMode,
@@ -432,6 +436,38 @@ export function InsarSyncedViewport({
               <p className="text-xs text-sp-text-muted max-w-md leading-relaxed">
                 {t("panels.insarWorkbench.burstReadyHint")}
               </p>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (activeNodeId === "l1_baseline_plan" || activeNodeId === "l2_local_ifg_stack") {
+      const sbasNet = buildBaselineNetworkFromSbasPlan(sbasNetworkPlan);
+      return (
+        <div
+          data-testid="insar-viewport-sbas-network"
+          className="flex-1 min-h-0 overflow-y-auto p-4 pb-6 space-y-3 bg-sp-surface"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-sp-divider pb-2">
+            <h3 className="text-sm font-semibold text-sp-text">
+              {t("panels.insarSop.sop02Label")}
+            </h3>
+            {sbasNetworkPlan && (
+              <span className="text-xs font-mono text-sp-text-secondary tabular-nums">
+                {t("panels.insarWorkbench.sbasNetworkSummary", {
+                  epochs: String(sbasNetworkPlan.epochs.length),
+                  pairs: String(sbasNetworkPlan.pairs.length),
+                  comps: String(sbasNetworkPlan.connected_components),
+                })}
+              </span>
+            )}
+          </div>
+          {sbasNet ? (
+            <InsarBaselineNetworkChart network={sbasNet} framed={false} />
+          ) : (
+            <div className="flex h-64 items-center justify-center rounded-sp-sm border border-dashed border-sp-line bg-sp-card/40 px-6 text-center text-xs text-sp-text-muted">
+              {t("panels.insarWorkbench.sbasEmptyNetworkHint")}
             </div>
           )}
         </div>

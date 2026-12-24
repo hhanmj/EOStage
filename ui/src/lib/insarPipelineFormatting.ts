@@ -410,3 +410,76 @@ export function countValidStackBperp(stack: IfgStackSummary | null | undefined):
     (p) => typeof p.bperp_m === "number" && Number.isFinite(p.bperp_m),
   ).length;
 }
+
+/**
+ * Converts a backend `SbasNetworkPlan` (from `preflight_local_sbas_stack` or `sbas_stack_qc.json`)
+ * into an `InsarBaselineNetwork` renderable directly by `InsarBaselineNetworkChart`.
+ */
+export function buildBaselineNetworkFromSbasPlan(
+  plan: {
+    epochs: ReadonlyArray<{
+      date: string;
+      bperp_to_ref_m: number;
+      pass_direction?: string;
+      polarization?: string;
+      subswath?: string;
+    }>;
+    pairs: ReadonlyArray<{
+      pair_slug: string;
+      reference_date: string;
+      secondary_date: string;
+      temporal_baseline_days: number;
+      perp_baseline_m: number;
+    }>;
+    reference_epoch_index?: number;
+  } | null | undefined,
+): InsarBaselineNetwork | null {
+  if (!plan || plan.epochs.length < 2 || plan.pairs.length === 0) return null;
+
+  const toIso = (raw: string) => normalizeIsoDate(raw) ?? raw;
+  const candidates: Hyp3Candidate[] = plan.epochs.map((ep) => {
+    const d = toIso(ep.date);
+    return {
+      key: d,
+      granuleId: d,
+      kind: "burst",
+      dateKey: d,
+      acquisitionDatetime: `${d}T00:00:00Z`,
+      orbitDirection: ep.pass_direction ?? "",
+      relativeOrbit: null,
+      frame: null,
+      polarization: ep.polarization ?? "",
+      burstFullId: null,
+      burstSubswath: ep.subswath ?? null,
+      burstRelativeId: null,
+      burstIndex: null,
+      groupKey: "local_sbas",
+      label: d,
+    };
+  });
+
+  const perpBaselines: Record<string, number | null> = {};
+  for (const ep of plan.epochs) {
+    const d = toIso(ep.date);
+    perpBaselines[d] = Number.isFinite(ep.bperp_to_ref_m)
+      ? Math.round(ep.bperp_to_ref_m * 10) / 10
+      : null;
+  }
+
+  const includedPairs: BaselineInputPair[] = plan.pairs.map((p) => ({
+    id: p.pair_slug,
+    refId: toIso(p.reference_date),
+    secId: toIso(p.secondary_date),
+    temporalDays: Math.abs(Math.round(p.temporal_baseline_days)),
+    perpBaselineDiffM: Number.isFinite(p.perp_baseline_m) ? p.perp_baseline_m : null,
+    underlyingPairIds: [p.pair_slug],
+  }));
+
+  const refEpoch = plan.epochs[plan.reference_epoch_index ?? Math.floor(plan.epochs.length / 2)] ?? plan.epochs[0];
+  return buildInsarBaselineNetwork({
+    candidates,
+    includedPairs,
+    perpendicularBaselines: perpBaselines,
+    referenceNodeId: toIso(refEpoch.date),
+  });
+}

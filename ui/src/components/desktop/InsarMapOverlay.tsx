@@ -261,7 +261,7 @@ export function InsarMapHudAndInspector({
   return (
     <div
       data-testid="insar-map-hud-dock"
-      className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 z-[625] flex flex-col items-center gap-2 max-w-[min(380px,calc(100%-6rem))] max-h-[calc(100%-4.5rem)] overflow-y-auto"
+      className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 z-[625] flex flex-col items-center gap-2 max-w-[min(460px,calc(100%-6rem))] max-h-[calc(100%-4.5rem)] overflow-y-auto"
       onPointerDown={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
@@ -280,23 +280,25 @@ export function InsarMapHudAndInspector({
       >
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span
-                className={cn(
-                  "text-xs font-semibold tracking-wide text-sp-accent shrink-0",
-                  !isSinglePairLocal && "uppercase",
-                )}
-              >
-                {t(
-                  isSinglePairLocal
-                    ? "panels.hyp3.mapLayerHeadingLocal"
-                    : "panels.hyp3.mapLayerHeading",
-                )}
-              </span>
-              <span className="font-semibold text-sp-text truncate" title={layer.title}>
-                {layer.title}
-              </span>
-            </div>
+            {isSinglePairLocal ? (
+              <div className="flex flex-col gap-0.5 min-w-0">
+                <span className="text-xs font-semibold tracking-wide text-sp-accent shrink-0">
+                  {t("panels.hyp3.mapLayerHeadingLocal")}
+                </span>
+                <span className="font-semibold text-sp-text leading-snug break-words" title={layer.title}>
+                  {layer.title.replace(/\s*·\s*$/, "")}
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-xs font-semibold tracking-wide text-sp-accent shrink-0 uppercase">
+                  {t("panels.hyp3.mapLayerHeading")}
+                </span>
+                <span className="font-semibold text-sp-text truncate" title={layer.title}>
+                  {layer.title}
+                </span>
+              </div>
+            )}
             {!cardCollapsed && (
               <div className="flex flex-wrap items-center gap-1 mt-1 text-xs text-sp-text-secondary">
                 <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 whitespace-nowrap shrink-0">

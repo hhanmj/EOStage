@@ -25,6 +25,8 @@ import {
   type InsarSopRecipe,
   type LocalBurstPairInputs,
   type LocalBurstPreflightResponse,
+  type LocalSbasPreflightResponse,
+  type LocalSbasStackInputs,
   type StageQcReport,
   type StageQcStatus,
 } from "@/shell/api/insarProject";
@@ -64,6 +66,15 @@ export interface InsarNodeInspectorProps {
   localBurstPreflightBusy?: boolean;
   onRunLocalBurst?: (inputs: LocalBurstPairInputs) => Promise<void> | void;
   localBurstRunning?: boolean;
+  localSbasInputs?: LocalSbasStackInputs | null;
+  onUpdateLocalSbasInputs?: (inputs: LocalSbasStackInputs) => void;
+  onPreflightLocalSbas?: (inputs: LocalSbasStackInputs) => Promise<void> | void;
+  localSbasPreflightResult?: LocalSbasPreflightResponse | null;
+  localSbasPreflightError?: string | null;
+  localSbasPreflightBusy?: boolean;
+  onRunLocalSbas?: (inputs: LocalSbasStackInputs) => Promise<void> | void;
+  onCancelLocalSbas?: () => Promise<void> | void;
+  localSbasRunning?: boolean;
 }
 
 function qcToneClass(status: StageQcStatus, isStale: boolean): string {
@@ -467,12 +478,24 @@ export function InsarNodeInspector({
   localBurstPreflightBusy = false,
   onRunLocalBurst,
   localBurstRunning = false,
+  localSbasInputs = null,
+  onUpdateLocalSbasInputs,
+  onPreflightLocalSbas,
+  localSbasPreflightResult = null,
+  localSbasPreflightError = null,
+  localSbasPreflightBusy = false,
+  onRunLocalSbas,
+  onCancelLocalSbas,
+  localSbasRunning = false,
 }: InsarNodeInspectorProps) {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<InspectorTab>("params");
   const [workspaceDraft, setWorkspaceDraft] = useState<string>(linkedWorkspaceDir ?? "");
   const [copiedVerdictId, setCopiedVerdictId] = useState(false);
   const [burstDraft, setBurstDraft] = useState<LocalBurstPairInputs>(localBurstInputs ?? {});
+  const [sbasDraft, setSbasDraft] = useState<LocalSbasStackInputs>(
+    localSbasInputs ?? { epochs: [], dem_path: null },
+  );
 
   useEffect(() => {
     setWorkspaceDraft(linkedWorkspaceDir ?? "");
@@ -481,6 +504,10 @@ export function InsarNodeInspector({
   useEffect(() => {
     setBurstDraft(localBurstInputs ?? {});
   }, [projectId, localBurstInputs]);
+
+  useEffect(() => {
+    setSbasDraft(localSbasInputs ?? { epochs: [], dem_path: null });
+  }, [projectId, localSbasInputs]);
 
   type BurstStringPathKey =
     | "master_tiff"
@@ -526,13 +553,14 @@ export function InsarNodeInspector({
   }
 
   const isSop01 = recipe.recipe_id === "sop_01_local_dinsar";
+  const isSop02 = recipe.recipe_id === "sop_02_local_sbas";
   const selectedEngineOption = recipe.allowed_l2_engines.find(
     (o) => o.engine === (activeL2Engine ?? recipe.default_l2_engine),
   );
   const isPlannedRecipe =
     selectedEngineOption?.support_state === "planned_l2" ||
     recipe.engine_support_state === "planned_l2" ||
-    (activeL2Engine === "rust_local" && !isSop01);
+    (activeL2Engine === "rust_local" && !isSop01 && !isSop02);
   const status: StageQcStatus = qcReport?.status ?? (isPlannedRecipe ? "planned" : "pending");
   const isPlanned =
     isPlannedRecipe ||
@@ -1333,6 +1361,215 @@ export function InsarNodeInspector({
                 />
                 <span>{t("panels.insarWorkbench.burstEsdEnabledLabel")}</span>
               </label>
+            )}
+          </div>
+        );
+      }
+    }
+
+    if (isSop02) {
+      const validEpochs = sbasDraft.epochs.filter(
+        (ep) => ep.tiff_path.trim().length > 0 && ep.xml_path.trim().length > 0,
+      );
+      const canRunSbas = validEpochs.length >= 2;
+      const persistSbas = (next: LocalSbasStackInputs) => {
+        setSbasDraft(next);
+        onUpdateLocalSbasInputs?.(next);
+      };
+      if (node.node_id === "l1_rslc_pool") {
+        return (
+          <div data-testid="insar-sbas-epoch-form" className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-sp-text-secondary">
+                {t("panels.insarWorkbench.sbasEpochPoolTitle")}
+              </span>
+              <button
+                type="button"
+                data-testid="insar-sbas-add-epoch-btn"
+                onClick={() =>
+                  persistSbas({
+                    ...sbasDraft,
+                    epochs: [
+                      ...sbasDraft.epochs,
+                      { date: null, tiff_path: "", xml_path: "", eof_path: null },
+                    ],
+                  })
+                }
+                className="eo-settings-btn-secondary h-7 px-2 text-xs"
+              >
+                {t("panels.insarWorkbench.sbasAddEpochBtn")}
+              </button>
+            </div>
+            {sbasDraft.epochs.map((ep, idx) => (
+              <div
+                key={`sbas-epoch-${idx}`}
+                data-testid={`insar-sbas-epoch-${idx}`}
+                className="rounded-sp-sm border border-sp-line bg-sp-card p-2 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-sp-text-secondary">
+                    {t("panels.insarWorkbench.sbasEpochLabel", { n: String(idx + 1) })}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid={`insar-sbas-remove-epoch-${idx}`}
+                    onClick={() =>
+                      persistSbas({
+                        ...sbasDraft,
+                        epochs: sbasDraft.epochs.filter((_, i) => i !== idx),
+                      })
+                    }
+                    className="text-xs text-sp-text-muted hover:text-sp-danger-text cursor-pointer"
+                  >
+                    {t("panels.insarWorkbench.sbasRemoveEpochBtn")}
+                  </button>
+                </div>
+                {(
+                  [
+                    ["tiff_path", "TIFF", ["tiff", "tif"]],
+                    ["xml_path", "XML", ["xml"]],
+                    ["eof_path", "EOF", ["eof", "EOF"]],
+                  ] as const
+                ).map(([field, placeholder, exts]) => (
+                  <div key={field} className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      data-testid={`insar-sbas-epoch-${idx}-${field}`}
+                      value={ep[field] ?? ""}
+                      placeholder={placeholder}
+                      onChange={(e) => {
+                        const nextEpochs = sbasDraft.epochs.slice();
+                        nextEpochs[idx] = {
+                          ...nextEpochs[idx],
+                          [field]: field === "eof_path" ? e.target.value || null : e.target.value,
+                        };
+                        setSbasDraft({ ...sbasDraft, epochs: nextEpochs });
+                      }}
+                      onBlur={() => onUpdateLocalSbasInputs?.(sbasDraft)}
+                      className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isTauriDesktopHost()) return;
+                        void pickLocalBurstFilePath([...exts]).then((picked) => {
+                          if (!picked) return;
+                          const nextEpochs = sbasDraft.epochs.slice();
+                          nextEpochs[idx] = { ...nextEpochs[idx], [field]: picked };
+                          persistSbas({ ...sbasDraft, epochs: nextEpochs });
+                        });
+                      }}
+                      className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
+                    >
+                      {t("panels.insarWorkbench.burstBrowseFileBtn")}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ))}
+            <div className="space-y-1">
+              <span className="block text-xs font-medium text-sp-text-secondary">
+                {t("panels.insarWorkbench.sbasSharedDemLabel")}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="insar-sbas-dem-input"
+                  value={sbasDraft.dem_path ?? ""}
+                  onChange={(e) =>
+                    setSbasDraft({ ...sbasDraft, dem_path: e.target.value || null })
+                  }
+                  onBlur={() => onUpdateLocalSbasInputs?.(sbasDraft)}
+                  className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isTauriDesktopHost()) return;
+                    void pickLocalBurstFilePath(["tif", "tiff"]).then((picked) => {
+                      if (!picked) return;
+                      persistSbas({ ...sbasDraft, dem_path: picked });
+                    });
+                  }}
+                  className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
+                >
+                  {t("panels.insarWorkbench.burstBrowseFileBtn")}
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="insar-sbas-preflight-btn"
+                disabled={!canRunSbas || localSbasPreflightBusy}
+                onClick={() => void onPreflightLocalSbas?.(sbasDraft)}
+                className="eo-settings-btn-secondary h-8 flex-1 text-xs disabled:opacity-50"
+              >
+                {t("panels.insarWorkbench.sbasPreflightBtn")}
+              </button>
+            </div>
+            {localSbasPreflightResult && (
+              <div
+                data-testid="insar-sbas-preflight-summary"
+                className="rounded-sp-sm bg-sp-success-bg px-2.5 py-2 text-xs text-sp-success-text tabular-nums"
+              >
+                {t("panels.insarWorkbench.sbasNetworkSummary", {
+                  epochs: String(localSbasPreflightResult.plan.epochs.length),
+                  pairs: String(localSbasPreflightResult.plan.pairs.length),
+                  comps: String(localSbasPreflightResult.plan.connected_components),
+                })}
+              </div>
+            )}
+            {localSbasPreflightError && (
+              <div
+                data-testid="insar-sbas-preflight-error"
+                className="rounded-sp-sm bg-sp-danger-bg px-2.5 py-2 text-xs text-sp-danger-text"
+              >
+                {localSbasPreflightError}
+              </div>
+            )}
+          </div>
+        );
+      }
+      if (node.node_id === "l1_baseline_plan" || node.node_id === "l2_local_ifg_stack") {
+        return (
+          <div data-testid="insar-sbas-run-actions" className="space-y-2 pb-2 border-b border-sp-divider">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="insar-sbas-preflight-inline-btn"
+                disabled={!canRunSbas || localSbasPreflightBusy}
+                onClick={() => void onPreflightLocalSbas?.(sbasDraft)}
+                className="eo-settings-btn-secondary h-8 px-3 text-xs disabled:opacity-50"
+              >
+                {t("panels.insarWorkbench.sbasPreflightBtn")}
+              </button>
+              <button
+                type="button"
+                data-testid="insar-sbas-run-btn"
+                disabled={!canRunSbas || localSbasRunning}
+                onClick={() => void onRunLocalSbas?.(sbasDraft)}
+                className="eo-settings-btn-primary h-8 flex-1 text-xs disabled:opacity-50"
+              >
+                {localSbasRunning
+                  ? t("panels.insarWorkbench.sbasRunningLabel")
+                  : t("panels.insarWorkbench.sbasRunStackBtn")}
+              </button>
+              {localSbasRunning && (
+                <button
+                  type="button"
+                  data-testid="insar-sbas-cancel-btn"
+                  onClick={() => void onCancelLocalSbas?.()}
+                  className="eo-settings-btn-secondary h-8 px-2.5 text-xs"
+                >
+                  {t("panels.insarWorkbench.sbasCancelStackBtn")}
+                </button>
+              )}
+            </div>
+            {localSbasPreflightError && (
+              <p className="rounded-sp-sm bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text">
+                {localSbasPreflightError}
+              </p>
             )}
           </div>
         );

@@ -1,0 +1,1066 @@
+//! Local multi-epoch single-burst SBAS stack engine.
+//!
+//! Computes an optimal small-baseline network (with optional MST connectivity
+//! guarantee), shares a single loaded `DemSubgrid` across all interferogram pairs,
+//! geocodes every pair onto one identical WGS84 `TargetGrid`, and emits MintPy
+//! `prep_hyp3.py`-compatible `*_clip.tif` + `<stem>.txt` outputs with zero GDAL
+//! clip-alignment overhead.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::atomic_io::{write_synced_file, StagingDir};
+use crate::dem::GeoTiffDem;
+use crate::error::BurstL2Error;
+use crate::geocode::{
+    format_hyp3_compat_stem, geocode_to_wgs84_with_geometry, write_mintpy_hyp3_compat_pair,
+    GeocodeConfig, MintpyPairMetadata, RadarLayers, TargetGrid, DEFAULT_GEOCODE_RESOLUTION_DEG,
+};
+use crate::geometry::{compute_baselines, TwoStageGeometryLut};
+use crate::goldstein::{apply_goldstein_filter, GoldsteinConfig};
+use crate::interferogram::{compute_interferogram, read_cint16_burst_tiff, IfgKernelConfig};
+use crate::orbit::OrbitInterpolator;
+use crate::types::{BurstSelector, GeometryMode, SincWindow};
+use crate::unwrap::{unwrap_phase_2d, UnwrapConfig, UnwrapMethod};
+use crate::xml_meta::{parse_burst_xml_file, parse_esa_pod_eof_full_file, BurstPhysicsMeta};
+
+pub const PAIR_DONE_FILENAME: &str = ".eostage_pair_done.json";
+pub const SBAS_STACK_QC_FILENAME: &str = "sbas_stack_qc.json";
+pub const SBAS_STACK_SCHEMA_VERSION: u32 = 1;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_temporal_days() -> f64 {
+    60.0
+}
+
+fn default_max_perp_baseline_m() -> f64 {
+    200.0
+}
+
+fn default_k_nearest() -> usize {
+    3
+}
+
+fn default_multilook_range() -> usize {
+    10
+}
+
+fn default_multilook_azimuth() -> usize {
+    2
+}
+
+fn default_geocode_res() -> f64 {
+    DEFAULT_GEOCODE_RESOLUTION_DEG
+}
+
+/// Single-burst input descriptor for one acquisition epoch in a local SBAS stack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalEpochBurstInput {
+    #[serde(default)]
+    pub date: Option<String>,
+    pub tiff_path: PathBuf,
+    pub xml_path: PathBuf,
+    #[serde(default)]
+    pub eof_path: Option<PathBuf>,
+    #[serde(default)]
+    pub burst_selector: Option<BurstSelector>,
+}
+
+/// Network construction and processing parameters for a local multi-epoch SBAS stack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalStackNetworkConfig {
+    #[serde(default = "default_max_temporal_days")]
+    pub max_temporal_baseline_days: f64,
+    #[serde(default = "default_max_perp_baseline_m")]
+    pub max_perp_baseline_m: f64,
+    #[serde(default = "default_k_nearest")]
+    pub k_nearest: usize,
+    #[serde(default = "default_true")]
+    pub ensure_connected_mst: bool,
+    #[serde(default = "default_multilook_range")]
+    pub multilook_range: usize,
+    #[serde(default = "default_multilook_azimuth")]
+    pub multilook_azimuth: usize,
+    #[serde(default)]
+    pub coherence_window_range: Option<usize>,
+    #[serde(default)]
+    pub coherence_window_azimuth: Option<usize>,
+    #[serde(default)]
+    pub geometry_mode: GeometryMode,
+    #[serde(default)]
+    pub sinc_window: SincWindow,
+    #[serde(default)]
+    pub goldstein: GoldsteinConfig,
+    #[serde(default)]
+    pub unwrap: UnwrapConfig,
+    #[serde(default = "default_geocode_res")]
+    pub geocode_resolution_deg: f64,
+    #[serde(default = "default_true")]
+    pub resume_skip_valid: bool,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+impl Default for LocalStackNetworkConfig {
+    fn default() -> Self {
+        Self {
+            max_temporal_baseline_days: default_max_temporal_days(),
+            max_perp_baseline_m: default_max_perp_baseline_m(),
+            k_nearest: default_k_nearest(),
+            ensure_connected_mst: true,
+            multilook_range: default_multilook_range(),
+            multilook_azimuth: default_multilook_azimuth(),
+            coherence_window_range: None,
+            coherence_window_azimuth: None,
+            geometry_mode: GeometryMode::default(),
+            sinc_window: SincWindow::default(),
+            goldstein: GoldsteinConfig::default(),
+            unwrap: UnwrapConfig::default(),
+            geocode_resolution_deg: default_geocode_res(),
+            resume_skip_valid: true,
+            overwrite: false,
+        }
+    }
+}
+
+impl LocalStackNetworkConfig {
+    pub fn validate(&self) -> Result<(), BurstL2Error> {
+        if !self.max_temporal_baseline_days.is_finite() || self.max_temporal_baseline_days <= 0.0 {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "max_temporal_baseline_days must be finite and > 0, got {}",
+                self.max_temporal_baseline_days
+            )));
+        }
+        if !self.max_perp_baseline_m.is_finite() || self.max_perp_baseline_m <= 0.0 {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "max_perp_baseline_m must be finite and > 0, got {}",
+                self.max_perp_baseline_m
+            )));
+        }
+        if self.k_nearest == 0 {
+            return Err(BurstL2Error::InvalidRequest(
+                "k_nearest must be >= 1".to_string(),
+            ));
+        }
+        if self.multilook_range == 0 || self.multilook_azimuth == 0 {
+            return Err(BurstL2Error::InvalidRequest(
+                "multilook_range and multilook_azimuth must be >= 1".to_string(),
+            ));
+        }
+        if !self.geocode_resolution_deg.is_finite()
+            || !(5e-5..=0.05).contains(&self.geocode_resolution_deg)
+        {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "geocode_resolution_deg must be finite in [5e-5, 0.05], got {}",
+                self.geocode_resolution_deg
+            )));
+        }
+        self.goldstein.validate()?;
+        self.unwrap.validate()?;
+        Ok(())
+    }
+}
+
+/// Complete request for preflighting or executing a local multi-epoch SBAS stack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalSbasStackRequest {
+    pub epochs: Vec<LocalEpochBurstInput>,
+    #[serde(default)]
+    pub dem_path: Option<PathBuf>,
+    pub output_dir: PathBuf,
+    #[serde(default)]
+    pub network: LocalStackNetworkConfig,
+}
+
+/// Summary metadata for one validated epoch sorted by acquisition time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SbasEpochSummary {
+    pub index: usize,
+    pub date: String,
+    pub platform: String,
+    pub subswath: String,
+    pub polarization: String,
+    pub pass_direction: String,
+    pub burst_id: String,
+    pub absolute_orbit: u32,
+    pub orbit_source: String,
+    pub lines: usize,
+    pub samples: usize,
+    pub dt_to_ref_days: f64,
+    pub bperp_to_ref_m: f64,
+}
+
+/// Specification for one planned interferogram pair in the SBAS network.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SbasPairSpec {
+    pub pair_index: usize,
+    pub reference_index: usize,
+    pub secondary_index: usize,
+    pub reference_date: String,
+    pub secondary_date: String,
+    pub temporal_baseline_days: f64,
+    pub perp_baseline_m: f64,
+    pub pair_slug: String,
+    pub hyp3_stem: String,
+    pub is_mst_edge: bool,
+}
+
+/// Zero-side-effect validated SBAS network plan and shared `TargetGrid`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SbasNetworkPlan {
+    pub epochs: Vec<SbasEpochSummary>,
+    pub pairs: Vec<SbasPairSpec>,
+    pub reference_epoch_index: usize,
+    pub connected_components: usize,
+    pub target_grid: TargetGrid,
+    pub dem_source: String,
+    pub warnings: Vec<String>,
+}
+
+/// Per-pair execution outcome summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SbasPairResultSummary {
+    pub pair_slug: String,
+    pub hyp3_stem: String,
+    pub reference_date: String,
+    pub secondary_date: String,
+    pub temporal_baseline_days: f64,
+    pub perp_baseline_m: f64,
+    pub skipped_resumed: bool,
+    pub mean_coherence: f64,
+    pub valid_pixel_ratio: f64,
+    pub unwrapped_valid_ratio: f64,
+    pub unwrapper: String,
+    pub elapsed_ms: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Structured pair-level progress event emitted by `run_local_sbas_stack`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SbasStackProgress {
+    pub pair_index: usize,
+    pub total_pairs: usize,
+    pub pair_slug: String,
+    pub stage: String,
+    pub pct: f64,
+    pub elapsed_ms: u64,
+    pub eta_ms: Option<u64>,
+    pub message: String,
+}
+
+/// Aggregate QC report written to `sbas_stack_qc.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SbasStackReport {
+    pub schema_version: u32,
+    pub epoch_count: usize,
+    pub pair_count: usize,
+    pub completed_pairs: usize,
+    pub resumed_pairs: usize,
+    pub target_grid: TargetGrid,
+    pub dem_source: String,
+    pub pairs: Vec<SbasPairResultSummary>,
+    pub network: SbasNetworkPlan,
+    pub total_elapsed_ms: u64,
+    pub cancelled: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PairDoneMarker {
+    schema_version: u32,
+    input_signature: String,
+    hyp3_stem: String,
+    mean_coherence: f64,
+    valid_pixel_ratio: f64,
+    unwrapped_valid_ratio: f64,
+    unwrapper: String,
+    elapsed_ms: u64,
+    warnings: Vec<String>,
+}
+
+struct LoadedEpoch {
+    input: LocalEpochBurstInput,
+    meta: BurstPhysicsMeta,
+    orbit: OrbitInterpolator,
+    bbox_wsen: [f64; 4],
+    date_compact: String,
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let gp = self.parent[self.parent[x]];
+            self.parent[x] = gp;
+            x = gp;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) -> bool {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        self.parent[rb] = ra;
+        true
+    }
+
+    fn component_count(&mut self) -> usize {
+        let mut roots = BTreeSet::new();
+        for i in 0..self.parent.len() {
+            roots.insert(self.find(i));
+        }
+        roots.len()
+    }
+}
+
+fn load_and_validate_epochs(
+    req: &LocalSbasStackRequest,
+) -> Result<(Vec<LoadedEpoch>, Vec<String>), BurstL2Error> {
+    if req.epochs.len() < 2 {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "SBAS stack requires at least 2 epochs, got {}",
+            req.epochs.len()
+        )));
+    }
+    req.network.validate()?;
+
+    let mut warnings = Vec::new();
+    let mut loaded: Vec<LoadedEpoch> = Vec::with_capacity(req.epochs.len());
+    for (idx, ep) in req.epochs.iter().enumerate() {
+        if !ep.tiff_path.is_file() {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "epoch {idx} TIFF does not exist: {}",
+                ep.tiff_path.display()
+            )));
+        }
+        if !ep.xml_path.is_file() {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "epoch {idx} XML does not exist: {}",
+                ep.xml_path.display()
+            )));
+        }
+        let mut meta = parse_burst_xml_file(
+            &ep.xml_path,
+            Some(&ep.tiff_path),
+            ep.burst_selector.as_ref(),
+        )?;
+        if let Some(ref eof_path) = ep.eof_path {
+            let eof = parse_esa_pod_eof_full_file(eof_path)?;
+            if let Some(mission) = eof.mission {
+                if mission != meta.platform {
+                    return Err(BurstL2Error::IncompatiblePair {
+                        field: format!("epoch_{idx}_eof_mission"),
+                        master: meta.platform.to_string(),
+                        secondary: mission.to_string(),
+                    });
+                }
+            }
+            meta = meta.with_orbit_vectors(eof.vectors, "esa_pod_eof");
+        } else {
+            warnings.push(format!(
+                "epoch {} ({}) using annotation XML orbit vectors (no .EOF supplied)",
+                idx,
+                meta.acquisition_date_compact()
+            ));
+        }
+        let orbit = meta.build_orbit_interpolator()?;
+        let (bbox_wsen, _) = meta
+            .geogrid
+            .burst_bounds(meta.lines_per_burst, meta.samples_per_burst);
+        let date_compact = meta.acquisition_date_compact();
+        loaded.push(LoadedEpoch {
+            input: ep.clone(),
+            meta,
+            orbit,
+            bbox_wsen,
+            date_compact,
+        });
+    }
+
+    // Sort epochs strictly by acquisition start time.
+    loaded.sort_by_key(|e| e.meta.burst_start_time);
+
+    // Validate strict uniqueness of acquisition dates and consistent geometry/mode.
+    let ref_ep = &loaded[0];
+    let mut seen_dates = BTreeSet::new();
+    for ep in &loaded {
+        if !seen_dates.insert(ep.date_compact.clone()) {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "duplicate acquisition date {} in SBAS stack",
+                ep.date_compact
+            )));
+        }
+        if ep.meta.platform != ref_ep.meta.platform {
+            return Err(BurstL2Error::IncompatiblePair {
+                field: "platform".to_string(),
+                master: ref_ep.meta.platform.to_string(),
+                secondary: ep.meta.platform.to_string(),
+            });
+        }
+        if ep.meta.subswath != ref_ep.meta.subswath {
+            return Err(BurstL2Error::IncompatiblePair {
+                field: "subswath".to_string(),
+                master: ref_ep.meta.subswath.to_string(),
+                secondary: ep.meta.subswath.to_string(),
+            });
+        }
+        if ep.meta.polarization != ref_ep.meta.polarization {
+            return Err(BurstL2Error::IncompatiblePair {
+                field: "polarization".to_string(),
+                master: ref_ep.meta.polarization.to_string(),
+                secondary: ep.meta.polarization.to_string(),
+            });
+        }
+        if ep.meta.pass_direction != ref_ep.meta.pass_direction {
+            return Err(BurstL2Error::IncompatiblePair {
+                field: "pass_direction".to_string(),
+                master: ref_ep.meta.pass_direction.to_string(),
+                secondary: ep.meta.pass_direction.to_string(),
+            });
+        }
+        if ep.meta.lines_per_burst != ref_ep.meta.lines_per_burst
+            || ep.meta.samples_per_burst != ref_ep.meta.samples_per_burst
+        {
+            warnings.push(format!(
+                "epoch {} dimensions {}x{} differ from reference {}x{}",
+                ep.date_compact,
+                ep.meta.lines_per_burst,
+                ep.meta.samples_per_burst,
+                ref_ep.meta.lines_per_burst,
+                ref_ep.meta.samples_per_burst
+            ));
+        }
+    }
+
+    Ok((loaded, warnings))
+}
+
+fn build_network_plan(
+    loaded: &[LoadedEpoch],
+    dem_path: Option<&Path>,
+    net: &LocalStackNetworkConfig,
+    mut warnings: Vec<String>,
+) -> Result<SbasNetworkPlan, BurstL2Error> {
+    let n = loaded.len();
+    let ref_idx = n / 2;
+
+    // Precompute pairwise baselines (upper triangle i < j).
+    let mut bperp_mat = vec![vec![0.0f64; n]; n];
+    let mut dt_mat = vec![vec![0.0f64; n]; n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let bl = compute_baselines(
+                &loaded[i].meta,
+                &loaded[i].orbit,
+                &loaded[j].meta,
+                &loaded[j].orbit,
+            )?;
+            bperp_mat[i][j] = bl.perp_baseline_m;
+            bperp_mat[j][i] = -bl.perp_baseline_m;
+            dt_mat[i][j] = bl.temporal_baseline_days;
+            dt_mat[j][i] = -bl.temporal_baseline_days;
+        }
+    }
+
+    let mut epochs = Vec::with_capacity(n);
+    let mut bboxes = Vec::with_capacity(n);
+    for (i, ep) in loaded.iter().enumerate() {
+        bboxes.push(ep.bbox_wsen);
+        epochs.push(SbasEpochSummary {
+            index: i,
+            date: ep.date_compact.clone(),
+            platform: ep.meta.platform.as_str().to_string(),
+            subswath: ep.meta.subswath.as_str().to_string(),
+            polarization: ep.meta.polarization.as_str().to_string(),
+            pass_direction: ep.meta.pass_direction.as_str().to_string(),
+            burst_id: ep.meta.burst_id.clone(),
+            absolute_orbit: ep.meta.absolute_orbit,
+            orbit_source: ep.meta.orbit_source.clone(),
+            lines: ep.meta.lines_per_burst,
+            samples: ep.meta.samples_per_burst,
+            dt_to_ref_days: dt_mat[ref_idx][i],
+            bperp_to_ref_m: bperp_mat[ref_idx][i],
+        });
+    }
+
+    let target_grid = TargetGrid::from_intersection_bboxes(&bboxes, net.geocode_resolution_deg)?;
+
+    // Candidate edges meeting baseline thresholds, keeping k_nearest forward neighbors per epoch.
+    let mut selected: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut mst_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for i in 0..n {
+        let mut cands: Vec<(usize, f64)> = Vec::new();
+        for j in (i + 1)..n {
+            let dt = dt_mat[i][j].abs();
+            let bp = bperp_mat[i][j].abs();
+            if dt <= net.max_temporal_baseline_days && bp <= net.max_perp_baseline_m {
+                cands.push((j, dt));
+            }
+        }
+        cands.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (j, _) in cands.into_iter().take(net.k_nearest) {
+            selected.insert((i, j));
+        }
+    }
+
+    let mut uf = UnionFind::new(n);
+    for &(i, j) in &selected {
+        uf.union(i, j);
+    }
+
+    if net.ensure_connected_mst && uf.component_count() > 1 {
+        let mut all_edges: Vec<(f64, usize, usize)> = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let ndt = dt_mat[i][j].abs() / net.max_temporal_baseline_days.max(1.0);
+                let nbp = bperp_mat[i][j].abs() / net.max_perp_baseline_m.max(1.0);
+                let weight = ndt * ndt + nbp * nbp;
+                all_edges.push((weight, i, j));
+            }
+        }
+        all_edges.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        for (_w, i, j) in all_edges {
+            if uf.union(i, j) {
+                selected.insert((i, j));
+                mst_edges.insert((i, j));
+                warnings.push(format!(
+                    "MST bridge added: {}_{} (dt={:.1}d, bperp={:.1}m)",
+                    loaded[i].date_compact, loaded[j].date_compact, dt_mat[i][j], bperp_mat[i][j]
+                ));
+            }
+        }
+    }
+
+    let connected_components = uf.component_count();
+    if selected.is_empty() {
+        return Err(BurstL2Error::InvalidRequest(
+            "no SBAS pairs satisfy baseline thresholds; increase max_temporal_baseline_days or max_perp_baseline_m, or enable ensure_connected_mst".to_string(),
+        ));
+    }
+
+    let mut pairs = Vec::with_capacity(selected.len());
+    for (idx, (i, j)) in selected.into_iter().enumerate() {
+        let m = &loaded[i];
+        let s = &loaded[j];
+        let dt = dt_mat[i][j];
+        let bp = bperp_mat[i][j];
+        let pair_slug = format!("{}_{}", m.date_compact, s.date_compact);
+        let seed = format!(
+            "{}|{}|{}|{}|{}",
+            m.meta.burst_id, s.meta.burst_id, m.date_compact, s.date_compact, m.meta.absolute_orbit
+        );
+        let hyp3_stem = format_hyp3_compat_stem(&m.meta, &s.meta, dt, &seed);
+        pairs.push(SbasPairSpec {
+            pair_index: idx,
+            reference_index: i,
+            secondary_index: j,
+            reference_date: m.date_compact.clone(),
+            secondary_date: s.date_compact.clone(),
+            temporal_baseline_days: dt,
+            perp_baseline_m: bp,
+            pair_slug,
+            hyp3_stem,
+            is_mst_edge: mst_edges.contains(&(i, j)),
+        });
+    }
+
+    let dem_source = match dem_path {
+        Some(p) => p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "external_dem".to_string()),
+        None => "none_ellipsoid".to_string(),
+    };
+
+    Ok(SbasNetworkPlan {
+        epochs,
+        pairs,
+        reference_epoch_index: ref_idx,
+        connected_components,
+        target_grid,
+        dem_source,
+        warnings,
+    })
+}
+
+/// Zero-side-effect preflight that validates epochs, computes baselines, builds the
+/// SBAS network graph, and resolves the shared intersection WGS84 `TargetGrid`.
+pub fn preflight_local_sbas_stack(
+    req: &LocalSbasStackRequest,
+) -> Result<SbasNetworkPlan, BurstL2Error> {
+    let (loaded, warnings) = load_and_validate_epochs(req)?;
+    if let Some(ref dp) = req.dem_path {
+        if !dp.is_file() {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "DEM path does not exist: {}",
+                dp.display()
+            )));
+        }
+    }
+    build_network_plan(&loaded, req.dem_path.as_deref(), &req.network, warnings)
+}
+
+fn compute_pair_signature(
+    m: &LoadedEpoch,
+    s: &LoadedEpoch,
+    dem_path: Option<&Path>,
+    net: &LocalStackNetworkConfig,
+    grid: &TargetGrid,
+) -> String {
+    let mut h = Sha256::new();
+    let feed_path = |h: &mut Sha256, label: &str, p: &Path| {
+        h.update(label.as_bytes());
+        h.update(p.to_string_lossy().as_bytes());
+        if let Ok(md) = fs::metadata(p) {
+            h.update(md.len().to_le_bytes());
+            if let Ok(mt) = md.modified() {
+                if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
+                    h.update(dur.as_secs().to_le_bytes());
+                }
+            }
+        }
+    };
+    feed_path(&mut h, "mtiff", &m.input.tiff_path);
+    feed_path(&mut h, "mxml", &m.input.xml_path);
+    if let Some(ref p) = m.input.eof_path {
+        feed_path(&mut h, "meof", p);
+    }
+    feed_path(&mut h, "stiff", &s.input.tiff_path);
+    feed_path(&mut h, "sxml", &s.input.xml_path);
+    if let Some(ref p) = s.input.eof_path {
+        feed_path(&mut h, "seof", p);
+    }
+    if let Some(dp) = dem_path {
+        feed_path(&mut h, "dem", dp);
+    }
+    let cfg_json = serde_json::json!({
+        "ml_rg": net.multilook_range,
+        "ml_az": net.multilook_azimuth,
+        "coh_rg": net.coherence_window_range,
+        "coh_az": net.coherence_window_azimuth,
+        "geom": net.geometry_mode,
+        "sinc": net.sinc_window,
+        "goldstein": net.goldstein,
+        "unwrap": net.unwrap,
+        "grid": grid,
+    });
+    h.update(cfg_json.to_string().as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn pair_outputs_valid(pair_dir: &Path, stem: &str) -> bool {
+    let required = [
+        format!("{stem}_unw_phase_clip.tif"),
+        format!("{stem}_corr_clip.tif"),
+        format!("{stem}_conncomp_clip.tif"),
+        format!("{stem}_dem_clip.tif"),
+        format!("{stem}_lv_theta_clip.tif"),
+        format!("{stem}_lv_phi_clip.tif"),
+        format!("{stem}.txt"),
+    ];
+    required.iter().all(|name| {
+        let p = pair_dir.join(name);
+        p.is_file() && fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
+    })
+}
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), BurstL2Error> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(BurstL2Error::Cancelled);
+    }
+    Ok(())
+}
+
+/// Runs the local multi-epoch single-burst SBAS stack engine, writing MintPy
+/// `prep_hyp3`-compatible pairs under `<output_dir>/interferograms/<pair_slug>/`.
+pub fn run_local_sbas_stack(
+    req: &LocalSbasStackRequest,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&dyn Fn(SbasStackProgress)>,
+) -> Result<SbasStackReport, BurstL2Error> {
+    let t_total = Instant::now();
+    check_cancel(cancel)?;
+
+    let (loaded, warnings) = load_and_validate_epochs(req)?;
+    let dem = match req.dem_path {
+        Some(ref dp) => Some(GeoTiffDem::open(dp)?),
+        None => None,
+    };
+    let plan = build_network_plan(&loaded, req.dem_path.as_deref(), &req.network, warnings)?;
+    let grid = plan.target_grid;
+
+    let ifg_root = req.output_dir.join("interferograms");
+    fs::create_dir_all(&ifg_root)
+        .map_err(|e| BurstL2Error::io(format!("create '{}'", ifg_root.display()), e))?;
+
+    // Extract ONE shared DEM subgrid covering the full stack intersection + 0.05 deg margin.
+    let stack_bbox = [
+        grid.west_deg,
+        grid.south_deg(),
+        grid.east_deg(),
+        grid.north_deg,
+    ];
+    let shared_subgrid = match dem {
+        Some(ref d) => d.extract_subgrid(stack_bbox, 0.05)?,
+        None => None,
+    };
+
+    let coh_win_rg = req
+        .network
+        .coherence_window_range
+        .unwrap_or(req.network.multilook_range.max(5));
+    let coh_win_az = req
+        .network
+        .coherence_window_azimuth
+        .unwrap_or(req.network.multilook_azimuth.max(3));
+
+    let total_pairs = plan.pairs.len();
+    let mut pair_results = Vec::with_capacity(total_pairs);
+    let mut all_warnings = plan.warnings.clone();
+    let mut completed_pairs = 0usize;
+    let mut resumed_pairs = 0usize;
+    let mut computed_elapsed_sum_ms = 0u64;
+    let mut computed_count = 0usize;
+
+    let emit = |pair_index: usize,
+                pair_slug: &str,
+                stage: &str,
+                sub_frac: f64,
+                computed_done: usize,
+                computed_ms: u64,
+                message: &str| {
+        if let Some(cb) = progress {
+            let overall = ((pair_index as f64) + sub_frac) / (total_pairs.max(1) as f64);
+            let eta_ms = if computed_done > 0 {
+                let avg = computed_ms as f64 / (computed_done as f64);
+                let remaining = total_pairs.saturating_sub(pair_index + 1) as f64;
+                Some((avg * remaining).round() as u64)
+            } else {
+                None
+            };
+            cb(SbasStackProgress {
+                pair_index,
+                total_pairs,
+                pair_slug: pair_slug.to_string(),
+                stage: stage.to_string(),
+                pct: (overall * 100.0).clamp(0.0, 100.0),
+                elapsed_ms: t_total.elapsed().as_millis() as u64,
+                eta_ms,
+                message: message.to_string(),
+            });
+        }
+    };
+
+    for pair in &plan.pairs {
+        check_cancel(cancel)?;
+        let m = &loaded[pair.reference_index];
+        let s = &loaded[pair.secondary_index];
+        let pair_dir = ifg_root.join(&pair.pair_slug);
+        let sig = compute_pair_signature(m, s, req.dem_path.as_deref(), &req.network, &grid);
+
+        if req.network.resume_skip_valid && !req.network.overwrite {
+            let marker_path = pair_dir.join(PAIR_DONE_FILENAME);
+            if let Ok(raw) = fs::read_to_string(&marker_path) {
+                if let Ok(marker) = serde_json::from_str::<PairDoneMarker>(&raw) {
+                    if marker.schema_version == SBAS_STACK_SCHEMA_VERSION
+                        && marker.input_signature == sig
+                        && marker.hyp3_stem == pair.hyp3_stem
+                        && pair_outputs_valid(&pair_dir, &pair.hyp3_stem)
+                    {
+                        resumed_pairs += 1;
+                        emit(
+                            pair.pair_index,
+                            &pair.pair_slug,
+                            "resumed",
+                            1.0,
+                            computed_count,
+                            computed_elapsed_sum_ms,
+                            "Reused validated cached pair",
+                        );
+                        pair_results.push(SbasPairResultSummary {
+                            pair_slug: pair.pair_slug.clone(),
+                            hyp3_stem: pair.hyp3_stem.clone(),
+                            reference_date: pair.reference_date.clone(),
+                            secondary_date: pair.secondary_date.clone(),
+                            temporal_baseline_days: pair.temporal_baseline_days,
+                            perp_baseline_m: pair.perp_baseline_m,
+                            skipped_resumed: true,
+                            mean_coherence: marker.mean_coherence,
+                            valid_pixel_ratio: marker.valid_pixel_ratio,
+                            unwrapped_valid_ratio: marker.unwrapped_valid_ratio,
+                            unwrapper: marker.unwrapper,
+                            elapsed_ms: 0,
+                            warnings: marker.warnings,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let t_pair = Instant::now();
+        let mut pair_warnings = Vec::new();
+        emit(
+            pair.pair_index,
+            &pair.pair_slug,
+            "interferogram",
+            0.05,
+            computed_count,
+            computed_elapsed_sum_ms,
+            "Reading bursts and computing interferogram",
+        );
+
+        let master_slc = read_cint16_burst_tiff(
+            &m.input.tiff_path,
+            m.meta.lines_per_burst,
+            m.meta.samples_per_burst,
+        )?;
+        let secondary_slc = read_cint16_burst_tiff(
+            &s.input.tiff_path,
+            s.meta.lines_per_burst,
+            s.meta.samples_per_burst,
+        )?;
+        check_cancel(cancel)?;
+
+        let (_, h_range) = m
+            .meta
+            .geogrid
+            .burst_bounds(m.meta.lines_per_burst, m.meta.samples_per_burst);
+        let lut = TwoStageGeometryLut::build(
+            &m.meta,
+            &m.orbit,
+            &s.meta,
+            &s.orbit,
+            h_range[0] - 500.0,
+            h_range[1] + 500.0,
+        )?;
+        let ifg = compute_interferogram(
+            &master_slc,
+            &secondary_slc,
+            &m.meta,
+            &m.orbit,
+            &s.meta,
+            &s.orbit,
+            &lut,
+            dem.as_ref(),
+            IfgKernelConfig {
+                multilook_range: req.network.multilook_range,
+                multilook_azimuth: req.network.multilook_azimuth,
+                coherence_window_range: coh_win_rg,
+                coherence_window_azimuth: coh_win_az,
+                geometry_mode: req.network.geometry_mode,
+                sinc_window: req.network.sinc_window,
+                capture_rslc: false,
+                azimuth_offset_correction_px: 0.0,
+            },
+        )?;
+        drop(master_slc);
+        drop(secondary_slc);
+        check_cancel(cancel)?;
+
+        let wavelength_m = m.meta.wavelength_m();
+        let valid_mask: Vec<bool> = ifg.wrapped_phase.iter().map(|v| v.is_finite()).collect();
+        let filtered_phase = if req.network.goldstein.enabled {
+            emit(
+                pair.pair_index,
+                &pair.pair_slug,
+                "goldstein",
+                0.35,
+                computed_count,
+                computed_elapsed_sum_ms,
+                "Applying Goldstein phase filter",
+            );
+            let g = apply_goldstein_filter(
+                ifg.width,
+                ifg.height,
+                &ifg.multilook_complex,
+                &ifg.coherence,
+                &valid_mask,
+                &req.network.goldstein,
+            )?;
+            Some(g.filtered_phase)
+        } else {
+            None
+        };
+        check_cancel(cancel)?;
+
+        let phase_for_unwrap = filtered_phase.as_deref().unwrap_or(&ifg.wrapped_phase);
+        emit(
+            pair.pair_index,
+            &pair.pair_slug,
+            "unwrap",
+            0.55,
+            computed_count,
+            computed_elapsed_sum_ms,
+            match req.network.unwrap.method {
+                UnwrapMethod::Mcf => "Unwrapping phase with Costantini MCF",
+                UnwrapMethod::QualityGuided => "Unwrapping phase with QGFF",
+            },
+        );
+        let (unwrap_prod, unwrapper_name, warn_opt) = unwrap_phase_2d(
+            ifg.width,
+            ifg.height,
+            phase_for_unwrap,
+            &ifg.coherence,
+            wavelength_m,
+            &req.network.unwrap,
+        )?;
+        if let Some(w) = warn_opt {
+            pair_warnings.push(w.clone());
+            all_warnings.push(format!("{}: {w}", pair.pair_slug));
+        }
+        check_cancel(cancel)?;
+
+        emit(
+            pair.pair_index,
+            &pair.pair_slug,
+            "geocode",
+            0.78,
+            computed_count,
+            computed_elapsed_sum_ms,
+            "Geocoding unified grid & LOS geometry angles",
+        );
+        let geo_cfg = GeocodeConfig {
+            enabled: true,
+            resolution_deg: grid.resolution_deg,
+            export_mintpy_geometry: true,
+            target_grid: Some(grid),
+        };
+        let geo = geocode_to_wgs84_with_geometry(
+            &m.meta,
+            &m.orbit,
+            dem.as_ref(),
+            shared_subgrid.as_ref(),
+            &RadarLayers {
+                width: ifg.width,
+                height: ifg.height,
+                multilook_range: req.network.multilook_range,
+                multilook_azimuth: req.network.multilook_azimuth,
+                los_displacement_mm: &unwrap_prod.los_displacement_mm,
+                unwrapped_phase: &unwrap_prod.unwrapped_phase,
+                wrapped_phase: phase_for_unwrap,
+                coherence: &ifg.coherence,
+            },
+            Some(&unwrap_prod.conn_comp),
+            &geo_cfg,
+        )?;
+        check_cancel(cancel)?;
+
+        emit(
+            pair.pair_index,
+            &pair.pair_slug,
+            "write_outputs",
+            0.92,
+            computed_count,
+            computed_elapsed_sum_ms,
+            "Writing MintPy-compatible GeoTIFF stack",
+        );
+        let staging = StagingDir::create_sibling(&pair_dir, "sbas_pair")?;
+        write_mintpy_hyp3_compat_pair(
+            staging.path(),
+            &pair.hyp3_stem,
+            &geo,
+            &MintpyPairMetadata {
+                master_meta: &m.meta,
+                master_orbit: &m.orbit,
+                secondary_meta: &s.meta,
+                perp_baseline_m: pair.perp_baseline_m,
+                multilook_range: req.network.multilook_range,
+                multilook_azimuth: req.network.multilook_azimuth,
+                unwrap_method_label: unwrapper_name,
+            },
+        )?;
+        let elapsed_ms = t_pair.elapsed().as_millis() as u64;
+        let marker = PairDoneMarker {
+            schema_version: SBAS_STACK_SCHEMA_VERSION,
+            input_signature: sig,
+            hyp3_stem: pair.hyp3_stem.clone(),
+            mean_coherence: ifg.mean_coherence,
+            valid_pixel_ratio: ifg.valid_pixel_ratio,
+            unwrapped_valid_ratio: unwrap_prod.unwrapped_valid_ratio,
+            unwrapper: unwrapper_name.to_string(),
+            elapsed_ms,
+            warnings: pair_warnings.clone(),
+        };
+        let marker_bytes = serde_json::to_vec_pretty(&marker)
+            .map_err(|e| BurstL2Error::InvalidRequest(e.to_string()))?;
+        write_synced_file(&staging.path().join(PAIR_DONE_FILENAME), &marker_bytes)?;
+        staging.commit_to(&pair_dir, true)?;
+
+        completed_pairs += 1;
+        computed_count += 1;
+        computed_elapsed_sum_ms += elapsed_ms;
+        emit(
+            pair.pair_index,
+            &pair.pair_slug,
+            "pair_done",
+            1.0,
+            computed_count,
+            computed_elapsed_sum_ms,
+            "Pair complete",
+        );
+
+        pair_results.push(SbasPairResultSummary {
+            pair_slug: pair.pair_slug.clone(),
+            hyp3_stem: pair.hyp3_stem.clone(),
+            reference_date: pair.reference_date.clone(),
+            secondary_date: pair.secondary_date.clone(),
+            temporal_baseline_days: pair.temporal_baseline_days,
+            perp_baseline_m: pair.perp_baseline_m,
+            skipped_resumed: false,
+            mean_coherence: ifg.mean_coherence,
+            valid_pixel_ratio: ifg.valid_pixel_ratio,
+            unwrapped_valid_ratio: unwrap_prod.unwrapped_valid_ratio,
+            unwrapper: unwrapper_name.to_string(),
+            elapsed_ms,
+            warnings: pair_warnings,
+        });
+    }
+
+    let report = SbasStackReport {
+        schema_version: SBAS_STACK_SCHEMA_VERSION,
+        epoch_count: plan.epochs.len(),
+        pair_count: plan.pairs.len(),
+        completed_pairs,
+        resumed_pairs,
+        target_grid: grid,
+        dem_source: plan.dem_source.clone(),
+        pairs: pair_results,
+        network: plan,
+        total_elapsed_ms: t_total.elapsed().as_millis() as u64,
+        cancelled: false,
+        warnings: all_warnings,
+    };
+
+    let qc_bytes = serde_json::to_vec_pretty(&report)
+        .map_err(|e| BurstL2Error::InvalidRequest(e.to_string()))?;
+    write_synced_file(&req.output_dir.join(SBAS_STACK_QC_FILENAME), &qc_bytes)?;
+
+    Ok(report)
+}

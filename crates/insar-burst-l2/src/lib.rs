@@ -16,6 +16,7 @@ pub mod mcf;
 pub mod orbit;
 pub mod preview;
 pub mod resample;
+pub mod sbas;
 pub mod stitch;
 pub mod tiff_out;
 pub mod tops_ramp;
@@ -41,9 +42,11 @@ pub use esd::{
 };
 pub use fft2d::{fft_1d_inplace, fft_2d_inplace};
 pub use geocode::{
-    geocode_to_wgs84, sample_phase_unit_bilinear, sample_scalar_bilinear, write_geocoded_geotiffs,
-    write_mercator_overlay_pngs, GeocodeConfig, GeocodeQcReport, GeocodedProduct, RadarLayers,
-    DEFAULT_GEOCODE_RESOLUTION_DEG,
+    compute_los_enu_angles, compute_spacecraft_heading_deg, format_hyp3_compat_stem,
+    geocode_to_wgs84, geocode_to_wgs84_with_geometry, sample_label_nearest,
+    sample_phase_unit_bilinear, sample_scalar_bilinear, write_geocoded_geotiffs,
+    write_mercator_overlay_pngs, write_mintpy_hyp3_compat_pair, GeocodeConfig, GeocodeQcReport,
+    GeocodedProduct, MintpyPairMetadata, RadarLayers, TargetGrid, DEFAULT_GEOCODE_RESOLUTION_DEG,
 };
 pub use geometry::{
     compute_baselines, ecef_to_llh, ground_ecef_to_radar, llh_to_ecef, radar_to_ground_ecef,
@@ -63,11 +66,19 @@ pub use preview::{
     write_wrapped_phase_preview_with_legend,
 };
 pub use resample::{compute_cint16_scale, quantize_cint16, SincKernelLut, CINT16_NODATA};
+pub use sbas::{
+    preflight_local_sbas_stack, run_local_sbas_stack, LocalEpochBurstInput, LocalSbasStackRequest,
+    LocalStackNetworkConfig, SbasEpochSummary, SbasNetworkPlan, SbasPairResultSummary,
+    SbasPairSpec, SbasStackProgress, SbasStackReport, PAIR_DONE_FILENAME, SBAS_STACK_QC_FILENAME,
+    SBAS_STACK_SCHEMA_VERSION,
+};
 pub use stitch::{
     preflight_multi_burst_pair, run_multi_burst_dinsar, stitch_midline_seam, BurstPairPaths,
     MultiBurstIfgRequest, StitchedFullResIfg,
 };
-pub use tiff_out::{write_float32_geotiff, write_wgs84_float32_geotiff, GeoGcp};
+pub use tiff_out::{
+    write_float32_geotiff, write_wgs84_float32_geotiff, write_wgs84_u8_geotiff, GeoGcp,
+};
 pub use tops_ramp::TopsRampParams;
 pub use types::{
     ArtifactEntry, BurstIfgQcReport, BurstIfgRequest, BurstIfgResult, BurstSelector, GeometryMode,

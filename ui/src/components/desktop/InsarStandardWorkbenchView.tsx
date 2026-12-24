@@ -8,13 +8,17 @@ import {
   computePipelineNodeStaleSet,
   createInsarProject,
   hasInsarProjectTestAdapterForTests,
+  insarCancelLocalSbasStack,
   insarPreflightLocalBurstIfg,
+  insarPreflightLocalSbasStack,
   insarRunLocalBurstIfg,
+  insarRunLocalSbasStack,
   inspectInsarProject,
   listInsarProjects,
   openInsarProject,
   openInsarProjectDir,
   subscribeLocalBurstProgress,
+  subscribeLocalSbasProgress,
   updateInsarProjectRecipe,
   type InsarAssetNode,
   type InsarL2EngineKind,
@@ -24,6 +28,9 @@ import {
   type InsarSopRecipeId,
   type LocalBurstPairInputs,
   type LocalBurstPreflightResponse,
+  type LocalSbasPreflightResponse,
+  type LocalSbasStackInputs,
+  type SbasNetworkPlan,
 } from "@/shell/api/insarProject";
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
@@ -172,6 +179,17 @@ export function InsarStandardWorkbenchView({
   const [burstPreflightBusyByProject, setBurstPreflightBusyByProject] = useState<
     Record<string, boolean>
   >({});
+  const [sbasPreflightBusyByProject, setSbasPreflightBusyByProject] = useState<
+    Record<string, boolean>
+  >({});
+  const [sbasPreflightResultByProject, setSbasPreflightResultByProject] = useState<
+    Record<string, LocalSbasPreflightResponse | null>
+  >({});
+  const [sbasPreflightErrorByProject, setSbasPreflightErrorByProject] = useState<
+    Record<string, string | null>
+  >({});
+  const [sbasRunningByProject, setSbasRunningByProject] = useState<Record<string, boolean>>({});
+  const [sbasLogsByProject, setSbasLogsByProject] = useState<Record<string, string[]>>({});
   const [burstPreflightResultByProject, setBurstPreflightResultByProject] = useState<
     Record<string, LocalBurstPreflightResponse | null>
   >({});
@@ -786,6 +804,168 @@ export function InsarStandardWorkbenchView({
     [applyInspection, canCallProjectApi, inspection],
   );
 
+  useEffect(() => {
+    if (!canCallProjectApi) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void subscribeLocalSbasProgress((evt) => {
+      if (disposed || !evt.project_id) return;
+      const line = `[${Math.round(evt.pct)}%] [${evt.pair_index + 1}/${evt.total_pairs}] ${evt.pair_slug} ${evt.stage}: ${evt.message}`;
+      setSbasLogsByProject((prev) => ({
+        ...prev,
+        [evt.project_id]: [...(prev[evt.project_id] ?? []), line].slice(-300),
+      }));
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [canCallProjectApi]);
+
+  const handleUpdateLocalSbasInputs = useCallback(
+    async (inputs: LocalSbasStackInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: targetProjectId,
+          local_sbas_inputs: inputs,
+        });
+        if (activeProjectIdRef.current === targetProjectId) {
+          applyInspection(next);
+        }
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection],
+  );
+
+  const handlePreflightLocalSbas = useCallback(
+    async (inputs: LocalSbasStackInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
+      const ep = inspection.effective_params;
+      setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+      setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      try {
+        await updateInsarProjectRecipe({
+          project_id: targetProjectId,
+          local_sbas_inputs: inputs,
+        });
+        const resp = await insarPreflightLocalSbasStack({
+          project_id: targetProjectId,
+          epochs: inputs.epochs.filter((e) => e.tiff_path.trim() && e.xml_path.trim()),
+          dem_path: inputs.dem_path?.trim() || null,
+          max_temporal_baseline_days:
+            typeof ep.max_temporal_baseline_days === "number" ? ep.max_temporal_baseline_days : 60,
+          max_perp_baseline_m:
+            typeof ep.max_perp_baseline_m === "number" ? ep.max_perp_baseline_m : 200,
+          k_nearest: typeof ep.k_nearest === "number" ? ep.k_nearest : 3,
+          unwrap_method: typeof ep.unwrap_method === "string" ? ep.unwrap_method : "mcf",
+          coherence_threshold:
+            typeof ep.coherence_threshold === "number" ? ep.coherence_threshold : 0.25,
+          multilook_range: typeof ep.multilook_range === "number" ? ep.multilook_range : 10,
+          multilook_azimuth: typeof ep.multilook_azimuth === "number" ? ep.multilook_azimuth : 2,
+        });
+        setSbasPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
+        setSelectedNodeId("l1_baseline_plan");
+        setMobilePane("viewport");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+        if (activeProjectIdRef.current === targetProjectId) {
+          emitTopToast({ tone: "danger", text: msg });
+        }
+      } finally {
+        setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+      }
+    },
+    [canCallProjectApi, inspection],
+  );
+
+  const handleRunLocalSbas = useCallback(
+    async (inputs: LocalSbasStackInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
+      const ep = inspection.effective_params;
+      setSbasRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+      setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      setSbasLogsByProject((prev) => ({
+        ...prev,
+        [targetProjectId]: ["[0%] start: Starting local multi-epoch SBAS stack"],
+      }));
+      try {
+        await updateInsarProjectRecipe({
+          project_id: targetProjectId,
+          local_sbas_inputs: inputs,
+        });
+        const resp = await insarRunLocalSbasStack({
+          project_id: targetProjectId,
+          epochs: inputs.epochs.filter((e) => e.tiff_path.trim() && e.xml_path.trim()),
+          dem_path: inputs.dem_path?.trim() || null,
+          max_temporal_baseline_days:
+            typeof ep.max_temporal_baseline_days === "number" ? ep.max_temporal_baseline_days : 60,
+          max_perp_baseline_m:
+            typeof ep.max_perp_baseline_m === "number" ? ep.max_perp_baseline_m : 200,
+          k_nearest: typeof ep.k_nearest === "number" ? ep.k_nearest : 3,
+          unwrap_method: typeof ep.unwrap_method === "string" ? ep.unwrap_method : "mcf",
+          coherence_threshold:
+            typeof ep.coherence_threshold === "number" ? ep.coherence_threshold : 0.25,
+          multilook_range: typeof ep.multilook_range === "number" ? ep.multilook_range : 10,
+          multilook_azimuth: typeof ep.multilook_azimuth === "number" ? ep.multilook_azimuth : 2,
+          resume_skip_valid: true,
+        });
+        setSbasLogsByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: [
+            ...(prev[targetProjectId] ?? []),
+            `[100%] done: ${resp.report.pair_count} pairs (completed=${resp.report.completed_pairs}, resumed=${resp.report.resumed_pairs}) in ${(resp.report.total_elapsed_ms / 1000).toFixed(2)}s`,
+          ],
+        }));
+        if (activeProjectIdRef.current === targetProjectId) {
+          const refreshed = await inspectInsarProject({ project_id: targetProjectId });
+          if (activeProjectIdRef.current === targetProjectId) {
+            applyInspection(refreshed);
+            setSelectedNodeId("l2_local_ifg_stack");
+            setMobilePane("viewport");
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+        setSbasLogsByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: [...(prev[targetProjectId] ?? []), `[error] ${msg}`],
+        }));
+        if (activeProjectIdRef.current === targetProjectId) {
+          emitTopToast({ tone: "danger", text: msg });
+        }
+      } finally {
+        setSbasRunningByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection],
+  );
+
+  const handleCancelLocalSbas = useCallback(async () => {
+    if (!canCallProjectApi || !inspection) return;
+    try {
+      await insarCancelLocalSbasStack({ project_id: inspection.manifest.project_id });
+    } catch {
+      // Cooperative cancel; ignore race if run already ended.
+    }
+  }, [canCallProjectApi, inspection]);
+
   const handleOpenDir = useCallback(
     (targetPath: string) => {
       if (!canCallProjectApi || !inspection) return;
@@ -859,14 +1039,30 @@ export function InsarStandardWorkbenchView({
     ? (burstPreflightErrorByProject[activeProjectId] ?? null)
     : null;
   const activeBurstLogs = activeProjectId ? (burstLogsByProject[activeProjectId] ?? []) : [];
+  const activeSbasRunning = activeProjectId ? Boolean(sbasRunningByProject[activeProjectId]) : false;
+  const activeSbasPreflightBusy = activeProjectId
+    ? Boolean(sbasPreflightBusyByProject[activeProjectId])
+    : false;
+  const activeSbasPreflightResult = activeProjectId
+    ? (sbasPreflightResultByProject[activeProjectId] ?? null)
+    : null;
+  const activeSbasPreflightError = activeProjectId
+    ? (sbasPreflightErrorByProject[activeProjectId] ?? null)
+    : null;
+  const activeSbasLogs = activeProjectId ? (sbasLogsByProject[activeProjectId] ?? []) : [];
 
   const isSop01Local = inspection?.manifest.active_recipe_id === "sop_01_local_dinsar";
+  const isSop02Local = inspection?.manifest.active_recipe_id === "sop_02_local_sbas";
   const hasBoundBurstInputs = Boolean(
     inspection?.manifest.local_burst_inputs?.master_tiff?.trim() &&
       inspection?.manifest.local_burst_inputs?.master_xml?.trim() &&
       inspection?.manifest.local_burst_inputs?.secondary_tiff?.trim() &&
       inspection?.manifest.local_burst_inputs?.secondary_xml?.trim(),
   );
+  const hasBoundSbasInputs =
+    (inspection?.manifest.local_sbas_inputs?.epochs ?? []).filter(
+      (ep) => ep.tiff_path.trim().length > 0 && ep.xml_path.trim().length > 0,
+    ).length >= 2;
 
   const hasBoundSource = Boolean(
     inspection?.manifest.linked_manifest_id?.trim() ||
@@ -875,22 +1071,36 @@ export function InsarStandardWorkbenchView({
 
   const canRunCurrentPipeline = isSop01Local
     ? Boolean(inspection) && hasBoundBurstInputs && !activeBurstRunning
-    : Boolean(inspection) &&
-      inspection?.manifest.active_l2_engine !== "rust_local" &&
-      inspection?.recipe.engine_support_state === "executable" &&
-      mintpyReady &&
-      hasBoundSource &&
-      pipelineState !== "running";
+    : isSop02Local
+      ? Boolean(inspection) && hasBoundSbasInputs && !activeSbasRunning
+      : Boolean(inspection) &&
+        inspection?.recipe.engine_support_state === "executable" &&
+        mintpyReady &&
+        hasBoundSource &&
+        pipelineState !== "running";
 
   const selectedEngineOption = activeRecipe?.allowed_l2_engines.find(
     (o) => o.engine === (inspection?.manifest.active_l2_engine ?? activeRecipe.default_l2_engine),
   );
   const isPlannedEngine = Boolean(
     !isSop01Local &&
+      !isSop02Local &&
       (selectedEngineOption?.support_state === "planned_l2" ||
-        inspection?.manifest.active_l2_engine === "rust_local" ||
         activeRecipe?.engine_support_state === "planned_l2"),
   );
+
+  const activeSbasNetworkPlan = useMemo<SbasNetworkPlan | null>(() => {
+    if (activeSbasPreflightResult?.plan) return activeSbasPreflightResult.plan;
+    if (!isSop02Local || !inspection) return null;
+    const nodeQc =
+      inspection.qc_reports.find((r) => r.node_id === "l1_baseline_plan") ??
+      inspection.qc_reports.find((r) => r.node_id === "l2_local_ifg_stack");
+    const raw = nodeQc?.metrics?.sbas_network;
+    if (raw && typeof raw === "object" && "epochs" in raw && "pairs" in raw) {
+      return raw as SbasNetworkPlan;
+    }
+    return null;
+  }, [activeSbasPreflightResult, inspection, isSop02Local]);
 
   const isCurrentNodePlanned = Boolean(
     activeNode && (isPlannedEngine || activeQcReport?.status === "planned"),
@@ -981,12 +1191,22 @@ export function InsarStandardWorkbenchView({
         staleNodeIds={staleNodeIds}
         selectedNodeId={activeNode?.node_id ?? null}
         onSelectNode={(nid) => setSelectedNodeId(nid)}
-        runningPipeline={isSop01Local ? activeBurstRunning : pipelineState === "running"}
+        runningPipeline={
+          isSop01Local
+            ? activeBurstRunning
+            : isSop02Local
+              ? activeSbasRunning
+              : pipelineState === "running"
+        }
         canCancelPipeline={!isSop01Local}
         onRunPipeline={() => {
           if (!inspection) return;
           if (isSop01Local && inspection.manifest.local_burst_inputs) {
             void handleRunLocalBurst(inspection.manifest.local_burst_inputs);
+            return;
+          }
+          if (isSop02Local && inspection.manifest.local_sbas_inputs) {
+            void handleRunLocalSbas(inspection.manifest.local_sbas_inputs);
             return;
           }
           if (!onRequestRunPipeline) return;
@@ -998,6 +1218,10 @@ export function InsarStandardWorkbenchView({
         }}
         onCancelPipeline={() => {
           if (isSop01Local) return;
+          if (isSop02Local && activeSbasRunning) {
+            void handleCancelLocalSbas();
+            return;
+          }
           if (!onRequestCancelPipeline) return;
           onRequestCancelPipeline(
             inspection?.manifest.linked_mintpy_workspace_dir ?? workspaceDir,
@@ -1109,6 +1333,15 @@ export function InsarStandardWorkbenchView({
             localBurstPreflightBusy={activeBurstPreflightBusy}
             onRunLocalBurst={handleRunLocalBurst}
             localBurstRunning={activeBurstRunning}
+            localSbasInputs={inspection?.manifest.local_sbas_inputs ?? null}
+            onUpdateLocalSbasInputs={(inp) => void handleUpdateLocalSbasInputs(inp)}
+            onPreflightLocalSbas={handlePreflightLocalSbas}
+            localSbasPreflightResult={activeSbasPreflightResult}
+            localSbasPreflightError={activeSbasPreflightError}
+            localSbasPreflightBusy={activeSbasPreflightBusy}
+            onRunLocalSbas={handleRunLocalSbas}
+            onCancelLocalSbas={handleCancelLocalSbas}
+            localSbasRunning={activeSbasRunning}
           />
         </div>
 
@@ -1122,6 +1355,7 @@ export function InsarStandardWorkbenchView({
             activeNodeId={activeNode?.node_id ?? null}
             activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
             localBurstQcReport={localBurstCoregQc}
+            sbasNetworkPlan={activeSbasNetworkPlan}
             isPlannedNode={isCurrentNodePlanned}
             onSwitchToHyp3Cloud={handleSwitchToHyp3Cloud}
             compareMode={compareMode}
@@ -1137,10 +1371,20 @@ export function InsarStandardWorkbenchView({
             resultMeta={resultMeta}
             overviewPreviewDataUrl={overviewPreviewDataUrl}
             overviewStats={overviewStats}
-            logs={isSop01Local ? activeBurstLogs : isPlannedEngine ? [] : logsTail}
+            logs={
+              isSop01Local
+                ? activeBurstLogs
+                : isSop02Local && activeSbasLogs.length > 0
+                  ? activeSbasLogs
+                  : isPlannedEngine
+                    ? []
+                    : logsTail
+            }
             logsByStep={isSop01Local ? [] : isPlannedEngine ? [] : logsByStep}
             logEmptyLabel={
-              isPlannedEngine || (isSop01Local && activeBurstLogs.length === 0)
+              isPlannedEngine ||
+              (isSop01Local && activeBurstLogs.length === 0) ||
+              (isSop02Local && activeSbasLogs.length === 0 && logsTail.length === 0)
                 ? t("panels.insarWorkbench.plannedLogEmpty")
                 : undefined
             }

@@ -1,9 +1,11 @@
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use insar_burst_l2::{
-    run_multi_burst_dinsar, run_single_burst_dinsar, BurstIfgRequest, BurstPairPaths, EsdConfig,
+    preflight_local_sbas_stack, run_local_sbas_stack, run_multi_burst_dinsar,
+    run_single_burst_dinsar, BurstIfgRequest, BurstPairPaths, EsdConfig, LocalSbasStackRequest,
     MultiBurstIfgRequest, UnwrapConfig, UnwrapMethod,
 };
 
@@ -22,6 +24,9 @@ fn run() -> Result<(), String> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
         return Ok(());
+    }
+    if args[0] == "sbas" {
+        return run_sbas_subcommand(&args[1..]);
     }
 
     let mut master_tiff: Option<PathBuf> = None;
@@ -175,12 +180,57 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn run_sbas_subcommand(args: &[String]) -> Result<(), String> {
+    let mut config_path: Option<PathBuf> = None;
+    let mut preflight_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                config_path = args.get(i).map(PathBuf::from);
+            }
+            "--preflight" => preflight_only = true,
+            other => return Err(format!("unknown sbas argument: {other}")),
+        }
+        i += 1;
+    }
+    let cfg_path = config_path.ok_or("missing --config <PATH> for sbas subcommand")?;
+    let raw = fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("read sbas config '{}': {e}", cfg_path.display()))?;
+    let req: LocalSbasStackRequest =
+        serde_json::from_str(&raw).map_err(|e| format!("parse sbas config JSON: {e}"))?;
+    if preflight_only {
+        let plan = preflight_local_sbas_stack(&req).map_err(|e| e.to_string())?;
+        let out = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
+        println!("{out}");
+        return Ok(());
+    }
+    let progress = |p: insar_burst_l2::SbasStackProgress| {
+        eprintln!(
+            "[{:>5.1}%] [{}/{}] {} {}: {}",
+            p.pct,
+            p.pair_index + 1,
+            p.total_pairs,
+            p.pair_slug,
+            p.stage,
+            p.message
+        );
+    };
+    let report = run_local_sbas_stack(&req, None, Some(&progress)).map_err(|e| e.to_string())?;
+    let out = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    println!("{out}");
+    Ok(())
+}
+
 fn print_usage() {
     println!(
-        "Usage: burst_ifg_cli --master-tiff <PATH> --master-xml <PATH> \\\n  \
-         --secondary-tiff <PATH> --secondary-xml <PATH> --out-dir <PATH> \\\n  \
-         [--dem <PATH>] [--master-eof <PATH>] [--secondary-eof <PATH>] [--rslc-dir <PATH>] \\\n  \
-         [--multilook-range N] [--multilook-azimuth N] [--unwrap-method mcf|quality_guided] \\\n  \
-         [--extra-pair m_tif,m_xml,s_tif,s_xml] [--no-esd] [--overwrite] [--allow-zero-temporal]"
+        "Usage:\n  \
+         burst_ifg_cli --master-tiff <PATH> --master-xml <PATH> \\\n    \
+         --secondary-tiff <PATH> --secondary-xml <PATH> --out-dir <PATH> \\\n    \
+         [--dem <PATH>] [--master-eof <PATH>] [--secondary-eof <PATH>] [--rslc-dir <PATH>] \\\n    \
+         [--multilook-range N] [--multilook-azimuth N] [--unwrap-method mcf|quality_guided] \\\n    \
+         [--extra-pair m_tif,m_xml,s_tif,s_xml] [--no-esd] [--overwrite] [--allow-zero-temporal]\n  \
+         burst_ifg_cli sbas --config <JSON_PATH> [--preflight]"
     );
 }

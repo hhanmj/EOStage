@@ -313,6 +313,9 @@ fn local_burst_l2_commands_are_typed_async_registered_and_spawn_blocking() {
     for command in [
         "insar_preflight_local_burst_ifg",
         "insar_run_local_burst_ifg",
+        "insar_preflight_local_sbas_stack",
+        "insar_run_local_sbas_stack",
+        "insar_cancel_local_sbas_stack",
     ] {
         let function_start = commands
             .find(&format!("pub async fn {command}"))

@@ -4,7 +4,7 @@ export const INSAR_PROJECT_SCHEMA_VERSION = 1 as const;
 
 export type InsarSopRecipeId =
   | "sop_01_local_dinsar"
-  | "sop_02_local_ipgs"
+  | "sop_02_local_sbas"
   | "sop_03_hyp3_mintpy_sbas"
   | "sop_04_external_timeseries";
 
@@ -116,6 +116,136 @@ export interface LocalBurstPairInputs {
   secondary_eof?: string | null;
   extra_burst_pairs?: BurstPairInputPaths[];
   esd_enabled?: boolean;
+}
+
+export interface LocalSbasEpochInput {
+  date?: string | null;
+  tiff_path: string;
+  xml_path: string;
+  eof_path?: string | null;
+}
+
+export interface LocalSbasStackInputs {
+  epochs: LocalSbasEpochInput[];
+  dem_path?: string | null;
+}
+
+export interface LocalSbasStackIpcRequest {
+  project_id?: string | null;
+  root_dir?: string | null;
+  epochs: LocalSbasEpochInput[];
+  dem_path?: string | null;
+  max_temporal_baseline_days?: number;
+  max_perp_baseline_m?: number;
+  k_nearest?: number;
+  ensure_connected_mst?: boolean;
+  multilook_range?: number;
+  multilook_azimuth?: number;
+  unwrap_method?: string;
+  coherence_threshold?: number;
+  geocode_resolution_deg?: number;
+  resume_skip_valid?: boolean;
+  overwrite?: boolean;
+}
+
+export interface SbasEpochSummary {
+  index: number;
+  date: string;
+  platform: string;
+  subswath: string;
+  polarization: string;
+  pass_direction: string;
+  burst_id: string;
+  absolute_orbit: number;
+  orbit_source: string;
+  lines: number;
+  samples: number;
+  dt_to_ref_days: number;
+  bperp_to_ref_m: number;
+}
+
+export interface SbasPairSpec {
+  pair_index: number;
+  reference_index: number;
+  secondary_index: number;
+  reference_date: string;
+  secondary_date: string;
+  temporal_baseline_days: number;
+  perp_baseline_m: number;
+  pair_slug: string;
+  hyp3_stem: string;
+  is_mst_edge: boolean;
+}
+
+export interface SbasTargetGrid {
+  west_deg: number;
+  north_deg: number;
+  width: number;
+  height: number;
+  resolution_deg: number;
+}
+
+export interface SbasNetworkPlan {
+  epochs: SbasEpochSummary[];
+  pairs: SbasPairSpec[];
+  reference_epoch_index: number;
+  connected_components: number;
+  target_grid: SbasTargetGrid;
+  dem_source: string;
+  warnings: string[];
+}
+
+export interface LocalSbasPreflightResponse {
+  plan: SbasNetworkPlan;
+  output_dir_preview: string;
+}
+
+export interface SbasPairResultSummary {
+  pair_slug: string;
+  hyp3_stem: string;
+  reference_date: string;
+  secondary_date: string;
+  temporal_baseline_days: number;
+  perp_baseline_m: number;
+  skipped_resumed: boolean;
+  mean_coherence: number;
+  valid_pixel_ratio: number;
+  unwrapped_valid_ratio: number;
+  unwrapper: string;
+  elapsed_ms: number;
+  warnings: string[];
+}
+
+export interface SbasStackReport {
+  schema_version: number;
+  epoch_count: number;
+  pair_count: number;
+  completed_pairs: number;
+  resumed_pairs: number;
+  target_grid: SbasTargetGrid;
+  dem_source: string;
+  pairs: SbasPairResultSummary[];
+  network: SbasNetworkPlan;
+  total_elapsed_ms: number;
+  cancelled: boolean;
+  warnings: string[];
+}
+
+export interface LocalSbasStackRunResponse {
+  output_dir: string;
+  report: SbasStackReport;
+}
+
+export interface LocalSbasProgressEvent {
+  project_id: string;
+  pair_index: number;
+  total_pairs: number;
+  pair_slug: string;
+  stage: string;
+  pct: number;
+  elapsed_ms: number;
+  eta_ms?: number | null;
+  message: string;
 }
 
 export interface LocalBurstIfgRequest {
@@ -281,6 +411,7 @@ export interface InsarProjectManifest {
   linked_manifest_id?: string | null;
   linked_mintpy_workspace_dir?: string | null;
   local_burst_inputs?: LocalBurstPairInputs | null;
+  local_sbas_inputs?: LocalSbasStackInputs | null;
   aoi_summary?: InsarProjectAoiSummary | null;
   param_overrides: Record<string, unknown>;
   runs: InsarProjectRunEntry[];
@@ -367,6 +498,7 @@ export interface InsarProjectUpdateRecipeRequest {
   linked_manifest_id?: string | null;
   linked_mintpy_workspace_dir?: string | null;
   local_burst_inputs?: LocalBurstPairInputs | null;
+  local_sbas_inputs?: LocalSbasStackInputs | null;
   aoi_summary?: InsarProjectAoiSummary | null;
 }
 
@@ -470,6 +602,19 @@ export interface InsarProjectTestAdapter {
   ) => Promise<LocalBurstIfgRunResponse>;
   subscribeLocalBurstProgress?: (
     handler: (event: LocalBurstProgressEvent) => void,
+  ) => Promise<() => void>;
+  preflightLocalSbasStack?: (
+    request: LocalSbasStackIpcRequest,
+  ) => Promise<LocalSbasPreflightResponse>;
+  runLocalSbasStack?: (
+    request: LocalSbasStackIpcRequest,
+  ) => Promise<LocalSbasStackRunResponse>;
+  cancelLocalSbasStack?: (request: {
+    project_id?: string | null;
+    root_dir?: string | null;
+  }) => Promise<{ cancelled: boolean }>;
+  subscribeLocalSbasProgress?: (
+    handler: (event: LocalSbasProgressEvent) => void,
   ) => Promise<() => void>;
 }
 
@@ -589,6 +734,50 @@ export async function subscribeLocalBurstProgress(
   try {
     const { listen } = await import("@tauri-apps/api/event");
     return await listen<LocalBurstProgressEvent>("insar:l2-burst-progress", (evt) => {
+      if (evt.payload) handler(evt.payload);
+    });
+  } catch {
+    return () => undefined;
+  }
+}
+
+export async function insarPreflightLocalSbasStack(
+  request: LocalSbasStackIpcRequest,
+): Promise<LocalSbasPreflightResponse> {
+  if (projectTestAdapter?.preflightLocalSbasStack) {
+    return projectTestAdapter.preflightLocalSbasStack(request);
+  }
+  return invoke<LocalSbasPreflightResponse>("insar_preflight_local_sbas_stack", { request });
+}
+
+export async function insarRunLocalSbasStack(
+  request: LocalSbasStackIpcRequest,
+): Promise<LocalSbasStackRunResponse> {
+  if (projectTestAdapter?.runLocalSbasStack) {
+    return projectTestAdapter.runLocalSbasStack(request);
+  }
+  return invoke<LocalSbasStackRunResponse>("insar_run_local_sbas_stack", { request });
+}
+
+export async function insarCancelLocalSbasStack(request: {
+  project_id?: string | null;
+  root_dir?: string | null;
+}): Promise<{ cancelled: boolean }> {
+  if (projectTestAdapter?.cancelLocalSbasStack) {
+    return projectTestAdapter.cancelLocalSbasStack(request);
+  }
+  return invoke<{ cancelled: boolean }>("insar_cancel_local_sbas_stack", { request });
+}
+
+export async function subscribeLocalSbasProgress(
+  handler: (event: LocalSbasProgressEvent) => void,
+): Promise<() => void> {
+  if (projectTestAdapter?.subscribeLocalSbasProgress) {
+    return await projectTestAdapter.subscribeLocalSbasProgress(handler);
+  }
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<LocalSbasProgressEvent>("insar:l2-sbas-progress", (evt) => {
       if (evt.payload) handler(evt.payload);
     });
   } catch {

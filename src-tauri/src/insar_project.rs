@@ -74,8 +74,13 @@ impl InsarProjectRuntimeState {
 pub enum InsarSopRecipeId {
     #[serde(rename = "sop_01_local_dinsar", alias = "sop01_local_dinsar")]
     Sop01LocalDinsar,
-    #[serde(rename = "sop_02_local_ipgs", alias = "sop02_local_ipgs")]
-    Sop02LocalIpgs,
+    #[serde(
+        rename = "sop_02_local_sbas",
+        alias = "sop_02_local_ipgs",
+        alias = "sop02_local_ipgs",
+        alias = "sop02_local_sbas"
+    )]
+    Sop02LocalSbas,
     #[serde(rename = "sop_03_hyp3_mintpy_sbas", alias = "sop03_hyp3_mintpy_sbas")]
     Sop03Hyp3MintpySbas,
     #[serde(
@@ -89,7 +94,7 @@ impl InsarSopRecipeId {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sop01LocalDinsar => "sop_01_local_dinsar",
-            Self::Sop02LocalIpgs => "sop_02_local_ipgs",
+            Self::Sop02LocalSbas => "sop_02_local_sbas",
             Self::Sop03Hyp3MintpySbas => "sop_03_hyp3_mintpy_sbas",
             Self::Sop04ExternalTimeseries => "sop_04_external_timeseries",
         }
@@ -276,6 +281,24 @@ pub struct LocalBurstPairInputs {
     pub esd_enabled: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSbasEpochInput {
+    #[serde(default)]
+    pub date: Option<String>,
+    pub tiff_path: String,
+    pub xml_path: String,
+    #[serde(default)]
+    pub eof_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSbasStackInputs {
+    #[serde(default)]
+    pub epochs: Vec<LocalSbasEpochInput>,
+    #[serde(default)]
+    pub dem_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InsarProjectManifest {
     pub schema_version: u32,
@@ -292,6 +315,8 @@ pub struct InsarProjectManifest {
     pub linked_mintpy_workspace_dir: Option<String>,
     #[serde(default)]
     pub local_burst_inputs: Option<LocalBurstPairInputs>,
+    #[serde(default)]
+    pub local_sbas_inputs: Option<LocalSbasStackInputs>,
     #[serde(default)]
     pub aoi_summary: Option<InsarProjectAoiSummary>,
     #[serde(default)]
@@ -418,6 +443,8 @@ pub struct InsarProjectUpdateRecipeRequest {
     pub linked_mintpy_workspace_dir: Option<Option<String>>,
     #[serde(default)]
     pub local_burst_inputs: Option<Option<LocalBurstPairInputs>>,
+    #[serde(default)]
+    pub local_sbas_inputs: Option<Option<LocalSbasStackInputs>>,
     #[serde(default)]
     pub aoi_summary: Option<Option<InsarProjectAoiSummary>>,
 }
@@ -718,84 +745,73 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
             ],
         },
         InsarSopRecipe {
-            recipe_id: InsarSopRecipeId::Sop02LocalIpgs,
+            recipe_id: InsarSopRecipeId::Sop02LocalSbas,
             label_key: s("panels.insarSop.sop02Label"),
             description_key: s("panels.insarSop.sop02Desc"),
             default_l2_engine: InsarL2EngineKind::RustLocal,
-            engine_support_state: InsarEngineSupportState::PlannedL2,
+            engine_support_state: InsarEngineSupportState::Executable,
             allowed_l2_engines: vec![InsarSopEngineOption {
                 engine: InsarL2EngineKind::RustLocal,
-                support_state: InsarEngineSupportState::PlannedL2,
+                support_state: InsarEngineSupportState::Executable,
                 label_key: s("panels.insarSop.engineRustLocal"),
             }],
-            nodes: vec![
-                InsarSopNode {
-                    node_id: s("l1_rslc_pool"),
-                    layer: InsarSopLayer::L1,
-                    order: 10,
-                    label_key: s("panels.insarPipeline.nodeRslcPool"),
-                    locked_params: vec![],
-                    default_params: BTreeMap::new(),
-                    upstream_node_ids: vec![],
-                    affected_param_keys: vec![],
-                },
-                InsarSopNode {
-                    node_id: s("l1_baseline_plan"),
-                    layer: InsarSopLayer::L1,
-                    order: 20,
-                    label_key: s("panels.insarPipeline.nodeBaselinePlan"),
-                    locked_params: vec![],
-                    default_params: BTreeMap::new(),
-                    upstream_node_ids: vec![s("l1_rslc_pool")],
-                    affected_param_keys: vec![],
-                },
-                InsarSopNode {
-                    node_id: s("l2_local_stack_coreg"),
-                    layer: InsarSopLayer::L2,
-                    order: 30,
-                    label_key: s("panels.insarPipeline.nodeLocalStackCoreg"),
-                    locked_params: vec![s("engine_support_state")],
-                    default_params: BTreeMap::from([(
-                        s("engine_support_state"),
-                        json_str("planned_l2"),
-                    )]),
-                    upstream_node_ids: vec![s("l1_baseline_plan")],
-                    affected_param_keys: vec![],
-                },
-                InsarSopNode {
-                    node_id: s("l2_local_ifg_stack"),
-                    layer: InsarSopLayer::L2,
-                    order: 40,
-                    label_key: s("panels.insarPipeline.nodeLocalIfgStack"),
-                    locked_params: vec![s("engine_support_state")],
-                    default_params: BTreeMap::from([(
-                        s("engine_support_state"),
-                        json_str("planned_l2"),
-                    )]),
-                    upstream_node_ids: vec![s("l2_local_stack_coreg")],
-                    affected_param_keys: vec![],
-                },
-                InsarSopNode {
-                    node_id: s("l3_ipgs_gradient_stack"),
-                    layer: InsarSopLayer::L3,
-                    order: 50,
-                    label_key: s("panels.insarPipeline.nodeIpgsGradientStack"),
-                    locked_params: vec![],
-                    default_params: BTreeMap::new(),
-                    upstream_node_ids: vec![s("l2_local_ifg_stack")],
-                    affected_param_keys: vec![],
-                },
-                InsarSopNode {
-                    node_id: s("l3_post_qc"),
-                    layer: InsarSopLayer::L3,
-                    order: 60,
-                    label_key: s("panels.insarPipeline.nodePostQc"),
-                    locked_params: vec![],
-                    default_params: BTreeMap::new(),
-                    upstream_node_ids: vec![s("l3_ipgs_gradient_stack")],
-                    affected_param_keys: vec![],
-                },
-            ],
+            nodes: {
+                let mut sop2_nodes = vec![
+                    InsarSopNode {
+                        node_id: s("l1_rslc_pool"),
+                        layer: InsarSopLayer::L1,
+                        order: 10,
+                        label_key: s("panels.insarPipeline.nodeRslcPool"),
+                        locked_params: vec![],
+                        default_params: BTreeMap::new(),
+                        upstream_node_ids: vec![],
+                        affected_param_keys: vec![],
+                    },
+                    InsarSopNode {
+                        node_id: s("l1_baseline_plan"),
+                        layer: InsarSopLayer::L1,
+                        order: 20,
+                        label_key: s("panels.insarPipeline.nodeBaselinePlan"),
+                        locked_params: vec![],
+                        default_params: BTreeMap::from([
+                            (s("max_temporal_baseline_days"), serde_json::json!(60.0)),
+                            (s("max_perp_baseline_m"), serde_json::json!(200.0)),
+                            (s("k_nearest"), serde_json::json!(3)),
+                        ]),
+                        upstream_node_ids: vec![s("l1_rslc_pool")],
+                        affected_param_keys: vec![
+                            s("max_temporal_baseline_days"),
+                            s("max_perp_baseline_m"),
+                            s("k_nearest"),
+                        ],
+                    },
+                    InsarSopNode {
+                        node_id: s("l2_local_ifg_stack"),
+                        layer: InsarSopLayer::L2,
+                        order: 30,
+                        label_key: s("panels.insarPipeline.nodeLocalIfgStack"),
+                        locked_params: vec![],
+                        default_params: BTreeMap::from([
+                            (s("unwrap_method"), json_str("mcf")),
+                            (s("coherence_threshold"), serde_json::json!(0.25)),
+                            (s("multilook_range"), serde_json::json!(10)),
+                            (s("multilook_azimuth"), serde_json::json!(2)),
+                        ]),
+                        upstream_node_ids: vec![s("l1_baseline_plan")],
+                        affected_param_keys: vec![
+                            s("max_temporal_baseline_days"),
+                            s("max_perp_baseline_m"),
+                            s("k_nearest"),
+                            s("unwrap_method"),
+                            s("coherence_threshold"),
+                            s("multilook_range"),
+                            s("multilook_azimuth"),
+                        ],
+                    },
+                ];
+                sop2_nodes.extend(mintpy_l3_nodes("l2_local_ifg_stack"));
+                sop2_nodes
+            },
         },
         InsarSopRecipe {
             recipe_id: InsarSopRecipeId::Sop03Hyp3MintpySbas,
@@ -816,7 +832,7 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                 },
                 InsarSopEngineOption {
                     engine: InsarL2EngineKind::RustLocal,
-                    support_state: InsarEngineSupportState::PlannedL2,
+                    support_state: InsarEngineSupportState::Executable,
                     label_key: s("panels.insarSop.engineRustLocal"),
                 },
             ],
@@ -1593,6 +1609,162 @@ fn params_from_effective_map(
 }
 
 pub(crate) const L2_RUN_SIGNATURE_FILENAME: &str = ".eostage_l2_run_signature.json";
+pub(crate) const L2_SBAS_SIGNATURE_FILENAME: &str = ".eostage_l2_sbas_signature.json";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LocalSbasStackSignature {
+    pub schema_version: u32,
+    pub epochs: Vec<LocalSbasEpochInput>,
+    #[serde(default)]
+    pub dem_path: Option<String>,
+    pub max_temporal_baseline_days: f64,
+    pub max_perp_baseline_m: f64,
+    pub k_nearest: usize,
+    pub unwrap_method: String,
+    pub coherence_threshold: f64,
+    pub multilook_range: usize,
+    pub multilook_azimuth: usize,
+}
+
+struct LoadedSbasStackQc {
+    qc_path: PathBuf,
+    report: insar_burst_l2::SbasStackReport,
+    signature: Option<LocalSbasStackSignature>,
+}
+
+fn load_sbas_run_signature(stack_dir: &Path, canon_root: &Path) -> Option<LocalSbasStackSignature> {
+    let sig_path = stack_dir.join(L2_SBAS_SIGNATURE_FILENAME);
+    let meta = fs::symlink_metadata(&sig_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let canon_sig = fs::canonicalize(&sig_path).ok()?;
+    if !canon_sig.starts_with(canon_root) {
+        return None;
+    }
+    let text = fs::read_to_string(&canon_sig).ok()?;
+    serde_json::from_str::<LocalSbasStackSignature>(&text).ok()
+}
+
+fn find_latest_sbas_stack_qc(canon_root: &Path) -> Option<LoadedSbasStackQc> {
+    let stacks_dir = canon_root.join("03_Ifg_Stacks");
+    let stacks_meta = fs::symlink_metadata(&stacks_dir).ok()?;
+    if stacks_meta.file_type().is_symlink() || !stacks_meta.is_dir() {
+        return None;
+    }
+    let read_dir = fs::read_dir(&stacks_dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten().take(MAX_BURST_QC_SCAN_DIRS) {
+        let dir_path = entry.path();
+        let Ok(d_meta) = fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        if d_meta.file_type().is_symlink() || !d_meta.is_dir() {
+            continue;
+        }
+        let qc_path = dir_path.join(insar_burst_l2::SBAS_STACK_QC_FILENAME);
+        let Ok(q_meta) = fs::symlink_metadata(&qc_path) else {
+            continue;
+        };
+        if q_meta.file_type().is_symlink() || !q_meta.is_file() {
+            continue;
+        }
+        if q_meta.len() == 0 || q_meta.len() > MAX_BURST_QC_JSON_BYTES {
+            continue;
+        }
+        let Ok(canon_qc) = fs::canonicalize(&qc_path) else {
+            continue;
+        };
+        if !canon_qc.starts_with(canon_root) {
+            continue;
+        }
+        let mtime = q_meta
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        candidates.push((mtime, dir_path, canon_qc));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+    for (_, stack_dir, qc_path) in candidates {
+        let Ok(text) = fs::read_to_string(&qc_path) else {
+            continue;
+        };
+        let Ok(report) = serde_json::from_str::<insar_burst_l2::SbasStackReport>(&text) else {
+            continue;
+        };
+        let signature = load_sbas_run_signature(&stack_dir, canon_root);
+        return Some(LoadedSbasStackQc {
+            qc_path,
+            report,
+            signature,
+        });
+    }
+    None
+}
+
+/// Computes `(pool_stale, baseline_stale, stack_stale)` cascading downstream along SOP-02.
+fn compute_sop02_stale_flags(
+    manifest: &InsarProjectManifest,
+    effective_params: &BTreeMap<String, serde_json::Value>,
+    sqc: &LoadedSbasStackQc,
+) -> (bool, bool, bool) {
+    let Some(ref sig) = sqc.signature else {
+        return (false, false, false);
+    };
+    let inputs = manifest.local_sbas_inputs.as_ref();
+    let pool_stale = if let Some(inp) = inputs {
+        let cur_dem = normalize_opt_str(inp.dem_path.as_deref());
+        let sig_dem = normalize_opt_str(sig.dem_path.as_deref());
+        cur_dem != sig_dem
+            || inp.epochs.len() != sig.epochs.len()
+            || inp.epochs.iter().zip(sig.epochs.iter()).any(|(a, b)| {
+                a.tiff_path.trim() != b.tiff_path.trim()
+                    || a.xml_path.trim() != b.xml_path.trim()
+                    || normalize_opt_str(a.eof_path.as_deref())
+                        != normalize_opt_str(b.eof_path.as_deref())
+            })
+    } else {
+        false
+    };
+    let cur_max_dt = effective_params
+        .get("max_temporal_baseline_days")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(60.0);
+    let cur_max_bp = effective_params
+        .get("max_perp_baseline_m")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(200.0);
+    let cur_k = effective_params
+        .get("k_nearest")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3) as usize;
+    let baseline_stale = pool_stale
+        || (cur_max_dt - sig.max_temporal_baseline_days).abs() > 1e-6
+        || (cur_max_bp - sig.max_perp_baseline_m).abs() > 1e-6
+        || cur_k != sig.k_nearest;
+
+    let cur_unw = effective_params
+        .get("unwrap_method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("mcf");
+    let cur_coh = effective_params
+        .get("coherence_threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.25);
+    let cur_ml_rg = effective_params
+        .get("multilook_range")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10) as usize;
+    let cur_ml_az = effective_params
+        .get("multilook_azimuth")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2) as usize;
+    let stack_stale = baseline_stale
+        || cur_unw != sig.unwrap_method
+        || (cur_coh - sig.coherence_threshold).abs() > 1e-6
+        || cur_ml_rg != sig.multilook_range
+        || cur_ml_az != sig.multilook_azimuth;
+    (pool_stale, baseline_stale, stack_stale)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct LocalBurstRunSignature {
@@ -1954,15 +2126,31 @@ fn aggregate_stage_qc_reports(
     linked_stack: Option<&IfgStackSummary>,
 ) -> Vec<StageQcReport> {
     let is_sop01_local = manifest.active_recipe_id == InsarSopRecipeId::Sop01LocalDinsar;
+    let is_sop02_local = manifest.active_recipe_id == InsarSopRecipeId::Sop02LocalSbas;
     let is_planned_engine = !is_sop01_local
-        && (manifest.active_l2_engine == InsarL2EngineKind::RustLocal
-            || recipe.engine_support_state == InsarEngineSupportState::PlannedL2);
+        && !is_sop02_local
+        && recipe.engine_support_state == InsarEngineSupportState::PlannedL2;
     let latest_burst_qc = if is_sop01_local {
         fs::canonicalize(&manifest.root_dir)
             .ok()
             .and_then(|canon| find_latest_burst_ifg_qc(&canon))
     } else {
         None
+    };
+    let latest_sbas_qc = if is_sop02_local {
+        fs::canonicalize(&manifest.root_dir)
+            .ok()
+            .and_then(|canon| find_latest_sbas_stack_qc(&canon))
+    } else {
+        None
+    };
+    let (sbas_pool_stale, sbas_baseline_stale, sbas_stack_stale) = if is_sop02_local {
+        latest_sbas_qc
+            .as_ref()
+            .map(|sqc| compute_sop02_stale_flags(manifest, effective_params, sqc))
+            .unwrap_or((false, false, false))
+    } else {
+        (false, false, false)
     };
 
     let ws_pair = manifest
@@ -2010,8 +2198,7 @@ fn aggregate_stage_qc_reports(
             && (node.node_id.starts_with("l2_local_")
                 || node.node_id.starts_with("l3_dinsar_")
                 || node.node_id.starts_with("l3_ipgs_")
-                || node.node_id == "l3_post_qc"
-                || manifest.active_l2_engine == InsarL2EngineKind::RustLocal);
+                || node.node_id == "l3_post_qc");
 
         if is_node_planned {
             reports.push(StageQcReport {
@@ -2359,6 +2546,90 @@ fn aggregate_stage_qc_reports(
         }
 
         let status = match node.node_id.as_str() {
+            "l1_rslc_pool" => {
+                stale_due_to_override = sbas_pool_stale;
+                if sbas_pool_stale {
+                    any_upstream_stale = true;
+                }
+                let epoch_count = manifest
+                    .local_sbas_inputs
+                    .as_ref()
+                    .map(|i| i.epochs.len())
+                    .unwrap_or(0);
+                metrics.insert(s("epoch_count"), serde_json::json!(epoch_count));
+                if let Some(ref sqc) = latest_sbas_qc {
+                    metrics.insert(s("pair_count"), serde_json::json!(sqc.report.pair_count));
+                    metrics.insert(s("dem_source"), json_str(&sqc.report.dem_source));
+                    evidence_paths.push(sqc.qc_path.to_string_lossy().into_owned());
+                    StageQcStatus::Pass
+                } else if epoch_count >= 2 {
+                    StageQcStatus::Pass
+                } else {
+                    StageQcStatus::Pending
+                }
+            }
+            "l1_baseline_plan" => {
+                stale_due_to_override = sbas_baseline_stale;
+                if sbas_baseline_stale {
+                    any_upstream_stale = true;
+                }
+                if let Some(ref sqc) = latest_sbas_qc {
+                    metrics.insert(s("epoch_count"), serde_json::json!(sqc.report.epoch_count));
+                    metrics.insert(s("pair_count"), serde_json::json!(sqc.report.pair_count));
+                    metrics.insert(
+                        s("connected_components"),
+                        serde_json::json!(sqc.report.network.connected_components),
+                    );
+                    if let Ok(net_val) = serde_json::to_value(&sqc.report.network) {
+                        metrics.insert(s("sbas_network"), net_val);
+                    }
+                    evidence_paths.push(sqc.qc_path.to_string_lossy().into_owned());
+                    if sqc.report.network.connected_components > 1 {
+                        StageQcStatus::Warn
+                    } else {
+                        StageQcStatus::Pass
+                    }
+                } else {
+                    StageQcStatus::Pending
+                }
+            }
+            "l2_local_ifg_stack" => {
+                stale_due_to_override = sbas_stack_stale;
+                if sbas_stack_stale {
+                    any_upstream_stale = true;
+                }
+                if let Some(ref sqc) = latest_sbas_qc {
+                    metrics.insert(s("epoch_count"), serde_json::json!(sqc.report.epoch_count));
+                    metrics.insert(s("pair_count"), serde_json::json!(sqc.report.pair_count));
+                    metrics.insert(
+                        s("completed_pairs"),
+                        serde_json::json!(sqc.report.completed_pairs),
+                    );
+                    metrics.insert(
+                        s("resumed_pairs"),
+                        serde_json::json!(sqc.report.resumed_pairs),
+                    );
+                    metrics.insert(s("dem_source"), json_str(&sqc.report.dem_source));
+                    if let Ok(net_val) = serde_json::to_value(&sqc.report.network) {
+                        metrics.insert(s("sbas_network"), net_val);
+                    }
+                    if let Ok(grid_val) = serde_json::to_value(sqc.report.target_grid) {
+                        metrics.insert(s("target_grid"), grid_val);
+                    }
+                    duration_ms = Some(sqc.report.total_elapsed_ms);
+                    evidence_paths.push(sqc.qc_path.to_string_lossy().into_owned());
+                    if sqc.report.warnings.is_empty() {
+                        StageQcStatus::Pass
+                    } else {
+                        for w in &sqc.report.warnings {
+                            warnings.push(w.clone());
+                        }
+                        StageQcStatus::Warn
+                    }
+                } else {
+                    StageQcStatus::Pending
+                }
+            }
             "l1_scene_pairing" | "l1_external_import" => {
                 if let Some(stack) = linked_stack {
                     metrics.insert(s("product_count"), serde_json::json!(stack.product_count));
@@ -2960,6 +3231,7 @@ pub fn create_project(
         linked_manifest_id,
         linked_mintpy_workspace_dir,
         local_burst_inputs: None,
+        local_sbas_inputs: None,
         aoi_summary: req.aoi_summary.clone(),
         param_overrides: BTreeMap::new(),
         runs: Vec::new(),
@@ -3158,6 +3430,68 @@ pub fn update_project_recipe(
                     },
                     esd_enabled: inp.esd_enabled,
                 }),
+            };
+        }
+        if let Some(ref maybe_sbas) = req.local_sbas_inputs {
+            manifest.local_sbas_inputs = match maybe_sbas {
+                None => None,
+                Some(inp) => {
+                    if inp.epochs.len() > 256 {
+                        return Err(shell_err(
+                            "INSAR_PROJECT_INVALID_PARAM",
+                            &format!(
+                                "At most 256 epochs are supported in a local SBAS stack (got {}).",
+                                inp.epochs.len()
+                            ),
+                        ));
+                    }
+                    let mut validated_epochs = Vec::with_capacity(inp.epochs.len());
+                    for (idx, ep) in inp.epochs.iter().enumerate() {
+                        let tiff = validate_optional_path_str(
+                            &format!("local_sbas_inputs.epochs[{idx}].tiff_path"),
+                            Some(ep.tiff_path.as_str()),
+                        )?
+                        .unwrap_or_default();
+                        let xml = validate_optional_path_str(
+                            &format!("local_sbas_inputs.epochs[{idx}].xml_path"),
+                            Some(ep.xml_path.as_str()),
+                        )?
+                        .unwrap_or_default();
+                        let eof = validate_optional_path_str(
+                            &format!("local_sbas_inputs.epochs[{idx}].eof_path"),
+                            ep.eof_path.as_deref(),
+                        )?;
+                        let date = ep
+                            .date
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        if tiff.is_empty() || xml.is_empty() {
+                            return Err(shell_err(
+                                "INSAR_PROJECT_INVALID_PARAM",
+                                &format!(
+                                    "Epoch #{} must specify both TIFF and XML paths.",
+                                    idx + 1
+                                ),
+                            ));
+                        }
+                        validated_epochs.push(LocalSbasEpochInput {
+                            date,
+                            tiff_path: tiff,
+                            xml_path: xml,
+                            eof_path: eof,
+                        });
+                    }
+                    let dem_path = validate_optional_path_str(
+                        "local_sbas_inputs.dem_path",
+                        inp.dem_path.as_deref(),
+                    )?;
+                    Some(LocalSbasStackInputs {
+                        epochs: validated_epochs,
+                        dem_path,
+                    })
+                }
             };
         }
         if let Some(ref maybe_aoi) = req.aoi_summary {
@@ -3639,14 +3973,16 @@ mod tests {
 
         let sop2 = recipes
             .iter()
-            .find(|r| r.recipe_id == InsarSopRecipeId::Sop02LocalIpgs)
+            .find(|r| r.recipe_id == InsarSopRecipeId::Sop02LocalSbas)
             .unwrap();
         assert_eq!(sop2.default_l2_engine, InsarL2EngineKind::RustLocal);
         assert_eq!(
             sop2.engine_support_state,
-            InsarEngineSupportState::PlannedL2
+            InsarEngineSupportState::Executable
         );
-        assert_eq!(sop2.nodes.len(), 6);
+        assert_eq!(sop2.nodes.len(), 10);
+        assert!(sop2.nodes.iter().any(|n| n.node_id == "l2_local_ifg_stack"));
+        assert!(sop2.nodes.iter().any(|n| n.node_id == "load_data"));
 
         let sop3 = recipes
             .iter()
@@ -3657,6 +3993,12 @@ mod tests {
             sop3.engine_support_state,
             InsarEngineSupportState::Executable
         );
+        let sop3_rust = sop3
+            .allowed_l2_engines
+            .iter()
+            .find(|o| o.engine == InsarL2EngineKind::RustLocal)
+            .unwrap();
+        assert_eq!(sop3_rust.support_state, InsarEngineSupportState::Executable);
         assert_eq!(sop3.nodes.len(), 10);
         let defs = recipe_default_params(sop3);
         assert_eq!(defs.get("network_coherence_based"), Some(&json_bool(true)));
@@ -4479,8 +4821,8 @@ mod tests {
                 "\"sop01_local_dinsar\"",
             ),
             (
-                InsarSopRecipeId::Sop02LocalIpgs,
-                "\"sop_02_local_ipgs\"",
+                InsarSopRecipeId::Sop02LocalSbas,
+                "\"sop_02_local_sbas\"",
                 "\"sop02_local_ipgs\"",
             ),
             (
@@ -4506,6 +4848,11 @@ mod tests {
             );
             assert_eq!(canonical_json.trim_matches('"'), variant.as_str());
         }
+        // Legacy snake_case alias must also deserialize cleanly to Sop02LocalSbas.
+        assert_eq!(
+            serde_json::from_str::<InsarSopRecipeId>("\"sop_02_local_ipgs\"").unwrap(),
+            InsarSopRecipeId::Sop02LocalSbas
+        );
 
         // [P1 #2] SOP-03 -> SOP-01 -> SOP-03 resets active_l2_engine back to hyp3_cloud.
         let (_tmp, app_data, proj_root) = make_temp_pair();
@@ -4538,6 +4885,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: None,
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -4560,6 +4908,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: None,
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5010,6 +5359,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: Some(Some(matching_inputs.clone())),
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5055,6 +5405,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: None,
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5081,6 +5432,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: None,
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5103,6 +5455,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: Some(Some(with_dem)),
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5128,6 +5481,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: Some(Some(new_pair)),
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5156,6 +5510,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: Some(Some(matching_inputs.clone())),
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5184,6 +5539,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: Some(Some(matching_inputs)),
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5212,6 +5568,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: None,
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5238,6 +5595,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: None,
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5304,6 +5662,7 @@ mod tests {
                     extra_burst_pairs: vec![partial],
                     esd_enabled: true,
                 })),
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         );
@@ -5333,6 +5692,7 @@ mod tests {
                     extra_burst_pairs: vec![extra_pair.clone(); 9],
                     esd_enabled: true,
                 })),
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         );
@@ -5429,6 +5789,7 @@ mod tests {
                     extra_burst_pairs: vec![extra_pair],
                     esd_enabled: true,
                 })),
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5488,6 +5849,7 @@ mod tests {
                     extra_burst_pairs: Vec::new(),
                     esd_enabled: true,
                 })),
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5635,6 +5997,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: None,
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5665,6 +6028,7 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: None,
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -5696,9 +6060,225 @@ mod tests {
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
                 local_burst_inputs: None,
+                local_sbas_inputs: None,
                 aoi_summary: None,
             },
         );
         assert!(bad.is_err(), "invalid unwrap_method must fail closed");
+    }
+
+    #[test]
+    fn sop02_sbas_signature_stale_cascades_across_dag() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "SOP-02 SBAS Test".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let stack_dir = proj_root.join("03_Ifg_Stacks").join("local_sbas_stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let epochs = vec![
+            LocalSbasEpochInput {
+                date: Some("20201011".to_owned()),
+                tiff_path: "/e1.tiff".to_owned(),
+                xml_path: "/e1.xml".to_owned(),
+                eof_path: None,
+            },
+            LocalSbasEpochInput {
+                date: Some("20201104".to_owned()),
+                tiff_path: "/e2.tiff".to_owned(),
+                xml_path: "/e2.xml".to_owned(),
+                eof_path: None,
+            },
+        ];
+        let report = serde_json::json!({
+            "schema_version": 1,
+            "epoch_count": 2,
+            "pair_count": 1,
+            "completed_pairs": 1,
+            "resumed_pairs": 0,
+            "target_grid": {
+                "west_deg": 98.27,
+                "north_deg": 31.26,
+                "width": 100,
+                "height": 100,
+                "resolution_deg": 0.0002777777777777778
+            },
+            "dem_source": "dem.tif",
+            "pairs": [],
+            "network": {
+                "epochs": [],
+                "pairs": [],
+                "reference_epoch_index": 0,
+                "connected_components": 1,
+                "target_grid": {
+                    "west_deg": 98.27,
+                    "north_deg": 31.26,
+                    "width": 100,
+                    "height": 100,
+                    "resolution_deg": 0.0002777777777777778
+                },
+                "dem_source": "dem.tif",
+                "warnings": []
+            },
+            "total_elapsed_ms": 1234,
+            "cancelled": false,
+            "warnings": []
+        });
+        fs::write(
+            stack_dir.join(insar_burst_l2::SBAS_STACK_QC_FILENAME),
+            serde_json::to_vec_pretty(&report).unwrap(),
+        )
+        .unwrap();
+        let sig = LocalSbasStackSignature {
+            schema_version: 1,
+            epochs: epochs.clone(),
+            dem_path: Some("/dem.tif".to_owned()),
+            max_temporal_baseline_days: 60.0,
+            max_perp_baseline_m: 200.0,
+            k_nearest: 3,
+            unwrap_method: "mcf".to_owned(),
+            coherence_threshold: 0.25,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+        };
+        fs::write(
+            stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&sig).unwrap(),
+        )
+        .unwrap();
+
+        // Matching inputs & defaults -> all SOP-02 local nodes fresh.
+        let fresh = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: Some(Some(LocalSbasStackInputs {
+                    epochs: epochs.clone(),
+                    dem_path: Some("/dem.tif".to_owned()),
+                })),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        for nid in ["l1_rslc_pool", "l1_baseline_plan", "l2_local_ifg_stack"] {
+            let r = fresh.qc_reports.iter().find(|r| r.node_id == nid).unwrap();
+            assert!(!r.stale_due_to_override, "expected {nid} fresh");
+        }
+
+        // Changing unwrap_method -> l2_local_ifg_stack and downstream L3 load_data become stale.
+        let stale_unwrap = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "unwrap_method".to_owned(),
+                    json_str("quality_guided"),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !stale_unwrap
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "l1_rslc_pool")
+                .unwrap()
+                .stale_due_to_override
+        );
+        assert!(
+            !stale_unwrap
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "l1_baseline_plan")
+                .unwrap()
+                .stale_due_to_override
+        );
+        assert!(
+            stale_unwrap
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "l2_local_ifg_stack")
+                .unwrap()
+                .stale_due_to_override
+        );
+        assert!(
+            stale_unwrap
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "load_data")
+                .unwrap()
+                .stale_due_to_override
+        );
+
+        // Changing DEM -> cascades from l1_rslc_pool through l1_baseline_plan & l2_local_ifg_stack.
+        let stale_dem = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: Some(Some(LocalSbasStackInputs {
+                    epochs,
+                    dem_path: Some("/dem_v2.tif".to_owned()),
+                })),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        for nid in [
+            "l1_rslc_pool",
+            "l1_baseline_plan",
+            "l2_local_ifg_stack",
+            "load_data",
+        ] {
+            assert!(
+                stale_dem
+                    .qc_reports
+                    .iter()
+                    .find(|r| r.node_id == nid)
+                    .unwrap()
+                    .stale_due_to_override,
+                "expected {nid} stale after DEM change"
+            );
+        }
     }
 }

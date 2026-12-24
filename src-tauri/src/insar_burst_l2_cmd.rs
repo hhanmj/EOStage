@@ -1,15 +1,21 @@
 //! Tauri command orchestration for local pure-Rust Sentinel-1 single-burst
 //! TOPS D-InSAR interferometry (`crates/insar-burst-l2`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use insar_burst_l2::{
-    parse_burst_xml_file, preflight_burst_pair, preflight_multi_burst_pair, run_multi_burst_dinsar,
-    run_single_burst_dinsar, BurstIfgQcReport, BurstIfgRequest, BurstPairPaths, EsdConfig,
-    MultiBurstIfgRequest, PreflightPlan,
+    parse_burst_xml_file, preflight_burst_pair,
+    preflight_local_sbas_stack as engine_preflight_sbas, preflight_multi_burst_pair,
+    run_local_sbas_stack as engine_run_sbas, run_multi_burst_dinsar, run_single_burst_dinsar,
+    BurstIfgQcReport, BurstIfgRequest, BurstPairPaths, EsdConfig, LocalEpochBurstInput,
+    LocalSbasStackRequest as EngineSbasRequest, LocalStackNetworkConfig, MultiBurstIfgRequest,
+    PreflightPlan, SbasNetworkPlan, SbasStackReport, UnwrapConfig, UnwrapMethod,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,11 +23,20 @@ use crate::error::ShellError;
 use crate::hyp3::shell_err;
 use crate::insar_mintpy::encode_safe_png_data_url;
 use crate::insar_project::{
-    resolve_canonical_project_root, BurstPairInputPaths, InsarProjectRuntimeState,
-    LocalBurstRunSignature, L2_RUN_SIGNATURE_FILENAME,
+    resolve_canonical_project_root, update_project_recipe, BurstPairInputPaths,
+    InsarProjectRuntimeState, InsarProjectUpdateRecipeRequest, LocalBurstRunSignature,
+    LocalSbasEpochInput, LocalSbasStackSignature, L2_RUN_SIGNATURE_FILENAME,
+    L2_SBAS_SIGNATURE_FILENAME,
 };
 
 pub const L2_BURST_PROGRESS_EVENT: &str = "insar:l2-burst-progress";
+pub const L2_SBAS_PROGRESS_EVENT: &str = "insar:l2-sbas-progress";
+
+static SBAS_CANCEL_FLAGS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+
+fn sbas_cancel_registry() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    SBAS_CANCEL_FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LocalBurstIfgRequest {
@@ -702,6 +717,354 @@ pub fn run_local_burst_ifg(
     })
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LocalSbasStackIpcRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    pub epochs: Vec<LocalSbasEpochInput>,
+    #[serde(default)]
+    pub dem_path: Option<String>,
+    #[serde(default)]
+    pub max_temporal_baseline_days: Option<f64>,
+    #[serde(default)]
+    pub max_perp_baseline_m: Option<f64>,
+    #[serde(default)]
+    pub k_nearest: Option<usize>,
+    #[serde(default)]
+    pub ensure_connected_mst: Option<bool>,
+    #[serde(default)]
+    pub multilook_range: Option<usize>,
+    #[serde(default)]
+    pub multilook_azimuth: Option<usize>,
+    #[serde(default)]
+    pub unwrap_method: Option<String>,
+    #[serde(default)]
+    pub coherence_threshold: Option<f64>,
+    #[serde(default)]
+    pub geocode_resolution_deg: Option<f64>,
+    #[serde(default)]
+    pub resume_skip_valid: Option<bool>,
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalSbasPreflightResponse {
+    pub plan: SbasNetworkPlan,
+    pub output_dir_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalSbasStackRunResponse {
+    pub output_dir: String,
+    pub report: SbasStackReport,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LocalSbasCancelRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalSbasCancelResponse {
+    pub cancelled: bool,
+}
+
+fn build_sbas_engine_request(
+    req: &LocalSbasStackIpcRequest,
+    out_dir: PathBuf,
+) -> Result<(EngineSbasRequest, LocalSbasStackSignature), ShellError> {
+    if req.epochs.len() < 2 {
+        return Err(shell_err(
+            "INSAR_L2_INVALID_INPUT",
+            "Local SBAS stack requires at least 2 acquisition epochs.",
+        ));
+    }
+    if req.epochs.len() > 256 {
+        return Err(shell_err(
+            "INSAR_L2_INVALID_INPUT",
+            "Local SBAS stack supports at most 256 epochs.",
+        ));
+    }
+    let mut engine_epochs = Vec::with_capacity(req.epochs.len());
+    let mut sig_epochs = Vec::with_capacity(req.epochs.len());
+    for (idx, ep) in req.epochs.iter().enumerate() {
+        let tiff = validate_input_file_path(&format!("epochs[{idx}].tiff_path"), &ep.tiff_path)?;
+        let xml = validate_input_file_path(&format!("epochs[{idx}].xml_path"), &ep.xml_path)?;
+        let eof = validate_optional_input_file(
+            &format!("epochs[{idx}].eof_path"),
+            ep.eof_path.as_deref(),
+        )?;
+        let date = ep
+            .date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        engine_epochs.push(LocalEpochBurstInput {
+            date: date.clone(),
+            tiff_path: tiff.clone(),
+            xml_path: xml.clone(),
+            eof_path: eof.clone(),
+            burst_selector: None,
+        });
+        sig_epochs.push(LocalSbasEpochInput {
+            date,
+            tiff_path: tiff.to_string_lossy().into_owned(),
+            xml_path: xml.to_string_lossy().into_owned(),
+            eof_path: eof.map(|p| p.to_string_lossy().into_owned()),
+        });
+    }
+    let dem_path = validate_optional_input_file("dem_path", req.dem_path.as_deref())?;
+    let max_dt = req.max_temporal_baseline_days.unwrap_or(60.0);
+    let max_bp = req.max_perp_baseline_m.unwrap_or(200.0);
+    let k_nearest = req.k_nearest.unwrap_or(3);
+    let ml_rg = req.multilook_range.unwrap_or(10);
+    let ml_az = req.multilook_azimuth.unwrap_or(2);
+    let coh_thr = req.coherence_threshold.unwrap_or(0.25);
+    let unwrap_raw = req.unwrap_method.as_deref().unwrap_or("mcf").trim();
+    let unwrap_method = UnwrapMethod::parse(unwrap_raw)
+        .map_err(|e| shell_err("INSAR_L2_INVALID_INPUT", &e.to_string()))?;
+    let geocode_res = req
+        .geocode_resolution_deg
+        .unwrap_or(insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG);
+
+    let network = LocalStackNetworkConfig {
+        max_temporal_baseline_days: max_dt,
+        max_perp_baseline_m: max_bp,
+        k_nearest,
+        ensure_connected_mst: req.ensure_connected_mst.unwrap_or(true),
+        multilook_range: ml_rg,
+        multilook_azimuth: ml_az,
+        unwrap: UnwrapConfig {
+            coherence_threshold: coh_thr,
+            method: unwrap_method,
+            ..UnwrapConfig::default()
+        },
+        geocode_resolution_deg: geocode_res,
+        resume_skip_valid: req.resume_skip_valid.unwrap_or(true),
+        overwrite: req.overwrite.unwrap_or(false),
+        ..LocalStackNetworkConfig::default()
+    };
+    network
+        .validate()
+        .map_err(|e| shell_err("INSAR_L2_INVALID_INPUT", &e.to_string()))?;
+
+    let sig = LocalSbasStackSignature {
+        schema_version: insar_burst_l2::SBAS_STACK_SCHEMA_VERSION,
+        epochs: sig_epochs,
+        dem_path: dem_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        max_temporal_baseline_days: max_dt,
+        max_perp_baseline_m: max_bp,
+        k_nearest,
+        unwrap_method: unwrap_method.as_str().to_owned(),
+        coherence_threshold: coh_thr,
+        multilook_range: ml_rg,
+        multilook_azimuth: ml_az,
+    };
+
+    Ok((
+        EngineSbasRequest {
+            epochs: engine_epochs,
+            dem_path,
+            output_dir: out_dir,
+            network,
+        },
+        sig,
+    ))
+}
+
+fn write_sbas_signature_atomic(
+    output_dir: &Path,
+    canon_root: &Path,
+    sig: &LocalSbasStackSignature,
+) -> Result<(), ShellError> {
+    let canon_out = fs::canonicalize(output_dir).map_err(|e| {
+        shell_err(
+            "INSAR_L2_UNSAFE_PATH",
+            &format!("Failed to canonicalize SBAS output dir: {e}"),
+        )
+    })?;
+    if !canon_out.starts_with(canon_root) {
+        return Err(shell_err(
+            "INSAR_L2_UNSAFE_PATH",
+            "SBAS output directory escapes canonical project root.",
+        ));
+    }
+    let bytes = serde_json::to_vec_pretty(sig).map_err(|e| {
+        shell_err(
+            "INSAR_L2_IO_ERROR",
+            &format!("Failed to serialize SBAS run signature: {e}"),
+        )
+    })?;
+    let tmp_path = canon_out.join(format!(".{L2_SBAS_SIGNATURE_FILENAME}.tmp"));
+    let final_path = canon_out.join(L2_SBAS_SIGNATURE_FILENAME);
+    let mut f = fs::File::create(&tmp_path).map_err(|e| {
+        shell_err(
+            "INSAR_L2_IO_ERROR",
+            &format!("Failed to create temp SBAS signature: {e}"),
+        )
+    })?;
+    f.write_all(&bytes)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            shell_err(
+                "INSAR_L2_IO_ERROR",
+                &format!("Failed to write temp SBAS signature: {e}"),
+            )
+        })?;
+    fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        shell_err(
+            "INSAR_L2_IO_ERROR",
+            &format!("Failed to commit SBAS signature: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+pub fn preflight_local_sbas_stack(
+    project_state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    req: &LocalSbasStackIpcRequest,
+) -> Result<LocalSbasPreflightResponse, ShellError> {
+    let (_project_id, canon_root) = resolve_canonical_project_root(
+        project_state,
+        data_dir,
+        req.project_id.as_deref(),
+        req.root_dir.as_deref(),
+    )?;
+    let out_dir =
+        resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "local_sbas_stack", false)?;
+    let (engine_req, _sig) = build_sbas_engine_request(req, out_dir.clone())?;
+    let plan = engine_preflight_sbas(&engine_req)
+        .map_err(|e| shell_err("INSAR_L2_PREFLIGHT_FAILED", &e.to_string()))?;
+    Ok(LocalSbasPreflightResponse {
+        plan,
+        output_dir_preview: out_dir.to_string_lossy().into_owned(),
+    })
+}
+
+pub fn cancel_local_sbas_stack(
+    project_state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    req: &LocalSbasCancelRequest,
+) -> Result<LocalSbasCancelResponse, ShellError> {
+    let (project_id, _canon_root) = resolve_canonical_project_root(
+        project_state,
+        data_dir,
+        req.project_id.as_deref(),
+        req.root_dir.as_deref(),
+    )?;
+    let cancelled = if let Ok(reg) = sbas_cancel_registry().lock() {
+        if let Some(flag) = reg.get(&project_id) {
+            flag.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    Ok(LocalSbasCancelResponse { cancelled })
+}
+
+struct CancelGuard {
+    project_id: String,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = sbas_cancel_registry().lock() {
+            reg.remove(&self.project_id);
+        }
+    }
+}
+
+pub fn run_local_sbas_stack(
+    app: &tauri::AppHandle,
+    project_state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    req: &LocalSbasStackIpcRequest,
+) -> Result<LocalSbasStackRunResponse, ShellError> {
+    let (project_id, canon_root) = resolve_canonical_project_root(
+        project_state,
+        data_dir,
+        req.project_id.as_deref(),
+        req.root_dir.as_deref(),
+    )?;
+    let out_dir =
+        resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "local_sbas_stack", true)?;
+    let (engine_req, sig) = build_sbas_engine_request(req, out_dir.clone())?;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut reg) = sbas_cancel_registry().lock() {
+        reg.insert(project_id.clone(), Arc::clone(&cancel_flag));
+    }
+    let _guard = CancelGuard {
+        project_id: project_id.clone(),
+    };
+
+    let app_clone = app.clone();
+    let pid_clone = project_id.clone();
+    let progress_cb = move |p: insar_burst_l2::SbasStackProgress| {
+        crate::emit_host_event(
+            &app_clone,
+            L2_SBAS_PROGRESS_EVENT,
+            serde_json::json!({
+                "project_id": pid_clone,
+                "pair_index": p.pair_index,
+                "total_pairs": p.total_pairs,
+                "pair_slug": p.pair_slug,
+                "stage": p.stage,
+                "pct": p.pct,
+                "elapsed_ms": p.elapsed_ms,
+                "eta_ms": p.eta_ms,
+                "message": p.message,
+            }),
+        );
+    };
+
+    let report = engine_run_sbas(&engine_req, Some(&cancel_flag), Some(&progress_cb))
+        .map_err(|e| shell_err("INSAR_L2_RUN_FAILED", &e.to_string()))?;
+
+    write_sbas_signature_atomic(&out_dir, &canon_root, &sig)?;
+
+    let out_dir_str = out_dir.to_string_lossy().into_owned();
+    {
+        use tauri::Manager;
+        let ifg_state = app.state::<crate::ifg_manifest::IfgManifestRuntimeState>();
+        let _ = update_project_recipe(
+            project_state,
+            &ifg_state,
+            data_dir,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(project_id),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(Some(out_dir_str.clone())),
+                local_burst_inputs: None,
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        );
+    }
+
+    Ok(LocalSbasStackRunResponse {
+        output_dir: out_dir_str,
+        report,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,5 +1214,71 @@ mod tests {
             sanitize_slug("20250105_20250117_IW2_023792_VV_nb3"),
             "20250105_20250117_IW2_023792_VV_nb3"
         );
+    }
+
+    #[test]
+    fn build_sbas_engine_request_rejects_under_two_epochs_traversal_and_bad_unwrap() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "eostage_sbas_req_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&base).expect("create temp base");
+        let f_path = base.join("dummy.bin");
+        fs::write(&f_path, b"x").expect("write dummy");
+        let s = f_path.to_string_lossy().into_owned();
+        let out = base.join("out");
+
+        // Fewer than 2 epochs must fail closed.
+        let one_epoch = LocalSbasStackIpcRequest {
+            project_id: None,
+            root_dir: None,
+            epochs: vec![LocalSbasEpochInput {
+                date: Some("20201011".to_owned()),
+                tiff_path: s.clone(),
+                xml_path: s.clone(),
+                eof_path: None,
+            }],
+            dem_path: None,
+            max_temporal_baseline_days: Some(60.0),
+            max_perp_baseline_m: Some(200.0),
+            k_nearest: Some(3),
+            ensure_connected_mst: Some(true),
+            multilook_range: Some(10),
+            multilook_azimuth: Some(2),
+            unwrap_method: Some("mcf".to_owned()),
+            coherence_threshold: Some(0.25),
+            geocode_resolution_deg: None,
+            resume_skip_valid: Some(true),
+            overwrite: Some(false),
+        };
+        assert!(build_sbas_engine_request(&one_epoch, out.clone()).is_err());
+
+        // Parent traversal must fail closed.
+        let mut trav = one_epoch.clone();
+        trav.epochs.push(LocalSbasEpochInput {
+            date: Some("20201104".to_owned()),
+            tiff_path: "/tmp/../etc/passwd".to_owned(),
+            xml_path: s.clone(),
+            eof_path: None,
+        });
+        assert!(build_sbas_engine_request(&trav, out.clone()).is_err());
+
+        // Unknown unwrap method must fail closed.
+        let mut bad_unw = one_epoch;
+        bad_unw.epochs.push(LocalSbasEpochInput {
+            date: Some("20201104".to_owned()),
+            tiff_path: s.clone(),
+            xml_path: s,
+            eof_path: None,
+        });
+        bad_unw.unwrap_method = Some("magic".to_owned());
+        assert!(build_sbas_engine_request(&bad_unw, out).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

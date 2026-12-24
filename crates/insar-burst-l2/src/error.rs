@@ -55,6 +55,9 @@ pub enum BurstL2Error {
 
     #[error("PNG encode error: {0}")]
     PngEncode(String),
+
+    #[error("operation cancelled by caller")]
+    Cancelled,
 }
 
 impl BurstL2Error {

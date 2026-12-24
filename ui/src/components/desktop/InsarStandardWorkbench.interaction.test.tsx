@@ -9,6 +9,7 @@ import {
   type InsarPipelineRunRequest,
 } from "@/shell/api/insarMintpy";
 import {
+  computePipelineNodeStaleSet,
   setInsarProjectTestAdapterForTests,
   type InsarL2EngineKind,
   type InsarProjectIndexEntry,
@@ -104,15 +105,15 @@ const BUILTIN_RECIPES: InsarSopRecipe[] = [
     ],
   },
   {
-    recipe_id: "sop_02_local_ipgs",
+    recipe_id: "sop_02_local_sbas",
     label_key: "panels.insarSop.sop02Label",
     description_key: "panels.insarSop.sop02Desc",
     default_l2_engine: "rust_local",
-    engine_support_state: "planned_l2",
+    engine_support_state: "executable",
     allowed_l2_engines: [
       {
         engine: "rust_local",
-        support_state: "planned_l2",
+        support_state: "executable",
         label_key: "panels.insarSop.engineRustLocal",
       },
     ],
@@ -126,6 +127,47 @@ const BUILTIN_RECIPES: InsarSopRecipe[] = [
         default_params: {},
         upstream_node_ids: [],
         affected_param_keys: [],
+      },
+      {
+        node_id: "l1_baseline_plan",
+        layer: "L1",
+        order: 20,
+        label_key: "panels.insarPipeline.nodeBaselinePlan",
+        locked_params: [],
+        default_params: {
+          max_temporal_baseline_days: 60,
+          max_perp_baseline_m: 200,
+          k_nearest: 3,
+        },
+        upstream_node_ids: ["l1_rslc_pool"],
+        affected_param_keys: [
+          "max_temporal_baseline_days",
+          "max_perp_baseline_m",
+          "k_nearest",
+        ],
+      },
+      {
+        node_id: "l2_local_ifg_stack",
+        layer: "L2",
+        order: 30,
+        label_key: "panels.insarPipeline.nodeLocalIfgStack",
+        locked_params: [],
+        default_params: {
+          unwrap_method: "mcf",
+          coherence_threshold: 0.25,
+          multilook_range: 10,
+          multilook_azimuth: 2,
+        },
+        upstream_node_ids: ["l1_baseline_plan"],
+        affected_param_keys: [
+          "max_temporal_baseline_days",
+          "max_perp_baseline_m",
+          "k_nearest",
+          "unwrap_method",
+          "coherence_threshold",
+          "multilook_range",
+          "multilook_azimuth",
+        ],
       },
     ],
   },
@@ -2669,4 +2711,181 @@ test("SOP-01 multi-burst rejects half-filled extra pair and persists esd_enabled
   await waitFor(() => {
     assert.equal(lastSavedEsd, false);
   });
+});
+
+test("SOP-02 local SBAS workbench renders executable nodes, epoch editor, baseline preflight chart, and stale propagation", async () => {
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  let manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_sbas_1",
+    name: "Xiongba SBAS Test",
+    root_dir: "/tmp/proj_sbas_1",
+    created_at: "2026-12-24T00:00:00Z",
+    updated_at: "2026-12-24T00:00:00Z",
+    active_recipe_id: "sop_02_local_sbas",
+    active_l2_engine: "rust_local",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: null,
+    local_sbas_inputs: {
+      epochs: [
+        { date: "20201011", tiff_path: "/e1.tiff", xml_path: "/e1.xml", eof_path: null },
+        { date: "20201104", tiff_path: "/e2.tiff", xml_path: "/e2.xml", eof_path: null },
+      ],
+      dem_path: "/dem.tif",
+    },
+    param_overrides: {},
+    runs: [],
+  };
+  const makeInspection = (): InsarProjectInspection => ({
+    manifest,
+    recipe: sop02,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: manifest.root_dir,
+      scanned_at: "2026-12-24T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop02.nodes.map((n) => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status: n.node_id === "l1_rslc_pool" ? "pass" : "pending",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: {
+      max_temporal_baseline_days: 60,
+      max_perp_baseline_m: 200,
+      k_nearest: 3,
+      unwrap_method: "mcf",
+      coherence_threshold: 0.25,
+      multilook_range: 10,
+      multilook_azimuth: 2,
+      ...manifest.param_overrides,
+    },
+  });
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    openProject: async () => manifest,
+    inspectProject: async () => makeInspection(),
+    updateRecipe: async (req) => {
+      manifest = {
+        ...manifest,
+        local_sbas_inputs:
+          req.local_sbas_inputs !== undefined ? req.local_sbas_inputs : manifest.local_sbas_inputs,
+        param_overrides: req.param_overrides ?? manifest.param_overrides,
+      };
+      return makeInspection();
+    },
+    preflightLocalSbasStack: async () => ({
+      output_dir_preview: "/tmp/proj_sbas_1/03_Ifg_Stacks/local_sbas_stack",
+      plan: {
+        epochs: [
+          {
+            index: 0,
+            date: "20201011",
+            platform: "S1A",
+            subswath: "IW3",
+            polarization: "VV",
+            pass_direction: "Descending",
+            burst_id: "b1",
+            absolute_orbit: 100,
+            orbit_source: "esa_pod_eof",
+            lines: 1000,
+            samples: 2000,
+            dt_to_ref_days: -24,
+            bperp_to_ref_m: -3.5,
+          },
+          {
+            index: 1,
+            date: "20201104",
+            platform: "S1A",
+            subswath: "IW3",
+            polarization: "VV",
+            pass_direction: "Descending",
+            burst_id: "b2",
+            absolute_orbit: 200,
+            orbit_source: "esa_pod_eof",
+            lines: 1000,
+            samples: 2000,
+            dt_to_ref_days: 0,
+            bperp_to_ref_m: 0,
+          },
+        ],
+        pairs: [
+          {
+            pair_index: 0,
+            reference_index: 0,
+            secondary_index: 1,
+            reference_date: "20201011",
+            secondary_date: "20201104",
+            temporal_baseline_days: 24,
+            perp_baseline_m: 3.5,
+            pair_slug: "20201011_20201104",
+            hyp3_stem: "S1AA_20201011T232122_20201104T232122_VVP024_INT40_G_ueF_1234",
+            is_mst_edge: false,
+          },
+        ],
+        reference_epoch_index: 1,
+        connected_components: 1,
+        target_grid: {
+          west_deg: 98.27,
+          north_deg: 31.26,
+          width: 100,
+          height: 100,
+          resolution_deg: 0.0002777777777777778,
+        },
+        dem_source: "dem.tif",
+        warnings: [],
+      },
+    }),
+  });
+
+  const view = render(
+    React.createElement(InsarProcessingPage, { scenes: [], initialViewMode: "workbench" }),
+  );
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-sbas-epoch-form"));
+    assert.ok(view.getByTestId("insar-pipeline-node-l2_local_ifg_stack"));
+  });
+
+  // Trigger preflight network preview -> switches viewport to l1_baseline_plan chart.
+  await waitFor(() => {
+    const pfBtn = view.getByTestId("insar-sbas-preflight-btn") as HTMLButtonElement;
+    assert.equal(pfBtn.disabled, false);
+  });
+  fireEvent.click(view.getByTestId("insar-sbas-preflight-btn"));
+  await waitFor(() => {
+    const errEl = view.queryByTestId("insar-sbas-preflight-error");
+    assert.equal(errEl, null, `unexpected preflight error: ${errEl?.textContent}`);
+    assert.ok(view.queryByTestId("insar-viewport-sbas-network"));
+  });
+
+  // Stale propagation helper must cascade from l1_rslc_pool -> l1_baseline_plan -> l2_local_ifg_stack.
+  const stale = computePipelineNodeStaleSet(sop02, {}, [
+    {
+      node_id: "l1_rslc_pool",
+      layer: "L1",
+      status: "pass",
+      stale_due_to_override: true,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    },
+  ]);
+  assert.ok(stale.has("l1_rslc_pool"));
+  assert.ok(stale.has("l1_baseline_plan"));
+  assert.ok(stale.has("l2_local_ifg_stack"));
 });
