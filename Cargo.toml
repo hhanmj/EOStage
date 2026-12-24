@@ -6,6 +6,7 @@ members = [
     "crates/insar-download",
     "crates/insar-application-service",
     "crates/insar-provider",
+    "crates/insar-burst-l2",
     "crates/insar-s1-safe",
     "crates/insar-service",
     "crates/insar-store",

@@ -2407,6 +2407,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "insar-burst-l2"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "flate2",
+ "insar-s1-safe",
+ "ndarray",
+ "num-complex",
+ "png 0.17.16",
+ "quick-xml",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "insar-core"
 version = "0.1.0"
 dependencies = [
