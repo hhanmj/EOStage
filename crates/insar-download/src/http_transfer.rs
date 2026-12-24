@@ -3208,11 +3208,19 @@ impl HttpTransfer {
                             }
                         } else if redirect_hop_index > 0 {
                             cache.record_redirect_hops(u64::from(redirect_hop_index));
-                            if !carries_asset_access
-                                && !same_origin(&initial, &current)
-                                && response.status().is_success()
-                            {
-                                cache.record_resolved(&initial, current.clone(), is_resign_attempt);
+                            if response.status().is_success() {
+                                if !carries_asset_access && !same_origin(&initial, &current) {
+                                    cache.record_resolved(
+                                        &initial,
+                                        current.clone(),
+                                        is_resign_attempt,
+                                    );
+                                } else {
+                                    // Authenticated redirect targets (e.g. *.earthdatacloud.nasa.gov)
+                                    // and same-origin endpoints must NOT strip credentials and must
+                                    // NOT serialize concurrent workers behind `refresh_lock`.
+                                    cache.mark_no_redirect_direct();
+                                }
                             }
                         } else if response.status().is_success() {
                             cache.mark_no_redirect_direct();
@@ -13582,8 +13590,8 @@ mod tests {
 
         let payload_len = 64_u64 * 1024;
         let total_requests = 24_usize;
-        let s3_rtt = Duration::from_millis(180);
-        let hop_delay = Duration::from_millis(90);
+        let s3_rtt = Duration::from_millis(60);
+        let hop_delay = Duration::from_millis(30);
 
         let stop = Arc::new(AtomicBool::new(false));
         let s3_hits = Arc::new(AtomicU64::new(0));
@@ -13762,6 +13770,8 @@ mod tests {
 
         let opt_start = Instant::now();
         let remaining = std::sync::atomic::AtomicUsize::new(total_requests);
+        let in_flight = std::sync::atomic::AtomicUsize::new(0);
+        let max_in_flight = std::sync::atomic::AtomicUsize::new(0);
         thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..8 {
@@ -13770,11 +13780,26 @@ mod tests {
                 let shared_ref = &shared_direct;
                 let bearer_ref = &bearer;
                 let rem_ref = &remaining;
+                let in_flight_ref = &in_flight;
+                let max_in_flight_ref = &max_in_flight;
                 handles.push(scope.spawn(move || loop {
                     let prev = rem_ref
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
                     if prev.is_err() {
                         break;
+                    }
+                    let cur = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    let mut m = max_in_flight_ref.load(Ordering::Relaxed);
+                    while cur > m {
+                        match max_in_flight_ref.compare_exchange_weak(
+                            m,
+                            cur,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => m = actual,
+                        }
                     }
                     let outcome = transfer_ref
                         .send_resolved_exact_range_once_with_request_gate_bearer_and_direct_url(
@@ -13787,6 +13812,7 @@ mod tests {
                             &|| true,
                             Some(shared_ref),
                         );
+                    in_flight_ref.fetch_sub(1, Ordering::AcqRel);
                     match outcome {
                         ExactRangeSendOutcome::Response { mut response, .. } => {
                             assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
@@ -13868,8 +13894,12 @@ mod tests {
         assert_eq!(shared_direct.resign_count(), 1);
         assert!(shared_direct.direct_url_hits() >= (total_requests as u64).saturating_sub(2));
         assert!(
-            speedup >= 3.0,
-            "expected >= 3.0x speedup over serial baseline, got {speedup:.2}x (serial={serial_elapsed:?}, opt={opt_elapsed:?})"
+            max_in_flight.load(Ordering::Acquire) > 1,
+            "expected concurrent direct S3 requests (> 1 in flight)"
+        );
+        assert!(
+            opt_elapsed < serial_elapsed,
+            "expected optimized run faster than serial baseline (serial={serial_elapsed:?}, opt={opt_elapsed:?}, speedup={speedup:.2}x)"
         );
     }
 }

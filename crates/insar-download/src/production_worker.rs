@@ -2362,6 +2362,7 @@ impl ProductionDownloadWorker {
         }
         let writer_anchor =
             authority.writer_recovery_anchor_v2(&work.task.task_id, &work.item.item_id, &control);
+        let verified_mutation_marker = science_executor.last_verified_part_mutation_marker_sha256();
         let writer = match OfflineNisarSubsetWriter::new(
             work.task.output_root.clone(),
             Arc::clone(&self.destination_lease),
@@ -2369,7 +2370,7 @@ impl ProductionDownloadWorker {
             Ok(writer) => writer
                 .with_writer_recovery_anchor_v2(writer_anchor)
                 .with_output_slots_v2(Arc::clone(&self.nisar_writer_output_slots))
-                .with_fresh_science_entry_identity_v2(true),
+                .with_verified_part_mutation_marker_v2(verified_mutation_marker),
             Err(error) => {
                 return nisar_v2_writer_failure(
                     &work,
@@ -7683,19 +7684,25 @@ pub(crate) fn nisar_v2_planning_failure_after(
 }
 
 #[cfg(feature = "nisar-subset-production")]
-fn nisar_science_parallel_range_workers(provider_id: &str) -> usize {
+fn nisar_science_parallel_range_workers_with_segments(
+    provider_id: &str,
+    per_file_segments: u8,
+) -> usize {
     if provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID {
         1
     } else {
-        let configured = usize::from(
-            crate::transfer_engine_prefs::active_transfer_engine_prefs().per_file_segments,
-        );
-        match configured {
+        match usize::from(per_file_segments) {
             0..=2 => 4,
             3..=6 => 6,
-            _ => configured.clamp(4, 8),
+            other => other.clamp(4, 8),
         }
     }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn nisar_science_parallel_range_workers(provider_id: &str) -> usize {
+    let configured = crate::transfer_engine_prefs::active_transfer_engine_prefs().per_file_segments;
+    nisar_science_parallel_range_workers_with_segments(provider_id, configured)
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -10467,11 +10474,42 @@ mod tests {
 
     #[test]
     fn nisar_science_parallel_range_workers_enforces_bhoonidhi_one_and_asf_range() {
+        for segments in [1_u8, 2, 4, 6, 8, 12, 16] {
+            assert_eq!(
+                super::nisar_science_parallel_range_workers_with_segments(
+                    insar_provider::catalog::BHOONIDHI_PROVIDER_ID,
+                    segments,
+                ),
+                1
+            );
+        }
         assert_eq!(
-            super::nisar_science_parallel_range_workers(
-                insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+            super::nisar_science_parallel_range_workers_with_segments(
+                insar_provider::catalog::NISAR_PROVIDER_ID,
+                2
             ),
-            1
+            4
+        );
+        assert_eq!(
+            super::nisar_science_parallel_range_workers_with_segments(
+                insar_provider::catalog::NISAR_PROVIDER_ID,
+                4
+            ),
+            6
+        );
+        assert_eq!(
+            super::nisar_science_parallel_range_workers_with_segments(
+                insar_provider::catalog::NISAR_PROVIDER_ID,
+                8
+            ),
+            8
+        );
+        assert_eq!(
+            super::nisar_science_parallel_range_workers_with_segments(
+                insar_provider::catalog::NISAR_PROVIDER_ID,
+                16
+            ),
+            8
         );
         let asf_workers =
             super::nisar_science_parallel_range_workers(insar_provider::catalog::NISAR_PROVIDER_ID);
@@ -11369,7 +11407,15 @@ mod tests {
         assert!(bhoonidhi_workers >= 1);
         assert!(bhoonidhi_workers <= crate::BHOONIDHI_MAX_CONCURRENT_DOWNLOADS);
         assert_eq!(bhoonidhi_workers, 1);
-        assert_eq!(super::nisar_science_parallel_range_workers("asf.nisar"), 6);
+        let asf_workers = super::nisar_science_parallel_range_workers("asf.nisar");
+        assert!(
+            (4..=8).contains(&asf_workers),
+            "expected ASF science workers in 4..=8, got {asf_workers}"
+        );
+        assert_eq!(
+            super::nisar_science_parallel_range_workers_with_segments("asf.nisar", 4),
+            6
+        );
     }
 
     #[test]

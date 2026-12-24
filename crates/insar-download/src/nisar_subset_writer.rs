@@ -2912,12 +2912,13 @@ pub struct OfflineNisarSubsetWriter {
     /// (downloader enhancement D1b).
     #[cfg(feature = "nisar-subset-production")]
     long_wait_after_v2: std::time::Duration,
-    /// When set by `production_worker` immediately after `science_executor`
-    /// verified the completed material in-process, `EntryRevalidation` uses
-    /// `WriterMaterialCheckV2::Identity` while keeping full `FinalDigest`
-    /// right before publication and strong checks on cold resume/recovery.
+    /// Optional `science_part_mutation_marker_for_writer_v2` captured while
+    /// `science_executor` still held `_workspace_lock` immediately after
+    /// verifying the completed material. At `EntryRevalidation`, `Identity`
+    /// check is used only when the live re-pinned marker matches identically;
+    /// otherwise it fails closed back to full `FinalDigest`.
     #[cfg(feature = "nisar-subset-production")]
-    fresh_science_entry_identity_v2: bool,
+    verified_part_mutation_marker_v2: Option<String>,
 }
 
 impl OfflineNisarSubsetWriter {
@@ -2943,7 +2944,7 @@ impl OfflineNisarSubsetWriter {
             #[cfg(feature = "nisar-subset-production")]
             long_wait_after_v2: NISAR_WRITER_V2_LONG_WAIT,
             #[cfg(feature = "nisar-subset-production")]
-            fresh_science_entry_identity_v2: false,
+            verified_part_mutation_marker_v2: None,
         })
     }
 
@@ -2964,13 +2965,15 @@ impl OfflineNisarSubsetWriter {
         self
     }
 
-    /// Downgrades redundant `EntryRevalidation` hashing to identity verification
-    /// when called immediately after `science_executor` verified the completed
-    /// material in the same process. `FinalDigest` before publication and cold
-    /// resume/recovery validation remain unchanged.
+    /// Supplies the `science_part_mutation_marker_for_writer_v2` captured under
+    /// `science_executor`'s `_workspace_lock` immediately after full material
+    /// verification. `EntryRevalidation` skips re-hashing ONLY when the newly
+    /// pinned part's live mutation marker matches identically; any mutation
+    /// during an unlocked wait window or any cold resume/recovery falls back
+    /// to full `FinalDigest`.
     #[cfg(feature = "nisar-subset-production")]
-    pub(crate) fn with_fresh_science_entry_identity_v2(mut self, enabled: bool) -> Self {
-        self.fresh_science_entry_identity_v2 = enabled;
+    pub(crate) fn with_verified_part_mutation_marker_v2(mut self, marker: Option<String>) -> Self {
+        self.verified_part_mutation_marker_v2 = marker;
         self
     }
 
@@ -4536,24 +4539,20 @@ impl OfflineNisarSubsetWriter {
             &cancelled,
             admission,
         )?;
-        // Downloader enhancement D2: cold-resume / direct writer calls digest
-        // the completed material at entry and again before publication; when
-        // `science_executor` just verified the exact material in-process, the
-        // redundant entry digest downgrades to identity + anchor validation and
-        // `FinalDigest` still runs right before publication.
+        // Downloader enhancement D2 + Item 187 P1-2: cold-resume / direct writer
+        // calls digest the completed material at entry and again before
+        // publication; when `science_executor` captured the part's mutation
+        // marker under `_workspace_lock` immediately after verifying it,
+        // `EntryRevalidation` uses `Identity` ONLY if the re-pinned live marker
+        // still matches identically (otherwise it fails closed to `FinalDigest`).
         timer.enter(NisarWriterStageV2::EntryRevalidation);
-        let entry_check = if self.fresh_science_entry_identity_v2 {
-            WriterMaterialCheckV2::Identity
-        } else {
-            WriterMaterialCheckV2::FinalDigest
-        };
         let first = revalidate_complete_science_for_writer_v2_with_check(
             work,
             completed,
             reported_science,
             authority,
             control,
-            entry_check,
+            self.verified_part_mutation_marker_v2.as_deref(),
         )
         .map_err(|error| {
             v2_science_revalidation_error(error, NisarSubsetWriteError::IncompleteScienceAuthority)
@@ -15657,15 +15656,19 @@ mod item187_writer_tests {
 
     #[cfg(feature = "nisar-subset-production")]
     #[test]
-    fn fresh_science_entry_identity_defaults_false_for_cold_resume_safety() {
+    fn verified_part_mutation_marker_defaults_none_for_cold_resume_safety() {
         let dir = tempfile::tempdir().unwrap();
         let writer = OfflineNisarSubsetWriter::new(
             dir.path().to_path_buf(),
             DestinationLeaseController::new_for_qualification_test(),
         )
         .unwrap();
-        assert!(!writer.fresh_science_entry_identity_v2);
-        let fast = writer.with_fresh_science_entry_identity_v2(true);
-        assert!(fast.fresh_science_entry_identity_v2);
+        assert!(writer.verified_part_mutation_marker_v2.is_none());
+        let marker = "a".repeat(64);
+        let fast = writer.with_verified_part_mutation_marker_v2(Some(marker.clone()));
+        assert_eq!(
+            fast.verified_part_mutation_marker_v2.as_deref(),
+            Some(marker.as_str())
+        );
     }
 }
