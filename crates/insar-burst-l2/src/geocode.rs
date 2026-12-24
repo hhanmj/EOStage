@@ -676,6 +676,8 @@ pub fn format_hyp3_compat_stem(
     let t2 = secondary_meta.burst_start_time.format_compact_utc();
     let pol = match master_meta.polarization.as_str() {
         "HH" => "HH",
+        "HV" => "HV",
+        "VH" => "VH",
         _ => "VV",
     };
     let dt_days = temporal_baseline_days.abs().round().clamp(0.0, 999.0) as u32;
@@ -809,15 +811,23 @@ pub fn write_mintpy_hyp3_compat_pair(
     let t0_compact = m.burst_start_time.format_compact_utc();
     let t1_compact = m.burst_stop_time()?.format_compact_utc();
     let hash4 = stem.rsplit('_').next().unwrap_or("0000");
+    let pol_mode = match m.polarization.as_str() {
+        "HH" | "HV" => "1SDH",
+        _ => "1SDV",
+    };
     let ref_granule = format!(
-        "{}_IW_SLC__1SDV_{t0_compact}_{t1_compact}_{:06}_000000_{hash4}",
+        "{}_IW_SLC__{pol_mode}_{t0_compact}_{t1_compact}_{:06}_000000_{hash4}",
         m.platform.as_str(),
         m.absolute_orbit
     );
     let s0_compact = s.burst_start_time.format_compact_utc();
     let s1_compact = s.burst_stop_time()?.format_compact_utc();
+    let sec_pol_mode = match s.polarization.as_str() {
+        "HH" | "HV" => "1SDH",
+        _ => "1SDV",
+    };
     let sec_granule = format!(
-        "{}_IW_SLC__1SDV_{s0_compact}_{s1_compact}_{:06}_000000_{hash4}",
+        "{}_IW_SLC__{sec_pol_mode}_{s0_compact}_{s1_compact}_{:06}_000000_{hash4}",
         s.platform.as_str(),
         s.absolute_orbit
     );

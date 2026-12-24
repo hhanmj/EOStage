@@ -109,9 +109,36 @@ pub struct LocalBurstIfgRunResponse {
     pub geocoded_wgs84_bbox: Option<[f64; 4]>,
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    let expected_target = match path.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    fs::read_link(path)
+        .map(|target| {
+            let s = target.to_string_lossy();
+            s == expected_target || s == format!("/{expected_target}")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_system_root_symlink(_path: &Path) -> bool {
+    false
+}
+
 fn validate_input_file_path(label: &str, raw: &str) -> Result<PathBuf, ShellError> {
+    if raw.chars().any(char::is_control) {
+        return Err(shell_err(
+            "INSAR_L2_INVALID_INPUT",
+            &format!("{label} must be a non-empty path without control characters."),
+        ));
+    }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() {
         return Err(shell_err(
             "INSAR_L2_INVALID_INPUT",
             &format!("{label} must be a non-empty path without control characters."),
@@ -129,6 +156,23 @@ fn validate_input_file_path(label: &str, raw: &str) -> Result<PathBuf, ShellErro
             "INSAR_L2_UNSAFE_PATH",
             &format!("{label} must not contain parent traversal segments (`..`)."),
         ));
+    }
+    // Check every existing ancestor component with symlink_metadata (not just the final file).
+    let mut accum = PathBuf::new();
+    let total_components = path.components().count();
+    for (idx, comp) in path.components().enumerate() {
+        accum.push(comp.as_os_str());
+        if idx + 1 >= total_components {
+            break;
+        }
+        if let Ok(md) = fs::symlink_metadata(&accum) {
+            if md.file_type().is_symlink() && !is_macos_system_root_symlink(&accum) {
+                return Err(shell_err(
+                    "INSAR_L2_UNSAFE_PATH",
+                    &format!("{label} must not traverse a symlinked directory."),
+                ));
+            }
+        }
     }
     let meta = fs::symlink_metadata(&path).map_err(|_| {
         shell_err(
@@ -149,9 +193,19 @@ fn validate_optional_input_file(
     label: &str,
     raw: Option<&str>,
 ) -> Result<Option<PathBuf>, ShellError> {
-    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw_val) = raw else {
         return Ok(None);
     };
+    if raw_val.chars().any(char::is_control) {
+        return Err(shell_err(
+            "INSAR_L2_INVALID_INPUT",
+            &format!("{label} must not contain control characters."),
+        ));
+    }
+    let val = raw_val.trim();
+    if val.is_empty() {
+        return Ok(None);
+    }
     validate_input_file_path(label, val).map(Some)
 }
 
@@ -855,6 +909,32 @@ fn build_sbas_engine_request(
         .validate()
         .map_err(|e| shell_err("INSAR_L2_INVALID_INPUT", &e.to_string()))?;
 
+    let mut input_file_revisions = std::collections::BTreeMap::new();
+    let record_rev = |map: &mut std::collections::BTreeMap<String, String>, p: &Path| {
+        if let Ok(md) = fs::metadata(p) {
+            let (secs, nanos) = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            map.insert(
+                p.to_string_lossy().into_owned(),
+                format!("{}:{secs}:{nanos}", md.len()),
+            );
+        }
+    };
+    for ep in &engine_epochs {
+        record_rev(&mut input_file_revisions, &ep.tiff_path);
+        record_rev(&mut input_file_revisions, &ep.xml_path);
+        if let Some(ref eof) = ep.eof_path {
+            record_rev(&mut input_file_revisions, eof);
+        }
+    }
+    if let Some(ref dp) = dem_path {
+        record_rev(&mut input_file_revisions, dp);
+    }
+
     let sig = LocalSbasStackSignature {
         schema_version: insar_burst_l2::SBAS_STACK_SCHEMA_VERSION,
         epochs: sig_epochs,
@@ -866,6 +946,7 @@ fn build_sbas_engine_request(
         coherence_threshold: coh_thr,
         multilook_range: ml_rg,
         multilook_azimuth: ml_az,
+        input_file_revisions,
     };
 
     Ok((
@@ -977,12 +1058,39 @@ pub fn cancel_local_sbas_stack(
 
 struct CancelGuard {
     project_id: String,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
         if let Ok(mut reg) = sbas_cancel_registry().lock() {
-            reg.remove(&self.project_id);
+            if reg
+                .get(&self.project_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel_flag))
+            {
+                reg.remove(&self.project_id);
+            }
+        }
+    }
+}
+
+fn try_claim_sbas_run(project_id: &str) -> Result<Arc<AtomicBool>, ShellError> {
+    use std::collections::hash_map::Entry;
+    let mut reg = sbas_cancel_registry().lock().map_err(|_| {
+        shell_err(
+            "INSAR_L2_LOCK_ERROR",
+            "Failed to acquire SBAS run registry lock.",
+        )
+    })?;
+    match reg.entry(project_id.to_owned()) {
+        Entry::Occupied(_) => Err(shell_err(
+            "INSAR_L2_BUSY",
+            "Another local SBAS stack run is already active for this project.",
+        )),
+        Entry::Vacant(slot) => {
+            let flag = Arc::new(AtomicBool::new(false));
+            slot.insert(Arc::clone(&flag));
+            Ok(flag)
         }
     }
 }
@@ -999,17 +1107,22 @@ pub fn run_local_sbas_stack(
         req.project_id.as_deref(),
         req.root_dir.as_deref(),
     )?;
-    let out_dir =
-        resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "local_sbas_stack", true)?;
-    let (engine_req, sig) = build_sbas_engine_request(req, out_dir.clone())?;
+    // Validate inputs & preflight BEFORE creating any output directories.
+    let preview_out_dir =
+        resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "local_sbas_stack", false)?;
+    let (engine_req, sig) = build_sbas_engine_request(req, preview_out_dir)?;
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut reg) = sbas_cancel_registry().lock() {
-        reg.insert(project_id.clone(), Arc::clone(&cancel_flag));
-    }
+    let cancel_flag = try_claim_sbas_run(&project_id)?;
     let _guard = CancelGuard {
         project_id: project_id.clone(),
+        cancel_flag: Arc::clone(&cancel_flag),
     };
+
+    // Only create output directory after validation and exclusive claim succeed.
+    let out_dir =
+        resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "local_sbas_stack", true)?;
+    let mut engine_req = engine_req;
+    engine_req.output_dir = out_dir.clone();
 
     let app_clone = app.clone();
     let pid_clone = project_id.clone();
@@ -1040,7 +1153,7 @@ pub fn run_local_sbas_stack(
     {
         use tauri::Manager;
         let ifg_state = app.state::<crate::ifg_manifest::IfgManifestRuntimeState>();
-        let _ = update_project_recipe(
+        update_project_recipe(
             project_state,
             &ifg_state,
             data_dir,
@@ -1056,7 +1169,7 @@ pub fn run_local_sbas_stack(
                 local_sbas_inputs: None,
                 aoi_summary: None,
             },
-        );
+        )?;
     }
 
     Ok(LocalSbasStackRunResponse {
@@ -1279,6 +1392,71 @@ mod tests {
         bad_unw.unwrap_method = Some("magic".to_owned());
         assert!(build_sbas_engine_request(&bad_unw, out).is_err());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn try_claim_sbas_run_rejects_overlap_and_guard_preserves_other_handle() {
+        let pid = format!("test_sbas_claim_{}", std::process::id());
+        let flag1 = try_claim_sbas_run(&pid).expect("first claim succeeds");
+        assert!(
+            try_claim_sbas_run(&pid).is_err(),
+            "overlapping claim must fail"
+        );
+        // Drop a guard holding a different Arc -> must NOT clear flag1.
+        {
+            let _wrong_guard = CancelGuard {
+                project_id: pid.clone(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            };
+        }
+        assert!(
+            try_claim_sbas_run(&pid).is_err(),
+            "foreign guard must not release active handle"
+        );
+        // Drop the real owner guard -> frees slot cleanly.
+        {
+            let _real_guard = CancelGuard {
+                project_id: pid.clone(),
+                cancel_flag: Arc::clone(&flag1),
+            };
+        }
+        let flag2 = try_claim_sbas_run(&pid).expect("re-claim after owner drop");
+        drop(CancelGuard {
+            project_id: pid,
+            cancel_flag: flag2,
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_input_file_path_rejects_raw_control_char_and_symlink_ancestor() {
+        use std::os::unix::fs::symlink;
+        assert!(validate_input_file_path("master_tiff", "/tmp/a.tif\n").is_err());
+        assert!(validate_optional_input_file("dem_path", Some("\t/tmp/a.tif")).is_err());
+
+        let base = std::env::temp_dir().join(format!(
+            "eostage_l2_anc_sym_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_dir = base.join("real");
+        let link_dir = base.join("link");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real_file = real_dir.join("data.tif");
+        fs::write(&real_file, b"ok").unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+        assert!(
+            validate_input_file_path("master_tiff", &real_file.to_string_lossy()).is_ok(),
+            "regular file under OS temp dir must be accepted"
+        );
+        let via_sym_ancestor = link_dir.join("data.tif");
+        assert!(
+            validate_input_file_path("master_tiff", &via_sym_ancestor.to_string_lossy()).is_err()
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

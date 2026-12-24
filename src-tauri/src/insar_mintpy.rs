@@ -1247,8 +1247,18 @@ pub(crate) fn collect_relative_pair_signature(input_root: &Path) -> Vec<String> 
                 let fp = f.path();
                 if let Some(fname) = fp.file_name().and_then(|s| s.to_str()) {
                     if !fname.starts_with('.') && fname.ends_with(".tif") {
-                        let size = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
-                        rows.push(format!("{dir_name}/{fname}:{size}"));
+                        let (size, secs, nanos) = fs::metadata(&fp)
+                            .map(|m| {
+                                let (s, n) = m
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                                    .unwrap_or((0, 0));
+                                (m.len(), s, n)
+                            })
+                            .unwrap_or((0, 0, 0));
+                        rows.push(format!("{dir_name}/{fname}:{size}:{secs}:{nanos}"));
                     }
                 }
             }

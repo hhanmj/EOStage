@@ -3396,3 +3396,62 @@ fn sbas_preflight_requires_two_epochs() {
     };
     assert!(preflight_local_sbas_stack(&req).is_err());
 }
+
+#[test]
+fn hyp3_compat_export_preserves_truthful_polarization_and_mode() {
+    use insar_burst_l2::{
+        format_hyp3_compat_stem, write_mintpy_hyp3_compat_pair, GeocodedProduct, MintpyPairMetadata,
+    };
+    use insar_s1_safe::types::Polarization;
+
+    let (mut m_meta, mut s_meta) = make_synthetic_pair_meta(25.0, 0.0, 64, 64);
+    m_meta.polarization = Polarization::VH;
+    s_meta.polarization = Polarization::VH;
+    let vh_stem = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "vh_seed");
+    assert!(vh_stem.contains("_VHP012_INT40_G_ueF_"), "stem={vh_stem}");
+
+    m_meta.polarization = Polarization::HH;
+    s_meta.polarization = Polarization::HH;
+    let hh_stem = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "hh_seed");
+    assert!(hh_stem.contains("_HHP012_INT40_G_ueF_"), "stem={hh_stem}");
+    let dir = make_temp_dir("mintpy_pol_hh");
+    let m_orbit = m_meta.build_orbit_interpolator().expect("orbit");
+    let n = 4usize;
+    let geo = GeocodedProduct {
+        width: 2,
+        height: 2,
+        west_deg: 98.25,
+        south_deg: 31.298,
+        east_deg: 98.252,
+        north_deg: 31.3,
+        resolution_deg: 0.001,
+        los_displacement_mm: vec![0.0; n],
+        unwrapped_phase: vec![0.0; n],
+        wrapped_phase: vec![0.0; n],
+        coherence: vec![0.9; n],
+        conn_comp: Some(vec![1; n]),
+        dem_hae_m: Some(vec![3500.0; n]),
+        lv_theta_rad: Some(vec![0.8; n]),
+        lv_phi_rad: Some(vec![0.0; n]),
+        valid_pixel_ratio: 1.0,
+        dem_fallback_ratio: 0.0,
+    };
+    write_mintpy_hyp3_compat_pair(
+        &dir,
+        &hh_stem,
+        &geo,
+        &MintpyPairMetadata {
+            master_meta: &m_meta,
+            master_orbit: &m_orbit,
+            secondary_meta: &s_meta,
+            perp_baseline_m: 25.0,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            unwrap_method_label: "rust_costantini_mcf",
+        },
+    )
+    .expect("export HH pair");
+    let txt = std::fs::read_to_string(dir.join(format!("{hh_stem}.txt"))).expect("read txt");
+    assert!(txt.contains("_IW_SLC__1SDH_"), "expected 1SDH in:\n{txt}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

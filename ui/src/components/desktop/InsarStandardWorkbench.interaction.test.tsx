@@ -21,6 +21,7 @@ import {
   type StageQcReport,
 } from "@/shell/api/insarProject";
 import { InsarProcessingPage } from "./InsarProcessingPage";
+import { InsarStandardWorkbenchView } from "./InsarStandardWorkbenchView";
 
 const BUILTIN_RECIPES: InsarSopRecipe[] = [
   {
@@ -2926,6 +2927,41 @@ test("SOP-02 local SBAS workbench renders executable nodes, epoch editor, baseli
     assert.equal(
       (view.getByTestId("insar-param-coherence_threshold") as HTMLInputElement).type,
       "number",
+    );
+  });
+
+  // [M4] During an active MintPy L3 run on SOP-02, pipeline quick-cancel must remain visible
+  // and inline L2 SBAS buttons must be disabled to prevent mutating interferograms/ mid-read.
+  view.unmount();
+  const viewBusy = render(
+    React.createElement(InsarStandardWorkbenchView, {
+      active: true,
+      onSwitchToClassicStep: () => undefined,
+      earthdataReady: false,
+      creditsSummary: "0",
+      mintpyReady: true,
+      mintpyLabel: "MintPy 1.6.4",
+      assistantOpen: false,
+      onToggleAssistant: () => undefined,
+      onOpenAccountSettings: () => undefined,
+      scenes: [],
+      pairingNetwork: null,
+      availableStacks: [],
+      jobsPanelNode: null,
+      pipelineState: "running",
+      hasResults: false,
+      resultMeta: null,
+      modeQuality: null,
+      workspaceDir: null,
+      logsTail: [],
+      logsByStep: [],
+    }),
+  );
+  await waitFor(() => {
+    assert.ok(viewBusy.getByTestId("insar-pipeline-quick-cancel-btn"));
+    assert.equal(
+      (viewBusy.getByTestId("insar-sbas-preflight-btn") as HTMLButtonElement).disabled,
+      true,
     );
   });
 });

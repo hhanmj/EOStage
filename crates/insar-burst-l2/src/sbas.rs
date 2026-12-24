@@ -442,14 +442,45 @@ fn load_and_validate_epochs(
         if ep.meta.lines_per_burst != ref_ep.meta.lines_per_burst
             || ep.meta.samples_per_burst != ref_ep.meta.samples_per_burst
         {
-            warnings.push(format!(
-                "epoch {} dimensions {}x{} differ from reference {}x{}",
-                ep.date_compact,
-                ep.meta.lines_per_burst,
-                ep.meta.samples_per_burst,
-                ref_ep.meta.lines_per_burst,
-                ref_ep.meta.samples_per_burst
-            ));
+            return Err(BurstL2Error::IncompatiblePair {
+                field: format!("epoch_{}_dimensions", ep.date_compact),
+                master: format!(
+                    "{}x{}",
+                    ref_ep.meta.lines_per_burst, ref_ep.meta.samples_per_burst
+                ),
+                secondary: format!("{}x{}", ep.meta.lines_per_burst, ep.meta.samples_per_burst),
+            });
+        }
+        if let (Some(ref_rel), Some(ep_rel)) =
+            (ref_ep.meta.relative_burst_id, ep.meta.relative_burst_id)
+        {
+            if ep_rel != ref_rel {
+                return Err(BurstL2Error::IncompatiblePair {
+                    field: format!("epoch_{}_relative_burst_id", ep.date_compact),
+                    master: ref_rel.to_string(),
+                    secondary: ep_rel.to_string(),
+                });
+            }
+        }
+        // Fail-closed TIFF vs XML dimension check during preflight/validation.
+        {
+            let reader = insar_s1_safe::tiff_io::TiffReader::open_with_budget(
+                &ep.input.tiff_path,
+                insar_s1_safe::tiff_io::MAX_TIFF_BUFFER_BYTES,
+            )?;
+            let md = reader.metadata();
+            if md.width as usize != ep.meta.samples_per_burst
+                || md.height as usize != ep.meta.lines_per_burst
+            {
+                return Err(BurstL2Error::IncompatiblePair {
+                    field: format!("epoch_{}_tiff_dimensions", ep.date_compact),
+                    master: format!(
+                        "xml={}x{}",
+                        ep.meta.lines_per_burst, ep.meta.samples_per_burst
+                    ),
+                    secondary: format!("tiff={}x{}", md.height, md.width),
+                });
+            }
         }
     }
 
@@ -642,6 +673,7 @@ fn compute_pair_signature(
             if let Ok(mt) = md.modified() {
                 if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
                     h.update(dur.as_secs().to_le_bytes());
+                    h.update(dur.subsec_nanos().to_le_bytes());
                 }
             }
         }
@@ -674,20 +706,85 @@ fn compute_pair_signature(
     format!("{:x}", h.finalize())
 }
 
+fn has_valid_tiff_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 4];
+    if f.read_exact(&mut header).is_err() {
+        return false;
+    }
+    matches!(
+        header,
+        [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] | [b'I', b'I', 43, 0] | [b'M', b'M', 0, 43]
+    )
+}
+
 fn pair_outputs_valid(pair_dir: &Path, stem: &str) -> bool {
-    let required = [
+    let required_tifs = [
         format!("{stem}_unw_phase_clip.tif"),
         format!("{stem}_corr_clip.tif"),
         format!("{stem}_conncomp_clip.tif"),
         format!("{stem}_dem_clip.tif"),
         format!("{stem}_lv_theta_clip.tif"),
         format!("{stem}_lv_phi_clip.tif"),
-        format!("{stem}.txt"),
     ];
-    required.iter().all(|name| {
+    if !required_tifs.iter().all(|name| {
         let p = pair_dir.join(name);
-        p.is_file() && fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
-    })
+        fs::symlink_metadata(&p)
+            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 8)
+            .unwrap_or(false)
+            && has_valid_tiff_magic(&p)
+    }) {
+        return false;
+    }
+    let txt_path = pair_dir.join(format!("{stem}.txt"));
+    fs::symlink_metadata(&txt_path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+        && fs::read_to_string(&txt_path)
+            .map(|s| s.contains("Reference Granule:"))
+            .unwrap_or(false)
+}
+
+fn prune_stale_pair_dirs(
+    ifg_root: &Path,
+    expected_slugs: &BTreeSet<&str>,
+) -> Result<usize, BurstL2Error> {
+    let canon_ifg = fs::canonicalize(ifg_root)
+        .map_err(|e| BurstL2Error::io(format!("canonicalize '{}'", ifg_root.display()), e))?;
+    let mut removed = 0usize;
+    let entries = fs::read_dir(ifg_root)
+        .map_err(|e| BurstL2Error::io(format!("read '{}'", ifg_root.display()), e))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| BurstL2Error::io("read interferograms directory entry", e))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || expected_slugs.contains(name_str.as_ref()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let canon_child = fs::canonicalize(&path)
+            .map_err(|e| BurstL2Error::io(format!("canonicalize '{}'", path.display()), e))?;
+        if !canon_child.starts_with(&canon_ifg) || canon_child == canon_ifg {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "refusing to prune directory outside interferograms root: {}",
+                path.display()
+            )));
+        }
+        fs::remove_dir_all(&canon_child)
+            .map_err(|e| BurstL2Error::io(format!("remove stale pair '{}'", name_str), e))?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), BurstL2Error> {
@@ -716,8 +813,17 @@ pub fn run_local_sbas_stack(
     let grid = plan.target_grid;
 
     let ifg_root = req.output_dir.join("interferograms");
-    fs::create_dir_all(&ifg_root)
-        .map_err(|e| BurstL2Error::io(format!("create '{}'", ifg_root.display()), e))?;
+    if let Ok(meta) = fs::symlink_metadata(&ifg_root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "interferograms directory must be a real non-symlink directory: {}",
+                ifg_root.display()
+            )));
+        }
+    } else {
+        fs::create_dir_all(&ifg_root)
+            .map_err(|e| BurstL2Error::io(format!("create '{}'", ifg_root.display()), e))?;
+    }
 
     // Extract ONE shared DEM subgrid covering the full stack intersection + 0.05 deg margin.
     let stack_bbox = [
@@ -1011,6 +1117,8 @@ pub fn run_local_sbas_stack(
         let marker_bytes = serde_json::to_vec_pretty(&marker)
             .map_err(|e| BurstL2Error::InvalidRequest(e.to_string()))?;
         write_synced_file(&staging.path().join(PAIR_DONE_FILENAME), &marker_bytes)?;
+        // Final cancellation gate immediately before committing each pair (including the last).
+        check_cancel(cancel)?;
         staging.commit_to(&pair_dir, true)?;
 
         completed_pairs += 1;
@@ -1043,6 +1151,17 @@ pub fn run_local_sbas_stack(
         });
     }
 
+    // Final cancellation gate before pruning stale pairs or publishing stack QC.
+    check_cancel(cancel)?;
+    let expected_slugs: BTreeSet<&str> = plan.pairs.iter().map(|p| p.pair_slug.as_str()).collect();
+    let pruned = prune_stale_pair_dirs(&ifg_root, &expected_slugs)?;
+    if pruned > 0 {
+        all_warnings.push(format!(
+            "pruned {pruned} obsolete pair director{} from interferograms/",
+            if pruned == 1 { "y" } else { "ies" }
+        ));
+    }
+
     let report = SbasStackReport {
         schema_version: SBAS_STACK_SCHEMA_VERSION,
         epoch_count: plan.epochs.len(),
@@ -1063,4 +1182,107 @@ pub fn run_local_sbas_stack(
     write_synced_file(&req.output_dir.join(SBAS_STACK_QC_FILENAME), &qc_bytes)?;
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_stale_pair_dirs_removes_obsolete_and_preserves_expected_and_dotfiles() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage_sbas_prune_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ifg = base.join("interferograms");
+        let keep = ifg.join("20201011_20201104");
+        let stale = ifg.join("20201011_20201222");
+        let dot = ifg.join(".hidden_meta");
+        fs::create_dir_all(&keep).unwrap();
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&dot).unwrap();
+        fs::write(keep.join("ok.txt"), b"ok").unwrap();
+        fs::write(stale.join("old.txt"), b"old").unwrap();
+
+        let expected: BTreeSet<&str> = ["20201011_20201104"].into_iter().collect();
+        let removed = prune_stale_pair_dirs(&ifg, &expected).unwrap();
+        assert_eq!(removed, 1);
+        assert!(keep.is_dir());
+        assert!(dot.is_dir());
+        assert!(!stale.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pair_outputs_valid_rejects_corrupt_tiff_magic_and_incomplete_txt() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage_sbas_magic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let stem = "S1AA_20201011T232122_20201104T232122_VVP024_INT40_G_ueF_1234";
+        for suf in [
+            "_unw_phase_clip.tif",
+            "_corr_clip.tif",
+            "_conncomp_clip.tif",
+            "_dem_clip.tif",
+            "_lv_theta_clip.tif",
+            "_lv_phi_clip.tif",
+        ] {
+            fs::write(base.join(format!("{stem}{suf}")), b"NOT_A_TIFF_123456").unwrap();
+        }
+        fs::write(
+            base.join(format!("{stem}.txt")),
+            b"Reference Granule: S1A\n",
+        )
+        .unwrap();
+        assert!(!pair_outputs_valid(&base, stem));
+
+        // Now write real TIFF magic bytes + verify missing Reference Granule still fails.
+        for suf in [
+            "_unw_phase_clip.tif",
+            "_corr_clip.tif",
+            "_conncomp_clip.tif",
+            "_dem_clip.tif",
+            "_lv_theta_clip.tif",
+            "_lv_phi_clip.tif",
+        ] {
+            fs::write(base.join(format!("{stem}{suf}")), b"II*\0\x08\0\0\0\0\0").unwrap();
+        }
+        assert!(pair_outputs_valid(&base, stem));
+        fs::write(base.join(format!("{stem}.txt")), b"wrong sidecar\n").unwrap();
+        assert!(!pair_outputs_valid(&base, stem));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_local_sbas_stack_honors_precancel_without_creating_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage_sbas_cancel_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out = base.join("never_created");
+        let req = LocalSbasStackRequest {
+            epochs: Vec::new(),
+            dem_path: None,
+            output_dir: out.clone(),
+            network: LocalStackNetworkConfig::default(),
+        };
+        let cancel = AtomicBool::new(true);
+        let err = run_local_sbas_stack(&req, Some(&cancel), None).unwrap_err();
+        assert!(matches!(err, BurstL2Error::Cancelled));
+        assert!(!out.exists());
+    }
 }

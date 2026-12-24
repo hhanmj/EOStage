@@ -199,6 +199,7 @@ export function InsarStandardWorkbenchView({
   const [burstRunningByProject, setBurstRunningByProject] = useState<Record<string, boolean>>({});
   const [burstLogsByProject, setBurstLogsByProject] = useState<Record<string, string[]>>({});
   const activeProjectIdRef = useRef<string | null>(null);
+  const sbasPreflightGenRef = useRef(0);
   const lastHydratedKeyRef = useRef<string | null>(null);
 
   const canCallProjectApi = isTauriDesktopHost() || hasInsarProjectTestAdapterForTests();
@@ -410,10 +411,23 @@ export function InsarStandardWorkbenchView({
   const handleUpdateParam = useCallback(
     async (key: string, value: unknown) => {
       if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
       const merged = { ...inspection.manifest.param_overrides, [key]: value };
+      if (
+        key === "max_temporal_baseline_days" ||
+        key === "max_perp_baseline_m" ||
+        key === "k_nearest" ||
+        key === "unwrap_method" ||
+        key === "coherence_threshold" ||
+        key === "multilook_range" ||
+        key === "multilook_azimuth"
+      ) {
+        sbasPreflightGenRef.current += 1;
+        setSbasPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      }
       try {
         const next = await updateInsarProjectRecipe({
-          project_id: inspection.manifest.project_id,
+          project_id: targetProjectId,
           param_overrides: merged,
         });
         applyInspection(next);
@@ -832,6 +846,8 @@ export function InsarStandardWorkbenchView({
     async (inputs: LocalSbasStackInputs) => {
       if (!canCallProjectApi || !inspection) return;
       const targetProjectId = inspection.manifest.project_id;
+      sbasPreflightGenRef.current += 1;
+      setSbasPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: null }));
       try {
         const next = await updateInsarProjectRecipe({
           project_id: targetProjectId,
@@ -854,6 +870,7 @@ export function InsarStandardWorkbenchView({
     async (inputs: LocalSbasStackInputs) => {
       if (!canCallProjectApi || !inspection) return;
       const targetProjectId = inspection.manifest.project_id;
+      const gen = ++sbasPreflightGenRef.current;
       const ep = inspection.effective_params;
       setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
       setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
@@ -877,17 +894,29 @@ export function InsarStandardWorkbenchView({
           multilook_range: typeof ep.multilook_range === "number" ? ep.multilook_range : 10,
           multilook_azimuth: typeof ep.multilook_azimuth === "number" ? ep.multilook_azimuth : 2,
         });
+        if (
+          activeProjectIdRef.current !== targetProjectId ||
+          sbasPreflightGenRef.current !== gen
+        ) {
+          return;
+        }
         setSbasPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
         setSelectedNodeId("l1_baseline_plan");
         setMobilePane("viewport");
       } catch (err) {
+        if (
+          activeProjectIdRef.current !== targetProjectId ||
+          sbasPreflightGenRef.current !== gen
+        ) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
-        if (activeProjectIdRef.current === targetProjectId) {
-          emitTopToast({ tone: "danger", text: msg });
-        }
+        emitTopToast({ tone: "danger", text: msg });
       } finally {
-        setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+        if (sbasPreflightGenRef.current === gen) {
+          setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+        }
       }
     },
     [canCallProjectApi, inspection],
@@ -1224,7 +1253,7 @@ export function InsarStandardWorkbenchView({
           isSop01Local
             ? activeBurstRunning
             : isSop02Local
-              ? activeSbasRunning
+              ? activeSbasRunning || pipelineState === "running"
               : pipelineState === "running"
         }
         canCancelPipeline={!isSop01Local}
@@ -1381,6 +1410,7 @@ export function InsarStandardWorkbenchView({
             onRunLocalSbas={handleRunLocalSbas}
             onCancelLocalSbas={handleCancelLocalSbas}
             localSbasRunning={activeSbasRunning}
+            mintpyRunning={pipelineState === "running"}
           />
         </div>
 

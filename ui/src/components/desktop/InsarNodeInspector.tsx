@@ -75,6 +75,7 @@ export interface InsarNodeInspectorProps {
   onRunLocalSbas?: (inputs: LocalSbasStackInputs) => Promise<void> | void;
   onCancelLocalSbas?: () => Promise<void> | void;
   localSbasRunning?: boolean;
+  mintpyRunning?: boolean;
 }
 
 function qcToneClass(status: StageQcStatus, isStale: boolean): string {
@@ -502,6 +503,7 @@ export function InsarNodeInspector({
   onRunLocalSbas,
   onCancelLocalSbas,
   localSbasRunning = false,
+  mintpyRunning = false,
 }: InsarNodeInspectorProps) {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<InspectorTab>("params");
@@ -1581,7 +1583,7 @@ export function InsarNodeInspector({
               <button
                 type="button"
                 data-testid="insar-sbas-preflight-btn"
-                disabled={!canRunSbas || localSbasPreflightBusy}
+                disabled={!canRunSbas || localSbasPreflightBusy || localSbasRunning || mintpyRunning}
                 onClick={() => void onPreflightLocalSbas?.(sbasDraftRef.current)}
                 className="eo-settings-btn-secondary h-8 flex-1 text-xs disabled:opacity-50"
               >
@@ -1618,7 +1620,7 @@ export function InsarNodeInspector({
               <button
                 type="button"
                 data-testid="insar-sbas-preflight-inline-btn"
-                disabled={!canRunSbas || localSbasPreflightBusy}
+                disabled={!canRunSbas || localSbasPreflightBusy || localSbasRunning || mintpyRunning}
                 onClick={() => void onPreflightLocalSbas?.(sbasDraftRef.current)}
                 className="eo-settings-btn-secondary h-8 px-3 text-xs disabled:opacity-50"
               >
@@ -1627,7 +1629,7 @@ export function InsarNodeInspector({
               <button
                 type="button"
                 data-testid="insar-sbas-run-btn"
-                disabled={!canRunSbas || localSbasRunning}
+                disabled={!canRunSbas || localSbasRunning || mintpyRunning}
                 onClick={() => void onRunLocalSbas?.(sbasDraftRef.current)}
                 className="eo-settings-btn-secondary h-8 flex-1 text-xs disabled:opacity-50"
               >
