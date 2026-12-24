@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use insar_s1_safe::types::{PassDirection, Platform, Polarization, Subswath, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::geocode::{GeocodeConfig, GeocodeQcReport};
+use crate::goldstein::GoldsteinConfig;
+use crate::unwrap::{UnwrapConfig, UnwrapQcReport};
+
 /// Geometry projection mode for coregistration and reference phase computation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GeometryMode {
@@ -68,6 +72,14 @@ pub struct BurstIfgRequest {
     pub write_rslc: bool,
     #[serde(default = "default_true")]
     pub include_preview_legend: bool,
+    #[serde(default)]
+    pub goldstein: GoldsteinConfig,
+    #[serde(default)]
+    pub unwrap: UnwrapConfig,
+    #[serde(default)]
+    pub geocode: GeocodeConfig,
+    #[serde(default = "default_true")]
+    pub run_unwrap: bool,
 }
 
 impl BurstIfgRequest {
@@ -101,6 +113,10 @@ impl BurstIfgRequest {
             overwrite: false,
             write_rslc: false,
             include_preview_legend: true,
+            goldstein: GoldsteinConfig::default(),
+            unwrap: UnwrapConfig::default(),
+            geocode: GeocodeConfig::default(),
+            run_unwrap: true,
         }
     }
 }
@@ -176,6 +192,14 @@ pub struct BurstIfgQcReport {
     pub mean_coherence: f64,
     pub median_coherence: f64,
     pub p90_coherence: f64,
+    #[serde(default)]
+    pub goldstein_enabled: bool,
+    #[serde(default)]
+    pub goldstein_mean_alpha: f64,
+    #[serde(default)]
+    pub unwrap_qc: Option<UnwrapQcReport>,
+    #[serde(default)]
+    pub geocode_qc: Option<GeocodeQcReport>,
     pub elapsed_ms_by_stage: BTreeMap<String, u64>,
     pub total_elapsed_ms: u64,
     pub artifacts: Vec<ArtifactEntry>,
@@ -205,6 +229,16 @@ pub struct BurstIfgResult {
     pub amplitude_db_tif: PathBuf,
     pub wrapped_phase_preview_png: PathBuf,
     pub coherence_preview_png: PathBuf,
+    pub filtered_phase_preview_png: Option<PathBuf>,
+    pub unwrapped_phase_preview_png: Option<PathBuf>,
+    pub los_displacement_preview_png: Option<PathBuf>,
+    pub los_displacement_map_3857_png: Option<PathBuf>,
+    pub wrapped_phase_map_3857_png: Option<PathBuf>,
+    pub coherence_map_3857_png: Option<PathBuf>,
+    pub los_displacement_wgs84_tif: Option<PathBuf>,
+    pub unwrapped_phase_wgs84_tif: Option<PathBuf>,
+    pub wrapped_phase_wgs84_tif: Option<PathBuf>,
+    pub coherence_wgs84_tif: Option<PathBuf>,
     pub qc_json_path: PathBuf,
     pub rslc_tif: Option<PathBuf>,
     pub rslc_meta_json: Option<PathBuf>,

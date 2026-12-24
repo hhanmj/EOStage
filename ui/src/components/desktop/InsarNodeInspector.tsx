@@ -47,6 +47,7 @@ export interface InsarNodeInspectorProps {
   onOpenEvidenceDir?: (path: string) => void;
   onDiagnoseError?: (summary?: string | null) => void;
   onInterpretResults?: () => void;
+  onPushLocalBurstToMap?: () => void;
   modeQuality?: InsarModeQualityVerdict | null;
   availableStacks?: readonly IfgStackSummary[];
   linkedManifestId?: string | null;
@@ -136,6 +137,24 @@ const QC_METRIC_LABEL_KEYS: Record<string, MessageKey> = {
   multilook: "panels.insarWorkbench.qcMetricMultilook",
   output_shape: "panels.insarWorkbench.qcMetricOutputShape",
   radar_wavelength_m: "panels.insarWorkbench.qcMetricRadarWavelength",
+  unwrapped_valid_ratio: "panels.insarWorkbench.qcMetricUnwrappedValidRatio",
+  residue_count: "panels.insarWorkbench.qcMetricResidueCount",
+  residue_density: "panels.insarWorkbench.qcMetricResidueDensity",
+  connected_components: "panels.insarWorkbench.qcMetricConnectedComponents",
+  main_component_ratio: "panels.insarWorkbench.qcMetricMainComponentRatio",
+  re_wrapped_rmse_rad: "panels.insarWorkbench.qcMetricReWrappedRmse",
+  reference_pixel: "panels.insarWorkbench.qcMetricReferencePixel",
+  reference_latlon: "panels.insarWorkbench.qcMetricReferenceLatLon",
+  los_min_mm: "panels.insarWorkbench.qcMetricLosMinMm",
+  los_max_mm: "panels.insarWorkbench.qcMetricLosMaxMm",
+  los_mean_mm: "panels.insarWorkbench.qcMetricLosMeanMm",
+  los_p98_abs_mm: "panels.insarWorkbench.qcMetricLosP98AbsMm",
+  geocode_crs_epsg: "panels.insarWorkbench.qcMetricGeocodeCrsEpsg",
+  geocode_shape: "panels.insarWorkbench.qcMetricGeocodeShape",
+  geocode_resolution_deg: "panels.insarWorkbench.qcMetricGeocodeResDeg",
+  geocoded_wgs84_bbox: "panels.insarWorkbench.qcMetricGeocodedBbox",
+  geocode_valid_pixel_ratio: "panels.insarWorkbench.qcMetricGeocodeValidRatio",
+  dem_fallback_ratio: "panels.insarWorkbench.qcMetricDemFallbackRatio",
 };
 
 function middleTruncateId(raw: string, head = 6, tail = 6): string {
@@ -163,6 +182,26 @@ const QC_METRIC_PHYSICAL_ORDER: readonly string[] = [
   "output_shape",
   "dem_source",
   "dem_coverage_ratio",
+  // 5. Unwrapping & LOS displacement
+  "unwrapped_valid_ratio",
+  "residue_count",
+  "residue_density",
+  "connected_components",
+  "main_component_ratio",
+  "re_wrapped_rmse_rad",
+  "reference_pixel",
+  "reference_latlon",
+  "los_min_mm",
+  "los_max_mm",
+  "los_mean_mm",
+  "los_p98_abs_mm",
+  // 6. Geocoding
+  "geocode_crs_epsg",
+  "geocode_shape",
+  "geocode_resolution_deg",
+  "geocoded_wgs84_bbox",
+  "geocode_valid_pixel_ratio",
+  "dem_fallback_ratio",
 ];
 
 function getMetricOrderIndex(key: string): number {
@@ -199,12 +238,70 @@ function formatQcMetricValue(
   if (
     (key === "valid_retention_ratio" ||
       key === "valid_pixel_ratio" ||
-      key === "dem_coverage_ratio") &&
+      key === "dem_coverage_ratio" ||
+      key === "unwrapped_valid_ratio" ||
+      key === "main_component_ratio" ||
+      key === "geocode_valid_pixel_ratio" ||
+      key === "dem_fallback_ratio") &&
     typeof value === "number" &&
     Number.isFinite(value)
   ) {
     const pct = value <= 1 ? value * 100 : value;
     return `${pct.toFixed(1)}%`;
+  }
+  if (
+    (key === "los_min_mm" ||
+      key === "los_max_mm" ||
+      key === "los_mean_mm" ||
+      key === "los_p98_abs_mm") &&
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
+    return `${value.toFixed(2)} mm`;
+  }
+  if (key === "re_wrapped_rmse_rad" && typeof value === "number" && Number.isFinite(value)) {
+    return `${value === 0 ? "0.0" : value.toExponential(1)} rad`;
+  }
+  if (key === "residue_density" && typeof value === "number" && Number.isFinite(value)) {
+    return `${(value * 100).toFixed(2)}%`;
+  }
+  if (key === "geocode_resolution_deg" && typeof value === "number" && Number.isFinite(value)) {
+    return `${value.toFixed(6)}°`;
+  }
+  if (
+    key === "geocode_shape" &&
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "number" &&
+    typeof value[1] === "number"
+  ) {
+    return `${value[0].toLocaleString("en-US")} × ${value[1].toLocaleString("en-US")}`;
+  }
+  if (
+    key === "reference_pixel" &&
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "number" &&
+    typeof value[1] === "number"
+  ) {
+    return `[${value[0]}, ${value[1]}]`;
+  }
+  if (
+    key === "reference_latlon" &&
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "number" &&
+    typeof value[1] === "number"
+  ) {
+    return `${value[0].toFixed(4)}°, ${value[1].toFixed(4)}°`;
+  }
+  if (
+    key === "geocoded_wgs84_bbox" &&
+    Array.isArray(value) &&
+    value.length === 4 &&
+    value.every((n) => typeof n === "number" && Number.isFinite(n))
+  ) {
+    return `${value[0].toFixed(3)}, ${value[1].toFixed(3)} → ${value[2].toFixed(3)}, ${value[3].toFixed(3)}`;
   }
   if (
     (key === "perp_baseline_m" || key === "parallel_baseline_m") &&
@@ -312,6 +409,7 @@ export function InsarNodeInspector({
   onOpenEvidenceDir,
   onDiagnoseError: _onDiagnoseError,
   onInterpretResults: _onInterpretResults,
+  onPushLocalBurstToMap,
   modeQuality = null,
   availableStacks = [],
   linkedManifestId = null,
@@ -643,14 +741,24 @@ export function InsarNodeInspector({
       );
     }
 
-    if (key === "write_rslc") {
+    if (key === "write_rslc" || key === "goldstein_enabled" || key === "geocode_enabled") {
       const checked = Boolean(val);
+      const labelKey =
+        key === "write_rslc"
+          ? "panels.insarWorkbench.burstWriteRslcLabel"
+          : key === "goldstein_enabled"
+            ? "panels.insarWorkbench.burstGoldsteinEnabledLabel"
+            : "panels.insarWorkbench.burstGeocodeEnabledLabel";
       return (
         <div key={key} className="space-y-1 py-2 border-b border-sp-divider/60">
           <div className="flex items-center justify-between gap-2">
             <label
               htmlFor={controlId}
-              title={t("panels.insarWorkbench.burstWriteRslcTooltip")}
+              title={
+                key === "write_rslc"
+                  ? t("panels.insarWorkbench.burstWriteRslcTooltip")
+                  : undefined
+              }
               className="flex items-center gap-2 text-xs text-sp-text cursor-pointer min-w-0"
             >
               <input
@@ -662,10 +770,108 @@ export function InsarNodeInspector({
                 onChange={(e) => onUpdateParam(key, e.target.checked)}
                 className="h-3.5 w-3.5 accent-[var(--sp-accent-fill)]"
               />
-              <span className="truncate">{t("panels.insarWorkbench.burstWriteRslcLabel")}</span>
+              <span className="truncate">{t(labelKey)}</span>
             </label>
             {paramBadge(key)}
           </div>
+        </div>
+      );
+    }
+
+    if (key === "goldstein_alpha_mode") {
+      const strVal = typeof val === "string" ? val : "adaptive";
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.burstGoldsteinModeLabel")}
+            </span>
+            {paramBadge(key)}
+          </div>
+          <SpSelect
+            data-testid={controlId}
+            value={strVal}
+            disabled={locked || isPlanned}
+            options={[
+              { value: "adaptive", label: t("panels.insarWorkbench.burstGoldsteinModeAdaptive") },
+              { value: "fixed", label: t("panels.insarWorkbench.burstGoldsteinModeFixed") },
+            ]}
+            onChange={(v) => onUpdateParam(key, v)}
+          />
+        </div>
+      );
+    }
+
+    if (
+      key === "goldstein_alpha" ||
+      key === "unwrap_coherence_threshold" ||
+      key === "unwrap_min_component_pixels" ||
+      key === "geocode_resolution_deg"
+    ) {
+      const meta =
+        key === "goldstein_alpha"
+          ? {
+              label: "panels.insarWorkbench.burstGoldsteinAlphaLabel" as MessageKey,
+              def: 0.5,
+              min: 0,
+              max: 1,
+              step: 0.05,
+              isInt: false,
+            }
+          : key === "unwrap_coherence_threshold"
+            ? {
+                label: "panels.insarWorkbench.burstUnwrapCohLabel" as MessageKey,
+                def: 0.25,
+                min: 0,
+                max: 0.95,
+                step: 0.05,
+                isInt: false,
+              }
+            : key === "unwrap_min_component_pixels"
+              ? {
+                  label: "panels.insarWorkbench.burstUnwrapMinPxLabel" as MessageKey,
+                  def: 64,
+                  min: 1,
+                  max: 10000,
+                  step: 16,
+                  isInt: true,
+                }
+              : {
+                  label: "panels.insarWorkbench.burstGeocodeResLabel" as MessageKey,
+                  def: 0.0002777777777777778,
+                  min: 0.00005,
+                  max: 0.05,
+                  step: 0.0001,
+                  isInt: false,
+                };
+      const numVal = typeof val === "number" && Number.isFinite(val) ? val : meta.def;
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={controlId} className="text-xs font-medium text-sp-text-secondary">
+              {t(meta.label)}
+            </label>
+            {paramBadge(key)}
+          </div>
+          <input
+            id={controlId}
+            type="number"
+            data-testid={controlId}
+            min={meta.min}
+            max={meta.max}
+            step={meta.step}
+            disabled={locked || isPlanned}
+            value={numVal}
+            onChange={(e) => {
+              const parsed = meta.isInt
+                ? Number.parseInt(e.target.value, 10)
+                : Number.parseFloat(e.target.value);
+              if (Number.isFinite(parsed) && parsed >= meta.min && parsed <= meta.max) {
+                onUpdateParam(key, parsed);
+              }
+            }}
+            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums"
+          />
         </div>
       );
     }
@@ -872,6 +1078,21 @@ export function InsarNodeInspector({
                   : t("panels.insarWorkbench.burstRunBtn")}
               </button>
             )}
+          </div>
+        );
+      }
+
+      if (node.node_id === "l3_dinsar_geocode_qc" && onPushLocalBurstToMap) {
+        return (
+          <div className="space-y-2">
+            <button
+              type="button"
+              data-testid="insar-inspector-push-to-map-btn"
+              onClick={onPushLocalBurstToMap}
+              className="eo-settings-btn-secondary h-8 w-full justify-center px-3 text-xs"
+            >
+              <span>{t("panels.hyp3.pushToMapBtn")}</span>
+            </button>
           </div>
         );
       }

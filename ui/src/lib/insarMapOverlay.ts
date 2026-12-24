@@ -248,3 +248,99 @@ export function buildInsarMapOverlayFromResult(
     },
   };
 }
+
+export interface BuildLocalBurstOverlayParams {
+  projectId: string;
+  title: string;
+  workspaceDir: string;
+  pngDataUrl: string;
+  /** `[west, south, east, north]` in WGS84 degrees. */
+  wgs84Bbox: readonly number[];
+  p98AbsMm?: number | null;
+  minMm?: number | null;
+  maxMm?: number | null;
+  meanMm?: number | null;
+  referenceLat?: number | null;
+  referenceLon?: number | null;
+  dates?: string[];
+}
+
+/**
+ * Builds a Map Workbench overlay layer from a pure-Rust SOP-01 local single-burst
+ * EPSG:3857 transparent overlay PNG and its WGS84 bounding box `[west, south, east, north]`.
+ */
+export function buildInsarMapOverlayFromLocalBurst(
+  params: BuildLocalBurstOverlayParams,
+): InsarMapOverlayLayer | null {
+  if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(params.pngDataUrl.trim())) {
+    return null;
+  }
+  if (!params.wgs84Bbox || params.wgs84Bbox.length < 4) return null;
+  const west = Number(params.wgs84Bbox[0]);
+  const south = Number(params.wgs84Bbox[1]);
+  const east = Number(params.wgs84Bbox[2]);
+  const north = Number(params.wgs84Bbox[3]);
+  if (![west, south, east, north].every(Number.isFinite)) return null;
+  if (south < -90 || north > 90 || west < -180 || east > 180) return null;
+  if (!(west < east && south < north)) return null;
+
+  const p98 =
+    typeof params.p98AbsMm === "number" && Number.isFinite(params.p98AbsMm) && params.p98AbsMm > 0
+      ? params.p98AbsMm
+      : 20;
+
+  return {
+    id: `insar-burst:${params.projectId}`,
+    stackId: null,
+    title: params.title.trim() || "Local Burst LOS (mm)",
+    workspaceDir: params.workspaceDir,
+    condaEnvPath: null,
+    pngDataUrl: params.pngDataUrl.trim(),
+    boundsWgs84: { west, south, east, north },
+    nativeCrsEpsg: 4326,
+    overlayCrs: "EPSG:3857",
+    alignmentMode: "pure_rust_mercator_resample",
+    alignmentError: null,
+    visible: true,
+    opacity: 0.85,
+    unit: "mm",
+    p98AbsMmYr: p98,
+    minMmYr:
+      typeof params.minMm === "number" && Number.isFinite(params.minMm)
+        ? normalizeSignedZero(params.minMm)
+        : null,
+    maxMmYr:
+      typeof params.maxMm === "number" && Number.isFinite(params.maxMm)
+        ? normalizeSignedZero(params.maxMm)
+        : null,
+    meanMmYr:
+      typeof params.meanMm === "number" && Number.isFinite(params.meanMm)
+        ? normalizeSignedZero(params.meanMm)
+        : null,
+    validPixelCount: null,
+    referenceLat:
+      typeof params.referenceLat === "number" && Number.isFinite(params.referenceLat)
+        ? params.referenceLat
+        : null,
+    referenceLon:
+      typeof params.referenceLon === "number" && Number.isFinite(params.referenceLon)
+        ? params.referenceLon
+        : null,
+    referenceDate: params.dates?.[0] ?? null,
+    dates: params.dates ? [...params.dates] : [],
+    provenance: {
+      stackName: params.title.trim() || "Local Burst D-InSAR",
+      sourceKind: "rust_local",
+      engine: "EOStage Rust L2",
+      engineVersion: "0.1",
+      gdalVersion: null,
+      algorithm: "TOPS D-InSAR + QGFF",
+      deramp: null,
+      troposphere: null,
+      topographicResidual: null,
+      activeVelocityFile: "los_displacement_wgs84.tif",
+      timeseriesBaseSha8: null,
+      createdAt: new Date().toISOString(),
+    },
+  };
+}

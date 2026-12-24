@@ -1980,6 +1980,7 @@ export function InsarProcessingPage({
                 }
               : undefined
           }
+          onPushLocalBurstToMap={onPushToMap}
         />
       )}
 

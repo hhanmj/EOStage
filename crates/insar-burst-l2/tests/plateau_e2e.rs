@@ -15,7 +15,11 @@ fn verify_outputs(out_dir: &Path, report_json_path: &Path) {
     let raw = fs::read_to_string(report_json_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let artifacts = parsed["artifacts"].as_array().expect("artifacts array");
-    assert_eq!(artifacts.len(), 5);
+    assert!(
+        artifacts.len() >= 15,
+        "expected >= 15 artifacts, got {}",
+        artifacts.len()
+    );
     for a in artifacts {
         let rel = a["rel_path"].as_str().unwrap();
         let expected_sha = a["sha256"].as_str().unwrap();
@@ -121,6 +125,28 @@ fn plateau_burst_e2e() {
             dem_res.qc_report.mean_coherence
         );
         assert!(dem_res.qc_report.total_elapsed_ms < 30_000);
+        let uqc = dem_res
+            .qc_report
+            .unwrap_qc
+            .as_ref()
+            .expect("unwrap_qc must be present");
+        assert!(
+            uqc.re_wrapped_rmse_rad < 1e-5,
+            "re_wrapped_rmse_rad too high: {}",
+            uqc.re_wrapped_rmse_rad
+        );
+        assert!(
+            uqc.unwrapped_valid_ratio > 0.70,
+            "unwrapped_valid_ratio too low: {}",
+            uqc.unwrapped_valid_ratio
+        );
+        let gqc = dem_res
+            .qc_report
+            .geocode_qc
+            .as_ref()
+            .expect("geocode_qc must be present");
+        assert_eq!(gqc.crs_epsg, 4326);
+        assert!(gqc.width > 0 && gqc.height > 0);
         verify_outputs(&dem_dir, &dem_res.qc_json_path);
     }
 }

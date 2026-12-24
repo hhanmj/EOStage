@@ -73,6 +73,116 @@ pub fn write_wrapped_phase_preview_with_legend(
     encode_rgba_png(path, pw, total_h, &rgba)
 }
 
+/// Renders a diverging `RdBu_r` LOS displacement preview PNG (`[-clip_mm, +clip_mm]`).
+/// Sign parity with MintPy: negative (subsidence / away) = deep blue `#053061`,
+/// zero = white `#f7f6f6`, positive (uplift / toward) = deep red `#67001f`.
+pub fn write_los_displacement_preview_with_legend(
+    path: &Path,
+    width: usize,
+    height: usize,
+    los_mm: &[f32],
+    clip_abs_mm: f64,
+    include_legend: bool,
+) -> Result<(), BurstL2Error> {
+    let (pw, ph, down) = downsample_scalar(width, height, los_mm, MAX_PREVIEW_EDGE);
+    let legend_h = if include_legend { LEGEND_HEIGHT } else { 0 };
+    let total_h = ph + legend_h;
+    let mut rgba = vec![0u8; pw * total_h * 4];
+    let bound = if clip_abs_mm.is_finite() && clip_abs_mm > 1e-6 {
+        clip_abs_mm as f32
+    } else {
+        1.0
+    };
+
+    for y in 0..ph {
+        for x in 0..pw {
+            let v = down[y * pw + x];
+            if !v.is_finite() {
+                continue;
+            }
+            let t = ((v + bound) / (2.0 * bound)).clamp(0.0, 1.0);
+            let [r, g, b] = rdbu_r_rgb(t);
+            let idx = (y * pw + x) * 4;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    if include_legend {
+        let left = format!("-{:.1}", bound);
+        let right = format!("+{:.1}", bound);
+        draw_legend_bar(
+            &mut rgba,
+            pw,
+            ph,
+            LEGEND_HEIGHT,
+            rdbu_r_rgb,
+            &left,
+            "0.0",
+            &right,
+            "LOS DISPLACEMENT [MM]  (BLUE = AWAY, RED = TOWARD)",
+        );
+    }
+
+    encode_rgba_png(path, pw, total_h, &rgba)
+}
+
+/// Renders an unwrapped phase preview PNG (`[-clip_rad, +clip_rad]`) using `RdBu_r`.
+pub fn write_unwrapped_phase_preview_with_legend(
+    path: &Path,
+    width: usize,
+    height: usize,
+    unwrapped_rad: &[f32],
+    clip_abs_rad: f64,
+    include_legend: bool,
+) -> Result<(), BurstL2Error> {
+    let (pw, ph, down) = downsample_scalar(width, height, unwrapped_rad, MAX_PREVIEW_EDGE);
+    let legend_h = if include_legend { LEGEND_HEIGHT } else { 0 };
+    let total_h = ph + legend_h;
+    let mut rgba = vec![0u8; pw * total_h * 4];
+    let bound = if clip_abs_rad.is_finite() && clip_abs_rad > 1e-6 {
+        clip_abs_rad as f32
+    } else {
+        PI
+    };
+
+    for y in 0..ph {
+        for x in 0..pw {
+            let v = down[y * pw + x];
+            if !v.is_finite() {
+                continue;
+            }
+            let t = ((v + bound) / (2.0 * bound)).clamp(0.0, 1.0);
+            let [r, g, b] = rdbu_r_rgb(t);
+            let idx = (y * pw + x) * 4;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    if include_legend {
+        let left = format!("-{:.1}", bound);
+        let right = format!("+{:.1}", bound);
+        draw_legend_bar(
+            &mut rgba,
+            pw,
+            ph,
+            LEGEND_HEIGHT,
+            rdbu_r_rgb,
+            &left,
+            "0.0",
+            &right,
+            "UNWRAPPED PHASE [RAD]",
+        );
+    }
+
+    encode_rgba_png(path, pw, total_h, &rgba)
+}
+
 /// Renders a Viridis `[0.0, 1.0]` coherence preview PNG with transparent NoData and legend.
 pub fn write_coherence_preview(
     path: &Path,
@@ -129,7 +239,7 @@ pub fn write_coherence_preview_with_legend(
     encode_rgba_png(path, pw, total_h, &rgba)
 }
 
-fn encode_rgba_png(
+pub(crate) fn encode_rgba_png(
     path: &Path,
     width: usize,
     height: usize,
@@ -247,7 +357,7 @@ fn downsample_scalar(
 }
 
 /// Smooth periodic Twilight-shifted-inspired cyclic colormap for wrapped phase `[0, 1]`.
-fn twilight_shifted_rgb(t: f32) -> [u8; 3] {
+pub fn twilight_shifted_rgb(t: f32) -> [u8; 3] {
     const STOPS: [[f32; 3]; 9] = [
         [47.0, 20.0, 54.0],
         [98.0, 62.0, 146.0],
@@ -259,11 +369,11 @@ fn twilight_shifted_rgb(t: f32) -> [u8; 3] {
         [123.0, 38.0, 74.0],
         [47.0, 20.0, 54.0],
     ];
-    sample_stops(&STOPS, t.rem_euclid(1.0))
+    sample_stops_slice(&STOPS, t.rem_euclid(1.0))
 }
 
 /// Perceptually uniform Viridis colormap over `[0, 1]`.
-fn viridis_rgb(t: f32) -> [u8; 3] {
+pub fn viridis_rgb(t: f32) -> [u8; 3] {
     const STOPS: [[f32; 3]; 9] = [
         [68.0, 1.0, 84.0],
         [72.0, 40.0, 120.0],
@@ -275,10 +385,31 @@ fn viridis_rgb(t: f32) -> [u8; 3] {
         [109.0, 205.0, 89.0],
         [253.0, 231.0, 37.0],
     ];
-    sample_stops(&STOPS, t.clamp(0.0, 1.0))
+    sample_stops_slice(&STOPS, t.clamp(0.0, 1.0))
 }
 
-fn sample_stops(stops: &[[f32; 3]; 9], t: f32) -> [u8; 3] {
+/// Exact 11-stop `RdBu_r` diverging colormap matching MintPy velocity preview:
+/// `0.0` (negative = subsidence / away from radar) = `#053061` (deep blue),
+/// `0.5` (zero) = `#f7f6f6` (white),
+/// `1.0` (positive = uplift / toward radar) = `#67001f` (deep red).
+pub fn rdbu_r_rgb(t: f32) -> [u8; 3] {
+    const STOPS: [[f32; 3]; 11] = [
+        [5.0, 48.0, 97.0],     // #053061
+        [32.0, 101.0, 171.0],  // #2065ab
+        [67.0, 147.0, 195.0],  // #4393c3
+        [144.0, 196.0, 221.0], // #90c4dd
+        [209.0, 229.0, 240.0], // #d1e5f0
+        [247.0, 246.0, 246.0], // #f7f6f6
+        [253.0, 219.0, 199.0], // #fddbc7
+        [243.0, 164.0, 129.0], // #f3a481
+        [214.0, 96.0, 77.0],   // #d6604d
+        [177.0, 24.0, 43.0],   // #b1182b
+        [103.0, 0.0, 31.0],    // #67001f
+    ];
+    sample_stops_slice(&STOPS, t.clamp(0.0, 1.0))
+}
+
+fn sample_stops_slice(stops: &[[f32; 3]], t: f32) -> [u8; 3] {
     let pos = t * ((stops.len() - 1) as f32);
     let i0 = (pos.floor() as usize).min(stops.len() - 2);
     let f = pos - (i0 as f32);
@@ -398,6 +529,7 @@ fn glyph_5x7(ch: u8) -> [u8; 7] {
         b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
         b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
         b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
         b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],

@@ -32,6 +32,10 @@ import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
 import { InsarNodeInspector } from "./InsarNodeInspector";
 import { InsarSyncedViewport } from "./InsarSyncedViewport";
+import {
+  buildInsarMapOverlayFromLocalBurst,
+  type InsarMapOverlayLayer,
+} from "@/lib/insarMapOverlay";
 
 export interface InsarStandardWorkbenchViewProps {
   active: boolean;
@@ -82,6 +86,7 @@ export interface InsarStandardWorkbenchViewProps {
   onRequestVerifyStack?: (stackId: string) => void;
   onRequestPrepareWorkspace?: (stackId: string) => void;
   onRequestPushToMap?: () => void;
+  onPushLocalBurstToMap?: (layer: InsarMapOverlayLayer) => void;
 }
 
 const DEFAULT_FALLBACK_NODE_ID = "l2_stack_prepare";
@@ -127,6 +132,7 @@ export function InsarStandardWorkbenchView({
   onRequestVerifyStack,
   onRequestPrepareWorkspace,
   onRequestPushToMap,
+  onPushLocalBurstToMap,
 }: InsarStandardWorkbenchViewProps) {
   const { t } = useI18n();
   const [projects, setProjects] = useState<InsarProjectIndexEntry[]>([]);
@@ -588,6 +594,21 @@ export function InsarStandardWorkbenchView({
       const mlRange = Number(inspection.effective_params.multilook_range ?? 10);
       const mlAzimuth = Number(inspection.effective_params.multilook_azimuth ?? 2);
       const writeRslc = Boolean(inspection.effective_params.write_rslc ?? true);
+      const goldsteinEnabled = Boolean(inspection.effective_params.goldstein_enabled ?? true);
+      const goldsteinAlphaMode = String(
+        inspection.effective_params.goldstein_alpha_mode ?? "adaptive",
+      );
+      const goldsteinAlpha = Number(inspection.effective_params.goldstein_alpha ?? 0.5);
+      const unwrapCohThresh = Number(
+        inspection.effective_params.unwrap_coherence_threshold ?? 0.25,
+      );
+      const unwrapMinPx = Number(
+        inspection.effective_params.unwrap_min_component_pixels ?? 64,
+      );
+      const geocodeEnabled = Boolean(inspection.effective_params.geocode_enabled ?? true);
+      const geocodeResDeg = Number(
+        inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
+      );
       setBurstRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
       setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
       setBurstLogsByProject((prev) => ({
@@ -615,6 +636,13 @@ export function InsarStandardWorkbenchView({
           multilook_range: mlRange,
           multilook_azimuth: mlAzimuth,
           write_rslc: writeRslc,
+          goldstein_enabled: goldsteinEnabled,
+          goldstein_alpha_mode: goldsteinAlphaMode,
+          goldstein_alpha: goldsteinAlpha,
+          unwrap_coherence_threshold: unwrapCohThresh,
+          unwrap_min_component_pixels: unwrapMinPx,
+          geocode_enabled: geocodeEnabled,
+          geocode_resolution_deg: geocodeResDeg,
           overwrite: true,
         });
         const doneLine = `[100%] done: mean_coh=${runResp.qc_report.mean_coherence.toFixed(3)} Bperp=${runResp.qc_report.perp_baseline_m.toFixed(1)}m (${(runResp.qc_report.total_elapsed_ms / 1000).toFixed(2)}s)`;
@@ -769,6 +797,38 @@ export function InsarStandardWorkbenchView({
     return inspection.qc_reports.find((r) => r.node_id === "l2_local_coreg_ifg") ?? null;
   }, [inspection, isSop01Local]);
 
+  const handlePushLocalBurstOverlay = useMemo(() => {
+    if (!isSop01Local || !onPushLocalBurstToMap || !inspection || !localBurstCoregQc) {
+      return undefined;
+    }
+    const m = localBurstCoregQc.metrics;
+    const png =
+      typeof m.map_overlay_los_3857_data_url === "string"
+        ? m.map_overlay_los_3857_data_url
+        : null;
+    const bbox = Array.isArray(m.geocoded_wgs84_bbox)
+      ? (m.geocoded_wgs84_bbox as number[])
+      : null;
+    if (!png || !bbox) return undefined;
+    const refLl = Array.isArray(m.reference_latlon) ? (m.reference_latlon as number[]) : null;
+    return () => {
+      const layer = buildInsarMapOverlayFromLocalBurst({
+        projectId: inspection.manifest.project_id,
+        title: `${inspection.manifest.name} · LOS (mm)`,
+        workspaceDir: inspection.manifest.root_dir,
+        pngDataUrl: png,
+        wgs84Bbox: bbox,
+        p98AbsMm: typeof m.los_p98_abs_mm === "number" ? m.los_p98_abs_mm : null,
+        minMm: typeof m.los_min_mm === "number" ? m.los_min_mm : null,
+        maxMm: typeof m.los_max_mm === "number" ? m.los_max_mm : null,
+        meanMm: typeof m.los_mean_mm === "number" ? m.los_mean_mm : null,
+        referenceLat: refLl ? refLl[0] : null,
+        referenceLon: refLl ? refLl[1] : null,
+      });
+      if (layer) onPushLocalBurstToMap(layer);
+    };
+  }, [inspection, isSop01Local, localBurstCoregQc, onPushLocalBurstToMap]);
+
   const totalOverridesCount = Object.keys(inspection?.manifest.param_overrides ?? {}).length;
 
   return (
@@ -920,6 +980,7 @@ export function InsarStandardWorkbenchView({
             onOpenEvidenceDir={handleOpenDir}
             onDiagnoseError={onDiagnoseError}
             onInterpretResults={onInterpretResults}
+            onPushLocalBurstToMap={handlePushLocalBurstOverlay}
             modeQuality={modeQuality}
             availableStacks={availableStacks}
             linkedManifestId={inspection?.manifest.linked_manifest_id ?? null}
@@ -983,7 +1044,7 @@ export function InsarStandardWorkbenchView({
             workspaceDir={isPlannedEngine ? null : workspaceDir}
             onOpenClassicStep={(step) => onSwitchToClassicStep(step)}
             onInterpretResults={onInterpretResults}
-            onPushToMap={onRequestPushToMap}
+            onPushToMap={isSop01Local ? handlePushLocalBurstOverlay : onRequestPushToMap}
           />
         </div>
       </div>

@@ -655,12 +655,18 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                         (s("multilook_range"), serde_json::json!(10)),
                         (s("multilook_azimuth"), serde_json::json!(2)),
                         (s("write_rslc"), json_bool(true)),
+                        (s("goldstein_enabled"), json_bool(true)),
+                        (s("goldstein_alpha_mode"), json_str("adaptive")),
+                        (s("goldstein_alpha"), serde_json::json!(0.5)),
                     ]),
                     upstream_node_ids: vec![s("l1_dem_orbit")],
                     affected_param_keys: vec![
                         s("multilook_range"),
                         s("multilook_azimuth"),
                         s("write_rslc"),
+                        s("goldstein_enabled"),
+                        s("goldstein_alpha_mode"),
+                        s("goldstein_alpha"),
                     ],
                 },
                 InsarSopNode {
@@ -668,26 +674,32 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                     layer: InsarSopLayer::L2,
                     order: 40,
                     label_key: s("panels.insarPipeline.nodeLocalUnwrap"),
-                    locked_params: vec![s("engine_support_state")],
-                    default_params: BTreeMap::from([(
-                        s("engine_support_state"),
-                        json_str("planned_l2"),
-                    )]),
+                    locked_params: vec![],
+                    default_params: BTreeMap::from([
+                        (s("unwrap_coherence_threshold"), serde_json::json!(0.25)),
+                        (s("unwrap_min_component_pixels"), serde_json::json!(64)),
+                    ]),
                     upstream_node_ids: vec![s("l2_local_coreg_ifg")],
-                    affected_param_keys: vec![],
+                    affected_param_keys: vec![
+                        s("unwrap_coherence_threshold"),
+                        s("unwrap_min_component_pixels"),
+                    ],
                 },
                 InsarSopNode {
                     node_id: s("l3_dinsar_geocode_qc"),
                     layer: InsarSopLayer::L3,
                     order: 50,
                     label_key: s("panels.insarPipeline.nodeDinsarGeocodeQc"),
-                    locked_params: vec![s("engine_support_state")],
-                    default_params: BTreeMap::from([(
-                        s("engine_support_state"),
-                        json_str("planned_l2"),
-                    )]),
+                    locked_params: vec![],
+                    default_params: BTreeMap::from([
+                        (s("geocode_enabled"), json_bool(true)),
+                        (
+                            s("geocode_resolution_deg"),
+                            serde_json::json!(insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG),
+                        ),
+                    ]),
                     upstream_node_ids: vec![s("l2_local_unwrap")],
-                    affected_param_keys: vec![],
+                    affected_param_keys: vec![s("geocode_enabled"), s("geocode_resolution_deg")],
                 },
             ],
         },
@@ -1558,7 +1570,7 @@ fn params_from_effective_map(
 
 pub(crate) const L2_RUN_SIGNATURE_FILENAME: &str = ".eostage_l2_run_signature.json";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct LocalBurstRunSignature {
     pub master_tiff: String,
     pub master_xml: String,
@@ -1573,6 +1585,39 @@ pub(crate) struct LocalBurstRunSignature {
     pub multilook_range: usize,
     pub multilook_azimuth: usize,
     pub write_rslc: bool,
+    #[serde(default = "default_true_sig")]
+    pub goldstein_enabled: bool,
+    #[serde(default = "default_goldstein_mode")]
+    pub goldstein_alpha_mode: String,
+    #[serde(default = "default_goldstein_alpha")]
+    pub goldstein_alpha: f64,
+    #[serde(default = "default_unwrap_coh")]
+    pub unwrap_coherence_threshold: f64,
+    #[serde(default = "default_unwrap_min_px")]
+    pub unwrap_min_component_pixels: usize,
+    #[serde(default = "default_true_sig")]
+    pub geocode_enabled: bool,
+    #[serde(default = "default_geocode_res")]
+    pub geocode_resolution_deg: f64,
+}
+
+fn default_true_sig() -> bool {
+    true
+}
+fn default_goldstein_mode() -> String {
+    "adaptive".to_owned()
+}
+fn default_goldstein_alpha() -> f64 {
+    0.5
+}
+fn default_unwrap_coh() -> f64 {
+    0.25
+}
+fn default_unwrap_min_px() -> usize {
+    64
+}
+fn default_geocode_res() -> f64 {
+    insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG
 }
 
 struct LoadedBurstIfgQc {
@@ -1581,6 +1626,12 @@ struct LoadedBurstIfgQc {
     signature: Option<LocalBurstRunSignature>,
     wrapped_phase_preview_data_url: Option<String>,
     coherence_preview_data_url: Option<String>,
+    filtered_phase_preview_data_url: Option<String>,
+    unwrapped_phase_preview_data_url: Option<String>,
+    los_displacement_preview_data_url: Option<String>,
+    map_overlay_los_3857_data_url: Option<String>,
+    map_overlay_phase_3857_data_url: Option<String>,
+    map_overlay_coh_3857_data_url: Option<String>,
 }
 
 const MAX_BURST_QC_JSON_BYTES: u64 = 4 * 1024 * 1024;
@@ -1610,14 +1661,13 @@ fn normalize_opt_str(raw: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Computes honest `(l1_rslc_select, l1_dem_orbit, l2_local_coreg_ifg)` stale flags
-/// by comparing current manifest bindings and effective parameters against the latest
-/// completed run signature (or legacy QC fields when no sidecar signature exists).
+/// Computes honest 5-step `(rslc, dem_orbit, coreg, unwrap, geocode)` stale flags
+/// cascading downstream along the SOP-01 DAG.
 fn compute_sop01_stale_flags(
     manifest: &InsarProjectManifest,
     effective_params: &BTreeMap<String, serde_json::Value>,
     bqc: &LoadedBurstIfgQc,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool) {
     let cur_ml_rg = effective_params
         .get("multilook_range")
         .and_then(|v| v.as_u64())
@@ -1630,6 +1680,34 @@ fn compute_sop01_stale_flags(
         .get("write_rslc")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let cur_gold_en = effective_params
+        .get("goldstein_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let cur_gold_mode = effective_params
+        .get("goldstein_alpha_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("adaptive");
+    let cur_gold_alpha = effective_params
+        .get("goldstein_alpha")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.5);
+    let cur_unw_coh = effective_params
+        .get("unwrap_coherence_threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.25);
+    let cur_unw_min = effective_params
+        .get("unwrap_min_component_pixels")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(64) as usize;
+    let cur_geo_en = effective_params
+        .get("geocode_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let cur_geo_res = effective_params
+        .get("geocode_resolution_deg")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG);
 
     let inputs = manifest.local_burst_inputs.as_ref();
     let cur_mt = normalize_opt_str(inputs.and_then(|i| i.master_tiff.as_deref()));
@@ -1655,16 +1733,41 @@ fn compute_sop01_stale_flags(
             || dem_orbit_stale
             || cur_ml_rg != sig.multilook_range
             || cur_ml_az != sig.multilook_azimuth
-            || cur_write_rslc != sig.write_rslc;
-        (rslc_stale, dem_orbit_stale, coreg_stale)
+            || cur_write_rslc != sig.write_rslc
+            || cur_gold_en != sig.goldstein_enabled
+            || cur_gold_mode != sig.goldstein_alpha_mode
+            || (cur_gold_mode == "fixed" && (cur_gold_alpha - sig.goldstein_alpha).abs() > 1e-6);
+        let unwrap_stale = coreg_stale
+            || (cur_unw_coh - sig.unwrap_coherence_threshold).abs() > 1e-6
+            || cur_unw_min != sig.unwrap_min_component_pixels;
+        let geocode_stale = unwrap_stale
+            || cur_geo_en != sig.geocode_enabled
+            || (cur_geo_en && (cur_geo_res - sig.geocode_resolution_deg).abs() > 1e-9);
+        (
+            rslc_stale,
+            dem_orbit_stale,
+            coreg_stale,
+            unwrap_stale,
+            geocode_stale,
+        )
     } else {
         // Legacy run directories without `.eostage_l2_run_signature.json`.
         let dem_orbit_stale = inputs.is_some()
             && (cur_dem.is_some() != (bqc.report.dem_source == "external_geotiff")
                 || cur_meof.is_some() != (bqc.report.master_orbit_source != "xml_annotation")
                 || cur_seof.is_some() != (bqc.report.secondary_orbit_source != "xml_annotation"));
-        let coreg_stale = dem_orbit_stale || [cur_ml_rg, cur_ml_az] != bqc.report.multilook;
-        (false, dem_orbit_stale, coreg_stale)
+        let coreg_stale = dem_orbit_stale
+            || [cur_ml_rg, cur_ml_az] != bqc.report.multilook
+            || cur_gold_en != bqc.report.goldstein_enabled;
+        let unwrap_stale = coreg_stale || bqc.report.unwrap_qc.is_none();
+        let geocode_stale = unwrap_stale || (cur_geo_en && bqc.report.geocode_qc.is_none());
+        (
+            false,
+            dem_orbit_stale,
+            coreg_stale,
+            unwrap_stale,
+            geocode_stale,
+        )
     }
 }
 
@@ -1720,12 +1823,40 @@ fn find_latest_burst_ifg_qc(canon_root: &Path) -> Option<LoadedBurstIfgQc> {
         );
         let coh_url =
             encode_safe_png_data_url(&pair_dir.join("coherence_preview.png"), Some(canon_root));
+        let filt_url = encode_safe_png_data_url(
+            &pair_dir.join("filtered_phase_preview.png"),
+            Some(canon_root),
+        );
+        let unw_url = encode_safe_png_data_url(
+            &pair_dir.join("unwrapped_phase_preview.png"),
+            Some(canon_root),
+        );
+        let los_url = encode_safe_png_data_url(
+            &pair_dir.join("los_displacement_preview.png"),
+            Some(canon_root),
+        );
+        let map_los_url = encode_safe_png_data_url(
+            &pair_dir.join("los_displacement_map_3857.png"),
+            Some(canon_root),
+        );
+        let map_phase_url = encode_safe_png_data_url(
+            &pair_dir.join("wrapped_phase_map_3857.png"),
+            Some(canon_root),
+        );
+        let map_coh_url =
+            encode_safe_png_data_url(&pair_dir.join("coherence_map_3857.png"), Some(canon_root));
         return Some(LoadedBurstIfgQc {
             qc_path,
             report,
             signature,
             wrapped_phase_preview_data_url: wp_url,
             coherence_preview_data_url: coh_url,
+            filtered_phase_preview_data_url: filt_url,
+            unwrapped_phase_preview_data_url: unw_url,
+            los_displacement_preview_data_url: los_url,
+            map_overlay_los_3857_data_url: map_los_url,
+            map_overlay_phase_3857_data_url: map_phase_url,
+            map_overlay_coh_3857_data_url: map_coh_url,
         });
     }
     None
@@ -1812,17 +1943,12 @@ fn aggregate_stage_qc_reports(
         let mut duration_ms = None;
         let mut fingerprint = None;
 
-        let is_node_planned = (is_planned_engine
+        let is_node_planned = is_planned_engine
             && (node.node_id.starts_with("l2_local_")
                 || node.node_id.starts_with("l3_dinsar_")
                 || node.node_id.starts_with("l3_ipgs_")
                 || node.node_id == "l3_post_qc"
-                || manifest.active_l2_engine == InsarL2EngineKind::RustLocal))
-            || (is_sop01_local
-                && matches!(
-                    node.node_id.as_str(),
-                    "l2_local_unwrap" | "l3_dinsar_geocode_qc"
-                ));
+                || manifest.active_l2_engine == InsarL2EngineKind::RustLocal);
 
         if is_node_planned {
             reports.push(StageQcReport {
@@ -1841,14 +1967,17 @@ fn aggregate_stage_qc_reports(
         }
 
         if is_sop01_local {
-            let (rslc_stale, dem_orbit_stale, coreg_stale) = latest_burst_qc
-                .as_ref()
-                .map(|bqc| compute_sop01_stale_flags(manifest, effective_params, bqc))
-                .unwrap_or((false, false, false));
+            let (rslc_stale, dem_orbit_stale, coreg_stale, unwrap_stale, geocode_stale) =
+                latest_burst_qc
+                    .as_ref()
+                    .map(|bqc| compute_sop01_stale_flags(manifest, effective_params, bqc))
+                    .unwrap_or((false, false, false, false, false));
             let stale_due_to_override = match node.node_id.as_str() {
                 "l1_rslc_select" => rslc_stale,
                 "l1_dem_orbit" => dem_orbit_stale,
                 "l2_local_coreg_ifg" => coreg_stale,
+                "l2_local_unwrap" => unwrap_stale,
+                "l3_dinsar_geocode_qc" => geocode_stale,
                 _ => false,
             };
             let status = match node.node_id.as_str() {
@@ -1968,15 +2097,155 @@ fn aggregate_stage_qc_reports(
                         if let Some(ref coh_url) = bqc.coherence_preview_data_url {
                             metrics.insert(s("coherence_preview_data_url"), json_str(coh_url));
                         }
+                        if let Some(ref filt_url) = bqc.filtered_phase_preview_data_url {
+                            metrics
+                                .insert(s("filtered_phase_preview_data_url"), json_str(filt_url));
+                        }
+                        if let Some(ref unw_url) = bqc.unwrapped_phase_preview_data_url {
+                            metrics
+                                .insert(s("unwrapped_phase_preview_data_url"), json_str(unw_url));
+                        }
+                        if let Some(ref los_url) = bqc.los_displacement_preview_data_url {
+                            metrics
+                                .insert(s("los_displacement_preview_data_url"), json_str(los_url));
+                        }
+                        if let Some(ref map_los) = bqc.map_overlay_los_3857_data_url {
+                            metrics.insert(s("map_overlay_los_3857_data_url"), json_str(map_los));
+                        }
+                        if let Some(ref map_ph) = bqc.map_overlay_phase_3857_data_url {
+                            metrics.insert(s("map_overlay_phase_3857_data_url"), json_str(map_ph));
+                        }
+                        if let Some(ref map_coh) = bqc.map_overlay_coh_3857_data_url {
+                            metrics.insert(s("map_overlay_coh_3857_data_url"), json_str(map_coh));
+                        }
+                        if let Some(ref uqc) = bqc.report.unwrap_qc {
+                            metrics.insert(
+                                s("reference_latlon"),
+                                serde_json::json!(uqc.reference_latlon),
+                            );
+                            metrics.insert(s("los_p98_abs_mm"), json_f64(uqc.los_p98_abs_mm));
+                            metrics.insert(s("los_min_mm"), json_f64(uqc.los_min_mm));
+                            metrics.insert(s("los_max_mm"), json_f64(uqc.los_max_mm));
+                            metrics.insert(s("los_mean_mm"), json_f64(uqc.los_mean_mm));
+                        }
+                        if let Some(ref gqc) = bqc.report.geocode_qc {
+                            metrics.insert(
+                                s("geocoded_wgs84_bbox"),
+                                serde_json::json!(gqc.wgs84_bbox),
+                            );
+                        }
                         for w in &bqc.report.warnings {
                             warnings.push(w.clone());
                         }
                         evidence_paths.push(bqc.qc_path.to_string_lossy().into_owned());
-                        duration_ms = Some(bqc.report.total_elapsed_ms);
+                        duration_ms = bqc
+                            .report
+                            .elapsed_ms_by_stage
+                            .get("interferogram")
+                            .copied()
+                            .or(Some(bqc.report.total_elapsed_ms));
                         if !warnings.is_empty() || bqc.report.mean_coherence < 0.35 {
                             StageQcStatus::Warn
                         } else {
                             StageQcStatus::Pass
+                        }
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                }
+                "l2_local_unwrap" => {
+                    if let Some(ref bqc) = latest_burst_qc {
+                        if let Some(ref uqc) = bqc.report.unwrap_qc {
+                            metrics.insert(
+                                s("unwrapped_valid_ratio"),
+                                json_f64(uqc.unwrapped_valid_ratio),
+                            );
+                            metrics
+                                .insert(s("residue_count"), serde_json::json!(uqc.residue_count));
+                            metrics.insert(s("residue_density"), json_f64(uqc.residue_density));
+                            metrics.insert(
+                                s("connected_components"),
+                                serde_json::json!(uqc.connected_components),
+                            );
+                            metrics.insert(
+                                s("main_component_ratio"),
+                                json_f64(uqc.main_component_ratio),
+                            );
+                            metrics.insert(
+                                s("re_wrapped_rmse_rad"),
+                                json_f64(uqc.re_wrapped_rmse_rad),
+                            );
+                            metrics.insert(
+                                s("reference_pixel"),
+                                serde_json::json!(uqc.reference_pixel),
+                            );
+                            metrics.insert(
+                                s("reference_latlon"),
+                                serde_json::json!(uqc.reference_latlon),
+                            );
+                            metrics.insert(s("los_min_mm"), json_f64(uqc.los_min_mm));
+                            metrics.insert(s("los_max_mm"), json_f64(uqc.los_max_mm));
+                            metrics.insert(s("los_mean_mm"), json_f64(uqc.los_mean_mm));
+                            metrics.insert(s("los_p98_abs_mm"), json_f64(uqc.los_p98_abs_mm));
+                            if let Some(ref unw_url) = bqc.unwrapped_phase_preview_data_url {
+                                metrics.insert(
+                                    s("unwrapped_phase_preview_data_url"),
+                                    json_str(unw_url),
+                                );
+                            }
+                            if let Some(ref los_url) = bqc.los_displacement_preview_data_url {
+                                metrics.insert(
+                                    s("los_displacement_preview_data_url"),
+                                    json_str(los_url),
+                                );
+                            }
+                            duration_ms = bqc.report.elapsed_ms_by_stage.get("unwrap").copied();
+                            evidence_paths.push(bqc.qc_path.to_string_lossy().into_owned());
+                            if uqc.re_wrapped_rmse_rad > 1e-4 || uqc.unwrapped_valid_ratio < 0.50 {
+                                StageQcStatus::Warn
+                            } else {
+                                StageQcStatus::Pass
+                            }
+                        } else {
+                            StageQcStatus::Pending
+                        }
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                }
+                "l3_dinsar_geocode_qc" => {
+                    if let Some(ref bqc) = latest_burst_qc {
+                        if let Some(ref gqc) = bqc.report.geocode_qc {
+                            metrics.insert(s("geocode_crs_epsg"), serde_json::json!(gqc.crs_epsg));
+                            metrics.insert(
+                                s("geocode_shape"),
+                                serde_json::json!([gqc.height, gqc.width]),
+                            );
+                            metrics
+                                .insert(s("geocode_resolution_deg"), json_f64(gqc.resolution_deg));
+                            metrics.insert(
+                                s("geocoded_wgs84_bbox"),
+                                serde_json::json!(gqc.wgs84_bbox),
+                            );
+                            metrics.insert(
+                                s("geocode_valid_pixel_ratio"),
+                                json_f64(gqc.valid_pixel_ratio),
+                            );
+                            metrics
+                                .insert(s("dem_fallback_ratio"), json_f64(gqc.dem_fallback_ratio));
+                            if let Some(ref map_los) = bqc.map_overlay_los_3857_data_url {
+                                metrics
+                                    .insert(s("map_overlay_los_3857_data_url"), json_str(map_los));
+                            }
+                            duration_ms = bqc.report.elapsed_ms_by_stage.get("geocode").copied();
+                            evidence_paths.push(bqc.qc_path.to_string_lossy().into_owned());
+                            if gqc.valid_pixel_ratio < 0.50 {
+                                StageQcStatus::Warn
+                            } else {
+                                StageQcStatus::Pass
+                            }
+                        } else {
+                            StageQcStatus::Pending
                         }
                     } else {
                         StageQcStatus::Pending
@@ -3191,18 +3460,20 @@ mod tests {
             .find(|n| n.node_id == "l2_local_unwrap")
             .unwrap();
         assert_eq!(
-            sop1_unwrap.default_params.get("engine_support_state"),
-            Some(&json_str("planned_l2"))
+            sop1_unwrap.default_params.get("unwrap_coherence_threshold"),
+            Some(&serde_json::json!(0.25))
         );
+        assert!(sop1_unwrap.locked_params.is_empty());
         let sop1_geocode = sop1
             .nodes
             .iter()
             .find(|n| n.node_id == "l3_dinsar_geocode_qc")
             .unwrap();
         assert_eq!(
-            sop1_geocode.default_params.get("engine_support_state"),
-            Some(&json_str("planned_l2"))
+            sop1_geocode.default_params.get("geocode_enabled"),
+            Some(&json_bool(true))
         );
+        assert!(sop1_geocode.locked_params.is_empty());
         let sop1_coreg = sop1
             .nodes
             .iter()
@@ -3607,8 +3878,8 @@ mod tests {
         assert_eq!(qc_map["l1_rslc_select"], StageQcStatus::Pending);
         assert_eq!(qc_map["l1_dem_orbit"], StageQcStatus::Pending);
         assert_eq!(qc_map["l2_local_coreg_ifg"], StageQcStatus::Pending);
-        assert_eq!(qc_map["l2_local_unwrap"], StageQcStatus::Planned);
-        assert_eq!(qc_map["l3_dinsar_geocode_qc"], StageQcStatus::Planned);
+        assert_eq!(qc_map["l2_local_unwrap"], StageQcStatus::Pending);
+        assert_eq!(qc_map["l3_dinsar_geocode_qc"], StageQcStatus::Pending);
 
         let updated = record_project_run(
             &state,
@@ -4345,8 +4616,8 @@ mod tests {
         assert_eq!(map0["l1_rslc_select"], StageQcStatus::Pending);
         assert_eq!(map0["l1_dem_orbit"], StageQcStatus::Pending);
         assert_eq!(map0["l2_local_coreg_ifg"], StageQcStatus::Pending);
-        assert_eq!(map0["l2_local_unwrap"], StageQcStatus::Planned);
-        assert_eq!(map0["l3_dinsar_geocode_qc"], StageQcStatus::Planned);
+        assert_eq!(map0["l2_local_unwrap"], StageQcStatus::Pending);
+        assert_eq!(map0["l3_dinsar_geocode_qc"], StageQcStatus::Pending);
 
         // Seed a valid burst_ifg_qc.json + minimal PNG previews inside 03_Ifg_Stacks/.
         let pair_dir = proj_root
@@ -4416,10 +4687,10 @@ mod tests {
         assert_eq!(qc_map["l1_rslc_select"].status, StageQcStatus::Pass);
         assert_eq!(qc_map["l1_dem_orbit"].status, StageQcStatus::Warn);
         assert_eq!(qc_map["l2_local_coreg_ifg"].status, StageQcStatus::Warn);
-        assert_eq!(qc_map["l2_local_unwrap"].status, StageQcStatus::Planned);
+        assert_eq!(qc_map["l2_local_unwrap"].status, StageQcStatus::Pending);
         assert_eq!(
             qc_map["l3_dinsar_geocode_qc"].status,
-            StageQcStatus::Planned
+            StageQcStatus::Pending
         );
         assert_eq!(qc_map["l2_local_coreg_ifg"].duration_ms, Some(7777));
         let wp_url = qc_map["l2_local_coreg_ifg"]
@@ -4552,6 +4823,13 @@ mod tests {
             multilook_range: 10,
             multilook_azimuth: 2,
             write_rslc: true,
+            goldstein_enabled: true,
+            goldstein_alpha_mode: "adaptive".to_owned(),
+            goldstein_alpha: 0.5,
+            unwrap_coherence_threshold: 0.25,
+            unwrap_min_component_pixels: 64,
+            geocode_enabled: true,
+            geocode_resolution_deg: insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG,
         };
         fs::write(
             pair_dir.join(L2_RUN_SIGNATURE_FILENAME),
@@ -4684,15 +4962,15 @@ mod tests {
         assert!(m3["l1_dem_orbit"]);
         assert!(m3["l2_local_coreg_ifg"]);
 
-        // Changing master burst TIFF -> all 3 executable nodes flip stale.
-        let mut new_pair = matching_inputs;
+        // Changing master burst TIFF -> all 5 executable nodes flip stale.
+        let mut new_pair = matching_inputs.clone();
         new_pair.master_tiff = Some("/tmp/m2/3.tiff".to_owned());
         let pair_changed = update_project_recipe(
             &state,
             &ifg,
             &app_data,
             &InsarProjectUpdateRecipeRequest {
-                project_id: Some(created.project_id),
+                project_id: Some(created.project_id.clone()),
                 root_dir: None,
                 active_recipe_id: None,
                 active_l2_engine: None,
@@ -4708,5 +4986,63 @@ mod tests {
         assert!(m4["l1_rslc_select"]);
         assert!(m4["l1_dem_orbit"]);
         assert!(m4["l2_local_coreg_ifg"]);
+        assert!(m4["l2_local_unwrap"]);
+        assert!(m4["l3_dinsar_geocode_qc"]);
+
+        // Changing unwrap_coherence_threshold ONLY -> marks l2_local_unwrap & l3_dinsar_geocode_qc stale, NOT upstream.
+        let unw_changed = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "unwrap_coherence_threshold".to_owned(),
+                    serde_json::json!(0.4),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(matching_inputs)),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let m5 = qmap(&unw_changed);
+        assert!(!m5["l1_rslc_select"]);
+        assert!(!m5["l1_dem_orbit"]);
+        assert!(!m5["l2_local_coreg_ifg"]);
+        assert!(m5["l2_local_unwrap"]);
+        assert!(m5["l3_dinsar_geocode_qc"]);
+
+        // Changing geocode_resolution_deg ONLY -> marks ONLY l3_dinsar_geocode_qc stale.
+        let geo_changed = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "geocode_resolution_deg".to_owned(),
+                    serde_json::json!(0.0005),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let m6 = qmap(&geo_changed);
+        assert!(!m6["l1_rslc_select"]);
+        assert!(!m6["l1_dem_orbit"]);
+        assert!(!m6["l2_local_coreg_ifg"]);
+        assert!(!m6["l2_local_unwrap"]);
+        assert!(m6["l3_dinsar_geocode_qc"]);
     }
 }

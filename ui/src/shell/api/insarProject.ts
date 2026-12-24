@@ -122,6 +122,13 @@ export interface LocalBurstIfgRequest {
   multilook_range?: number;
   multilook_azimuth?: number;
   write_rslc?: boolean;
+  goldstein_enabled?: boolean;
+  goldstein_alpha_mode?: string;
+  goldstein_alpha?: number;
+  unwrap_coherence_threshold?: number;
+  unwrap_min_component_pixels?: number;
+  geocode_enabled?: boolean;
+  geocode_resolution_deg?: number;
   overwrite?: boolean;
   allow_zero_temporal_baseline?: boolean;
 }
@@ -151,6 +158,32 @@ export interface LocalBurstPreflightResponse {
   plan: LocalBurstPreflightPlan;
   output_dir_preview?: string | null;
   rslc_dir_preview?: string | null;
+}
+
+export interface LocalBurstUnwrapQcReport {
+  unwrapper: string;
+  unwrapped_valid_ratio: number;
+  residue_count: number;
+  residue_density: number;
+  connected_components: number;
+  main_component_ratio: number;
+  re_wrapped_rmse_rad: number;
+  reference_pixel: [number, number];
+  reference_latlon: [number, number];
+  los_min_mm: number;
+  los_max_mm: number;
+  los_mean_mm: number;
+  los_p98_abs_mm: number;
+}
+
+export interface LocalBurstGeocodeQcReport {
+  crs_epsg: number;
+  width: number;
+  height: number;
+  resolution_deg: number;
+  wgs84_bbox: [number, number, number, number];
+  valid_pixel_ratio: number;
+  dem_fallback_ratio: number;
 }
 
 export interface LocalBurstIfgQcReport {
@@ -183,6 +216,10 @@ export interface LocalBurstIfgQcReport {
   mean_coherence: number;
   median_coherence: number;
   p90_coherence: number;
+  goldstein_enabled?: boolean;
+  goldstein_mean_alpha?: number;
+  unwrap_qc?: LocalBurstUnwrapQcReport | null;
+  geocode_qc?: LocalBurstGeocodeQcReport | null;
   total_elapsed_ms: number;
 }
 
@@ -192,6 +229,13 @@ export interface LocalBurstIfgRunResponse {
   qc_report: LocalBurstIfgQcReport;
   wrapped_phase_preview_data_url?: string | null;
   coherence_preview_data_url?: string | null;
+  filtered_phase_preview_data_url?: string | null;
+  unwrapped_phase_preview_data_url?: string | null;
+  los_displacement_preview_data_url?: string | null;
+  map_overlay_los_3857_data_url?: string | null;
+  map_overlay_phase_3857_data_url?: string | null;
+  map_overlay_coh_3857_data_url?: string | null;
+  geocoded_wgs84_bbox?: [number, number, number, number] | null;
 }
 
 export interface LocalBurstProgressEvent {

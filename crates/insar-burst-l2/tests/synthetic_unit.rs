@@ -2005,3 +2005,324 @@ fn write_meta_xml(path: &Path, meta: &BurstPhysicsMeta) {
     );
     fs::write(path, xml).unwrap();
 }
+
+#[test]
+fn fft2d_roundtrip_and_parseval() {
+    use insar_burst_l2::fft_2d_inplace;
+    use num_complex::Complex64;
+
+    for &n in &[32usize, 64usize] {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ (n as u64);
+        let mut next_f = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        let orig: Vec<Complex64> = (0..(n * n))
+            .map(|_| Complex64::new(next_f(), next_f()))
+            .collect();
+        let energy_time: f64 = orig.iter().map(|z| z.norm_sqr()).sum();
+
+        let mut buf = orig.clone();
+        fft_2d_inplace(&mut buf, n, false).unwrap();
+        let energy_freq: f64 = buf.iter().map(|z| z.norm_sqr()).sum::<f64>() / ((n * n) as f64);
+        let parseval_rel = (energy_time - energy_freq).abs() / energy_time.max(1e-12);
+        assert!(
+            parseval_rel < 1e-10,
+            "n={n} Parseval relative error too high: {parseval_rel}"
+        );
+
+        fft_2d_inplace(&mut buf, n, true).unwrap();
+        let max_err = orig
+            .iter()
+            .zip(buf.iter())
+            .map(|(a, b)| (*a - *b).norm())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err < 1e-12,
+            "n={n} FFT2D round-trip error too high: {max_err}"
+        );
+    }
+
+    // Non-power-of-two must return error cleanly.
+    let mut bad = vec![Complex64::new(0.0, 0.0); 9];
+    assert!(fft_2d_inplace(&mut bad, 3, false).is_err());
+}
+
+#[test]
+fn goldstein_adaptive_snr_improvement() {
+    use insar_burst_l2::{apply_goldstein_filter, wrap_principal, GoldsteinConfig};
+    use num_complex::Complex32;
+
+    let w = 128usize;
+    let h = 128usize;
+    let total = w * h;
+    let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next_u = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    let mut next_gauss = || {
+        let u1 = next_u().max(1e-12);
+        let u2 = next_u();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    };
+
+    let true_phase: Vec<f64> = (0..total)
+        .map(|i| {
+            let r = (i / w) as f64;
+            let c = (i % w) as f64;
+            0.22 * r + 0.17 * c
+        })
+        .collect();
+
+    // 1. Noisy linear ramp (~0 dB complex SNR, low coherence ~0.35 -> strong alpha).
+    let noisy_complex: Vec<Complex32> = true_phase
+        .iter()
+        .map(|&p| {
+            let re = p.cos() + 0.72 * next_gauss();
+            let im = p.sin() + 0.72 * next_gauss();
+            Complex32::new(re as f32, im as f32)
+        })
+        .collect();
+    let noisy_coh = vec![0.35f32; total];
+    let valid = vec![true; total];
+    let cfg = GoldsteinConfig::default();
+
+    let filt_noisy =
+        apply_goldstein_filter(w, h, &noisy_complex, &noisy_coh, &valid, &cfg).unwrap();
+    let rmse = |ph: &[f32]| -> f64 {
+        let mut s = 0.0;
+        let mut n = 0usize;
+        for r in 8..(h - 8) {
+            for c in 8..(w - 8) {
+                let i = r * w + c;
+                let e = wrap_principal((ph[i] as f64) - true_phase[i]);
+                s += e * e;
+                n += 1;
+            }
+        }
+        (s / (n as f64)).sqrt()
+    };
+    let raw_phase: Vec<f32> = noisy_complex.iter().map(|z| z.im.atan2(z.re)).collect();
+    let rmse_raw = rmse(&raw_phase);
+    let rmse_filt = rmse(&filt_noisy.filtered_phase);
+    let reduction = 1.0 - rmse_filt / rmse_raw;
+    assert!(
+        reduction >= 0.45,
+        "expected >=45% phase RMSE reduction, got {:.1}% (raw={rmse_raw:.4}, filt={rmse_filt:.4})",
+        reduction * 100.0
+    );
+
+    // 2. Clean high-coherence ramp distortion must remain < 0.05 rad.
+    let clean_complex: Vec<Complex32> = true_phase
+        .iter()
+        .map(|&p| Complex32::new(p.cos() as f32, p.sin() as f32))
+        .collect();
+    let clean_coh = vec![0.95f32; total];
+    let filt_clean =
+        apply_goldstein_filter(w, h, &clean_complex, &clean_coh, &valid, &cfg).unwrap();
+    let clean_distort = rmse(&filt_clean.filtered_phase);
+    assert!(
+        clean_distort < 0.05,
+        "clean ramp distortion too high: {clean_distort:.5} rad"
+    );
+}
+
+#[test]
+fn unwrap_synthetic_ramp_and_gaussian_bowl_with_hole_and_mintpy_sign() {
+    use insar_burst_l2::{
+        phase_to_los_mm, wrap_principal, PhaseUnwrapper, QualityGuidedUnwrapper, UnwrapConfig,
+    };
+
+    let w = 128usize;
+    let h = 128usize;
+    let total = w * h;
+    let lambda = 0.05546576; // C-band Sentinel-1 (m)
+    let rad_per_mm = (4.0 * PI) / (1000.0 * lambda);
+
+    // Subsidence bowl at (64, 48): -65 mm LOS -> positive phase (+14.7 rad > 2*2pi).
+    // Uplift peak at (64, 96): +40 mm LOS -> negative phase (-9.06 rad).
+    let mut true_phase = vec![0.0f64; total];
+    let mut wrapped = vec![0.0f32; total];
+    let mut coh = vec![0.92f32; total];
+    for r in 0..h {
+        for c in 0..w {
+            let rf = r as f64;
+            let cf = c as f64;
+            let dr_sub = (rf - 64.0) / 14.0;
+            let dc_sub = (cf - 48.0) / 14.0;
+            let dr_up = (rf - 64.0) / 12.0;
+            let dc_up = (cf - 96.0) / 12.0;
+            let d_mm = -65.0 * (-(dr_sub * dr_sub + dc_sub * dc_sub)).exp()
+                + 40.0 * (-(dr_up * dr_up + dc_up * dc_up)).exp();
+            let phi = 0.04 * (rf - 10.0) + 0.03 * (cf - 10.0) - rad_per_mm * d_mm;
+            let idx = r * w + c;
+            true_phase[idx] = phi;
+            wrapped[idx] = wrap_principal(phi) as f32;
+
+            // Low-coherence hole between the two features.
+            let dr_h = rf - 64.0;
+            let dc_h = cf - 72.0;
+            if dr_h * dr_h + dc_h * dc_h < 6.0 * 6.0 {
+                coh[idx] = 0.12;
+            }
+        }
+    }
+
+    let cfg = UnwrapConfig {
+        coherence_threshold: 0.25,
+        min_component_pixels: 64,
+        keep_secondary_components: false,
+        reference_pixel: Some([10, 10]),
+    };
+    let prod = QualityGuidedUnwrapper
+        .unwrap_2d(w, h, &wrapped, &coh, lambda, &cfg)
+        .unwrap();
+    assert_eq!(prod.reference_pixel, [10, 10]);
+    assert!(
+        prod.re_wrapped_rmse_rad < 1e-5,
+        "re_wrapped_rmse_rad too high: {}",
+        prod.re_wrapped_rmse_rad
+    );
+    assert_eq!(prod.residue_count, 0);
+
+    let ref_true = true_phase[10 * w + 10];
+    let mut max_err = 0.0f64;
+    for i in 0..total {
+        let u = prod.unwrapped_phase[i];
+        if !u.is_finite() {
+            continue;
+        }
+        let err = (u as f64 - (true_phase[i] - ref_true)).abs();
+        if err > max_err {
+            max_err = err;
+        }
+    }
+    assert!(max_err < 1e-4, "max unwrap error too high: {max_err}");
+
+    // MintPy sign verification: subsidence bowl strictly negative, uplift peak strictly positive.
+    let sub_idx = 64 * w + 48;
+    let up_idx = 64 * w + 96;
+    let sub_los_minus_ramp = prod.los_displacement_mm[sub_idx] as f64
+        - phase_to_los_mm(0.04 * (64.0 - 10.0) + 0.03 * (48.0 - 10.0), lambda);
+    let up_los_minus_ramp = prod.los_displacement_mm[up_idx] as f64
+        - phase_to_los_mm(0.04 * (64.0 - 10.0) + 0.03 * (96.0 - 10.0), lambda);
+    assert!(
+        sub_los_minus_ramp < -64.0 && sub_los_minus_ramp > -66.0,
+        "subsidence bowl LOS mismatch: {sub_los_minus_ramp}"
+    );
+    assert!(
+        up_los_minus_ramp > 39.0 && up_los_minus_ramp < 41.0,
+        "uplift peak LOS mismatch: {up_los_minus_ramp}"
+    );
+    // Masked hole must stay NaN.
+    assert!(!prod.unwrapped_phase[64 * w + 72].is_finite());
+}
+
+#[test]
+fn geocode_wgs84_roundtrip_subpixel_accuracy() {
+    use insar_burst_l2::{sample_phase_unit_bilinear, wrap_principal, write_wgs84_float32_geotiff};
+
+    // 1. Verify complex unit-vector bilinear interpolation has zero jump across +-pi.
+    let wrap_edge = vec![
+        (PI - 0.04) as f32,
+        (-PI + 0.04) as f32,
+        (PI - 0.04) as f32,
+        (-PI + 0.04) as f32,
+    ];
+    let mid = sample_phase_unit_bilinear(&wrap_edge, 2, 2, 0.5, 0.5);
+    let dist_from_pi = wrap_principal((mid as f64) - PI).abs();
+    assert!(
+        dist_from_pi < 1e-4,
+        "expected wrapped edge interp near +-pi, got {mid} (dist={dist_from_pi})"
+    );
+
+    // 2. Write a North-up EPSG:4326 Float32 GeoTIFF and verify IFD tags 33550/33922/34735/42113 ascending.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("eostage_wgs84_tif_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let tif_path = tmp_dir.join("los_displacement_wgs84.tif");
+    let w = 24usize;
+    let h = 20usize;
+    let data: Vec<f32> = (0..(w * h))
+        .map(|i| if i == 0 { f32::NAN } else { i as f32 })
+        .collect();
+    let west = 91.25;
+    let north = 33.75;
+    let scale = 0.000_277_777_777_777_777_8;
+    write_wgs84_float32_geotiff(&tif_path, w, h, &data, west, north, scale, scale).unwrap();
+
+    let raw = fs::read(&tif_path).unwrap();
+    assert_eq!(&raw[0..2], b"II");
+    let ifd_off = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    let count = u16::from_le_bytes([raw[ifd_off], raw[ifd_off + 1]]) as usize;
+    assert_eq!(count, 15);
+    let mut tags = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = ifd_off + 2 + i * 12;
+        let tag = u16::from_le_bytes([raw[base], raw[base + 1]]);
+        tags.push(tag);
+    }
+    let mut sorted = tags.clone();
+    sorted.sort();
+    assert_eq!(tags, sorted, "IFD tags must be strictly ascending");
+    assert!(tags.contains(&33_550));
+    assert!(tags.contains(&33_922));
+    assert!(tags.contains(&34_735));
+    assert!(tags.contains(&34_737));
+    assert!(tags.contains(&42_113));
+
+    // Verify tiepoint maps (0,0) -> (west, north) and pixel scale matches exactly.
+    let read_f64 = |off: usize| -> f64 {
+        f64::from_le_bytes([
+            raw[off],
+            raw[off + 1],
+            raw[off + 2],
+            raw[off + 3],
+            raw[off + 4],
+            raw[off + 5],
+            raw[off + 6],
+            raw[off + 7],
+        ])
+    };
+    let find_val_off = |target: u16| -> usize {
+        for i in 0..count {
+            let base = ifd_off + 2 + i * 12;
+            let tag = u16::from_le_bytes([raw[base], raw[base + 1]]);
+            if tag == target {
+                return u32::from_le_bytes([
+                    raw[base + 8],
+                    raw[base + 9],
+                    raw[base + 10],
+                    raw[base + 11],
+                ]) as usize;
+            }
+        }
+        0
+    };
+    let scale_off = find_val_off(33_550);
+    assert!((read_f64(scale_off) - scale).abs() < 1e-15);
+    assert!((read_f64(scale_off + 8) - scale).abs() < 1e-15);
+    let tp_off = find_val_off(33_922);
+    assert!((read_f64(tp_off + 24) - west).abs() < 1e-12);
+    assert!((read_f64(tp_off + 32) - north).abs() < 1e-12);
+
+    // Sub-pixel check: 9 control points back-projected from WGS84 grid center stay exact.
+    for gr in [0usize, h / 2, h - 1] {
+        for gc in [0usize, w / 2, w - 1] {
+            let lon = west + (gc as f64 + 0.5) * scale;
+            let lat = north - (gr as f64 + 0.5) * scale;
+            let col_back = (lon - west) / scale - 0.5;
+            let row_back = (north - lat) / scale - 0.5;
+            assert!((col_back - gc as f64).abs() < 0.05);
+            assert!((row_back - gr as f64).abs() < 0.05);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

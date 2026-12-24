@@ -18,6 +18,8 @@ use crate::xml_meta::BurstPhysicsMeta;
 pub struct InterferogramProduct {
     pub width: usize,
     pub height: usize,
+    /// SNR-weighted normalized multilook complex interferogram (`I / sqrt(sum|M|^2 * sum|S|^2)`).
+    pub multilook_complex: Vec<Complex32>,
     pub wrapped_phase: Vec<f32>,
     pub coherence: Vec<f32>,
     pub amplitude_db: Vec<f32>,
@@ -259,6 +261,7 @@ pub fn compute_interferogram(
     let coh_rg = cfg.coherence_window_range;
 
     struct RowOut {
+        complex: Vec<Complex32>,
         phase: Vec<f32>,
         coh: Vec<f32>,
         amp_db: Vec<f32>,
@@ -273,6 +276,7 @@ pub fn compute_interferogram(
         .into_par_iter()
         .map(|ol| {
             let l0 = ol * ml_az;
+            let mut complex = vec![Complex32::new(0.0, 0.0); out_w];
             let mut phase = vec![f32::NAN; out_w];
             let mut coh = vec![f32::NAN; out_w];
             let mut amp_db = vec![f32::NAN; out_w];
@@ -367,10 +371,12 @@ pub fn compute_interferogram(
 
                 // Require >= 50% valid pixels in the multilook block.
                 if valid_n * 2 >= block_total && sum_m2 > 0.0 && sum_s2 > 0.0 {
+                    let denom = (sum_m2 * sum_s2).sqrt();
+                    let norm_ifg = sum_ifg / denom;
+                    complex[os] = Complex32::new(norm_ifg.re as f32, norm_ifg.im as f32);
                     phase[os] = sum_ifg.im.atan2(sum_ifg.re) as f32;
                     amp_db[os] = (10.0 * (sum_m2 / (valid_n as f64) + 1e-12).log10()) as f32;
                     if same_coh_win {
-                        let denom = (sum_m2 * sum_s2).sqrt();
                         coh[os] = (sum_ifg.norm() / denom).clamp(0.0, 1.0) as f32;
                     } else {
                         // Independent coherence window honoring cfg.geometry_mode.
@@ -456,6 +462,7 @@ pub fn compute_interferogram(
             }
 
             Ok(RowOut {
+                complex,
                 phase,
                 coh,
                 amp_db,
@@ -470,6 +477,7 @@ pub fn compute_interferogram(
 
     let rows = row_results?;
     let total_out = out_h * out_w;
+    let mut multilook_complex = Vec::with_capacity(total_out);
     let mut wrapped_phase = Vec::with_capacity(total_out);
     let mut coherence = Vec::with_capacity(total_out);
     let mut amplitude_db = Vec::with_capacity(total_out);
@@ -480,6 +488,7 @@ pub fn compute_interferogram(
     let mut dem_checked = 0u64;
 
     for r in rows {
+        multilook_complex.extend(r.complex);
         wrapped_phase.extend(r.phase);
         coherence.extend(r.coh);
         amplitude_db.extend(r.amp_db);
@@ -528,6 +537,7 @@ pub fn compute_interferogram(
     Ok(InterferogramProduct {
         width: out_w,
         height: out_h,
+        multilook_complex,
         wrapped_phase,
         coherence,
         amplitude_db,

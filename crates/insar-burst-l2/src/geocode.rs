@@ -1,0 +1,582 @@
+use std::f32::consts::PI as PI_F32;
+use std::f64::consts::{FRAC_PI_4, PI};
+use std::path::Path;
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::dem::GeoTiffDem;
+use crate::error::BurstL2Error;
+use crate::geometry::{ground_ecef_to_radar, llh_to_ecef};
+use crate::orbit::OrbitInterpolator;
+use crate::preview::{encode_rgba_png, rdbu_r_rgb, twilight_shifted_rgb, viridis_rgb};
+use crate::tiff_out::write_wgs84_float32_geotiff;
+use crate::xml_meta::BurstPhysicsMeta;
+
+/// Default 1 arc-second WGS84 grid spacing (~30.8 m at equator, aligned with SRTM/Copernicus DEM).
+pub const DEFAULT_GEOCODE_RESOLUTION_DEG: f64 = 0.000_277_777_777_777_777_8;
+
+/// Hard memory safety limit on WGS84 output grid cell count.
+const MAX_GEOCODE_PIXELS: usize = 64_000_000;
+
+/// Maximum edge length in pixels for transparent EPSG:3857 MapLibre PNG overlays.
+const MAX_MAP_OVERLAY_EDGE: usize = 2048;
+
+/// Configuration for pure-Rust backward WGS84 geocoding.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeocodeConfig {
+    pub enabled: bool,
+    pub resolution_deg: f64,
+}
+
+impl Default for GeocodeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            resolution_deg: DEFAULT_GEOCODE_RESOLUTION_DEG,
+        }
+    }
+}
+
+impl GeocodeConfig {
+    pub fn validate(&self) -> Result<(), BurstL2Error> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !self.resolution_deg.is_finite()
+            || self.resolution_deg < 5e-5
+            || self.resolution_deg > 0.05
+        {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "geocode resolution_deg must be finite in [5e-5, 0.05], got {}",
+                self.resolution_deg
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Quantitative report produced by the backward WGS84 geocoding stage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeocodeQcReport {
+    pub crs_epsg: u32,
+    pub width: usize,
+    pub height: usize,
+    pub resolution_deg: f64,
+    /// `[west, south, east, north]` in WGS84 degrees.
+    pub wgs84_bbox: [f64; 4],
+    pub valid_pixel_ratio: f64,
+    pub dem_fallback_ratio: f64,
+}
+
+/// Geocoded North-up EPSG:4326 raster layers aligned to a shared WGS84 grid.
+pub struct GeocodedProduct {
+    pub width: usize,
+    pub height: usize,
+    pub west_deg: f64,
+    pub south_deg: f64,
+    pub east_deg: f64,
+    pub north_deg: f64,
+    pub resolution_deg: f64,
+    pub los_displacement_mm: Vec<f32>,
+    pub unwrapped_phase: Vec<f32>,
+    pub wrapped_phase: Vec<f32>,
+    pub coherence: Vec<f32>,
+    pub valid_pixel_ratio: f64,
+    pub dem_fallback_ratio: f64,
+}
+
+impl GeocodedProduct {
+    pub fn qc_report(&self) -> GeocodeQcReport {
+        GeocodeQcReport {
+            crs_epsg: 4326,
+            width: self.width,
+            height: self.height,
+            resolution_deg: self.resolution_deg,
+            wgs84_bbox: [self.west_deg, self.south_deg, self.east_deg, self.north_deg],
+            valid_pixel_ratio: self.valid_pixel_ratio,
+            dem_fallback_ratio: self.dem_fallback_ratio,
+        }
+    }
+}
+
+/// Input multilook radar-grid arrays for backward WGS84 geocoding.
+pub struct RadarLayers<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub multilook_range: usize,
+    pub multilook_azimuth: usize,
+    pub los_displacement_mm: &'a [f32],
+    pub unwrapped_phase: &'a [f32],
+    pub wrapped_phase: &'a [f32],
+    pub coherence: &'a [f32],
+}
+
+/// Performs row-parallel warm-started pure-Rust backward WGS84 geocoding (`PixelIsArea`).
+pub fn geocode_to_wgs84(
+    meta: &BurstPhysicsMeta,
+    orbit: &OrbitInterpolator,
+    dem: Option<&GeoTiffDem>,
+    layers: &RadarLayers<'_>,
+    cfg: &GeocodeConfig,
+) -> Result<GeocodedProduct, BurstL2Error> {
+    cfg.validate()?;
+    let expected = layers
+        .width
+        .checked_mul(layers.height)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("radar layer size".to_string()))?;
+    if layers.los_displacement_mm.len() != expected
+        || layers.unwrapped_phase.len() != expected
+        || layers.wrapped_phase.len() != expected
+        || layers.coherence.len() != expected
+    {
+        return Err(BurstL2Error::InvalidRequest(
+            "radar layers must all match width * height".to_string(),
+        ));
+    }
+
+    let (bbox_wsen, h_range) = meta
+        .geogrid
+        .burst_bounds(meta.lines_per_burst, meta.samples_per_burst);
+    let dx = cfg.resolution_deg;
+    let dy = cfg.resolution_deg;
+    let pad_lon = 2.0 * dx;
+    let pad_lat = 2.0 * dy;
+    let west = bbox_wsen[0] - pad_lon;
+    let south = (bbox_wsen[1] - pad_lat).max(-85.0);
+    let east = bbox_wsen[2] + pad_lon;
+    let north = (bbox_wsen[3] + pad_lat).min(85.0);
+
+    if !(west.is_finite()
+        && south.is_finite()
+        && east.is_finite()
+        && north.is_finite()
+        && west < east
+        && south < north)
+    {
+        return Err(BurstL2Error::InvalidRequest(
+            "invalid WGS84 burst bounds for geocoding".to_string(),
+        ));
+    }
+
+    let geo_w = ((east - west) / dx).ceil() as usize;
+    let geo_h = ((north - south) / dy).ceil() as usize;
+    if geo_w == 0 || geo_h == 0 {
+        return Err(BurstL2Error::InvalidRequest(
+            "geocoded grid dimensions must be non-zero".to_string(),
+        ));
+    }
+    let total_geo = geo_w
+        .checked_mul(geo_h)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("geocoded grid size".to_string()))?;
+    if total_geo > MAX_GEOCODE_PIXELS {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "geocoded grid {geo_w}x{geo_h} ({total_geo} px) exceeds safety limit {MAX_GEOCODE_PIXELS}"
+        )));
+    }
+
+    let exact_east = west + (geo_w as f64) * dx;
+    let exact_south = north - (geo_h as f64) * dy;
+    let mean_height_m = 0.5 * (h_range[0] + h_range[1]);
+    let eta_mid = meta.burst_mid_time_offset_s();
+    let max_line = meta.lines_per_burst.saturating_sub(1) as f64;
+    let max_sample = meta.samples_per_burst.saturating_sub(1) as f64;
+    let ml_az = layers.multilook_azimuth as f64;
+    let ml_rg = layers.multilook_range as f64;
+
+    struct GeoRowOut {
+        los: Vec<f32>,
+        unw: Vec<f32>,
+        wrap: Vec<f32>,
+        coh: Vec<f32>,
+        valid: u64,
+        fallback: u64,
+        inside: u64,
+    }
+
+    let rows: Vec<GeoRowOut> = (0..geo_h)
+        .into_par_iter()
+        .map(|row| {
+            let lat = north - ((row as f64) + 0.5) * dy;
+            let mut los = vec![f32::NAN; geo_w];
+            let mut unw = vec![f32::NAN; geo_w];
+            let mut wrap = vec![f32::NAN; geo_w];
+            let mut coh = vec![f32::NAN; geo_w];
+            let mut valid = 0u64;
+            let mut fallback = 0u64;
+            let mut inside = 0u64;
+            let mut eta_hint = eta_mid;
+
+            for col in 0..geo_w {
+                let lon = west + ((col as f64) + 0.5) * dx;
+                let (h_m, used_fallback) = match dem {
+                    Some(d) => match d.sample_bilinear(lat, lon) {
+                        Ok(Some(h)) if h.is_finite() => (h, false),
+                        _ => (mean_height_m, true),
+                    },
+                    None => (mean_height_m, true),
+                };
+                let x_ecef = llh_to_ecef(lat, lon, h_m);
+                let Ok((line_full, sample_full, _r_m)) =
+                    ground_ecef_to_radar(meta, orbit, x_ecef, eta_hint)
+                else {
+                    continue;
+                };
+                // Update warm-start hint along row.
+                eta_hint = meta.azimuth_time_at_line(line_full);
+
+                if line_full < 0.0
+                    || line_full > max_line
+                    || sample_full < 0.0
+                    || sample_full > max_sample
+                {
+                    continue;
+                }
+                let li = line_full.round() as usize;
+                let fv = meta.first_valid_sample[li];
+                let lv = meta.last_valid_sample[li];
+                if fv < 0 || lv < fv || sample_full < (fv as f64) || sample_full > (lv as f64) {
+                    continue;
+                }
+
+                inside += 1;
+                if used_fallback {
+                    fallback += 1;
+                }
+
+                // Match multilook block centers `(ol + 0.5) * ml - 0.5`.
+                let l_ml = (line_full + 0.5) / ml_az - 0.5;
+                let s_ml = (sample_full + 0.5) / ml_rg - 0.5;
+
+                let w_val = sample_phase_unit_bilinear(
+                    layers.wrapped_phase,
+                    layers.width,
+                    layers.height,
+                    l_ml,
+                    s_ml,
+                );
+                let c_val = sample_scalar_bilinear(
+                    layers.coherence,
+                    layers.width,
+                    layers.height,
+                    l_ml,
+                    s_ml,
+                );
+                let u_val = sample_scalar_bilinear(
+                    layers.unwrapped_phase,
+                    layers.width,
+                    layers.height,
+                    l_ml,
+                    s_ml,
+                );
+                let l_val = sample_scalar_bilinear(
+                    layers.los_displacement_mm,
+                    layers.width,
+                    layers.height,
+                    l_ml,
+                    s_ml,
+                );
+
+                wrap[col] = w_val;
+                coh[col] = c_val;
+                unw[col] = u_val;
+                los[col] = l_val;
+                if w_val.is_finite() || c_val.is_finite() || l_val.is_finite() {
+                    valid += 1;
+                }
+            }
+
+            GeoRowOut {
+                los,
+                unw,
+                wrap,
+                coh,
+                valid,
+                fallback,
+                inside,
+            }
+        })
+        .collect();
+
+    let mut los_displacement_mm = Vec::with_capacity(total_geo);
+    let mut unwrapped_phase = Vec::with_capacity(total_geo);
+    let mut wrapped_phase = Vec::with_capacity(total_geo);
+    let mut coherence = Vec::with_capacity(total_geo);
+    let mut valid_total = 0u64;
+    let mut fallback_total = 0u64;
+    let mut inside_total = 0u64;
+
+    for r in rows {
+        los_displacement_mm.extend(r.los);
+        unwrapped_phase.extend(r.unw);
+        wrapped_phase.extend(r.wrap);
+        coherence.extend(r.coh);
+        valid_total += r.valid;
+        fallback_total += r.fallback;
+        inside_total += r.inside;
+    }
+
+    let valid_pixel_ratio = if inside_total > 0 {
+        valid_total as f64 / (inside_total as f64)
+    } else {
+        0.0
+    };
+    let dem_fallback_ratio = if inside_total > 0 {
+        fallback_total as f64 / (inside_total as f64)
+    } else {
+        0.0
+    };
+
+    Ok(GeocodedProduct {
+        width: geo_w,
+        height: geo_h,
+        west_deg: west,
+        south_deg: exact_south,
+        east_deg: exact_east,
+        north_deg: north,
+        resolution_deg: dx,
+        los_displacement_mm,
+        unwrapped_phase,
+        wrapped_phase,
+        coherence,
+        valid_pixel_ratio,
+        dem_fallback_ratio,
+    })
+}
+
+/// Writes the 4 North-up EPSG:4326 Float32 GeoTIFF products inside `out_dir`.
+pub fn write_geocoded_geotiffs(out_dir: &Path, geo: &GeocodedProduct) -> Result<(), BurstL2Error> {
+    write_wgs84_float32_geotiff(
+        &out_dir.join("los_displacement_wgs84.tif"),
+        geo.width,
+        geo.height,
+        &geo.los_displacement_mm,
+        geo.west_deg,
+        geo.north_deg,
+        geo.resolution_deg,
+        geo.resolution_deg,
+    )?;
+    write_wgs84_float32_geotiff(
+        &out_dir.join("unwrapped_phase_wgs84.tif"),
+        geo.width,
+        geo.height,
+        &geo.unwrapped_phase,
+        geo.west_deg,
+        geo.north_deg,
+        geo.resolution_deg,
+        geo.resolution_deg,
+    )?;
+    write_wgs84_float32_geotiff(
+        &out_dir.join("wrapped_phase_wgs84.tif"),
+        geo.width,
+        geo.height,
+        &geo.wrapped_phase,
+        geo.west_deg,
+        geo.north_deg,
+        geo.resolution_deg,
+        geo.resolution_deg,
+    )?;
+    write_wgs84_float32_geotiff(
+        &out_dir.join("coherence_wgs84.tif"),
+        geo.width,
+        geo.height,
+        &geo.coherence,
+        geo.west_deg,
+        geo.north_deg,
+        geo.resolution_deg,
+        geo.resolution_deg,
+    )?;
+    Ok(())
+}
+
+/// Writes pure-Rust Web Mercator (EPSG:3857) transparent RGBA PNG overlays
+/// aligned to `geo.wgs84_bbox` for distortion-free MapLibre image sources.
+pub fn write_mercator_overlay_pngs(
+    out_dir: &Path,
+    geo: &GeocodedProduct,
+    los_clip_abs_mm: f64,
+) -> Result<(), BurstL2Error> {
+    let (pw, ph) = overlay_dims(geo.width, geo.height, MAX_MAP_OVERLAY_EDGE);
+    let y_min = mercator_y(geo.south_deg);
+    let y_max = mercator_y(geo.north_deg);
+    let y_span = (y_max - y_min).max(1e-12);
+    let lon_span = (geo.east_deg - geo.west_deg).max(1e-12);
+    let lat_span = (geo.north_deg - geo.south_deg).max(1e-12);
+    let bound = if los_clip_abs_mm.is_finite() && los_clip_abs_mm > 1e-6 {
+        los_clip_abs_mm as f32
+    } else {
+        1.0
+    };
+
+    let mut rgba_los = vec![0u8; pw * ph * 4];
+    let mut rgba_phase = vec![0u8; pw * ph * 4];
+    let mut rgba_coh = vec![0u8; pw * ph * 4];
+
+    for py in 0..ph {
+        let ym = y_max - ((py as f64) + 0.5) / (ph as f64) * y_span;
+        let lat = (2.0 * ym.exp().atan() - std::f64::consts::FRAC_PI_2).to_degrees();
+        let gr = ((geo.north_deg - lat) / lat_span) * (geo.height as f64) - 0.5;
+        for px in 0..pw {
+            let lon = geo.west_deg + ((px as f64) + 0.5) / (pw as f64) * lon_span;
+            let gc = ((lon - geo.west_deg) / lon_span) * (geo.width as f64) - 0.5;
+            let idx = (py * pw + px) * 4;
+
+            let v_los =
+                sample_scalar_bilinear(&geo.los_displacement_mm, geo.width, geo.height, gr, gc);
+            if v_los.is_finite() {
+                let t = ((v_los + bound) / (2.0 * bound)).clamp(0.0, 1.0);
+                let [r, g, b] = rdbu_r_rgb(t);
+                rgba_los[idx] = r;
+                rgba_los[idx + 1] = g;
+                rgba_los[idx + 2] = b;
+                rgba_los[idx + 3] = 255;
+            }
+
+            let v_phase =
+                sample_phase_unit_bilinear(&geo.wrapped_phase, geo.width, geo.height, gr, gc);
+            if v_phase.is_finite() {
+                let t = ((v_phase + PI_F32) / (2.0 * PI_F32)).rem_euclid(1.0);
+                let [r, g, b] = twilight_shifted_rgb(t);
+                rgba_phase[idx] = r;
+                rgba_phase[idx + 1] = g;
+                rgba_phase[idx + 2] = b;
+                rgba_phase[idx + 3] = 255;
+            }
+
+            let v_coh = sample_scalar_bilinear(&geo.coherence, geo.width, geo.height, gr, gc);
+            if v_coh.is_finite() {
+                let [r, g, b] = viridis_rgb(v_coh.clamp(0.0, 1.0));
+                rgba_coh[idx] = r;
+                rgba_coh[idx + 1] = g;
+                rgba_coh[idx + 2] = b;
+                rgba_coh[idx + 3] = 255;
+            }
+        }
+    }
+
+    encode_rgba_png(
+        &out_dir.join("los_displacement_map_3857.png"),
+        pw,
+        ph,
+        &rgba_los,
+    )?;
+    encode_rgba_png(
+        &out_dir.join("wrapped_phase_map_3857.png"),
+        pw,
+        ph,
+        &rgba_phase,
+    )?;
+    encode_rgba_png(&out_dir.join("coherence_map_3857.png"), pw, ph, &rgba_coh)?;
+    Ok(())
+}
+
+/// Bilinear interpolation for scalar fields with NaN-skipping renormalization (`weight >= 0.5`).
+pub fn sample_scalar_bilinear(
+    grid: &[f32],
+    width: usize,
+    height: usize,
+    row: f64,
+    col: f64,
+) -> f32 {
+    if width == 0 || height == 0 || !row.is_finite() || !col.is_finite() {
+        return f32::NAN;
+    }
+    if row < -0.5 || col < -0.5 || row > (height as f64) - 0.5 || col > (width as f64) - 0.5 {
+        return f32::NAN;
+    }
+    let r_clamped = row.clamp(0.0, (height - 1) as f64);
+    let c_clamped = col.clamp(0.0, (width - 1) as f64);
+    let r0 = r_clamped.floor() as usize;
+    let c0 = c_clamped.floor() as usize;
+    let r1 = (r0 + 1).min(height - 1);
+    let c1 = (c0 + 1).min(width - 1);
+    let fr = r_clamped - (r0 as f64);
+    let fc = c_clamped - (c0 as f64);
+
+    let samples = [
+        (grid[r0 * width + c0], (1.0 - fr) * (1.0 - fc)),
+        (grid[r0 * width + c1], (1.0 - fr) * fc),
+        (grid[r1 * width + c0], fr * (1.0 - fc)),
+        (grid[r1 * width + c1], fr * fc),
+    ];
+
+    let mut w_sum = 0.0f64;
+    let mut v_sum = 0.0f64;
+    for (v, w) in samples {
+        if v.is_finite() && w > 0.0 {
+            v_sum += (v as f64) * w;
+            w_sum += w;
+        }
+    }
+    if w_sum >= 0.5 {
+        (v_sum / w_sum) as f32
+    } else {
+        f32::NAN
+    }
+}
+
+/// Complex unit-vector bilinear interpolation for cyclic wrapped phase (`[-pi, +pi]`),
+/// completely eliminating false 0-rad jumps across `+-pi` wrap boundaries.
+pub fn sample_phase_unit_bilinear(
+    phase: &[f32],
+    width: usize,
+    height: usize,
+    row: f64,
+    col: f64,
+) -> f32 {
+    if width == 0 || height == 0 || !row.is_finite() || !col.is_finite() {
+        return f32::NAN;
+    }
+    if row < -0.5 || col < -0.5 || row > (height as f64) - 0.5 || col > (width as f64) - 0.5 {
+        return f32::NAN;
+    }
+    let r_clamped = row.clamp(0.0, (height - 1) as f64);
+    let c_clamped = col.clamp(0.0, (width - 1) as f64);
+    let r0 = r_clamped.floor() as usize;
+    let c0 = c_clamped.floor() as usize;
+    let r1 = (r0 + 1).min(height - 1);
+    let c1 = (c0 + 1).min(width - 1);
+    let fr = r_clamped - (r0 as f64);
+    let fc = c_clamped - (c0 as f64);
+
+    let samples = [
+        (phase[r0 * width + c0], (1.0 - fr) * (1.0 - fc)),
+        (phase[r0 * width + c1], (1.0 - fr) * fc),
+        (phase[r1 * width + c0], fr * (1.0 - fc)),
+        (phase[r1 * width + c1], fr * fc),
+    ];
+
+    let mut w_sum = 0.0f64;
+    let mut cx = 0.0f64;
+    let mut sy = 0.0f64;
+    for (v, w) in samples {
+        if v.is_finite() && w > 0.0 {
+            let (s, c) = (v as f64).sin_cos();
+            sy += w * s;
+            cx += w * c;
+            w_sum += w;
+        }
+    }
+    if w_sum >= 0.5 && (cx * cx + sy * sy).sqrt() >= 1e-6 {
+        sy.atan2(cx) as f32
+    } else {
+        f32::NAN
+    }
+}
+
+fn mercator_y(lat_deg: f64) -> f64 {
+    let lat = lat_deg.clamp(-85.051_129, 85.051_129) * (PI / 180.0);
+    (FRAC_PI_4 + 0.5 * lat).tan().ln()
+}
+
+fn overlay_dims(width: usize, height: usize, max_edge: usize) -> (usize, usize) {
+    let m = width.max(height);
+    if m <= max_edge {
+        return (width.max(1), height.max(1));
+    }
+    let scale = (max_edge as f64) / (m as f64);
+    (
+        ((width as f64) * scale).round().max(1.0) as usize,
+        ((height as f64) * scale).round().max(1.0) as usize,
+    )
+}

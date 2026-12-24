@@ -45,6 +45,20 @@ pub struct LocalBurstIfgRequest {
     #[serde(default)]
     pub write_rslc: Option<bool>,
     #[serde(default)]
+    pub goldstein_enabled: Option<bool>,
+    #[serde(default)]
+    pub goldstein_alpha_mode: Option<String>,
+    #[serde(default)]
+    pub goldstein_alpha: Option<f64>,
+    #[serde(default)]
+    pub unwrap_coherence_threshold: Option<f64>,
+    #[serde(default)]
+    pub unwrap_min_component_pixels: Option<usize>,
+    #[serde(default)]
+    pub geocode_enabled: Option<bool>,
+    #[serde(default)]
+    pub geocode_resolution_deg: Option<f64>,
+    #[serde(default)]
     pub overwrite: Option<bool>,
     #[serde(default)]
     pub allow_zero_temporal_baseline: Option<bool>,
@@ -64,6 +78,13 @@ pub struct LocalBurstIfgRunResponse {
     pub qc_report: BurstIfgQcReport,
     pub wrapped_phase_preview_data_url: Option<String>,
     pub coherence_preview_data_url: Option<String>,
+    pub filtered_phase_preview_data_url: Option<String>,
+    pub unwrapped_phase_preview_data_url: Option<String>,
+    pub los_displacement_preview_data_url: Option<String>,
+    pub map_overlay_los_3857_data_url: Option<String>,
+    pub map_overlay_phase_3857_data_url: Option<String>,
+    pub map_overlay_coh_3857_data_url: Option<String>,
+    pub geocoded_wgs84_bbox: Option<[f64; 4]>,
 }
 
 fn validate_input_file_path(label: &str, raw: &str) -> Result<PathBuf, ShellError> {
@@ -251,6 +272,23 @@ fn build_burst_request(
     burst_req.rslc_output_dir = if write_rslc { rslc_dir } else { None };
     burst_req.overwrite = req.overwrite.unwrap_or(default_overwrite);
     burst_req.allow_zero_temporal_baseline = req.allow_zero_temporal_baseline.unwrap_or(false);
+    burst_req.goldstein.enabled = req.goldstein_enabled.unwrap_or(true);
+    let alpha_mode = req
+        .goldstein_alpha_mode
+        .as_deref()
+        .unwrap_or("adaptive")
+        .trim();
+    burst_req.goldstein.alpha_override = if alpha_mode.eq_ignore_ascii_case("fixed") {
+        Some(req.goldstein_alpha.unwrap_or(0.5).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    burst_req.unwrap.coherence_threshold = req.unwrap_coherence_threshold.unwrap_or(0.25);
+    burst_req.unwrap.min_component_pixels = req.unwrap_min_component_pixels.unwrap_or(64);
+    burst_req.geocode.enabled = req.geocode_enabled.unwrap_or(true);
+    burst_req.geocode.resolution_deg = req
+        .geocode_resolution_deg
+        .unwrap_or(insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG);
     // Desktop workbench renders a crisp theme-aware React colorbar below pure data PNGs.
     burst_req.include_preview_legend = false;
     Ok(burst_req)
@@ -444,6 +482,17 @@ pub fn run_local_burst_ifg(
         multilook_range: burst_req.multilook_range,
         multilook_azimuth: burst_req.multilook_azimuth,
         write_rslc: burst_req.write_rslc,
+        goldstein_enabled: burst_req.goldstein.enabled,
+        goldstein_alpha_mode: if burst_req.goldstein.alpha_override.is_some() {
+            "fixed".to_owned()
+        } else {
+            "adaptive".to_owned()
+        },
+        goldstein_alpha: burst_req.goldstein.alpha_override.unwrap_or(0.5),
+        unwrap_coherence_threshold: burst_req.unwrap.coherence_threshold,
+        unwrap_min_component_pixels: burst_req.unwrap.min_component_pixels,
+        geocode_enabled: burst_req.geocode.enabled,
+        geocode_resolution_deg: burst_req.geocode.resolution_deg,
     };
     write_run_signature_atomic(&result.output_dir, &canon_root, &sig)?;
 
@@ -451,6 +500,31 @@ pub fn run_local_burst_ifg(
         encode_safe_png_data_url(&result.wrapped_phase_preview_png, Some(&canon_root));
     let coherence_preview_data_url =
         encode_safe_png_data_url(&result.coherence_preview_png, Some(&canon_root));
+    let filtered_phase_preview_data_url = result
+        .filtered_phase_preview_png
+        .as_deref()
+        .and_then(|p| encode_safe_png_data_url(p, Some(&canon_root)));
+    let unwrapped_phase_preview_data_url = result
+        .unwrapped_phase_preview_png
+        .as_deref()
+        .and_then(|p| encode_safe_png_data_url(p, Some(&canon_root)));
+    let los_displacement_preview_data_url = result
+        .los_displacement_preview_png
+        .as_deref()
+        .and_then(|p| encode_safe_png_data_url(p, Some(&canon_root)));
+    let map_overlay_los_3857_data_url = result
+        .los_displacement_map_3857_png
+        .as_deref()
+        .and_then(|p| encode_safe_png_data_url(p, Some(&canon_root)));
+    let map_overlay_phase_3857_data_url = result
+        .wrapped_phase_map_3857_png
+        .as_deref()
+        .and_then(|p| encode_safe_png_data_url(p, Some(&canon_root)));
+    let map_overlay_coh_3857_data_url = result
+        .coherence_map_3857_png
+        .as_deref()
+        .and_then(|p| encode_safe_png_data_url(p, Some(&canon_root)));
+    let geocoded_wgs84_bbox = result.qc_report.geocode_qc.as_ref().map(|g| g.wgs84_bbox);
 
     Ok(LocalBurstIfgRunResponse {
         output_dir: result.output_dir.to_string_lossy().into_owned(),
@@ -462,6 +536,13 @@ pub fn run_local_burst_ifg(
         qc_report: result.qc_report,
         wrapped_phase_preview_data_url,
         coherence_preview_data_url,
+        filtered_phase_preview_data_url,
+        unwrapped_phase_preview_data_url,
+        los_displacement_preview_data_url,
+        map_overlay_los_3857_data_url,
+        map_overlay_phase_3857_data_url,
+        map_overlay_coh_3857_data_url,
+        geocoded_wgs84_bbox,
     })
 }
 

@@ -75,20 +75,26 @@ const BUILTIN_RECIPES: InsarSopRecipe[] = [
         layer: "L2",
         order: 40,
         label_key: "panels.insarPipeline.nodeLocalUnwrap",
-        locked_params: ["engine_support_state"],
-        default_params: { engine_support_state: "planned_l2" },
+        locked_params: [],
+        default_params: {
+          unwrap_coherence_threshold: 0.25,
+          unwrap_min_component_pixels: 64,
+        },
         upstream_node_ids: ["l2_local_coreg_ifg"],
-        affected_param_keys: [],
+        affected_param_keys: ["unwrap_coherence_threshold", "unwrap_min_component_pixels"],
       },
       {
         node_id: "l3_dinsar_geocode_qc",
         layer: "L3",
         order: 50,
         label_key: "panels.insarPipeline.nodeDinsarGeocodeQc",
-        locked_params: ["engine_support_state"],
-        default_params: { engine_support_state: "planned_l2" },
+        locked_params: [],
+        default_params: {
+          geocode_enabled: true,
+          geocode_resolution_deg: 0.0002777777777777778,
+        },
         upstream_node_ids: ["l2_local_unwrap"],
-        affected_param_keys: [],
+        affected_param_keys: ["geocode_enabled", "geocode_resolution_deg"],
       },
     ],
   },
@@ -358,10 +364,7 @@ function createInMemoryProjectAdapter() {
       (manifest.active_l2_engine === "rust_local" ||
         recipe.engine_support_state === "planned_l2");
     const qcReports: StageQcReport[] = recipe.nodes.map((node) => {
-      const isNodePlanned =
-        isPlanned ||
-        (isSop01 &&
-          (node.node_id === "l2_local_unwrap" || node.node_id === "l3_dinsar_geocode_qc"));
+      const isNodePlanned = isPlanned;
       const hasOverrideMismatch =
         !isNodePlanned &&
         !isSop01 &&
@@ -710,11 +713,11 @@ test("Switching SOP to SOP-01 or L2 engine to rust_local shows honest Planned st
     );
     assert.equal(
       view.getByTestId("insar-pipeline-node-l2_local_unwrap").getAttribute("data-status"),
-      "planned",
+      "pending",
     );
     assert.equal(
       view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc").getAttribute("data-status"),
-      "planned",
+      "pending",
     );
     assert.equal(
       view.getByTestId("insar-pipeline-quick-run-btn").hasAttribute("disabled"),
@@ -1603,14 +1606,7 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       qc_reports: recipe.nodes.map((node) => ({
         node_id: node.node_id,
         layer: node.layer,
-        status:
-          isPlanned ||
-          (isSop01 &&
-            (node.node_id === "l2_local_unwrap" || node.node_id === "l3_dinsar_geocode_qc"))
-            ? "planned"
-            : isSop01
-              ? "pending"
-              : "pass",
+        status: isPlanned ? "planned" : isSop01 ? "pending" : "pass",
         stale_due_to_override: false,
         metrics: node.node_id === "post_process" ? { verdict_id: longVerdictId } : {},
         warnings: [],
@@ -1770,10 +1766,7 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("0 行"));
       assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("本地 L2 引擎尚未运行"));
     });
-    // [Shot 3 fix] On SOP-01 l2_local_unwrap (PlannedL2) Params tab, raw engine_support_state must NOT appear.
-    fireEvent.click(view.getByTestId("insar-sop-select"));
-    fireEvent.click(await waitFor(() => view.getByRole("option", { name: /SOP-01/ })));
-    fireEvent.click(await waitFor(() => view.getByTestId("insar-pipeline-node-l2_local_unwrap")));
+    // [Shot 3 fix] On SOP-02 (PlannedL2) Params tab, raw engine_support_state must NOT appear.
     fireEvent.click(view.getByTestId("insar-inspector-tab-params"));
     await waitFor(() => {
       const paramsPanel = view.getByTestId("insar-inspector-params-panel").textContent ?? "";
@@ -1877,17 +1870,6 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
       truncated: false,
     },
     qc_reports: sop1Recipe.nodes.map((n): StageQcReport => {
-      if (n.node_id === "l2_local_unwrap" || n.node_id === "l3_dinsar_geocode_qc") {
-        return {
-          node_id: n.node_id,
-          layer: n.layer,
-          status: "planned",
-          stale_due_to_override: false,
-          metrics: {},
-          warnings: [],
-          evidence_paths: [],
-        };
-      }
       if (!hasRun) {
         return {
           node_id: n.node_id,
@@ -1902,7 +1884,12 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
       return {
         node_id: n.node_id,
         layer: n.layer,
-        status: n.node_id === "l1_rslc_select" ? "pass" : "warn",
+        status:
+          n.node_id === "l1_rslc_select" ||
+          n.node_id === "l2_local_unwrap" ||
+          n.node_id === "l3_dinsar_geocode_qc"
+            ? "pass"
+            : "warn",
         stale_due_to_override: false,
         metrics:
           n.node_id === "l2_local_coreg_ifg"
@@ -1922,14 +1909,42 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
                 multilook: [10, 2],
                 output_shape: [746, 2131],
                 radar_wavelength_m: 0.05546576,
+                reference_latlon: [33.5876, 91.5967],
+                los_p98_abs_mm: 29.95,
+                geocoded_wgs84_bbox: [91.126, 33.473, 92.091, 33.784],
                 wrapped_phase_preview_data_url: injectUnsafeUrl
                   ? "https://evil.example/phase.png"
                   : SAFE_PHASE_PNG,
+                filtered_phase_preview_data_url: injectUnsafeUrl
+                  ? "https://evil.example/filt.png"
+                  : SAFE_PHASE_PNG,
+                unwrapped_phase_preview_data_url: injectUnsafeUrl
+                  ? "https://evil.example/unw.png"
+                  : SAFE_COH_PNG,
+                los_displacement_preview_data_url: injectUnsafeUrl
+                  ? "https://evil.example/los.png"
+                  : SAFE_COH_PNG,
+                map_overlay_los_3857_data_url: injectUnsafeUrl
+                  ? "https://evil.example/los3857.png"
+                  : SAFE_COH_PNG,
                 coherence_preview_data_url: injectUnsafeUrl
                   ? "file:///tmp/evil.png"
                   : SAFE_COH_PNG,
               }
-            : {},
+            : n.node_id === "l2_local_unwrap"
+              ? {
+                  unwrapped_valid_ratio: 0.885,
+                  residue_count: 19637,
+                  re_wrapped_rmse_rad: 5.06e-17,
+                  los_p98_abs_mm: 29.95,
+                }
+              : n.node_id === "l3_dinsar_geocode_qc"
+                ? {
+                    geocode_crs_epsg: 4326,
+                    geocode_shape: [1119, 3474],
+                    geocode_valid_pixel_ratio: 0.981,
+                  }
+                : {},
         warnings: n.node_id === "l2_local_coreg_ifg" ? ["PARTIAL_DEM_COVERAGE"] : [],
         evidence_paths: [],
       };
@@ -2007,10 +2022,14 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     },
   });
 
+  let pushedLayer: unknown = null;
   const view = render(
     React.createElement(InsarProcessingPage, {
       scenes: [],
       initialViewMode: "workbench",
+      onPushToMap: (layer) => {
+        pushedLayer = layer;
+      },
     }),
   );
 
@@ -2036,11 +2055,11 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     );
     assert.equal(
       view.getByTestId("insar-pipeline-node-l2_local_unwrap").getAttribute("data-status"),
-      "planned",
+      "pending",
     );
     assert.equal(
       view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc").getAttribute("data-status"),
-      "planned",
+      "pending",
     );
   });
 
@@ -2094,7 +2113,30 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.ok(view.getByTestId("insar-burst-warnings").textContent?.includes("6.7%"));
   });
 
-  // Segmented toggle switches to coherence preview PNG and coherence colorbar.
+  // Segmented toggle switches through all 5 layers including LOS Disp. (mm) with MintPy RdBu_r sign.
+  fireEvent.click(view.getByTestId("insar-burst-preview-filt-btn"));
+  await waitFor(() => {
+    assert.equal(view.getByTestId("insar-burst-colorbar").getAttribute("data-mode"), "filtered");
+  });
+  fireEvent.click(view.getByTestId("insar-burst-preview-unw-btn"));
+  await waitFor(() => {
+    assert.equal(view.getByTestId("insar-burst-colorbar").getAttribute("data-mode"), "unwrapped");
+  });
+  fireEvent.click(view.getByTestId("insar-burst-preview-los-btn"));
+  await waitFor(() => {
+    const cb = view.getByTestId("insar-burst-colorbar");
+    assert.equal(cb.getAttribute("data-mode"), "los_mm");
+    assert.ok(cb.textContent?.includes("蓝 = 远离视线 / 沉降"));
+    assert.ok(cb.textContent?.includes("红 = 靠近视线 / 抬升"));
+  });
+  fireEvent.click(view.getByTestId("insar-push-to-map-btn"));
+  await waitFor(() => {
+    assert.ok(pushedLayer !== null);
+    const l = pushedLayer as { overlayCrs: string; unit: string; boundsWgs84: { west: number } };
+    assert.equal(l.overlayCrs, "EPSG:3857");
+    assert.equal(l.unit, "mm");
+    assert.equal(l.boundsWgs84.west, 91.126);
+  });
   fireEvent.click(view.getByTestId("insar-burst-preview-coh-btn"));
   await waitFor(() => {
     assert.equal(
@@ -2157,6 +2199,9 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
       "output_shape",
       "dem_source",
       "dem_coverage_ratio",
+      "reference_latlon",
+      "los_p98_abs_mm",
+      "geocoded_wgs84_bbox",
     ]);
   });
 
@@ -2172,16 +2217,18 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
   assert.ok(qcItem.textContent?.includes("burst_ifg_qc.json"));
   assert.ok(rslcItem.textContent?.includes("rslc.tif"));
 
-  // [Fix 3 + P2 #6] SOP-01 l2_local_unwrap shows node-scoped unwrap planned copy and stage-empty log drawer.
+  // [Slice-2A] SOP-01 l2_local_unwrap & l3_dinsar_geocode_qc are now Executable (5/5)!
   fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_unwrap"));
   await waitFor(() => {
-    const plannedText = view.getByTestId("insar-viewport-planned-l2").textContent ?? "";
-    assert.ok(plannedText.includes("本地相位解缠与地理编码规划中"));
-    assert.ok(plannedText.includes("本地单 Burst 配准与干涉已就绪"));
-    assert.equal(plannedText.includes("Phase 2"), false);
-    const drawerText = view.getByTestId("insar-log-drawer").textContent ?? "";
-    assert.ok(drawerText.includes("当前阶段暂无日志记录"));
-    assert.ok(drawerText.includes("0 行"));
+    assert.equal(view.queryByTestId("insar-viewport-planned-l2"), null);
+    assert.ok(view.getByTestId("insar-qc-metric-unwrapped_valid_ratio").textContent?.includes("88.5%"));
+    assert.ok(view.getByTestId("insar-qc-metric-re_wrapped_rmse_rad") !== null);
+  });
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc"));
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("insar-viewport-planned-l2"), null);
+    assert.ok(view.getByTestId("insar-qc-metric-geocode_shape").textContent?.includes("1,119 × 3,474"));
+    assert.ok(view.getByTestId("insar-qc-metric-geocode_valid_pixel_ratio").textContent?.includes("98.1%"));
   });
 });
 
@@ -2232,10 +2279,7 @@ test("SOP-01 isolates progress/run state per project, prevents completion hijack
     qc_reports: sop1Recipe.nodes.map((n): StageQcReport => ({
       node_id: n.node_id,
       layer: n.layer,
-      status:
-        n.node_id === "l2_local_unwrap" || n.node_id === "l3_dinsar_geocode_qc"
-          ? "planned"
-          : "pending",
+      status: "pending",
       stale_due_to_override: false,
       metrics: {},
       warnings: [],
