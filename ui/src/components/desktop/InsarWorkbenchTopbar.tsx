@@ -219,6 +219,17 @@ export function InsarWorkbenchTopbar({
           </button>
         </div>
 
+        {activeRecipeId === "sop_01_local_dinsar" &&
+        activeL2Engine === "rust_local" &&
+        !isPlanned ? (
+          <div
+            data-testid="insar-env-rust-ready-pill"
+            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-success-bg/70 px-2.5 text-xs font-medium text-sp-success-text whitespace-nowrap shrink-0"
+          >
+            <span className="h-2 w-2 rounded-full bg-sp-success-text shrink-0" aria-hidden="true" />
+            <span>{t("panels.insarWorkbench.envRustLocalReady")}</span>
+          </div>
+        ) : (
         <div
           data-testid="insar-env-readiness-pill"
           className="inline-flex h-7 items-center gap-0.5 rounded-sp-sm border border-sp-line bg-sp-card/60 px-1 shrink-0"
@@ -279,6 +290,7 @@ export function InsarWorkbenchTopbar({
             })}
           </span>
         </div>
+        )}
 
         <button
           type="button"

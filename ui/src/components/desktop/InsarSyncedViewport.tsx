@@ -14,6 +14,7 @@ import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarLogDrawer } from "./InsarLogDrawer";
 import { InsarRunCompareView } from "./InsarRunCompareView";
 import { InsarVelocityColorbar } from "./InsarVelocityColorbar";
+import { InsarBurstColorbar } from "./InsarBurstColorbar";
 import type { SceneRow } from "@/lib/bridge";
 import type { Hyp3TrackedJob } from "@/shell/api/hyp3";
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
@@ -213,6 +214,14 @@ export function InsarSyncedViewport({
       const bperp = typeof m.perp_baseline_m === "number" ? m.perp_baseline_m : null;
       const btemp = typeof m.temporal_baseline_days === "number" ? m.temporal_baseline_days : null;
       const validRatio = typeof m.valid_pixel_ratio === "number" ? m.valid_pixel_ratio : null;
+      const demCoverageRatio =
+        typeof m.dem_coverage_ratio === "number" && Number.isFinite(m.dem_coverage_ratio)
+          ? m.dem_coverage_ratio
+          : null;
+      const wavelengthM =
+        typeof m.radar_wavelength_m === "number" && Number.isFinite(m.radar_wavelength_m)
+          ? m.radar_wavelength_m
+          : null;
       const warnings = localBurstQcReport?.warnings ?? [];
 
       return (
@@ -273,6 +282,10 @@ export function InsarSyncedViewport({
                     }
                     className="w-full max-h-[380px] object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas"
                   />
+                  <InsarBurstColorbar
+                    mode={burstPreviewLayer}
+                    wavelengthM={wavelengthM}
+                  />
                 </div>
               )}
 
@@ -324,7 +337,11 @@ export function InsarSyncedViewport({
                       {w === "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED"
                         ? t("panels.insarWorkbench.burstWarningNoDem")
                         : w === "PARTIAL_DEM_COVERAGE"
-                          ? t("panels.insarWorkbench.burstWarningPartialDem")
+                          ? demCoverageRatio !== null
+                            ? t("panels.insarWorkbench.burstWarningPartialDemPct", {
+                                pct: `${(demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio).toFixed(1)}%`,
+                              })
+                            : t("panels.insarWorkbench.burstWarningPartialDem")
                           : w}
                     </p>
                   ))}
@@ -676,6 +693,9 @@ export function InsarSyncedViewport({
         emptyLabel={logEmptyLabel}
         workspaceDir={workspaceDir}
         selectedStageKey={activeNodeId ?? "workspace_prepare"}
+        defaultFilterMode={
+          activeRecipeId === "sop_01_local_dinsar" && isPlannedNode ? "stage" : "all"
+        }
       />
     </main>
   );

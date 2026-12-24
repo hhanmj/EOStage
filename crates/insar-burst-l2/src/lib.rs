@@ -32,7 +32,10 @@ pub use geometry::{
 };
 pub use interferogram::{compute_interferogram, read_cint16_burst_tiff, IfgKernelConfig};
 pub use orbit::{OrbitInterpolator, OrbitSample, OrbitStateVector, ORBIT_INTERP_ORDER};
-pub use preview::{write_coherence_preview, write_wrapped_phase_preview};
+pub use preview::{
+    write_coherence_preview, write_coherence_preview_with_legend, write_wrapped_phase_preview,
+    write_wrapped_phase_preview_with_legend,
+};
 pub use resample::{compute_cint16_scale, quantize_cint16, SincKernelLut, CINT16_NODATA};
 pub use tiff_out::{write_float32_geotiff, GeoGcp};
 pub use tops_ramp::TopsRampParams;
@@ -256,18 +259,20 @@ pub fn run_single_burst_dinsar(
     )?;
 
     let wavelength_m = master_meta.wavelength_m();
-    write_wrapped_phase_preview(
+    write_wrapped_phase_preview_with_legend(
         &sdir.join(phase_png_name),
         ifg.width,
         ifg.height,
         &ifg.wrapped_phase,
         wavelength_m,
+        req.include_preview_legend,
     )?;
-    write_coherence_preview(
+    write_coherence_preview_with_legend(
         &sdir.join(coh_png_name),
         ifg.width,
         ifg.height,
         &ifg.coherence,
+        req.include_preview_legend,
     )?;
 
     // Optional atomic CInt16 RSLC output in caller-provided pool directory.

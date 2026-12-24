@@ -111,7 +111,11 @@ function localizeAssetDisplay(
     const parent = item.label.slice(0, slashIdx);
     const basename = item.label.slice(slashIdx + 1);
     if (parent && basename) {
-      return { title: basename, subtitle: parent, statusBadge: null };
+      const pairMatch = /^(\d{8})_(\d{8})_(IW[123]|EW[1-5])(?:_.*)?$/i.exec(parent);
+      const compactParent = pairMatch
+        ? `${pairMatch[1]}→${pairMatch[2]} · ${pairMatch[3].toUpperCase()}`
+        : parent;
+      return { title: basename, subtitle: compactParent, statusBadge: null };
     }
   }
 

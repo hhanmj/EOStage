@@ -9,7 +9,7 @@ const MAX_PREVIEW_EDGE: usize = 2048;
 const LEGEND_HEIGHT: usize = 52;
 
 /// Renders a cyclic scientific wrapped-phase preview PNG (`[-pi, +pi] rad`)
-/// with transparent NoData and a bottom colorbar legend.
+/// with transparent NoData and an optional bottom colorbar legend.
 pub fn write_wrapped_phase_preview(
     path: &Path,
     width: usize,
@@ -17,8 +17,22 @@ pub fn write_wrapped_phase_preview(
     wrapped_phase: &[f32],
     wavelength_m: f64,
 ) -> Result<(), BurstL2Error> {
+    write_wrapped_phase_preview_with_legend(path, width, height, wrapped_phase, wavelength_m, true)
+}
+
+/// Renders a cyclic scientific wrapped-phase preview PNG (`[-pi, +pi] rad`)
+/// with transparent NoData, optionally omitting the burned-in legend bar.
+pub fn write_wrapped_phase_preview_with_legend(
+    path: &Path,
+    width: usize,
+    height: usize,
+    wrapped_phase: &[f32],
+    wavelength_m: f64,
+    include_legend: bool,
+) -> Result<(), BurstL2Error> {
     let (pw, ph, down) = downsample_phase(width, height, wrapped_phase, MAX_PREVIEW_EDGE);
-    let total_h = ph + LEGEND_HEIGHT;
+    let legend_h = if include_legend { LEGEND_HEIGHT } else { 0 };
+    let total_h = ph + legend_h;
     let mut rgba = vec![0u8; pw * total_h * 4];
 
     for y in 0..ph {
@@ -37,22 +51,24 @@ pub fn write_wrapped_phase_preview(
         }
     }
 
-    let half_lam_cm = wavelength_m * 50.0;
-    let caption = format!(
-        "WRAPPED PHASE [-PI, +PI] RAD  (1 CYCLE = {:.2} CM LOS)",
-        half_lam_cm
-    );
-    draw_legend_bar(
-        &mut rgba,
-        pw,
-        ph,
-        LEGEND_HEIGHT,
-        twilight_shifted_rgb,
-        "-PI",
-        "0",
-        "+PI",
-        &caption,
-    );
+    if include_legend {
+        let half_lam_cm = wavelength_m * 50.0;
+        let caption = format!(
+            "WRAPPED PHASE [-PI, +PI] RAD  (1 CYCLE = {:.2} CM LOS)",
+            half_lam_cm
+        );
+        draw_legend_bar(
+            &mut rgba,
+            pw,
+            ph,
+            LEGEND_HEIGHT,
+            twilight_shifted_rgb,
+            "-PI",
+            "0",
+            "+PI",
+            &caption,
+        );
+    }
 
     encode_rgba_png(path, pw, total_h, &rgba)
 }
@@ -64,8 +80,21 @@ pub fn write_coherence_preview(
     height: usize,
     coherence: &[f32],
 ) -> Result<(), BurstL2Error> {
+    write_coherence_preview_with_legend(path, width, height, coherence, true)
+}
+
+/// Renders a Viridis `[0.0, 1.0]` coherence preview PNG with transparent NoData,
+/// optionally omitting the burned-in legend bar.
+pub fn write_coherence_preview_with_legend(
+    path: &Path,
+    width: usize,
+    height: usize,
+    coherence: &[f32],
+    include_legend: bool,
+) -> Result<(), BurstL2Error> {
     let (pw, ph, down) = downsample_scalar(width, height, coherence, MAX_PREVIEW_EDGE);
-    let total_h = ph + LEGEND_HEIGHT;
+    let legend_h = if include_legend { LEGEND_HEIGHT } else { 0 };
+    let total_h = ph + legend_h;
     let mut rgba = vec![0u8; pw * total_h * 4];
 
     for y in 0..ph {
@@ -83,17 +112,19 @@ pub fn write_coherence_preview(
         }
     }
 
-    draw_legend_bar(
-        &mut rgba,
-        pw,
-        ph,
-        LEGEND_HEIGHT,
-        viridis_rgb,
-        "0.0",
-        "0.5",
-        "1.0",
-        "COHERENCE [0, 1]",
-    );
+    if include_legend {
+        draw_legend_bar(
+            &mut rgba,
+            pw,
+            ph,
+            LEGEND_HEIGHT,
+            viridis_rgb,
+            "0.0",
+            "0.5",
+            "1.0",
+            "COHERENCE [0, 1]",
+        );
+    }
 
     encode_rgba_png(path, pw, total_h, &rgba)
 }

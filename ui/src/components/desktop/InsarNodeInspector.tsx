@@ -142,15 +142,49 @@ function middleTruncateId(raw: string, head = 6, tail = 6): string {
   return `${raw.slice(0, head)}…${raw.slice(-tail)}`;
 }
 
-function formatQcWarningText(
+const QC_METRIC_PHYSICAL_ORDER: readonly string[] = [
+  // 1. Coherence
+  "mean_coherence",
+  "median_coherence",
+  "p90_coherence",
+  "valid_pixel_ratio",
+  // 2. Coregistration
+  "coreg_lut_max_residual_px",
+  "mean_azimuth_offset_px",
+  "mean_range_offset_px",
+  // 3. Baseline & Radar
+  "perp_baseline_m",
+  "parallel_baseline_m",
+  "temporal_baseline_days",
+  "radar_wavelength_m",
+  // 4. Geometry & DEM
+  "multilook",
+  "output_shape",
+  "dem_source",
+  "dem_coverage_ratio",
+];
+
+function getMetricOrderIndex(key: string): number {
+  const idx = QC_METRIC_PHYSICAL_ORDER.indexOf(key);
+  return idx === -1 ? QC_METRIC_PHYSICAL_ORDER.length : idx;
+}
+
+function formatQcWarningPill(
   warning: string,
+  demCoverageRatio: unknown,
   t: ReturnType<typeof useI18n>["t"],
 ): string {
   if (warning === "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED") {
-    return t("panels.insarWorkbench.burstWarningNoDem");
+    return t("panels.insarWorkbench.burstWarningNoDemPill");
   }
   if (warning === "PARTIAL_DEM_COVERAGE") {
-    return t("panels.insarWorkbench.burstWarningPartialDem");
+    if (typeof demCoverageRatio === "number" && Number.isFinite(demCoverageRatio)) {
+      const pct = demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio;
+      return t("panels.insarWorkbench.burstWarningPartialDemPill", {
+        pct: `${pct.toFixed(1)}%`,
+      });
+    }
+    return t("panels.insarWorkbench.burstWarningPartialDemPillShort");
   }
   return warning;
 }
@@ -218,7 +252,10 @@ function formatQcMetricValue(
     typeof value[0] === "number" &&
     typeof value[1] === "number"
   ) {
-    return `${value[0]} × ${value[1]}`;
+    return t("panels.insarWorkbench.burstMultilookFormat", {
+      rg: String(value[0]),
+      az: String(value[1]),
+    });
   }
   if (
     key === "output_shape" &&
@@ -611,6 +648,7 @@ export function InsarNodeInspector({
           <div className="flex items-center justify-between gap-2">
             <label
               htmlFor={controlId}
+              title={t("panels.insarWorkbench.burstWriteRslcTooltip")}
               className="flex items-center gap-2 text-xs text-sp-text cursor-pointer min-w-0"
             >
               <input
@@ -825,7 +863,7 @@ export function InsarNodeInspector({
                 data-testid="insar-burst-run-btn"
                 disabled={!hasRequiredBurst || localBurstRunning}
                 onClick={() => void onRunLocalBurst(burstDraft)}
-                className="eo-settings-btn-primary h-8 w-full justify-center px-3 text-xs disabled:opacity-45"
+                className="eo-settings-btn-secondary h-8 w-full justify-center px-3 text-xs disabled:opacity-45"
               >
                 {localBurstRunning
                   ? t("panels.insarWorkbench.burstRunningBtn")
@@ -1204,23 +1242,29 @@ export function InsarNodeInspector({
             )}
 
             {qcReport && qcReport.warnings.length > 0 && (
-              <div className="space-y-1">
+              <div className="space-y-1.5" data-testid="insar-inspector-qc-warnings">
                 <div className="font-semibold text-sp-text-secondary">
                   {t("panels.insarWorkbench.qcWarningsTitle")}
                 </div>
-                <ul className="space-y-1 rounded-sp-sm bg-sp-warning-bg/60 px-3 py-2 text-sp-warning-text">
+                <div className="flex flex-wrap gap-1.5">
                   {qcReport.warnings.map((w, i) => (
-                    <li key={i} className="break-words">
-                      {formatQcWarningText(w, t)}
-                    </li>
+                    <span
+                      key={i}
+                      title={w}
+                      className="inline-flex items-center rounded-sp-sm bg-sp-warning-bg px-2 py-0.5 text-xs font-medium text-sp-warning-text"
+                    >
+                      {formatQcWarningPill(w, qcReport.metrics.dem_coverage_ratio, t)}
+                    </span>
                   ))}
-                </ul>
+                </div>
               </div>
             )}
 
             {(() => {
               const visibleMetricEntries = qcReport
-                ? Object.entries(qcReport.metrics).filter(([k]) => !k.endsWith("_data_url"))
+                ? Object.entries(qcReport.metrics)
+                    .filter(([k]) => !k.endsWith("_data_url"))
+                    .sort(([a], [b]) => getMetricOrderIndex(a) - getMetricOrderIndex(b))
                 : [];
               if (visibleMetricEntries.length === 0) {
                 return (

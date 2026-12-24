@@ -247,6 +247,8 @@ fn build_burst_request(
     burst_req.rslc_output_dir = if write_rslc { rslc_dir } else { None };
     burst_req.overwrite = req.overwrite.unwrap_or(default_overwrite);
     burst_req.allow_zero_temporal_baseline = req.allow_zero_temporal_baseline.unwrap_or(false);
+    // Desktop workbench renders a crisp theme-aware React colorbar below pure data PNGs.
+    burst_req.include_preview_legend = false;
     Ok(burst_req)
 }
 

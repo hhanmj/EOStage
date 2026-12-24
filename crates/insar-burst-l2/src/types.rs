@@ -39,6 +39,10 @@ pub struct BurstSelector {
     pub azimuth_time: Option<UtcTimestamp>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Input specification for single-burst TOPS D-InSAR interferogram generation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurstIfgRequest {
@@ -62,6 +66,8 @@ pub struct BurstIfgRequest {
     pub allow_zero_temporal_baseline: bool,
     pub overwrite: bool,
     pub write_rslc: bool,
+    #[serde(default = "default_true")]
+    pub include_preview_legend: bool,
 }
 
 impl BurstIfgRequest {
@@ -94,6 +100,7 @@ impl BurstIfgRequest {
             allow_zero_temporal_baseline: false,
             overwrite: false,
             write_rslc: false,
+            include_preview_legend: true,
         }
     }
 }

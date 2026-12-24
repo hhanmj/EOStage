@@ -468,7 +468,16 @@ export function InsarStandardWorkbenchView({
     let unlisten: (() => void) | undefined;
     void subscribeLocalBurstProgress((p) => {
       const line = `[${p.progress_pct.toFixed(0)}%] ${p.stage}: ${p.message}`;
-      setBurstLogs((prev) => [...prev.slice(-199), line]);
+      setBurstLogs((prev) => {
+        if (
+          prev.length > 0 &&
+          (prev[prev.length - 1] === line ||
+            (p.stage === "done" && prev[prev.length - 1].startsWith("[100%] done:")))
+        ) {
+          return prev;
+        }
+        return [...prev.slice(-199), line];
+      });
     }).then((fn) => {
       unlisten = fn;
     });
@@ -568,10 +577,15 @@ export function InsarStandardWorkbenchView({
           write_rslc: Boolean(inspection.effective_params.write_rslc ?? true),
           overwrite: true,
         });
-        setBurstLogs((prev) => [
-          ...prev,
-          `[100%] done: mean_coh=${runResp.qc_report.mean_coherence.toFixed(3)} Bperp=${runResp.qc_report.perp_baseline_m.toFixed(1)}m (${(runResp.qc_report.total_elapsed_ms / 1000).toFixed(2)}s)`,
-        ]);
+        const doneLine = `[100%] done: mean_coh=${runResp.qc_report.mean_coherence.toFixed(3)} Bperp=${runResp.qc_report.perp_baseline_m.toFixed(1)}m (${(runResp.qc_report.total_elapsed_ms / 1000).toFixed(2)}s)`;
+        setBurstLogs((prev) => {
+          const next = prev.slice();
+          if (next.length > 0 && next[next.length - 1].startsWith("[100%] done:")) {
+            next[next.length - 1] = doneLine;
+            return next;
+          }
+          return [...next, doneLine];
+        });
         const refreshed = await inspectInsarProject({
           project_id: inspection.manifest.project_id,
         });

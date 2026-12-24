@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Terminal } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { normalizePipelineLogStage } from "@/shell/api/insarMintpy";
@@ -11,6 +11,7 @@ export interface InsarLogDrawerProps {
   workspaceDir: string | null;
   selectedStageKey: string;
   emptyLabel?: string;
+  defaultFilterMode?: "all" | "stage";
 }
 
 export function InsarLogDrawer({
@@ -19,10 +20,16 @@ export function InsarLogDrawer({
   workspaceDir,
   selectedStageKey,
   emptyLabel,
+  defaultFilterMode = "all",
 }: InsarLogDrawerProps) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
-  const [filterMode, setFilterMode] = useState<"all" | "stage">("all");
+  const [filterMode, setFilterMode] = useState<"all" | "stage">(defaultFilterMode);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setFilterMode(defaultFilterMode);
+  }, [defaultFilterMode, selectedStageKey]);
 
   const taggedEntries = useMemo(() => {
     const hasTagged = logsByStep && logsByStep.length > 0;
@@ -56,6 +63,24 @@ export function InsarLogDrawer({
   }, [filterMode, selectedStageKey, taggedEntries]);
 
   const latest = taggedEntries[taggedEntries.length - 1] ?? null;
+  const latestVisible = visibleLogs[visibleLogs.length - 1] ?? null;
+  const stageEmptyText = t("panels.hyp3.pipelineLogsEmptyForStage");
+  const headerEntry = filterMode === "stage" ? latestVisible : latest;
+  const headerText =
+    filterMode === "stage"
+      ? (latestVisible?.text ?? stageEmptyText)
+      : (latest?.text ?? (emptyLabel ?? t("panels.hyp3.pipelineLogsEmpty")));
+
+  useEffect(() => {
+    if (!expanded) return;
+    const el = bodyRef.current;
+    if (!el) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [expanded, visibleLogs.length]);
 
   return (
     <div
@@ -68,11 +93,11 @@ export function InsarLogDrawer({
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <Terminal className="h-3.5 w-3.5 text-sp-text-muted shrink-0" strokeWidth={1.75} />
           <span className="font-mono text-xs text-sp-text-secondary truncate min-w-0 flex-1">
-            {latest ? latest.text : (emptyLabel ?? t("panels.hyp3.pipelineLogsEmpty"))}
+            {headerText}
           </span>
-          {latest?.utmNote && (
+          {headerEntry?.utmNote && (
             <span className="hidden sm:inline-block rounded-sp-sm bg-sp-warning-bg px-1.5 py-0 text-xs text-sp-warning-text shrink-0 whitespace-nowrap">
-              {latest.utmNote}
+              {headerEntry.utmNote}
             </span>
           )}
         </div>
@@ -138,13 +163,14 @@ export function InsarLogDrawer({
       {/* Expandable sanitized log body */}
       {expanded && (
         <div
+          ref={bodyRef}
           data-testid="insar-log-drawer-body"
-          className="shrink-0 h-[168px] overflow-y-auto border-t border-sp-line bg-sp-canvas px-3 py-2 font-mono text-xs text-sp-text-secondary space-y-0.5"
+          className="shrink-0 min-h-[176px] max-h-[196px] overflow-y-auto border-t border-sp-line bg-sp-canvas px-3 pt-2 pb-4 font-mono text-xs text-sp-text-secondary space-y-0.5"
         >
           {visibleLogs.length === 0 ? (
             <div data-testid="insar-log-drawer-empty" className="text-sp-text-muted">
               {filterMode === "stage"
-                ? (emptyLabel ?? t("panels.hyp3.pipelineLogsEmptyForStage"))
+                ? stageEmptyText
                 : (emptyLabel ?? t("panels.hyp3.pipelineLogsEmpty"))}
             </div>
           ) : (

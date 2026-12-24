@@ -2019,6 +2019,9 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.equal(enginePill.getAttribute("data-planned"), "false");
     assert.equal(enginePill.textContent?.trim(), "本地 Rust L2");
     assert.equal(enginePill.textContent?.includes("规划中"), false);
+    // [P2 #7] SOP-01 topbar shows green Rust 本地就绪 pill instead of MintPy/Earthdata dots.
+    assert.ok(view.getByTestId("insar-env-rust-ready-pill").textContent?.includes("Rust 本地就绪"));
+    assert.equal(view.queryByTestId("insar-env-readiness-pill"), null);
     assert.equal(
       view.getByTestId("insar-pipeline-node-l1_rslc_select").getAttribute("data-status"),
       "pending",
@@ -2061,7 +2064,14 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.equal(view.getByTestId("insar-pipeline-quick-run-btn").hasAttribute("disabled"), false);
   });
   fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
-  fireEvent.click(await waitFor(() => view.getByTestId("insar-burst-run-btn")));
+  const runBtn = await waitFor(() => view.getByTestId("insar-burst-run-btn"));
+  // [P1 #2] Inspector run button is Secondary so topbar Run Pipeline stays sole Primary CTA.
+  assert.ok(runBtn.className.includes("eo-settings-btn-secondary"));
+  assert.equal(runBtn.className.includes("eo-settings-btn-primary"), false);
+  // [P2 #7] write_rslc checkbox label has concise CInt16 tooltip.
+  const writeRslcLabel = view.getByTestId("insar-param-write_rslc").closest("label");
+  assert.ok(writeRslcLabel?.getAttribute("title")?.includes("CInt16"));
+  fireEvent.click(runBtn);
 
   await waitFor(() => {
     assert.ok(capturedRunReq !== null);
@@ -2074,15 +2084,26 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
       view.getByTestId("insar-burst-preview-img").getAttribute("src"),
       SAFE_PHASE_PNG,
     );
+    // [P1 #2] Native React colorbar for wrapped phase.
+    const cb = view.getByTestId("insar-burst-colorbar");
+    assert.equal(cb.getAttribute("data-mode"), "phase");
+    assert.ok(cb.textContent?.includes("2.77 cm LOS"));
+    assert.ok(cb.textContent?.includes("-π"));
+    assert.ok(cb.textContent?.includes("+π"));
+    // [P1 #3] Viewport warning includes actual DEM coverage percentage.
+    assert.ok(view.getByTestId("insar-burst-warnings").textContent?.includes("6.7%"));
   });
 
-  // Segmented toggle switches to coherence preview PNG.
+  // Segmented toggle switches to coherence preview PNG and coherence colorbar.
   fireEvent.click(view.getByTestId("insar-burst-preview-coh-btn"));
   await waitFor(() => {
     assert.equal(
       view.getByTestId("insar-burst-preview-img").getAttribute("src"),
       SAFE_COH_PNG,
     );
+    const cb = view.getByTestId("insar-burst-colorbar");
+    assert.equal(cb.getAttribute("data-mode"), "coherence");
+    assert.ok(cb.textContent?.includes("复相干性 [0, 1]"));
   });
 
   // Verify non-data:image/png;base64 URLs are strictly rejected.
@@ -2092,13 +2113,15 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.equal(view.queryByTestId("insar-burst-preview-img"), null);
   });
 
-  // [Fix 1] QC tab must exclude *_data_url keys and localize all burst metrics + warnings.
+  // [Fix 1 + P1 #3 + P2 #4] QC tab excludes *_data_url, uses compact warning pill with %,
+  // orders all 15 burst metrics by physical group, and clarifies multilook axis order.
   fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
   await waitFor(() => {
-    const qcPanel = view.getByTestId("insar-inspector-qc-panel").textContent ?? "";
+    const qcPanelEl = view.getByTestId("insar-inspector-qc-panel");
+    const qcPanel = qcPanelEl.textContent ?? "";
     assert.equal(qcPanel.includes("_data_url"), false);
     assert.equal(qcPanel.includes("PARTIAL_DEM_COVERAGE"), false);
-    assert.ok(qcPanel.includes("外部 DEM 为部分覆盖"));
+    assert.ok(view.getByTestId("insar-inspector-qc-warnings").textContent?.includes("部分 DEM 覆盖 · 6.7%"));
     assert.equal(view.queryByTestId("insar-qc-metric-wrapped_phase_preview_data_url"), null);
     assert.equal(view.queryByTestId("insar-qc-metric-coherence_preview_data_url"), null);
     assert.ok(view.getByTestId("insar-qc-metric-mean_coherence").textContent?.includes("平均相干性"));
@@ -2111,29 +2134,53 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.ok(view.getByTestId("insar-qc-metric-coreg_lut_max_residual_px").textContent?.includes("3.7e-7 px"));
     assert.ok(view.getByTestId("insar-qc-metric-mean_range_offset_px").textContent?.includes("0.739 px"));
     assert.ok(view.getByTestId("insar-qc-metric-mean_azimuth_offset_px").textContent?.includes("0.069 px"));
-    assert.ok(view.getByTestId("insar-qc-metric-multilook").textContent?.includes("10 × 2"));
+    assert.ok(view.getByTestId("insar-qc-metric-multilook").textContent?.includes("10 × 2（距离 × 方位）"));
     assert.ok(view.getByTestId("insar-qc-metric-output_shape").textContent?.includes("746 × 2,131"));
     assert.ok(view.getByTestId("insar-qc-metric-radar_wavelength_m").textContent?.includes("5.55 cm"));
+
+    const orderedIds = Array.from(qcPanelEl.querySelectorAll("[data-testid^='insar-qc-metric-']")).map(
+      (el) => el.getAttribute("data-testid")?.replace("insar-qc-metric-", ""),
+    );
+    assert.deepEqual(orderedIds, [
+      "mean_coherence",
+      "median_coherence",
+      "p90_coherence",
+      "valid_pixel_ratio",
+      "coreg_lut_max_residual_px",
+      "mean_azimuth_offset_px",
+      "mean_range_offset_px",
+      "perp_baseline_m",
+      "parallel_baseline_m",
+      "temporal_baseline_days",
+      "radar_wavelength_m",
+      "multilook",
+      "output_shape",
+      "dem_source",
+      "dem_coverage_ratio",
+    ]);
   });
 
-  // [Fix 4] Nested 02_rslc_pool / 03_ifg_stacks items show distinct basenames + parent subtitle + relative title.
+  // [Fix 4 + P2 #5] Nested 02_rslc_pool / 03_ifg_stacks items show distinct basenames + compact pair subtitle + relative title.
   const phaseItem = view.getByTestId("insar-asset-item-ast_ifg_phase");
   const cohItem = view.getByTestId("insar-asset-item-ast_ifg_coh");
   const qcItem = view.getByTestId("insar-asset-item-ast_ifg_qc");
   const rslcItem = view.getByTestId("insar-asset-item-ast_rslc_m");
   assert.equal(phaseItem.getAttribute("title"), "20261019_20261031_IW1_305203_VV/wrapped_phase.tif");
   assert.ok(phaseItem.textContent?.includes("wrapped_phase.tif"));
-  assert.ok(phaseItem.textContent?.includes("20261019_20261031_IW1_305203_VV"));
+  assert.ok(phaseItem.textContent?.includes("20261019→20261031 · IW1"));
   assert.ok(cohItem.textContent?.includes("coherence.tif"));
   assert.ok(qcItem.textContent?.includes("burst_ifg_qc.json"));
   assert.ok(rslcItem.textContent?.includes("rslc.tif"));
 
-  // [Fix 3] SOP-01 l2_local_unwrap shows node-scoped unwrap planned copy (not generic Phase 2 copy).
+  // [Fix 3 + P2 #6] SOP-01 l2_local_unwrap shows node-scoped unwrap planned copy and stage-empty log drawer.
   fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_unwrap"));
   await waitFor(() => {
     const plannedText = view.getByTestId("insar-viewport-planned-l2").textContent ?? "";
     assert.ok(plannedText.includes("本地相位解缠与地理编码规划中"));
     assert.ok(plannedText.includes("本地单 Burst 配准与干涉已就绪"));
     assert.equal(plannedText.includes("Phase 2"), false);
+    const drawerText = view.getByTestId("insar-log-drawer").textContent ?? "";
+    assert.ok(drawerText.includes("当前阶段暂无日志记录"));
+    assert.ok(drawerText.includes("0 行"));
   });
 });
